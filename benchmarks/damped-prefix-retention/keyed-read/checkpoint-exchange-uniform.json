@@ -1,0 +1,12 @@
+{
+  "arm": "uniform",
+  "scope": "artificial model; not a language-quality measure",
+  "python_to_wasm_id": "sha256:b65f5e2d1ce2c6f13d57977381a0b943d726fc84f5197ba8a88a9219b6c28770",
+  "wasm_to_python_id": "sha256:7aeb0cb01c761f8e3c57f4bf329dcaae7bdac52af2fec4544462d732cf43fa77",
+  "independent_end_bytes_equal": true,
+  "max_abs_python_to_wasm": 0.0,
+  "max_abs_independent_endpoint": 0.0,
+  "max_abs_wasm_full_vs_cached": 0.0,
+  "max_abs_wasm_to_python": 0.0,
+  "max_abs_wasm_to_python_cached": 0.0
+}

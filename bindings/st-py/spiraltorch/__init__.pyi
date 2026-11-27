@@ -16,6 +16,7 @@ from .byte_corpus_runs import (
 from .geometry_adapters import GeometryAdapterStack as GeometryAdapterStack
 from .geometry_observation import GeometryObservation as GeometryObservation
 from .native_supervision import encode_supervised_document as encode_supervised_document
+from .native_session_io import save_native_geometry as save_native_geometry, restore_native_geometry as restore_native_geometry
 from .native_supervision import encode_supervised_completion as encode_supervised_completion
 from .hf_geometry_trainer import hf_geometry_trainer_class as hf_geometry_trainer_class
 

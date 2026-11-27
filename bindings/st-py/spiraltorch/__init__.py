@@ -9564,6 +9564,12 @@ def __getattr__(name: str) -> _Any:
         value = getattr(import_module("spiraltorch.hf_geometry_dataset"), name)
         globals()[name] = value
         return value
+    if (name in {"save_native_geometry", "restore_native_geometry"}
+            and _resolve_rs_attr("NativeCausalLm") is not None
+            and _resolve_rs_attr("GeometryAdapterArtifact") is not None):
+        value = getattr(import_module("spiraltorch.native_session_io"), name)
+        globals()[name] = value
+        return value
     if ((name == "encode_supervised_document" and _resolve_rs_attr("CausalTargetAlignment") is not None) or
             (name == "encode_supervised_completion" and _resolve_rs_attr("CausalCompletion") is not None)):
         value = getattr(import_module("spiraltorch.native_supervision"), name)
@@ -9687,6 +9693,8 @@ if _resolve_rs_attr("CausalTargetAlignment") is not None:
     _EXPORTED.update(("CausalTargetAlignment", "encode_supervised_document"))
 if _resolve_rs_attr("CausalCompletion") is not None:
     _EXPORTED.update(("CausalCompletion", "encode_supervised_completion"))
+if _resolve_rs_attr("NativeCausalLm") is not None and _resolve_rs_attr("GeometryAdapterArtifact") is not None:
+    _EXPORTED.update(("save_native_geometry", "restore_native_geometry"))
 for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAdapterArtifact",
               "NativeGeometryRuntime", "NativeGeometryBatch", "NativeGeometryAdamW", "SafeTensorArchive",
               "NdTensor", "score_token_logits_f32le", "NativeCausalLm", "NativeCausalLmEvaluation", "NativeCausalLmQkvEvaluation", "NativeCausalLmQkvComparison", "NativeCausalLmQkvAnswerComparison", "NativeCausalLmEvaluationComparison", "NativeCausalLmAnswerComparison", "NativeCausalLmGradients",

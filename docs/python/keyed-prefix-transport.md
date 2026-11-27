@@ -9,7 +9,7 @@ feature, not a change to an existing published wheel or to GPT-2 attention.
 
 ```python
 import json
-from spiraltorch import NativeCausalLmContext
+from spiraltorch import NativeCausalLmContext, restore_native_geometry, save_native_geometry
 
 # base is an already loaded NativeCausalLm. The base and its weights remain unchanged.
 site = "transformer.h.1.mlp"  # use a placement present in your decoder
@@ -19,7 +19,9 @@ shared = base.with_damped_prefix_transport(site, opts)
 keyed = base.with_keyed_damped_prefix_transport(site, opts)
 grad = keyed.geometry_token_menu_gradients(prompt_ids, sorted_choices, gold_index=gold, mix=1.)
 trained = keyed.step_adaptation_sgd(grad, mode="geometry", learning_rate=1/32)
-ctx = NativeCausalLmContext(trained, prompt_ids)
+pin = save_native_geometry(trained, "keyed-step-1.json")  # new file; keep the returned ID
+restored = restore_native_geometry(base, "keyed-step-1.json", expected_id=pin)
+ctx = NativeCausalLmContext(restored, prompt_ids)
 next_logits = ctx.logits().values()
 ```
 
@@ -30,8 +32,38 @@ start with equal trainable capacity: gate and bias per feature, plus a
 scalar retention logit if trainable. A zero initial gate and bias make
 the initial decoder outputs identical. They have different artifact
 identities: do not reuse gradients, optimizer slots, or cache state
-between them. Both use the existing artifact save/restore and
-`damped_prefix_transport_retention` APIs.
+between them. Both use the same checkpoint helpers and
+`damped_prefix_transport_retention` API. The file contains the Rust
+geometry artifact, not the base weights, LoRA, optimizer slots, or KV
+cache. Attach it to a geometry-free decoder with the original base
+identity. Use the original LoRA separately if training used one. Keep the
+returned ID independently: a changed file or wrong base fails on load.
+Saving requires a filesystem with hard links. It publishes a complete
+file without replacing an existing one, even with concurrent writers.
+For stateless SGD or a fixed-length gradient step, the restored model can
+take the next update directly; AdamW also needs its own optimizer state.
+
+### Continue a Python update in WASM
+
+From the checkout, with the development wheel and a built WASM package,
+use a new local directory. On the shared artificial decoder, Python
+trains once, WASM reads those exact bytes and trains once more, and
+Python restores the WASM artifact for full and cached inference:
+
+```sh
+python -I -B bindings/st-py/examples/native_transport_exchange.py start "$NEW_DIR" --arm uniform
+node bindings/st-wasm/tests/native_transport_exchange.mjs "$WASM_JS" "$NEW_DIR"
+python -I -B bindings/st-py/examples/native_transport_exchange.py verify "$NEW_DIR"
+```
+
+Use `--arm keyed` in a **different new directory** once both clients
+support that recipe. The example checks against an independent second
+Python update and reports whether the learned bytes are identical,
+separately from a 3e-6 logit tolerance. The [measured ordinary-arm
+result](../../benchmarks/damped-prefix-retention/keyed-read/checkpoint-exchange-uniform.json)
+does not establish keyed-package parity or pretrained quality.
+
+## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query
 be `q=k(x_t)`. A row at lag `l` has weight
@@ -67,3 +99,5 @@ strict answers from ties and counts pairs in which **both** queries
 are correct. This tests representational capability, not natural-language
 quality. The [preceding frozen-model study](../../benchmarks/damped-prefix-retention/objective/cue-directions/RESULTS.md)
 explains why a matched real-language comparison is worth doing.
+The [offline runner](../../benchmarks/damped-prefix-retention/keyed-read/README.md#run-and-replay)
+checks both native methods before opening GPT-2: no fallback to the ordinary read.

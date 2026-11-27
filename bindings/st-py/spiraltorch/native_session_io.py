@@ -1,4 +1,4 @@
-"""Bounded local transport for native SGD examples. Rust verifies model semantics."""
+"""Bounded checkpoint I/O for native models. Rust verifies model semantics."""
 from __future__ import annotations
 
 import hashlib
@@ -6,6 +6,14 @@ import json
 import os
 from pathlib import Path
 import stat
+import tempfile
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import NativeCausalLm
+
+
+_GEOMETRY_IO_LIMIT = 64 * 1024 * 1024
 
 
 def read_limited(path: Path, limit: int) -> bytes:
@@ -35,3 +43,50 @@ def read_pinned_session(checkpoint: Path, expected_id: str, metadata: Path):
     if "sha256:" + hashlib.sha256(raw).hexdigest() != expected_id:
         raise ValueError("session checkpoint differs from pinned identity")
     return raw, dict(update=meta["completed_updates"], **{k: meta[k] for k in keys})
+
+
+def save_native_geometry(model: NativeCausalLm, path: str | os.PathLike[str]) -> str:
+    """Create a new geometry-only checkpoint; return its Rust content ID."""
+    from . import NativeCausalLm
+
+    if not isinstance(model, NativeCausalLm):
+        raise TypeError("expected a native causal language model")
+    artifact = model.geometry_artifact()
+    if artifact is None:
+        raise ValueError("model has no attached geometry")
+    raw = artifact.to_json().encode("utf-8")
+    if len(raw) > _GEOMETRY_IO_LIMIT:
+        raise ValueError("geometry exceeds the checkpoint I/O budget")
+    target = Path(path)
+    if os.path.lexists(target):
+        raise FileExistsError(f"checkpoint already exists: {target}")
+    fd, staged = tempfile.mkstemp(prefix=".st-geometry-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Same-directory link publishes complete bytes without replacing a
+        # concurrent writer. Do not fall back to a clobbering rename.
+        os.link(staged, target)
+    finally:
+        os.unlink(staged)
+    return artifact.artifact_id
+
+
+def restore_native_geometry(base: NativeCausalLm, path: str | os.PathLike[str], *,
+                            expected_id: str) -> NativeCausalLm:
+    """Bind exact checkpoint bytes to a geometry-free base without modifying it.
+
+    Supply the ID recorded when saving, not a digest derived from the input
+    file. LoRA, optimizer slots, decoder caches and the base are not serialized.
+    """
+    from . import GeometryAdapterArtifact, NativeCausalLm
+
+    if not isinstance(base, NativeCausalLm):
+        raise TypeError("expected a native causal language model")
+    if base.geometry_artifact_id is not None:
+        raise ValueError("restore requires a model without attached geometry")
+    raw = read_limited(Path(path), _GEOMETRY_IO_LIMIT)
+    artifact = GeometryAdapterArtifact.from_json(raw.decode("utf-8"), expected_id, base.base_model_identity)
+    return base.with_geometry(artifact)

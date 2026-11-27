@@ -55,10 +55,49 @@ orders as independent test sets. Match parameters, update travel and
 data, **not** wall time or cache capacity. This is neither a language
 generation benchmark nor a general result about Transformers.
 
+## Run and replay
+
+Use Python 3.10+ with the development CPU wheel installed. From this
+directory, let `$EXT_SHA256` be the independently recorded SHA-256 of
+the installed **native extension**, not the wheel archive. `$PARENT`
+is an existing local directory, `$GPT2` the pinned offline snapshot:
+
+```sh
+python -I -B run.py preflight "$PARENT" "$EXT_SHA256"
+python -I -B run.py run "$PARENT/attempt-1" "$GPT2" "$EXT_SHA256"
+python -I -S -B run.py audit "$PARENT/attempt-1" "$EXT_SHA256"
+```
+
+Preflight reads no model files. The runner refuses an old extension, an
+existing attempt directory or less than 4 GiB free. Select one study
+parent up front: a persistent plan claim under it prevents a second
+attempt under a new name, even after failure. This is a local guard, not
+a lock across different parents or machines. It uses one CPU
+thread, a separate 600-second watchdog, and no model downloads. Stop on
+the first failure; do not create a second attempt to turn it green.
+The two native constructors have distinct required artifact schemas.
+Every order restarts from the corresponding initial geometry. At steps
+12 and 24 the runner saves and **reopens** the checkpoint before the
+next update or the first endpoint score. This exercises successful
+geometry-only continuation, not recovery of an interrupted experiment.
+
+Audit needs the same runner sources and the complete local evidence:
+the attempt record, journal, 14 geometry checkpoints (2 initials, 6 midpoints, 6
+endpoints) and the 48 observed training gradients in gate-then-bias
+little-endian f32 order. It recomputes normalized direction lengths and
+paired behavior gates without importing SpiralTorch or opening GPT-2.
+Numerical identity and language quality are different claims.
+
+```sh
+python -I -S -B test_run.py         # contracts only, no model calls
+python -I -B test_run.py --native   # complete harness on artificial tiny weights and token IDs
+```
+
 ## Evidence before the GPT-2 run
 
 | Checked | Observation | Scope |
 | --- | --- | --- |
+| [Cross-client checkpoint](checkpoint-exchange-uniform.json) | Python SGD -> WASM SGD -> Python restore. Independent second update byte-identical; all 11 logits matched, including cached inference | Ordinary transport, artificial width 3, one suffix. Checkout Python facade over the preserved native binary, and preserved WASM in Node; no keyed-package or pretrained evidence. [Reproduce](../../../docs/python/keyed-prefix-transport.md#continue-a-python-update-in-wasm). |
 | [16-example synthetic control](synthetic-reference.json) | After one equal-rate update: 16 uniform ties, 16 strict keyed answers, 8/8 both-query pairs | Independent explicit-lag Python calculation; identical report on 3.9.6 and 3.12.6. The prior native wheel also produced all 16 uniform ties. Not a keyed-wheel result. |
 | [Actual Rust plane kernel](plane-check.json) | Maximum absolute forward/input-VJP/retention-VJP errors below 7e-16; constant-prefix retention derivative exactly zero | Rust 1.100 compiled the production plane and rotation math to in-memory WASM; Node executed 54 cases. The reference enumerated lags in complex arithmetic and differentiated by an imaginary perturbation of 1e-20. Not a full decoder, package or speed test. |
 
