@@ -1,6 +1,10 @@
 //! Two globally normalized geometry gradients, evaluated at the same immutable origin.
 use super::*;
 use crate::geometry_artifact::{ParameterRay, RayMotion};
+mod mean;
+use mean::UnitMean;
+#[cfg(test)]
+mod replay;
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmUnitPairBlock {
@@ -42,42 +46,33 @@ struct Moments {
     side: [Sum; 2],
     dot: Sum,
     mean2: Sum,
+    tiny_mean_l2: f64,
 }
 
-fn unit_coordinates(a: f32, b: f32, norms: [f64; 2]) -> [f64; 2] {
-    [f64::from(a) / norms[0], f64::from(b) / norms[1]]
-}
-
-fn exactly_opposed(pair: &Pair<'_>) -> bool {
-    let mut pivot = None;
-    for block in &pair.blocks {
-        for (&a, &b) in block.gradients[0].iter().zip(block.gradients[1]) {
-            let (a, b) = (f64::from(a), f64::from(b));
-            if a == 0. && b == 0. {
-                continue;
-            }
-            if a * b >= 0. {
-                return false;
-            }
-            let (x, y) = *pivot.get_or_insert((a, b));
-            // Products of two finite f32 coordinates are exact in f64. A rounded
-            // cosine of -1, unlike this equality, can hide a genuinely nonzero direction.
-            if a * y != b * x {
-                return false;
-            }
-        }
-    }
-    pivot.is_some()
+fn unit_mean(pair: &Pair<'_>) -> UnitMean {
+    UnitMean::new(
+        pair.norms,
+        pair.blocks.iter().flat_map(|block| {
+            block.gradients[0]
+                .iter()
+                .copied()
+                .zip(block.gradients[1].iter().copied())
+        }),
+    )
 }
 
 impl Moments {
-    fn push(&mut self, [a, b]: [f64; 2]) {
+    fn push(&mut self, ([a, b], mean): ([f64; 2], f64)) {
         self.n += 1;
         self.side[0].add(a * a);
         self.side[1].add(b * b);
         self.dot.add(a * b);
         // Do not reconstruct from the cosine: it can round to -1 while a real residual remains.
-        self.mean2.add(((a + b) * 0.5).powi(2));
+        if mean != 0. && mean.abs() < 1e-150 {
+            self.tiny_mean_l2 = self.tiny_mean_l2.hypot(mean);
+        } else {
+            self.mean2.add(mean * mean);
+        }
     }
 
     fn merge(&mut self, m: &Self) {
@@ -87,11 +82,12 @@ impl Moments {
         }
         self.dot.merge(&m.dot);
         self.mean2.merge(&m.mean2);
+        self.tiny_mean_l2 = self.tiny_mean_l2.hypot(m.tiny_mean_l2);
     }
 
     fn finish(self) -> CausalLmUnitPairBlock {
         let [a, b] = self.side.map(|s| s.value().sqrt());
-        let mean = self.mean2.value().sqrt();
+        let mean = self.mean2.value().sqrt().hypot(self.tiny_mean_l2);
         CausalLmUnitPairBlock {
             elements: self.n,
             unit_l2: [a, b],
@@ -125,9 +121,8 @@ impl NativeCausalLm {
         Ok(pair)
     }
 
-    fn unit_pair_report(&self, pair: &Pair<'_>) -> CausalLmGeometryUnitPair {
+    fn unit_pair_report(&self, pair: &Pair<'_>, center: &UnitMean) -> CausalLmGeometryUnitPair {
         let artifact = pair.runtime.artifact();
-        let opposed = exactly_opposed(pair);
         let mut total = Moments::default();
         let mut parameters = BTreeMap::<_, BTreeMap<_, _>>::new();
         for block in &pair.blocks {
@@ -135,8 +130,7 @@ impl NativeCausalLm {
             let p = &artifact.record().placements[i];
             let mut m = Moments::default();
             for (&a, &b) in block.gradients[0].iter().zip(block.gradients[1]) {
-                let [u, v] = unit_coordinates(a, b, pair.norms);
-                m.push([u, if opposed { -u } else { v }]);
+                m.push(center.coordinates(a, b));
             }
             total.merge(&m);
             parameters
@@ -162,7 +156,8 @@ impl NativeCausalLm {
         left: &NativeCausalLmAdaptationGradients,
         right: &NativeCausalLmAdaptationGradients,
     ) -> CausalLmResult<CausalLmGeometryUnitPair> {
-        Ok(self.unit_pair_report(&self.geometry_unit_pair(left, right)?))
+        let pair = self.geometry_unit_pair(left, right)?;
+        Ok(self.unit_pair_report(&pair, &unit_mean(&pair)))
     }
 
     /// Move by -member_l2 * (u_left + u_right)/2, without restoring length lost to cancellation.
@@ -173,9 +168,10 @@ impl NativeCausalLm {
         right: &NativeCausalLmAdaptationGradients,
         member_l2: f64,
     ) -> CausalLmResult<(Self, CausalLmGeometryUnitPairStep)> {
-        self.admit_adaptation_distance(CausalLmAdaptationMode::Geometry, member_l2)?;
+        GeometryDeltaMatch::validate_requested_l2(member_l2)?;
         let pair = self.geometry_unit_pair(left, right)?;
-        let alignment = self.unit_pair_report(&pair);
+        let center = unit_mean(&pair);
+        let alignment = self.unit_pair_report(&pair, &center);
         let mean = alignment.total.mean_unit_l2;
         let ideal_l2 = member_l2 * mean;
         if member_l2 > 0. && mean > 0. && ideal_l2 == 0. {
@@ -194,8 +190,8 @@ impl NativeCausalLm {
                     .zip(block.gradients[0])
                     .zip(block.gradients[1])
                 {
-                    let [x, y] = unit_coordinates(a, b, pair.norms);
-                    ray.apply(at, (x + y) * 0.5, &mut motion)?;
+                    let (_, mean) = center.coordinates(a, b);
+                    ray.apply_member_mean(at, mean, member_l2, &mut motion)?;
                 }
             }
             ray.admit_motion(motion.norm(), motion.relative_error())?;

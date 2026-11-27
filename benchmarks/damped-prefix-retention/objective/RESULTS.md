@@ -45,6 +45,10 @@ gradients at **one identical starting adapter**, using training prompts
 only, and compare bias with the history-dependent gate before designing
 a new geometry.
 
+That [same-origin measurement is now available](cue-directions/RESULTS.md):
+the query left a measurable gate direction, but balancing the two fact
+assignments nearly canceled it.
+
 ## Verify
 
 The [full journal](events.jsonl) includes every before/after call marker,

@@ -58,18 +58,39 @@ impl ParameterRay {
         if g == 0. || self.target == 0. {
             return Ok(());
         }
-        let origin = f64::from(*at);
         let unit = -g / self.norm;
-        let rounded = (origin + self.target * unit) as f32;
+        let applied = Self::apply_offset(at, self.target * unit, motion)?;
+        motion.error.add(applied / self.target - unit);
+        motion.dot += g * applied;
+        Ok(())
+    }
+
+    pub(crate) fn apply_member_mean(
+        &self,
+        at: &mut f32,
+        mean: f64,
+        member: f64,
+        motion: &mut RayMotion,
+    ) -> Result<()> {
+        if mean != 0. && self.target != 0. {
+            // The mean already has its intended scale. Normalize only the error diagnostic.
+            let delta = -member * mean;
+            let applied = Self::apply_offset(at, delta, motion)?;
+            motion.error.add((applied - delta) / self.target);
+        }
+        Ok(())
+    }
+
+    fn apply_offset(at: &mut f32, delta: f64, motion: &mut RayMotion) -> Result<f64> {
+        let origin = f64::from(*at);
+        let rounded = (origin + delta) as f32;
         if !rounded.is_finite() {
             return Err("parameter displacement overflowed f32".into());
         }
         let applied = f64::from(rounded) - origin;
         motion.actual.add(applied);
-        motion.error.add(applied / self.target - unit);
-        motion.dot += g * applied;
         *at = rounded;
-        Ok(())
+        Ok(applied)
     }
 
     // Validate the whole vector, not each block. A small block may legitimately round to zero.

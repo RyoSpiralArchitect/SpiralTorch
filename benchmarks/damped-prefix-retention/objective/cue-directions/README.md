@@ -7,6 +7,8 @@ loads only the [training-only matrix](train.json), the matching GPT-2
 small checkpoint and the retained starting adapter. No optimizer, weight
 update, generation, quality evaluation or external service.
 
+See the [measured controls and assignment-swap results](RESULTS.md).
+
 ## Native operation
 
 Let `u = g1 / ||g1||` and `v = g2 / ||g2||`, using **all and only

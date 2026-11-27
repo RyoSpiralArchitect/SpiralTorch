@@ -4,6 +4,64 @@ use crate::causal_lm::CausalLmPairWeighting::{CommonDescent, Equal};
 
 const SITE: &str = "transformer.h.1.attn";
 
+fn model_with_gate(gate: [f32; 4]) -> NativeCausalLm {
+    let m = model();
+    let mut r = m.geometry_artifact().unwrap().record().clone();
+    r.placements[0]
+        .tensors
+        .iter_mut()
+        .find(|t| t.name == "gate")
+        .unwrap()
+        .values = gate.to_vec();
+    m.with_geometry(GeometryAdapterArtifact::create(r).unwrap())
+        .unwrap()
+}
+
+fn gate_of(m: &NativeCausalLm) -> &[f32] {
+    &m.geometry_artifact().unwrap().record().placements[0]
+        .tensors
+        .iter()
+        .find(|t| t.name == "gate")
+        .unwrap()
+        .values
+}
+
+#[test]
+fn unit_pair_preserves_tiny_residual_on_the_right_coordinate() {
+    let m = model_with_gate([0.; 4]);
+    let a = gradient(&m, [1., 1., 1., 0.], 0.);
+    let e = 1e-20f32;
+    let b = gradient(&m, [-3., -3., -3., e], 0.);
+    let (end, r) = m.step_geometry_unit_pair(&a, &b, 1.).unwrap();
+    let (swap, _) = m.step_geometry_unit_pair(&b, &a, 1.).unwrap();
+    let expected = f64::from(e) / (2. * 27f64.sqrt());
+    assert!((r.ideal_l2 / expected - 1.).abs() < 1e-14);
+    let values = gate_of(&end);
+    assert_eq!(values[3], -expected as f32);
+    // 0.5*(1/sqrt(3) - 3/sqrt(27+e^2)), evaluated without subtracting nearby roots.
+    let leading = f64::from(e).powi(2) / (108. * 3f64.sqrt());
+    assert!(values[..3].iter().all(|&v| v == -leading as f32));
+    assert_eq!(end.geometry_artifact_id(), swap.geometry_artifact_id());
+}
+
+#[test]
+fn unit_pair_applies_member_length_once_and_bounds_only_surviving_motion() {
+    let m = model_with_gate([3.5, 0., 0., 0.]);
+    let a = gradient(&m, [1., 0., 0., 0.], 0.);
+    let b = gradient(&m, [0., 1., 0., 0.], 0.);
+    let (end, r) = m.step_geometry_unit_pair(&a, &b, 7.).unwrap();
+    assert_eq!(gate_of(&end), &[0., -3.5, 0., 0.]);
+    assert_eq!(r.relative_vector_error, 0.);
+    let opp = gradient(&m, [-3., 0., 0., 0.], 0.);
+    let (same, r) = m.step_geometry_unit_pair(&a, &opp, f64::MAX).unwrap();
+    assert_eq!(same.geometry_artifact_id(), m.geometry_artifact_id());
+    assert_eq!(r.ideal_l2, 0.);
+    assert!(m.step_geometry_unit_pair(&a, &b, 1e40).is_err());
+    for bad in [-1., f64::NAN, f64::INFINITY] {
+        assert!(m.step_geometry_unit_pair(&a, &opp, bad).is_err());
+    }
+}
+
 #[test]
 fn unit_pair_preserves_cancellation_without_training_frozen_coordinates() {
     let m = model();

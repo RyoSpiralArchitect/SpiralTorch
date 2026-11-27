@@ -100,6 +100,11 @@ Use `model.score_token_menu(prompt_ids, sorted_ids, gold_index=i)` to
 measure whether the model favors the right candidate or just the set
 as a whole, without copying the full vocabulary. See the
 [fixed-distance learning example](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/benchmarks/damped-prefix-retention/objective/README.md).
+In a development build, compare two gradients at the same weights with
+`model.geometry_unit_pair_alignment(left, right)`, or apply just their
+uncancelled motion with `model.step_geometry_unit_pair(left, right, member_l2)`.
+The [paired-gradient example](../../benchmarks/damped-prefix-retention/objective/cue-directions/README.md)
+shows both calls and what their measurements mean.
 For a fixed choice such as two verb forms, the development API can update
 geometry while protecting their combined probability. See [declared-set training](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/examples/declared_set_geometry.md).
 For the source-only native decoder, see how to [freeze one LoRA and train
