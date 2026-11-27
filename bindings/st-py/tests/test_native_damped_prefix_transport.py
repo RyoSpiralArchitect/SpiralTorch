@@ -80,6 +80,31 @@ def check(case):
 
 
 class DampedPrefixTransportTests(unittest.TestCase):
+    def test_fixed_retention_has_no_adamw_slot_and_resumes_frozen(self):
+        base = load_base()
+        fixed = base.with_damped_prefix_transport(SITE, '{"learnable_retention":false}')
+        learned = base.with_damped_prefix_transport(SITE)
+        init = fixed.damped_prefix_transport_retention(SITE)
+        def step(model, opt):
+            g = model.geometry_loss_gradients(PROMPT, [1, len(PROMPT)])
+            return model.step_geometry_adamw(g, opt, 1 / 128, weight_decay=0.1)
+        f, state = step(fixed, st.NativeGeometryAdamW(fixed.geometry_artifact()))
+        l, _ = step(learned, st.NativeGeometryAdamW(learned.geometry_artifact()))
+        self.assertEqual({s["parameter"] for s in json.loads(state.to_json())["slots"]}, {"gate", "bias"})
+        self.assertEqual(f.damped_prefix_transport_retention(SITE), init)
+        self.assertNotEqual(l.damped_prefix_transport_retention(SITE), init)
+        def channels(m):
+            p, = json.loads(m.geometry_artifact().to_json())["placements"]
+            return {t["name"]: t["values"] for t in p["tensors"] if t["name"] != "retention_logit"}
+        self.assertEqual(channels(l), channels(f))
+        self.assertNotEqual(channels(f), channels(fixed))
+        a = f.geometry_artifact()
+        restored = base.with_geometry(st.GeometryAdapterArtifact.from_json(a.to_json(), a.artifact_id, base.base_model_identity))
+        opt = st.NativeGeometryAdamW.from_json(state.to_json(), state.checkpoint_id, restored.geometry_artifact())
+        resumed, _ = step(restored, opt)
+        self.assertEqual(resumed.damped_prefix_transport_retention(SITE), init)
+        self.assertEqual(resumed.geometry_artifact_id, step(f, state)[0].geometry_artifact_id)
+
     def test_training_checkpoint_and_cache(self):
         check(self)
 

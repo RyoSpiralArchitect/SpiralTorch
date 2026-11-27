@@ -38,11 +38,11 @@ impl NativeCausalLm {
             },
         };
         let features = self.config.width;
-        let parameter = |name: &str, shape, values| GeometryAdapterTensor {
+        let parameter = |name: &str, shape, values, requires_grad| GeometryAdapterTensor {
             name: name.into(),
             shape,
             values,
-            requires_grad: true,
+            requires_grad,
             role: GeometryAdapterTensorRole::Parameter,
         };
         record.placements.push(GeometryAdapterPlacement {
@@ -55,9 +55,19 @@ impl NativeCausalLm {
             },
             training: true,
             tensors: vec![
-                parameter("gate", vec![features], vec![config.initial_gate; features]),
-                parameter("bias", vec![features], vec![0.; features]),
-                parameter("retention_logit", vec![], vec![logit as f32]),
+                parameter(
+                    "gate",
+                    vec![features],
+                    vec![config.initial_gate; features],
+                    true,
+                ),
+                parameter("bias", vec![features], vec![0.; features], true),
+                parameter(
+                    "retention_logit",
+                    vec![],
+                    vec![logit as f32],
+                    config.learnable_retention,
+                ),
             ],
         });
         self.with_geometry(GeometryAdapterArtifact::create(record)?)

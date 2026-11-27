@@ -46,7 +46,11 @@ logits = ctx.with_suffix(ids[-1:]).logits()
 WASM uses `withDampedPrefixTransport(path, optionsJson?)` and
 `dampedPrefixTransportRetention(path)`. Settings are `rotation` (default
 `quarter_turn`), `retention` (0.9), `strength` (0.5), `initial_gate`
-(0.125), and `max_values` (1,048,576). Omit unused settings. A zero gate
+(0.125), `learnable_retention` (true), and `max_values` (1,048,576).
+Use `{"learnable_retention":false}` to freeze just the scalar for a
+matched control. Its factual gradient is still reported; neither SGD nor
+AdamW updates it, and it has no optimizer slot. The flag is saved with
+the tensor and does not change any initial weight. Omit unused settings. A zero gate
 starts without a history contribution; retention starts receiving a
 gradient only when a gate contributes at a position with history.
 The logit chart is finite and bounded to [-16, 16]; invalid initial values

@@ -251,7 +251,7 @@ pub enum PrefixRotation {
 }
 
 /// Initializer shared by native causal LM clients. Retention is serialized
-/// as a trainable, finite f32 logit in the resulting adapter artifact.
+/// as a finite f32 logit; its trainability belongs to the artifact tensor.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DampedPrefixTransportConfig {
@@ -260,6 +260,8 @@ pub struct DampedPrefixTransportConfig {
     pub rotation: PrefixRotation,
     pub max_values: usize,
     pub initial_gate: f32,
+    /// False freezes only the retention logit, not the gate or bias.
+    pub learnable_retention: bool,
 }
 
 impl Default for DampedPrefixTransportConfig {
@@ -270,6 +272,7 @@ impl Default for DampedPrefixTransportConfig {
             rotation: PrefixRotation::QuarterTurn,
             max_values: GEOMETRY_ADAPTER_MAX_VALUES,
             initial_gate: 0.125,
+            learnable_retention: true,
         }
     }
 }

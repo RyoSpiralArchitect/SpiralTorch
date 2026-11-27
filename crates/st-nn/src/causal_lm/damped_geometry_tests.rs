@@ -123,6 +123,7 @@ fn damped_transport_initializer_rejects_ambiguous_or_out_of_bounds_attachments()
         r#"{"retention":1e-12}"#,
         r#"{"rotation":"none"}"#,
         r#"{"max_values":3}"#,
+        r#"{"learnable_retention":1}"#,
         r#"{"typo":0}"#,
     ] {
         assert!(
@@ -143,4 +144,57 @@ fn damped_transport_initializer_rejects_ambiguous_or_out_of_bounds_attachments()
     assert!(frozen
         .with_damped_prefix_transport_json("transformer.h.0.mlp", b"{}")
         .is_err());
+}
+
+#[test]
+fn fixed_retention_preserves_the_primal_and_factual_vjp_but_not_optimizer_ownership() {
+    let base = load();
+    let site = "transformer.h.1.mlp";
+    let fixed = base
+        .with_damped_prefix_transport_json(site, br#"{"learnable_retention":false}"#)
+        .unwrap();
+    let learned = base.with_damped_prefix_transport_json(site, b"{}").unwrap();
+    let a = fixed.geometry_artifact().unwrap();
+    let b = learned.geometry_artifact().unwrap();
+    assert_ne!(a.layout_id().unwrap(), b.layout_id().unwrap());
+    let mut normalized = a.record().clone();
+    let tensor = normalized.placements[0]
+        .tensors
+        .iter_mut()
+        .find(|t| t.name == "retention_logit")
+        .unwrap();
+    assert!(!tensor.requires_grad);
+    tensor.requires_grad = true;
+    assert_eq!(
+        GeometryAdapterArtifact::create(normalized)
+            .unwrap()
+            .artifact_id(),
+        b.artifact_id()
+    );
+    let ids = [2, 4, 6, 7, 3];
+    let g = fixed.geometry_loss_gradients(&ids, [1, 5]).unwrap();
+    let h = learned.geometry_loss_gradients(&ids, [1, 5]).unwrap();
+    assert_eq!(g.loss(), h.loss());
+    assert_eq!(g.parameters(), h.parameters());
+    assert!(g.parameters()[site]["retention_logit"][0].abs() > 1e-7);
+    assert!(learned.step_geometry_sgd(&g, 0.25).is_err());
+    let next = fixed.step_geometry_sgd(&g, 0.25).unwrap();
+    assert_ne!(fixed.geometry_artifact_id(), next.geometry_artifact_id());
+    let other = learned.step_geometry_sgd(&h, 0.25).unwrap();
+    let value = fixed.damped_prefix_transport_retention(site).unwrap();
+    assert_eq!(next.damped_prefix_transport_retention(site).unwrap(), value);
+    assert_ne!(
+        other.damped_prefix_transport_retention(site).unwrap(),
+        value
+    );
+    for (x, y) in next.geometry_artifact().unwrap().record().placements[0]
+        .tensors
+        .iter()
+        .zip(&other.geometry_artifact().unwrap().record().placements[0].tensors)
+    {
+        assert_eq!(x.name, y.name);
+        if x.name != "retention_logit" {
+            assert_eq!(x.values, y.values);
+        }
+    }
 }
