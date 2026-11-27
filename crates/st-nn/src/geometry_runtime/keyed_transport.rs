@@ -53,6 +53,22 @@ impl KeyedTransportState {
         Self::cache_words(self.width).unwrap()
     }
 
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    pub(crate) fn read_prefix(&self, cue: &[f32]) -> Result<Vec<f32>> {
+        if self.steps == 0 {
+            return Err("empty keyed prefix".into());
+        }
+        if cue.len() != self.width {
+            return Err("keyed prefix cue must have exactly the placement width".into());
+        }
+        let mut out = vec![0.; self.width];
+        plane::read_prefix(&self.planes, cue, &mut out)?;
+        Ok(out)
+    }
+
     fn scan(
         &mut self,
         input: &[f32],

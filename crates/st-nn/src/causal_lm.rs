@@ -392,11 +392,29 @@ impl NativeCausalLm {
     pub const MAX_GEOMETRY_SITE_BYTES: usize = 64;
 
     fn supports_geometry_site(&self, path: &str) -> bool {
-        path.len() <= Self::MAX_GEOMETRY_SITE_BYTES
-            && (0..self.config.layers).any(|index| {
-                let block = format!("transformer.h.{index}");
-                matches!(path.strip_prefix(&block), Some("" | ".attn" | ".mlp"))
-            })
+        self.geometry_history_slot(path).is_some()
+    }
+
+    // InferenceBlockCache stores attention, MLP and block-output histories in this order.
+    fn geometry_history_slot(&self, path: &str) -> Option<(usize, usize)> {
+        if path.len() > Self::MAX_GEOMETRY_SITE_BYTES {
+            return None;
+        }
+        let rest = path.strip_prefix("transformer.h.")?;
+        let (layer, slot) = match rest.split_once('.') {
+            None => (rest, 2),
+            Some((layer, "attn")) => (layer, 0),
+            Some((layer, "mlp")) => (layer, 1),
+            _ => return None,
+        };
+        if layer.is_empty()
+            || !layer.bytes().all(|b| b.is_ascii_digit())
+            || (layer.len() > 1 && layer.starts_with('0'))
+        {
+            return None;
+        }
+        let layer = layer.parse::<usize>().ok()?;
+        (layer < self.config.layers).then_some((layer, slot))
     }
 
     /// Move the single attached geometry without changing its weights or recipe.

@@ -1,6 +1,156 @@
 use super::*;
 use crate::geometry_artifact::{DampedPrefixTransportConfig, PrefixRotation};
 
+// Enumerate all stored rows at their original lag, without writing the cue.
+fn read_lags(rows: &Tensor, cue: &[f32], retention: f64) -> Vec<f32> {
+    let (steps, width) = rows.shape();
+    let mut out = vec![0.; width];
+    for i in (0..width).step_by(2) {
+        let n = (width - i).min(2);
+        let q = [
+            f64::from(cue[i]),
+            if n == 2 { f64::from(cue[i + 1]) } else { 0. },
+        ];
+        let len = |v: [f64; 2]| (1. + v[0] * v[0] + v[1] * v[1]).sqrt();
+        let (mut sum, mut mass) = ([0.; 2], 0.);
+        for (t, row) in rows.data().chunks_exact(width).enumerate() {
+            let x = [
+                f64::from(row[i]),
+                if n == 2 { f64::from(row[i + 1]) } else { 0. },
+            ];
+            let lag = steps - 1 - t;
+            let w = retention.powi(lag as i32)
+                * (1. + 0.75 * (x[0] * q[0] + x[1] * q[1]) / (len(x) * len(q)));
+            let [a, b] = x;
+            let v = match if n == 2 { lag % 4 } else { 0 } {
+                0 => [a, b],
+                1 => [-b, a],
+                2 => [-a, -b],
+                _ => [b, -a],
+            };
+            mass += w;
+            for j in 0..n {
+                sum[j] += w * v[j];
+            }
+        }
+        for j in 0..n {
+            out[i + j] = (sum[j] / mass) as f32;
+        }
+    }
+    out
+}
+
+#[test]
+fn query_cached_geometry_reads_the_named_site_without_writing_or_decoding() {
+    let paths = [
+        "transformer.h.0.attn",
+        "transformer.h.1.mlp",
+        "transformer.h.1",
+    ];
+    // The read is pre-gate and still useful when the intervention is disabled.
+    let mut model = load();
+    for (i, path) in paths.iter().enumerate() {
+        model = model
+            .with_keyed_damped_prefix_transport(
+                path,
+                DampedPrefixTransportConfig {
+                    rotation: PrefixRotation::QuarterTurn,
+                    retention: 0.75,
+                    strength: if i == 1 { 0. } else { 0.5 },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let ids = [2, 4, 6, 7, 3, 1];
+    let shape = [1, ids.len()];
+    let budget = NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES;
+    let ctx = NativeCausalLmContext::new(model.clone(), ids.to_vec(), budget).unwrap();
+    let root = NativeCausalLmContext::new(model.clone(), ids[..3].to_vec(), budget).unwrap();
+    let branch = root.with_suffix(&ids[3..]).unwrap();
+    let limits = CausalLmChunkedPrefillLimits {
+        max_chunk_steps: 2,
+        max_total_attention_pairs: 128,
+        max_total_geometry_work: 0,
+    };
+    assert_eq!(
+        model
+            .context_chunked_prefill_plan(ids.len(), budget, limits)
+            .unwrap()
+            .chunks,
+        3
+    );
+    let chunked =
+        NativeCausalLmContext::new_chunked_prefill(model.clone(), ids.to_vec(), budget, limits)
+            .unwrap();
+    let last = NativeCausalLmContext::new_chunked_prefill_last_output(
+        model.clone(),
+        ids.to_vec(),
+        budget,
+        limits,
+    )
+    .unwrap();
+    let saved = (ctx.logit_values().to_vec(), ctx.cache_values());
+    let cues = [[0.; 4], [1., -2., 3., -4.], [-1., 2., -3., 4.]];
+    for path in paths {
+        let mut captured = None;
+        let mut hidden = model.embed(&ids, shape).unwrap();
+        for layer in 0..model.config.layers {
+            hidden = model
+                .run_block(
+                    layer,
+                    hidden,
+                    shape,
+                    decoder::BlockPass::CaptureGeometry {
+                        path,
+                        snapshot: &mut captured,
+                    },
+                )
+                .unwrap()
+                .output;
+        }
+        let rows = captured.unwrap().0;
+        assert_eq!(ctx.keyed_prefix_width(path).unwrap(), rows.shape().1);
+        let retention = model.damped_prefix_transport_retention(path).unwrap();
+        for cue in cues {
+            let expected = read_lags(&rows, &cue, retention);
+            for prepared in [&ctx, &branch, &chunked, &last] {
+                close(&prepared.read_keyed_prefix(path, &cue).unwrap(), &expected);
+            }
+        }
+        assert_ne!(
+            ctx.read_keyed_prefix(path, &cues[1]).unwrap(),
+            ctx.read_keyed_prefix(path, &cues[2]).unwrap()
+        );
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    for path in [
+        "transformer.h.0.mlp",
+        "transformer.h.01",
+        "transformer.h.+1.attn",
+        "transformer.h.1.",
+        "transformer.h.8",
+    ] {
+        assert!(ctx.read_keyed_prefix(path, &cues[0]).is_err());
+    }
+    assert!(ctx.read_keyed_prefix(paths[0], &[f32::NAN; 4]).is_err());
+    assert!(ctx.read_keyed_prefix(paths[0], &[0.; 3]).is_err());
+    let before = root.read_keyed_prefix(paths[1], &cues[2]).unwrap();
+    let _ = branch.read_keyed_prefix(paths[1], &cues[0]).unwrap();
+    assert_eq!(root.read_keyed_prefix(paths[1], &cues[2]).unwrap(), before);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0; 3]);
+    assert_eq!(ctx.token_ids(), ids);
+    assert_eq!(ctx.logit_values(), saved.0);
+    assert_eq!(ctx.cache_values(), saved.1);
+    let other = load()
+        .with_damped_prefix_transport(paths[0], Default::default())
+        .unwrap();
+    let other = NativeCausalLmContext::new(other, ids.to_vec(), budget).unwrap();
+    assert!(other.keyed_prefix_width(paths[0]).is_err());
+}
+
 #[test]
 fn keyed_transport_has_distinct_ownership_and_matched_trainable_capacity() {
     let base = load();

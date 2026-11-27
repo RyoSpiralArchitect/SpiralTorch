@@ -17,6 +17,8 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
   let cases = 0, maxCache = 0, maxPython = 0, exactTrainedIds = 0, fixedReferences = 0, exactFixedIds = 0;
   let menuReferences = 0, maxMenuError = 0;
   let pairReferences = 0, exactPairIds = 0;
+  const cues = [[0, 0, 0], [1, -2, 3], [-1, 2, -3]].map(v => Float32Array.from(v));
+  let cachedCueReferences = 0;
   const near = (a, b) => {
     need(a.length === b.length && a.length > 0, 'damped transport parity shape');
     const d = Math.max(...Array.from(a, (x, i) => Math.abs(x - b[i])));
@@ -90,6 +92,18 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
         const child = keep(root.withSuffix(Uint32Array.of(7)));
         need(root.cacheValues === 6 * 12 + stateWords && child.cacheValues === 7 * 12 + stateWords && root.tokenCount === 6, 'wrong damped cache payload');
         maxCache = Math.max(maxCache, near(child.nextLogits(), full), near(root.nextLogits(), after));
+        if (keyed) {
+          const original = root.nextLogits();
+          need(root.keyedPrefixWidth(site) === 3, 'wrong prefix cue width');
+          const reads = cues.map(q => root.readKeyedPrefix(site, q));
+          need(!exact(reads[1], reads[2]) && exact(reads[0], root.readKeyedPrefix(site, cues[0])),
+            'cached read is insensitive to cue or mutates history');
+          rejected(() => root.readKeyedPrefix(site, Float32Array.of(1)), 'short cue admitted');
+          rejected(() => root.readKeyedPrefix(site, Float32Array.of(0, NaN, 0)), 'nonfinite cue admitted');
+          rejected(() => root.readKeyedPrefix(site, new Uint32Array(3)), 'wrong cue type admitted');
+          need(exact(original, root.nextLogits()) && root.tokenCount === 6 &&
+            root.cacheValues === 6 * 12 + stateWords, 'read changed decoder context');
+        }
         rejected(() => child.withSuffix(Uint32Array.of(7)), 'over-budget transport suffix admitted');
         if (python) {
           const r = python[rotation];
@@ -124,6 +138,16 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
           const nativePin = keep(M.GeometryAdapterArtifact.fromJson(r.trained_payload, r.trained_id, base.baseModelIdentity));
           const native = keep(base.withGeometry(nativePin));
           need(native.dampedPrefixTransportRetention(site) === r.trained_retention, 'lost Python retention');
+          if (keyed) {
+            const pinnedCtx = keep(native.prefill(Uint32Array.from(prompt), 7 * 12 + stateWords));
+            const expected = r.cached_cue_reads;
+            need(pinnedCtx.geometryArtifactId === r.trained_id && expected?.length === cues.length,
+              'wrong artifact or missing keyed Python cue readings');
+            cues.forEach((q,i) => {
+              maxPython = Math.max(maxPython, near(pinnedCtx.readKeyedPrefix(site, q), expected[i]));
+              cachedCueReferences++;
+            });
+          }
           maxPython = Math.max(maxPython,
             near(before, r.before), near(after, r.after), near(full, r.suffix),
             near([updated], [r.trained_retention]), near(score(native, suffix), r.suffix),
@@ -140,5 +164,6 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
     ...(python ? {max_abs_python: maxPython, exact_trained_ids: exactTrainedIds,
       fixed_reference_cases: fixedReferences, exact_fixed_ids: exactFixedIds,
       menu_reference_cases: menuReferences, max_abs_menu: maxMenuError,
-      unit_pair_references: pairReferences, exact_unit_pair_ids: exactPairIds} : {})};
+      unit_pair_references: pairReferences, exact_unit_pair_ids: exactPairIds,
+      ...(keyed ? {pinned_cached_cue_references: cachedCueReferences} : {})} : {})};
 }

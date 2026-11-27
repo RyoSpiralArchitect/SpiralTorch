@@ -429,6 +429,33 @@ impl NativeCausalLmContext {
         self.logits.data()
     }
 
+    fn keyed_history(&self, path: &str) -> CausalLmResult<&KeyedTransportState> {
+        let (layer, slot) = self
+            .model
+            .geometry_history_slot(path)
+            .ok_or("invalid decoder geometry site")?;
+        match self
+            .blocks
+            .get(layer)
+            .and_then(|b| b.history[slot].as_ref())
+        {
+            Some(GeometryHistory::KeyedTransport(state)) => Ok(state),
+            _ => Err("site has no cached keyed prefix transport".into()),
+        }
+    }
+
+    /// Exact cue and result width. Foreign clients can admit the copy before extracting elements.
+    pub fn keyed_prefix_width(&self, path: &str) -> CausalLmResult<usize> {
+        Ok(self.keyed_history(path)?.width())
+    }
+
+    /// Query the already written geometry memory, before gate/bias/residual, with one
+    /// raw hidden-width cue. Does not append a token, run the decoder, age the history,
+    /// or change logits. A zero cue reads the ordinary age-weighted rotated mean.
+    pub fn read_keyed_prefix(&self, path: &str, cue: &[f32]) -> CausalLmResult<Vec<f32>> {
+        Ok(self.keyed_history(path)?.read_prefix(cue)?)
+    }
+
     pub(super) fn decoder(&self) -> &NativeCausalLm {
         &self.model
     }

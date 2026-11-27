@@ -106,6 +106,20 @@ def check(case, *, keyed=False):
             assert max(abs(a - b) for a, b in zip(actual, expected)) <= MAX_ERROR
         with case.assertRaises(ValueError):
             child.with_suffix([7])
+        probes = None
+        if keyed:
+            cues = [[0., 0., 0.], [1., -2., 3.], [-1., 2., -3.]]
+            cached_logits = root.logits().values()
+            case.assertEqual(root.keyed_prefix_width(SITE), 3)
+            probes = [root.read_keyed_prefix(SITE, q) for q in cues]
+            case.assertNotEqual(probes[1], probes[2])
+            case.assertEqual(probes, [root.read_keyed_prefix(SITE, q) for q in cues])
+            for bad in ([0.], [0., math.nan, 0.], [True, 0., 0.]):
+                with case.assertRaises((ValueError, TypeError)):
+                    root.read_keyed_prefix(SITE, bad)
+            case.assertEqual(root.token_ids, PROMPT)
+            case.assertEqual(root.cache_values, 6 * 12 + state_words)
+            case.assertEqual(root.logits().values(), cached_logits)
         reference[turn] = dict(
             unit_pair=check_unit_pair(case, fixed, fixed_gradient),
             token_menu=model.score_token_menu(PROMPT, [1, 4, 7], gold_index=2),
@@ -115,11 +129,20 @@ def check(case, *, keyed=False):
             gradients=parameters, trained_id=artifact.artifact_id, trained_payload=raw,
             trained_retention=updated, after=after, suffix=suffix,
         )
+        if probes is not None:
+            reference[turn]["cached_cue_reads"] = probes
     assert len({tuple(r["before"]) for r in reference.values()}) == len(ROTATIONS)
     return reference
 
 
 class DampedPrefixTransportTests(unittest.TestCase):
+    def test_cached_cues_do_not_use_bare_or_uniform_geometry(self):
+        base = load_base()
+        for model in (base, base.with_damped_prefix_transport(SITE)):
+            ctx = st.NativeCausalLmContext(model, PROMPT)
+            with self.assertRaises(ValueError):
+                ctx.read_keyed_prefix(SITE, [0.] * 3)
+
     def test_token_menu_scoring_needs_no_geometry_and_matches_training(self):
         base = load_base()
         model = base.with_damped_prefix_transport(SITE)

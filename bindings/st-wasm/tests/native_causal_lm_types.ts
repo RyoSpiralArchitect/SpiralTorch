@@ -25,6 +25,11 @@ export function initKeyedTransport(model: NativeCausalLm, path: string): number 
     finally { branch.free(); }
 }
 
+export function queryCachedHistory(ctx: NativeCausalLmContext, path: string, cue: Float32Array): Float32Array {
+    if (cue.length !== ctx.keyedPrefixWidth(path)) throw Error('wrong cue width');
+    return ctx.readKeyedPrefix(path, cue);
+}
+
 export function scoreChoices(model: NativeCausalLm, prompt: Uint32Array, choices: Uint32Array, gold: number): string {
     return model.scoreTokenMenuJson(prompt, choices, gold);
 }

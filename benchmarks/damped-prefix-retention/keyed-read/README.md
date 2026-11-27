@@ -97,6 +97,7 @@ python -I -B test_run.py --native   # complete harness on artificial tiny weight
 
 | Checked | Observation | Scope |
 | --- | --- | --- |
+| [Read a written prefix with a new cue](cached-cue-kernel.json) | 180 histories x 4 probes, plus 8 two-fact controls: all 2,388 f32 coordinates matched independent lag enumeration. Both opposite probes selected their corresponding value in 8/8 controls; the neutral value tied in 8/8. | Rust moment updates and read compiled to an isolated WASM kernel. Python/Wasmtime and Node agreed on 188 valid cases and 2 rejections. Not a linked Python decoder, browser package or pretrained evaluation. |
 | [Cross-client checkpoint](checkpoint-exchange-uniform.json) | Python SGD -> WASM SGD -> Python restore. Independent second update byte-identical; all 11 logits matched, including cached inference | Ordinary transport, artificial width 3, one suffix. Checkout Python facade over the preserved native binary, and preserved WASM in Node; no keyed-package or pretrained evidence. [Reproduce](../../../docs/python/keyed-prefix-transport.md#continue-a-python-update-in-wasm). |
 | [16-example synthetic control](synthetic-reference.json) | After one equal-rate update: 16 uniform ties, 16 strict keyed answers, 8/8 both-query pairs | Independent explicit-lag Python calculation; identical report on 3.9.6 and 3.12.6. The prior native wheel also produced all 16 uniform ties. Not a keyed-wheel result. |
 | [Actual Rust plane kernel](plane-check.json) | Maximum absolute forward/input-VJP/retention-VJP errors below 7e-16; constant-prefix retention derivative exactly zero | Rust 1.100 compiled the production plane and rotation math to in-memory WASM; Node executed 54 cases. The reference enumerated lags in complex arithmetic and differentiated by an imaginary perturbation of 1e-20. Not a full decoder, package or speed test. |
@@ -107,6 +108,20 @@ check used `11*2^53`; a constant read cannot train the decay. The
 implementation centers its covariance and differentiates the differences
 between incoming and prior means so this case does not spuriously move
 the retention logit.
+
+The read-only cue matrix crossed lengths 1, 2, 5, 17, 64; widths 1, 2,
+3, 7; retentions 0.1, 0.5, 0.9; and all three rotations. Flattened
+input coordinate `i` was `((19*i+3)%37-18)/8`; the four probes were
+zero, `q[j]=(j-1.5)*2.25`, `-q`, and `q` again. The oracle enumerated
+only written rows with lag `length-1-position` and rounded the result
+to f32. The decoder regression separately uses real captured site inputs
+for attention, MLP and block output, testing full prefill, suffix forks
+and both chunked constructors. Run it on a linked development build:
+
+```sh
+cargo test -p st-nn --lib query_cached_geometry_reads_the_named_site
+cargo test -p st-nn --lib one_written_prefix_answers_both_cues
+```
 
 The host Rust crate, including its test code, was type-checked. At this
 checkpoint no new package was linked and the full integration tests on

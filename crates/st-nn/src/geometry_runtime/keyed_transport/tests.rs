@@ -180,6 +180,37 @@ fn keyed_read_separates_equal_ordinary_means_and_is_causal() {
 }
 
 #[test]
+fn one_written_prefix_answers_both_cues_without_advancing() {
+    for (k, v, h) in [(0.75, 1.5, 1.25), (2., 0.75, 0.5)] {
+        for sign in [-1., 1.] {
+            for assignment in [-1., 1.] {
+                let mut state = KeyedTransportState::new(3);
+                let facts = [
+                    sign * k,
+                    2. * assignment * v,
+                    4.,
+                    -sign * k,
+                    -assignment * v,
+                    4.,
+                ];
+                state.scan(&facts, PrefixRotation::Identity, 0.5, |_, _, _| {}, false);
+                let neutral = state.read_prefix(&[0.; 3]).unwrap();
+                let positive = state.read_prefix(&[h, 0., 2.]).unwrap();
+                let negative = state.read_prefix(&[-h, 0., -2.]).unwrap();
+                assert_eq!(neutral[1], 0.);
+                assert!(
+                    positive[1] * sign * assignment > 0. && negative[1] * sign * assignment < 0.
+                );
+                assert_eq!([neutral[2], positive[2], negative[2]], [4.; 3]);
+                assert_eq!(state.read_prefix(&[0.; 3]).unwrap(), neutral);
+                assert_eq!((state.steps, state.cache_values()), (2, 34));
+            }
+        }
+    }
+    assert!(KeyedTransportState::new(3).read_prefix(&[0.; 3]).is_err());
+}
+
+#[test]
 fn keyed_cache_is_exact_bounded_and_identity_strength_skips_the_branch() {
     let x: Vec<_> = (0..N * W).map(|i| (i as f32 - 5.) / 8.).collect();
     for strength in [0., 0.5] {

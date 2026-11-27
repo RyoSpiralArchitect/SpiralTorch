@@ -43,6 +43,35 @@ file without replacing an existing one, even with concurrent writers.
 For stateless SGD or a fixed-length gradient step, the restored model can
 take the next update directly; AdamW also needs its own optimizer state.
 
+### Ask two questions of one prefix
+
+After prefilling a keyed model, you can read the stored values without
+appending a token or running the decoder again. Supply a **hidden-space
+cue**, not a token ID, text string, or vocabulary vector:
+
+```python
+ctx = NativeCausalLmContext(restored, prompt_ids)
+width = ctx.keyed_prefix_width(site)
+cue = [0.0] * width
+neutral = ctx.read_keyed_prefix(site, cue)
+cue[0] = 1.0
+positive = ctx.read_keyed_prefix(site, cue)
+cue[0] = -1.0
+negative = ctx.read_keyed_prefix(site, cue)
+```
+
+Rust uses the same method names; WASM uses `ctx.keyedPrefixWidth(site)`
+and `ctx.readKeyedPrefix(site, new Float32Array(cue))`. A zero cue
+reads the lag-weighted, rotated mean. A nonzero cue changes the match
+weights over those **same** rows. There is no self-row, extra rotation,
+time step or decay. The result is before gate, bias, strength and the
+residual; a disabled intervention can still be read. Reads cost O(width),
+do not copy or rescan the prefix, and do not change logits or branches.
+The path must have a keyed history and the cue must be finite and exactly
+the placement width. An ordinary or absent placement is an error, not a
+fallback. Learned geometry files do not contain the cache: prefill again
+after loading the model. A chosen coordinate is not intrinsically a word.
+
 ### Continue a Python update in WASM
 
 From the checkout, with the development wheel and a built WASM package,

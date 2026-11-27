@@ -1,5 +1,5 @@
 //! Thin owner transport; no key/value mutation or geometry semantics in Python.
-use super::{dimension, error, limit, tokens, PyNativeCausalLm, PyNdTensor};
+use super::{dimension, error, limit, reject_bool, tokens, PyNativeCausalLm, PyNdTensor};
 use pyo3::prelude::*;
 use st_nn::causal_lm::NativeCausalLmContext;
 
@@ -79,6 +79,32 @@ impl PyNativeCausalLmContext {
     fn logits(&self, py: Python<'_>) -> PyResult<PyNdTensor> {
         py.detach(|| self.inner.logits())
             .map(|inner| PyNdTensor { inner })
+            .map_err(error)
+    }
+    fn keyed_prefix_width(&self, path: &str) -> PyResult<usize> {
+        self.inner.keyed_prefix_width(path).map_err(error)
+    }
+    /// Read the cached pre-gate geometry with a hidden-width cue without appending a token.
+    fn read_keyed_prefix(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        cue: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<f32>> {
+        let width = self.inner.keyed_prefix_width(path).map_err(error)?;
+        if cue.len()? != width {
+            return Err(error(
+                "keyed prefix cue must have exactly the placement width",
+            ));
+        }
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(width).map_err(error)?;
+        for i in 0..width {
+            let v = cue.get_item(i)?;
+            reject_bool(&v)?;
+            raw.push(v.extract::<f32>()?);
+        }
+        py.detach(|| self.inner.read_keyed_prefix(path, &raw))
             .map_err(error)
     }
     #[getter]

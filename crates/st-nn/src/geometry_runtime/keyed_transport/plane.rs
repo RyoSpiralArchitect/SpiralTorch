@@ -99,6 +99,32 @@ impl Plane {
     }
 }
 
+/// Read at the prefix's existing time coordinate. Do not advance mass, rotate
+/// values or include the probe as another observation.
+pub(super) fn read_prefix(
+    planes: &[Plane],
+    cue: &[f32],
+    out: &mut [f32],
+) -> Result<(), &'static str> {
+    let width = out.len();
+    if width == 0 || cue.len() != width || planes.len() != width.div_ceil(2) {
+        return Err("keyed prefix cue must have exactly the placement width");
+    }
+    if !cue.iter().all(|v| v.is_finite()) {
+        return Err("non-finite keyed prefix cue");
+    }
+    for ((p, lane), dest) in planes.iter().zip(cue.chunks(2)).zip(out.chunks_mut(2)) {
+        let v = p.read(Cue::from_row(lane).key).value;
+        for (x, y) in dest.iter_mut().zip(v) {
+            *x = y as f32;
+        }
+    }
+    if !out.iter().all(|v| v.is_finite()) {
+        return Err("non-finite keyed prefix result");
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Frame {
     pub plane: Plane,
