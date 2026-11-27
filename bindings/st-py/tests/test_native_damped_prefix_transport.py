@@ -52,8 +52,10 @@ def check_unit_pair(case, model, left):
     return step
 
 
-def check(case):
+def check(case, *, keyed=False):
     base = load_base()
+    attach = base.with_keyed_damped_prefix_transport if keyed else base.with_damped_prefix_transport
+    state_words = 34 if keyed else 8
 
     def logits(model, ids=PROMPT):
         return model.forward(ids, [1, len(ids)], last_only=True).values()
@@ -61,7 +63,7 @@ def check(case):
     reference = {}
     for turn in ROTATIONS:
         options = json.dumps(dict(rotation=turn, retention=0.75, initial_gate=0.75, strength=0.75))
-        model = base.with_damped_prefix_transport(SITE, options)
+        model = attach(SITE, options)
         assert model.base_model_identity == base.base_model_identity
         origin = model.geometry_artifact_id
         retention = model.damped_prefix_transport_retention(SITE)
@@ -69,7 +71,7 @@ def check(case):
         assert abs(retention - 0.75) < 2e-8 and before != logits(base)
         grad = model.geometry_token_menu_gradients(PROMPT, [7, 8], gold_index=0, mix=1)
         parameters = grad.parameter_gradients()[SITE]
-        fixed = base.with_damped_prefix_transport(SITE, json.dumps({**json.loads(options), "learnable_retention": False}))
+        fixed = attach(SITE, json.dumps({**json.loads(options), "learnable_retention": False}))
         fixed_gradient = fixed.geometry_token_menu_gradients(PROMPT, [7, 8], gold_index=0, mix=1)
         case.assertEqual(fixed_gradient.parameter_gradients(), grad.parameter_gradients())
         fixed_step = fixed.step_adaptation_sgd(fixed_gradient, mode="geometry", learning_rate=RATE)
@@ -92,11 +94,11 @@ def check(case):
         ))
         assert restored.damped_prefix_transport_retention(SITE) == updated
         assert logits(restored) == after
-        budget = 92  # 7 tokens * (2 K/V * 2 layers * 3 channels) + 2 * (3 f64 sums + 1 f64 mass)
+        budget = 7 * 12 + state_words
         root = st.NativeCausalLmContext(restored, PROMPT, max_cache_values=budget)
         child = root.with_suffix([7])
         suffix = logits(restored, PROMPT + [7])
-        assert root.cache_values == 80 and child.cache_values == budget
+        assert root.cache_values == 6 * 12 + state_words and child.cache_values == budget
         assert root.token_ids == PROMPT and child.token_ids == PROMPT + [7]
         for expected, ctx in [(after, root), (suffix, child)]:
             actual = ctx.logits().values()
@@ -165,6 +167,9 @@ class DampedPrefixTransportTests(unittest.TestCase):
     def test_training_checkpoint_and_cache(self):
         check(self)
 
+    def test_keyed_training_checkpoint_and_cache(self):
+        check(self, keyed=True)
+
     def test_shared_options_and_admission(self):
         base = load_base()
         model = base.with_damped_prefix_transport(SITE)
@@ -181,8 +186,8 @@ class DampedPrefixTransportTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--emit-bridge" and __debug__:
-        report = check(unittest.TestCase())
+    if len(sys.argv) == 3 and sys.argv[1] in ("--emit-bridge", "--emit-keyed-bridge") and __debug__:
+        report = check(unittest.TestCase(), keyed=sys.argv[1] == "--emit-keyed-bridge")
         with Path(sys.argv[2]).open("x", encoding="utf-8") as out:
             json.dump(report, out, allow_nan=False, sort_keys=True)
     else:

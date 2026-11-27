@@ -301,25 +301,16 @@ impl NativeCausalLm {
         path: &JsString,
         options_json: Option<JsString>,
     ) -> Result<Self, JsValue> {
-        let path = bounded_json_string_from_js(
-            path,
-            Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
-            "geometry site",
-        )?;
-        let options = options_json
-            .as_ref()
-            .map(|s| {
-                bounded_json_string_from_js(
-                    s,
-                    Decoder::MAX_DAMPED_OPTIONS_BYTES as u64,
-                    "damped transport options",
-                )
-            })
-            .transpose()?;
-        self.model
-            .with_damped_prefix_transport_json(&path, options.as_deref().unwrap_or("{}").as_bytes())
-            .map(|model| Self { model })
-            .map_err(js_error)
+        self.attach_damped(path, options_json, false)
+    }
+
+    #[wasm_bindgen(js_name = withKeyedDampedPrefixTransport)]
+    pub fn with_keyed_damped_prefix_transport(
+        &self,
+        path: &JsString,
+        options_json: Option<JsString>,
+    ) -> Result<Self, JsValue> {
+        self.attach_damped(path, options_json, true)
     }
 
     #[wasm_bindgen(js_name = dampedPrefixTransportRetention)]
@@ -475,6 +466,37 @@ impl NativeCausalLm {
 }
 
 impl NativeCausalLm {
+    fn attach_damped(
+        &self,
+        path: &JsString,
+        options: Option<JsString>,
+        keyed: bool,
+    ) -> Result<Self, JsValue> {
+        let path = bounded_json_string_from_js(
+            path,
+            Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
+            "geometry site",
+        )?;
+        let options = options
+            .as_ref()
+            .map(|s| {
+                bounded_json_string_from_js(
+                    s,
+                    Decoder::MAX_DAMPED_OPTIONS_BYTES as u64,
+                    "damped transport options",
+                )
+            })
+            .transpose()?;
+        let json = options.as_deref().unwrap_or("{}").as_bytes();
+        let model = if keyed {
+            self.model
+                .with_keyed_damped_prefix_transport_json(&path, json)
+        } else {
+            self.model.with_damped_prefix_transport_json(&path, json)
+        };
+        model.map(|model| Self { model }).map_err(js_error)
+    }
+
     fn admit_chunked_plan(
         &self,
         count: usize,

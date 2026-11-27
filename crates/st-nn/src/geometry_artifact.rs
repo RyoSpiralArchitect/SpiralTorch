@@ -132,6 +132,14 @@ pub enum GeometryAdapterRecipe {
         max_values: usize,
         rotation: PrefixRotation,
     },
+    /// Read a damped prefix using a bounded query/key similarity within each rotation plane.
+    #[serde(rename = "spiraltorch.keyed_damped_prefix_transport.v1")]
+    KeyedDampedPrefixTransport {
+        features: usize,
+        strength: f64,
+        max_values: usize,
+        rotation: PrefixRotation,
+    },
     /// Gate the decoder's own projected values, leaving the ordinary MLP and attention intact.
     #[serde(rename = "spiraltorch.attention_value_gate.v1")]
     AttentionValueGate {
@@ -636,6 +644,9 @@ impl GeometryAdapterPlacement {
             | DampedPrefixTransport {
                 features, strength, ..
             }
+            | KeyedDampedPrefixTransport {
+                features, strength, ..
+            }
             | AttentionValueGate {
                 features, strength, ..
             }
@@ -697,6 +708,7 @@ impl GeometryAdapterPlacement {
             | MixedPrefixTransport { .. }
             | DifferencePrefixTransport { .. }
             | DampedPrefixTransport { .. }
+            | KeyedDampedPrefixTransport { .. }
             | AttentionValueGate { .. }
             | ChannelAffine { .. }
             | Wave { .. }
@@ -746,7 +758,7 @@ impl GeometryAdapterPlacement {
             HistoryGain { .. } | HistoryAngle { .. } => {
                 shapes.insert("log_gain", vec![]);
             }
-            DampedPrefixTransport { .. } => {
+            DampedPrefixTransport { .. } | KeyedDampedPrefixTransport { .. } => {
                 shapes.insert("retention_logit", vec![]);
             }
             _ => {}
@@ -799,12 +811,15 @@ impl GeometryAdapterPlacement {
             | MixedPrefixTransport { max_values, .. }
             | DifferencePrefixTransport { max_values, .. }
             | DampedPrefixTransport { max_values, .. }
+            | KeyedDampedPrefixTransport { max_values, .. }
             | AttentionValueGate { max_values, .. } => {
                 if !(features..=GEOMETRY_ADAPTER_MAX_VALUES).contains(max_values) {
                     return Err("prefix transport value budget out of bounds".into());
                 }
-                if matches!(self.recipe, DampedPrefixTransport { .. })
-                    && self.tensor("retention_logit")[0].abs() > MAX_ABS_RETENTION_LOGIT
+                if matches!(
+                    self.recipe,
+                    DampedPrefixTransport { .. } | KeyedDampedPrefixTransport { .. }
+                ) && self.tensor("retention_logit")[0].abs() > MAX_ABS_RETENTION_LOGIT
                 {
                     return Err("damped transport retention logit is outside [-16, 16]".into());
                 }

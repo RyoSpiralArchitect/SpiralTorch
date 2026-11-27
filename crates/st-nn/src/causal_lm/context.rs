@@ -2,7 +2,8 @@
 //! Updates are built separately and published only after successful execution.
 use super::*;
 use crate::geometry_runtime::{
-    DampedTransportState, GeometryCacheKind, GeometrySequenceDependency, TransportState,
+    DampedTransportState, GeometryCacheKind, GeometrySequenceDependency, KeyedTransportState,
+    TransportState,
 };
 use st_kernel_contracts::attention::attention_key_lag_reference;
 
@@ -28,6 +29,7 @@ pub(super) enum GeometryHistory {
     Replay(Tensor),
     Transport(TransportState),
     DampedTransport(DampedTransportState),
+    KeyedTransport(KeyedTransportState),
 }
 
 impl GeometryHistory {
@@ -36,6 +38,7 @@ impl GeometryHistory {
             Self::Replay(t) => t.data().len(),
             Self::Transport(s) => s.cache_values(),
             Self::DampedTransport(s) => s.cache_values(),
+            Self::KeyedTransport(s) => s.cache_values(),
         }
     }
 }
@@ -131,6 +134,15 @@ impl NativeCausalLm {
                 let (out, state) = runtime.extend_damped_transport(path, rows, prev, steps)?;
                 Ok((out, Some(GeometryHistory::DampedTransport(state))))
             }
+            GeometryCacheKind::KeyedTransport => {
+                let prev = match previous {
+                    None => None,
+                    Some(GeometryHistory::KeyedTransport(s)) => Some(s),
+                    _ => return Err("invalid keyed transport history".into()),
+                };
+                let (out, state) = runtime.extend_keyed_transport(path, rows, prev, steps)?;
+                Ok((out, Some(GeometryHistory::KeyedTransport(state))))
+            }
             GeometryCacheKind::Replay(_) => {
                 let input = match previous {
                     None if start == 0 => rows,
@@ -184,6 +196,7 @@ impl NativeCausalLm {
                         (2 + usize::from(difference)).checked_mul(width)
                     }
                     GeometryCacheKind::DampedTransport => DampedTransportState::cache_words(width),
+                    GeometryCacheKind::KeyedTransport => KeyedTransportState::cache_words(width),
                 };
                 n = words
                     .and_then(|v| n.checked_add(v))

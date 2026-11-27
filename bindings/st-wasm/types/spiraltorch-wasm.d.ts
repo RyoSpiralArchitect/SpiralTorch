@@ -35,6 +35,7 @@ declare module "spiraltorch-wasm" {
         frozenLoraJson(): string;
         withSingleGeometryAt(path: string): NativeCausalLm;
         withDampedPrefixTransport(path: string, optionsJson?: string | null): NativeCausalLm;
+        withKeyedDampedPrefixTransport(path: string, optionsJson?: string | null): NativeCausalLm;
         dampedPrefixTransportRetention(path: string): number;
         readonly loraArtifactId: string | undefined;
         withLoraJson(payload: string, expectedId: string): NativeCausalLm;

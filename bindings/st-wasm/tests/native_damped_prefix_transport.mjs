@@ -1,5 +1,5 @@
 // Learn, restore and extend the same artificial decoder in Node or the browser.
-export function checkDampedPrefixTransport(M, fixture, python) {
+export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
   const need = (ok, why) => { if (!ok) throw Error(why); };
   const rejected = (fn, why) => {
     try { fn()?.free?.(); } catch { return; }
@@ -7,6 +7,9 @@ export function checkDampedPrefixTransport(M, fixture, python) {
   };
   const {config} = fixture.cases.find(c => c.name === 'ordinary/plain');
   const base = M.NativeCausalLm.fromGpt2(config, Uint8Array.from(atob(fixture.weights), c => c.charCodeAt(0)));
+  const attach = (m, path, options) => keyed
+    ? m.withKeyedDampedPrefixTransport(path, options) : m.withDampedPrefixTransport(path, options);
+  const stateWords = keyed ? 34 : 8;
   const site = 'transformer.h.1.mlp';
   const prompt = [3, 1, 9, 5, 2, 10];
   const suffix = [...prompt, 7];
@@ -22,14 +25,14 @@ export function checkDampedPrefixTransport(M, fixture, python) {
   };
   const exact = (a, b) => a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
   try {
-    const defaults = base.withDampedPrefixTransport(site);
+    const defaults = attach(base, site);
     try {
       need(Math.abs(defaults.dampedPrefixTransportRetention(site) - 0.9) < 2e-8, 'wrong retention default');
-      rejected(() => defaults.withDampedPrefixTransport(site), 'duplicate transport admission');
+      rejected(() => attach(defaults, site), 'duplicate transport admission');
     } finally { defaults.free(); }
     rejected(() => base.dampedPrefixTransportRetention(site), 'unattached transport retention');
     for (const options of ['{"retention":1}', '{"unknown":1}', ' '.repeat(4097)]) {
-      rejected(() => base.withDampedPrefixTransport(site, options), 'bad transport options admitted');
+      rejected(() => attach(base, site, options), 'bad transport options admitted');
     }
     const bare = score(base);
     const menu = JSON.parse(base.scoreTokenMenuJson(Uint32Array.from(prompt), Uint32Array.of(1, 4, 7), 2));
@@ -45,11 +48,11 @@ export function checkDampedPrefixTransport(M, fixture, python) {
       const owned = [], keep = h => (owned.push(h), h);
       try {
         const options = JSON.stringify({rotation, retention: 0.75, initial_gate: 0.75, strength: 0.75});
-        const model = keep(base.withDampedPrefixTransport(site, options));
+        const model = keep(attach(base, site, options));
         const origin = keep(model.geometryArtifact());
         const retention = model.dampedPrefixTransportRetention(site);
         const before = score(model);
-        const fixed = keep(base.withDampedPrefixTransport(site, JSON.stringify({...JSON.parse(options), learnable_retention: false})));
+        const fixed = keep(attach(base, site, JSON.stringify({...JSON.parse(options), learnable_retention: false})));
         need(exact(before, score(fixed)), 'freezing changed initial logits');
         need(Math.abs(retention - 0.75) < 2e-8 && !exact(before, bare), 'transport has no initial effect');
         beforeRows.push(before.join(','));
@@ -83,9 +86,9 @@ export function checkDampedPrefixTransport(M, fixture, python) {
         const restored = keep(base.withGeometry(pin));
         need(restored.dampedPrefixTransportRetention(site) === updated && exact(score(restored), after), 'lossy transport restore');
         const full = score(restored, suffix);
-        const root = keep(restored.prefill(Uint32Array.from(prompt), 92));
+        const root = keep(restored.prefill(Uint32Array.from(prompt), 7 * 12 + stateWords));
         const child = keep(root.withSuffix(Uint32Array.of(7)));
-        need(root.cacheValues === 80 && child.cacheValues === 92 && root.tokenCount === 6, 'wrong damped cache payload');
+        need(root.cacheValues === 6 * 12 + stateWords && child.cacheValues === 7 * 12 + stateWords && root.tokenCount === 6, 'wrong damped cache payload');
         maxCache = Math.max(maxCache, near(child.nextLogits(), full), near(root.nextLogits(), after));
         rejected(() => child.withSuffix(Uint32Array.of(7)), 'over-budget transport suffix admitted');
         if (python) {

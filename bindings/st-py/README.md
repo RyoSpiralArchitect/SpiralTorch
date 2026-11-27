@@ -94,6 +94,8 @@ To learn how quickly past features fade, see the development build's
 [damped prefix transport example](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-wasm/tests/native_causal_lm.md#learnable-damped-prefix-transport).
 Python and WASM use the same Rust operation. Set `"learnable_retention": false`
 to hold only the decay rate fixed while the channel gate and bias keep learning.
+The source build also supports a [query-conditioned history read](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/keyed-prefix-transport.md)
+with the same trainable weights and a larger, bounded streaming cache.
 The [GPT-2 comparison](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/benchmarks/damped-prefix-retention/RESULTS.md)
 shows what changed in the loss and what did not change in the answers.
 Use `model.score_token_menu(prompt_ids, sorted_ids, gold_index=i)` to

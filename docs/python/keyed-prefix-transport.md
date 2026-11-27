@@ -1,0 +1,69 @@
+# Read history with the current query
+
+The ordinary damped transport weights earlier hidden rows by age. The
+keyed version lets the current hidden row change **which earlier values
+are read**. It does not need the question text, answer, label, or a
+future token. A pair of hidden channels is a geometric plane, not a
+known entity or decoded word. This is a source-build native CPU/WASM
+feature, not a change to an existing published wheel or to GPT-2 attention.
+
+```python
+import json
+from spiraltorch import NativeCausalLmContext
+
+# base is an already loaded NativeCausalLm. The base and its weights remain unchanged.
+site = "transformer.h.1.mlp"  # use a placement present in your decoder
+opts = json.dumps({"retention": 0.75, "rotation": "quarter_turn",
+                   "initial_gate": 0.0, "learnable_retention": False})
+shared = base.with_damped_prefix_transport(site, opts)
+keyed = base.with_keyed_damped_prefix_transport(site, opts)
+grad = keyed.geometry_token_menu_gradients(prompt_ids, sorted_choices, gold_index=gold, mix=1.)
+trained = keyed.step_adaptation_sgd(grad, mode="geometry", learning_rate=1/32)
+ctx = NativeCausalLmContext(trained, prompt_ids)
+next_logits = ctx.logits().values()
+```
+
+Rust takes the same `DampedPrefixTransportConfig` with
+`with_keyed_damped_prefix_transport`; WASM uses
+`withKeyedDampedPrefixTransport(path, optionsJson?)`. The two recipes
+start with equal trainable capacity: gate and bias per feature, plus a
+scalar retention logit if trainable. A zero initial gate and bias make
+the initial decoder outputs identical. They have different artifact
+identities: do not reuse gradients, optimizer slots, or cache state
+between them. Both use the existing artifact save/restore and
+`damped_prefix_transport_retention` APIs.
+
+For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query
+be `q=k(x_t)`. A row at lag `l` has weight
+`r^l * (1 + 0.75 * dot(q, k(x_{t-l})))`. Normalize by the sum of these
+weights and read the rotated value `R^l x_{t-l}`; the gate scales this
+read, not the query or the residual connection. Keys do not rotate with
+lag. An odd final channel uses a one-dimensional chart and no rotation.
+Scores before damping lie in [0.25, 1.75]. This is a positive linear
+kernel on disk coordinates, **not** a softmax or a claim about geodesic distance.
+
+The computation is causal and linear in sequence length. Streaming
+retains the sum of rotated values, the sum of keys, their cross moments,
+and a mass, rather than old tokens or a quadratic matrix. Per placement,
+it uses `2*(8*ceil(width/2)+1)` f32-sized cache words, compared with
+`2*(width+1)` for the ordinary damped read. This is equal parameter
+count, **not** equal compute or cache cost. Training differentiates
+the query, key, value, normalization and retention paths. Documents in
+a batch never share history.
+
+## Try a controlled learning example
+
+Run `python -I -B bindings/st-py/examples/native_keyed_prefix_recall.py`
+from the checkout with the development wheel installed. Use
+`--reference-only` for an independent standard-library calculation that
+enumerates every earlier row; it does **not** run the Rust extension.
+
+In this deliberately constructed example, two opposite facts cancel in
+the ordinary value channel at retention 0.5. The keyed read can retrieve
+a signed value from the same history. Both arms start tied, have four
+trainable scalars, and get a single full-batch SGD step on 16 sequences.
+The 16 test sequences use different amplitudes. The report separates
+strict answers from ties and counts pairs in which **both** queries
+are correct. This tests representational capability, not natural-language
+quality. The [preceding frozen-model study](../../benchmarks/damped-prefix-retention/objective/cue-directions/RESULTS.md)
+explains why a matched real-language comparison is worth doing.

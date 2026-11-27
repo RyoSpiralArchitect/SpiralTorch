@@ -64,6 +64,7 @@ try {
   report.chunked_prefill = checkChunkedPrefill(M, models);
   report.prefix_transport = checkPrefixTransport(M, models, await (await fetch('./native_prefix_transport_fixture.json')).json());
   report.damped_prefix_transport = checkDampedPrefixTransport(M, models);
+  report.keyed_damped_prefix_transport = checkDampedPrefixTransport(M, models, undefined, true);
   let portable, owners, ray;
   const ownersRef=await (await fetch('./native_line_owners_bridge.json')).json();
   report.line_anchor_kl=checkLineAnchorKl(M,models,ownersRef);

@@ -25,6 +25,8 @@ report.chunked_prefill = checkChunkedPrefill(M, models);
 report.prefix_transport = checkPrefixTransport(M, models, JSON.parse(readFileSync(new URL('./native_prefix_transport_fixture.json', import.meta.url))));
 report.damped_prefix_transport = checkDampedPrefixTransport(M, models, process.env.ST_DAMPED_TRANSPORT_BRIDGE
   ? JSON.parse(readFileSync(process.env.ST_DAMPED_TRANSPORT_BRIDGE)) : undefined);
+report.keyed_damped_prefix_transport = checkDampedPrefixTransport(M, models, process.env.ST_KEYED_DAMPED_TRANSPORT_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_KEYED_DAMPED_TRANSPORT_BRIDGE)) : undefined, true);
 const owners = JSON.parse(readFileSync(new URL('./native_line_owners_bridge.json',import.meta.url)));
 report.line_envelope=checkLineEnvelope(M,models,owners,process.env.ST_SYNTHETIC_ENVELOPE_CUTS
   ? JSON.parse(readFileSync(process.env.ST_SYNTHETIC_ENVELOPE_CUTS)) : undefined);

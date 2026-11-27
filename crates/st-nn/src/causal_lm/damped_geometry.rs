@@ -16,6 +16,24 @@ impl NativeCausalLm {
         path: &str,
         config: DampedPrefixTransportConfig,
     ) -> CausalLmResult<Self> {
+        self.attach_damped_transport(path, config, false)
+    }
+
+    /// Use the current row as a key-matching query without adding learned parameters.
+    pub fn with_keyed_damped_prefix_transport(
+        &self,
+        path: &str,
+        config: DampedPrefixTransportConfig,
+    ) -> CausalLmResult<Self> {
+        self.attach_damped_transport(path, config, true)
+    }
+
+    fn attach_damped_transport(
+        &self,
+        path: &str,
+        config: DampedPrefixTransportConfig,
+        keyed: bool,
+    ) -> CausalLmResult<Self> {
         if !self.supports_geometry_site(path) {
             return Err("unsupported native geometry placement".into());
         }
@@ -47,11 +65,20 @@ impl NativeCausalLm {
         };
         record.placements.push(GeometryAdapterPlacement {
             path: path.into(),
-            recipe: GeometryAdapterRecipe::DampedPrefixTransport {
-                features,
-                strength: config.strength,
-                max_values: config.max_values,
-                rotation: config.rotation,
+            recipe: if keyed {
+                GeometryAdapterRecipe::KeyedDampedPrefixTransport {
+                    features,
+                    strength: config.strength,
+                    max_values: config.max_values,
+                    rotation: config.rotation,
+                }
+            } else {
+                GeometryAdapterRecipe::DampedPrefixTransport {
+                    features,
+                    strength: config.strength,
+                    max_values: config.max_values,
+                    rotation: config.rotation,
+                }
             },
             training: true,
             tensors: vec![
@@ -79,10 +106,27 @@ impl NativeCausalLm {
         path: &str,
         options: &[u8],
     ) -> CausalLmResult<Self> {
+        self.attach_damped_transport_json(path, options, false)
+    }
+
+    pub fn with_keyed_damped_prefix_transport_json(
+        &self,
+        path: &str,
+        options: &[u8],
+    ) -> CausalLmResult<Self> {
+        self.attach_damped_transport_json(path, options, true)
+    }
+
+    fn attach_damped_transport_json(
+        &self,
+        path: &str,
+        options: &[u8],
+        keyed: bool,
+    ) -> CausalLmResult<Self> {
         if options.len() > Self::MAX_DAMPED_OPTIONS_BYTES {
             return Err("damped transport options exceed byte budget".into());
         }
-        self.with_damped_prefix_transport(path, serde_json::from_slice(options)?)
+        self.attach_damped_transport(path, serde_json::from_slice(options)?, keyed)
     }
 
     /// Effective retention after deserializing or updating the learned f32 logit.
@@ -94,6 +138,7 @@ impl NativeCausalLm {
                 matches!(
                     p.recipe,
                     GeometryAdapterRecipe::DampedPrefixTransport { .. }
+                        | GeometryAdapterRecipe::KeyedDampedPrefixTransport { .. }
                 )
             })
             .ok_or("no damped prefix transport at this site")?;

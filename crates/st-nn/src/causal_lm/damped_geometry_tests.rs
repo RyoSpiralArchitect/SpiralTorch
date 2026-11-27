@@ -2,6 +2,72 @@ use super::*;
 use crate::geometry_artifact::{DampedPrefixTransportConfig, PrefixRotation};
 
 #[test]
+fn keyed_transport_has_distinct_ownership_and_matched_trainable_capacity() {
+    let base = load();
+    let site = "transformer.h.1.mlp";
+    let opt = br#"{"retention":0.75,"initial_gate":0.75,"learnable_retention":false}"#;
+    let std = base.with_damped_prefix_transport_json(site, opt).unwrap();
+    let keyed = base
+        .with_keyed_damped_prefix_transport_json(site, opt)
+        .unwrap();
+    let (a, b) = (
+        std.geometry_artifact().unwrap(),
+        keyed.geometry_artifact().unwrap(),
+    );
+    assert_eq!(a.trainable_values(), b.trainable_values());
+    assert_eq!(a.trainable_values(), 2 * 4);
+    assert_ne!(a.artifact_id(), b.artifact_id());
+    assert_ne!(a.layout_id().unwrap(), b.layout_id().unwrap());
+    assert!(keyed.with_damped_prefix_transport_json(site, opt).is_err());
+    assert!(base
+        .with_keyed_damped_prefix_transport_json(site, br#"{"unknown":0}"#)
+        .is_err());
+    let ids = [2, 4, 6, 7, 3, 1];
+    let g = keyed.geometry_loss_gradients(&ids, [1, ids.len()]).unwrap();
+    assert!(std.step_geometry_sgd(&g, 0.125).is_err());
+    let end = keyed.step_geometry_sgd(&g, 0.125).unwrap();
+    assert_ne!(end.geometry_artifact_id(), keyed.geometry_artifact_id());
+    assert_eq!(
+        end.damped_prefix_transport_retention(site).unwrap(),
+        keyed.damped_prefix_transport_retention(site).unwrap()
+    );
+    let saved = end.geometry_artifact().unwrap();
+    let restored = base
+        .with_geometry(
+            GeometryAdapterArtifact::from_json(
+                saved.to_json().as_bytes(),
+                saved.artifact_id(),
+                base.base_model_identity(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let full = end.logits(&ids, [1, ids.len()], true).unwrap();
+    assert_eq!(restored.logits(&ids, [1, ids.len()], true).unwrap(), full);
+    assert_ne!(
+        std.logits(&ids, [1, ids.len()], true).unwrap(),
+        keyed.logits(&ids, [1, ids.len()], true).unwrap()
+    );
+    let budget = 2 * 2 * ids.len() * 4 + 34;
+    assert_eq!(end.context_cache_values(ids.len(), budget).unwrap(), budget);
+    assert!(end.context_cache_values(ids.len(), budget - 1).is_err());
+    let limits = CausalLmChunkedPrefillLimits {
+        max_chunk_steps: 2,
+        max_total_attention_pairs: 128,
+        max_total_geometry_work: 0,
+    };
+    let ctx = NativeCausalLmContext::new_chunked_prefill_last_output(
+        restored,
+        ids.to_vec(),
+        budget,
+        limits,
+    )
+    .unwrap();
+    assert_eq!(ctx.cache_values(), budget);
+    close(ctx.logit_values(), full.data());
+}
+
+#[test]
 fn damped_transport_learns_and_restores_through_causal_decoder() {
     let base = load();
     let first = "transformer.h.0.attn";

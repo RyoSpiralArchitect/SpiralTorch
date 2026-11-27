@@ -71,6 +71,11 @@ It does not replay older geometry rows; ordinary attention K/V still grows
 with the prefix. Prior fixed-transport attribution APIs do not apply to
 the damped recipe.
 
+To read the same history with content-dependent weights, use
+`withKeyedDampedPrefixTransport(path, optionsJson?)`. The
+[keyed read guide](../../../docs/python/keyed-prefix-transport.md)
+describes the shared Rust/Python/WASM contract, learning example and cache cost.
+
 To compare the three rotations after a synthetic update against an
 installed CPU wheel, using the built WASM package in this directory:
 

@@ -19,6 +19,12 @@ export function initDampedTransport(model: NativeCausalLm, path: string): number
     finally { damped.free(); }
 }
 
+export function initKeyedTransport(model: NativeCausalLm, path: string): number {
+    const branch = model.withKeyedDampedPrefixTransport(path, '{"learnable_retention":false}');
+    try { return branch.dampedPrefixTransportRetention(path); }
+    finally { branch.free(); }
+}
+
 export function scoreChoices(model: NativeCausalLm, prompt: Uint32Array, choices: Uint32Array, gold: number): string {
     return model.scoreTokenMenuJson(prompt, choices, gold);
 }

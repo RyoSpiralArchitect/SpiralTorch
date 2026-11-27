@@ -295,6 +295,33 @@ impl PyNativeCausalLmLoraGradients {
     }
 }
 
+impl PyNativeCausalLm {
+    fn attach_damped(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        options: Option<&Bound<'_, PyString>>,
+        keyed: bool,
+    ) -> PyResult<Self> {
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let options = options
+            .map(|s| session_input::text_bytes(s, NativeCausalLm::MAX_DAMPED_OPTIONS_BYTES))
+            .transpose()?;
+        let json = options.as_ref().map_or(b"{}".as_slice(), |s| s.as_bytes());
+        py.detach(|| {
+            if keyed {
+                self.inner
+                    .with_keyed_damped_prefix_transport_json(path, json)
+            } else {
+                self.inner.with_damped_prefix_transport_json(path, json)
+            }
+        })
+        .map(|inner| Self { inner })
+        .map_err(error)
+    }
+}
+
 #[pymethods]
 impl PyNativeCausalLm {
     /// Train a fixed-left rank-one update in a native attention projection.
@@ -1641,15 +1668,18 @@ impl PyNativeCausalLm {
         path: &Bound<'_, PyString>,
         options_json: Option<&Bound<'_, PyString>>,
     ) -> PyResult<Self> {
-        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
-        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
-        let options = options_json
-            .map(|s| session_input::text_bytes(s, NativeCausalLm::MAX_DAMPED_OPTIONS_BYTES))
-            .transpose()?;
-        let json = options.as_ref().map_or(b"{}".as_slice(), |s| s.as_bytes());
-        py.detach(|| self.inner.with_damped_prefix_transport_json(path, json))
-            .map(|inner| Self { inner })
-            .map_err(error)
+        self.attach_damped(py, path, options_json, false)
+    }
+
+    /// Weight transported history by the current hidden row's disk similarity to earlier rows.
+    #[pyo3(signature = (path, options_json=None))]
+    fn with_keyed_damped_prefix_transport(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        options_json: Option<&Bound<'_, PyString>>,
+    ) -> PyResult<Self> {
+        self.attach_damped(py, path, options_json, true)
     }
 
     fn damped_prefix_transport_retention(&self, path: &Bound<'_, PyString>) -> PyResult<f64> {
