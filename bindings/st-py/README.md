@@ -90,6 +90,12 @@ executor, and this CPU path is separate from resident WGPU byte-LM training.
 For a development build with prefix transport on the final MLP, see the
 [position-to-token margin probe](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/examples/native_prefix_margin_signal.md).
 It reads the actual gate input and vocabulary gradient without updating either.
+To learn how quickly past features fade, see the development build's
+[damped prefix transport example](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-wasm/tests/native_causal_lm.md#learnable-damped-prefix-transport).
+Python and WASM use the same Rust operation. Set `"learnable_retention": false`
+to hold only the decay rate fixed while the channel gate and bias keep learning.
+The [GPT-2 comparison](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/benchmarks/damped-prefix-retention/RESULTS.md)
+shows what changed in the loss and what did not change in the answers.
 For a fixed choice such as two verb forms, the development API can update
 geometry while protecting their combined probability. See [declared-set training](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/examples/declared_set_geometry.md).
 For the source-only native decoder, see how to [freeze one LoRA and train

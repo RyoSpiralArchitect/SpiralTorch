@@ -40,6 +40,11 @@ def check(case):
         assert abs(retention - 0.75) < 2e-8 and before != logits(base)
         grad = model.geometry_token_menu_gradients(PROMPT, [7, 8], gold_index=0, mix=1)
         parameters = grad.parameter_gradients()[SITE]
+        fixed = base.with_damped_prefix_transport(SITE, json.dumps({**json.loads(options), "learnable_retention": False}))
+        fixed_gradient = fixed.geometry_token_menu_gradients(PROMPT, [7, 8], gold_index=0, mix=1)
+        case.assertEqual(fixed_gradient.parameter_gradients(), grad.parameter_gradients())
+        fixed_step = fixed.step_adaptation_sgd(fixed_gradient, mode="geometry", learning_rate=RATE)
+        case.assertEqual(fixed_step.damped_prefix_transport_retention(SITE), retention)
         assert set(parameters) == {"gate", "bias", "retention_logit"}
         scalar, = parameters["retention_logit"]
         assert math.isfinite(grad.loss) and abs(scalar) > 1e-7
@@ -72,6 +77,8 @@ def check(case):
             child.with_suffix([7])
         reference[turn] = dict(
             origin_id=origin, initial_retention=retention, before=before, loss=grad.loss,
+            fixed=dict(origin_id=fixed.geometry_artifact_id, trained_id=fixed_step.geometry_artifact_id,
+                       after=logits(fixed_step)),
             gradients=parameters, trained_id=artifact.artifact_id, trained_payload=raw,
             trained_retention=updated, after=after, suffix=suffix,
         )

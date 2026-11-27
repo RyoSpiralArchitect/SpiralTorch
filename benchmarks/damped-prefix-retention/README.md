@@ -6,6 +6,8 @@ Both arms train the gate and bias on the final GPT-2 small MLP. Base
 weights do not change. The scalar has a factual gradient in both arms,
 but only the learned arm gets an AdamW slot for it.
 
+[First real-model result and score-only verification](RESULTS.md)
+
 ## Registered protocol
 
 - Use the pinned GPT-2 small checkpoint and tokenizer in `pilot.py`.

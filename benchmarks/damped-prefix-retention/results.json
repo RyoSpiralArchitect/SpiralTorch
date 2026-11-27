@@ -1,0 +1,180 @@
+{
+  "registered": {
+    "schema": "spiraltorch.damped_retention_pilot_result.v1",
+    "plan_sha256": "cc58c0204459fdaa9b717ae2e1cba84c4e9a18af43789bc3696a07e2c9ba8b33",
+    "journal_sha256": "04c114595e3475e597130b2aeb7cc9231ef7f8a3f87bcfc11c68cc2a57142ea8",
+    "runner_sha256": "a824df7e15e162d73cb56d97b75eed614911708aec2f6aee1399e914c1c564f9",
+    "extension_sha256": "6fc45e63651386a3ffdaf87955c51886199728484b048024d601e7d663495807",
+    "base_model_identity": "sha256:0c552e7a3d7fae610edd7a22831f91e0fa718b212d38d15a07ff875e3979fb3c",
+    "counts": {
+      "score": 128,
+      "update": 144
+    },
+    "endpoints": {
+      "bare": {
+        "nll": 3.2668762314349626,
+        "margin": 0.0014595985412597656,
+        "correct": 8,
+        "ties": 0,
+        "n": 16
+      },
+      "initial": {
+        "nll": 3.275508558188627,
+        "margin": 0.0013480186462402344,
+        "correct": 8,
+        "ties": 0,
+        "n": 16
+      },
+      "13/fixed": {
+        "nll": 3.250770141637865,
+        "margin": 0.0013880729675292969,
+        "correct": 8,
+        "ties": 0,
+        "n": 16,
+        "retention": 0.7500000037188914
+      },
+      "13/learned": {
+        "nll": 3.2505683931428875,
+        "margin": 0.0013794898986816406,
+        "correct": 8,
+        "ties": 0,
+        "n": 16,
+        "retention": 0.7584443978456167
+      },
+      "29/fixed": {
+        "nll": 3.2497121941608267,
+        "margin": 0.0013751983642578125,
+        "correct": 8,
+        "ties": 0,
+        "n": 16,
+        "retention": 0.7500000037188914
+      },
+      "29/learned": {
+        "nll": 3.2494103886062455,
+        "margin": 0.0014052391052246094,
+        "correct": 8,
+        "ties": 0,
+        "n": 16,
+        "retention": 0.7613081877181568
+      },
+      "61/fixed": {
+        "nll": 3.2530796381960134,
+        "margin": 0.0013866424560546875,
+        "correct": 8,
+        "ties": 0,
+        "n": 16,
+        "retention": 0.7500000037188914
+      },
+      "61/learned": {
+        "nll": 3.2528563988419097,
+        "margin": 0.0013756752014160156,
+        "correct": 8,
+        "ties": 0,
+        "n": 16,
+        "retention": 0.7583829349942446
+      }
+    },
+    "learned_minus_fixed": [
+      {
+        "order": 13,
+        "delta_nll": -0.00020174849497787972,
+        "earlier_delta_nll": -0.00020500260432995687,
+        "later_delta_nll": -0.00019849438562580257
+      },
+      {
+        "order": 29,
+        "delta_nll": -0.000301805554581272,
+        "earlier_delta_nll": -0.0003368537124222304,
+        "later_delta_nll": -0.0002667573967403136
+      },
+      {
+        "order": 61,
+        "delta_nll": -0.00022323935410364926,
+        "earlier_delta_nll": -0.00021820036296255063,
+        "later_delta_nll": -0.00022827834524474788
+      }
+    ],
+    "mean_delta_nll": -0.00024226446788760034,
+    "decision": "mixed_or_subthreshold"
+  },
+  "post_hoc": {
+    "endpoints": {
+      "bare": {
+        "color_set_nll": 2.5270463238752474,
+        "within_pair_nll": 0.7398299075597156,
+        "switches_when_query_changes": 0,
+        "tied_cue_pairs": 0,
+        "cue_pairs": 8
+      },
+      "initial": {
+        "color_set_nll": 2.536430349043042,
+        "within_pair_nll": 0.7390782091455853,
+        "switches_when_query_changes": 0,
+        "tied_cue_pairs": 0,
+        "cue_pairs": 8
+      },
+      "13/fixed": {
+        "color_set_nll": 2.5115476151259744,
+        "within_pair_nll": 0.7392225265118911,
+        "switches_when_query_changes": 0,
+        "tied_cue_pairs": 0,
+        "cue_pairs": 8
+      },
+      "13/learned": {
+        "color_set_nll": 2.5113169215180013,
+        "within_pair_nll": 0.7392514716248861,
+        "switches_when_query_changes": 0,
+        "tied_cue_pairs": 0,
+        "cue_pairs": 8
+      },
+      "29/fixed": {
+        "color_set_nll": 2.5106561446872573,
+        "within_pair_nll": 0.7390560494735694,
+        "switches_when_query_changes": 0,
+        "tied_cue_pairs": 0,
+        "cue_pairs": 8
+      },
+      "29/learned": {
+        "color_set_nll": 2.5103297708186862,
+        "within_pair_nll": 0.7390806177875594,
+        "switches_when_query_changes": 0,
+        "tied_cue_pairs": 0,
+        "cue_pairs": 8
+      },
+      "61/fixed": {
+        "color_set_nll": 2.5154809952790598,
+        "within_pair_nll": 0.7375986429169539,
+        "switches_when_query_changes": 0,
+        "tied_cue_pairs": 0,
+        "cue_pairs": 8
+      },
+      "61/learned": {
+        "color_set_nll": 2.5152269627366413,
+        "within_pair_nll": 0.7376294361052685,
+        "switches_when_query_changes": 0,
+        "tied_cue_pairs": 0,
+        "cue_pairs": 8
+      }
+    },
+    "paired": [
+      {
+        "order": 13,
+        "delta_color_set_nll": -0.0002306936079730093,
+        "delta_within_pair_nll": 2.8945112995004685e-05,
+        "choice_changes_vs_fixed": 0
+      },
+      {
+        "order": 29,
+        "delta_color_set_nll": -0.00032637386857103934,
+        "delta_within_pair_nll": 2.4568313990003254e-05,
+        "choice_changes_vs_fixed": 0
+      },
+      {
+        "order": 61,
+        "delta_color_set_nll": -0.00025403254241851414,
+        "delta_within_pair_nll": 3.0793188314670594e-05,
+        "choice_changes_vs_fixed": 0
+      }
+    ]
+  }
+}

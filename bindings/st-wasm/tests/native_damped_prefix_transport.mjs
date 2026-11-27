@@ -11,7 +11,7 @@ export function checkDampedPrefixTransport(M, fixture, python) {
   const prompt = [3, 1, 9, 5, 2, 10];
   const suffix = [...prompt, 7];
   const score = (m, ids = prompt) => m.nextLogits(JSON.stringify(ids));
-  let cases = 0, maxCache = 0, maxPython = 0, exactTrainedIds = 0;
+  let cases = 0, maxCache = 0, maxPython = 0, exactTrainedIds = 0, fixedReferences = 0, exactFixedIds = 0;
   const near = (a, b) => {
     need(a.length === b.length && a.length > 0, 'damped transport parity shape');
     const d = Math.max(...Array.from(a, (x, i) => Math.abs(x - b[i])));
@@ -71,6 +71,13 @@ export function checkDampedPrefixTransport(M, fixture, python) {
         rejected(() => child.withSuffix(Uint32Array.of(7)), 'over-budget transport suffix admitted');
         if (python) {
           const r = python[rotation];
+          if (r.fixed) {
+            const fixedOrigin = keep(fixed.geometryArtifact()), fixedPost = keep(fixedNext.geometryArtifact());
+            need(fixedOrigin.artifactId === r.fixed.origin_id, 'different fixed initializer');
+            maxPython = Math.max(maxPython, near(score(fixedNext), r.fixed.after));
+            if (fixedPost.artifactId === r.fixed.trained_id) exactFixedIds++;
+            fixedReferences++;
+          }
           need(origin.artifactId === r.origin_id && retention === r.initial_retention, 'different Python initializer');
           if (r.trained_id === post.artifactId) exactTrainedIds++;
           const nativePin = keep(M.GeometryAdapterArtifact.fromJson(r.trained_payload, r.trained_id, base.baseModelIdentity));
@@ -89,5 +96,6 @@ export function checkDampedPrefixTransport(M, fixture, python) {
     need(new Set(beforeRows).size === rotations.length, 'rotation choices collapsed');
   } finally { base.free(); }
   return {trained_cases: cases, max_abs_cached: maxCache, python_bridge: !!python,
-    ...(python ? {max_abs_python: maxPython, exact_trained_ids: exactTrainedIds} : {})};
+    ...(python ? {max_abs_python: maxPython, exact_trained_ids: exactTrainedIds,
+      fixed_reference_cases: fixedReferences, exact_fixed_ids: exactFixedIds} : {})};
 }

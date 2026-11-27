@@ -1,11 +1,37 @@
 import copy
+import json
+import math
+from pathlib import Path
 import re
 import unittest
 
 import pilot as p
+from readback import decompose, from_scores
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_saved_scores_refuse_a_changed_primary_or_lane_claim(self):
+        here = Path(__file__).parent
+        rows = [json.loads(line) for line in (here / "scores.jsonl").read_bytes().splitlines()]
+        actual = json.loads((here / "results.json").read_bytes())
+        reg = actual["registered"]
+        self.assertEqual(len(from_scores(reg, rows)["paired"]), 3)
+        for key, value in (("mean_delta_nll", 1.), ("decision", "lower_in_all_orders")):
+            with self.assertRaisesRegex(ValueError, "wrong primary result"):
+                from_scores({**reg, key: value}, rows)
+        changed = copy.deepcopy(reg)
+        changed["learned_minus_fixed"][0]["earlier_delta_nll"] += 0.01
+        with self.assertRaisesRegex(ValueError, "wrong cue distance"):
+            from_scores(changed, rows)
+
+    def test_readback_splits_candidate_mass_from_choice(self):
+        mass, within = decompose(-math.log(0.18), math.log(0.18 / 0.42))
+        self.assertAlmostEqual(mass, -math.log(0.60))
+        self.assertAlmostEqual(within, -math.log(0.30))
+        self.assertEqual(decompose(1001., -1000.), (1., 1000.))
+        with self.assertRaisesRegex(ValueError, "invalid implied"):
+            decompose(0., 0.)
+
     @staticmethod
     def symbolic_rows():
         vocab = {}
