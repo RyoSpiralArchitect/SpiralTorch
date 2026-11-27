@@ -172,6 +172,7 @@ pub use st_tensor::classification::{
     MAX_RIVAL_CLASSES,
 };
 use st_tensor::classification::{RivalCoverageGuard, RivalCoverageReference};
+pub use token_menu::CausalLmTokenMenuScore;
 pub use training::{
     CausalLmObservedCheckpointFiles, CausalLmTrainingConfig, CausalLmTrainingResume,
     CausalLmTrainingStep, NativeCausalLmTrainer,

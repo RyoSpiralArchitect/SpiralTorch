@@ -30,6 +30,12 @@ export function checkDampedPrefixTransport(M, fixture, python) {
       rejected(() => base.withDampedPrefixTransport(site, options), 'bad transport options admitted');
     }
     const bare = score(base);
+    const menu = JSON.parse(base.scoreTokenMenuJson(Uint32Array.from(prompt), Uint32Array.of(1, 4, 7), 2));
+    const picked = [bare[1], bare[4], bare[7]];
+    need(exact(menu.choice_logits, picked) && menu.gold_id === 7, 'wrong subset readout');
+    const logZ = xs => { const m = Math.max(...xs); return m + Math.log(Array.from(xs, x => Math.exp(x - m)).reduce((a,b) => a+b, 0)); };
+    near([menu.full_nll, menu.within_nll, menu.coverage_nll], [logZ(bare)-bare[7], logZ(picked)-bare[7], logZ(bare)-logZ(picked)]);
+    rejected(() => base.scoreTokenMenuJson(Uint32Array.from(prompt), Uint32Array.of(7, 1), 0), 'unsorted menu admitted');
     const rotations = ['identity', 'quarter_turn', 'inverse_quarter_turn'];
     const beforeRows = [];
     if (python) need(Object.keys(python).length === rotations.length, 'incomplete Python controls');

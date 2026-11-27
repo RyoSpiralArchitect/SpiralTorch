@@ -496,6 +496,29 @@ impl PyNativeCausalLm {
         .map_err(error)
     }
 
+    /// Factor a single gold NLL into menu choice and coverage, with no gradient or vocabulary export.
+    #[pyo3(signature=(prompt_ids, choices, *, gold_index))]
+    fn score_token_menu(
+        &self,
+        py: Python<'_>,
+        prompt_ids: &Bound<'_, PyAny>,
+        choices: &Bound<'_, PyAny>,
+        gold_index: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let gold = dimension(gold_index)?;
+        let k = choices.len()?;
+        let n = self
+            .inner
+            .token_menu_score_input_count(prompt_ids.len()?, k, gold)
+            .map_err(error)?;
+        let choices = tokens(choices, k)?;
+        let prompt = tokens(prompt_ids, n)?;
+        let report = py
+            .detach(|| self.inner.score_token_menu(&prompt, &choices, gold))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
     /// Supervise one next-token decision. No prompt or stop token contributes a loss.
     #[pyo3(signature=(prompt_ids, choices, *, gold_index, mix))]
     fn geometry_token_menu_gradients(

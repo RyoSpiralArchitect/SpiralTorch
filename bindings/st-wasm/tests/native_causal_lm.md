@@ -53,6 +53,11 @@ AdamW updates it, and it has no optimizer slot. The flag is saved with
 the tensor and does not change any initial weight. Omit unused settings. A zero gate
 starts without a history contribution; retention starts receiving a
 gradient only when a gate contributes at a position with history.
+For single-token decisions, score the same candidates used for training
+with `scoreTokenMenuJson(prompt, choices, goldIndex)` (Python:
+`score_token_menu(prompt, choices, gold_index=i)`). This returns the
+within-menu and coverage NLLs from one forward, even without an adapter.
+See the [matched objective example](../../../benchmarks/damped-prefix-retention/objective/README.md).
 The logit chart is finite and bounded to [-16, 16]; invalid initial values
 or updates are refused, not clipped. An initializer does not replace an
 existing placement or turn on training for a frozen artifact.

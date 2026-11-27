@@ -87,6 +87,25 @@ def check(case):
 
 
 class DampedPrefixTransportTests(unittest.TestCase):
+    def test_token_menu_scoring_needs_no_geometry_and_matches_training(self):
+        base = load_base()
+        model = base.with_damped_prefix_transport(SITE)
+        choices = [1, 4, 7]
+        for m in (base, model):
+            r = m.score_token_menu(PROMPT, choices, gold_index=2)
+            row = m.forward(PROMPT, [1, len(PROMPT)], last_only=True).values()
+            self.assertEqual(r["choice_logits"], [row[i] for i in choices])
+            self.assertEqual(r["menu_winner_id"], max(choices, key=row.__getitem__))
+            self.assertEqual(r["greedy_id"], max(range(len(row)), key=row.__getitem__))
+            self.assertAlmostEqual(r["full_nll"], m.next_token_score(PROMPT, 7)["nll"], places=12)
+            self.assertAlmostEqual(r["full_nll"], r["within_nll"] + r["coverage_nll"], places=12)
+        for mix, key in [(0., "full_nll"), (1., "within_nll")]:
+            g = model.geometry_token_menu_gradients(PROMPT, choices, gold_index=2, mix=mix)
+            self.assertAlmostEqual(g.loss, r[key], places=6)
+        for ids, gold in [([7, 4], 0), ([1, 1], 1), ([1, 4], 2), ([1, 4], True)]:
+            with self.assertRaises((TypeError, ValueError)):
+                base.score_token_menu(PROMPT, ids, gold_index=gold)
+
     def test_fixed_retention_has_no_adamw_slot_and_resumes_frozen(self):
         base = load_base()
         fixed = base.with_damped_prefix_transport(SITE, '{"learnable_retention":false}')

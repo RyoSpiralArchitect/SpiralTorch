@@ -64,6 +64,27 @@ impl CausalLmLineGradients {
 
 #[wasm_bindgen]
 impl NativeCausalLm {
+    /// One forward-only next-token choice; no geometry or full vocabulary transfer required.
+    #[wasm_bindgen(js_name = scoreTokenMenuJson)]
+    pub fn score_token_menu_json(
+        &self,
+        prompt: &Uint32Array,
+        choices: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] gold_index: &JsValue,
+    ) -> Result<String, JsValue> {
+        let gold = js_u32(gold_index, "gold index")? as usize;
+        let n = id_count(prompt, WINDOW_IDS)?;
+        let k = id_count(choices, MAX_LINE_MENU_CANDIDATES)?;
+        self.model
+            .token_menu_score_input_count(n, k, gold)
+            .map_err(js_error)?;
+        let report = self
+            .model
+            .score_token_menu(&admitted_ids(prompt, n)?, &admitted_ids(choices, k)?, gold)
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
+
     /// Geometry VJP for one next-token choice, with no terminator target.
     #[wasm_bindgen(js_name = geometryTokenMenuGradients)]
     pub fn geometry_token_menu_gradients(
