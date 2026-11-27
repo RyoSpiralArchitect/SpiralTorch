@@ -116,7 +116,8 @@ pub use output_margin::{
     CausalLmOutputMarginRule, MAX_OUTPUT_CONTRAST_ROWS,
 };
 pub use paired_geometry::{
-    CausalLmPairDisplacement, CausalLmPairWeighting, CausalLmPairedGeometryStep,
+    CausalLmGeometryUnitPair, CausalLmGeometryUnitPairStep, CausalLmPairDisplacement,
+    CausalLmPairWeighting, CausalLmPairedGeometryStep, CausalLmUnitPairBlock,
 };
 pub use paired_token_gap::{
     CausalLmPairedGapObjective, CausalLmPairedGapReport, CausalLmWeakestLaneReport,

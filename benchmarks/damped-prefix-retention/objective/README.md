@@ -2,6 +2,8 @@
 
 [First GPT-2 small run, including both failed gates and a weight-only readback](RESULTS.md)
 
+[Compare and train two equal-length geometry directions at the same origin](cue-directions/README.md).
+
 A frozen GPT-2 small gets the same fixed-retention quarter-turn adapter on
 its last MLP in both arms. Only its 768 gates and 768 biases learn. The
 single supervised token is the answer: `mix=0` learns full-vocabulary CE,

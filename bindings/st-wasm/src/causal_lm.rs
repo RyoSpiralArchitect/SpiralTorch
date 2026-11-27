@@ -92,7 +92,7 @@ fn chunked_limits(value: &JsValue) -> Result<CausalLmChunkedPrefillLimits, JsVal
 
 #[path = "causal_lm_lines.rs"]
 mod lines;
-pub use lines::{CausalLmLineGradients, CausalLmLineRayStep};
+pub use lines::{CausalLmLineGradients, CausalLmLineRayStep, CausalLmUnitPairStep};
 #[path = "causal_lm_line_session.rs"]
 mod line_session;
 pub use line_session::{CausalLmLineCheckpoint, NativeCausalLmLineTrainingSession};

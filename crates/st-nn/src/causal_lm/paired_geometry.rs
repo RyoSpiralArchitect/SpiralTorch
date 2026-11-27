@@ -4,6 +4,9 @@ use super::*;
 use crate::geometry_artifact::{GeometryAdapterTensorRole, GeometryDeltaMatch};
 use std::collections::BTreeMap;
 
+mod unit;
+pub use unit::{CausalLmGeometryUnitPair, CausalLmGeometryUnitPairStep, CausalLmUnitPairBlock};
+
 type Gradients = BTreeMap<String, BTreeMap<String, Vec<f32>>>;
 const RELATIVE_SLOPE_TOLERANCE: f64 = 1e-12;
 

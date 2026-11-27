@@ -5,6 +5,56 @@ use crate::causal_lm::CausalLmPairWeighting::{CommonDescent, Equal};
 const SITE: &str = "transformer.h.1.attn";
 
 #[test]
+fn unit_pair_preserves_cancellation_without_training_frozen_coordinates() {
+    let m = model();
+    let a = gradient(&m, [4., 0., 0., 0.], 1e20);
+    let b = gradient(&m, [0., 2., 0., 0.], -1e20);
+    let opposite = gradient(&m, [-2., 0., 0., 0.], 1e20);
+    let report = m.geometry_unit_pair_alignment(&a, &b).unwrap();
+    assert_eq!(report.gradient_l2, [4., 2.]);
+    assert_eq!(report.total.cosine, Some(0.));
+    assert_eq!(report.total.unit_l2, [1., 1.]);
+    assert_eq!(report.parameters[SITE].len(), 1);
+    assert_eq!(report.parameters[SITE]["gate"].elements, 4);
+    assert_eq!(report.total.mean_unit_l2, 0.5_f64.sqrt());
+    let (end, step) = m.step_geometry_unit_pair(&a, &b, 0.5).unwrap();
+    let known = gradient(&m, [0.5, 0.5, 0., 0.], -1e30);
+    let expected = m
+        .step_adaptation_sgd(&known, CausalLmAdaptationMode::Geometry, 0.5)
+        .unwrap();
+    assert_eq!(end.geometry_artifact_id(), expected.geometry_artifact_id());
+    assert_eq!(end.lora_artifact_id(), m.lora_artifact_id());
+    assert_eq!(step.realized_l2, step.ideal_l2);
+    assert_eq!(step.result_id, end.geometry_artifact_id().unwrap());
+    let (swap, _) = m.step_geometry_unit_pair(&b, &a, 0.5).unwrap();
+    assert_eq!(end.geometry_artifact_id(), swap.geometry_artifact_id());
+    let (same, no_op) = m.step_geometry_unit_pair(&a, &opposite, 0.5).unwrap();
+    assert_eq!(same.geometry_artifact_id(), m.geometry_artifact_id());
+    assert_eq!((no_op.ideal_l2, no_op.realized_l2), (0., 0.));
+    // Normalizing these two vectors independently in f64 leaves a spurious ~1e-16.
+    let equal = gradient(&m, [1., 1., 1., 0.], 100.);
+    let triple = gradient(&m, [-3., -3., -3., 0.], 200.);
+    let (unchanged, exact) = m.step_geometry_unit_pair(&equal, &triple, 0.5).unwrap();
+    assert_eq!(exact.ideal_l2, 0.);
+    assert_eq!(unchanged.geometry_artifact_id(), m.geometry_artifact_id());
+    let (same, _) = m.step_geometry_unit_pair(&a, &b, 0.).unwrap();
+    assert_eq!(same.geometry_artifact_id(), m.geometry_artifact_id());
+    let near = gradient(&m, [-4., 1e-8, 0., 0.], 0.);
+    let residual = m.geometry_unit_pair_alignment(&a, &near).unwrap();
+    assert_eq!(residual.total.cosine, Some(-1.));
+    assert!((residual.total.mean_unit_l2 - 1.25e-9).abs() < 1e-16);
+    let zero = gradient(&m, [0.; 4], 1e20);
+    let joint = m.adaptation_loss_gradients(&[1, 2, 3], [1, 3]).unwrap();
+    for bad in [&zero, &joint] {
+        assert!(m.geometry_unit_pair_alignment(&a, bad).is_err());
+        assert!(m.step_geometry_unit_pair(&a, bad, 0.5).is_err());
+    }
+    assert!(end.geometry_unit_pair_alignment(&a, &b).is_err());
+    assert!(m.step_geometry_unit_pair(&a, &a, 1e-30).is_err());
+    assert!(m.step_geometry_unit_pair(&a, &a, f64::NAN).is_err());
+}
+
+#[test]
 fn common_geometry_updates_group_means_with_unequal_members_and_actual_dots() {
     let m = model();
     let a = gradient(&m, [3., 4., 0., 0.], 1e20);

@@ -54,6 +54,8 @@ declare module "spiraltorch-wasm" {
         geometryTokenMenuGradients(prompt: Uint32Array, choices: Uint32Array, goldIndex: number, mix: number): CausalLmLineGradients;
         /** One last-position readout; choices are sorted unique vocabulary IDs. No geometry required. */
         scoreTokenMenuJson(prompt: Uint32Array, choices: Uint32Array, goldIndex: number): string;
+        geometryUnitPairAlignmentJson(left: CausalLmLineGradients, right: CausalLmLineGradients): string;
+        stepGeometryUnitPair(left: CausalLmLineGradients, right: CausalLmLineGradients, memberL2: number): CausalLmUnitPairStep;
         lineAdaptationGradients(prompt: Uint32Array, content: Uint32Array, lengths: Uint32Array, stopId: number, objective: string, mode: "lora" | "geometry" | "joint", maxTileValues?: number): CausalLmLineGradients;
         stepLineGradientAtDistance(gradients: CausalLmLineGradients, targetL2: number): CausalLmLineRayStep;
         stepLineAdaptationSgd(gradients: CausalLmLineGradients, learningRate: number): NativeCausalLm;
@@ -110,6 +112,13 @@ declare module "spiraltorch-wasm" {
         private constructor();
         reportJson(): string;
         /** Consumes the step; the original model and sealed gradient remain usable. */
+        intoModel(): NativeCausalLm;
+        free(): void;
+    }
+    export class CausalLmUnitPairStep {
+        private constructor();
+        reportJson(): string;
+        /** Consumes only the step; the origin and both gradients remain usable. */
         intoModel(): NativeCausalLm;
         free(): void;
     }

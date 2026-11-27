@@ -1,4 +1,12 @@
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
+import type {CausalLmLineGradients} from 'spiraltorch-wasm';
+
+export function pairStep(model: NativeCausalLm, left: CausalLmLineGradients, right: CausalLmLineGradients) {
+    const alignment: string = model.geometryUnitPairAlignmentJson(left, right);
+    const step = model.stepGeometryUnitPair(left, right, 1/32);
+    const receipt: string = step.reportJson();
+    return {alignment, receipt, next: step.intoModel()};
+}
 
 export function usesPortableHostMath(model: NativeCausalLm): boolean {
     return model.hostAttentionExp === 'portable_libm_exp_f64.v1'

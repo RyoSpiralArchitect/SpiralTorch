@@ -3,6 +3,7 @@ import base64
 import json
 import math
 from pathlib import Path
+import struct
 import sys
 import unittest
 
@@ -21,6 +22,34 @@ def load_base():
     case = next(case for case in fixture["cases"] if case["name"] == "ordinary/plain")
     archive = st.SafeTensorArchive.from_bytes(base64.b64decode(fixture["weights"]))
     return st.NativeCausalLm.from_gpt2(case["config"], archive)
+
+
+def check_unit_pair(case, model, left):
+    right = model.geometry_token_menu_gradients([6, 3, 4], [1, 4], gold_index=1, mix=1)
+    report = model.geometry_unit_pair_alignment(left, right)
+    case.assertEqual(set(report["parameters"][SITE]), {"gate", "bias"})
+    names = ("gate", "bias")
+    raw = [g.parameter_gradients()[SITE] for g in (left, right)]
+    norms = [math.sqrt(math.fsum(x*x for k in names for x in side[k])) for side in raw]
+    dirs = {k: [(a/norms[0] + b/norms[1])/2 for a,b in zip(raw[0][k], raw[1][k])] for k in names}
+    size = math.sqrt(math.fsum(x*x for d in dirs.values() for x in d))
+    case.assertAlmostEqual(size, report["total"]["mean_unit_l2"], places=12)
+    end, step = model.step_geometry_unit_pair(left, right, member_l2=RATE)
+    case.assertEqual(step["alignment"], report)
+    case.assertAlmostEqual(step["ideal_l2"], RATE*size, places=12)
+    f32 = lambda x: struct.unpack("<f", struct.pack("<f", x))[0]
+    def tensors(m):
+        return {t["name"]: list(map(f32,t["values"])) for t in json.loads(m.geometry_artifact().to_json())["placements"][0]["tensors"]}
+    before, after = tensors(model), tensors(end)
+    for k in names:
+        case.assertEqual(after[k], [f32(x-RATE*d) for x,d in zip(before[k], dirs[k])])
+    case.assertEqual(before["retention_logit"], after["retention_logit"])
+    case.assertEqual(step["result_id"], end.geometry_artifact_id)
+    with case.assertRaises(ValueError):
+        end.geometry_unit_pair_alignment(left, right)
+    with case.assertRaises((TypeError, ValueError)):
+        model.step_geometry_unit_pair(left, right, member_l2=True)
+    return step
 
 
 def check(case):
@@ -76,6 +105,7 @@ def check(case):
         with case.assertRaises(ValueError):
             child.with_suffix([7])
         reference[turn] = dict(
+            unit_pair=check_unit_pair(case, fixed, fixed_gradient),
             token_menu=model.score_token_menu(PROMPT, [1, 4, 7], gold_index=2),
             origin_id=origin, initial_retention=retention, before=before, loss=grad.loss,
             fixed=dict(origin_id=fixed.geometry_artifact_id, trained_id=fixed_step.geometry_artifact_id,

@@ -1218,6 +1218,45 @@ impl PyNativeCausalLm {
         .map_err(error)
     }
 
+    /// Same-origin equal-length directions on trainable geometry only. No model work.
+    fn geometry_unit_pair_alignment(
+        &self,
+        py: Python<'_>,
+        left: &PyNativeCausalLmAdaptationGradients,
+        right: &PyNativeCausalLmAdaptationGradients,
+    ) -> PyResult<Py<PyAny>> {
+        let r = py
+            .detach(|| {
+                self.inner
+                    .geometry_unit_pair_alignment(&left.inner, &right.inner)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+
+    /// Average the two unit-gradient steps without amplifying the part left after cancellation.
+    #[pyo3(signature=(left, right, *, member_l2))]
+    fn step_geometry_unit_pair(
+        &self,
+        py: Python<'_>,
+        left: &PyNativeCausalLmAdaptationGradients,
+        right: &PyNativeCausalLmAdaptationGradients,
+        member_l2: &Bound<'_, PyAny>,
+    ) -> PyResult<(Self, Py<PyAny>)> {
+        reject_bool(member_l2)?;
+        let distance = member_l2.extract::<f64>()?;
+        let (inner, r) = py
+            .detach(|| {
+                self.inner
+                    .step_geometry_unit_pair(&left.inner, &right.inner, distance)
+            })
+            .map_err(error)?;
+        Ok((
+            Self { inner },
+            crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)?,
+        ))
+    }
+
     /// Advance only geometry using a sealed gradient and a previously measured step length.
     fn step_geometry_sgd_at_distance(
         &self,

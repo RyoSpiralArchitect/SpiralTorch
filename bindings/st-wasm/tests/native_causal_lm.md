@@ -58,6 +58,8 @@ with `scoreTokenMenuJson(prompt, choices, goldIndex)` (Python:
 `score_token_menu(prompt, choices, gold_index=i)`). This returns the
 within-menu and coverage NLLs from one forward, even without an adapter.
 See the [matched objective example](../../../benchmarks/damped-prefix-retention/objective/README.md).
+Use the same two sealed gradients to [measure cancellation or apply their
+unamplified mean step](../../../benchmarks/damped-prefix-retention/objective/cue-directions/README.md).
 The logit chart is finite and bounded to [-16, 16]; invalid initial values
 or updates are refused, not clipped. An initializer does not replace an
 existing placement or turn on training for a frozen artifact.

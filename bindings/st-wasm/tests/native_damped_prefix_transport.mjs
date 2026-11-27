@@ -13,6 +13,7 @@ export function checkDampedPrefixTransport(M, fixture, python) {
   const score = (m, ids = prompt) => m.nextLogits(JSON.stringify(ids));
   let cases = 0, maxCache = 0, maxPython = 0, exactTrainedIds = 0, fixedReferences = 0, exactFixedIds = 0;
   let menuReferences = 0, maxMenuError = 0;
+  let pairReferences = 0, exactPairIds = 0;
   const near = (a, b) => {
     need(a.length === b.length && a.length > 0, 'damped transport parity shape');
     const d = Math.max(...Array.from(a, (x, i) => Math.abs(x - b[i])));
@@ -57,6 +58,17 @@ export function checkDampedPrefixTransport(M, fixture, python) {
         need(g.retention_logit.length === 1 && Math.abs(g.retention_logit[0]) > 1e-7, 'no retention gradient');
         const learned = keep(model.stepLineGeometrySgd(grad, 1 / 32));
         const frozenGrad = keep(fixed.geometryTokenMenuGradients(Uint32Array.from(prompt), Uint32Array.of(7, 8), 0, 1));
+        const second = keep(fixed.geometryTokenMenuGradients(Uint32Array.of(6, 3, 4), Uint32Array.of(1, 4), 1, 1));
+        const pair = JSON.parse(fixed.geometryUnitPairAlignmentJson(frozenGrad, second));
+        need(Object.keys(pair.parameters[site]).sort().join() === 'bias,gate', 'frozen scalar participated in unit pair');
+        const step = fixed.stepGeometryUnitPair(frozenGrad, second, 1/32);
+        let motion, paired;
+        try { motion = JSON.parse(step.reportJson()); paired = keep(step.intoModel()); }
+        catch (e) { step.free(); throw e; }
+        const pairedId = keep(paired.geometryArtifact()).artifactId;
+        need(pairedId === motion.result_id && motion.ideal_l2 === pair.total.mean_unit_l2/32, 'wrong unit step');
+        rejected(() => paired.geometryUnitPairAlignmentJson(frozenGrad, second), 'stale pair admitted');
+        rejected(() => fixed.stepGeometryUnitPair(frozenGrad, second, true), 'boolean member length admitted');
         need(frozenGrad.parameterGradientsJson() === grad.parameterGradientsJson(), 'freezing changed the factual gradient');
         const fixedNext = keep(fixed.stepLineGeometrySgd(frozenGrad, 1 / 32));
         need(fixedNext.dampedPrefixTransportRetention(site) === retention && !exact(score(fixedNext), before), 'wrong fixed update');
@@ -78,6 +90,15 @@ export function checkDampedPrefixTransport(M, fixture, python) {
         rejected(() => child.withSuffix(Uint32Array.of(7)), 'over-budget transport suffix admitted');
         if (python) {
           const r = python[rotation];
+          if (r.unit_pair) {
+            near([motion.ideal_l2, motion.realized_l2], [r.unit_pair.ideal_l2, r.unit_pair.realized_l2]);
+            for (const k of ['gate','bias']) {
+              const a = pair.parameters[site][k], b = r.unit_pair.alignment.parameters[site][k];
+              near([a.cosine, a.mean_unit_l2, ...a.unit_l2], [b.cosine, b.mean_unit_l2, ...b.unit_l2]);
+            }
+            pairReferences++;
+            if (pairedId === r.unit_pair.result_id) exactPairIds++;
+          }
           if (r.token_menu) {
             const m = JSON.parse(model.scoreTokenMenuJson(Uint32Array.from(prompt), Uint32Array.of(1, 4, 7), 2));
             for (const k of ['gold_id', 'menu_winner_id', 'greedy_id', 'target_tokens', 'contrasted_tokens']) {
@@ -115,5 +136,6 @@ export function checkDampedPrefixTransport(M, fixture, python) {
   return {trained_cases: cases, max_abs_cached: maxCache, python_bridge: !!python,
     ...(python ? {max_abs_python: maxPython, exact_trained_ids: exactTrainedIds,
       fixed_reference_cases: fixedReferences, exact_fixed_ids: exactFixedIds,
-      menu_reference_cases: menuReferences, max_abs_menu: maxMenuError} : {})};
+      menu_reference_cases: menuReferences, max_abs_menu: maxMenuError,
+      unit_pair_references: pairReferences, exact_unit_pair_ids: exactPairIds} : {})};
 }
