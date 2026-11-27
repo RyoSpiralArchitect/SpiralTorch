@@ -1,0 +1,11 @@
+{
+  "execution": "rust_plane_wasm_in_memory_not_bindings",
+  "source_sha256": "c793e009c6988a5edcd5b79c4c278947dbb980c8e9b52768b39aecf31fe1760e",
+  "wasm_sha256": "7369a037ff7be4a2173f751d41658b7680c712dc58f14a80e9e0f65941d22272",
+  "wasm_bytes": 3041,
+  "kernel_cases": 54,
+  "constant_row_retention_gradient": 0.0,
+  "max_forward_error": 4.440892098500626e-16,
+  "max_input_vjp_error": 4.440892098500626e-16,
+  "max_retention_vjp_error": 6.661338147750939e-16
+}

@@ -43,7 +43,7 @@ Scores before damping lie in [0.25, 1.75]. This is a positive linear
 kernel on disk coordinates, **not** a softmax or a claim about geodesic distance.
 
 The computation is causal and linear in sequence length. Streaming
-retains the sum of rotated values, the sum of keys, their cross moments,
+retains the mean rotated value, the mean key, their centered covariance,
 and a mass, rather than old tokens or a quadratic matrix. Per placement,
 it uses `2*(8*ceil(width/2)+1)` f32-sized cache words, compared with
 `2*(width+1)` for the ordinary damped read. This is equal parameter

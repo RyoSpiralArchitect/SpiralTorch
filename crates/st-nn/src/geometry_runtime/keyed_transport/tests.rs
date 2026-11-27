@@ -134,6 +134,33 @@ fn keyed_read_and_all_derivatives_match_quadratic_oracle() {
 }
 
 #[test]
+fn identical_transported_values_cannot_train_retention_at_any_scale() {
+    let huge = 11. * (1u64 << 53) as f32;
+    for turn in [
+        PrefixRotation::Identity,
+        PrefixRotation::QuarterTurn,
+        PrefixRotation::InverseQuarterTurn,
+    ] {
+        let mut row = [huge as f64, -13. * (1u64 << 51) as f64, huge as f64];
+        let mut x = Vec::new();
+        for _ in 0..N {
+            x.extend(row.iter().map(|v| *v as f32));
+            turn.apply(&mut row);
+        }
+        for logit in [-16., 0., 16.] {
+            let batch = runtime(turn, logit, 0.5, true)
+                .forward_sequence("site", &x, [1, N])
+                .unwrap();
+            for t in 0..N {
+                let mut d = vec![0.; N * W];
+                d[t * W..(t + 1) * W].copy_from_slice(&[1., -0.75, 1.]);
+                assert_eq!(batch.vjp_parameters(&d).unwrap()["retention_logit"], [0.]);
+            }
+        }
+    }
+}
+
+#[test]
 fn keyed_read_separates_equal_ordinary_means_and_is_causal() {
     let facts = [2., 0., 0., -1., 0., 0., 1., 0., 0.];
     let null = [0., 0., 0., 0., 0., 0., 1., 0., 0.];

@@ -62,13 +62,14 @@ impl KeyedTransportState {
         read: bool,
     ) {
         for (t, row) in input.chunks_exact(self.width).enumerate() {
-            self.mass = r * self.mass + 1.;
+            let (mass, weights) = plane::fractions(self.mass, r);
+            self.mass = mass;
             self.steps += 1;
             for (j, (p, x)) in self.planes.iter_mut().zip(row.chunks(2)).enumerate() {
                 let cue = Cue::from_row(x);
-                p.advance(&cue, plane_turn(turn, x.len()), r);
+                p.advance(&cue, plane_turn(turn, x.len()), weights);
                 if read {
-                    let (y, _) = p.read(cue.key, self.mass);
+                    let y = p.read(cue.key).value;
                     for (i, &v) in y[..x.len()].iter().enumerate() {
                         emit(t, 2 * j + i, v as f32);
                     }
@@ -191,12 +192,12 @@ impl KeyedTransportBatch {
                     for t in (begin..end).rev() {
                         let pair = &frames[t - begin..t - begin + 2];
                         let cue = cue_at(t);
-                        let read = pair[1].plane.read(cue.key, pair[1].mass);
+                        let read = pair[1].plane.read(cue.key);
                         let mut d = [0.; 2];
                         for i in 0..n {
                             let g = f64::from(dy.data()[at(t) + i]);
                             if params {
-                                dg[start + i] += g * f64::from(read.0[i] as f32);
+                                dg[start + i] += g * f64::from(read.value[i] as f32);
                                 db[start + i] += g;
                             }
                             d[i] = g * f64::from(self.gate[start + i]);

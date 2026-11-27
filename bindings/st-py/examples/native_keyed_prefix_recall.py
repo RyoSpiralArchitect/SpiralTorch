@@ -8,6 +8,12 @@ TRAIN = [(1., 1., 1.), (1.5, 0.5, 2.)]
 TEST = [(0.75, 1.5, 1.25), (2., 0.75, 0.5)]
 
 
+def aligned(left, right):
+    if len(left) != len(right):
+        raise ValueError("unaligned rows")
+    return zip(left, right)
+
+
 def cases(levels):
     return [([(s*k, 2*a*v), (-s*k, -a*v), (q*h, 0.)], a*s*q)
             for k,v,h in levels for s,a,q in product((-1,1), repeat=3)]
@@ -24,10 +30,10 @@ def feature(doc, keyed):
 
 
 def metrics(values, rows):
-    margins = [y*target for y,(_,target) in zip(values,rows,strict=True)]
+    margins = [y*target for y,(_,target) in aligned(values,rows)]
     return dict(strict_correct=sum(m>0 for m in margins), ties=margins.count(0.),
                 both_queries=sum(min(margins[i:i+2])>0 for i in range(0,len(margins),2)),
-                mse=math.fsum((y-g)**2 for y,(_,g) in zip(values,rows,strict=True))/len(rows))
+                mse=math.fsum((y-g)**2 for y,(_,g) in aligned(values,rows))/len(rows))
 
 
 def reference(keyed, train, test):
@@ -56,7 +62,7 @@ def native(keyed, train, test):
     if any(v != 0. for v in initial):
         raise ValueError("the arms must start with identical tied readouts")
     upstream = [0.]*len(batch.output)
-    upstream[5::6] = [2*(v-g)/len(train) for v,(_,g) in zip(initial,train,strict=True)]
+    upstream[5::6] = [2*(v-g)/len(train) for v,(_,g) in aligned(initial,train)]
     origin = runtime.artifact().artifact_id
     runtime.step_sgd(batch,upstream,1.)
     artifact = runtime.artifact()
@@ -77,7 +83,7 @@ def compare(reference_only=False):
         expected,r=reference(keyed,train,test)
         if not reference_only:
             actual,measured=native(keyed,train,test)
-            error=max(abs(a-b) for a,b in zip(actual,expected,strict=True))
+            error=max(abs(a-b) for a,b in aligned(actual,expected))
             if error>1e-6 or abs(measured["gate"]-r["gate"])>1e-6 or measured["bias"]!=r["bias"]:
                 raise ValueError(f"{label}: native step differs from explicit lag sum")
             r=dict(**measured,max_abs_oracle=error)
