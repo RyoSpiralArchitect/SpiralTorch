@@ -31,6 +31,8 @@ while holding both facts fixed changed the winning color in **0/8**
 pairs. That is a ranking result, not evidence that the logits were
 insensitive to the query. A candidate next control is to hold the
 recurrence fixed and train the within-pair objective on fresh examples.
+That [separate registered experiment](objective/RESULTS.md) uses new prompts
+and identical parameter travel for both objectives.
 
 ## Evidence
 

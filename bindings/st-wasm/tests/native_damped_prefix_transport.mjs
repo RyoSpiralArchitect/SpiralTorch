@@ -12,6 +12,7 @@ export function checkDampedPrefixTransport(M, fixture, python) {
   const suffix = [...prompt, 7];
   const score = (m, ids = prompt) => m.nextLogits(JSON.stringify(ids));
   let cases = 0, maxCache = 0, maxPython = 0, exactTrainedIds = 0, fixedReferences = 0, exactFixedIds = 0;
+  let menuReferences = 0, maxMenuError = 0;
   const near = (a, b) => {
     need(a.length === b.length && a.length > 0, 'damped transport parity shape');
     const d = Math.max(...Array.from(a, (x, i) => Math.abs(x - b[i])));
@@ -77,6 +78,16 @@ export function checkDampedPrefixTransport(M, fixture, python) {
         rejected(() => child.withSuffix(Uint32Array.of(7)), 'over-budget transport suffix admitted');
         if (python) {
           const r = python[rotation];
+          if (r.token_menu) {
+            const m = JSON.parse(model.scoreTokenMenuJson(Uint32Array.from(prompt), Uint32Array.of(1, 4, 7), 2));
+            for (const k of ['gold_id', 'menu_winner_id', 'greedy_id', 'target_tokens', 'contrasted_tokens']) {
+              need(m[k] === r.token_menu[k], 'Python and WASM menus disagree: ' + k);
+            }
+            const keys = ['gold_minus_best_rival', 'within_nll', 'coverage_nll', 'full_nll'];
+            maxMenuError = Math.max(maxMenuError, near(m.choice_logits, r.token_menu.choice_logits),
+              near(keys.map(k => m[k]), keys.map(k => r.token_menu[k])));
+            menuReferences++;
+          }
           if (r.fixed) {
             const fixedOrigin = keep(fixed.geometryArtifact()), fixedPost = keep(fixedNext.geometryArtifact());
             need(fixedOrigin.artifactId === r.fixed.origin_id, 'different fixed initializer');
@@ -103,5 +114,6 @@ export function checkDampedPrefixTransport(M, fixture, python) {
   } finally { base.free(); }
   return {trained_cases: cases, max_abs_cached: maxCache, python_bridge: !!python,
     ...(python ? {max_abs_python: maxPython, exact_trained_ids: exactTrainedIds,
-      fixed_reference_cases: fixedReferences, exact_fixed_ids: exactFixedIds} : {})};
+      fixed_reference_cases: fixedReferences, exact_fixed_ids: exactFixedIds,
+      menu_reference_cases: menuReferences, max_abs_menu: maxMenuError} : {})};
 }

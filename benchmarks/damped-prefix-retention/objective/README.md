@@ -1,5 +1,7 @@
 # Can training the choice itself improve cue binding?
 
+[First GPT-2 small run, including both failed gates and a weight-only readback](RESULTS.md)
+
 A frozen GPT-2 small gets the same fixed-retention quarter-turn adapter on
 its last MLP in both arms. Only its 768 gates and 768 biases learn. The
 single supervised token is the answer: `mix=0` learns full-vocabulary CE,
@@ -62,6 +64,12 @@ python -I -S -B study.py audit "$NEW_OUT/events.jsonl" --artifacts "$NEW_OUT"
 ```
 
 The external runner should stop if either budget is exceeded. A journal
-entry precedes every model call; audit checks order, owner, fixed retention,
-step lengths, target identities, conditional/full losses and the endpoint
-adapter bytes when supplied. Auditing needs neither the model nor the wheel.
+entry precedes each scheduled score or update. Audit checks order, owner,
+fixed retention, step lengths and the held-out target IDs. It recomputes
+conditional NLL from the two saved logits and checks that native-reported
+coverage and conditional NLL add up to the native-reported full NLL. The
+other vocabulary logits are not logged. On training rows the key selects
+the input menu in the pinned runner; the gradient report exposes the
+objective and target/rival *counts*, not an independent copy of their IDs.
+With the retained adapter files, audit also checks their byte hashes.
+Auditing needs neither the model nor the wheel.

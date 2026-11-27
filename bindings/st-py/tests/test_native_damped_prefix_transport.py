@@ -76,6 +76,7 @@ def check(case):
         with case.assertRaises(ValueError):
             child.with_suffix([7])
         reference[turn] = dict(
+            token_menu=model.score_token_menu(PROMPT, [1, 4, 7], gold_index=2),
             origin_id=origin, initial_retention=retention, before=before, loss=grad.loss,
             fixed=dict(origin_id=fixed.geometry_artifact_id, trained_id=fixed_step.geometry_artifact_id,
                        after=logits(fixed_step)),

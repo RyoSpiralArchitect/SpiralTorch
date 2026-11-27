@@ -96,6 +96,10 @@ Python and WASM use the same Rust operation. Set `"learnable_retention": false`
 to hold only the decay rate fixed while the channel gate and bias keep learning.
 The [GPT-2 comparison](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/benchmarks/damped-prefix-retention/RESULTS.md)
 shows what changed in the loss and what did not change in the answers.
+Use `model.score_token_menu(prompt_ids, sorted_ids, gold_index=i)` to
+measure whether the model favors the right candidate or just the set
+as a whole, without copying the full vocabulary. See the
+[fixed-distance learning example](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/benchmarks/damped-prefix-retention/objective/README.md).
 For a fixed choice such as two verb forms, the development API can update
 geometry while protecting their combined probability. See [declared-set training](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/examples/declared_set_geometry.md).
 For the source-only native decoder, see how to [freeze one LoRA and train

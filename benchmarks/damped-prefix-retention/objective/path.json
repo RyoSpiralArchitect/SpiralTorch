@@ -1,0 +1,55 @@
+{
+  "schema": "spiraltorch.damped_menu_displacement.v1",
+  "journal": "fc588fbd979fd6eeb1acaf1d2bd3038475709041c53762f9979fa260227d0e6c",
+  "model_calls": 0,
+  "owners": {
+    "13/full": {
+      "checkpoint": "sha256:797d2c74e5579c9a88071e56db24487f010efc47f3c34bea50fe2b715de4cc1d",
+      "path_l2": 0.09374999401812525,
+      "endpoint_l2": 0.0604809776617246,
+      "endpoint_over_path": 0.6451304695553521,
+      "gate": 0.033096975552042565,
+      "bias": 0.050621525739802886
+    },
+    "13/within": {
+      "checkpoint": "sha256:58a354cc86ac6fc157fed26bea18ebbe157475a8b5a5482cf6d570099a46a442",
+      "path_l2": 0.09374999652519726,
+      "endpoint_l2": 0.00012474070784278214,
+      "endpoint_over_path": 0.0013305675996399156,
+      "gate": 0.00012150688149818963,
+      "bias": 2.8219176843119147e-05
+    },
+    "29/full": {
+      "checkpoint": "sha256:7f47d874339daf019a07872ae84df9e84cef47eb19d89d8c7a959750915dd60a",
+      "path_l2": 0.0937499939370673,
+      "endpoint_l2": 0.06048143930758507,
+      "endpoint_over_path": 0.6451353943359739,
+      "gate": 0.033097042038834505,
+      "bias": 0.05062203382912147
+    },
+    "29/within": {
+      "checkpoint": "sha256:af5191049141f8daf6ca197ca03d589cd5387f4395a5b2c6cb62ac2f736aaa3d",
+      "path_l2": 0.09375000108446531,
+      "endpoint_l2": 0.00012468011455535796,
+      "endpoint_over_path": 0.0013299212065397818,
+      "gate": 0.00012144430466214394,
+      "bias": 2.822076949102464e-05
+    },
+    "61/full": {
+      "checkpoint": "sha256:fbde4b7a595d6543e5875b813a3543e0615c09de4cc0653fd99cbd4b296ea070",
+      "path_l2": 0.09375000876041392,
+      "endpoint_l2": 0.060480667530225865,
+      "endpoint_over_path": 0.6451270600388884,
+      "gate": 0.03309678082271154,
+      "bias": 0.050621282521041595
+    },
+    "61/within": {
+      "checkpoint": "sha256:d6630ac81522869de8d839be14791792dc4b452f717d4bf5c5db8634b7e604a1",
+      "path_l2": 0.09374999201626438,
+      "endpoint_l2": 0.0001246939363964484,
+      "endpoint_over_path": 0.001330068768163902,
+      "gate": 0.00012145804862382189,
+      "bias": 2.8222689427743026e-05
+    }
+  }
+}

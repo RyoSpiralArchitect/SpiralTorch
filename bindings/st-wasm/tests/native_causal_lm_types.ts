@@ -11,6 +11,10 @@ export function initDampedTransport(model: NativeCausalLm, path: string): number
     finally { damped.free(); }
 }
 
+export function scoreChoices(model: NativeCausalLm, prompt: Uint32Array, choices: Uint32Array, gold: number): string {
+    return model.scoreTokenMenuJson(prompt, choices, gold);
+}
+
 export function chunkedPrefill(model: NativeCausalLm, ids: Uint32Array) {
     const plan: string = model.planChunkedPrefillJson(ids.length, 1024, 2);
     const baseline: NativeCausalLmContext = model.prefillChunked(ids, 1024);
