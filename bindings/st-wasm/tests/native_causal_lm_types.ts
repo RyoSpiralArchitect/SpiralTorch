@@ -5,6 +5,12 @@ export function usesPortableHostMath(model: NativeCausalLm): boolean {
         && model.hostGeluTanh === 'portable_libm_tanh_f32.v1';
 }
 
+export function initDampedTransport(model: NativeCausalLm, path: string): number {
+    const damped = model.withDampedPrefixTransport(path, '{"rotation":"quarter_turn","retention":0.75}');
+    try { return damped.dampedPrefixTransportRetention(path); }
+    finally { damped.free(); }
+}
+
 export function chunkedPrefill(model: NativeCausalLm, ids: Uint32Array) {
     const plan: string = model.planChunkedPrefillJson(ids.length, 1024, 2);
     const baseline: NativeCausalLmContext = model.prefillChunked(ids, 1024);

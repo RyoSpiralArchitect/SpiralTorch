@@ -1,0 +1,86 @@
+// Learn, restore and extend the same artificial decoder in Node or the browser.
+export function checkDampedPrefixTransport(M, fixture, python) {
+  const need = (ok, why) => { if (!ok) throw Error(why); };
+  const rejected = (fn, why) => {
+    try { fn()?.free?.(); } catch { return; }
+    throw Error(why);
+  };
+  const {config} = fixture.cases.find(c => c.name === 'ordinary/plain');
+  const base = M.NativeCausalLm.fromGpt2(config, Uint8Array.from(atob(fixture.weights), c => c.charCodeAt(0)));
+  const site = 'transformer.h.1.mlp';
+  const prompt = [3, 1, 9, 5, 2, 10];
+  const suffix = [...prompt, 7];
+  const score = (m, ids = prompt) => m.nextLogits(JSON.stringify(ids));
+  let cases = 0, maxCache = 0, maxPython = 0, exactTrainedIds = 0;
+  const near = (a, b) => {
+    need(a.length === b.length && a.length > 0, 'damped transport parity shape');
+    const d = Math.max(...Array.from(a, (x, i) => Math.abs(x - b[i])));
+    need(d <= 3e-6, 'damped transport parity mismatch: ' + d);
+    return d;
+  };
+  const exact = (a, b) => a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
+  try {
+    const defaults = base.withDampedPrefixTransport(site);
+    try {
+      need(Math.abs(defaults.dampedPrefixTransportRetention(site) - 0.9) < 2e-8, 'wrong retention default');
+      rejected(() => defaults.withDampedPrefixTransport(site), 'duplicate transport admission');
+    } finally { defaults.free(); }
+    rejected(() => base.dampedPrefixTransportRetention(site), 'unattached transport retention');
+    for (const options of ['{"retention":1}', '{"unknown":1}', ' '.repeat(4097)]) {
+      rejected(() => base.withDampedPrefixTransport(site, options), 'bad transport options admitted');
+    }
+    const bare = score(base);
+    const rotations = ['identity', 'quarter_turn', 'inverse_quarter_turn'];
+    const beforeRows = [];
+    if (python) need(Object.keys(python).length === rotations.length, 'incomplete Python controls');
+    for (const rotation of rotations) {
+      const owned = [], keep = h => (owned.push(h), h);
+      try {
+        const options = JSON.stringify({rotation, retention: 0.75, initial_gate: 0.75, strength: 0.75});
+        const model = keep(base.withDampedPrefixTransport(site, options));
+        const origin = keep(model.geometryArtifact());
+        const retention = model.dampedPrefixTransportRetention(site);
+        const before = score(model);
+        need(Math.abs(retention - 0.75) < 2e-8 && !exact(before, bare), 'transport has no initial effect');
+        beforeRows.push(before.join(','));
+        const grad = keep(model.geometryTokenMenuGradients(Uint32Array.from(prompt), Uint32Array.of(7, 8), 0, 1));
+        const g = JSON.parse(grad.parameterGradientsJson())[site];
+        need(g.retention_logit.length === 1 && Math.abs(g.retention_logit[0]) > 1e-7, 'no retention gradient');
+        const learned = keep(model.stepLineGeometrySgd(grad, 1 / 32));
+        const post = keep(learned.geometryArtifact());
+        const after = score(learned);
+        const updated = learned.dampedPrefixTransportRetention(site);
+        need(updated !== retention && !exact(before, after), 'training did not change transport');
+        need(exact(before, score(model)), 'SGD mutated its source');
+        rejected(() => learned.stepLineGeometrySgd(grad, 1 / 32), 'stale transport update');
+        const pin = keep(M.GeometryAdapterArtifact.fromJson(post.toJson(), post.artifactId, base.baseModelIdentity));
+        const restored = keep(base.withGeometry(pin));
+        need(restored.dampedPrefixTransportRetention(site) === updated && exact(score(restored), after), 'lossy transport restore');
+        const full = score(restored, suffix);
+        const root = keep(restored.prefill(Uint32Array.from(prompt), 92));
+        const child = keep(root.withSuffix(Uint32Array.of(7)));
+        need(root.cacheValues === 80 && child.cacheValues === 92 && root.tokenCount === 6, 'wrong damped cache payload');
+        maxCache = Math.max(maxCache, near(child.nextLogits(), full), near(root.nextLogits(), after));
+        rejected(() => child.withSuffix(Uint32Array.of(7)), 'over-budget transport suffix admitted');
+        if (python) {
+          const r = python[rotation];
+          need(origin.artifactId === r.origin_id && retention === r.initial_retention, 'different Python initializer');
+          if (r.trained_id === post.artifactId) exactTrainedIds++;
+          const nativePin = keep(M.GeometryAdapterArtifact.fromJson(r.trained_payload, r.trained_id, base.baseModelIdentity));
+          const native = keep(base.withGeometry(nativePin));
+          need(native.dampedPrefixTransportRetention(site) === r.trained_retention, 'lost Python retention');
+          maxPython = Math.max(maxPython,
+            near(before, r.before), near(after, r.after), near(full, r.suffix),
+            near([updated], [r.trained_retention]), near(score(native, suffix), r.suffix),
+            near([JSON.parse(grad.reportJson()).loss], [r.loss]),
+            near(g.gate, r.gradients.gate), near(g.bias, r.gradients.bias),
+            near(g.retention_logit, r.gradients.retention_logit));
+        }
+        cases++;
+      } finally { for (const handle of owned.reverse()) handle.free(); }
+    }
+    need(new Set(beforeRows).size === rotations.length, 'rotation choices collapsed');
+  } finally { base.free(); }
+  return {trained_cases: cases, max_abs_cached: maxCache, python_bridge: !!python,
+    ...(python ? {max_abs_python: maxPython, exact_trained_ids: exactTrainedIds} : {})};
+}

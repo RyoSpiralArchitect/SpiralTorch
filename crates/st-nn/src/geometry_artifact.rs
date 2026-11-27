@@ -124,6 +124,14 @@ pub enum GeometryAdapterRecipe {
         max_values: usize,
         rotation: PrefixRotation,
     },
+    /// The rotated prefix has a trainable exponential retention.
+    #[serde(rename = "spiraltorch.damped_prefix_transport.v1")]
+    DampedPrefixTransport {
+        features: usize,
+        strength: f64,
+        max_values: usize,
+        rotation: PrefixRotation,
+    },
     /// Gate the decoder's own projected values, leaving the ordinary MLP and attention intact.
     #[serde(rename = "spiraltorch.attention_value_gate.v1")]
     AttentionValueGate {
@@ -240,6 +248,39 @@ pub enum PrefixRotation {
     Identity,
     QuarterTurn,
     InverseQuarterTurn,
+}
+
+/// Initializer shared by native causal LM clients. Retention is serialized
+/// as a trainable, finite f32 logit in the resulting adapter artifact.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DampedPrefixTransportConfig {
+    pub retention: f64,
+    pub strength: f64,
+    pub rotation: PrefixRotation,
+    pub max_values: usize,
+    pub initial_gate: f32,
+}
+
+impl Default for DampedPrefixTransportConfig {
+    fn default() -> Self {
+        Self {
+            retention: 0.9,
+            strength: 0.5,
+            rotation: PrefixRotation::QuarterTurn,
+            max_values: GEOMETRY_ADAPTER_MAX_VALUES,
+            initial_gate: 0.125,
+        }
+    }
+}
+
+pub(crate) const MAX_ABS_RETENTION_LOGIT: f32 = 16.;
+
+pub(crate) fn retention_chart(logit: f32) -> (f64, f64) {
+    let e = libm::exp(-f64::from(logit).abs());
+    let d = 1. + e;
+    let retention = if logit >= 0. { 1. / d } else { e / d };
+    (retention, e / (d * d))
 }
 
 /// Fixed orthogonal output mixing on complete channel triples, after the affine gate.
@@ -589,6 +630,9 @@ impl GeometryAdapterPlacement {
             | DifferencePrefixTransport {
                 features, strength, ..
             }
+            | DampedPrefixTransport {
+                features, strength, ..
+            }
             | AttentionValueGate {
                 features, strength, ..
             }
@@ -649,6 +693,7 @@ impl GeometryAdapterPlacement {
             PrefixTransport { .. }
             | MixedPrefixTransport { .. }
             | DifferencePrefixTransport { .. }
+            | DampedPrefixTransport { .. }
             | AttentionValueGate { .. }
             | ChannelAffine { .. }
             | Wave { .. }
@@ -697,6 +742,9 @@ impl GeometryAdapterPlacement {
             }
             HistoryGain { .. } | HistoryAngle { .. } => {
                 shapes.insert("log_gain", vec![]);
+            }
+            DampedPrefixTransport { .. } => {
+                shapes.insert("retention_logit", vec![]);
             }
             _ => {}
         }
@@ -747,9 +795,15 @@ impl GeometryAdapterPlacement {
             PrefixTransport { max_values, .. }
             | MixedPrefixTransport { max_values, .. }
             | DifferencePrefixTransport { max_values, .. }
+            | DampedPrefixTransport { max_values, .. }
             | AttentionValueGate { max_values, .. } => {
                 if !(features..=GEOMETRY_ADAPTER_MAX_VALUES).contains(max_values) {
                     return Err("prefix transport value budget out of bounds".into());
+                }
+                if matches!(self.recipe, DampedPrefixTransport { .. })
+                    && self.tensor("retention_logit")[0].abs() > MAX_ABS_RETENTION_LOGIT
+                {
+                    return Err("damped transport retention logit is outside [-16, 16]".into());
                 }
             }
             AnchoredWaveProjection {

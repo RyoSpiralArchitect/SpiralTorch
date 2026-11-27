@@ -1,0 +1,146 @@
+use super::*;
+use crate::geometry_artifact::{DampedPrefixTransportConfig, PrefixRotation};
+
+#[test]
+fn damped_transport_learns_and_restores_through_causal_decoder() {
+    let base = load();
+    let first = "transformer.h.0.attn";
+    let last = "transformer.h.1.mlp";
+    let config = DampedPrefixTransportConfig {
+        retention: 0.5,
+        initial_gate: 0.75,
+        ..Default::default()
+    };
+    let one = base.with_damped_prefix_transport(first, config).unwrap();
+    let model = one
+        .with_damped_prefix_transport(
+            last,
+            DampedPrefixTransportConfig {
+                rotation: PrefixRotation::InverseQuarterTurn,
+                ..config
+            },
+        )
+        .unwrap();
+    assert_eq!(model.base_model_identity(), base.base_model_identity());
+    assert_eq!(
+        one.geometry_artifact().unwrap().record().placements.len(),
+        1
+    );
+    assert_eq!(
+        model.geometry_artifact().unwrap().record().placements.len(),
+        2
+    );
+
+    let train = [2, 4, 6, 7, 3, 2, 7, 1, 4, 3];
+    let g = model.geometry_loss_gradients(&train, [2, 5]).unwrap();
+    assert!(g.loss().is_finite());
+    for site in [first, last] {
+        assert!(g.parameters()[site]["retention_logit"][0].abs() > 1e-7);
+    }
+    let learned = model.step_geometry_sgd(&g, 0.125).unwrap();
+    for site in [first, last] {
+        assert_eq!(model.damped_prefix_transport_retention(site).unwrap(), 0.5);
+        assert_ne!(
+            learned.damped_prefix_transport_retention(site).unwrap(),
+            0.5
+        );
+    }
+    assert!(learned.step_geometry_sgd(&g, 0.125).is_err());
+    let a = learned.geometry_artifact().unwrap();
+    let restored = base
+        .with_geometry(
+            GeometryAdapterArtifact::from_json(
+                a.to_json().as_bytes(),
+                a.artifact_id(),
+                base.base_model_identity(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let ids = [2, 4, 6, 7, 3, 1];
+    let expected = learned.logits(&ids, [1, ids.len()], true).unwrap();
+    assert_eq!(
+        restored.logits(&ids, [1, ids.len()], true).unwrap(),
+        expected
+    );
+    assert_ne!(model.logits(&ids, [1, ids.len()], true).unwrap(), expected);
+    let cache_words = |steps| 2 * 2 * steps * 4 + 2 * (2 * 4 + 2);
+    let budget = cache_words(ids.len());
+    let root = NativeCausalLmContext::new(restored.clone(), ids[..2].to_vec(), budget).unwrap();
+    let branch = root.with_suffix(&ids[2..]).unwrap();
+    assert_eq!(root.cache_values(), cache_words(2));
+    assert_eq!(branch.cache_values(), budget);
+    assert_eq!(
+        restored.context_cache_values(ids.len(), budget).unwrap(),
+        budget
+    );
+    assert!(restored
+        .context_cache_values(ids.len(), budget - 1)
+        .is_err());
+    assert!(branch.with_suffix(&[0]).is_err());
+    close(branch.logit_values(), expected.data());
+    let limits = CausalLmChunkedPrefillLimits {
+        max_chunk_steps: 2,
+        max_total_attention_pairs: 128,
+        max_total_geometry_work: 0,
+    };
+    let plan = restored
+        .context_chunked_prefill_plan(ids.len(), budget, limits)
+        .unwrap();
+    assert_eq!(plan.geometry_prefix_work, 0);
+    let chunked = NativeCausalLmContext::new_chunked_prefill_last_output(
+        restored,
+        ids.to_vec(),
+        budget,
+        limits,
+    )
+    .unwrap();
+    assert_eq!(chunked.cache_values(), budget);
+    close(chunked.logit_values(), expected.data());
+}
+
+#[test]
+fn damped_transport_initializer_rejects_ambiguous_or_out_of_bounds_attachments() {
+    let base = load();
+    let site = "transformer.h.1.attn";
+    let model = base.with_damped_prefix_transport_json(site, b"{}").unwrap();
+    assert_eq!(
+        model.geometry_artifact_id(),
+        base.with_damped_prefix_transport(site, DampedPrefixTransportConfig::default(),)
+            .unwrap()
+            .geometry_artifact_id()
+    );
+    assert!(model
+        .with_damped_prefix_transport_json(site, b"{}")
+        .is_err());
+    assert!(model
+        .with_damped_prefix_transport_json("transformer.h.1", b"{}")
+        .is_err());
+    assert!(base.damped_prefix_transport_retention(site).is_err());
+    for invalid in [
+        r#"{"retention":0}"#,
+        r#"{"retention":1}"#,
+        r#"{"retention":1e-12}"#,
+        r#"{"rotation":"none"}"#,
+        r#"{"max_values":3}"#,
+        r#"{"typo":0}"#,
+    ] {
+        assert!(
+            base.with_damped_prefix_transport_json(site, invalid.as_bytes())
+                .is_err(),
+            "{invalid}"
+        );
+    }
+    let oversized = vec![b' '; NativeCausalLm::MAX_DAMPED_OPTIONS_BYTES + 1];
+    assert!(base
+        .with_damped_prefix_transport_json(site, &oversized)
+        .is_err());
+    let mut record = model.geometry_artifact().unwrap().record().clone();
+    record.training = false;
+    let frozen = base
+        .with_geometry(GeometryAdapterArtifact::create(record).unwrap())
+        .unwrap();
+    assert!(frozen
+        .with_damped_prefix_transport_json("transformer.h.0.mlp", b"{}")
+        .is_err());
+}

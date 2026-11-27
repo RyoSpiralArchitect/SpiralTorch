@@ -1,7 +1,9 @@
 //! Owned single-sequence KV state. Frozen model and adapters travel with the cache.
 //! Updates are built separately and published only after successful execution.
 use super::*;
-use crate::geometry_runtime::{GeometryCacheKind, GeometrySequenceDependency, TransportState};
+use crate::geometry_runtime::{
+    DampedTransportState, GeometryCacheKind, GeometrySequenceDependency, TransportState,
+};
 use st_kernel_contracts::attention::attention_key_lag_reference;
 
 mod chunked;
@@ -25,6 +27,7 @@ pub(super) struct InferenceBlockCache {
 pub(super) enum GeometryHistory {
     Replay(Tensor),
     Transport(TransportState),
+    DampedTransport(DampedTransportState),
 }
 
 impl GeometryHistory {
@@ -32,6 +35,7 @@ impl GeometryHistory {
         match self {
             Self::Replay(t) => t.data().len(),
             Self::Transport(s) => s.cache_values(),
+            Self::DampedTransport(s) => s.cache_values(),
         }
     }
 }
@@ -118,6 +122,15 @@ impl NativeCausalLm {
                 let (out, s) = runtime.extend_transport(path, rows, prev, steps)?;
                 Ok((out, Some(GeometryHistory::Transport(s))))
             }
+            GeometryCacheKind::DampedTransport => {
+                let prev = match previous {
+                    None => None,
+                    Some(GeometryHistory::DampedTransport(s)) => Some(s),
+                    _ => return Err("invalid damped transport history".into()),
+                };
+                let (out, state) = runtime.extend_damped_transport(path, rows, prev, steps)?;
+                Ok((out, Some(GeometryHistory::DampedTransport(state))))
+            }
             GeometryCacheKind::Replay(_) => {
                 let input = match previous {
                     None if start == 0 => rows,
@@ -163,13 +176,16 @@ impl NativeCausalLm {
         )?;
         if let Some(runtime) = &self.geometry {
             for p in &runtime.artifact().record().placements {
-                let count = match runtime.cache_kind(&p.path)? {
-                    GeometryCacheKind::RowLocal | GeometryCacheKind::DecoderValues(_) => 0,
-                    GeometryCacheKind::Replay(_) => steps,
-                    GeometryCacheKind::Transport { difference } => 2 + usize::from(difference),
+                let width = self.config.width;
+                let words = match runtime.cache_kind(&p.path)? {
+                    GeometryCacheKind::RowLocal | GeometryCacheKind::DecoderValues(_) => Some(0),
+                    GeometryCacheKind::Replay(_) => steps.checked_mul(width),
+                    GeometryCacheKind::Transport { difference } => {
+                        (2 + usize::from(difference)).checked_mul(width)
+                    }
+                    GeometryCacheKind::DampedTransport => DampedTransportState::cache_words(width),
                 };
-                n = count
-                    .checked_mul(self.config.width)
+                n = words
                     .and_then(|v| n.checked_add(v))
                     .filter(|&v| v <= max_cache_values)
                     .ok_or("KV and geometry cache exceeds budget")?;

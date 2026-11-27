@@ -19,6 +19,7 @@ mod common_geometry;
 mod competition_pair;
 mod context;
 mod context_preference;
+mod damped_geometry;
 mod declared_set_step;
 mod decoder;
 mod evaluation;

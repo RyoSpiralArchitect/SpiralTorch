@@ -7,6 +7,70 @@ Serve the resulting `bindings/st-wasm` directory over loopback HTTP and open
 `node bindings/st-wasm/tests/native_causal_lm_node.mjs bindings/st-wasm/pkg/spiraltorch_wasm.js`.
 Both execute the same four artificial controls and compare against native Python results.
 
+## Learnable Damped Prefix Transport
+
+Where fixed prefix transport weights all lags equally, this adapter learns
+how quickly past features fade. For each unpadded document, starting from
+zero state, it evaluates
+`s[t] = r * R(s[t-1]) + x[t]`, `m[t] = r * m[t-1] + 1`,
+and the residual `x[t] + strength * (gate * (s[t] / m[t]) + bias)`.
+`R` is identity, a quarter turn on channel pairs, or its inverse; an odd
+tail channel does not rotate. The per-site scalar `retention_logit` learns
+`r = sigmoid(retention_logit)` along with the channel gate and bias.
+
+Rust exposes `NativeCausalLm::with_damped_prefix_transport` with
+`geometry_artifact::DampedPrefixTransportConfig`. The Python and WASM
+initializers accept the same optional JSON settings; no geometry is
+implemented in either client. For example, in Python:
+
+```python
+import json
+from pathlib import Path
+from spiraltorch import NativeCausalLm, NativeCausalLmContext, SafeTensorArchive
+
+base = NativeCausalLm.from_gpt2(
+    Path("config.json").read_text(), SafeTensorArchive("model.safetensors"),
+)
+site = "transformer.h.0.attn"
+model = base.with_damped_prefix_transport(
+    site, json.dumps({"rotation": "quarter_turn", "retention": 0.75}),
+)
+ids = [3, 1, 2, 4]  # Model token IDs; the last token is a training target.
+grad = model.geometry_loss_gradients(ids, [1, len(ids)])
+trained = model.step_geometry_sgd(grad, 1 / 32)
+print(trained.damped_prefix_transport_retention(site))
+ctx = NativeCausalLmContext(trained, ids[:-1])
+logits = ctx.with_suffix(ids[-1:]).logits()
+```
+
+WASM uses `withDampedPrefixTransport(path, optionsJson?)` and
+`dampedPrefixTransportRetention(path)`. Settings are `rotation` (default
+`quarter_turn`), `retention` (0.9), `strength` (0.5), `initial_gate`
+(0.125), and `max_values` (1,048,576). Omit unused settings. A zero gate
+starts without a history contribution; retention starts receiving a
+gradient only when a gate contributes at a position with history.
+The logit chart is finite and bounded to [-16, 16]; invalid initial values
+or updates are refused, not clipped. An initializer does not replace an
+existing placement or turn on training for a frozen artifact.
+
+Save and reload through the usual pinned geometry artifact
+(`spiraltorch.damped_prefix_transport.v1` recipe). Each streaming site
+holds just one f64 sum per channel plus a single f64 normalizing mass.
+It does not replay older geometry rows; ordinary attention K/V still grows
+with the prefix. Prior fixed-transport attribution APIs do not apply to
+the damped recipe.
+
+To compare the three rotations after a synthetic update against an
+installed CPU wheel, using the built WASM package in this directory:
+
+```sh
+python -I -B bindings/st-py/tests/test_native_damped_prefix_transport.py --emit-bridge /tmp/damped-bridge.json
+ST_DAMPED_TRANSPORT_BRIDGE=/tmp/damped-bridge.json \
+  node bindings/st-wasm/tests/native_causal_lm_node.mjs bindings/st-wasm/pkg/spiraltorch_wasm.js
+```
+
+This checks training, pinned restore, and cached logits, not language quality.
+
 ## Portable host math
 
 The host decoder can opt into two independent, Rust-owned build features:

@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 mod adaptation;
 #[path = "context_tests.rs"]
 mod context;
+#[path = "damped_geometry_tests.rs"]
+mod damped_geometry;
 #[path = "evaluation_tests.rs"]
 mod evaluation;
 #[path = "generation_tests.rs"]

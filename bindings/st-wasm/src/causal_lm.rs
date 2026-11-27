@@ -295,6 +295,45 @@ impl NativeCausalLm {
             .map_err(js_error)
     }
 
+    #[wasm_bindgen(js_name = withDampedPrefixTransport)]
+    pub fn with_damped_prefix_transport(
+        &self,
+        path: &JsString,
+        options_json: Option<JsString>,
+    ) -> Result<Self, JsValue> {
+        let path = bounded_json_string_from_js(
+            path,
+            Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
+            "geometry site",
+        )?;
+        let options = options_json
+            .as_ref()
+            .map(|s| {
+                bounded_json_string_from_js(
+                    s,
+                    Decoder::MAX_DAMPED_OPTIONS_BYTES as u64,
+                    "damped transport options",
+                )
+            })
+            .transpose()?;
+        self.model
+            .with_damped_prefix_transport_json(&path, options.as_deref().unwrap_or("{}").as_bytes())
+            .map(|model| Self { model })
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = dampedPrefixTransportRetention)]
+    pub fn damped_prefix_transport_retention(&self, path: &JsString) -> Result<f64, JsValue> {
+        let path = bounded_json_string_from_js(
+            path,
+            Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
+            "geometry site",
+        )?;
+        self.model
+            .damped_prefix_transport_retention(&path)
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = loraJson)]
     pub fn lora_json(&self) -> Result<String, JsValue> {
         self.model.lora_to_json().map_err(js_error)

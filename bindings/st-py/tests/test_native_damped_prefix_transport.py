@@ -1,0 +1,109 @@
+"""Exercise the installed Rust bindings on an artificial, shared GPT-2 fixture."""
+import base64
+import json
+import math
+from pathlib import Path
+import sys
+import unittest
+
+import spiraltorch as st
+
+SITE = "transformer.h.1.mlp"
+PROMPT = [3, 1, 9, 5, 2, 10]
+RATE = 1 / 32
+ROTATIONS = ("identity", "quarter_turn", "inverse_quarter_turn")
+MAX_ERROR = 3e-6
+
+
+def load_base():
+    path = Path(__file__).resolve().parents[2] / "st-wasm/tests/native_causal_lm_cache_fixture.json"
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    case = next(case for case in fixture["cases"] if case["name"] == "ordinary/plain")
+    archive = st.SafeTensorArchive.from_bytes(base64.b64decode(fixture["weights"]))
+    return st.NativeCausalLm.from_gpt2(case["config"], archive)
+
+
+def check(case):
+    base = load_base()
+
+    def logits(model, ids=PROMPT):
+        return model.forward(ids, [1, len(ids)], last_only=True).values()
+
+    reference = {}
+    for turn in ROTATIONS:
+        options = json.dumps(dict(rotation=turn, retention=0.75, initial_gate=0.75, strength=0.75))
+        model = base.with_damped_prefix_transport(SITE, options)
+        assert model.base_model_identity == base.base_model_identity
+        origin = model.geometry_artifact_id
+        retention = model.damped_prefix_transport_retention(SITE)
+        before = logits(model)
+        assert abs(retention - 0.75) < 2e-8 and before != logits(base)
+        grad = model.geometry_token_menu_gradients(PROMPT, [7, 8], gold_index=0, mix=1)
+        parameters = grad.parameter_gradients()[SITE]
+        assert set(parameters) == {"gate", "bias", "retention_logit"}
+        scalar, = parameters["retention_logit"]
+        assert math.isfinite(grad.loss) and abs(scalar) > 1e-7
+        trained = model.step_adaptation_sgd(grad, mode="geometry", learning_rate=RATE)
+        updated = trained.damped_prefix_transport_retention(SITE)
+        after = logits(trained)
+        assert retention != updated and before != after
+        assert model.geometry_artifact_id == origin and logits(model) == before
+        with case.assertRaises(ValueError):
+            trained.step_adaptation_sgd(grad, mode="geometry", learning_rate=RATE)
+
+        artifact = trained.geometry_artifact()
+        raw = artifact.to_json()
+        restored = base.with_geometry(st.GeometryAdapterArtifact.from_json(
+            raw, artifact.artifact_id, base.base_model_identity,
+        ))
+        assert restored.damped_prefix_transport_retention(SITE) == updated
+        assert logits(restored) == after
+        budget = 92  # 7 tokens * (2 K/V * 2 layers * 3 channels) + 2 * (3 f64 sums + 1 f64 mass)
+        root = st.NativeCausalLmContext(restored, PROMPT, max_cache_values=budget)
+        child = root.with_suffix([7])
+        suffix = logits(restored, PROMPT + [7])
+        assert root.cache_values == 80 and child.cache_values == budget
+        assert root.token_ids == PROMPT and child.token_ids == PROMPT + [7]
+        for expected, ctx in [(after, root), (suffix, child)]:
+            actual = ctx.logits().values()
+            assert len(actual) == len(expected) == 11
+            assert max(abs(a - b) for a, b in zip(actual, expected)) <= MAX_ERROR
+        with case.assertRaises(ValueError):
+            child.with_suffix([7])
+        reference[turn] = dict(
+            origin_id=origin, initial_retention=retention, before=before, loss=grad.loss,
+            gradients=parameters, trained_id=artifact.artifact_id, trained_payload=raw,
+            trained_retention=updated, after=after, suffix=suffix,
+        )
+    assert len({tuple(r["before"]) for r in reference.values()}) == len(ROTATIONS)
+    return reference
+
+
+class DampedPrefixTransportTests(unittest.TestCase):
+    def test_training_checkpoint_and_cache(self):
+        check(self)
+
+    def test_shared_options_and_admission(self):
+        base = load_base()
+        model = base.with_damped_prefix_transport(SITE)
+        self.assertEqual(model.geometry_artifact_id,
+                         base.with_damped_prefix_transport(SITE, "{}").geometry_artifact_id)
+        self.assertAlmostEqual(model.damped_prefix_transport_retention(SITE), 0.9)
+        with self.assertRaises(ValueError):
+            base.damped_prefix_transport_retention(SITE)
+        with self.assertRaises(ValueError):
+            model.with_damped_prefix_transport(SITE)
+        for invalid in ('{"retention":1}', '{"rotation":"random"}', '{"unknown":1}', " " * 4097):
+            with self.subTest(invalid=invalid[:32]), self.assertRaises(ValueError):
+                base.with_damped_prefix_transport(SITE, invalid)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--emit-bridge" and __debug__:
+        report = check(unittest.TestCase())
+        with Path(sys.argv[2]).open("x", encoding="utf-8") as out:
+            json.dump(report, out, allow_nan=False, sort_keys=True)
+    else:
+        if not __debug__:
+            sys.exit("damped transport checks require assertions")
+        unittest.main()

@@ -19,10 +19,12 @@ use st_tensor::{Tensor, TensorUtilBackend};
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
+mod damped_transport;
 mod elliptic;
 mod fractional;
 mod prefix_transport;
 mod value_read;
+pub(crate) use damped_transport::DampedTransportState;
 pub(crate) use prefix_transport::TransportState;
 #[cfg(test)]
 mod prefix_transport_tests;
@@ -46,6 +48,7 @@ pub(crate) enum GeometryCacheKind {
     RowLocal,
     Replay(GeometryReplayWork),
     Transport { difference: bool },
+    DampedTransport,
     DecoderValues(AttentionValueRoute),
 }
 
@@ -80,6 +83,7 @@ impl GeometryCacheKind {
                 Self::Transport { difference: false }
             }
             DifferencePrefixTransport { .. } => Self::Transport { difference: true },
+            DampedPrefixTransport { .. } => Self::DampedTransport,
             ChannelAffine { .. }
             | Wave { .. }
             | WaveRadius { .. }
@@ -117,6 +121,7 @@ pub(crate) type ParameterGradients = BTreeMap<String, PlacementGradients>;
 enum Pullback {
     Identity,
     Transport(Box<prefix_transport::TransportBatch>),
+    DampedTransport(Box<damped_transport::DampedTransportBatch>),
     ValueRead(Box<ChannelAffineLearningBatch>, Vec<f32>),
     Affine(Box<ChannelAffineLearningBatch>),
     Wave(Box<WaveGateLearningBatch>),
@@ -228,6 +233,7 @@ impl NativeGeometryRuntime {
                 GeometryCacheKind::DecoderValues(AttentionValueRoute::Uniform) => width,
                 GeometryCacheKind::RowLocal
                 | GeometryCacheKind::Transport { .. }
+                | GeometryCacheKind::DampedTransport
                 | GeometryCacheKind::DecoderValues(
                     AttentionValueRoute::Attention | AttentionValueRoute::Fixed { .. },
                 ) => 0,
@@ -274,6 +280,11 @@ impl NativeGeometryRuntime {
                 ..
             }
             | GeometryAdapterRecipe::DifferencePrefixTransport {
+                features,
+                max_values,
+                ..
+            }
+            | GeometryAdapterRecipe::DampedPrefixTransport {
                 features,
                 max_values,
                 ..
@@ -342,6 +353,7 @@ impl NativeGeometryRuntime {
             GeometryAdapterRecipe::PrefixTransport { strength, .. }
             | GeometryAdapterRecipe::MixedPrefixTransport { strength, .. }
             | GeometryAdapterRecipe::DifferencePrefixTransport { strength, .. }
+            | GeometryAdapterRecipe::DampedPrefixTransport { strength, .. }
             | GeometryAdapterRecipe::EllipticCausal { strength, .. }
             | GeometryAdapterRecipe::EllipticGated { strength, .. }
             | GeometryAdapterRecipe::Fractional { strength, .. }
@@ -370,6 +382,13 @@ impl NativeGeometryRuntime {
                         &input,
                         shape,
                     )?))
+                }
+                GeometryAdapterRecipe::DampedPrefixTransport { rotation, .. } => {
+                    Pullback::DampedTransport(Box::new(
+                        damped_transport::DampedTransportBatch::forward(
+                            placement, *rotation, &input, shape[1],
+                        )?,
+                    ))
                 }
                 GeometryAdapterRecipe::EllipticCausal { warp, .. }
                 | GeometryAdapterRecipe::EllipticGated { warp, .. } => {
@@ -514,6 +533,7 @@ impl NativeGeometryRuntime {
         let residual = match &pullback {
             Pullback::Identity => None,
             Pullback::Transport(batch) => Some(&batch.output),
+            Pullback::DampedTransport(batch) => Some(&batch.output),
             Pullback::ValueRead(batch, _) => Some(batch.output()),
             Pullback::Affine(batch) => Some(batch.output()),
             Pullback::AnchoredWaveProjection(batch) => Some(batch.output()),
@@ -532,8 +552,10 @@ impl NativeGeometryRuntime {
         } else {
             input
         };
-        if matches!(pullback, Pullback::Transport(_) | Pullback::ValueRead(_, _))
-            && output.data().iter().any(|x| !x.is_finite())
+        if matches!(
+            pullback,
+            Pullback::Transport(_) | Pullback::DampedTransport(_) | Pullback::ValueRead(_, _)
+        ) && output.data().iter().any(|x| !x.is_finite())
         {
             return Err("non-finite prefix transport residual output".into());
         }
@@ -750,6 +772,7 @@ impl NativeGeometryBatch {
         let scaled = direction.scale_with_backend(self.strength, TensorUtilBackend::Cpu)?;
         let branch = match &self.pullback {
             Pullback::Transport(batch) => batch.input_vjp(&scaled)?,
+            Pullback::DampedTransport(batch) => batch.input_vjp(&scaled)?,
             Pullback::Affine(batch) => batch.vjp_input(&scaled)?,
             Pullback::AnchoredWaveProjection(batch) => batch.vjp_input(&scaled)?,
             Pullback::Wave(batch) | Pullback::WaveRadius(batch) | Pullback::WaveStage(batch) => {
@@ -765,8 +788,10 @@ impl NativeGeometryBatch {
 
     fn add_input_adjoint(&self, direct: &Tensor, branch: &Tensor) -> Result<Tensor> {
         let dx = direct.add_with_backend(branch, TensorUtilBackend::Cpu)?;
-        if matches!(self.pullback, Pullback::Transport(_))
-            && dx.data().iter().any(|x| !x.is_finite())
+        if matches!(
+            self.pullback,
+            Pullback::Transport(_) | Pullback::DampedTransport(_)
+        ) && dx.data().iter().any(|x| !x.is_finite())
         {
             return Err("non-finite prefix transport input adjoint".into());
         }
@@ -806,6 +831,7 @@ impl NativeGeometryBatch {
                 channel_pullback(input, gate, bias, None)
             }
             Pullback::Transport(batch) => batch.vjp(&scaled, need_input)?,
+            Pullback::DampedTransport(batch) => batch.vjp(&scaled, need_input)?,
             Pullback::AnchoredWaveProjection(batch) => {
                 let (input, gate, bias) = batch.vjp(&scaled, need_input)?;
                 channel_pullback(input, gate, bias, None)

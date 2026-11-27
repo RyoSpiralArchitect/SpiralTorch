@@ -1571,6 +1571,32 @@ impl PyNativeCausalLm {
             .map_err(error)
     }
 
+    /// Attach a causal prefix adapter with trainable gate, bias and retention.
+    #[pyo3(signature = (path, options_json=None))]
+    fn with_damped_prefix_transport(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        options_json: Option<&Bound<'_, PyString>>,
+    ) -> PyResult<Self> {
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let options = options_json
+            .map(|s| session_input::text_bytes(s, NativeCausalLm::MAX_DAMPED_OPTIONS_BYTES))
+            .transpose()?;
+        let json = options.as_ref().map_or(b"{}".as_slice(), |s| s.as_bytes());
+        py.detach(|| self.inner.with_damped_prefix_transport_json(path, json))
+            .map(|inner| Self { inner })
+            .map_err(error)
+    }
+
+    fn damped_prefix_transport_retention(&self, path: &Bound<'_, PyString>) -> PyResult<f64> {
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        self.inner
+            .damped_prefix_transport_retention(std::str::from_utf8(path.as_bytes()).map_err(error)?)
+            .map_err(error)
+    }
+
     fn lora_to_json(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| self.inner.lora_to_json()).map_err(error)
     }

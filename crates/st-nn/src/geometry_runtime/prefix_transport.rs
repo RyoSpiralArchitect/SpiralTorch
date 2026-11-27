@@ -57,7 +57,7 @@ fn branch_adjoint(row: &[f32], mix: Option<PrefixChannelMix>, mut add: impl FnMu
 }
 
 impl PrefixRotation {
-    fn transpose(self) -> Self {
+    pub(super) fn transpose(self) -> Self {
         match self {
             Self::Identity => Self::Identity,
             Self::QuarterTurn => Self::InverseQuarterTurn,
