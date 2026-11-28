@@ -2,6 +2,10 @@ import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCa
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
 
+export function fitCueAxis(m: NativeCausalLm, path: string, flat: Uint32Array, lengths: Uint32Array, targets: Uint32Array): string {
+    return m.fitTokenCueAxisJson(path, flat, lengths, targets, 0, 16, 256);
+}
+
 export function cueFromObservedToken(m: NativeCausalLm, path: string, ids: Uint32Array, cue: Float32Array) {
     const p: NativeCausalLmKeyedReadout = m.prepareTokenRoutedReadout(path, ids, 1024, 1, 3, 5);
     try { const route: string | undefined = p.cueRouteJson(); return {route, logits:p.logits(cue, 1, null),

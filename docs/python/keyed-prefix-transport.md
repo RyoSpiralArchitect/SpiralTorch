@@ -293,6 +293,41 @@ natural-language quality. The full per-prefix scores, including the failed
 gate, can be checked without running the decoder using
 `python -I -S -B benchmarks/damped-prefix-retention/keyed-read/test_cue_magnitude.py`.
 
+### Choose a cue axis from labeled training prefixes
+
+Instead of choosing anchor IDs by hand, supply ragged training prefixes and
+one next-token target per prefix. Only training needs labels:
+
+```python
+fit = keyed.fit_token_cue_axis(
+    site, [2, 1, 4, 5, 3, 4, 3, 0, 1, 6], [3, 3, 4], [6, 7, 2],
+    position=0, gain=16.0, max_cache_values=256,
+)
+if fit["route"] is not None:
+    read = keyed.prepare_token_routed_readout(site, prompt_ids, **fit["route"])
+    logits = read.logits(theta, gain=16.0)
+```
+
+Fit takes one shared-cue gradient at zero per training prefix, using the
+original packed forward traversal throughout. For each unordered pair of
+distinct training-marker embeddings, it estimates the best local loss
+decrease per unit cue step: the L2 norm of `mean(s_i * g_i)`, where `s_i`
+is that pair's signed coordinate and `g_i` is the emitted f32 shared-cue
+gradient. Ranking uses compensated f64 sums; it need not be bit-identical
+to separately rounding every routed gradient. Repeated prefixes count as
+repeated examples. The smaller ID is the positive pole; ties retain the
+lexicographically first pair. All-zero slopes return a null route, and an
+all-coincident bank is rejected. A non-null winner need not beat the
+reported shared-cue slope, much less reduce held-out loss.
+
+Fit selects **two token IDs**, not new embedding values, a cue vector or a
+model checkpoint. `theta` is still trained separately. The route is plain
+data; keep the model, vocabulary and site with it. Rust exposes
+`fit_token_cue_axis`; WASM exposes `fitTokenCueAxisJson` with the same
+scores, candidate order and route. Per fit: 2..256 rows, at most 16,384
+input IDs, 2..16 distinct markers, with bounded attention and candidate
+work. The per-prefix cache budget reserves enough space to use the route.
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query

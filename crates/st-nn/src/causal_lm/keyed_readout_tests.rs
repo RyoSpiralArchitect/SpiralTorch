@@ -5,6 +5,130 @@ const IDS: [usize; 6] = [2, 4, 6, 7, 3, 1];
 const CAP: usize = 1024;
 
 #[test]
+fn training_axis_matches_individually_routed_gradients_with_one_readout_per_example() {
+    let model = attach(load(), SITE);
+    let rows: &[&[usize]] = &[
+        &[2, 1, 4, 3],
+        &[5, 3, 4],
+        &[3, 0, 1, 6],
+        &[5, 4, 2, 2],
+        &[2, 5],
+    ];
+    let flat: Vec<_> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+    let lengths: Vec<_> = rows.iter().map(|r| r.len()).collect();
+    let targets = [6, 7, 2, 3, 4];
+    let opt = CausalLmCueAxisOptions {
+        position: 0,
+        gain: 16.,
+        max_cache_values: CAP,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    let fit = model
+        .fit_token_cue_axis(SITE, &flat, &lengths, &targets, opt)
+        .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take()[2], rows.len());
+    assert_eq!(fit.observed_ids, [2, 3, 5]);
+    assert_eq!(fit.candidates.len(), 3);
+    let mut best = (0., None);
+    for cand in &fit.candidates {
+        let mut total = [0f64; 4];
+        for (r, t) in rows.iter().zip(targets) {
+            let read = model
+                .prepare_token_routed_readout(SITE, r, CAP, cand.route)
+                .unwrap();
+            let grad = read.token_nll_gradient(&[0.; 4], t, opt.gain).unwrap();
+            for (acc, g) in total.iter_mut().zip(grad.cue_gradient) {
+                *acc += f64::from(g);
+            }
+        }
+        let direct = total.iter().map(|x| x * x).sum::<f64>().sqrt() / rows.len() as f64;
+        assert!((cand.mean_gradient_l2 - direct).abs() < 1e-11 + direct * 2e-6);
+        if direct > best.0 {
+            best = (direct, Some(cand.route));
+        }
+    }
+    assert!(best.0 > 0.);
+    assert_eq!(fit.route, best.1);
+    let quiet = model
+        .fit_token_cue_axis(
+            SITE,
+            &flat,
+            &lengths,
+            &targets,
+            CausalLmCueAxisOptions { gain: 0., ..opt },
+        )
+        .unwrap();
+    assert!(quiet.route.is_none());
+    assert!(quiet.candidates.iter().all(|r| r.mean_gradient_l2 == 0.));
+    assert_eq!(quiet.shared_mean_gradient_l2, 0.);
+}
+
+#[test]
+fn invalid_axis_banks_fail_before_a_decoder_call_and_duplicate_embeddings_tie_by_id() {
+    let mut weights = parameters();
+    let table = &mut weights.get_mut("wte.weight").unwrap().1;
+    table.copy_within(4..8, 8);
+    let model = attach(
+        NativeCausalLm::from_gpt2_json(
+            &serde_json::to_vec(&config()).unwrap(),
+            &archive(&weights),
+            Default::default(),
+        )
+        .unwrap(),
+        SITE,
+    );
+    let opts = CausalLmCueAxisOptions {
+        position: 0,
+        gain: 16.,
+        max_cache_values: CAP,
+    };
+    let targets = [7, 6];
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    for (ids, lens, ys, op) in [
+        (&[1, 0, 2, 0][..], &[2, 2][..], &targets[..], opts),
+        (&[1, 0, 3, 16], &[2, 2], &targets, opts),
+        (&[1, 0, 3, 0], &[2, 2], &[7, 23], opts),
+        (&[1, 0, 3, 0], &[2, 2], &[7], opts),
+        (&[1, 0, 3, 0], &[2, 1], &targets, opts),
+        (
+            &[1, 0, 3, 0],
+            &[2, 2],
+            &targets,
+            CausalLmCueAxisOptions {
+                position: 2,
+                ..opts
+            },
+        ),
+        (
+            &[1, 0, 3, 0],
+            &[2, 2],
+            &targets,
+            CausalLmCueAxisOptions {
+                max_cache_values: 1,
+                ..opts
+            },
+        ),
+    ] {
+        assert!(model.fit_token_cue_axis(SITE, ids, lens, ys, op).is_err());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+    let fit = model
+        .fit_token_cue_axis(SITE, &[1, 0, 3, 0, 2, 0], &[2; 3], &[7, 6, 7], opts)
+        .unwrap();
+    assert_eq!(fit.skipped_coincident_pairs, 1);
+    assert_eq!(fit.candidates.len(), 2);
+    assert_eq!(
+        fit.candidates[0].mean_gradient_l2,
+        fit.candidates[1].mean_gradient_l2
+    );
+    assert_eq!(fit.route.unwrap().positive_id, 1);
+}
+
+#[test]
 fn input_embedding_route_uses_only_the_named_prefix_position_and_pulls_back_to_the_shared_vector() {
     let mut weights = parameters();
     let table = &mut weights.get_mut("wte.weight").unwrap().1;

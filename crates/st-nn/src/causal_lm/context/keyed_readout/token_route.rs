@@ -135,7 +135,7 @@ impl Partials {
     }
 }
 
-fn contrast(x: &[f32], a: &[f32], b: &[f32]) -> CausalLmResult<f32> {
+pub(super) fn contrast(x: &[f32], a: &[f32], b: &[f32]) -> CausalLmResult<f32> {
     let (mut n, mut d) = (Partials::default(), Partials::default());
     for ((&x, &a), &b) in x.iter().zip(a).zip(b) {
         if a == b {

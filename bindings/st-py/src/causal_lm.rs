@@ -355,6 +355,54 @@ impl PyNativeCausalLm {
 
 #[pymethods]
 impl PyNativeCausalLm {
+    /// Select two observed training IDs by their next-token cue gradients at zero cue.
+    #[pyo3(signature=(path, flat_prompt_ids, lengths, targets, *, position, gain, max_cache_values=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn fit_token_cue_axis(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        flat_prompt_ids: &Bound<'_, PyAny>,
+        lengths: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        use st_nn::causal_lm::{CausalLmCueAxisOptions, NativeCausalLmContext};
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        reject_bool(gain)?;
+        let options = CausalLmCueAxisOptions {
+            position: dimension(position)?,
+            gain: gain.extract()?,
+            max_cache_values: limit(
+                max_cache_values,
+                NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+            )?,
+        };
+        let n = lengths.len()?;
+        if !(2..=NativeCausalLm::MAX_CUE_AXIS_ROWS).contains(&n) || n != targets.len()? {
+            return Err(error(
+                "cue axis needs one target per training prefix and 2..256 rows",
+            ));
+        }
+        let lengths = tokens(lengths, n)?;
+        let count = self
+            .inner
+            .cue_axis_input_count(path, &lengths, options)
+            .map_err(error)?;
+        let flat = tokens(flat_prompt_ids, count)?;
+        let targets = tokens(targets, n)?;
+        let fit = py
+            .detach(|| {
+                self.inner
+                    .fit_token_cue_axis(path, &flat, &lengths, &targets, options)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(fit).map_err(error)?)
+    }
+
     /// Prepare one cached prefix for cue-conditioned prediction and cue-only token learning.
     #[pyo3(signature=(path,prompt_ids,*,max_cache_values=None))]
     fn prepare_keyed_readout(

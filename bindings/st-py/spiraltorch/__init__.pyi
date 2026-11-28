@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from os import PathLike
-from typing import Any, Callable, ContextManager, Dict, Iterable, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple, overload
+from typing import Any, Callable, ContextManager, Dict, Iterable, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple, TypedDict, overload
 from types import ModuleType
 
 from .optim import Amegagrad, amegagrad
@@ -22,6 +22,29 @@ from .hf_geometry_trainer import hf_geometry_trainer_class as hf_geometry_traine
 
 from .hf_geometry_dataset import HfGeometryDataset as HfGeometryDataset
 from .channel_affine import ChannelAffineAdapter as ChannelAffineAdapter, channel_affine_autograd as channel_affine_autograd
+
+class _TokenCueRoute(TypedDict):
+    position: int
+    positive_id: int
+    negative_id: int
+
+class _CueAxisCandidate(TypedDict):
+    route: _TokenCueRoute
+    mean_gradient_l2: float
+
+class _CueAxisFit(TypedDict):
+    schema: str
+    base_id: str
+    geometry_id: str | None
+    lora_id: str | None
+    site: str
+    gain: float
+    examples: int
+    observed_ids: list[int]
+    skipped_coincident_pairs: int
+    shared_mean_gradient_l2: float
+    candidates: list[_CueAxisCandidate]
+    route: _TokenCueRoute | None
 
 class ChannelAffineKernel:
     def __init__(self, *, max_values: int | None = None) -> None: ...
@@ -128,6 +151,7 @@ class NativePrefixResidualMetric:
 class NativeCausalLm:
     def prepare_keyed_readout(self, path: str, prompt_ids: Sequence[int], *, max_cache_values: int | None = None) -> NativeCausalLmKeyedReadout: ...
     def prepare_token_routed_readout(self, path: str, prompt_ids: Sequence[int], *, position: int, positive_id: int, negative_id: int, max_cache_values: int | None = None) -> NativeCausalLmKeyedReadout: ...
+    def fit_token_cue_axis(self, path: str, flat_prompt_ids: Sequence[int], lengths: Sequence[int], targets: Sequence[int], *, position: int, gain: float, max_cache_values: int | None = None) -> _CueAxisFit: ...
     def rank_one_projection(self, site: Literal["query", "key", "value", "output"], *,
                             layer: int, left_f64le: bytes, right_f64le: bytes | None = None) -> NativeCausalLmRankOneProjection: ...
     def restore_rank_one_with_retention(self, payload: str | bytes, expected_id: str,

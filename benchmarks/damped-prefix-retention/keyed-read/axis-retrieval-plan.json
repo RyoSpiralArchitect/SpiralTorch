@@ -1,0 +1,15 @@
+{
+  "schema": "spiraltorch.fitted_axis_retrieval_plan.v1",
+  "fixture_sha256": "1c76e3a53b92ec9d7496dbd84f2d348abe550656b5afd61822dc27d53d1e21e7",
+  "input_id": "064842e939f15623e18205cf22a86bfda7c99bd897087ebfb9b2fa340a1a868a",
+  "markers": [0,1,2,3,4,5], "payloads": [6,7,8], "noise": [9,10],
+  "seeds": [73491,28415,95326], "frames_per_partition": 3,
+  "site": "transformer.h.1.mlp", "position": 0, "gain": 16.0, "max_cache_values": 256,
+  "steps": 4, "step_l2": 0.0625, "arms": ["neutral","shared","fixed","sham","fitted"],
+  "task": "Even input markers request the left payload, odd markers the right. Cross every distinct ordered pair from three payload IDs with each five-bit filler and all eligible markers. IDs (marker,left,n0,n1,right,n2,n3,n4) use disjoint alphabets. Gold depends only on the declared rule, not on model outputs or embeddings.",
+  "split": "Fold j excludes markers 2j and 2j+1 from every training input. Test all six markers using three new filler patterns per fold. Never reuse the same five-bit pattern in either partition across the three folds. The two unseen markers in each frame ask opposite questions about exactly the same remaining input. The 108 primary inputs reuse nine held-out filler patterns and six marker identities; not independent draws.",
+  "axis": "One fit on all training rows with true targets; a second, equal-cost sham on the same rows and marginal label counts. For each ordered payload pair and filler, sham chooses left for the first two of four sorted training markers on even frames, last two on odd frames. It keeps congruent and incongruent roles exactly balanced. Fit scores use only training examples; lower ID is the positive anchor. Fixed pair is the first two sorted training markers. Shared uses no axis. Neutral uses no cue. If a required axis is absent or a full batch has no nonzero finite descent direction, stop without substituting a different arm.",
+  "learning": "All four learned arms independently start at zero and use TRUE targets, normalized full-batch descent, the same four fixed-length steps and gain. Fit uses original packed forward; all learning and evaluation use the same original packed forward. No decoder parameters change. The two data-selected arms have an additional axis-selection cost: same update budget is not the same total compute. No held-out logits or losses during fitting.",
+  "gates": "Benefit requires fitted to beat neutral in both mean full-vocabulary NLL and count of BOTH strict gold-over-foil margins positive per opposite-marker frame, in every unseen fold. Axis choice requires strictly lower unseen NLL than shared, fixed AND sham in every fold. Score only after fitting all cues; collect seen-marker results separately. Do not tune after execution.",
+  "budget": {"axis_fits":6, "origin_gradient_queries":432, "cue_gradient_queries":3456, "cue_updates":48, "scored_logits":1620, "model_updates":0}
+}

@@ -8,6 +8,7 @@ import {checkPrefixTransport} from './native_prefix_transport.mjs';
 import {checkDampedPrefixTransport} from './native_damped_prefix_transport.mjs';
 import {checkKeyedReadout} from './native_keyed_readout.mjs';
 import {checkTokenCueRoute} from './native_token_cue_route.mjs';
+import {checkCueAxis} from './native_cue_axis.mjs';
 import {checkCachedLines} from './native_cached_lines.mjs';
 import {checkLineGradients} from './native_line_gradients.mjs';
 import {checkLineOwners} from './native_line_owners.mjs';
@@ -22,6 +23,8 @@ const fixture = JSON.parse(readFileSync(new URL('./native_causal_lm_fixture.json
 const selected = [];
 const report = checkNativeCausalLm(M, fixture, item => selected.push(item));
 const models = JSON.parse(readFileSync(new URL('./native_causal_lm_cache_fixture.json', import.meta.url)));
+report.fitted_cue_axis = checkCueAxis(M,models,process.env.ST_CUE_AXIS_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_CUE_AXIS_BRIDGE)) : undefined);
 report.token_cue_route = checkTokenCueRoute(M,models,JSON.parse(readFileSync(new URL('./native_token_cue_midpoints.json',import.meta.url))),process.env.ST_TOKEN_CUE_ROUTE_BRIDGE
   ? JSON.parse(readFileSync(process.env.ST_TOKEN_CUE_ROUTE_BRIDGE)) : undefined);
 report.keyed_next_token = checkKeyedReadout(M,models,process.env.ST_KEYED_READOUT_BRIDGE

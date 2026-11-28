@@ -25,6 +25,59 @@ fn cue_response(radius: &JsValue) -> Result<CausalLmCueResponse, JsValue> {
 
 #[wasm_bindgen]
 impl NativeCausalLm {
+    #[wasm_bindgen(js_name=fitTokenCueAxisJson)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_token_cue_axis_json(
+        &self,
+        path: &JsString,
+        flat: &Uint32Array,
+        lengths: &Uint32Array,
+        targets: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] position: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_cache_values: &JsValue,
+    ) -> Result<String, JsValue> {
+        let n = id_count(lengths, Decoder::MAX_CUE_AXIS_ROWS)?;
+        let count = id_count(flat, Decoder::MAX_CUE_AXIS_IDS)?;
+        if n < 2 || id_count(targets, Decoder::MAX_CUE_AXIS_ROWS)? != n {
+            return Err(js_error(
+                "cue axis needs one target per training prefix and at least two rows",
+            ));
+        }
+        let options = st_nn::causal_lm::CausalLmCueAxisOptions {
+            position: js_u32(position, "cue position")? as usize,
+            gain: gain_value(gain)?,
+            max_cache_values: cache_value_limit(max_cache_values)?,
+        };
+        // Snapshot all three JS arrays before growing linear memory for any of them.
+        let (flat, lengths, targets) = (
+            id_snapshot(flat, count)?,
+            id_snapshot(lengths, n)?,
+            id_snapshot(targets, n)?,
+        );
+        let path = geometry_site(path)?;
+        let words = |v: Uint32Array| {
+            v.to_vec()
+                .into_iter()
+                .map(|x| x as usize)
+                .collect::<Vec<_>>()
+        };
+        let lengths = words(lengths);
+        if self
+            .model
+            .cue_axis_input_count(&path, &lengths, options)
+            .map_err(js_error)?
+            != count
+        {
+            return Err(js_error("cue axis flat input differs from prefix lengths"));
+        }
+        let fit = self
+            .model
+            .fit_token_cue_axis(&path, &words(flat), &lengths, &words(targets), options)
+            .map_err(js_error)?;
+        serde_json::to_string(&fit).map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name=prepareKeyedReadout)]
     pub fn prepare_keyed_readout(
         &self,

@@ -1,5 +1,7 @@
 use super::*;
 use std::borrow::Cow;
+mod axis_fit;
+pub use axis_fit::{CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions};
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};
 

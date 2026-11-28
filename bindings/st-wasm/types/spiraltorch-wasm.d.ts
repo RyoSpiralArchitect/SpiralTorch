@@ -46,6 +46,7 @@ declare module "spiraltorch-wasm" {
         prefill(promptIds: Uint32Array, maxCacheValues: number): NativeCausalLmContext;
         prepareKeyedReadout(path: string, prompt: Uint32Array, maxCacheValues: number): NativeCausalLmKeyedReadout;
         prepareTokenRoutedReadout(path: string, prompt: Uint32Array, maxCacheValues: number, position: number, positiveId: number, negativeId: number): NativeCausalLmKeyedReadout;
+        fitTokenCueAxisJson(path: string, flat: Uint32Array, lengths: Uint32Array, targets: Uint32Array, position: number, gain: number, maxCacheValues: number): string;
         /** Preflight only: chunk schedule, rectangular attention pairs and geometry prefix work. */
         planChunkedPrefillJson(promptTokens: number, maxCacheValues: number, maxChunkSteps?: number): string;
         /** Prefill a known prompt in bounded chunks with one terminal vocabulary projection. */
