@@ -153,3 +153,27 @@ ST_KEYED_DAMPED_TRANSPORT_BRIDGE="$NEW_BRIDGE" node bindings/st-wasm/tests/nativ
 The [exchange and browser instructions](../../../docs/python/keyed-prefix-transport.md#continue-a-python-update-in-wasm)
 exercise an actual second update across runtimes and the optional browser
 reference. Numerical agreement here is not evidence of natural-language quality.
+
+## Paired role retrieval
+
+The [fixed plan](paired-role-plan.json) and [inputs](paired-role-inputs.json)
+were set without looking at these outputs. Position 1 now contains a filler
+instead of a payload, so no prompt repeats the previous axis experiment.
+The four residual objectives share the same training-only axis, frozen common
+vector and update distance. The decoder never updates. The [complete result](paired-role-results.json)
+retains all 648 vocabulary rows; the [summary](paired-role-summary.json) is
+recomputed from them. Shared-only has the lowest pooled NLL; all six arms
+still choose the same payload under opposite instructions in all 54 frames.
+An **exploratory** read of the frozen embeddings found that one held marker
+pair already occupied opposite poles (+1 and -1). Even that fold had zero
+both-correct frames. This rules out identical input coordinates as a complete
+explanation, not other routing, learning or readout limitations.
+
+```sh
+python -I -S -B examples/learn_paired_role_cue.py --plan-only
+python -I -S -B benchmarks/damped-prefix-retention/keyed-read/audit_paired_role.py
+# Optional: actual synthetic learning, with a matching installed dev wheel.
+python -I -B examples/learn_paired_role_cue.py --output /path/to/new-result.json
+python -I -B bindings/st-py/tests/test_native_role_cue.py --emit-bridge /path/to/new-bridge.json
+ST_ROLE_CUE_BRIDGE=/path/to/new-bridge.json node bindings/st-wasm/tests/native_causal_lm_node.mjs "$WASM_JS"
+```

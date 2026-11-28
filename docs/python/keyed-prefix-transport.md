@@ -344,6 +344,49 @@ an installed development wheel. Checking the saved scores with
 `python -I -S -B benchmarks/damped-prefix-retention/keyed-read/audit_axis_retrieval.py`
 needs no model or ML package.
 
+### Train a shared cue and an instruction residual
+
+In the development build, a token-routed readout can query its frozen history
+with `q = shared + s * role`. The coordinate `s` comes only from the named
+input token. Setting `shared=0` recovers the earlier routed cue; setting
+`role=0` recovers an ordinary shared query. The two vectors are external:
+neither the base model nor its geometry checkpoint changes.
+
+```python
+# keyed is the NativeCausalLm with keyed transport from the examples above.
+m = keyed.with_forward_readout_storage("original_packed")
+route = dict(position=0, positive_id=2, negative_id=5)
+def read(ids):
+    return m.prepare_token_routed_readout(site, ids, **route)
+
+left, right = read([2, 9, 7, 1, 4]), read([5, 9, 7, 1, 4])
+b, d = [0.0] * left.width, [0.0] * left.width
+step = left.paired_role_cue_gradient(right, b, d, 7, 4, 16.0, "weakest_lane")
+# One illustrative SGD update of d only; b could use step["shared_gradient"].
+d = [x - 0.1 * g for x, g in zip(d, step["role_gradient"])]
+logits = read([2, 3, 4, 7]).role_cue_logits(b, d, 16.0)  # no target, foil or second prefix
+```
+
+The first training prefix favors the first candidate and the second favors
+the second candidate. Supply genuinely matched instructions: the runtime
+checks the model/adapter identities, arithmetic, site and route, not the
+meaning of your prompts. Prepare both before taking gradients or select
+`original_packed` to avoid mixing cold and warm head traversal. `binary`
+averages the two conditional losses; `rank` trains their contrast;
+`weakest_lane` trains the worse signed margin, splitting ties. `anchored_rank`
+also takes `reference_center` and positive `stiffness`. All return
+`score`, `shared_gradient` and `role_gradient`; use `role_cue_nll_gradient`
+for full-vocabulary CE on one prefix instead. Rust owns the objectives and
+pullbacks; WASM exposes `roleCueLogits`, `roleCueNllGradientJson` and
+`pairedRoleCueGradientJson` on the same prepared readout.
+
+The [registered synthetic comparison](../../benchmarks/damped-prefix-retention/keyed-read/paired-role-plan.json)
+froze the shared vector before training its role residual. All six arms picked
+the same payload for the two opposite instructions in all 54 unseen frames.
+Mean full-vocabulary NLL was 2.48662 with only the shared cue, 2.48880 with
+a CE-trained residual, and 2.48904 with the weakest-lane residual. Neither
+registered gate passed. [Scores and model-free replay](../../benchmarks/damped-prefix-retention/keyed-read/README.md#paired-role-retrieval).
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query
