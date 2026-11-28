@@ -1,0 +1,18 @@
+{
+  "schema": "spiraltorch.role_margin_training_probe_plan.v1",
+  "parent_commit": "3df4e8caa711a3d992f38bff3b2de6cd9bc59ddc",
+  "source_hashes": {
+    "paired-role-inputs.json": "3c8599dd609ab046fd28055ce406751cb861798e7895fb80e1582bbcd7f52c7c",
+    "paired-role-results.json": "30b04f59e279cb7051586be7dcabbd8bf9b84173bdb1801e3c288dab9282b18b",
+    "paired-role-plan.json": "c183be834710dd5d62a861f7cb16f88c997e1ee41e5a8d689ae671ce1eb50146"
+  },
+  "fixture_sha256": "1c76e3a53b92ec9d7496dbd84f2d348abe550656b5afd61822dc27d53d1e21e7",
+  "target_margin": 0.015625,
+  "site": "transformer.h.1.mlp", "gain": 16, "cap": 256,
+  "scope": "Original_packed tiny frozen decoder, only the original 36 training pairs in each of three folds. Use only saved model/geometry IDs, fit.route, shared b and weakest_lane d. Cast vectors to f32 before computing per-fold radius ||d||2. No refit, parameter updates, test-prefix evaluation, pretrained weights, GPU or generation.",
+  "conditions": ["shared", "learned", "mirror", "local"],
+  "probe": "Score both lanes with shared alone (d=0), with learned d, and its sign reversal. Fix the initially weaker gold-minus-foil lane (smaller margin, even marker first on exact tie). With both labels known, request one native minimum linearized role-only correction on that lane, aiming at target_margin within the learned endpoint radius. Score BOTH lanes at that candidate. Cross-check its returned before/after against independent inference logits. A separate local vector for every labeled frame is a control, never a deployable predictor or a global optimum.",
+  "analysis": "Within each condition classify the initially nonpositive weaker lane as wrong_way (change<0), flat (=0), right_short (positive change, final<=0), crossed (final>0). Count initially positive pairs separately, both-correct counts, signed mean gains, and local first-order possibility (before + radius * gradient norm > 0). The bound concerns only the origin's affine approximation; no global reachability claim. Compare learned and mirror on identical frames. Finite-difference or held-out tuning is excluded from this study.",
+  "decision": "Call the learned direction predominantly aligned only if more initially failing lanes improve than worsen in every fold; predominantly opposed uses the converse. Report whether the optimistic first-order budget is insufficient on a strict majority of initially failing pairs in each fold, separately from measured recovery. If neither directional rule holds, report mixed. Keep ties, all folds and all four arms.",
+  "budget": {"folds": 3, "pairs": 108, "prepared_prefixes": 216, "inference_logits": 864, "one_lane_proposals": 108, "training_updates": 0, "test_prefixes": 0}
+}
