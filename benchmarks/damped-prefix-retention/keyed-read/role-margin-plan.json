@@ -1,6 +1,7 @@
 {
   "schema": "spiraltorch.role_margin_training_probe_plan.v1",
   "parent_commit": "3df4e8caa711a3d992f38bff3b2de6cd9bc59ddc",
+  "training_extract_sha256": "46b65e04fac628a91cc05770098ee76f9360e4d68c5bd849ee6a67e8a1ce06e1",
   "source_hashes": {
     "paired-role-inputs.json": "3c8599dd609ab046fd28055ce406751cb861798e7895fb80e1582bbcd7f52c7c",
     "paired-role-results.json": "30b04f59e279cb7051586be7dcabbd8bf9b84173bdb1801e3c288dab9282b18b",
