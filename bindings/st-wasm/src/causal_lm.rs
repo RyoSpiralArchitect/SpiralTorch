@@ -50,9 +50,9 @@ export function causalLmIdSnapshot(value, admitted) {
     return result;
 }
 export function causalLmCueSnapshot(value, width) {
-    if (brand(value) !== 'Float32Array') throw new TypeError('geometry cue must be a Float32Array');
+    if (brand(value) !== 'Float32Array') throw new TypeError('keyed prefix vector must be a Float32Array');
     ordinary(buffer(value));
-    if (length(value) !== width) throw new RangeError('cue must have exactly the placement width');
+    if (length(value) !== width) throw new RangeError('keyed prefix vector must have exactly the placement width');
     const result = new Floats(width);
     copy(result, value);
     return result;
@@ -75,6 +75,14 @@ fn admitted_ids(ids: &Uint32Array, admitted: usize) -> Result<Vec<usize>, JsValu
         .into_iter()
         .map(|id| id as usize)
         .collect())
+}
+
+fn geometry_site(path: &JsString) -> Result<String, JsValue> {
+    bounded_json_string_from_js(
+        path,
+        Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
+        "geometry site",
+    )
 }
 
 fn cache_value_limit(value: &JsValue) -> Result<usize, JsValue> {
@@ -596,11 +604,7 @@ impl NativeCausalLmContext {
 
     #[wasm_bindgen(js_name = keyedPrefixWidth)]
     pub fn keyed_prefix_width(&self, path: &JsString) -> Result<usize, JsValue> {
-        let path = bounded_json_string_from_js(
-            path,
-            Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
-            "geometry site",
-        )?;
+        let path = geometry_site(path)?;
         self.inner.keyed_prefix_width(&path).map_err(js_error)
     }
 
@@ -611,14 +615,28 @@ impl NativeCausalLmContext {
         path: &JsString,
         cue: &Float32Array,
     ) -> Result<Vec<f32>, JsValue> {
-        let path = bounded_json_string_from_js(
-            path,
-            Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
-            "geometry site",
-        )?;
-        let width = self.inner.keyed_prefix_width(&path).map_err(js_error)?;
+        let q = cue_snapshot(cue, self.inner.hidden_width())?;
+        let path = geometry_site(path)?;
         self.inner
-            .read_keyed_prefix(&path, &cue_snapshot(cue, width)?.to_vec())
+            .read_keyed_prefix(&path, &q.to_vec())
+            .map_err(js_error)
+    }
+
+    /// Cue-only pullback at the existing cache position. No decoder or parameter update.
+    #[wasm_bindgen(js_name = readKeyedPrefixCueVjp)]
+    pub fn read_keyed_prefix_cue_vjp(
+        &self,
+        path: &JsString,
+        cue: &Float32Array,
+        upstream: &Float32Array,
+    ) -> Result<Vec<f32>, JsValue> {
+        // Even copying the site string can grow linear memory and detach a JS input view.
+        let width = self.inner.hidden_width();
+        let q = cue_snapshot(cue, width)?;
+        let dy = cue_snapshot(upstream, width)?;
+        let path = geometry_site(path)?;
+        self.inner
+            .read_keyed_prefix_cue_vjp(&path, &q.to_vec(), &dy.to_vec())
             .map_err(js_error)
     }
 

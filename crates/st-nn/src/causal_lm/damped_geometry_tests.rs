@@ -2,15 +2,12 @@ use super::*;
 use crate::geometry_artifact::{DampedPrefixTransportConfig, PrefixRotation};
 
 // Enumerate all stored rows at their original lag, without writing the cue.
-fn read_lags(rows: &Tensor, cue: &[f32], retention: f64) -> Vec<f32> {
+fn read_lags(rows: &Tensor, cue: &[f64], retention: f64) -> Vec<f64> {
     let (steps, width) = rows.shape();
     let mut out = vec![0.; width];
     for i in (0..width).step_by(2) {
         let n = (width - i).min(2);
-        let q = [
-            f64::from(cue[i]),
-            if n == 2 { f64::from(cue[i + 1]) } else { 0. },
-        ];
+        let q = [cue[i], if n == 2 { cue[i + 1] } else { 0. }];
         let len = |v: [f64; 2]| (1. + v[0] * v[0] + v[1] * v[1]).sqrt();
         let (mut sum, mut mass) = ([0.; 2], 0.);
         for (t, row) in rows.data().chunks_exact(width).enumerate() {
@@ -34,7 +31,7 @@ fn read_lags(rows: &Tensor, cue: &[f32], retention: f64) -> Vec<f32> {
             }
         }
         for j in 0..n {
-            out[i + j] = (sum[j] / mass) as f32;
+            out[i + j] = sum[j] / mass;
         }
     }
     out
@@ -114,9 +111,36 @@ fn query_cached_geometry_reads_the_named_site_without_writing_or_decoding() {
         assert_eq!(ctx.keyed_prefix_width(path).unwrap(), rows.shape().1);
         let retention = model.damped_prefix_transport_retention(path).unwrap();
         for cue in cues {
-            let expected = read_lags(&rows, &cue, retention);
+            let q = cue.map(f64::from);
+            let expected: Vec<_> = read_lags(&rows, &q, retention)
+                .into_iter()
+                .map(|v| v as f32)
+                .collect();
+            let upstream = [0.25, -0.75, 1., 0.5];
+            let objective = |q: &[f64]| {
+                read_lags(&rows, q, retention)
+                    .iter()
+                    .zip(upstream)
+                    .map(|(v, d)| v * f64::from(d))
+                    .sum::<f64>()
+            };
+            let numeric = std::array::from_fn::<_, 4, _>(|i| {
+                let (mut a, mut b) = (q, q);
+                a[i] += 1e-5;
+                b[i] -= 1e-5;
+                (objective(&a) - objective(&b)) / 2e-5
+            });
             for prepared in [&ctx, &branch, &chunked, &last] {
                 close(&prepared.read_keyed_prefix(path, &cue).unwrap(), &expected);
+                let dq = prepared
+                    .read_keyed_prefix_cue_vjp(path, &cue, &upstream)
+                    .unwrap();
+                for (d, reference) in dq.iter().zip(numeric) {
+                    assert!(
+                        (f64::from(*d) - reference).abs() < 1e-9 + reference.abs() * 2e-5,
+                        "{path}: {d} vs {reference}"
+                    );
+                }
             }
         }
         assert_ne!(
@@ -138,6 +162,9 @@ fn query_cached_geometry_reads_the_named_site_without_writing_or_decoding() {
     assert!(ctx.read_keyed_prefix(paths[0], &[f32::NAN; 4]).is_err());
     assert!(ctx.read_keyed_prefix(paths[0], &[0.; 3]).is_err());
     let before = root.read_keyed_prefix(paths[1], &cues[2]).unwrap();
+    let _ = branch
+        .read_keyed_prefix_cue_vjp(paths[1], &cues[1], &cues[2])
+        .unwrap();
     let _ = branch.read_keyed_prefix(paths[1], &cues[0]).unwrap();
     assert_eq!(root.read_keyed_prefix(paths[1], &cues[2]).unwrap(), before);
     #[cfg(not(target_arch = "wasm32"))]

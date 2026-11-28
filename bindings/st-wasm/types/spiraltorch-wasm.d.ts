@@ -73,6 +73,9 @@ declare module "spiraltorch-wasm" {
         readonly geometryArtifactId: string | undefined;
         nextLogits(): Float32Array;
         withSuffix(suffixIds: Uint32Array): NativeCausalLmContext;
+        keyedPrefixWidth(path: string): number;
+        readKeyedPrefix(path: string, cue: Float32Array): Float32Array;
+        readKeyedPrefixCueVjp(path: string, cue: Float32Array, upstream: Float32Array): Float32Array;
         /** Full-vocabulary NLLs including one stop per sorted line; IDs packed by candidate. */
         scoreLinesJson(content: Uint32Array, lengths: Uint32Array, stopId: number, maxTileValues?: number): string;
         free(): void;

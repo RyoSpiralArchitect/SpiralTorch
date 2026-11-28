@@ -8,6 +8,22 @@ pub struct PyNativeCausalLmContext {
     inner: NativeCausalLmContext,
 }
 
+fn hidden_row(value: &Bound<'_, PyAny>, width: usize, role: &str) -> PyResult<Vec<f32>> {
+    if value.len()? != width {
+        return Err(error(format!(
+            "keyed prefix {role} must have exactly the placement width"
+        )));
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(width).map_err(error)?;
+    for i in 0..width {
+        let v = value.get_item(i)?;
+        reject_bool(&v)?;
+        raw.push(v.extract::<f32>()?);
+    }
+    Ok(raw)
+}
+
 #[pymethods]
 impl PyNativeCausalLmContext {
     #[getter]
@@ -92,19 +108,22 @@ impl PyNativeCausalLmContext {
         cue: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<f32>> {
         let width = self.inner.keyed_prefix_width(path).map_err(error)?;
-        if cue.len()? != width {
-            return Err(error(
-                "keyed prefix cue must have exactly the placement width",
-            ));
-        }
-        let mut raw = Vec::new();
-        raw.try_reserve_exact(width).map_err(error)?;
-        for i in 0..width {
-            let v = cue.get_item(i)?;
-            reject_bool(&v)?;
-            raw.push(v.extract::<f32>()?);
-        }
+        let raw = hidden_row(cue, width, "cue")?;
         py.detach(|| self.inner.read_keyed_prefix(path, &raw))
+            .map_err(error)
+    }
+    /// Differentiate a cached read with respect to its cue, holding the history fixed.
+    fn read_keyed_prefix_cue_vjp(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        cue: &Bound<'_, PyAny>,
+        upstream: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<f32>> {
+        let width = self.inner.keyed_prefix_width(path).map_err(error)?;
+        let q = hidden_row(cue, width, "cue")?;
+        let dy = hidden_row(upstream, width, "upstream")?;
+        py.detach(|| self.inner.read_keyed_prefix_cue_vjp(path, &q, &dy))
             .map_err(error)
     }
     #[getter]

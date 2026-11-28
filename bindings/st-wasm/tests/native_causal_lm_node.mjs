@@ -15,7 +15,7 @@ import {checkLineSession} from './native_line_session.mjs';
 
 const glue = pathToFileURL(resolve(process.argv[2]));
 const M = await import(glue);
-await M.default({module_or_path: readFileSync(new URL(glue.href.replace(/\.js$/, '_bg.wasm')))});
+const wasm = await M.default({module_or_path: readFileSync(new URL(glue.href.replace(/\.js$/, '_bg.wasm')))});
 const fixture = JSON.parse(readFileSync(new URL('./native_causal_lm_fixture.json', import.meta.url)));
 const selected = [];
 const report = checkNativeCausalLm(M, fixture, item => selected.push(item));
@@ -26,7 +26,7 @@ report.prefix_transport = checkPrefixTransport(M, models, JSON.parse(readFileSyn
 report.damped_prefix_transport = checkDampedPrefixTransport(M, models, process.env.ST_DAMPED_TRANSPORT_BRIDGE
   ? JSON.parse(readFileSync(process.env.ST_DAMPED_TRANSPORT_BRIDGE)) : undefined);
 report.keyed_damped_prefix_transport = checkDampedPrefixTransport(M, models, process.env.ST_KEYED_DAMPED_TRANSPORT_BRIDGE
-  ? JSON.parse(readFileSync(process.env.ST_KEYED_DAMPED_TRANSPORT_BRIDGE)) : undefined, true);
+  ? JSON.parse(readFileSync(process.env.ST_KEYED_DAMPED_TRANSPORT_BRIDGE)) : undefined, true, wasm);
 const owners = JSON.parse(readFileSync(new URL('./native_line_owners_bridge.json',import.meta.url)));
 report.line_envelope=checkLineEnvelope(M,models,owners,process.env.ST_SYNTHETIC_ENVELOPE_CUTS
   ? JSON.parse(readFileSync(process.env.ST_SYNTHETIC_ENVELOPE_CUTS)) : undefined);

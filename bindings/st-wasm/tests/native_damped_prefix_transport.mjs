@@ -1,5 +1,52 @@
+// Fit only the cue. The two targets are synthetic reads of the very same history.
+function cueSteps(ctx, site, cues, reads) {
+  return reads.slice(1).map(target => {
+    const dy = Float32Array.from(reads[0], (v, i) => v-target[i]);
+    const gradient = ctx.readKeyedPrefixCueVjp(site, cues[0], dy);
+    const norm = Math.hypot(...gradient);
+    if (!Number.isFinite(norm) || norm === 0 || gradient.length !== cues[0].length) throw Error('invalid cue gradient');
+    const loss = row => row.reduce((s,v,i) => s+(v-target[i])**2,0)/2;
+    const moved = sign => ctx.readKeyedPrefix(site, Float32Array.from(gradient, g => sign*g/(16*norm)));
+    const before = loss(reads[0]), descent = loss(moved(-1)), ascent = loss(moved(1));
+    if (!(descent < before && before < ascent)) throw Error('cue-only step did not separate descent from ascent');
+    return {gradient, before, descent, ascent};
+  });
+}
+
+function nonneutralVjps(ctx, site, cues) {
+  const dy = Float32Array.of(.25, -.5, 1), h = 1/32;
+  return cues.map(q => {
+    const grad = ctx.readKeyedPrefixCueVjp(site, q, dy);
+    if (grad.length !== q.length) throw Error('wrong nonneutral VJP width');
+    for (let i = 0; i < q.length; ++i) {
+      const hi = q.slice(), lo = q.slice();
+      hi[i] += h; lo[i] -= h;
+      const a = ctx.readKeyedPrefix(site, hi), b = ctx.readKeyedPrefix(site, lo);
+      const fd = dy.reduce((v, d, j) => v+d*(a[j]-b[j]), 0)/(2*h);
+      if (!(Math.abs(grad[i]-fd) <= Math.max(8e-7, .006*Math.max(Math.abs(fd),Math.abs(grad[i])))))
+        throw Error('nonneutral VJP differs from forward differences');
+    }
+    return grad;
+  });
+}
+
+function checkModuleViews(wasm, ctx, site, q) {
+  const dy = Float32Array.of(.25, -.5, 1);
+  const expected = ctx.readKeyedPrefixCueVjp(site, q, dy);
+  const bytes = q.byteLength + dy.byteLength;
+  const ptr = wasm.__wbindgen_malloc(bytes, 4) >>> 0;
+  try {
+    const cue = new Float32Array(wasm.memory.buffer, ptr, q.length);
+    const upstream = new Float32Array(wasm.memory.buffer, ptr+q.byteLength, dy.length);
+    cue.set(q); upstream.set(dy);
+    const actual = ctx.readKeyedPrefixCueVjp(site, cue, upstream);
+    if (actual.length !== expected.length || !expected.every((v,i) => Object.is(v, actual[i])))
+      throw Error('module-backed inputs changed the cue gradient');
+  } finally { wasm.__wbindgen_free(ptr, bytes, 4); }
+}
+
 // Learn, restore and extend the same artificial decoder in Node or the browser.
-export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
+export function checkDampedPrefixTransport(M, fixture, python, keyed = false, wasm) {
   const need = (ok, why) => { if (!ok) throw Error(why); };
   const rejected = (fn, why) => {
     try { fn()?.free?.(); } catch { return; }
@@ -18,7 +65,8 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
   let menuReferences = 0, maxMenuError = 0;
   let pairReferences = 0, exactPairIds = 0;
   const cues = [[0, 0, 0], [1, -2, 3], [-1, 2, -3]].map(v => Float32Array.from(v));
-  let cachedCueReferences = 0;
+  let cachedCueReferences = 0, cueStepsChecked = 0, pinnedCueSteps = 0;
+  let nonneutralChecked = 0, nonneutralPinned = 0;
   const near = (a, b) => {
     need(a.length === b.length && a.length > 0, 'damped transport parity shape');
     const d = Math.max(...Array.from(a, (x, i) => Math.abs(x - b[i])));
@@ -46,6 +94,12 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
     const rotations = ['identity', 'quarter_turn', 'inverse_quarter_turn'];
     const beforeRows = [];
     if (python) need(Object.keys(python).length === rotations.length, 'incomplete Python controls');
+    const cueReference = keyed && python && rotations.some(turn => python[turn]?.cached_cue_steps !== undefined);
+    if (cueReference) need(rotations.every(turn => Array.isArray(python[turn]?.cached_cue_steps) &&
+      python[turn].cached_cue_steps.length === cues.length-1), 'incomplete Python cue steps');
+    const nonneutralReference = keyed && python && rotations.some(t => python[t]?.cached_nonneutral_vjps !== undefined);
+    if (nonneutralReference) need(rotations.every(t => Array.isArray(python[t]?.cached_nonneutral_vjps) &&
+      python[t].cached_nonneutral_vjps.length === cues.length-1), 'incomplete nonneutral Python VJPs');
     for (const rotation of rotations) {
       const owned = [], keep = h => (owned.push(h), h);
       try {
@@ -94,13 +148,20 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
         maxCache = Math.max(maxCache, near(child.nextLogits(), full), near(root.nextLogits(), after));
         if (keyed) {
           const original = root.nextLogits();
+          nonneutralChecked += nonneutralVjps(root, site, cues.slice(1)).length;
+          if (wasm) checkModuleViews(wasm, root, site, cues[1]);
           need(root.keyedPrefixWidth(site) === 3, 'wrong prefix cue width');
           const reads = cues.map(q => root.readKeyedPrefix(site, q));
+          cueStepsChecked += cueSteps(root, site, cues, reads).length;
           need(!exact(reads[1], reads[2]) && exact(reads[0], root.readKeyedPrefix(site, cues[0])),
             'cached read is insensitive to cue or mutates history');
           rejected(() => root.readKeyedPrefix(site, Float32Array.of(1)), 'short cue admitted');
           rejected(() => root.readKeyedPrefix(site, Float32Array.of(0, NaN, 0)), 'nonfinite cue admitted');
           rejected(() => root.readKeyedPrefix(site, new Uint32Array(3)), 'wrong cue type admitted');
+          for (const bad of [new Uint32Array(3), Float32Array.of(0, NaN, 1), Float32Array.of(1)]) {
+            rejected(() => root.readKeyedPrefixCueVjp(site, cues[0], bad), 'bad upstream admitted');
+            rejected(() => root.readKeyedPrefixCueVjp(site, bad, cues[0]), 'bad VJP cue admitted');
+          }
           need(exact(original, root.nextLogits()) && root.tokenCount === 6 &&
             root.cacheValues === 6 * 12 + stateWords, 'read changed decoder context');
         }
@@ -143,10 +204,38 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
             const expected = r.cached_cue_reads;
             need(pinnedCtx.geometryArtifactId === r.trained_id && expected?.length === cues.length,
               'wrong artifact or missing keyed Python cue readings');
-            cues.forEach((q,i) => {
-              maxPython = Math.max(maxPython, near(pinnedCtx.readKeyedPrefix(site, q), expected[i]));
+            const pinnedReads = cues.map(q => pinnedCtx.readKeyedPrefix(site, q));
+            pinnedReads.forEach((row,i) => {
+              maxPython = Math.max(maxPython, near(row, expected[i]));
               cachedCueReferences++;
             });
+            if (nonneutralReference) {
+              nonneutralVjps(pinnedCtx, site, cues.slice(1)).forEach((row,i) => {
+                const ref = r.cached_nonneutral_vjps[i];
+                need(Array.isArray(ref) && ref.length === row.length && ref.every(Number.isFinite) &&
+                  row.every((v,j) => Math.abs(v-ref[j]) <= 3e-5*Math.abs(ref[j])+1e-11),
+                'different nonneutral Python VJP');
+                nonneutralPinned++;
+              });
+            }
+            if (cueReference) {
+              const actual = cueSteps(pinnedCtx, site, cues, pinnedReads);
+              actual.forEach((a,i) => {
+                const b = r.cached_cue_steps[i];
+                need(Array.isArray(b.gradient) && b.gradient.length === a.gradient.length &&
+                  b.gradient.every(Number.isFinite), 'invalid Python cue gradient');
+                need([b.descent,b.before,b.ascent].every(Number.isFinite) &&
+                  b.descent >= 0 && b.descent < b.before && b.before < b.ascent, 'invalid Python cue losses');
+                const scale = Math.hypot(...b.gradient);
+                need(Number.isFinite(scale) && scale > 0 &&
+                  Math.hypot(...Array.from(a.gradient, (v,j) => v-b.gradient[j])) <= 3e-5*scale,
+                  'different Python cue gradient');
+                for (const k of ['before','descent','ascent']) {
+                  need(Math.abs(a[k]-b[k]) <= 3e-5*b.before, 'different Python cue loss: '+k);
+                }
+                pinnedCueSteps++;
+              });
+            }
           }
           maxPython = Math.max(maxPython,
             near(before, r.before), near(after, r.after), near(full, r.suffix),
@@ -161,9 +250,11 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false) {
     need(new Set(beforeRows).size === rotations.length, 'rotation choices collapsed');
   } finally { base.free(); }
   return {trained_cases: cases, max_abs_cached: maxCache, python_bridge: !!python,
+    ...(keyed ? {cue_steps_checked: cueStepsChecked, nonneutral_checked: nonneutralChecked} : {}),
     ...(python ? {max_abs_python: maxPython, exact_trained_ids: exactTrainedIds,
       fixed_reference_cases: fixedReferences, exact_fixed_ids: exactFixedIds,
       menu_reference_cases: menuReferences, max_abs_menu: maxMenuError,
       unit_pair_references: pairReferences, exact_unit_pair_ids: exactPairIds,
-      ...(keyed ? {pinned_cached_cue_references: cachedCueReferences} : {})} : {})};
+      ...(keyed ? {pinned_cached_cue_references: cachedCueReferences, pinned_cue_steps: pinnedCueSteps,
+        pinned_nonneutral_vjps: nonneutralPinned} : {})} : {})};
 }

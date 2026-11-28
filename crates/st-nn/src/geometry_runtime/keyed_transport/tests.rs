@@ -211,6 +211,233 @@ fn one_written_prefix_answers_both_cues_without_advancing() {
 }
 
 #[test]
+fn frozen_cue_vjp_has_no_write_path_and_treats_the_odd_lane_as_scalar() {
+    let turn = PrefixRotation::Identity;
+    let mut s = KeyedTransportState::new(3);
+    let q = [0., 0., 0.];
+    let dy = [1., -0.5, 1.];
+    assert!(s.read_prefix_cue_vjp(&q, &dy).is_err());
+    s.scan(&[2., 1., -1.], turn, 0.5, |_, _, _| {}, false);
+    assert_eq!(s.read_prefix_cue_vjp(&q, &dy).unwrap(), q);
+    s.scan(&[2., 1., 1.], turn, 0.5, |_, _, _| {}, false);
+    // At q=0: slope = 0.75 * Cov(value, disk_key), with lag weights 1/3 and 2/3.
+    let expected = 0.75 * 8. / (9. * 2f64.sqrt());
+    let d = s.read_prefix_cue_vjp(&q, &dy).unwrap();
+    assert_eq!(&d[..2], &[0., 0.]);
+    assert!((f64::from(d[2]) - expected).abs() < 3e-8);
+    assert_eq!(s.read_prefix_cue_vjp(&q, &[0.; 3]).unwrap(), q);
+    for (cue, g) in [
+        (&q[..2], &dy[..]),
+        (&q[..], &dy[..2]),
+        (&[0., f32::INFINITY, 0.][..], &dy[..]),
+        (&q[..], &[0., 0., f32::NAN][..]),
+    ] {
+        assert!(s.read_prefix_cue_vjp(cue, g).is_err());
+    }
+    assert_eq!(s.read_prefix_cue_vjp(&q, &dy).unwrap(), d);
+    assert_eq!(s.steps, 2);
+
+    let mut huge = KeyedTransportState::new(1);
+    huge.scan(&[-f32::MAX, f32::MAX], turn, 0.5, |_, _, _| {}, false);
+    assert!(huge.read_prefix_cue_vjp(&[0.], &[f32::MAX]).is_err());
+    assert!(huge.read_prefix_cue_vjp(&[1e12], &[1.]).unwrap()[0] > 0.);
+}
+
+#[test]
+fn frozen_cue_keeps_the_tiny_radial_derivative_on_a_saturated_diagonal() {
+    let mut s = KeyedTransportState::new(2);
+    s.scan(
+        &[-1., -1., 1., 1.],
+        PrefixRotation::Identity,
+        0.5,
+        |_, _, _| {},
+        false,
+    );
+    let x = 1e8_f32;
+    let inv = (1. + 2. * f64::from(x).powi(2)).sqrt().recip();
+    // Both value axes equal the same signed bit. Scalar mean=1/3, variance=8/9;
+    // after the disk chart its key coordinate is the signed bit / sqrt(3).
+    let mean_key = 1. / (3. * 3f64.sqrt());
+    let cov = 8. / (9. * 3f64.sqrt());
+    let denominator = 1. + 0.75 * mean_key * 2. * f64::from(x) * inv;
+    let expected = 2. * 0.75 * cov * inv.powi(3) / denominator.powi(2);
+    for dx in s.read_prefix_cue_vjp(&[x, x], &[1., 1.]).unwrap() {
+        assert!(
+            (f64::from(dx) / expected - 1.).abs() < 2e-6,
+            "{dx} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn frozen_cue_saturated_oblique_ray_retains_its_radial_direction() {
+    let mut s = KeyedTransportState::new(2);
+    s.scan(
+        &[-1., -3., 1., 3.],
+        PrefixRotation::Identity,
+        0.5,
+        |_, _, _| {},
+        false,
+    );
+    let t = 2f32.powi(32);
+    let up = 2f32.powi(100);
+    let inv = (1. + 10. * f64::from(t).powi(2)).sqrt().recip();
+    let den = 1. + 0.75 * 10. * f64::from(t) * inv / (3. * 11f64.sqrt());
+    let dx = 0.75 * (8. / 9.) * 3. * f64::from(up) * inv.powi(3) / (11f64.sqrt() * den * den);
+    let grad = s.read_prefix_cue_vjp(&[t, 3. * t], &[0., up]).unwrap();
+    for (actual, expected) in grad.into_iter().zip([dx, 3. * dx]) {
+        assert!(
+            (f64::from(actual) / expected - 1.).abs() < 2e-6,
+            "{actual} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn frozen_cue_exactly_orthogonal_upstream_is_zero_before_normalizing() {
+    let mut s = KeyedTransportState::new(2);
+    let h = 2f32.powi(60);
+    s.scan(
+        &[-2. * h, -5. * h, 2. * h, 5. * h],
+        PrefixRotation::Identity,
+        0.5,
+        |_, _, _| {},
+        false,
+    );
+    assert_eq!(
+        s.read_prefix_cue_vjp(&[1., 0.], &[5., -2.]).unwrap(),
+        [0.; 2]
+    );
+}
+
+#[test]
+fn frozen_cue_saturated_same_sign_scalar_keys_do_not_collapse() {
+    for sign in [-1., 1.] {
+        let mut s = KeyedTransportState::new(1);
+        let a = sign * 2f32.powi(27);
+        s.scan(
+            &[a, 2. * a],
+            PrefixRotation::Identity,
+            0.5,
+            |_, _, _| {},
+            false,
+        );
+        // k(x)=sign(x)*(1-deficit); rationalize 1-|k| instead of subtracting from 1.
+        let deficit = |v: f64| {
+            let h = v.hypot(1.);
+            1. / (h * (h + v.abs()))
+        };
+        let slope = 0.75
+            * (2. / 9.)
+            * f64::from(a.abs())
+            * (deficit(f64::from(a)) - deficit(2. * f64::from(a)));
+        let dx = s.read_prefix_cue_vjp(&[0.], &[2f32.powi(31)]).unwrap()[0];
+        assert!(
+            (f64::from(dx) - slope * 2f64.powi(31)).abs() < 2e-7,
+            "{dx} vs {}",
+            slope * 2f64.powi(31)
+        );
+    }
+}
+
+#[test]
+fn frozen_cue_rotation_and_promotion_match_written_rows_without_extra_cache() {
+    assert_eq!(std::mem::size_of::<Plane>(), 8 * std::mem::size_of::<f64>());
+    let rows = [
+        [0., 0.],
+        [1., 3.],
+        [-2., -6.],
+        [3., 9.],
+        [1., -2.],
+        [-1., 0.5],
+    ];
+    let dy = [0.25, -0.75];
+    for turn in [
+        PrefixRotation::Identity,
+        PrefixRotation::QuarterTurn,
+        PrefixRotation::InverseQuarterTurn,
+    ] {
+        let mut f = Frame::default();
+        for (t, x) in rows.iter().enumerate() {
+            f.advance(&Cue::from_row(x), turn, 0.5);
+            for q in [[0.125f32, -0.5], [-1.5, 0.75]] {
+                let loss = |q: [f64; 2]| {
+                    let mut sum = 0.;
+                    let mut mass = 0.;
+                    for (i, x) in rows[..=t].iter().enumerate() {
+                        let key = x.map(f64::from);
+                        let mut value = key;
+                        for _ in i..t {
+                            turn.apply(&mut value);
+                        }
+                        let k = plane::dot(q, key)
+                            / ((1. + plane::dot(q, q)) * (1. + plane::dot(key, key))).sqrt();
+                        let w = 0.5f64.powi((t - i) as i32) * (1. + 0.75 * k);
+                        sum += w * plane::dot(dy, value);
+                        mass += w;
+                    }
+                    sum / mass
+                };
+                let read = f.plane.read(Cue::from_row(&q).key);
+                assert!((plane::dot(read.value, dy) - loss(q.map(f64::from))).abs() < 2e-14);
+                let dx = f.plane.frozen_cue_vjp(&Cue::from_row(&q), dy);
+                for i in 0..2 {
+                    let mut hi = q.map(f64::from);
+                    let mut lo = hi;
+                    hi[i] += 1e-5;
+                    lo[i] -= 1e-5;
+                    assert!(
+                        (dx[i] - (loss(hi) - loss(lo)) / 2e-5).abs() < 2e-9,
+                        "{turn:?}, {t}, {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn neutral_quarter_turn_is_cartesian() {
+    let h = 2f32.powi(53);
+    let mut f = Frame::default();
+    for x in [[2. * h, 2. * h], [h, h]] {
+        f.advance(&Cue::from_row(&x), PrefixRotation::QuarterTurn, 0.5);
+    }
+    assert_eq!(f.plane.read([0., 0.]).value[0], 0.);
+}
+#[test]
+fn off_ray_query_keeps_axis_component() {
+    let t = 2f32.powi(32);
+    let up = 2f64.powi(96);
+    let mut f = Frame::default();
+    for x in [[-1., -1.], [1., 1.]] {
+        f.advance(&Cue::from_row(&x), PrefixRotation::Identity, 0.5);
+    }
+    let g = f.plane.frozen_cue_vjp(&Cue::from_row(&[t, 0.]), [up, 0.]);
+    let inv = (1. + f64::from(t).powi(2)).sqrt().recip();
+    let den = 1. + 0.75 * f64::from(t) * inv / (3. * 3f64.sqrt());
+    let a = 0.75 * (8. / 9.) * up * inv.powi(3) / (3f64.sqrt() * den * den);
+    assert!((g[0] / a - 1.).abs() < 2e-6, "{g:?} vs {a}");
+}
+#[test]
+fn forgotten_origin_cannot_choose_the_chart_forever() {
+    let a = 2f32.powi(27);
+    for sign in [1., -1.] {
+        let mut f = Frame::default();
+        for x in std::iter::once(0.5)
+            .chain(std::iter::repeat_n(sign * a, 512))
+            .chain([2. * sign * a])
+        {
+            f.advance(&Cue::from_row(&[x]), PrefixRotation::Identity, 0.5);
+        }
+        let dx = f
+            .plane
+            .frozen_cue_vjp(&Cue::from_row(&[0.]), [2f64.powi(31), 0.]);
+        assert!((dx[0] - 1.125).abs() < 2e-7, "{dx:?} vs 1.125");
+    }
+}
+
+#[test]
 fn keyed_cache_is_exact_bounded_and_identity_strength_skips_the_branch() {
     let x: Vec<_> = (0..N * W).map(|i| (i as f32 - 5.) / 8.).collect();
     for strength in [0., 0.5] {

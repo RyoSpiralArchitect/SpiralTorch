@@ -24,6 +24,27 @@ def load_base():
     return st.NativeCausalLm.from_gpt2(case["config"], archive)
 
 
+def check_cue_steps(case, ctx, cues, reads):
+    """Fit only a cue to two synthetic target reads, from the same neutral read."""
+    results = []
+    for target in reads[1:]:
+        upstream = [x-y for x, y in zip(reads[0], target)]
+        grad = ctx.read_keyed_prefix_cue_vjp(SITE, cues[0], upstream)
+        case.assertEqual(len(grad), len(cues[0]))
+        length = math.hypot(*grad)
+        case.assertTrue(math.isfinite(length) and length > 0)
+        distance = 1/16
+        def loss(row):
+            return math.fsum((x-y)**2 for x,y in zip(row, target))/2
+        descent, ascent = (loss(ctx.read_keyed_prefix(SITE, [sign*distance*d/length for d in grad]))
+                           for sign in (-1, 1))
+        before = loss(reads[0])
+        case.assertLess(descent, before)
+        case.assertLess(before, ascent)
+        results.append(dict(gradient=grad, before=before, descent=descent, ascent=ascent))
+    return results
+
+
 def check_unit_pair(case, model, left):
     right = model.geometry_token_menu_gradients([6, 3, 4], [1, 4], gold_index=1, mix=1)
     report = model.geometry_unit_pair_alignment(left, right)
@@ -50,6 +71,26 @@ def check_unit_pair(case, model, left):
     with case.assertRaises((TypeError, ValueError)):
         model.step_geometry_unit_pair(left, right, member_l2=True)
     return step
+
+
+def check_nonneutral_vjps(case, ctx, cues):
+    """Differentiate public forward reads independently of the bound reverse method."""
+    upstream, h = [0.25, -0.5, 1.0], 1/32
+    result = []
+    for q in cues:
+        grad = ctx.read_keyed_prefix_cue_vjp(SITE, q, upstream)
+        case.assertEqual(len(grad), len(q))
+        for i, actual in enumerate(grad):
+            plus, minus = list(q), list(q)
+            plus[i] += h
+            minus[i] -= h
+            hi, lo = (ctx.read_keyed_prefix(SITE, v) for v in (plus, minus))
+            case.assertEqual((len(hi), len(lo)), (len(upstream), len(upstream)))
+            expected = math.fsum(g*(a-b) for g,a,b in zip(upstream,hi,lo))/(2*h)
+            case.assertTrue(math.isclose(actual, expected, rel_tol=.006, abs_tol=8e-7),
+                            (q, i, actual, expected))
+        result.append(grad)
+    return result
 
 
 def check(case, *, keyed=False):
@@ -114,9 +155,15 @@ def check(case, *, keyed=False):
             probes = [root.read_keyed_prefix(SITE, q) for q in cues]
             case.assertNotEqual(probes[1], probes[2])
             case.assertEqual(probes, [root.read_keyed_prefix(SITE, q) for q in cues])
+            cue_steps = check_cue_steps(case, root, cues, probes)
+            nonneutral = check_nonneutral_vjps(case, root, cues[1:])
             for bad in ([0.], [0., math.nan, 0.], [True, 0., 0.]):
                 with case.assertRaises((ValueError, TypeError)):
                     root.read_keyed_prefix(SITE, bad)
+                for q, dy in ((bad, cues[1]), (cues[1], bad)):
+                    with case.assertRaises((ValueError, TypeError)):
+                        root.read_keyed_prefix_cue_vjp(SITE, q, dy)
+            case.assertEqual(root.geometry_artifact_id, trained.geometry_artifact_id)
             case.assertEqual(root.token_ids, PROMPT)
             case.assertEqual(root.cache_values, 6 * 12 + state_words)
             case.assertEqual(root.logits().values(), cached_logits)
@@ -131,17 +178,34 @@ def check(case, *, keyed=False):
         )
         if probes is not None:
             reference[turn]["cached_cue_reads"] = probes
+            reference[turn]["cached_cue_steps"] = cue_steps
+            reference[turn]["cached_nonneutral_vjps"] = nonneutral
     assert len({tuple(r["before"]) for r in reference.values()}) == len(ROTATIONS)
     return reference
 
 
 class DampedPrefixTransportTests(unittest.TestCase):
+    def test_shared_cue_transfers_on_the_registered_synthetic_fixture(self):
+        import runpy
+        example = Path(__file__).resolve().parents[3] / "examples/learn_cached_geometry_cue.py"
+        report = runpy.run_path(str(example))["main"]()
+        self.assertEqual((report["train_prefixes"],report["test_prefixes"],report["model_updates"]), (8,8,0))
+        self.assertTrue(report["decoder_contexts_unchanged"])
+        arms = report["arms"]
+        rows = [arms[k]["test_per_prefix"] for k in ("descent", "unchanged", "ascent")]
+        self.assertEqual([len(row) for row in rows], [8,8,8])
+        for downhill, neutral, uphill in zip(*rows):
+            self.assertLess(downhill, neutral)
+            self.assertLess(neutral, uphill)
+
     def test_cached_cues_do_not_use_bare_or_uniform_geometry(self):
         base = load_base()
         for model in (base, base.with_damped_prefix_transport(SITE)):
             ctx = st.NativeCausalLmContext(model, PROMPT)
             with self.assertRaises(ValueError):
                 ctx.read_keyed_prefix(SITE, [0.] * 3)
+            with self.assertRaises(ValueError):
+                ctx.read_keyed_prefix_cue_vjp(SITE, [0.] * 3, [1.] * 3)
 
     def test_token_menu_scoring_needs_no_geometry_and_matches_training(self):
         base = load_base()

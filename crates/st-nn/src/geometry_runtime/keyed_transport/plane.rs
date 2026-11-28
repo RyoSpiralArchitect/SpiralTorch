@@ -1,4 +1,7 @@
 use crate::geometry_artifact::PrefixRotation;
+#[path = "line.rs"]
+mod line;
+use line::Line;
 
 pub(super) type V = [f64; 2];
 const MATCH: f64 = 0.75;
@@ -25,19 +28,18 @@ impl Cue {
     }
 
     fn pullback(&self, g: V) -> V {
-        // (I - kk^T)/sqrt(1+|x|^2), without subtracting nearly equal diagonal terms.
+        // Retain the radial g term even when 1 + x*x rounds to x*x.
+        // Compensate the determinant for nearly parallel cue and adjoint.
         let [x, y] = self.x;
-        let off = -x * y;
+        let product = x * g[1];
+        let cross = y.mul_add(g[0], -product) - x.mul_add(g[1], -product);
         let f = self.inv * self.inv * self.inv;
-        [
-            ((1. + y * y) * g[0] + off * g[1]) * f,
-            (off * g[0] + (1. + x * x) * g[1]) * f,
-        ]
+        [y.mul_add(cross, g[0]) * f, (-x).mul_add(cross, g[1]) * f]
     }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Plane {
+struct Moments {
     value: V,
     key: V,
     // Columns of the centered value/key covariance; only its value axis rotates.
@@ -50,13 +52,20 @@ pub(super) struct Read {
     den: f64,
 }
 
+impl Read {
+    fn normalized_adjoint(&self, dy: V) -> (V, f64) {
+        let dn = dy.map(|v| v / self.den);
+        (dn, -dot(dy, self.offset) / self.den)
+    }
+}
+
 pub(super) fn fractions(old_mass: f64, r: f64) -> (f64, [f64; 2]) {
     let old = r * old_mass;
     let mass = old + 1.;
     (mass, [old / mass, 1. / mass])
 }
 
-impl Plane {
+impl Moments {
     fn turn_values(&mut self, turn: PrefixRotation) {
         turn.apply(&mut self.value);
         for col in &mut self.cross {
@@ -95,6 +104,81 @@ impl Plane {
             value: std::array::from_fn(|i| self.value[i] + offset[i]),
             offset,
             den,
+        }
+    }
+
+    fn cue_vjp(&self, cue: &Cue, dy: V) -> V {
+        let den = 1. + MATCH * dot(self.key, cue.key);
+        let b = self.cross.map(|col| dot(dy, col));
+        let projected = MATCH * dot(b, cue.key) / den;
+        cue.pullback(std::array::from_fn(|j| {
+            MATCH * (-projected).mul_add(self.key[j], b[j]) / den
+        }))
+    }
+}
+
+/// Both layouts occupy the original eight f64s. An unconstrained plane has a
+/// disk-key mean in [-1,1]; tags 2, 3, 4 encode a line centered at -1, 0, 1.
+/// No source rows or auxiliary allocation are retained.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Plane([V; 4]);
+
+impl Default for Plane {
+    fn default() -> Self {
+        Self::from_line(Line::default())
+    }
+}
+
+impl Plane {
+    const LINE: f64 = 3.;
+
+    fn from_line(l: Line) -> Self {
+        Self([l.value, [Self::LINE + l.center, l.mean], l.cov, l.axis])
+    }
+
+    fn line(self) -> Option<Line> {
+        let [value, [tag, mean], cov, axis] = self.0;
+        (tag >= Self::LINE - 1.).then_some(Line {
+            axis,
+            value,
+            cov,
+            center: tag - Self::LINE,
+            mean,
+        })
+    }
+
+    fn moments(self) -> Moments {
+        if let Some(l) = self.line() {
+            return l.moments();
+        }
+        let [value, key, x, y] = self.0;
+        Moments {
+            value,
+            key,
+            cross: [x, y],
+        }
+    }
+
+    pub fn advance(&mut self, cue: &Cue, turn: PrefixRotation, weights: V) {
+        if let Some(mut l) = self.line() {
+            if l.advance(cue, turn, weights) {
+                *self = Self::from_line(l);
+                return;
+            }
+        }
+        let mut p = self.moments();
+        p.advance(cue, turn, weights);
+        self.0 = [p.value, p.key, p.cross[0], p.cross[1]];
+    }
+
+    pub fn read(&self, q: V) -> Read {
+        self.moments().read(q)
+    }
+
+    pub fn frozen_cue_vjp(&self, cue: &Cue, dy: V) -> V {
+        match self.line() {
+            Some(l) => l.cue_vjp(cue, dy),
+            None => self.moments().cue_vjp(cue, dy),
         }
     }
 }
@@ -140,7 +224,10 @@ impl Frame {
 }
 
 #[derive(Default)]
-pub(super) struct Adjoint(Frame);
+pub(super) struct Adjoint {
+    moments: Moments,
+    mass: f64,
+}
 
 impl Adjoint {
     /// Sum the read, write, and future-state paths before differentiating the disk chart.
@@ -155,24 +242,23 @@ impl Adjoint {
         need_input: bool,
     ) -> (V, f64) {
         let (prev, cur) = (&frames[0], &frames[1]);
-        let dn = dy.map(|v| v / read.den);
-        let dm = -dot(dn, read.offset);
-        let mut dq = [0.; 2];
-        let adj = &mut self.0.plane;
+        let (dn, dm) = read.normalized_adjoint(dy);
+        let adj = &mut self.moments;
         for j in 0..2 {
             adj.value[j] += dy[j];
             adj.key[j] += MATCH * dm * cue.key[j];
             for i in 0..2 {
                 adj.cross[j][i] += MATCH * cue.key[j] * dn[i];
             }
-            if need_input {
-                dq[j] = MATCH * (dot(dn, cur.plane.cross[j]) + dm * cur.plane.key[j]);
-            }
         }
-        let mut prev_rot = prev.plane;
+        let mut prev_rot = prev.plane.moments();
         prev_rot.turn_values(turn);
         let delta: V = std::array::from_fn(|i| cue.x[i] - prev_rot.value[i]);
-        let eta: V = std::array::from_fn(|i| cue.key[i] - prev_rot.key[i]);
+        let eta: V = prev
+            .plane
+            .line()
+            .and_then(|l| l.key_delta(cue.x))
+            .unwrap_or_else(|| std::array::from_fn(|i| cue.key[i] - prev_rot.key[i]));
         let [a, b] = [r * prev.mass / cur.mass, 1. / cur.mass];
         let dv: V =
             std::array::from_fn(|i| a * b * (adj.cross[0][i] * eta[0] + adj.cross[1][i] * eta[1]));
@@ -184,8 +270,9 @@ impl Adjoint {
                 dot(adj.cross[j], prev_rot.cross[j]) + (b - a) * eta[j] * dot(adj.cross[j], delta);
         }
         let dx = if need_input {
-            let chart = cue.pullback(std::array::from_fn(|j| dq[j] + b * adj.key[j] + dk[j]));
-            std::array::from_fn(|i| chart[i] + b * adj.value[i] + dv[i])
+            let dq = cur.plane.frozen_cue_vjp(cue, dy);
+            let write = cue.pullback(std::array::from_fn(|j| b * adj.key[j] + dk[j]));
+            std::array::from_fn(|i| dq[i] + write[i] + b * adj.value[i] + dv[i])
         } else {
             [0.; 2]
         };
@@ -197,8 +284,8 @@ impl Adjoint {
             }
         }
         adj.turn_values(turn.transpose());
-        let dt = self.0.mass + b * b * da;
-        self.0.mass = r * dt;
+        let dt = self.mass + b * b * da;
+        self.mass = r * dt;
         (dx, dt * prev.mass)
     }
 }

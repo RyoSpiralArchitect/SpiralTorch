@@ -398,6 +398,10 @@ impl NativeCausalLmContext {
     pub fn max_cache_values(&self) -> usize {
         self.max_cache_values
     }
+    /// All admitted decoder geometry placements have this hidden width.
+    pub fn hidden_width(&self) -> usize {
+        self.model.config.width
+    }
     pub fn cache_values(&self) -> usize {
         self.blocks
             .iter()
@@ -454,6 +458,19 @@ impl NativeCausalLmContext {
     /// or change logits. A zero cue reads the ordinary age-weighted rotated mean.
     pub fn read_keyed_prefix(&self, path: &str, cue: &[f32]) -> CausalLmResult<Vec<f32>> {
         Ok(self.keyed_history(path)?.read_prefix(cue)?)
+    }
+
+    /// Pull an adjoint of the pre-gate read back to its raw cue. The written
+    /// history, decoder, and adapter are constants; no decoder replay or parameter gradients.
+    pub fn read_keyed_prefix_cue_vjp(
+        &self,
+        path: &str,
+        cue: &[f32],
+        upstream: &[f32],
+    ) -> CausalLmResult<Vec<f32>> {
+        Ok(self
+            .keyed_history(path)?
+            .read_prefix_cue_vjp(cue, upstream)?)
     }
 
     pub(super) fn decoder(&self) -> &NativeCausalLm {

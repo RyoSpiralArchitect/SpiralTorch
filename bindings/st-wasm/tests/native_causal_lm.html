@@ -56,7 +56,7 @@ import {checkLineSession} from './native_line_session.mjs';
 const result = document.getElementById('result');
 try {
   const M = await import('../pkg/spiraltorch_wasm.js');
-  await M.default();
+  const wasm = await M.default();
   const fixture = await (await fetch('./native_causal_lm_fixture.json')).json();
   const report = checkNativeCausalLm(M, fixture);
   const models = await (await fetch('./native_causal_lm_cache_fixture.json')).json();
@@ -74,7 +74,7 @@ try {
       throw Error('Invalid Python keyed bridge');
     }
   }
-  report.keyed_damped_prefix_transport = checkDampedPrefixTransport(M, models, keyedReference, true);
+  report.keyed_damped_prefix_transport = checkDampedPrefixTransport(M, models, keyedReference, true, wasm);
   let portable, owners, ray;
   const ownersRef=await (await fetch('./native_line_owners_bridge.json')).json();
   report.line_anchor_kl=checkLineAnchorKl(M,models,ownersRef);

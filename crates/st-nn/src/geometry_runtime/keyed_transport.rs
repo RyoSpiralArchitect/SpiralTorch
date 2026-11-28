@@ -57,16 +57,43 @@ impl KeyedTransportState {
         self.width
     }
 
-    pub(crate) fn read_prefix(&self, cue: &[f32]) -> Result<Vec<f32>> {
+    fn admit_prefix_cue(&self, cue: &[f32]) -> Result<()> {
         if self.steps == 0 {
             return Err("empty keyed prefix".into());
         }
         if cue.len() != self.width {
             return Err("keyed prefix cue must have exactly the placement width".into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn read_prefix(&self, cue: &[f32]) -> Result<Vec<f32>> {
+        self.admit_prefix_cue(cue)?;
         let mut out = vec![0.; self.width];
         plane::read_prefix(&self.planes, cue, &mut out)?;
         Ok(out)
+    }
+
+    pub(crate) fn read_prefix_cue_vjp(&self, cue: &[f32], upstream: &[f32]) -> Result<Vec<f32>> {
+        self.admit_prefix_cue(cue)?;
+        if upstream.len() != self.width {
+            return Err("keyed prefix upstream must have exactly the placement width".into());
+        }
+        finite(cue)?;
+        finite(upstream)?;
+        let mut result = Vec::with_capacity(self.width);
+        for ((p, row), g) in self
+            .planes
+            .iter()
+            .zip(cue.chunks(2))
+            .zip(upstream.chunks(2))
+        {
+            let dy = [f64::from(g[0]), f64::from(*g.get(1).unwrap_or(&0.))];
+            let dx = p.frozen_cue_vjp(&Cue::from_row(row), dy);
+            result.extend(dx[..row.len()].iter().map(|&v| v as f32));
+        }
+        finite(&result)?;
+        Ok(result)
     }
 
     fn scan(
