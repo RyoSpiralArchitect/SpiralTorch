@@ -80,17 +80,34 @@ trains once, WASM reads those exact bytes and trains once more, and
 Python restores the WASM artifact for full and cached inference:
 
 ```sh
-python -I -B bindings/st-py/examples/native_transport_exchange.py start "$NEW_DIR" --arm uniform
+python -I -B bindings/st-py/examples/native_transport_exchange.py start "$NEW_DIR" --arm keyed
 node bindings/st-wasm/tests/native_transport_exchange.mjs "$WASM_JS" "$NEW_DIR"
 python -I -B bindings/st-py/examples/native_transport_exchange.py verify "$NEW_DIR"
 ```
 
-Use `--arm keyed` in a **different new directory** once both clients
-support that recipe. The example checks against an independent second
-Python update and reports whether the learned bytes are identical,
-separately from a 3e-6 logit tolerance. The [measured ordinary-arm
-result](../../benchmarks/damped-prefix-retention/keyed-read/checkpoint-exchange-uniform.json)
-does not establish keyed-package parity or pretrained quality.
+Use `--arm uniform` in a **different new directory** for the ordinary
+control. Point `WASM_JS` at the ES module from `wasm-bindgen --target web`;
+keep its `_bg.wasm` **and the generated `snippets/` directory** alongside
+it. The example checks an independent second Python update, reporting
+weight identity separately from a 3e-6 logit tolerance. On this fixture
+the keyed weights matched byte for byte on Linux and macOS, with zero
+observed logit error on the round trip. [Package measurements and
+versions](../../benchmarks/damped-prefix-retention/keyed-read/linked-clients.json).
+
+To compare a browser with an installed Python wheel, emit its three
+trained artificial reference artifacts into a local copy of the browser
+test site:
+
+```sh
+python -I -B bindings/st-py/tests/test_native_damped_prefix_transport.py \
+  --emit-keyed-bridge "$SITE/tests/native_keyed_python_bridge.json"
+```
+
+Serve the site's `tests/` and complete `pkg/` directories together. Open
+`tests/native_causal_lm.html?keyed-bridge`: it reads the Python-trained
+artifacts and compares three cues for each of three rotations. Without
+the flag the demo needs no reference file; *with* the flag a missing or
+invalid file fails the check instead of falling back to a WASM-only result.
 
 ## How the keyed read works
 
@@ -125,7 +142,9 @@ a signed value from the same history. Both arms start tied, have four
 trainable scalars, and get a single full-batch SGD step on 16 sequences.
 The 16 test sequences use different amplitudes. The report separates
 strict answers from ties and counts pairs in which **both** queries
-are correct. This tests representational capability, not natural-language
+are correct. With the installed Linux and macOS wheels, the ordinary
+read tied all 16 times; the keyed read answered all 8 pairs correctly.
+This tests representational capability, not natural-language
 quality. The [preceding frozen-model study](../../benchmarks/damped-prefix-retention/objective/cue-directions/RESULTS.md)
 explains why a matched real-language comparison is worth doing.
 The [offline runner](../../benchmarks/damped-prefix-retention/keyed-read/README.md#run-and-replay)

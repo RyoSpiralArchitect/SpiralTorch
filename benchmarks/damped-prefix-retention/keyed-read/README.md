@@ -97,6 +97,7 @@ python -I -B test_run.py --native   # complete harness on artificial tiny weight
 
 | Checked | Observation | Scope |
 | --- | --- | --- |
+| [Linked development packages](linked-clients.json) | One Python update, a WASM update, and a Python restore: the keyed endpoint matched the independent Python update byte for byte on Linux and macOS. Node and Chrome also checked all 9 pinned cue reads. | Artificial decoder only; no Torch or NumPy in either installed Python environment. In the separate synthetic recall control both wheels gave 16 uniform ties vs. 16 strict keyed answers (8/8 pairs). Not a GPT-2 score. |
 | [Read a written prefix with a new cue](cached-cue-kernel.json) | 180 histories x 4 probes, plus 8 two-fact controls: all 2,388 f32 coordinates matched independent lag enumeration. Both opposite probes selected their corresponding value in 8/8 controls; the neutral value tied in 8/8. | Rust moment updates and read compiled to an isolated WASM kernel. Python/Wasmtime and Node agreed on 188 valid cases and 2 rejections. Not a linked Python decoder, browser package or pretrained evaluation. |
 | [Cross-client checkpoint](checkpoint-exchange-uniform.json) | Python SGD -> WASM SGD -> Python restore. Independent second update byte-identical; all 11 logits matched, including cached inference | Ordinary transport, artificial width 3, one suffix. Checkout Python facade over the preserved native binary, and preserved WASM in Node; no keyed-package or pretrained evidence. [Reproduce](../../../docs/python/keyed-prefix-transport.md#continue-a-python-update-in-wasm). |
 | [16-example synthetic control](synthetic-reference.json) | After one equal-rate update: 16 uniform ties, 16 strict keyed answers, 8/8 both-query pairs | Independent explicit-lag Python calculation; identical report on 3.9.6 and 3.12.6. The prior native wheel also produced all 16 uniform ties. Not a keyed-wheel result. |
@@ -123,15 +124,29 @@ cargo test -p st-nn --lib query_cached_geometry_reads_the_named_site
 cargo test -p st-nn --lib one_written_prefix_answers_both_cues
 ```
 
-The host Rust crate, including its test code, was type-checked. At this
-checkpoint no new package was linked and the full integration tests on
-the new wheel and WASM package were **not** run. To run those with normal
-build capacity, use the repository's portable math targets, then:
+The linked Rust oracle initially failed **before reading anything**: the
+fixture placed geometry on a block and inside the same block. The corrected
+fixture puts attention and MLP on block 0, and the whole-block placement on
+block 1. Admission rules and numerical assertions are unchanged. All 1,402
+enabled CPU library tests passed; the one private-buffer replay is ignored.
+These checks do not consume the registered language evaluation.
+
+To reproduce, install the development wheel built with
+`--no-default-features --features python-default,cpu,portable-host-gelu,portable-host-attention-exp`.
+Build `spiraltorch-wasm` for `wasm32-unknown-unknown` with
+`--features nn,portable-host-gelu,portable-host-attention-exp`; generate web
+glue with the lockfile-matched `wasm-bindgen` (0.2.129 for this record).
+From the repository root:
 
 ```sh
 cargo test -p st-nn --lib keyed_
 python -I -B bindings/st-py/tests/test_native_damped_prefix_transport.py
+python -I -B bindings/st-py/tests/test_native_geometry_checkpoint_io.py
 python -I -B bindings/st-py/examples/native_keyed_prefix_recall.py
 python -I -B bindings/st-py/tests/test_native_damped_prefix_transport.py --emit-keyed-bridge "$NEW_BRIDGE"
 ST_KEYED_DAMPED_TRANSPORT_BRIDGE="$NEW_BRIDGE" node bindings/st-wasm/tests/native_causal_lm_node.mjs "$WASM_JS"
 ```
+
+The [exchange and browser instructions](../../../docs/python/keyed-prefix-transport.md#continue-a-python-update-in-wasm)
+exercise an actual second update across runtimes and the optional browser
+reference. Numerical agreement here is not evidence of natural-language quality.

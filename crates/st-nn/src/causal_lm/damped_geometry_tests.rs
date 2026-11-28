@@ -42,9 +42,10 @@ fn read_lags(rows: &Tensor, cue: &[f32], retention: f64) -> Vec<f32> {
 
 #[test]
 fn query_cached_geometry_reads_the_named_site_without_writing_or_decoding() {
+    // Block output cannot share a placement with its own attention or MLP.
     let paths = [
         "transformer.h.0.attn",
-        "transformer.h.1.mlp",
+        "transformer.h.0.mlp",
         "transformer.h.1",
     ];
     // The read is pre-gate and still useful when the intervention is disabled.
@@ -126,7 +127,7 @@ fn query_cached_geometry_reads_the_named_site_without_writing_or_decoding() {
     #[cfg(not(target_arch = "wasm32"))]
     decoder::work_counts::take();
     for path in [
-        "transformer.h.0.mlp",
+        "transformer.h.1.mlp",
         "transformer.h.01",
         "transformer.h.+1.attn",
         "transformer.h.1.",
