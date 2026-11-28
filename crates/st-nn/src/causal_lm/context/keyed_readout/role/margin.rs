@@ -32,7 +32,7 @@ fn sum(xs: impl Iterator<Item = f64>) -> f64 {
     acc.value()
 }
 
-fn norm(xs: impl Iterator<Item = f64> + Clone) -> f64 {
+pub(super) fn norm(xs: impl Iterator<Item = f64> + Clone) -> f64 {
     let top = xs.clone().map(f64::abs).fold(0., f64::max);
     if top == 0. {
         return 0.;

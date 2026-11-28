@@ -38,6 +38,15 @@ class _RoleSiteGradient(TypedDict):
     shared_gradient: list[float]
     role_gradient: list[float]
 
+class _NormalizedRoleContrast(TypedDict):
+    tokens: list[int]
+    route_scale: float
+    axis: list[float]
+    axis_l2: float
+    displacement_l2: float
+    predicted_margin_change: float
+    max_gain_at_same_l2: float
+
 class _RoleMarginProposal(TypedDict):
     schema: str
     tokens: list[int]
@@ -639,6 +648,7 @@ class NativeCausalLmKeyedReadout:
     def role_cue_logits(self, shared: Sequence[float], role: Sequence[float], gain: float) -> list[float]: ...
     def role_cue_logits_at(self, shared: Sequence[float], role: Sequence[float], gain: float, *, site: _RoleSite) -> list[float]: ...
     def role_cue_margin_gradient_at(self, shared: Sequence[float], role: Sequence[float], preferred_id: int, alternative_id: int, gain: float, *, site: _RoleSite) -> _RoleSiteGradient: ...
+    def normalized_role_contrast(self, displacement: Sequence[float], preferred_id: int, alternative_id: int) -> _NormalizedRoleContrast: ...
     def propose_role_cue_margin(self, shared: Sequence[float], role: Sequence[float], preferred_id: int, alternative_id: int, gain: float, *, target_margin: float, max_distance: float) -> _RoleMarginProposal: ...
     def role_cue_nll_gradient(self, shared: Sequence[float], role: Sequence[float], target_id: int, gain: float) -> dict[str, Any]: ...
     def paired_role_cue_gradient(self, other: NativeCausalLmKeyedReadout, shared: Sequence[float], role: Sequence[float], first_id: int, second_id: int, gain: float, objective: str, *, reference_center: float | None = None, stiffness: float | None = None) -> dict[str, Any]: ...

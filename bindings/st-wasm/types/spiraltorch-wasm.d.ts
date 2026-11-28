@@ -80,6 +80,7 @@ declare module "spiraltorch-wasm" {
         roleCueLogits(shared: Float32Array, role: Float32Array, gain: number): Float32Array;
         roleCueLogitsAt(shared: Float32Array, role: Float32Array, gain: number, site: "history" | "residual" | "normalized"): Float32Array;
         roleCueMarginGradientAtJson(shared: Float32Array, role: Float32Array, preferredId: number, alternativeId: number, gain: number, site: "history" | "residual" | "normalized"): string;
+        normalizedRoleContrastJson(displacement: Float32Array, preferredId: number, alternativeId: number): string;
         proposeRoleCueMarginJson(shared: Float32Array, role: Float32Array, preferredId: number, alternativeId: number, gain: number, targetMargin: number, maxDistance: number): string;
         roleCueNllGradientJson(shared: Float32Array, role: Float32Array, targetId: number, gain: number): string;
         pairedRoleCueGradientJson(other: NativeCausalLmKeyedReadout, shared: Float32Array, role: Float32Array, firstId: number, secondId: number, gain: number, objective: string, referenceCenter?: number | null, stiffness?: number | null): string;

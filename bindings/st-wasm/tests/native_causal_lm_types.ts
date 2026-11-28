@@ -10,6 +10,10 @@ export function marginProposal(a: NativeCausalLmKeyedReadout, b: Float32Array, d
     return a.proposeRoleCueMarginJson(b,d,7,4,16,0.015625,0.25);
 }
 
+export function normalizedRoleContrast(a: NativeCausalLmKeyedReadout, d: Float32Array): string {
+    return a.normalizedRoleContrastJson(d, 7, 4);
+}
+
 export function roleSite(a: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): [Float32Array, string] {
     return [a.roleCueLogitsAt(b,d,16,"residual"), a.roleCueMarginGradientAtJson(b,d,7,4,16,"normalized")];
 }

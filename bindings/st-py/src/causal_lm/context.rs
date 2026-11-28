@@ -291,6 +291,22 @@ impl PyKeyedReadout {
         crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
     }
 
+    /// Predict the post-normalization effect of a role displacement on two logits.
+    fn normalized_role_contrast(
+        &self,
+        py: Python<'_>,
+        displacement: &Bound<'_, PyAny>,
+        preferred_id: &Bound<'_, PyAny>,
+        alternative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let ids = [dimension(preferred_id)?, dimension(alternative_id)?];
+        let d = hidden_row(displacement, self.width(), "role displacement")?;
+        let r = py
+            .detach(|| self.0.normalized_role_contrast(&d, ids))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+
     fn role_cue_nll_gradient(
         &self,
         py: Python<'_>,

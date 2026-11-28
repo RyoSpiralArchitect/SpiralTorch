@@ -1,15 +1,33 @@
 """The label-free forward and labeled derivative must use the same frozen prefix."""
 
 import argparse
+import base64
+from fractions import Fraction
 import json
 import math
 from pathlib import Path
 import runpy
+import struct
 import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 CASE = ROOT / "bindings/st-wasm/tests/native_role_site_case.json"
+WITNESS = CASE.with_name("native_normalized_role_witness.json")
+
+
+def public_head_pair(case):
+    fixture = json.loads(CASE.with_name("native_causal_lm_cache_fixture.json").read_bytes())
+    cfg = json.loads(next(x["config"] for x in fixture["cases"] if x["name"] == "ordinary/plain"))
+    data = base64.b64decode(fixture["weights"], validate=True)
+    start = 8 + struct.unpack_from("<Q", data)[0]
+    header = json.loads(data[8:start])
+    name = "wte.weight" if cfg.get("tie_word_embeddings", True) else "lm_head.weight"
+    entry, w = header[name], case["width"]
+    if entry["dtype"] != "F32" or entry["shape"] != [case["vocabulary"], w]:
+        raise ValueError("unexpected public output weight format")
+    offset = start + entry["data_offsets"][0]
+    return [struct.unpack_from(f"<{w}f", data, offset + 4 * w * i) for i in case["tokens"]]
 
 
 def require_role_site_api():
@@ -100,6 +118,55 @@ def check(t):
 class TestRoleSites(unittest.TestCase):
     def test_public_paths_and_pullbacks(self):
         check(self)
+
+    def test_contrast_witness_from_stored_weights(self):
+        """Independent exact arithmetic on the published tied head, without loading a model."""
+        case = json.loads(CASE.read_bytes())
+        a, b = (list(map(Fraction, row)) for row in public_head_pair(case))
+        axis = [case["expected_route_scale"] * (x - y) for x, y in zip(a, b)]
+        gain = sum(x * Fraction(d) for x, d in zip(axis, case["role"]))
+        gold = json.loads(WITNESS.read_bytes())
+        self.assertEqual(axis, list(map(Fraction, gold["axis"])))
+        self.assertEqual(gain, Fraction(gold["predicted_margin_change"]))
+
+    def test_analytic_change_is_not_a_guarantee_about_rounded_logits(self):
+        """Just CPU tensor projections on two rows of weights; no decoder or new API needed."""
+        from spiraltorch import Tensor
+
+        case = json.loads(CASE.read_bytes())
+        expected = json.loads(WITNESS.read_bytes())["predicted_margin_change"]
+        head = Tensor([list(pair) for pair in zip(*public_head_pair(case))])
+        delta = [case["expected_route_scale"] * v for v in case["role"]]
+        rows = [[h] * len(delta) for h in (0., 2.**24)]
+        lhs = Tensor([row for base in rows for row in (base, [x + dx for x, dx in zip(base, delta)])])
+        margins = [a - b for a, b in lhs.matmul(head, backend="cpu-simd").tolist()]
+        self.assertAlmostEqual(margins[1] - margins[0], expected, delta=2e-7)
+        self.assertGreater(expected, 0.)
+        self.assertEqual(margins[3] - margins[2], 0.)
+
+    def test_normalized_role_contrast_on_prepared_prefix(self):
+        case = json.loads(CASE.read_bytes())
+        gold = json.loads(WITNESS.read_bytes())
+        m = runpy.run_path(str(ROOT / "examples/learn_keyed_next_token_cue.py"))["public_model"]()
+        p = m.prepare_token_routed_readout(
+            case["site"], case["prompt"], max_cache_values=case["cap"], **case["selector"]
+        )
+        i, j = case["tokens"]
+        b, d, gain = case["shared"], case["role"], case["gain"]
+        r = p.normalized_role_contrast(d, i, j)
+        self.assertEqual((r["tokens"], r["route_scale"]), ([i, j], p.cue_route["scale"]))
+        self.assertEqual(r["axis"], gold["axis"])
+        self.assertEqual(r["predicted_margin_change"], gold["predicted_margin_change"])
+        self.assertTrue(math.isclose(r["axis_l2"], math.hypot(*gold["axis"]), rel_tol=1e-14))
+        self.assertTrue(math.isclose(r["displacement_l2"], math.hypot(*d), rel_tol=1e-14))
+        self.assertEqual(r["max_gain_at_same_l2"], r["axis_l2"] * r["displacement_l2"])
+        zero = [0.] * p.width
+        z0, z1 = (p.role_cue_logits_at(b, v, gain, site="normalized") for v in (zero, d))
+        self.assertAlmostEqual((z1[i] - z1[j]) - (z0[i] - z0[j]), r["predicted_margin_change"], delta=2e-7)
+        for v, ids in [(d[:-1], [i, j]), (d, [j, j]), (zero[:-1] + [math.nan], [i, j]),
+                       (d, [True, j]), (d, [i, case["vocabulary"]])]:
+            with self.assertRaises((ValueError, TypeError)):
+                p.normalized_role_contrast(v, *ids)
 
 
 if __name__ == "__main__":

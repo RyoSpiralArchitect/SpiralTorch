@@ -5,8 +5,8 @@ mod expansion;
 mod role;
 pub use axis_fit::{CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions};
 pub use role::{
-    CausalLmRoleCueGradient, CausalLmRoleMarginGradient, CausalLmRoleMarginProposal,
-    CausalLmRoleSite,
+    CausalLmNormalizedRoleContrast, CausalLmRoleCueGradient, CausalLmRoleMarginGradient,
+    CausalLmRoleMarginProposal, CausalLmRoleSite,
 };
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};

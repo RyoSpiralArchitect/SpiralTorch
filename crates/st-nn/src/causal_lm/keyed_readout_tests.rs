@@ -93,7 +93,7 @@ fn role_sites_respect_the_bisector_and_the_actual_untied_head() {
     cfg["tie_word_embeddings"] = serde_json::json!(false);
     let mut weights = parameters();
     let token = &mut weights.get_mut("wte.weight").unwrap().1;
-    for (id, x) in [(0, 0.), (2, 1.), (5, -1.)] {
+    for (id, x) in [(0, 0.), (1, 0.25), (2, 1.), (5, -1.)] {
         token[4 * id..4 * id + 4].copy_from_slice(&[x, 0., 0., 0.]);
     }
     let mut head = vec![0.; 44];
@@ -120,6 +120,31 @@ fn role_sites_respect_the_bisector_and_the_actual_untied_head() {
         .prepare_token_routed_readout(SITE, &[0, 9, 4], CAP, route)
         .unwrap();
     assert_eq!(p.cue_route().unwrap().scale, 0.);
+    let contrast = p.normalized_role_contrast(&d, [7, 3]).unwrap();
+    assert_eq!(contrast.axis, [0.; 4]);
+    assert_eq!(contrast.predicted_margin_change, 0.);
+    assert_eq!(contrast.max_gain_at_same_l2, 0.);
+    assert!(p.normalized_role_contrast(&d[..3], [7, 3]).is_err());
+    assert!(p.normalized_role_contrast(&[f32::NAN; 4], [7, 3]).is_err());
+    assert!(p.normalized_role_contrast(&d, [7, 7]).is_err());
+    assert!(p.normalized_role_contrast(&d, [11, 3]).is_err());
+    let plain = m.prepare_keyed_readout(SITE, &[0, 9, 4], CAP).unwrap();
+    assert!(plain.normalized_role_contrast(&d, [7, 3]).is_err());
+    let quarter = m
+        .prepare_token_routed_readout(SITE, &[1, 9, 4], CAP, route)
+        .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    let c = quarter.normalized_role_contrast(&d, [7, 3]).unwrap();
+    assert_eq!(c.route_scale, 0.25);
+    assert_eq!(c.axis, [0.03125, 0.03125, -0.0625, 0.0625]);
+    assert_eq!(c.predicted_margin_change, 0.015625);
+    let reverse = quarter.normalized_role_contrast(&d, [3, 7]).unwrap();
+    assert_eq!(reverse.predicted_margin_change, -c.predicted_margin_change);
+    assert_eq!(reverse.max_gain_at_same_l2, c.max_gain_at_same_l2);
+    assert!(m.backward_head.get().is_none());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
     let neutral = p.role_cue_logits(&b, &[0.; 4], 8.).unwrap();
     for site in [History, Residual, Normalized] {
         assert_eq!(p.role_cue_logits_at(&b, &d, 8., site).unwrap(), neutral);

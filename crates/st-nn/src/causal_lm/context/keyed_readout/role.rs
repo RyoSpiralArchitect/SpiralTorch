@@ -1,8 +1,10 @@
 //! A shared cue plus a route-conditioned displacement, both in the history's input space.
 use super::*;
 use crate::causal_lm::paired_token_gap;
+mod contrast;
 mod margin;
 mod site;
+pub use contrast::CausalLmNormalizedRoleContrast;
 pub use margin::CausalLmRoleMarginProposal;
 pub use site::{CausalLmRoleMarginGradient, CausalLmRoleSite};
 

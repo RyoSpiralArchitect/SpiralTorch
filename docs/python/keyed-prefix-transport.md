@@ -451,6 +451,34 @@ Rust uses `CausalLmRoleSite` with the same two method names; WASM exposes
 `roleCueLogitsAt` and `roleCueMarginGradientAtJson`. Python and WASM call
 the Rust implementation, without a torch or NumPy fallback.
 
+### Which direction moves two tokens apart?
+
+At the `normalized` site only, a change `delta` in the role vector enters
+*after* the last normalization. For a frozen prefix multiplier `s` and output
+weight rows `W[i]`, `W[j]`, the ideal change in `logit[i] - logit[j]` is
+`s * dot(W[i] - W[j], delta)`. No shared cue, gain or target logit is needed:
+
+```python
+# Example for a prepared readout with hidden width 3.
+delta = [-0.125, 0.0625, 0.375]
+r = p.normalized_role_contrast(delta, preferred_id=7, alternative_id=4)
+print(r["predicted_margin_change"], r["max_gain_at_same_l2"])
+# To measure the actual change from zero, reuse the same prefix, shared cue and gain.
+neutral, shifted = (p.role_cue_logits_at(b, v, 16.0, site="normalized")
+                    for v in ([0.] * p.width, delta))
+measured = (shifted[7] - shifted[4]) - (neutral[7] - neutral[4])
+```
+
+`axis` is the signed steepest-ascent direction (not unit length);
+`axis_l2 * displacement_l2` is the largest gain at that length in the
+real-arithmetic linear map. The calculation uses two **output** rows even for
+an untied head. It takes work proportional to hidden width, without creating
+a vocabulary-sized backward cache or running inference. Returned values are
+f64 estimates: rounded f32 inference can differ. This is not a probability,
+a guarantee about the generated token, or a prediction for the nonlinear
+`history` and `residual` sites. Rust exposes `normalized_role_contrast`;
+WASM exposes `normalizedRoleContrastJson(delta, i, j)`.
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query

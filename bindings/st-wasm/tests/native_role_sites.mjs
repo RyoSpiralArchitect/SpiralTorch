@@ -6,7 +6,7 @@ export function requireRoleSiteApi(M) {
       throw Error('WASM has no role-site method: ' + name);
 }
 
-export function checkRoleSites(M, fixture, spec, python) {
+export function checkRoleSites(M, fixture, spec, python, contrastWitness) {
   requireRoleSiteApi(M);
   if (python !== undefined) validateRoleSiteReceipt(python, spec, 'python');
   const {site, prompt, cap, selector, gain} = spec, owners = [];
@@ -60,6 +60,25 @@ export function checkRoleSites(M, fixture, spec, python) {
       geometry_id: artifact.artifactId, route: JSON.parse(p.cueRouteJson()), neutral: Array.from(neutral), sites: out};
     validateRoleSiteReceipt(receipt, spec, 'wasm');
     const comparison = python === undefined ? null : compareRoleSiteReceipts(python, receipt, spec);
+    if (contrastWitness !== undefined) {
+      const r = JSON.parse(p.normalizedRoleContrastJson(d, i, j));
+      same(r.axis, contrastWitness.axis);
+      same(r.tokens, spec.tokens);
+      const change = out.normalized.gradient.margin - (neutral[i] - neutral[j]);
+      if (r.route_scale !== receipt.route.scale ||
+          r.predicted_margin_change !== contrastWitness.predicted_margin_change ||
+          !(Math.abs(change - r.predicted_margin_change) <= 2e-7) ||
+          !(Math.abs(r.axis_l2 - Math.hypot(...r.axis)) <= 1e-14) ||
+          !(Math.abs(r.displacement_l2 - Math.hypot(...d)) <= 1e-14) ||
+          r.max_gain_at_same_l2 !== r.axis_l2 * r.displacement_l2)
+        throw Error('incorrect normalized role contrast');
+      for (const args of [[d, i, i], [d.slice(1), i, j], [d, i, true]]) {
+        let rejected = false;
+        try { p.normalizedRoleContrastJson(...args); } catch { rejected = true; }
+        if (!rejected) throw Error('invalid normalized role contrast accepted');
+      }
+      return {receipt, comparison, normalized_contrast: r};
+    }
     return {receipt, comparison};
   } finally {
     for (const x of owners.reverse()) x.free();

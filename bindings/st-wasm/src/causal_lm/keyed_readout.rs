@@ -287,6 +287,22 @@ impl NativeCausalLmKeyedReadout {
         serde_json::to_string(&r).map_err(js_error)
     }
 
+    #[wasm_bindgen(js_name=normalizedRoleContrastJson)]
+    pub fn normalized_role_contrast_json(
+        &self,
+        displacement: &Float32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] preferred_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] alternative_id: &JsValue,
+    ) -> Result<String, JsValue> {
+        let ids = [
+            js_u32(preferred_id, "preferred ID")? as usize,
+            js_u32(alternative_id, "alternative ID")? as usize,
+        ];
+        let d = cue_snapshot(displacement, self.width())?.to_vec();
+        let r = self.0.normalized_role_contrast(&d, ids).map_err(js_error)?;
+        serde_json::to_string(&r).map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name=roleCueNllGradientJson)]
     pub fn role_cue_nll_gradient_json(
         &self,
