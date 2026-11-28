@@ -1,13 +1,14 @@
-import {compareRoleSiteReceipts, validateRoleSiteReceipt} from './role_site_exchange.mjs';
+import {compareRoleSiteReceipts, validateNormalizedContrast, validateRoleSiteReceipt} from './role_site_exchange.mjs';
 
-export function requireRoleSiteApi(M) {
-  for (const name of ['roleCueLogitsAt', 'roleCueMarginGradientAtJson'])
+export function requireRoleSiteApi(M, withContrast = false) {
+  const extra = withContrast ? ['normalizedRoleContrastJson'] : [];
+  for (const name of [...extra, 'roleCueLogitsAt', 'roleCueMarginGradientAtJson'])
     if (typeof M.NativeCausalLmKeyedReadout?.prototype[name] !== 'function')
       throw Error('WASM has no role-site method: ' + name);
 }
 
 export function checkRoleSites(M, fixture, spec, python, contrastWitness) {
-  requireRoleSiteApi(M);
+  requireRoleSiteApi(M, contrastWitness !== undefined);
   if (python !== undefined) validateRoleSiteReceipt(python, spec, 'python');
   const {site, prompt, cap, selector, gain} = spec, owners = [];
   const keep = x => (owners.push(x), x);
@@ -27,6 +28,8 @@ export function checkRoleSites(M, fixture, spec, python, contrastWitness) {
       selector.positive_id, selector.negative_id));
     const b = Float32Array.from(spec.shared), d = Float32Array.from(spec.role);
     const [i,j] = spec.tokens;
+    const contrast = contrastWitness === undefined ? undefined :
+      JSON.parse(p.normalizedRoleContrastJson(d, i, j));
     const zero = new Float32Array(p.width), neutral = p.roleCueLogits(b, zero, gain);
     const out = {};
     for (const where of ['history', 'residual', 'normalized']) {
@@ -61,23 +64,13 @@ export function checkRoleSites(M, fixture, spec, python, contrastWitness) {
     validateRoleSiteReceipt(receipt, spec, 'wasm');
     const comparison = python === undefined ? null : compareRoleSiteReceipts(python, receipt, spec);
     if (contrastWitness !== undefined) {
-      const r = JSON.parse(p.normalizedRoleContrastJson(d, i, j));
-      same(r.axis, contrastWitness.axis);
-      same(r.tokens, spec.tokens);
-      const change = out.normalized.gradient.margin - (neutral[i] - neutral[j]);
-      if (r.route_scale !== receipt.route.scale ||
-          r.predicted_margin_change !== contrastWitness.predicted_margin_change ||
-          !(Math.abs(change - r.predicted_margin_change) <= 2e-7) ||
-          !(Math.abs(r.axis_l2 - Math.hypot(...r.axis)) <= 1e-14) ||
-          !(Math.abs(r.displacement_l2 - Math.hypot(...d)) <= 1e-14) ||
-          r.max_gain_at_same_l2 !== r.axis_l2 * r.displacement_l2)
-        throw Error('incorrect normalized role contrast');
+      validateNormalizedContrast(contrast, receipt, spec, contrastWitness);
       for (const args of [[d, i, i], [d.slice(1), i, j], [d, i, true]]) {
         let rejected = false;
         try { p.normalizedRoleContrastJson(...args); } catch { rejected = true; }
         if (!rejected) throw Error('invalid normalized role contrast accepted');
       }
-      return {receipt, comparison, normalized_contrast: r};
+      return {receipt, comparison, normalized_contrast: contrast};
     }
     return {receipt, comparison};
   } finally {

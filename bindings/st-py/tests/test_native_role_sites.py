@@ -30,16 +30,17 @@ def public_head_pair(case):
     return [struct.unpack_from(f"<{w}f", data, offset + 4 * w * i) for i in case["tokens"]]
 
 
-def require_role_site_api():
+def require_role_site_api(with_contrast=False):
     from spiraltorch import NativeCausalLmKeyedReadout
 
-    for name in ("role_cue_logits_at", "role_cue_margin_gradient_at"):
+    extra = ("normalized_role_contrast",) if with_contrast else ()
+    for name in (*extra, "role_cue_logits_at", "role_cue_margin_gradient_at"):
         if not callable(getattr(NativeCausalLmKeyedReadout, name, None)):
             raise RuntimeError("wheel has no role-site method: " + name)
 
 
-def check(t):
-    require_role_site_api()
+def check(t, *, with_contrast=False):
+    require_role_site_api(with_contrast)
     case = json.loads(CASE.read_bytes())
     api = runpy.run_path(str(ROOT / "examples/learn_keyed_next_token_cue.py"))
     m = api["public_model"]()
@@ -52,6 +53,8 @@ def check(t):
     )
     b, d, gain = case["shared"], case["role"], case["gain"]
     i, j = case["tokens"]
+    # Take the two-row reading before any full projection or vocabulary pullback.
+    contrast = p.normalized_role_contrast(d, i, j) if with_contrast else None
     zero = [0.0] * p.width
     origin = p.role_cue_logits(b, zero, gain)
     t.assertEqual((p.width, len(origin)), (case["width"], case["vocabulary"]))
@@ -102,7 +105,7 @@ def check(t):
     with t.assertRaises((ValueError, TypeError)):
         p.role_cue_logits_at(b, d, gain, site="output")
     t.assertEqual(origin, p.role_cue_logits(b, zero, gain))
-    return dict(
+    receipt = dict(
         schema="spiraltorch.role_site_exchange.v1",
         client="python",
         arithmetic=dict(attention_exp=m.host_attention_exp, gelu_tanh=m.host_gelu_tanh),
@@ -112,6 +115,13 @@ def check(t):
         route=p.cue_route,
         neutral=origin,
         sites=sites,
+    )
+    if not with_contrast:
+        return receipt
+    return dict(
+        schema="spiraltorch.normalized_role_exchange.v1",
+        role_sites=receipt,
+        normalized_contrast=contrast,
     )
 
 
@@ -175,5 +185,13 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--emit-bridge", type=Path, required=True)
-        with parser.parse_args().emit_bridge.open("x") as f:
-            json.dump(check(unittest.TestCase()), f, sort_keys=True, allow_nan=False)
+        parser.add_argument("--with-contrast", action="store_true")
+        args = parser.parse_args()
+        with args.emit_bridge.open("x") as f:
+            try:
+                result = check(unittest.TestCase(), with_contrast=args.with_contrast)
+            except Exception as exc:
+                if args.with_contrast:
+                    json.dump(dict(status="failed", client="python", error=str(exc)), f)
+                raise
+            json.dump(result, f, sort_keys=True, allow_nan=False)

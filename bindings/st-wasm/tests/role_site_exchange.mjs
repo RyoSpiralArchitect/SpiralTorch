@@ -74,3 +74,35 @@ export function compareRoleSiteReceipts(python, wasm, spec) {
   }
   return {numbers_compared: count, max_absolute_error: maxima, absolute_tolerance: abs, relative_tolerance: rel};
 }
+
+// Analytic fields depend only on the two stored rows, displacement and route.
+// Only the measured change below goes through the platform's f32 forward path.
+export function validateNormalizedContrast(r, sites, spec, witness) {
+  keys(r, ['tokens','route_scale','axis','axis_l2','displacement_l2','predicted_margin_change','max_gain_at_same_l2'], 'normalized_contrast');
+  equal(r.tokens, spec.tokens, 'contrast.tokens');
+  equal(r.route_scale, sites.route.scale, 'contrast.route_scale');
+  equal(r.axis, witness.axis, 'contrast.axis');
+  equal(r.predicted_margin_change, witness.predicted_margin_change, 'contrast.predicted_margin_change');
+  for (const [k, v] of [['axis_l2', r.axis], ['displacement_l2', spec.role]]) {
+    const n = Math.hypot(...v);
+    check(Number.isFinite(r[k]) && Math.abs(r[k] - n) <= 1e-14 * n, 'contrast.' + k);
+  }
+  equal(r.max_gain_at_same_l2, r.axis_l2 * r.displacement_l2, 'contrast.max_gain_at_same_l2');
+  const [i,j] = spec.tokens;
+  const measured = sites.sites.normalized.gradient.margin - (sites.neutral[i] - sites.neutral[j]);
+  check(Math.abs(measured - r.predicted_margin_change) <= abs, 'contrast.measured_change');
+}
+
+export function unpackContrastReference(envelope, spec, witness) {
+  keys(envelope, ['schema','role_sites','normalized_contrast'], 'contrast envelope');
+  equal(envelope.schema, 'spiraltorch.normalized_role_exchange.v1', 'contrast schema');
+  validateRoleSiteReceipt(envelope.role_sites, spec, 'python');
+  validateNormalizedContrast(envelope.normalized_contrast, envelope.role_sites, spec, witness);
+  return envelope.role_sites;
+}
+
+export function compareNormalizedContrasts(python, wasm) {
+  // Called after each side was validated against the public witness.
+  equal(wasm, python, 'contrast parity');
+  return {numbers_compared: python.axis.length + 4, comparison: 'exact_numeric'};
+}

@@ -247,3 +247,11 @@ bytes. A second Python receipt cannot substitute for a WASM result. The general
 browser/Node smoke test alone does not establish cross-client agreement. `node --test
 bindings/st-wasm/tests/role_site_exchange.test.mjs` checks the validator with
 artificial reports only; it does not run either model.
+
+To verify the **normalized role contrast API** on that same prefix, add
+`--with-contrast` to both commands (on Node, before the glue path) and use
+fresh filenames. Each client calls its Rust method on the same displacement.
+The extended result compares all seven analytic values exactly on this
+fixture (three axis coordinates, both norms, signed change and same-length
+gain); the rounded forward change is checked separately. The original
+65-value check still runs, but its receipt alone does not pass this mode.
