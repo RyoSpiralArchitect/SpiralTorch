@@ -10,7 +10,10 @@ use st_kernel_contracts::attention::attention_key_lag_reference;
 mod chunked;
 pub use chunked::{CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan};
 mod keyed_readout;
-pub use keyed_readout::{CausalLmCueTokenGradient, NativeCausalLmKeyedReadout};
+pub use keyed_readout::{
+    CausalLmCueTokenGradient, CausalLmPreparedCueRoute, CausalLmTokenCueRoute,
+    NativeCausalLmKeyedReadout,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastBlockWork {

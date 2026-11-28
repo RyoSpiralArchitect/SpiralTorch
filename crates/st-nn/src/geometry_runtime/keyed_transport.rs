@@ -112,7 +112,7 @@ impl KeyedTransportState {
         &self,
         cue: &[f32],
         upstream: &[f32],
-        gain: f32,
+        gain: f64,
     ) -> Result<Vec<f32>> {
         self.admit_prefix_cue(cue)?;
         if !gain.is_finite() {
@@ -132,11 +132,7 @@ impl KeyedTransportState {
         {
             let dy = [f64::from(g[0]), f64::from(*g.get(1).unwrap_or(&0.))];
             let dx = p.frozen_cue_vjp(&Cue::from_row(row), dy);
-            result.extend(
-                dx[..row.len()]
-                    .iter()
-                    .map(|&v| (f64::from(gain) * v) as f32),
-            );
+            result.extend(dx[..row.len()].iter().map(|&v| (gain * v) as f32));
         }
         finite(&result)?;
         Ok(result)

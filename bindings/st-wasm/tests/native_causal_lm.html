@@ -47,6 +47,7 @@ import {checkChunkedPrefill} from './native_chunked_prefill.mjs';
 import {checkPrefixTransport} from './native_prefix_transport.mjs';
 import {checkDampedPrefixTransport} from './native_damped_prefix_transport.mjs';
 import {checkKeyedReadout} from './native_keyed_readout.mjs';
+import {checkTokenCueRoute} from './native_token_cue_route.mjs';
 import {checkCachedLines} from './native_cached_lines.mjs';
 import {checkLineGradients} from './native_line_gradients.mjs';
 import {checkLineOwners} from './native_line_owners.mjs';
@@ -61,6 +62,7 @@ try {
   const fixture = await (await fetch('./native_causal_lm_fixture.json')).json();
   const report = checkNativeCausalLm(M, fixture);
   const models = await (await fetch('./native_causal_lm_cache_fixture.json')).json();
+  report.token_cue_route = checkTokenCueRoute(M, models, await (await fetch('./native_token_cue_midpoints.json')).json());
   report.keyed_next_token = checkKeyedReadout(M, models);
   report.cached = checkCachedSuffix(M, models);
   report.chunked_prefill = checkChunkedPrefill(M, models);

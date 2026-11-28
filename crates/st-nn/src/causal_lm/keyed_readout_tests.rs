@@ -4,6 +4,98 @@ const SITE: &str = "transformer.h.1.mlp";
 const IDS: [usize; 6] = [2, 4, 6, 7, 3, 1];
 const CAP: usize = 1024;
 
+#[test]
+fn input_embedding_route_uses_only_the_named_prefix_position_and_pulls_back_to_the_shared_vector() {
+    let mut weights = parameters();
+    let table = &mut weights.get_mut("wte.weight").unwrap().1;
+    for (id, x) in [(3, 0.125), (5, -0.125), (9, 0.0625), (2, 0.), (1, -0.125)] {
+        table[id * 4..id * 4 + 4].copy_from_slice(&[x, 0.03125, 0., 0.]);
+    }
+    let m = attach(
+        NativeCausalLm::from_gpt2_json(
+            &serde_json::to_vec(&config()).unwrap(),
+            &archive(&weights),
+            Default::default(),
+        )
+        .unwrap(),
+        SITE,
+    );
+    let selector = |position| CausalLmTokenCueRoute {
+        position,
+        positive_id: 3,
+        negative_id: 5,
+    };
+    let q = [0.5, -0.75, 0.25, 0.375];
+    let ids = [3, 5, 9, 2, 4];
+    let plain = m.prepare_keyed_readout(SITE, &ids, CAP).unwrap();
+    assert!(plain.cue_route().is_none());
+    let cap = plain.cache_values() + 1;
+    for (i, s) in [(0, 1.), (1, -1.), (2, 0.5), (3, 0.)] {
+        let p = m
+            .prepare_token_routed_readout(SITE, &ids, cap, selector(i))
+            .unwrap();
+        assert_eq!(p.cache_values(), cap);
+        let route = p.cue_route().unwrap();
+        assert_eq!(
+            (route.selector, route.observed_id, route.scale),
+            (selector(i), ids[i], s)
+        );
+        let effective = q.map(|x| x * s);
+        let raw = plain.token_nll_gradient(&effective, 7, 16.).unwrap();
+        let actual = p.token_nll_gradient(&q, 7, 16.).unwrap();
+        assert_eq!(
+            p.logits(&q, 16.).unwrap(),
+            plain.logits(&effective, 16.).unwrap()
+        );
+        assert_eq!(raw.score.nll, actual.score.nll);
+        for (j, (&gradient, &unrouted)) in actual
+            .cue_gradient
+            .iter()
+            .zip(&raw.cue_gradient)
+            .enumerate()
+        {
+            assert!((gradient - s * unrouted).abs() < 1e-8);
+            let (mut a, mut b) = (q, q);
+            a[j] += 1. / 64.;
+            b[j] -= 1. / 64.;
+            let numeric =
+                (nll(&p.logits(&a, 16.).unwrap(), 7) - nll(&p.logits(&b, 16.).unwrap(), 7)) * 32.;
+            assert!((f64::from(gradient) - numeric).abs() < 3e-6 + 0.005 * numeric.abs());
+        }
+        assert!(p.logits(&[f32::NAN; 4], 0.).is_err());
+        if s == 0. {
+            assert_eq!(actual.cue_gradient, [0.; 4]);
+        }
+        assert!(p.with_suffix(&[1]).is_err());
+        let root = m
+            .prepare_token_routed_readout(SITE, &ids[..4], cap, selector(i))
+            .unwrap();
+        let child = root.with_suffix(&ids[4..]).unwrap();
+        assert_eq!(root.cue_route(), child.cue_route());
+        close(&child.logits(&q, 16.).unwrap(), &p.logits(&q, 16.).unwrap());
+    }
+    assert!(m
+        .prepare_token_routed_readout(SITE, &ids, cap - 1, selector(0))
+        .is_err());
+    for r in [
+        selector(5),
+        CausalLmTokenCueRoute {
+            positive_id: 12,
+            ..selector(0)
+        },
+        CausalLmTokenCueRoute {
+            negative_id: 3,
+            ..selector(0)
+        },
+        CausalLmTokenCueRoute {
+            positive_id: 1,
+            ..selector(0)
+        },
+    ] {
+        assert!(m.prepare_token_routed_readout(SITE, &ids, cap, r).is_err());
+    }
+}
+
 fn attach(model: NativeCausalLm, path: &str) -> NativeCausalLm {
     model
         .with_keyed_damped_prefix_transport_json(

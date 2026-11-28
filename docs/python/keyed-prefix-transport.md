@@ -201,6 +201,45 @@ token-7 targets improved and all four token-1 targets worsened. Top-1
 remained 0/8 in all three arms. This is evidence of controllability, not
 of learning the marker rule.
 
+### Select a cue from the observed input
+
+The shared readout uses the same vector for every input. To condition that
+vector on an observed token, pick a zero-based position in the original
+prefix and two distinct frozen **input** token embeddings:
+
+```python
+readout = keyed.prepare_token_routed_readout(
+    site, prompt_ids, position=0, positive_id=3, negative_id=5,
+    max_cache_values=1 << 20,
+)
+print(readout.cue_route)  # position, observed_id, positive_id, negative_id, scale
+theta = [0.0] * readout.width
+step = readout.token_nll_gradient(theta, target_id, gain=1.0)
+theta = [x - 0.1 * g for x, g in zip(theta, step["cue_gradient"])]
+logits = readout.logits(theta, gain=1.0)  # no target required for prediction
+```
+
+For observation `x` and anchors `a` (positive) and `b` (negative), the
+multiplier is `s = clip((||x-b||² - ||x-a||²) / ||a-b||², -1, 1)`.
+It is +1 at the positive anchor, -1 at the negative anchor, and zero on
+the bisector. Coincident anchor embeddings are rejected, even for
+different token IDs. The cue supplied to the nonlinear history read is
+`s * theta`; it is **not** equivalent to multiplying the output gain by
+`s`. The returned derivative already includes `s` and is with respect
+to `theta`. Only the loss needs the target. A fork retains the original
+observation and scale; it neither selects from the generated suffix nor
+stores a second embedding table. A routed prefix uses one more f32 cache
+word than a shared prefix (the frozen scale; indices are metadata).
+
+Rust takes a `CausalLmTokenCueRoute` and returns the same prepared
+readout type as before. WASM uses
+`prepareTokenRoutedReadout(site, ids, cap, position, positiveId, negativeId)`
+and `cueRouteJson()` (undefined on a shared readout). The selector is
+given, not learned: it does not discover which token matters.
+To reproduce the matched public-fixture comparison, run
+`python -I -B examples/learn_token_routed_cue.py`; `--plan-only` emits
+the fixed input splits without loading a model or importing SpiralTorch.
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query

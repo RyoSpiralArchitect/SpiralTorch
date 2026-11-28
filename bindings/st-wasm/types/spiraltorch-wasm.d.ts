@@ -45,6 +45,7 @@ declare module "spiraltorch-wasm" {
         nextLogits(promptJson: string): Float32Array;
         prefill(promptIds: Uint32Array, maxCacheValues: number): NativeCausalLmContext;
         prepareKeyedReadout(path: string, prompt: Uint32Array, maxCacheValues: number): NativeCausalLmKeyedReadout;
+        prepareTokenRoutedReadout(path: string, prompt: Uint32Array, maxCacheValues: number, position: number, positiveId: number, negativeId: number): NativeCausalLmKeyedReadout;
         /** Preflight only: chunk schedule, rectangular attention pairs and geometry prefix work. */
         planChunkedPrefillJson(promptTokens: number, maxCacheValues: number, maxChunkSteps?: number): string;
         /** Prefill a known prompt in bounded chunks with one terminal vocabulary projection. */
@@ -69,6 +70,7 @@ declare module "spiraltorch-wasm" {
     /** Immutable prefix for external cue intervention on the final vocabulary readout. */
     export class NativeCausalLmKeyedReadout {
         private constructor();
+        cueRouteJson(): string | undefined;
         readonly width: number;
         readonly tokenCount: number;
         readonly cacheValues: number;

@@ -1,7 +1,10 @@
 use super::*;
+use std::borrow::Cow;
+mod token_route;
+pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};
 
-/// An opt-in read head at the final residual, with one ordinary hidden row in addition
-/// to the normal KV/geometry cache. The selected site's state is never rewritten by a cue.
+/// An opt-in read head at the final residual. Beyond the normal KV/geometry cache
+/// it keeps one terminal hidden row and, for a token route, one frozen multiplier.
 pub struct NativeCausalLmKeyedReadout {
     model: NativeCausalLm,
     branch: KvBranch,
@@ -9,12 +12,19 @@ pub struct NativeCausalLmKeyedReadout {
     slot: (usize, usize),
     kv_limit: usize,
     use_existing_pack: bool,
+    route: Option<CausalLmPreparedCueRoute>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmCueTokenGradient {
     pub score: TargetClassScore,
     pub cue_gradient: Vec<f32>,
+}
+
+struct ReadoutAdmission {
+    slot: (usize, usize),
+    kv_limit: usize,
+    ids: usize,
 }
 
 impl NativeCausalLm {
@@ -40,14 +50,44 @@ impl NativeCausalLm {
         steps: usize,
         cap: usize,
     ) -> CausalLmResult<usize> {
-        self.keyed_readout_slot(path)?;
+        self.readout_admission(path, steps, cap, None)
+            .map(|a| a.ids)
+    }
+
+    pub fn token_routed_readout_input_count(
+        &self,
+        path: &str,
+        steps: usize,
+        cap: usize,
+        route: CausalLmTokenCueRoute,
+    ) -> CausalLmResult<usize> {
+        self.readout_admission(path, steps, cap, Some(route))
+            .map(|a| a.ids)
+    }
+
+    fn readout_admission(
+        &self,
+        path: &str,
+        steps: usize,
+        cap: usize,
+        route: Option<CausalLmTokenCueRoute>,
+    ) -> CausalLmResult<ReadoutAdmission> {
+        let slot = self.keyed_readout_slot(path)?;
+        if let Some(r) = route {
+            r.admit(steps, self.config.vocabulary)?;
+        }
         if cap > isize::MAX as usize / 4 {
             return Err("unaddressable keyed readout cache budget".into());
         }
         let ordinary = cap
             .checked_sub(self.config.width)
-            .ok_or("keyed readout needs a terminal hidden row")?;
-        self.context_prefill_count(steps, ordinary)
+            .and_then(|v| v.checked_sub(usize::from(route.is_some())))
+            .ok_or("keyed readout needs a terminal row and its routing state")?;
+        Ok(ReadoutAdmission {
+            slot,
+            kv_limit: ordinary,
+            ids: self.context_prefill_count(steps, ordinary)?,
+        })
     }
 
     pub fn prepare_keyed_readout(
@@ -56,9 +96,30 @@ impl NativeCausalLm {
         ids: &[usize],
         cap: usize,
     ) -> CausalLmResult<NativeCausalLmKeyedReadout> {
-        self.keyed_readout_input_count(path, ids.len(), cap)?;
-        let slot = self.keyed_readout_slot(path)?;
-        let kv_limit = cap - self.config.width;
+        self.prepare_readout(path, ids, cap, None)
+    }
+
+    /// Choose a multiplier for the external cue from a prefix token, never a target.
+    pub fn prepare_token_routed_readout(
+        &self,
+        path: &str,
+        ids: &[usize],
+        cap: usize,
+        route: CausalLmTokenCueRoute,
+    ) -> CausalLmResult<NativeCausalLmKeyedReadout> {
+        self.prepare_readout(path, ids, cap, Some(route))
+    }
+
+    fn prepare_readout(
+        &self,
+        path: &str,
+        ids: &[usize],
+        cap: usize,
+        selector: Option<CausalLmTokenCueRoute>,
+    ) -> CausalLmResult<NativeCausalLmKeyedReadout> {
+        let ReadoutAdmission { slot, kv_limit, .. } =
+            self.readout_admission(path, ids.len(), cap, selector)?;
+        let route = selector.map(|r| r.prepare(self, ids)).transpose()?;
         let (branch, h) =
             NativeCausalLmContext::prefill_hidden(self, ids, kv_limit, LastBlockWork::Full)?;
         NativeCausalLmKeyedReadout::finish(
@@ -68,6 +129,7 @@ impl NativeCausalLm {
             slot,
             kv_limit,
             self.backward_head.get().is_some_and(Result::is_ok),
+            route,
         )
     }
 }
@@ -80,6 +142,7 @@ impl NativeCausalLmKeyedReadout {
         slot: (usize, usize),
         kv_limit: usize,
         use_existing_pack: bool,
+        route: Option<CausalLmPreparedCueRoute>,
     ) -> CausalLmResult<Self> {
         let h = hidden.ok_or("missing terminal keyed readout row")?;
         let last = if h.shape().0 == 1 {
@@ -97,6 +160,7 @@ impl NativeCausalLmKeyedReadout {
             slot,
             kv_limit,
             use_existing_pack,
+            route,
         };
         prepared.history()?;
         Ok(prepared)
@@ -121,7 +185,22 @@ impl NativeCausalLmKeyedReadout {
         self.branch.steps
     }
     pub fn cache_values(&self) -> usize {
-        block_cache_values(&self.branch.blocks) + self.width()
+        block_cache_values(&self.branch.blocks) + self.width() + usize::from(self.route.is_some())
+    }
+    /// None for an ordinary shared cue. Suffix forks inherit the original observation.
+    pub fn cue_route(&self) -> Option<CausalLmPreparedCueRoute> {
+        self.route
+    }
+
+    fn effective_cue<'a>(&self, cue: &'a [f32]) -> CausalLmResult<Cow<'a, [f32]>> {
+        let scale = self.route.map_or(1., |r| r.scale);
+        if scale == 1. {
+            return Ok(Cow::Borrowed(cue));
+        }
+        if cue.len() != self.width() {
+            return Err("cue route requires exactly one hidden-width vector".into());
+        }
+        Ok(Cow::Owned(cue.iter().map(|&v| v * scale).collect()))
     }
     pub fn suffix_input_count(&self, added: usize) -> CausalLmResult<usize> {
         checked_suffix_end(&self.model, self.token_count(), added, self.kv_limit)?;
@@ -143,6 +222,7 @@ impl NativeCausalLmKeyedReadout {
             self.slot,
             self.kv_limit,
             self.use_existing_pack,
+            self.route,
         )
     }
 
@@ -167,9 +247,14 @@ impl NativeCausalLmKeyedReadout {
         Ok((h, logits))
     }
 
-    /// Ordinary vocabulary logits of h_last + gain*(read(cue)-read(0)), after final LN.
+    /// Vocabulary logits of h_last + gain*(read(s*cue)-read(0)), after final LN.
+    /// The shared readout uses s=1; a routed readout freezes s from the prefix.
     pub fn logits(&self, cue: &[f32], gain: f32) -> CausalLmResult<Vec<f32>> {
-        Ok(self.project(cue, gain)?.1.data().to_vec())
+        Ok(self
+            .project(&self.effective_cue(cue)?, gain)?
+            .1
+            .data()
+            .to_vec())
     }
 
     /// Full-vocabulary next-token NLL; only the external cue is differentiated.
@@ -180,9 +265,11 @@ impl NativeCausalLmKeyedReadout {
         gain: f32,
     ) -> CausalLmResult<CausalLmCueTokenGradient> {
         TargetClassScore::validate_domain(self.model.config.vocabulary, target)?;
-        let (h, logits) = self.project(cue, gain)?;
+        let cue = self.effective_cue(cue)?;
+        let (h, logits) = self.project(&cue, gain)?;
         let score = TargetClassScore::from_logits(logits.data(), target)?;
-        let cue_gradient = if gain == 0. {
+        let pullback_scale = f64::from(gain) * f64::from(self.route.map_or(1., |r| r.scale));
+        let cue_gradient = if pullback_scale == 0. {
             vec![0.; self.width()]
         } else {
             let seed = logits.cross_entropy_with_logits_backward(
@@ -199,7 +286,8 @@ impl NativeCausalLmKeyedReadout {
                 &norm,
                 self.model.config.norm_epsilon,
             )?;
-            self.history()?.scaled_cue_vjp(cue, residual.data(), gain)?
+            self.history()?
+                .scaled_cue_vjp(&cue, residual.data(), pullback_scale)?
         };
         Ok(CausalLmCueTokenGradient {
             score,

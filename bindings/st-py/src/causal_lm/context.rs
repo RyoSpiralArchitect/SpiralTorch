@@ -177,6 +177,13 @@ fn gain_value(v: &Bound<'_, PyAny>) -> PyResult<f32> {
 #[pymethods]
 impl PyKeyedReadout {
     #[getter]
+    fn cue_route(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .cue_route()
+            .map(|r| crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?))
+            .transpose()
+    }
+    #[getter]
     fn width(&self) -> usize {
         self.0.width()
     }

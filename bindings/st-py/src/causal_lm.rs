@@ -322,6 +322,37 @@ impl PyNativeCausalLm {
     }
 }
 
+impl PyNativeCausalLm {
+    fn prepare_cue_readout(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        prompt_ids: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+        route: Option<st_nn::causal_lm::CausalLmTokenCueRoute>,
+    ) -> PyResult<context::PyKeyedReadout> {
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let cap = limit(
+            max_cache_values,
+            st_nn::causal_lm::NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+        )?;
+        let n = prompt_ids.len()?;
+        let count = match route {
+            Some(r) => self.inner.token_routed_readout_input_count(path, n, cap, r),
+            None => self.inner.keyed_readout_input_count(path, n, cap),
+        }
+        .map_err(error)?;
+        let ids = tokens(prompt_ids, count)?;
+        py.detach(|| match route {
+            Some(r) => self.inner.prepare_token_routed_readout(path, &ids, cap, r),
+            None => self.inner.prepare_keyed_readout(path, &ids, cap),
+        })
+        .map(context::PyKeyedReadout)
+        .map_err(error)
+    }
+}
+
 #[pymethods]
 impl PyNativeCausalLm {
     /// Prepare one cached prefix for cue-conditioned prediction and cue-only token learning.
@@ -333,20 +364,28 @@ impl PyNativeCausalLm {
         prompt_ids: &Bound<'_, PyAny>,
         max_cache_values: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<context::PyKeyedReadout> {
-        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
-        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
-        let cap = limit(
-            max_cache_values,
-            st_nn::causal_lm::NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
-        )?;
-        let count = self
-            .inner
-            .keyed_readout_input_count(path, prompt_ids.len()?, cap)
-            .map_err(error)?;
-        let ids = tokens(prompt_ids, count)?;
-        py.detach(|| self.inner.prepare_keyed_readout(path, &ids, cap))
-            .map(context::PyKeyedReadout)
-            .map_err(error)
+        self.prepare_cue_readout(py, path, prompt_ids, max_cache_values, None)
+    }
+
+    /// Route one learned cue by a known input token's position between two frozen embeddings.
+    #[pyo3(signature=(path,prompt_ids,*,position,positive_id,negative_id,max_cache_values=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_token_routed_readout(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        prompt_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<context::PyKeyedReadout> {
+        let route = st_nn::causal_lm::CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        self.prepare_cue_readout(py, path, prompt_ids, max_cache_values, Some(route))
     }
 
     /// Train a fixed-left rank-one update in a native attention projection.
