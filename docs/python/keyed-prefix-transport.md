@@ -250,6 +250,49 @@ appear at the routed positions, so this study cannot distinguish their
 signed embedding coordinate from a simple token-ID sign switch. Interior
 coordinates are verified separately against their numerical definition.
 
+### Use the side of the bisector without its magnitude
+
+On the same routed prefix, set `polarity_radius` when distance is unreliable
+but its sign is meaningful, or to test whether magnitudes help:
+
+```python
+s = readout.cue_route["scale"]  # frozen coordinate; unchanged by either call
+distance_logits = readout.logits(theta, gain=16.0)
+sign_logits = readout.logits(theta, gain=16.0, polarity_radius=1.0)
+step = readout.token_nll_gradient(theta, target_id, gain=16.0, polarity_radius=1.0)
+```
+
+Omitting the radius (or passing `None`) preserves continuous routing. A
+finite radius in [0, 1] replaces the magnitude with that radius, retaining
+the sign of the **stored f32** coordinate; both signed zeros stay neutral.
+This is applied **before** the nonlinear history read, not to its output.
+The gradient is still with respect to `theta`; neither the radius nor the
+input embeddings are trained. No re-prefill or extra cache capacity is
+needed. Non-routed readouts reject an explicit radius, including zero.
+WASM takes the optional radius last on `logits` and `tokenNllGradientJson`;
+Rust uses `CausalLmCueResponse::Polarity { radius }` on the corresponding
+`*_with_response` methods.
+
+The [independent-label comparison](../../examples/compare_token_cue_magnitude.py)
+withholds three of nine non-anchor tokens from every training input in
+each fold and compares the coordinate against unit and training-RMS
+polarity. The latter matches training mean squared magnitude separately on
+each side of the bisector, up to the radius rounding to f32; it never uses
+held-out tokens to set that radius. Run with `--plan-only` for the inputs
+(no native module needed).
+
+On the [fixed synthetic decoder](../../benchmarks/damped-prefix-retention/keyed-read/cue-magnitude-results.json),
+mean unseen-marker NLL was **2.38241** continuous, **2.38337** unit
+polarity, **2.38177** training-RMS polarity, and **2.37948** without a
+cue (lower is better). Continuous beat both polarity controls together in
+only **one of three folds**, and on only one of three pooled targets.
+It did not beat the no-cue baseline in any fold. These 72 primary inputs
+reuse 24 tails and nine withheld markers; 144 seen-marker inputs were
+scored separately. This does not establish a distance advantage or
+natural-language quality. The full per-prefix scores, including the failed
+gate, can be checked without running the decoder using
+`python -I -S -B benchmarks/damped-prefix-retention/keyed-read/test_cue_magnitude.py`.
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query

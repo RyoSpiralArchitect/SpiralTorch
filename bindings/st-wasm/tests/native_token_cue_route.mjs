@@ -13,15 +13,23 @@ function midpointBits(M, fixture, samples) {
     const base=M.NativeCausalLm.fromGpt2(config,archive);
     try {
       const m=base.withKeyedDampedPrefixTransport('transformer.h.1.mlp');
-      try { return [[3,5],[5,3]].map(([pos,neg],i)=>{
+      try {
+        const plain=m.prepareKeyedReadout('transformer.h.1.mlp',Uint32Array.of(9,0),256);
+        try { return [[3,5],[5,3]].map(([pos,neg],i)=>{
         const p=m.prepareTokenRoutedReadout('transformer.h.1.mlp',Uint32Array.of(9,0),256,0,pos,neg);
         try {
           scalar.setFloat32(0,JSON.parse(p.cueRouteJson()).scale,true);
           const bits=scalar.getUint32(0,true);
           if(bits!==expected_bits+i*2**31) throw Error('wrong rounded cue scale: '+bits);
+          const k=expected_bits===0 ? 0 : 1-2*i, q=Float32Array.of(.5,-.75,.375);
+          const ref=plain.logits(Float32Array.from(q,x=>k*x),1);
+          if(!p.logits(q,1,1).every((v,j)=>v===ref[j])) throw Error('wrong midpoint polarity logits');
+          if(!expected_bits && !JSON.parse(p.tokenNllGradientJson(q,7,1,1)).cue_gradient.every(x=>x===0))
+            throw Error('nonzero pullback for a rounded zero coordinate');
           return bits;
         } finally { p.free(); }
-      }); } finally { m.free(); }
+        }); } finally { plain.free(); }
+      } finally { m.free(); }
     } finally { base.free(); }
   });
 }

@@ -66,10 +66,15 @@ def check_midpoints(t):
         expected = low + int(exact>midpoint or (exact==midpoint and low%2==1))
         t.assertEqual(expected, case["expected_bits"])
         m = model(a,[-v for v in a],x)
+        plain = m.prepare_keyed_readout(SITE, [9,0])
         observed = []
         for pos, neg in [(3,5),(5,3)]:
             p = m.prepare_token_routed_readout(SITE,[9,0],position=0,positive_id=pos,negative_id=neg)
             observed.append(struct.unpack("<I",struct.pack("<f",p.cue_route["scale"]))[0])
+            k = 0 if not expected else (1 if pos == 3 else -1)
+            t.assertEqual(p.logits(Q, 1., polarity_radius=1.), plain.logits([k*v for v in Q], 1.))
+            if not expected:
+                t.assertEqual(p.token_nll_gradient(Q, 7, 1., polarity_radius=1.)["cue_gradient"], [0.]*3)
         t.assertEqual(observed,[expected,expected | (1<<31)])
         results.append(observed)
     return results

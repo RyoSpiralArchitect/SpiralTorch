@@ -1,0 +1,73 @@
+{
+  "schema": "spiraltorch.cue_magnitude_clients.v1",
+  "implementation_and_plan": "0b060d2f2631c05c3e4eeaff179b8c9e8632d5f3",
+  "rust": {
+    "toolchain": "1.100.0",
+    "crate": "st-nn",
+    "features": [],
+    "lib_test": {
+      "passed": 1417,
+      "failed": 0,
+      "ignored": 1
+    }
+  },
+  "python": {
+    "versions": [
+      "3.12.6",
+      "3.9.6"
+    ],
+    "wheel": "spiraltorch-0.4.33-cp38-abi3-macosx_11_0_arm64.whl",
+    "wheel_sha256": "a5bfdd7c82aaa56f96c34c2b071e3eec97ecbb084ea4c8486b096df97c6977b1",
+    "native_extension_sha256": "6d838e183d296f5d37e9abd281891db90f1f8d175381f7a1ac6bfe0589577d57",
+    "installed_bytes_match_wheel": true,
+    "torch_or_numpy_installed": false,
+    "bridge_bytes_equal_on_both": true
+  },
+  "wasm": {
+    "features": [
+      "nn",
+      "portable-host-attention-exp",
+      "portable-host-gelu"
+    ],
+    "binary_sha256": "b944c903c289ab9afeabf4258809360e10151659aa92ee919b0db9a7d576d4c3",
+    "typescript": [
+      "shipped",
+      "generated"
+    ],
+    "agreement_on_public_fixture": {
+      "node": {
+        "route_scales": 4,
+        "f32_outputs": 224,
+        "f32_different": 0,
+        "f64_nll": 16,
+        "nll_different": 0,
+        "polarity_reads": 12,
+        "max_f32_abs": 0.0,
+        "max_nll_abs": 0.0
+      },
+      "chrome": {
+        "route_scales": 4,
+        "f32_outputs": 224,
+        "f32_different": 0,
+        "f64_nll": 16,
+        "nll_different": 0,
+        "polarity_reads": 12,
+        "max_f32_abs": 0.0,
+        "max_nll_abs": 0.0
+      }
+    },
+    "both_signs_midpoint_cases": 9
+  },
+  "study": {
+    "inputs_sha256": "6a38b0b69aa841146d23fcb3f5f1dea0f780f92a53bc86329745716febf9c407",
+    "scores_sha256": "daa6908cc867960d028b2a9572cab37092498e97da3b20139e32d8ef3760eea2",
+    "measured_once": true,
+    "counts": {
+      "cue_updates": 36,
+      "model_updates": 0,
+      "native_gradient_calls": 1728,
+      "scored_logits": 864
+    }
+  },
+  "scope": "Local CPU development builds. Matching typed outputs do not demonstrate transfer to natural language, GPU performance or release readiness."
+}
