@@ -4,9 +4,11 @@ At an anchor the ideal logit change is s*u with s=+1 or -1, u=W*d.
 Relax u to arbitrary per-token scores. A strictly negative preferred margin
 can cross zero only if u ranks that pair in the signed order. Ties help no
 strict margin; breaking them can only increase the number of admissible lanes.
+Alternatively grant every marker its own unrestricted vocabulary offsets.
 Maximizing over rankings gives a ceiling, not a cue: no ranking is returned
 and no model parameter is fitted or evaluated.
 """
+import argparse
 from collections import Counter
 import hashlib
 import json
@@ -15,6 +17,11 @@ import runpy
 
 ROOT = Path(__file__).resolve().parent
 PLAN_SHA = "46df4591b81f22f0f45af52539dbf52f1ab9f854cd5cea092bf1717c0bd07947"
+COUNTS = ("weak_lanes", "direct_conflicts_minimum_misses", "relaxed_max_possible", "minimum_misses")
+
+
+def totals(reports, fields=COUNTS):
+    return {key: sum(r[key] for r in reports) for key in fields}
 
 
 def max_ordered(edges):
@@ -40,10 +47,9 @@ def anchor_order(marker, anchors, tokens):
     return None  # Give unclassified markers a free success, not a guessed sign.
 
 
-def fold_bound(samples, anchors):
+def summarize_orders(lanes):
     edges, first, unknown = Counter(), {}, 0
-    for marker, tokens, frame_id in samples:
-        order = anchor_order(marker, anchors, tokens)
+    for order, frame_id in lanes:
         if order is None:
             unknown += 1
         else:
@@ -64,7 +70,26 @@ def fold_bound(samples, anchors):
                 relaxed_max_possible=upper, minimum_misses=total-upper)
 
 
-def audit():
+def fold_bound(samples, anchors):
+    return summarize_orders((anchor_order(marker, anchors, tokens), frame)
+                            for marker, tokens, frame in samples)
+
+
+def marker_bound(samples):
+    # Grant every observed marker its own arbitrary vocabulary bias. Its sign
+    # and even its dependence on the frozen output weights are now unrestricted.
+    groups = {}
+    for marker, tokens, frame in samples:
+        groups.setdefault(marker, []).append((tuple(tokens), frame))
+    reports = []
+    for marker, lanes in sorted(groups.items()):
+        record = summarize_orders(lanes)
+        del record["unclassified_granted_success"]  # Every marker participates.
+        reports.append(dict(marker_id=marker, **record))
+    return dict(groups=reports, **totals(reports))
+
+
+def audit(*, per_marker=False):
     plan_path = ROOT / "role-site-plan.json"
     if hashlib.sha256(plan_path.read_bytes()).hexdigest() != PLAN_SHA:
         raise ValueError("unexpected role-site plan")
@@ -79,14 +104,18 @@ def audit():
             raise ValueError("coincident anchor rows cannot identify the route sign")
         samples = ((ids[route["position"]], tokens, trial["frame_id"])
                    for ids, tokens, trial, _, _ in api["rows"](src, saved))
-        reports.append(fold_bound(samples, anchors))
-    return dict(schema="spiraltorch.normalized_role_order_bound.v1", parent_plan_sha256=PLAN_SHA,
-                scope="initially weak training lanes; arbitrary token offsets independently per fold",
-                folds=reports, pooled={k: sum(r[k] for r in reports) for k in
-                    ("weak_lanes", "unclassified_granted_success", "direct_conflicts_minimum_misses",
-                     "relaxed_max_possible", "minimum_misses")},
+        reports.append(marker_bound(samples) if per_marker else fold_bound(samples, anchors))
+    kind = "normalized_role_marker_order_bound" if per_marker else "normalized_role_order_bound"
+    scope = ("independent arbitrary token offsets per observed marker per fold" if per_marker
+             else "arbitrary token offsets independently per fold")
+    fields = COUNTS if per_marker else (*COUNTS, "unclassified_granted_success")
+    return dict(schema=f"spiraltorch.{kind}.v1", parent_plan_sha256=PLAN_SHA,
+                scope="initially weak training lanes; " + scope, folds=reports, pooled=totals(reports, fields),
                 model_calls=0, role_updates=0, test_prefixes=0)
 
 
 if __name__ == "__main__":
-    print(json.dumps(audit(), sort_keys=True, indent=2, allow_nan=False))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--per-marker", action="store_true",
+                        help="allow a completely independent vocabulary ranking for each input marker")
+    print(json.dumps(audit(per_marker=parser.parse_args().per_marker), sort_keys=True, indent=2, allow_nan=False))

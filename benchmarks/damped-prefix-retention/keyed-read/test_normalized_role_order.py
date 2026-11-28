@@ -1,5 +1,6 @@
 from collections import Counter
 from itertools import permutations, product
+import json
 from pathlib import Path
 import runpy
 import unittest
@@ -28,6 +29,18 @@ class TestNormalizedOrder(unittest.TestCase):
         r = api["fold_bound"]([(0, [1, 2], "a"), (0, [2, 3], "b"), (0, [3, 1], "c")], (0, 4))
         self.assertEqual((r["direct_conflicts_minimum_misses"], r["minimum_misses"]), (0, 1))
         self.assertIsNone(r["opposite_order_witness"])
+
+    def test_independent_marker_orders_never_mix_incompatible_groups(self):
+        samples = [(8, [1, 2], "a"), (9, [2, 1], "b"), (9, [1, 2], "c"), (9, [2, 1], "d")]
+        r = api["marker_bound"](samples)
+        self.assertEqual([(g["marker_id"], g["relaxed_max_possible"]) for g in r["groups"]],
+                         [(8, 1), (9, 2)])
+        self.assertEqual((r["weak_lanes"], r["minimum_misses"]), (4, 1))
+        self.assertEqual(api["marker_bound"](samples[:2])["relaxed_max_possible"], 2)
+
+    def test_original_anchor_bound_replays_unchanged(self):
+        path = Path(__file__).with_name("normalized-role-order-bound.json")
+        self.assertEqual(api["audit"](), json.loads(path.read_bytes()))
 
     def test_rejects_non_strict_or_unbounded_problem_size(self):
         for edges in [Counter({(1, 1): 1}), Counter({(3, 4): -1}),

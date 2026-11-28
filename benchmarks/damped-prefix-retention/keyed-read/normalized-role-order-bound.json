@@ -1,0 +1,170 @@
+{
+  "folds": [
+    {
+      "direct_conflicts_minimum_misses": 9,
+      "minimum_misses": 9,
+      "opposite_order_witness": [
+        {
+          "frame_sha256": "99dc3936312d68bd65b008e2d3a78b394dfbaae7a67cde9c89e0103c54bc88f5",
+          "required_higher": 6,
+          "required_lower": 7
+        },
+        {
+          "frame_sha256": "be667a61b5570eabf624032cb5506037478e11e43d69671351039a6495017d56",
+          "required_higher": 7,
+          "required_lower": 6
+        }
+      ],
+      "relaxed_max_possible": 27,
+      "required_orders": [
+        [
+          6,
+          7,
+          3
+        ],
+        [
+          6,
+          8,
+          3
+        ],
+        [
+          7,
+          6,
+          3
+        ],
+        [
+          7,
+          8,
+          3
+        ],
+        [
+          8,
+          6,
+          3
+        ],
+        [
+          8,
+          7,
+          3
+        ]
+      ],
+      "unclassified_granted_success": 18,
+      "weak_lanes": 36
+    },
+    {
+      "direct_conflicts_minimum_misses": 9,
+      "minimum_misses": 9,
+      "opposite_order_witness": [
+        {
+          "frame_sha256": "f80a1e52f4b836d41de272102e351949878624d2d121617999897cb1d9584d62",
+          "required_higher": 6,
+          "required_lower": 7
+        },
+        {
+          "frame_sha256": "5039d50a1c14f1dffb66e8004e1c7f208d764f8c2d56b663d58baf39b920b492",
+          "required_higher": 7,
+          "required_lower": 6
+        }
+      ],
+      "relaxed_max_possible": 27,
+      "required_orders": [
+        [
+          6,
+          7,
+          3
+        ],
+        [
+          6,
+          8,
+          3
+        ],
+        [
+          7,
+          6,
+          3
+        ],
+        [
+          7,
+          8,
+          3
+        ],
+        [
+          8,
+          6,
+          3
+        ],
+        [
+          8,
+          7,
+          3
+        ]
+      ],
+      "unclassified_granted_success": 18,
+      "weak_lanes": 36
+    },
+    {
+      "direct_conflicts_minimum_misses": 9,
+      "minimum_misses": 9,
+      "opposite_order_witness": [
+        {
+          "frame_sha256": "86897bc82a65655b63f1e0d965285ae996e6b1f9207828d7b338de1021e9e01e",
+          "required_higher": 6,
+          "required_lower": 7
+        },
+        {
+          "frame_sha256": "a1257b810de824da4b031a40e953ba2624c227a178e691fc1ae86d93ddb11349",
+          "required_higher": 7,
+          "required_lower": 6
+        }
+      ],
+      "relaxed_max_possible": 27,
+      "required_orders": [
+        [
+          6,
+          7,
+          3
+        ],
+        [
+          6,
+          8,
+          3
+        ],
+        [
+          7,
+          6,
+          3
+        ],
+        [
+          7,
+          8,
+          3
+        ],
+        [
+          8,
+          6,
+          3
+        ],
+        [
+          8,
+          7,
+          3
+        ]
+      ],
+      "unclassified_granted_success": 18,
+      "weak_lanes": 36
+    }
+  ],
+  "model_calls": 0,
+  "parent_plan_sha256": "46df4591b81f22f0f45af52539dbf52f1ab9f854cd5cea092bf1717c0bd07947",
+  "pooled": {
+    "direct_conflicts_minimum_misses": 27,
+    "minimum_misses": 27,
+    "relaxed_max_possible": 81,
+    "unclassified_granted_success": 54,
+    "weak_lanes": 108
+  },
+  "role_updates": 0,
+  "schema": "spiraltorch.normalized_role_order_bound.v1",
+  "scope": "initially weak training lanes; arbitrary token offsets independently per fold",
+  "test_prefixes": 0
+}
