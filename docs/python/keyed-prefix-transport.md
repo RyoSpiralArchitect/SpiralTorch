@@ -72,6 +72,46 @@ the placement width. An ordinary or absent placement is an error, not a
 fallback. Learned geometry files do not contain the cache: prefill again
 after loading the model. A chosen coordinate is not intrinsically a word.
 
+### Learn a cue without changing the decoder
+
+If you have a target **hidden read** for a prefix, you do not have to guess
+which way to move the cue. The same Rust read has a cue-only pullback:
+
+```python
+cue = [0.0] * ctx.keyed_prefix_width(site)
+read = ctx.read_keyed_prefix(site, cue)
+# loss = 0.5 * sum((read - target)**2); target is a hidden-width vector.
+if len(read) != len(target):
+    raise ValueError("target has the wrong hidden width")
+upstream = [v - y for v, y in zip(read, target)]
+grad = ctx.read_keyed_prefix_cue_vjp(site, cue, upstream)
+next_cue = [q - learning_rate * d for q, d in zip(cue, grad)]
+```
+
+Supply any finite adjoint of the read instead of the squared-error example
+above. The result is the gradient with respect to the **raw cue**, including
+the disk chart and normalized match weights, before rounding the result to
+f32. It is not a gradient of tokens,
+the stored rows, the retention parameter or the decoder logits. Both inputs
+must have exactly the site's width. The cost depends on that width, not the
+prefix length. With a one-row history the read cannot select between rows,
+so the cue gradient is zero. No history is replayed, no optimizer or extra
+cache is created, and updating your own cue does not update the model.
+Collinear writes retain their common key direction and track small differences
+as keys approach either edge of the disk. The neutral read remains the ordinary
+Cartesian mean. A noncollinear write switches to the full plane moments at the
+same cache size. These are finite-precision calculations.
+Rust uses the same method name; the WASM method is
+`ctx.readKeyedPrefixCueVjp(site, cue, upstream)` with two `Float32Array`s.
+
+Run `python -I -B examples/learn_cached_geometry_cue.py` from the checkout
+with the development wheel. It learns **one shared cue**
+on eight artificial histories, then uses it unchanged on eight disjoint
+ones. An unchanged cue and four equal-length uphill steps are controls.
+The targets themselves are reads made with a fixed teacher cue: the
+example measures learning to retrieve those values, not language quality.
+See the [per-prefix losses and compiled-client checks](../../benchmarks/damped-prefix-retention/keyed-read/frozen-cue-learning.json).
+
 ### Continue a Python update in WASM
 
 From the checkout, with the development wheel and a built WASM package,
