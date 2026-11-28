@@ -1,0 +1,233 @@
+{
+  "schema": "spiraltorch.synthetic_token_route_receipt.v1",
+  "source_commit": "2491b63e1831d878f9a6afd16bf30b3b65e2cf14",
+  "files": {
+    "plan": {
+      "file": "token-route-plan.json",
+      "sha256": "45be889f7e0365795c8b18abeeea26184fcafaa855d80c71ae5a57f43272c358"
+    },
+    "inputs": {
+      "file": "token-route-inputs.json",
+      "sha256": "794b87b0d30d577ef0692eaff385f6f1b4fbc04c46cc176b64f9cca65e08dea0"
+    },
+    "raw": {
+      "file": "token-route-raw.json",
+      "sha256": "973616b50adf6b901eccfaf3d56f2c5d01b35359607397758fe2363378c75661"
+    }
+  },
+  "scope": "One frozen synthetic decoder, three fresh disjoint data splits, 24 distinct held-out nuisance suffixes crossed with two values in each of two input positions. The 96 evaluated prefixes are not independent draws.",
+  "design": "All moving arms learn three cue values with four normalized steps of 1/16 per split. No target is passed to the route; position and anchors are given.",
+  "unique_prefixes": 192,
+  "distinct_nuisance_suffixes": 48,
+  "training_gradient_calls": 1152,
+  "external_cue_updates": 36,
+  "model_updates": 0,
+  "aggregate": {
+    "neutral": {
+      "n": 96,
+      "mean_nll": 2.488093252073264,
+      "top1": 13
+    },
+    "shared": {
+      "n": 96,
+      "mean_nll": 2.4877616111092764,
+      "top1": 14
+    },
+    "marker": {
+      "n": 96,
+      "mean_nll": 2.485948640128553,
+      "top1": 15
+    },
+    "distractor": {
+      "n": 96,
+      "mean_nll": 2.487793964216012,
+      "top1": 14
+    }
+  },
+  "seeds": [
+    {
+      "seed": 20261201,
+      "train_id": "3c09c69ae3cf4c7550b0575cf947a7cd1a2b0352febb8179c377c78c3d00cbd1",
+      "test_id": "6297c59caa158e487e6f6028b039deef661f87046b4365a44e7a630437f2f58c",
+      "passed": false,
+      "marker_beats_both_controls_by_label": {
+        "1": false,
+        "7": false
+      },
+      "mean_nll": {
+        "neutral": 2.496051975774696,
+        "shared": 2.4953349681851593,
+        "marker": 2.4946406876824025,
+        "distractor": 2.4959111794051383
+      },
+      "nll_by_target": {
+        "neutral": {
+          "1": 2.3990900755920848,
+          "7": 2.593013875957307
+        },
+        "shared": {
+          "1": 2.397522209725767,
+          "7": 2.5931477266445513
+        },
+        "marker": {
+          "1": 2.397646461824762,
+          "7": 2.5916349135400436
+        },
+        "distractor": {
+          "1": 2.400843256609311,
+          "7": 2.5909791022009654
+        }
+      },
+      "top1": {
+        "neutral": 4,
+        "shared": 4,
+        "marker": 4,
+        "distractor": 4
+      },
+      "descriptive_counterfactual_pair_wins": 7
+    },
+    {
+      "seed": 20261202,
+      "train_id": "b70bc96c8c7b196088bf3060c32cec6ddbb7d451f9d5c828824aed6bc00d41e4",
+      "test_id": "ebb35c6c3e77127daaa97c6df94f18069387be1f3526be1d2b1c6f92cd79a00f",
+      "passed": false,
+      "marker_beats_both_controls_by_label": {
+        "1": true,
+        "7": false
+      },
+      "mean_nll": {
+        "neutral": 2.4801231815019893,
+        "shared": 2.480278395557426,
+        "marker": 2.4773251297273235,
+        "distractor": 2.478869013827156
+      },
+      "nll_by_target": {
+        "neutral": {
+          "1": 2.270222251597959,
+          "7": 2.6900241114060197
+        },
+        "shared": {
+          "1": 2.2691538094001285,
+          "7": 2.691402981714724
+        },
+        "marker": {
+          "1": 2.2661974233484496,
+          "7": 2.688452836106197
+        },
+        "distractor": {
+          "1": 2.272016514931391,
+          "7": 2.68572151272292
+        }
+      },
+      "top1": {
+        "neutral": 6,
+        "shared": 7,
+        "marker": 8,
+        "distractor": 7
+      },
+      "descriptive_counterfactual_pair_wins": 2
+    },
+    {
+      "seed": 20261203,
+      "train_id": "0c49110fb18c0734185a954c5c61a5a5571e345dce1cc263f44b4bdd7044f4bd",
+      "test_id": "edbc05dbc49ee50408339bc5fe6dac9d6c8fa2a124b3e1e984cef65cb4f68f8f",
+      "passed": true,
+      "marker_beats_both_controls_by_label": {
+        "1": true,
+        "7": true
+      },
+      "mean_nll": {
+        "neutral": 2.4881045989431074,
+        "shared": 2.4876714695852433,
+        "marker": 2.4858801029759316,
+        "distractor": 2.488601699415742
+      },
+      "nll_by_target": {
+        "neutral": {
+          "1": 2.2685623248387357,
+          "7": 2.707646873047479
+        },
+        "shared": {
+          "1": 2.26646559931699,
+          "7": 2.708877339853497
+        },
+        "marker": {
+          "1": 2.2663341301677615,
+          "7": 2.7054260757841018
+        },
+        "distractor": {
+          "1": 2.269114626996693,
+          "7": 2.7080887718347904
+        }
+      },
+      "top1": {
+        "neutral": 3,
+        "shared": 3,
+        "marker": 3,
+        "distractor": 3
+      },
+      "descriptive_counterfactual_pair_wins": 4
+    }
+  ],
+  "primary_gate_passed": false,
+  "descriptive_counterfactual_pairs": {
+    "total": 48,
+    "both_targets_beat_both_controls": 13
+  },
+  "interpretation": "The marker arm has the lowest overall test mean NLL in each split, but satisfies the per-label requirement in only one. On these inputs its frozen multiplier is always +1 or -1; the study cannot establish a benefit from continuous interpolation over a token-ID sign rule, or any natural-language benefit.",
+  "validation": {
+    "platform": "macOS arm64, CPU",
+    "python": [
+      "3.12.6",
+      "3.9.6"
+    ],
+    "absent_in_both_python_environments": [
+      "numpy",
+      "torch"
+    ],
+    "wheel_sha256": "71b12b284038cb31518191b355a4d018498d06d73aa7bf78dde56f430c681f4f",
+    "wasm_sha256": "5fb5cbcd794f5c2e0e5172a77d12f568476ca2f0dda02aa80b5d051c225ae898",
+    "bridge_sha256": "4d08b4de535d4402df901503b91b4190bead27dc5c0ab2694eae5b7472e29735",
+    "node": {
+      "matching_f32_logits_and_gradients": 56,
+      "exact_routing_scalars": 4,
+      "exact_f64_nll": 4,
+      "exact_signed_midpoint_decisions": 18,
+      "python_reference_supplied": true
+    },
+    "chrome_local_python_reference": {
+      "matching_f32_logits_and_gradients": 56,
+      "exact_routing_scalars": 4,
+      "exact_f64_nll": 4,
+      "exact_signed_midpoint_decisions": 18,
+      "python_reference_supplied": true
+    },
+    "chrome_standalone_demo": {
+      "matching_f32_logits_and_gradients": 56,
+      "exact_routing_scalars": 4,
+      "exact_f64_nll": 4,
+      "exact_signed_midpoint_decisions": 18,
+      "python_reference_supplied": false
+    },
+    "rust_no_default_features": {
+      "passed": 1417,
+      "failed": 0,
+      "ignored": 1
+    },
+    "numerics": {
+      "rational_probe_original_passes": 6,
+      "rational_probe_final_passes": 9,
+      "signed_anchor_orders_per_case": 2,
+      "additional_frozen_seed_fraction_oracle": 96
+    },
+    "shared_cue_regression": "Unrouted Python output is byte-identical to its preceding committed study fixture.",
+    "study_replay": "Exact raw JSON replay after numerical hardening. Not independent research evidence."
+  },
+  "reproduce": [
+    "python -I -S -B examples/learn_token_routed_cue.py --plan-only",
+    "python -I -B examples/learn_token_routed_cue.py",
+    "python -I -B bindings/st-py/tests/test_native_token_cue_route.py",
+    "python -I -B bindings/st-py/tests/test_native_token_cue_route.py --emit-bridge route.json",
+    "ST_TOKEN_CUE_ROUTE_BRIDGE=route.json node bindings/st-wasm/tests/native_causal_lm_node.mjs /path/to/pkg/spiraltorch_wasm.js"
+  ]
+}

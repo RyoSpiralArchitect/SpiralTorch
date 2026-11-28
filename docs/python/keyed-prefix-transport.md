@@ -240,6 +240,16 @@ To reproduce the matched public-fixture comparison, run
 `python -I -B examples/learn_token_routed_cue.py`; `--plan-only` emits
 the fixed input splits without loading a model or importing SpiralTorch.
 
+In the [matched comparison](../../benchmarks/damped-prefix-retention/keyed-read/token-route-results.json)
+the marker route averaged 2.48595 NLL (15/96 top-1), vs 2.48776 (14/96)
+with the shared cue and 2.48779 (14/96) with a distractor-position route.
+It won on overall mean NLL on each split, but beat both controls on **each
+label** in only one of three splits: the prespecified gate did not pass.
+Those 96 prefixes share 24 held-out suffixes. Only the two anchor tokens
+appear at the routed positions, so this study cannot distinguish their
+signed embedding coordinate from a simple token-ID sign switch. Interior
+coordinates are verified separately against their numerical definition.
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query
