@@ -26,13 +26,14 @@ class RetrievalDesign(unittest.TestCase):
                 groups = defaultdict(list)
                 codes = set()
                 for row in f[part]:
-                    m, l, a, b, r, c, d, e = row["ids"]
-                    self.assertNotEqual(l, r)
+                    m, left, a, b, right, c, d, e = row["ids"]
+                    self.assertNotEqual(left, right)
                     self.assertEqual(
-                        (row["gold"], row["foil"]), (l, r) if m % 2 == 0 else (r, l)
+                        (row["gold"], row["foil"]),
+                        (left, right) if m % 2 == 0 else (right, left),
                     )
                     self.assertTrue(
-                        {l, r} <= set(plan["payloads"])
+                        {left, right} <= set(plan["payloads"])
                         and {a, b, c, d, e} <= set(plan["noise"])
                     )
                     if part == "train":
@@ -72,6 +73,13 @@ class RetrievalDesign(unittest.TestCase):
                 scored_logits=5 * test,
                 model_updates=0,
             ),
+        )
+
+    def test_published_outcomes_can_be_recounted_without_a_model(self):
+        audit = runpy.run_path(str(api["BENCH"] / "audit_axis_retrieval.py"))["audit"]()
+        self.assertEqual(
+            audit,
+            json.loads((api["BENCH"] / "axis-retrieval-summary.json").read_bytes()),
         )
 
     def test_both_correct_requires_strict_margins_and_the_same_frame(self):

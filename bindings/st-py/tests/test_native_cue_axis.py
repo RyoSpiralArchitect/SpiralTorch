@@ -39,7 +39,9 @@ def coordinates():
 
 
 def oracle_scale(table, x, a, b):
-    dist = lambda i, j: sum((p - q) ** 2 for p, q in zip(table[i], table[j]))
+    def dist(i, j):
+        return sum((p - q) ** 2 for p, q in zip(table[i], table[j]))
+
     scale = max(-1, min(1, (dist(x, b) - dist(x, a)) / dist(a, b)))
     return struct.unpack("<f", struct.pack("<f", float(scale)))[0]
 
@@ -78,15 +80,26 @@ def check(t):
     for c, (a, b) in zip(fit["candidates"], itertools.combinations(ids, 2)):
         route = dict(position=1, positive_id=a, negative_id=b)
         t.assertEqual(c["route"], route)
-        scaled, direct = [], []
+        scaled, direct, prepared = [], [], []
         for r, y, g in zip(ROWS, TARGETS, shared):
             s = oracle_scale(table, r[1], a, b)
             scaled.append([s * v for v in g])
             p = m.prepare_token_routed_readout(SITE, r, **route)
+            prepared.append((p, y))
             direct.append(p.token_nll_gradient(zero, y, 16.0)["cue_gradient"])
         expected = norm(scaled)
         near(c["mean_gradient_l2"], expected, 2e-13)
         near(c["mean_gradient_l2"], norm(direct), 2e-6)
+        h = 1.0 / 64
+        displacement = [
+            h * math.fsum(col) / (len(ROWS) * expected) for col in zip(*scaled)
+        ]
+        upper = api["measure"](prepared, displacement)["mean_nll"]
+        lower = api["measure"](prepared, [-x for x in displacement])["mean_nll"]
+        slope = (upper - lower) / (2 * h)
+        t.assertTrue(
+            math.isclose(slope, expected, rel_tol=0.01, abs_tol=3e-6), (slope, expected)
+        )
         norms.append(expected)
     t.assertEqual(fit["route"], fit["candidates"][norms.index(max(norms))]["route"])
     t.assertEqual(fit, m.fit_token_cue_axis(SITE, flat, lens, TARGETS, **options))

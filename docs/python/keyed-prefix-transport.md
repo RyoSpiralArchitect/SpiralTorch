@@ -310,7 +310,7 @@ if fit["route"] is not None:
 
 Fit takes one shared-cue gradient at zero per training prefix, using the
 original packed forward traversal throughout. For each unordered pair of
-distinct training-marker embeddings, it estimates the best local loss
+observed marker IDs with different embeddings, it estimates the best local loss
 decrease per unit cue step: the L2 norm of `mean(s_i * g_i)`, where `s_i`
 is that pair's signed coordinate and `g_i` is the emitted f32 shared-cue
 gradient. Ranking uses compensated f64 sums; it need not be bit-identical
@@ -327,6 +327,22 @@ data; keep the model, vocabulary and site with it. Rust exposes
 scores, candidate order and route. Per fit: 2..256 rows, at most 16,384
 input IDs, 2..16 distinct markers, with bounded attention and candidate
 work. The per-prefix cache budget reserves enough space to use the route.
+
+In the [registered retrieval comparison](../../benchmarks/damped-prefix-retention/keyed-read/axis-retrieval-plan.json),
+train-only selection was compared with a fixed axis, an equally costly fit on
+scrambled labels, a learned shared cue, and no cue. Across 108 inputs with
+unseen selector tokens, mean next-token NLL was **2.45475 fitted, 2.45218
+fixed, 2.45255 scrambled, 2.44889 shared, and 2.45335 neutral**. None of
+the five arms answered both opposite instructions in any of the 54 matched
+pairs. A post-hoc check of the saved gold-over-foil margins found that
+all 54 pairs picked the same payload for both instructions (no ties). This
+is a next-token synthetic result, not a language or generation benchmark.
+[Full results and margin decomposition](../../benchmarks/damped-prefix-retention/keyed-read/axis-retrieval-summary.json).
+Reproduce the fixed inputs with `python -I -S -B examples/learn_token_cue_axis.py --plan-only`;
+without the flag the example fits and scores the local public fixture using
+an installed development wheel. Checking the saved scores with
+`python -I -S -B benchmarks/damped-prefix-retention/keyed-read/audit_axis_retrieval.py`
+needs no model or ML package.
 
 ## How the keyed read works
 
