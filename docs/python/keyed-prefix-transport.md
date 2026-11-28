@@ -482,6 +482,11 @@ WASM exposes `normalizedRoleContrastJson(delta, i, j)`.
 For opposite instructions, check both margins: a shift that improves the
 weaker side may only favor a fixed token. The [paired token-bias control](../../benchmarks/damped-prefix-retention/keyed-read/README.md#can-a-vocabulary-bias-stand-in-for-the-instruction)
 shows exactly when one output bias cannot make both sides win.
+For a pair that swaps the preferred token, measure
+`(left_gold_minus_foil + right_gold_minus_foil) / 2` before and after the
+intervention as well as counting actual wins on both sides. The learned
+history cue [improved the initially weak side on 57 recorded training pairs](../../benchmarks/damped-prefix-retention/keyed-read/README.md#did-the-history-cue-change-the-instruction-contrast),
+but on 13 of those the signed contrast moved *away* from the intended ordering.
 
 ## How the keyed read works
 

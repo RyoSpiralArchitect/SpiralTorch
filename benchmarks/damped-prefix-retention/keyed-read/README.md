@@ -293,3 +293,36 @@ without flags, then with `--per-marker` or `--paired-control`. The first
 two runs count the maximum compatible strict orders by an integer subset
 recurrence; the last checks the interval without fitting offsets. None
 loads a model, updates weights, or reads the study's held-out prompts.
+
+### Did the history cue change the instruction contrast?
+
+Replay the **recorded history logits** for the same 108 training pairs.
+Each pair has the same suffix and two candidate tokens; only the instruction
+marker swaps. Define `m_left` and `m_right` as gold minus foil **for that
+instruction**. The Rust paired-gap rank coordinate is
+`R = (m_left + m_right) / 2`: a fixed preference for either vocabulary
+token adds to one margin and subtracts from the other. A change in `R`
+therefore measures something that a fixed additive output bias alone cannot
+explain. For every rank change counted as up or down, even the full rounding cells of all eight
+stored f32 logits exclude zero change. This accounts for final-logit
+rounding, not earlier numerical error inside the model.
+
+| Compared with the shared cue | Rank up / down | Both margins up / down | One up, one down | Bias interval opened / closed | Both correct |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Learned history role | 58 / 50 | 29 / 27 | 52 | 8 / 1 | 0 |
+| Sign-reversed learned role | 50 / 58 | 28 / 29 | 51 | 4 / 10 | 0 |
+| Label-informed proposal for each pair | 84 / 24 | 56 / 0 | 52 | 11 / 1 | 0 |
+
+The unchanged cue had 108 unresolved rank changes and no interval crossings.
+The learned role improved the initially weak instruction in 57 pairs, **13
+of them while making the rank worse**. Its mean rank gain was +0.000844
+logits (sign reversal: -0.000818). Even the label-informed proposal, which
+helped every weak instruction, reduced the rank on 24 pairs. Opening a bias
+interval only makes two correct answers *possible* after some additional
+pair-specific vocabulary shift; no shift was fitted and none of the arms
+actually got both answers right. This is an instruction-dependent response
+in a synthetic training set, not successful retrieval or a held-out gain.
+
+[Per-fold and pooled results](recorded-role-response.json).
+Reproduce them with `python -I -B benchmarks/damped-prefix-retention/keyed-read/audit_role_response.py`.
+No model, update, or new evaluation data is needed.

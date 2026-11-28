@@ -1,4 +1,5 @@
 from fractions import Fraction as F
+import json
 from pathlib import Path
 import runpy
 import unittest
@@ -13,6 +14,16 @@ def changed(before, after, weak=0):
 
 
 class TestRoleResponse(unittest.TestCase):
+    def test_recorded_training_replay(self):
+        saved = json.loads(
+            Path(__file__).with_name("recorded-role-response.json").read_bytes()
+        )
+        self.assertEqual(api["audit"](), saved)
+        self.assertEqual(
+            (saved["new_model_calls"], saved["new_updates"], saved["test_prefixes"]),
+            (0, 0, 0),
+        )
+
     def test_common_gap_cancels_and_row_offsets_are_irrelevant(self):
         r = changed([[2, 2], [9, 9]], [[11, 10], [3, 4]])
         self.assertEqual((r["rank"], r["center"], r["movement"]), (0, 1, "trade"))
