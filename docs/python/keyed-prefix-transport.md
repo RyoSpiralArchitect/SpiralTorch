@@ -387,6 +387,39 @@ Mean full-vocabulary NLL was 2.48662 with only the shared cue, 2.48880 with
 a CE-trained residual, and 2.48904 with the weakest-lane residual. Neither
 registered gate passed. [Scores and model-free replay](../../benchmarks/damped-prefix-retention/keyed-read/README.md#paired-role-retrieval).
 
+### Propose a bounded correction for a token margin
+
+Given a **labeled training prefix**, ask how far its role cue would have to move
+to favor one vocabulary token over another. The shared cue stays fixed:
+
+```python
+trial = left.propose_role_cue_margin(
+    b, d, 7, 4, 16.0, target_margin=0.02, max_distance=0.0625,
+)
+if trial["measured_gain"] > 0:
+    candidate = trial["candidate_role"]  # optional: check other training prefixes before adopting
+    next_logits = read([2, 3, 4, 7]).role_cue_logits(b, candidate, 16.0)
+```
+
+Rust differentiates the raw preferred-minus-alternative logit margin, without
+dividing out a possibly saturated softmax derivative. In the local linear
+model, the shortest move points along the role gradient and has length
+`max(0, target - margin) / ||gradient||`, capped at `max_distance`.
+A satisfied target, zero sensitivity or zero radius gives no change.
+The runtime checks the **actual f32 vector** against the radius and rescores it
+with the nonlinear readout. Neither the caller's cue nor the model is mutated.
+`linear_budget_gain` describes first-order headroom; `measured_gain` is the
+change actually observed, which need not meet the target or even be positive.
+You still need a separate check before sharing a per-example update across
+prefixes. Inference itself needs no labels. WASM exposes
+`proposeRoleCueMarginJson`; Rust exposes `propose_role_cue_margin`.
+
+In a [train-only comparison on 108 synthetic frames](../../benchmarks/damped-prefix-retention/keyed-read/README.md#direction-versus-reach),
+the label-informed step improved all 108 failing margins, but none became
+positive. The learned direction improved 57 and worsened 51.
+This diagnoses the particular frozen readout at that distance, not a universal
+limit on Z-Space or a result on natural language.
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query

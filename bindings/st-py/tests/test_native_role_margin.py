@@ -49,7 +49,7 @@ def check(t):
         out["measured_gain"],
         math.fsum(
             [
-                *out["after_logits"][:1],
+                out["after_logits"][0],
                 -out["after_logits"][1],
                 -out["before_logits"][0],
                 out["before_logits"][1],

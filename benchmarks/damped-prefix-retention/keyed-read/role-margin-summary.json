@@ -1,0 +1,225 @@
+{
+  "counts": {
+    "folds": 3,
+    "inference_logits": 864,
+    "one_lane_proposals": 108,
+    "pairs": 108,
+    "prepared_prefixes": 216,
+    "test_prefixes": 0,
+    "training_updates": 0
+  },
+  "folds": [
+    {
+      "arms": {
+        "learned": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 0,
+            "initially_positive": 0,
+            "right_short": 18,
+            "wrong_way": 18
+          },
+          "mean_change_initial_weak": 0.0005861882948213153
+        },
+        "local": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 0,
+            "initially_positive": 0,
+            "right_short": 36,
+            "wrong_way": 0
+          },
+          "mean_change_initial_weak": 0.006567939288086361
+        },
+        "mirror": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 0,
+            "initially_positive": 0,
+            "right_short": 19,
+            "wrong_way": 17
+          },
+          "mean_change_initial_weak": -0.0002224511570400662
+        },
+        "shared": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 36,
+            "initially_positive": 0,
+            "right_short": 0,
+            "wrong_way": 0
+          },
+          "mean_change_initial_weak": 0.0
+        }
+      },
+      "frames": 36,
+      "initially_failing": 36,
+      "linear_budget_cannot_cross": 36,
+      "median_linear_budget_fraction_of_deficit": 0.0182054321674242
+    },
+    {
+      "arms": {
+        "learned": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 0,
+            "initially_positive": 0,
+            "right_short": 21,
+            "wrong_way": 15
+          },
+          "mean_change_initial_weak": 0.0037329281783766216
+        },
+        "local": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 0,
+            "initially_positive": 0,
+            "right_short": 36,
+            "wrong_way": 0
+          },
+          "mean_change_initial_weak": 0.008743939300378164
+        },
+        "mirror": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 0,
+            "initially_positive": 0,
+            "right_short": 16,
+            "wrong_way": 20
+          },
+          "mean_change_initial_weak": -0.003471905365586281
+        },
+        "shared": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 36,
+            "initially_positive": 0,
+            "right_short": 0,
+            "wrong_way": 0
+          },
+          "mean_change_initial_weak": 0.0
+        }
+      },
+      "frames": 36,
+      "initially_failing": 36,
+      "linear_budget_cannot_cross": 36,
+      "median_linear_budget_fraction_of_deficit": 0.025465005504763015
+    },
+    {
+      "arms": {
+        "learned": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 0,
+            "initially_positive": 0,
+            "right_short": 18,
+            "wrong_way": 18
+          },
+          "mean_change_initial_weak": 0.0005916818562481138
+        },
+        "local": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 0,
+            "initially_positive": 0,
+            "right_short": 36,
+            "wrong_way": 0
+          },
+          "mean_change_initial_weak": 0.002486409205529425
+        },
+        "mirror": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 0,
+            "initially_positive": 0,
+            "right_short": 18,
+            "wrong_way": 18
+          },
+          "mean_change_initial_weak": -0.0005970839411020279
+        },
+        "shared": {
+          "both_correct": 0,
+          "direction": {
+            "crossed": 0,
+            "flat": 36,
+            "initially_positive": 0,
+            "right_short": 0,
+            "wrong_way": 0
+          },
+          "mean_change_initial_weak": 0.0
+        }
+      },
+      "frames": 36,
+      "initially_failing": 36,
+      "linear_budget_cannot_cross": 36,
+      "median_linear_budget_fraction_of_deficit": 0.00587117373242203
+    }
+  ],
+  "linear_budget_insufficient_majority_every_fold": true,
+  "pooled": {
+    "arms": {
+      "learned": {
+        "both_correct": 0,
+        "direction": {
+          "crossed": 0,
+          "flat": 0,
+          "initially_positive": 0,
+          "right_short": 57,
+          "wrong_way": 51
+        },
+        "mean_change_initial_weak": 0.001636932776482017
+      },
+      "local": {
+        "both_correct": 0,
+        "direction": {
+          "crossed": 0,
+          "flat": 0,
+          "initially_positive": 0,
+          "right_short": 108,
+          "wrong_way": 0
+        },
+        "mean_change_initial_weak": 0.005932762597997983
+      },
+      "mirror": {
+        "both_correct": 0,
+        "direction": {
+          "crossed": 0,
+          "flat": 0,
+          "initially_positive": 0,
+          "right_short": 53,
+          "wrong_way": 55
+        },
+        "mean_change_initial_weak": -0.001430480154576125
+      },
+      "shared": {
+        "both_correct": 0,
+        "direction": {
+          "crossed": 0,
+          "flat": 108,
+          "initially_positive": 0,
+          "right_short": 0,
+          "wrong_way": 0
+        },
+        "mean_change_initial_weak": 0.0
+      }
+    },
+    "frames": 108,
+    "initially_failing": 108,
+    "linear_budget_cannot_cross": 108,
+    "median_linear_budget_fraction_of_deficit": 0.01315396306513197
+  },
+  "predominant_learned_direction": "mixed",
+  "result_sha256": "9b8d201a20da65701d185435e61d3574523a077326baa9b976982ed63b7b18d7",
+  "schema": "spiraltorch.role_margin_training_probe_summary.v1"
+}

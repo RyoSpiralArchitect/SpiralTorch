@@ -177,3 +177,34 @@ python -I -B examples/learn_paired_role_cue.py --output /path/to/new-result.json
 python -I -B bindings/st-py/tests/test_native_role_cue.py --emit-bridge /path/to/new-bridge.json
 ST_ROLE_CUE_BRIDGE=/path/to/new-bridge.json node bindings/st-wasm/tests/native_causal_lm_node.mjs "$WASM_JS"
 ```
+
+## Direction versus reach
+
+This [registered probe](role-margin-plan.json) uses only the previous **training**
+frames, saved input axes and cue vectors. No refit or test-prefix evaluation.
+Each frame keeps the originally weaker lane fixed for all comparisons; changing
+which lane is weaker cannot disguise a reversal. Numbers below compare its
+gold-minus-foil logit margin with the shared-only starting point.
+
+| Role vector | Improved but still wrong or tied | Worsened | Crossed zero |
+| --- | ---: | ---: | ---: |
+| Previously learned | 57 | 51 | 0 |
+| Sign-reversed | 53 | 55 | 0 |
+| Direction chosen for this labeled frame | 108 | 0 | 0 |
+
+The learned direction was mixed across folds (18:18, 21:15 and 18:18).
+At the original cue the optimistic **linear** gain for the initially failing
+lane, `radius * ||gradient||`, fell short of its deficit on all 108 frames.
+Its median share of the required change was 1.32%. The per-frame candidate
+also never closed the gap under actual nonlinear scoring. This is neither a
+global nonlinear impossibility proof nor a deployable per-prompt predictor.
+It motivates comparing where the signal is attenuated before changing the loss
+or increasing the gain.
+
+[Training inputs and checkpoints](role-margin-train.json) |
+[Raw scores and candidates](role-margin-results.json) |
+[Verified summary](role-margin-summary.json).
+Replay without a model:
+`python -I -S -B benchmarks/damped-prefix-retention/keyed-read/audit_role_margin.py`.
+To repeat the actual measurement using a matching local development wheel:
+`python -I -B examples/probe_role_margin.py --output /path/to/new-probe.json`.
