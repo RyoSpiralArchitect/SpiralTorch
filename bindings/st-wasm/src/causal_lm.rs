@@ -205,6 +205,9 @@ pub struct NativeCausalLm {
     model: Decoder,
 }
 
+#[path = "causal_lm/keyed_readout.rs"]
+mod keyed_readout;
+
 #[wasm_bindgen]
 impl NativeCausalLm {
     /// One in-memory, bounded GPT-2-format safetensors archive. No network, GPU or model code.

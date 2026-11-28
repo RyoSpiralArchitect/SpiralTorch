@@ -324,6 +324,31 @@ impl PyNativeCausalLm {
 
 #[pymethods]
 impl PyNativeCausalLm {
+    /// Prepare one cached prefix for cue-conditioned prediction and cue-only token learning.
+    #[pyo3(signature=(path,prompt_ids,*,max_cache_values=None))]
+    fn prepare_keyed_readout(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        prompt_ids: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<context::PyKeyedReadout> {
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let cap = limit(
+            max_cache_values,
+            st_nn::causal_lm::NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+        )?;
+        let count = self
+            .inner
+            .keyed_readout_input_count(path, prompt_ids.len()?, cap)
+            .map_err(error)?;
+        let ids = tokens(prompt_ids, count)?;
+        py.detach(|| self.inner.prepare_keyed_readout(path, &ids, cap))
+            .map(context::PyKeyedReadout)
+            .map_err(error)
+    }
+
     /// Train a fixed-left rank-one update in a native attention projection.
     #[pyo3(signature=(site, *, layer, left_f64le, right_f64le=None))]
     fn rank_one_projection(

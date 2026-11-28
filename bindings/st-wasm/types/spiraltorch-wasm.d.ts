@@ -44,6 +44,7 @@ declare module "spiraltorch-wasm" {
         geometryArtifact(): GeometryAdapterArtifact | undefined;
         nextLogits(promptJson: string): Float32Array;
         prefill(promptIds: Uint32Array, maxCacheValues: number): NativeCausalLmContext;
+        prepareKeyedReadout(path: string, prompt: Uint32Array, maxCacheValues: number): NativeCausalLmKeyedReadout;
         /** Preflight only: chunk schedule, rectangular attention pairs and geometry prefix work. */
         planChunkedPrefillJson(promptTokens: number, maxCacheValues: number, maxChunkSteps?: number): string;
         /** Prefill a known prompt in bounded chunks with one terminal vocabulary projection. */
@@ -63,6 +64,17 @@ declare module "spiraltorch-wasm" {
         stepLineGeometrySgd(gradients: CausalLmLineGradients, learningRate: number): NativeCausalLm;
         declaredSetNllJson(batch: CausalLmDeclaredBatch): string;
         stepDeclaredSetGeometryAtDistance(batch: CausalLmDeclaredBatch, distance: number): CausalLmDeclaredStep;
+        free(): void;
+    }
+    /** Immutable prefix for external cue intervention on the final vocabulary readout. */
+    export class NativeCausalLmKeyedReadout {
+        private constructor();
+        readonly width: number;
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        logits(cue: Float32Array, gain: number): Float32Array;
+        tokenNllGradientJson(cue: Float32Array, targetId: number, gain: number): string;
+        withSuffix(suffix: Uint32Array): NativeCausalLmKeyedReadout;
         free(): void;
     }
     /** Immutable single-sequence Rust KV cache; fork with already known continuation IDs. */

@@ -75,7 +75,49 @@ impl KeyedTransportState {
     }
 
     pub(crate) fn read_prefix_cue_vjp(&self, cue: &[f32], upstream: &[f32]) -> Result<Vec<f32>> {
+        self.scaled_cue_vjp(cue, upstream, 1.)
+    }
+
+    /// Add gain*(read(q)-read(0)) using the centered moment directly; do not
+    /// subtract rounded f32 reads or lose a small offset next to a large mean.
+    pub(crate) fn cued_residual(&self, base: &[f32], cue: &[f32], gain: f32) -> Result<Vec<f32>> {
         self.admit_prefix_cue(cue)?;
+        if base.len() != self.width || !gain.is_finite() {
+            return Err("invalid keyed readout width or gain".into());
+        }
+        finite(cue)?;
+        finite(base)?;
+        let mut result = base.to_vec();
+        if gain == 0. || cue.iter().all(|&v| v == 0.) {
+            return Ok(result);
+        }
+        for ((p, q), dest) in self
+            .planes
+            .iter()
+            .zip(cue.chunks(2))
+            .zip(result.chunks_mut(2))
+        {
+            let offset = p.read(Cue::from_row(q).key).offset;
+            for (x, d) in dest.iter_mut().zip(offset) {
+                if d != 0. {
+                    *x = f64::from(gain).mul_add(d, f64::from(*x)) as f32;
+                }
+            }
+        }
+        finite(&result)?;
+        Ok(result)
+    }
+
+    pub(crate) fn scaled_cue_vjp(
+        &self,
+        cue: &[f32],
+        upstream: &[f32],
+        gain: f32,
+    ) -> Result<Vec<f32>> {
+        self.admit_prefix_cue(cue)?;
+        if !gain.is_finite() {
+            return Err("non-finite keyed readout gain".into());
+        }
         if upstream.len() != self.width {
             return Err("keyed prefix upstream must have exactly the placement width".into());
         }
@@ -90,7 +132,11 @@ impl KeyedTransportState {
         {
             let dy = [f64::from(g[0]), f64::from(*g.get(1).unwrap_or(&0.))];
             let dx = p.frozen_cue_vjp(&Cue::from_row(row), dy);
-            result.extend(dx[..row.len()].iter().map(|&v| v as f32));
+            result.extend(
+                dx[..row.len()]
+                    .iter()
+                    .map(|&v| (f64::from(gain) * v) as f32),
+            );
         }
         finite(&result)?;
         Ok(result)

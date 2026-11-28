@@ -48,7 +48,7 @@ struct Moments {
 
 pub(super) struct Read {
     pub value: V,
-    offset: V,
+    pub(super) offset: V,
     den: f64,
 }
 

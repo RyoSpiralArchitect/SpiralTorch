@@ -332,6 +332,15 @@ fn frozen_cue_saturated_same_sign_scalar_keys_do_not_collapse() {
             * f64::from(a.abs())
             * (deficit(f64::from(a)) - deficit(2. * f64::from(a)));
         let dx = s.read_prefix_cue_vjp(&[0.], &[2f32.powi(31)]).unwrap()[0];
+        let q = 1. / 2f64.sqrt();
+        let gain = 2f32.powi(31);
+        assert_eq!(s.read_prefix(&[1.]).unwrap(), s.read_prefix(&[0.]).unwrap());
+        let shifted = s.cued_residual(&[0.], &[1.], gain).unwrap()[0];
+        let expected = f64::from(gain) * slope * q / (1. + 0.75 * f64::from(sign) * q);
+        assert!(
+            (f64::from(shifted) - expected).abs() < 2e-7,
+            "{shifted} vs {expected}"
+        );
         assert!(
             (f64::from(dx) - slope * 2f64.powi(31)).abs() < 2e-7,
             "{dx} vs {}",

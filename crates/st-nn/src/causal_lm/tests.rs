@@ -14,6 +14,8 @@ mod damped_geometry;
 mod evaluation;
 #[path = "generation_tests.rs"]
 mod generation;
+#[path = "keyed_readout_tests.rs"]
+mod keyed_readout;
 #[path = "learning_tests.rs"]
 mod learning;
 #[path = "lora_tests.rs"]

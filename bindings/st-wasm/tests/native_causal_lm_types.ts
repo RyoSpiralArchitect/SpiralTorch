@@ -1,5 +1,17 @@
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
+import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
+
+export function cuedNextToken(m: NativeCausalLm, path: string, ids: Uint32Array, cue: Float32Array, target: number) {
+    const p: NativeCausalLmKeyedReadout = m.prepareKeyedReadout(path, ids, 1024);
+    try {
+        const logits: Float32Array = p.logits(cue, 1);
+        const report: string = p.tokenNllGradientJson(cue, target, 1);
+        const next = p.withSuffix(Uint32Array.of(target));
+        try { return {logits, report, count:next.tokenCount, width:p.width, cache:next.cacheValues}; }
+        finally { next.free(); }
+    } finally { p.free(); }
+}
 
 export function pairStep(model: NativeCausalLm, left: CausalLmLineGradients, right: CausalLmLineGradients) {
     const alignment: string = model.geometryUnitPairAlignmentJson(left, right);

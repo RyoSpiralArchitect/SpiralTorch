@@ -9706,7 +9706,7 @@ for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAd
               "NativeCausalLmConditionalAnswerComparison",
               "NativeCausalLmTrainingPrefixCache", "NativeCausalLmTrainingSession", "NativeCausalLmLineTrainingSession", "NativeCausalLmTrainingSessionStep", "NativeCausalLmTrainer",
               "NativeCausalLmTrainingStep", "NativeCausalLmObservedTrainingStep", "NativeCausalLmGenerator",
-              "NativeCausalLmGenerationStep", "NativeCausalLmContext"):
+              "NativeCausalLmGenerationStep", "NativeCausalLmContext", "NativeCausalLmKeyedReadout"):
     if _resolve_rs_attr(_name) is not None:
         _EXPORTED.add(_name)
 _EXPORTED.update(

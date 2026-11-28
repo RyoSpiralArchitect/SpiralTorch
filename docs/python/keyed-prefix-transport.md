@@ -149,6 +149,53 @@ artifacts and compares three cues for each of three rotations. Without
 the flag the demo needs no reference file; *with* the flag a missing or
 invalid file fails the check instead of falling back to a WASM-only result.
 
+## Use a cue to predict the next token
+
+`ctx.read_keyed_prefix` only inspects history. For an intervention on actual
+vocabulary logits, prepare a readout on a model with a keyed site:
+
+```python
+readout = keyed.prepare_keyed_readout(site, prompt_ids, max_cache_values=1 << 20)
+cue = [0.0] * readout.width
+gain = 1.0
+before = readout.logits(cue, gain)  # ordinary next-token logits
+step = readout.token_nll_gradient(cue, target_id, gain)
+# Update only the external cue; target_id is a training label, not an inference input.
+cue = [q - 0.1 * g for q, g in zip(cue, step["cue_gradient"])]
+logits = readout.logits(cue, gain)
+chosen = max(range(len(logits)), key=logits.__getitem__)
+following = readout.with_suffix([chosen])  # parent is unchanged
+next_logits = following.logits(cue, gain)
+```
+
+The selected site's cached history supplies `R(q)`. Rust applies
+`h_last + gain * (R(q) - R(0))` **at the final residual**, followed by
+the model's own final layer norm and vocabulary head. The offset comes
+from the centered moments, not a subtraction of two rounded outputs.
+The cue does not replace a historical activation, edit attention keys, or
+change model weights. Only selected tokens enter the next context. A zero
+cue gives the ordinary prediction at preparation time but can still learn;
+a zero gain disables both the effect and its gradient. The readout holds
+one additional hidden-width row, charged to the same cache budget. That
+budget is for a single prefix's persistent state: it does not cover weights,
+temporary vocabulary rows, or the model-wide head pack that the first
+backward pass may allocate. Queries do not replay the prefix; they still
+project and score the vocabulary. With just one stored row, changing its
+match weight cannot change its normalized read or learn a cue.
+
+`step["score"]` includes full-vocabulary NLL, target rank and greedy ID.
+The gradient is with respect to the supplied cue only. Rust exposes the
+same methods on `NativeCausalLmKeyedReadout`; WASM uses
+`prepareKeyedReadout(site, ids, cap)`, `logits(cue, gain)`,
+`tokenNllGradientJson(cue, targetId, gain)`, and `withSuffix(ids)`.
+Release WASM handles with `.free()` when finished.
+
+With the development wheel installed, run
+`python -I -B examples/learn_keyed_next_token_cue.py` from the checkout.
+It compares descent, an unchanged cue, and equal-length ascent on a public
+synthetic decoder. Its labels are fixed by the first token, not by the
+decoder's outputs. It measures token prediction, not natural-language quality.
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query

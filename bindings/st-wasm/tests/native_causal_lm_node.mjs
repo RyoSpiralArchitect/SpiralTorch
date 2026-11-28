@@ -6,6 +6,7 @@ import {checkCachedSuffix} from './native_causal_lm_cache.mjs';
 import {checkChunkedPrefill} from './native_chunked_prefill.mjs';
 import {checkPrefixTransport} from './native_prefix_transport.mjs';
 import {checkDampedPrefixTransport} from './native_damped_prefix_transport.mjs';
+import {checkKeyedReadout} from './native_keyed_readout.mjs';
 import {checkCachedLines} from './native_cached_lines.mjs';
 import {checkLineGradients} from './native_line_gradients.mjs';
 import {checkLineOwners} from './native_line_owners.mjs';
@@ -20,6 +21,8 @@ const fixture = JSON.parse(readFileSync(new URL('./native_causal_lm_fixture.json
 const selected = [];
 const report = checkNativeCausalLm(M, fixture, item => selected.push(item));
 const models = JSON.parse(readFileSync(new URL('./native_causal_lm_cache_fixture.json', import.meta.url)));
+report.keyed_next_token = checkKeyedReadout(M,models,process.env.ST_KEYED_READOUT_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_KEYED_READOUT_BRIDGE)) : undefined);
 report.cached = checkCachedSuffix(M, models);
 report.chunked_prefill = checkChunkedPrefill(M, models);
 report.prefix_transport = checkPrefixTransport(M, models, JSON.parse(readFileSync(new URL('./native_prefix_transport_fixture.json', import.meta.url))));

@@ -9,6 +9,8 @@ use st_kernel_contracts::attention::attention_key_lag_reference;
 
 mod chunked;
 pub use chunked::{CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan};
+mod keyed_readout;
+pub use keyed_readout::{CausalLmCueTokenGradient, NativeCausalLmKeyedReadout};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastBlockWork {
@@ -54,6 +56,21 @@ pub(super) struct KvPrefix<'a> {
 pub(super) struct KvBranch {
     steps: usize,
     blocks: Vec<Arc<InferenceBlockCache>>,
+}
+
+fn block_cache_values(blocks: &[Arc<InferenceBlockCache>]) -> usize {
+    blocks
+        .iter()
+        .map(|b| {
+            b.key.len()
+                + b.value.len()
+                + b.history
+                    .iter()
+                    .flatten()
+                    .map(GeometryHistory::cache_values)
+                    .sum::<usize>()
+        })
+        .sum()
 }
 
 impl KvBranch {
@@ -403,19 +420,7 @@ impl NativeCausalLmContext {
         self.model.config.width
     }
     pub fn cache_values(&self) -> usize {
-        self.blocks
-            .iter()
-            .map(|block| {
-                block.key.len()
-                    + block.value.len()
-                    + block
-                        .history
-                        .iter()
-                        .flatten()
-                        .map(GeometryHistory::cache_values)
-                        .sum::<usize>()
-            })
-            .sum()
+        block_cache_values(&self.blocks)
     }
     pub fn logits(&self) -> CausalLmResult<NdTensor> {
         Ok(self

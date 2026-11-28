@@ -158,5 +158,69 @@ impl PyNativeCausalLmContext {
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyNativeCausalLmContext>()?;
+    module.add_class::<PyKeyedReadout>()?;
     Ok(())
+}
+
+#[pyclass(name = "NativeCausalLmKeyedReadout", module = "spiraltorch", frozen)]
+pub(super) struct PyKeyedReadout(pub(super) st_nn::causal_lm::NativeCausalLmKeyedReadout);
+
+fn gain_value(v: &Bound<'_, PyAny>) -> PyResult<f32> {
+    reject_bool(v)?;
+    let n = v.extract::<f32>()?;
+    if !n.is_finite() {
+        return Err(error("gain must be finite f32"));
+    }
+    Ok(n)
+}
+
+#[pymethods]
+impl PyKeyedReadout {
+    #[getter]
+    fn width(&self) -> usize {
+        self.0.width()
+    }
+    #[getter]
+    fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+    fn with_suffix(&self, py: Python<'_>, suffix_ids: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.with_suffix(&ids))
+            .map(Self)
+            .map_err(error)
+    }
+    fn logits(
+        &self,
+        py: Python<'_>,
+        cue: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<f32>> {
+        let g = gain_value(gain)?;
+        let q = hidden_row(cue, self.width(), "cue")?;
+        py.detach(|| self.0.logits(&q, g)).map_err(error)
+    }
+    fn token_nll_gradient(
+        &self,
+        py: Python<'_>,
+        cue: &Bound<'_, PyAny>,
+        target_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let g = gain_value(gain)?;
+        let id = dimension(target_id)?;
+        let q = hidden_row(cue, self.width(), "cue")?;
+        let report = py
+            .detach(|| self.0.token_nll_gradient(&q, id, g))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
 }
