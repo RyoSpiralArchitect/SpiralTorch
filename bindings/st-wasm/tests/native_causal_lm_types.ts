@@ -4,7 +4,8 @@ import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
 
 export function cueFromObservedToken(m: NativeCausalLm, path: string, ids: Uint32Array, cue: Float32Array) {
     const p: NativeCausalLmKeyedReadout = m.prepareTokenRoutedReadout(path, ids, 1024, 1, 3, 5);
-    try { const route: string | undefined = p.cueRouteJson(); return {route, logits:p.logits(cue, 1)}; }
+    try { const route: string | undefined = p.cueRouteJson(); return {route, logits:p.logits(cue, 1, null),
+        polarity:p.logits(cue, 1, 0.5), gradient:p.tokenNllGradientJson(cue, 7, 1, 0.5)}; }
     finally { p.free(); }
 }
 

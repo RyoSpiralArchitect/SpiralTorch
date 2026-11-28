@@ -53,6 +53,23 @@ export function checkTokenCueRoute(M, fixture, samples, python) {
       const g=JSON.parse(p.tokenNllGradientJson(q,7,16)), direct=JSON.parse(plain.tokenNllGradientJson(effective,7,16));
       near(g.score.nll,direct.score.nll,0);
       vector(g.cue_gradient,direct.cue_gradient.map(v=>s*v),2e-8);
+      vector(p.logits(q,16,null),logits,0);
+      const polarity=[0,0.3125,1].map((radius,j)=>{
+        const k=Math.sign(s)*radius, v=Float32Array.from(q,x=>k*x);
+        const y=Array.from(p.logits(q,16,radius)), gr=JSON.parse(p.tokenNllGradientJson(q,7,16,radius));
+        const ref=JSON.parse(plain.tokenNllGradientJson(v,7,16));
+        vector(y,plain.logits(v,16),0); near(gr.score.nll,ref.score.nll,0);
+        vector(gr.cue_gradient,ref.cue_gradient.map(x=>k*x),2e-8);
+        if(python!==undefined) {
+          const other=python.rows[i].polarity[j];
+          near(radius,other.radius,0); vector(y,other.logits); vector(gr.cue_gradient,other.gradient);
+          near(other.nll,gr.score.nll);
+        }
+        return {radius,logits:y,gradient:gr.cue_gradient,nll:gr.score.nll};
+      });
+      for(const bad of [false,"1",NaN,Infinity,-1e-100,1+Number.EPSILON]) {
+        reject(()=>p.logits(q,16,bad)); reject(()=>p.tokenNllGradientJson(q,7,16,bad));
+      }
       const root=own(build(ids.subarray(0,4),i)), child=own(root.withSuffix(ids.subarray(4)));
       check(root.cueRouteJson()===child.cueRouteJson(),'fork changed route');
       vector(child.logits(q,16),logits);
@@ -61,10 +78,10 @@ export function checkTokenCueRoute(M, fixture, samples, python) {
         near(s,ref.route.scale,0);
         vector(logits,ref.logits); vector(g.cue_gradient,ref.gradient); near(g.score.nll,ref.nll);
       }
-      rows.push({route,logits,gradient:g.cue_gradient,nll:g.score.nll});
+      rows.push({route,logits,gradient:g.cue_gradient,nll:g.score.nll,polarity});
     }
     for (const bad of [()=>build(ids,5),()=>build(ids,0,3,3),()=>build(ids,0,11),()=>build(ids,false),
-      ()=>build(ids,0,3,5,cap-1),()=>build(Uint32Array.of(11),0)]) reject(bad);
+      ()=>build(ids,0,3,5,cap-1),()=>build(Uint32Array.of(11),0),()=>plain.logits(q,16,0)]) reject(bad);
     const midpoint_bits=midpointBits(M,fixture,samples);
     if(python!==undefined) check(JSON.stringify(midpoint_bits)===JSON.stringify(python.midpoint_bits),'Python midpoint bits');
     return {rows,cache_values:cap,midpoint_bits,python_bridge:python!==undefined};

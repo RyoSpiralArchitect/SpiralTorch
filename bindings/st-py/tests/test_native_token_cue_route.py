@@ -94,6 +94,19 @@ def check(t):
         effective = [f32(s*x) for x in Q]
         logits = p.logits(Q, 16.)
         t.assertEqual(logits, normal.logits(effective, 16.))
+        polarity_rows = []
+        for radius in (0., 0.3125, 1.):
+            k = 0. if s == 0. else math.copysign(radius, s)
+            v = [f32(x*k) for x in Q]
+            y = p.logits(Q, 16., polarity_radius=radius)
+            t.assertEqual(y, normal.logits(v, 16.))
+            g = p.token_nll_gradient(Q, 7, 16., polarity_radius=radius)
+            ref = normal.token_nll_gradient(v, 7, 16.)
+            t.assertEqual(g["score"], ref["score"])
+            for actual, direct in zip(g["cue_gradient"], ref["cue_gradient"]):
+                t.assertTrue(math.isclose(actual, k*direct, rel_tol=2e-6, abs_tol=1e-10))
+            polarity_rows.append(dict(radius=radius, logits=y, gradient=g["cue_gradient"], nll=g["score"]["nll"]))
+        t.assertEqual(logits, p.logits(Q, 16., polarity_radius=None))
         g = p.token_nll_gradient(Q, 7, 16.)
         direct = normal.token_nll_gradient(effective, 7, 16.)
         t.assertEqual(g["score"], direct["score"])
@@ -107,11 +120,16 @@ def check(t):
         t.assertEqual(base, root.logits(Q, 16.))
         for x,y in zip(child.logits(Q, 16.), logits):
             t.assertAlmostEqual(x, y, delta=3e-6)
-        output.append({"route":route, "logits":logits, "gradient":g["cue_gradient"], "nll":g["score"]["nll"]})
+        output.append({"route":route, "logits":logits, "gradient":g["cue_gradient"], "nll":g["score"]["nll"],
+                       "polarity":polarity_rows})
     t.assertTrue(0 < abs(output[2]["route"]["scale"]) < 1)
     class NoItems:
         def __len__(self): return len(IDS)
         def __getitem__(self, index): raise AssertionError("rejected input was copied")
+    for bad in (False, "1", math.nan, math.inf, -1e-100, 1.+sys.float_info.epsilon):
+        with t.assertRaises((ValueError, TypeError)): p.logits(NoItems(), 16., polarity_radius=bad)
+        with t.assertRaises((ValueError, TypeError)): p.token_nll_gradient(NoItems(), 7, 16., polarity_radius=bad)
+    with t.assertRaises(ValueError): normal.logits(Q, 16., polarity_radius=0.)
     for fn in (lambda: prepare(NoItems(), len(IDS)), lambda: prepare(NoItems(), 0, 3, 3),
                lambda: prepare(NoItems(), 0, 11), lambda: prepare(NoItems(), False),
                lambda: prepare(NoItems(), 0, budget=cap-1), lambda: prepare([11], 0)):

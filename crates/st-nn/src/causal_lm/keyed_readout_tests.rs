@@ -29,6 +29,8 @@ fn input_embedding_route_uses_only_the_named_prefix_position_and_pulls_back_to_t
     let ids = [3, 5, 9, 2, 4];
     let plain = m.prepare_keyed_readout(SITE, &ids, CAP).unwrap();
     assert!(plain.cue_route().is_none());
+    let polarity = |radius| CausalLmCueResponse::Polarity { radius };
+    assert!(plain.logits_with_response(&q, 16., polarity(0.)).is_err());
     let cap = plain.cache_values() + 1;
     for (i, s) in [(0, 1.), (1, -1.), (2, 0.5), (3, 0.)] {
         let p = m
@@ -43,6 +45,38 @@ fn input_embedding_route_uses_only_the_named_prefix_position_and_pulls_back_to_t
         let effective = q.map(|x| x * s);
         let raw = plain.token_nll_gradient(&effective, 7, 16.).unwrap();
         let actual = p.token_nll_gradient(&q, 7, 16.).unwrap();
+        for radius in [0., 0.25, 1.] {
+            let mode = polarity(radius);
+            let k = if s == 0. || radius == 0. {
+                0f32
+            } else if s > 0. {
+                radius as f32
+            } else {
+                -radius as f32
+            };
+            assert_eq!(p.cue_multiplier(mode).unwrap().to_bits(), k.to_bits());
+            let v = q.map(|x| x * k);
+            let expected = plain.token_nll_gradient(&v, 7, 16.).unwrap();
+            let g = p
+                .token_nll_gradient_with_response(&q, 7, 16., mode)
+                .unwrap();
+            assert_eq!(
+                p.logits_with_response(&q, 16., mode).unwrap(),
+                plain.logits(&v, 16.).unwrap()
+            );
+            assert_eq!(g.score.nll, expected.score.nll);
+            for (&grad, direct) in g.cue_gradient.iter().zip(expected.cue_gradient) {
+                assert!((grad - k * direct).abs() < 1e-8);
+            }
+        }
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            -f64::MIN_POSITIVE,
+            1. + f64::EPSILON,
+        ] {
+            assert!(p.cue_multiplier(polarity(bad)).is_err());
+        }
         assert_eq!(
             p.logits(&q, 16.).unwrap(),
             plain.logits(&effective, 16.).unwrap()
@@ -72,6 +106,10 @@ fn input_embedding_route_uses_only_the_named_prefix_position_and_pulls_back_to_t
             .unwrap();
         let child = root.with_suffix(&ids[4..]).unwrap();
         assert_eq!(root.cue_route(), child.cue_route());
+        close(
+            &child.logits_with_response(&q, 16., polarity(0.25)).unwrap(),
+            &p.logits_with_response(&q, 16., polarity(0.25)).unwrap(),
+        );
         close(&child.logits(&q, 16.).unwrap(), &p.logits(&q, 16.).unwrap());
     }
     assert!(m

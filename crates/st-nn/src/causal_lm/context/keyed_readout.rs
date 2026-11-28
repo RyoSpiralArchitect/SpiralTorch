@@ -3,6 +3,15 @@ use std::borrow::Cow;
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};
 
+/// How a prepared input coordinate scales the cue *before* the nonlinear history read.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum CausalLmCueResponse {
+    #[default]
+    Coordinate,
+    /// Use only the side of the bisector, with a caller-supplied radius in [0, 1].
+    Polarity { radius: f64 },
+}
+
 /// An opt-in read head at the final residual. Beyond the normal KV/geometry cache
 /// it keeps one terminal hidden row and, for a token route, one frozen multiplier.
 pub struct NativeCausalLmKeyedReadout {
@@ -192,8 +201,29 @@ impl NativeCausalLmKeyedReadout {
         self.route
     }
 
-    fn effective_cue<'a>(&self, cue: &'a [f32]) -> CausalLmResult<Cow<'a, [f32]>> {
-        let scale = self.route.map_or(1., |r| r.scale);
+    pub fn cue_multiplier(&self, response: CausalLmCueResponse) -> CausalLmResult<f32> {
+        match response {
+            CausalLmCueResponse::Coordinate => Ok(self.route.map_or(1., |r| r.scale)),
+            CausalLmCueResponse::Polarity { radius } => {
+                if !(0.0..=1.0).contains(&radius) {
+                    return Err("polarity radius must be finite and in [0, 1]".into());
+                }
+                let s = self
+                    .route
+                    .ok_or("polarity requires a token-routed readout")?
+                    .scale;
+                let r = radius as f32;
+                // f32::signum maps signed zeros to +/-1; neither side owns the bisector.
+                Ok(if s == 0. || r == 0. {
+                    0.
+                } else {
+                    r.copysign(s)
+                })
+            }
+        }
+    }
+
+    fn effective_cue<'a>(&self, cue: &'a [f32], scale: f32) -> CausalLmResult<Cow<'a, [f32]>> {
         if scale == 1. {
             return Ok(Cow::Borrowed(cue));
         }
@@ -250,8 +280,18 @@ impl NativeCausalLmKeyedReadout {
     /// Vocabulary logits of h_last + gain*(read(s*cue)-read(0)), after final LN.
     /// The shared readout uses s=1; a routed readout freezes s from the prefix.
     pub fn logits(&self, cue: &[f32], gain: f32) -> CausalLmResult<Vec<f32>> {
+        self.logits_with_response(cue, gain, CausalLmCueResponse::Coordinate)
+    }
+
+    pub fn logits_with_response(
+        &self,
+        cue: &[f32],
+        gain: f32,
+        response: CausalLmCueResponse,
+    ) -> CausalLmResult<Vec<f32>> {
+        let scale = self.cue_multiplier(response)?;
         Ok(self
-            .project(&self.effective_cue(cue)?, gain)?
+            .project(&self.effective_cue(cue, scale)?, gain)?
             .1
             .data()
             .to_vec())
@@ -264,11 +304,22 @@ impl NativeCausalLmKeyedReadout {
         target: usize,
         gain: f32,
     ) -> CausalLmResult<CausalLmCueTokenGradient> {
+        self.token_nll_gradient_with_response(cue, target, gain, CausalLmCueResponse::Coordinate)
+    }
+
+    pub fn token_nll_gradient_with_response(
+        &self,
+        cue: &[f32],
+        target: usize,
+        gain: f32,
+        response: CausalLmCueResponse,
+    ) -> CausalLmResult<CausalLmCueTokenGradient> {
         TargetClassScore::validate_domain(self.model.config.vocabulary, target)?;
-        let cue = self.effective_cue(cue)?;
+        let scale = self.cue_multiplier(response)?;
+        let cue = self.effective_cue(cue, scale)?;
         let (h, logits) = self.project(&cue, gain)?;
         let score = TargetClassScore::from_logits(logits.data(), target)?;
-        let pullback_scale = f64::from(gain) * f64::from(self.route.map_or(1., |r| r.scale));
+        let pullback_scale = f64::from(gain) * f64::from(scale);
         let cue_gradient = if pullback_scale == 0. {
             vec![0.; self.width()]
         } else {

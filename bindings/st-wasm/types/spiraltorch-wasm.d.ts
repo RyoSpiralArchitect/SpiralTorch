@@ -74,8 +74,8 @@ declare module "spiraltorch-wasm" {
         readonly width: number;
         readonly tokenCount: number;
         readonly cacheValues: number;
-        logits(cue: Float32Array, gain: number): Float32Array;
-        tokenNllGradientJson(cue: Float32Array, targetId: number, gain: number): string;
+        logits(cue: Float32Array, gain: number, polarityRadius?: number | null): Float32Array;
+        tokenNllGradientJson(cue: Float32Array, targetId: number, gain: number, polarityRadius?: number | null): string;
         withSuffix(suffix: Uint32Array): NativeCausalLmKeyedReadout;
         free(): void;
     }

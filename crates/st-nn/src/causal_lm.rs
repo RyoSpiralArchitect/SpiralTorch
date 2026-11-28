@@ -71,9 +71,9 @@ pub use common_geometry::{
 };
 pub use competition_pair::{CausalLmGeometryCompetitionPair, CausalLmGeometryCompetitionStep};
 pub use context::{
-    CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan, CausalLmCueTokenGradient,
-    CausalLmPreparedCueRoute, CausalLmTokenCueRoute, NativeCausalLmContext,
-    NativeCausalLmKeyedReadout,
+    CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan, CausalLmCueResponse,
+    CausalLmCueTokenGradient, CausalLmPreparedCueRoute, CausalLmTokenCueRoute,
+    NativeCausalLmContext, NativeCausalLmKeyedReadout,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{

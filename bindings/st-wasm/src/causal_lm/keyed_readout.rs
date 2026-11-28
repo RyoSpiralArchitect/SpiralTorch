@@ -1,5 +1,7 @@
 use super::*;
-use st_nn::causal_lm::{CausalLmTokenCueRoute, NativeCausalLmKeyedReadout as CoreReadout};
+use st_nn::causal_lm::{
+    CausalLmCueResponse, CausalLmTokenCueRoute, NativeCausalLmKeyedReadout as CoreReadout,
+};
 
 #[wasm_bindgen]
 pub struct NativeCausalLmKeyedReadout(CoreReadout);
@@ -9,6 +11,16 @@ fn gain_value(v: &JsValue) -> Result<f32, JsValue> {
         .map(|n| n as f32)
         .filter(|n| n.is_finite())
         .ok_or_else(|| js_error("gain must be a finite f32 number"))
+}
+
+fn cue_response(radius: &JsValue) -> Result<CausalLmCueResponse, JsValue> {
+    if radius.is_undefined() || radius.is_null() {
+        return Ok(CausalLmCueResponse::Coordinate);
+    }
+    radius
+        .as_f64()
+        .map(|radius| CausalLmCueResponse::Polarity { radius })
+        .ok_or_else(|| js_error("polarity radius must be a number"))
 }
 
 #[wasm_bindgen]
@@ -116,10 +128,15 @@ impl NativeCausalLmKeyedReadout {
         &self,
         cue: &Float32Array,
         #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number | null")] polarity_radius: &JsValue,
     ) -> Result<Vec<f32>, JsValue> {
         let g = gain_value(gain)?;
+        let response = cue_response(polarity_radius)?;
+        self.0.cue_multiplier(response).map_err(js_error)?;
         let q = cue_snapshot(cue, self.0.width())?.to_vec();
-        self.0.logits(&q, g).map_err(js_error)
+        self.0
+            .logits_with_response(&q, g, response)
+            .map_err(js_error)
     }
     #[wasm_bindgen(js_name=tokenNllGradientJson)]
     pub fn token_nll_gradient_json(
@@ -127,11 +144,17 @@ impl NativeCausalLmKeyedReadout {
         cue: &Float32Array,
         #[wasm_bindgen(unchecked_param_type = "number")] target_id: &JsValue,
         #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number | null")] polarity_radius: &JsValue,
     ) -> Result<String, JsValue> {
         let g = gain_value(gain)?;
         let id = js_u32(target_id, "target ID")? as usize;
+        let response = cue_response(polarity_radius)?;
+        self.0.cue_multiplier(response).map_err(js_error)?;
         let q = cue_snapshot(cue, self.0.width())?.to_vec();
-        let report = self.0.token_nll_gradient(&q, id, g).map_err(js_error)?;
+        let report = self
+            .0
+            .token_nll_gradient_with_response(&q, id, g, response)
+            .map_err(js_error)?;
         serde_json::to_string(&report).map_err(js_error)
     }
 }

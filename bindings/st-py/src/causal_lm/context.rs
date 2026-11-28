@@ -205,29 +205,53 @@ impl PyKeyedReadout {
             .map(Self)
             .map_err(error)
     }
+    #[pyo3(signature=(cue, gain, *, polarity_radius=None))]
     fn logits(
         &self,
         py: Python<'_>,
         cue: &Bound<'_, PyAny>,
         gain: &Bound<'_, PyAny>,
+        polarity_radius: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<f32>> {
         let g = gain_value(gain)?;
+        let response = cue_response(polarity_radius)?;
+        self.0.cue_multiplier(response).map_err(error)?;
         let q = hidden_row(cue, self.width(), "cue")?;
-        py.detach(|| self.0.logits(&q, g)).map_err(error)
+        py.detach(|| self.0.logits_with_response(&q, g, response))
+            .map_err(error)
     }
+    #[pyo3(signature=(cue, target_id, gain, *, polarity_radius=None))]
     fn token_nll_gradient(
         &self,
         py: Python<'_>,
         cue: &Bound<'_, PyAny>,
         target_id: &Bound<'_, PyAny>,
         gain: &Bound<'_, PyAny>,
+        polarity_radius: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let g = gain_value(gain)?;
         let id = dimension(target_id)?;
+        let response = cue_response(polarity_radius)?;
+        self.0.cue_multiplier(response).map_err(error)?;
         let q = hidden_row(cue, self.width(), "cue")?;
         let report = py
-            .detach(|| self.0.token_nll_gradient(&q, id, g))
+            .detach(|| self.0.token_nll_gradient_with_response(&q, id, g, response))
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+}
+
+fn cue_response(
+    radius: Option<&Bound<'_, PyAny>>,
+) -> PyResult<st_nn::causal_lm::CausalLmCueResponse> {
+    use st_nn::causal_lm::CausalLmCueResponse;
+    match radius {
+        None => Ok(CausalLmCueResponse::Coordinate),
+        Some(r) => {
+            reject_bool(r)?;
+            Ok(CausalLmCueResponse::Polarity {
+                radius: r.extract::<f64>()?,
+            })
+        }
     }
 }
