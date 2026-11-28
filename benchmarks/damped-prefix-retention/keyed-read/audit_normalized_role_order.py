@@ -10,6 +10,7 @@ and no model parameter is fitted or evaluated.
 """
 import argparse
 from collections import Counter
+from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
@@ -89,13 +90,17 @@ def marker_bound(samples):
     return dict(groups=reports, **totals(reports))
 
 
-def audit(*, per_marker=False):
+def verified_inputs():
     plan_path = ROOT / "role-site-plan.json"
     if hashlib.sha256(plan_path.read_bytes()).hexdigest() != PLAN_SHA:
         raise ValueError("unexpected role-site plan")
     api = runpy.run_path(str(ROOT.parents[2] / "examples/probe_role_sites.py"))
     _, fixture, folds = api["sources"]()  # Verifies the train extract, history and weights.
-    embeddings = api["tied_embedding"](fixture)
+    return api, api["tied_embedding"](fixture), folds
+
+
+def audit(*, per_marker=False):
+    api, embeddings, folds = verified_inputs()
     reports = []
     for src, saved in folds:
         route = src["route"]
@@ -114,8 +119,38 @@ def audit(*, per_marker=False):
                 model_calls=0, role_updates=0, test_prefixes=0)
 
 
+def interval_sign(scores):
+    # A vocabulary gap correction x enters the two desired margins as +x and -x.
+    # The strict interval (-left_margin, right_margin) is open iff their sum > 0.
+    (a, b), (c, d) = scores
+    width = Fraction(a) - Fraction(b) + Fraction(c) - Fraction(d)
+    return (width > 0) - (width < 0)
+
+
+def paired_control():
+    api, _, folds = verified_inputs()
+    reports = []
+    for src, saved in folds:
+        widths, higher_id = Counter(), 0
+        for _, (i, j), trial, _, _ in api["rows"](src, saved):
+            higher_id += int(i > j)
+            widths[interval_sign(trial["scores"]["shared"])] += 1
+        reports.append(dict(frames=sum(widths.values()), higher_id_preferred_on_weak_lane=higher_id,
+                            negative_interval_width=widths[-1], zero_interval_width=widths[0],
+                            positive_interval_width=widths[1]))
+    return dict(schema="spiraltorch.paired_constant_logit_control.v1", parent_plan_sha256=PLAN_SHA,
+                scope="training pairs; arbitrary real additive token offsets common to both instructions within each frame",
+                folds=reports, pooled=totals(reports, reports[0].keys()),
+                model_calls=0, role_updates=0, test_prefixes=0)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--per-marker", action="store_true",
-                        help="allow a completely independent vocabulary ranking for each input marker")
-    print(json.dumps(audit(per_marker=parser.parse_args().per_marker), sort_keys=True, indent=2, allow_nan=False))
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--per-marker", action="store_true",
+                       help="allow a completely independent vocabulary ranking for each input marker")
+    group.add_argument("--paired-control", action="store_true",
+                       help="check a marker-independent logit correction on both instructions")
+    args = parser.parse_args()
+    result = paired_control() if args.paired_control else audit(per_marker=args.per_marker)
+    print(json.dumps(result, sort_keys=True, indent=2, allow_nan=False))

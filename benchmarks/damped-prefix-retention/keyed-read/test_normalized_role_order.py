@@ -42,6 +42,19 @@ class TestNormalizedOrder(unittest.TestCase):
         path = Path(__file__).with_name("normalized-role-order-bound.json")
         self.assertEqual(api["audit"](), json.loads(path.read_bytes()))
 
+    def test_saved_marker_bound_replays(self):
+        path = Path(__file__).with_name("normalized-role-marker-order-bound.json")
+        self.assertEqual(api["audit"](per_marker=True), json.loads(path.read_bytes()))
+
+    def test_pair_correction_requires_an_open_interval_even_below_one_ulp(self):
+        sign = api["interval_sign"]
+        tiny = 2.**-80
+        self.assertEqual(sign([(1., 0.), (tiny, 1.)]), 1)
+        self.assertEqual(sign([(1., 0.), (0., 1.)]), 0)
+        self.assertEqual(sign([(1., tiny), (0., 1.)]), -1)
+        with self.assertRaises(ValueError):
+            sign([(1., 0.)])
+
     def test_rejects_non_strict_or_unbounded_problem_size(self):
         for edges in [Counter({(1, 1): 1}), Counter({(3, 4): -1}),
                       Counter({(k, k+1): 1 for k in range(11)})]:
