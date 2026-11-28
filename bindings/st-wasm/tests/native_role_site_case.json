@@ -1,0 +1,15 @@
+{
+  "site": "transformer.h.1.mlp",
+  "prompt": [5, 9, 7, 1, 4],
+  "cap": 256,
+  "selector": {"position": 0, "positive_id": 2, "negative_id": 5},
+  "shared": [0.25, -0.375, 0.125],
+  "role": [-0.125, 0.0625, 0.375],
+  "gain": 16,
+  "tokens": [7, 4],
+  "width": 3,
+  "vocabulary": 11,
+  "expected_route_scale": -1,
+  "base_id": "sha256:9f9c4fa145a8df64e56d864d65484617dacdc653ae8f0383d9271e0207146df5",
+  "geometry_id": "sha256:0fd9b1a105bef7392f6eaffbe8d53beefa65c9f53ded6648f9df4982e3ac50d2"
+}

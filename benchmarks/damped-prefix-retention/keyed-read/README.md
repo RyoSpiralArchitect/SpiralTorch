@@ -227,3 +227,23 @@ Replay the algebra with `python -I -B examples/probe_role_sites.py`. With
 a matching **new** wheel, `python -I -B examples/probe_role_sites.py --native
 --output /path/to/new-sites.json` measures the three actual forward paths
 and their local derivatives. An older wheel is rejected, not simulated.
+
+Before that training-input probe, the small cross-client gate compares Python
+with WASM on one **different, public synthetic prefix**. With matching source
+builds installed and fresh output paths:
+
+```sh
+python -I -B bindings/st-py/tests/test_native_role_sites.py --emit-bridge "$OUT/python-role-sites.json"
+node bindings/st-wasm/tests/run_role_site_exchange.mjs "$WASM_JS" "$OUT/python-role-sites.json" "$OUT/wasm-role-sites.json"
+```
+
+The inputs, model identity, geometry identity, marker and ordered token IDs must
+match exactly, as must the reported attention-exponential and GELU policies.
+Use the same portable features on the two builds. All 65 computed values
+(including full vocabulary logits and both cue gradients) are compared with
+`abs=2e-7` and `rel=2e-5`; the result records
+the maximum difference by quantity and fingerprints the Python receipt and WASM
+bytes. A second Python receipt cannot substitute for a WASM result. The general
+browser/Node smoke test alone does not establish cross-client agreement. `node --test
+bindings/st-wasm/tests/role_site_exchange.test.mjs` checks the validator with
+artificial reports only; it does not run either model.

@@ -70,7 +70,7 @@ try {
   report.fitted_cue_axis = checkCueAxis(M, models);
   report.role_cue = checkRoleCue(M, models);
   report.role_margin = checkRoleMargin(M, models);
-  report.role_sites = checkRoleSites(M, models);
+  report.role_sites = checkRoleSites(M, models, await (await fetch('./native_role_site_case.json')).json());
   report.keyed_next_token = checkKeyedReadout(M, models);
   report.cached = checkCachedSuffix(M, models);
   report.chunked_prefill = checkChunkedPrefill(M, models);
