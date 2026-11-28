@@ -253,6 +253,44 @@ impl PyKeyedReadout {
             .map_err(error)
     }
 
+    #[pyo3(signature=(shared, role, gain, *, site))]
+    fn role_cue_logits_at(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        site: &str,
+    ) -> PyResult<Vec<f32>> {
+        let site = st_nn::causal_lm::CausalLmRoleSite::from_name(site).map_err(error)?;
+        let (b, d) = self.role_vectors(shared, role)?;
+        let g = gain_value(gain)?;
+        py.detach(|| self.0.role_cue_logits_at(&b, &d, g, site))
+            .map_err(error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(shared, role, preferred_id, alternative_id, gain, *, site))]
+    fn role_cue_margin_gradient_at(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        preferred_id: &Bound<'_, PyAny>,
+        alternative_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        site: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let site = st_nn::causal_lm::CausalLmRoleSite::from_name(site).map_err(error)?;
+        let ids = [dimension(preferred_id)?, dimension(alternative_id)?];
+        let (b, d) = self.role_vectors(shared, role)?;
+        let g = gain_value(gain)?;
+        let r = py
+            .detach(|| self.0.role_cue_margin_gradient_at(&b, &d, ids, g, site))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+
     fn role_cue_nll_gradient(
         &self,
         py: Python<'_>,

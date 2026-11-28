@@ -1,6 +1,7 @@
 use super::*;
 use st_nn::causal_lm::{
-    CausalLmCueResponse, CausalLmTokenCueRoute, NativeCausalLmKeyedReadout as CoreReadout,
+    CausalLmCueResponse, CausalLmRoleSite, CausalLmTokenCueRoute,
+    NativeCausalLmKeyedReadout as CoreReadout,
 };
 
 #[wasm_bindgen]
@@ -40,6 +41,11 @@ fn optional_number(v: &JsValue) -> Result<Option<f64>, JsValue> {
     v.as_f64()
         .map(Some)
         .ok_or_else(|| js_error("anchor parameter must be a number"))
+}
+
+fn role_site(site: &JsString) -> Result<CausalLmRoleSite, JsValue> {
+    CausalLmRoleSite::from_name(&bounded_json_string_from_js(site, 16, "role site")?)
+        .map_err(js_error)
 }
 
 #[wasm_bindgen]
@@ -241,6 +247,44 @@ impl NativeCausalLmKeyedReadout {
         self.0
             .role_cue_logits(&b, &d, gain_value(gain)?)
             .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=roleCueLogitsAt)]
+    pub fn role_cue_logits_at(
+        &self,
+        shared: &Float32Array,
+        role: &Float32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+        site: &JsString,
+    ) -> Result<Vec<f32>, JsValue> {
+        let (b, d) = role_vectors(shared, role, self.width())?;
+        let site = role_site(site)?;
+        self.0
+            .role_cue_logits_at(&b, &d, gain_value(gain)?, site)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=roleCueMarginGradientAtJson)]
+    pub fn role_cue_margin_gradient_at_json(
+        &self,
+        shared: &Float32Array,
+        role: &Float32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] preferred_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] alternative_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+        site: &JsString,
+    ) -> Result<String, JsValue> {
+        let (b, d) = role_vectors(shared, role, self.width())?;
+        let site = role_site(site)?;
+        let ids = [
+            js_u32(preferred_id, "preferred ID")? as usize,
+            js_u32(alternative_id, "alternative ID")? as usize,
+        ];
+        let r = self
+            .0
+            .role_cue_margin_gradient_at(&b, &d, ids, gain_value(gain)?, site)
+            .map_err(js_error)?;
+        serde_json::to_string(&r).map_err(js_error)
     }
 
     #[wasm_bindgen(js_name=roleCueNllGradientJson)]

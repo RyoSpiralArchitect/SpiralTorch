@@ -11,6 +11,7 @@ import {checkTokenCueRoute} from './native_token_cue_route.mjs';
 import {checkCueAxis} from './native_cue_axis.mjs';
 import {checkRoleCue} from './native_role_cue.mjs';
 import {checkRoleMargin} from './native_role_margin.mjs';
+import {checkRoleSites} from './native_role_sites.mjs';
 import {checkCachedLines} from './native_cached_lines.mjs';
 import {checkLineGradients} from './native_line_gradients.mjs';
 import {checkLineOwners} from './native_line_owners.mjs';
@@ -25,6 +26,7 @@ const fixture = JSON.parse(readFileSync(new URL('./native_causal_lm_fixture.json
 const selected = [];
 const report = checkNativeCausalLm(M, fixture, item => selected.push(item));
 const models = JSON.parse(readFileSync(new URL('./native_causal_lm_cache_fixture.json', import.meta.url)));
+report.role_sites = checkRoleSites(M,models);
 report.role_margin = checkRoleMargin(M,models,process.env.ST_ROLE_MARGIN_BRIDGE
   ? JSON.parse(readFileSync(process.env.ST_ROLE_MARGIN_BRIDGE)) : undefined);
 report.role_cue = checkRoleCue(M,models,process.env.ST_ROLE_CUE_BRIDGE

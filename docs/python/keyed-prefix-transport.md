@@ -420,6 +420,37 @@ positive. The learned direction improved 57 and worsened 51.
 This diagnoses the particular frozen readout at that distance, not a universal
 limit on Z-Space or a result on natural language.
 
+## Move the role from memory to the readout
+
+On a token-routed prefix, the marker determines a signed scale `s`. Use
+the same shared cue `b` and role vector `d` at three different sites:
+
+| `site` | Where the role enters |
+| --- | --- |
+| `history` | Query history with `b + s*d`. Same as `role_cue_logits`. |
+| `residual` | Query history with `b`; add `s*d` just before final LayerNorm. |
+| `normalized` | Query history with `b`; add `s*d` **after** final LayerNorm, before vocabulary projection. |
+
+All three retain the same cache and vocabulary head. `gain` scales only the
+centered history read, not the direct shift. Zero role restores the common
+prediction; zero gain does *not* disable the two direct shifts. A fixed L2
+step at different sites is not the same change to the hidden state.
+
+```python
+# p is a NativeCausalLmKeyedReadout from model.prepare_token_routed_readout(...).
+b, d = [0.0] * p.width, [0.0] * p.width
+g = p.role_cue_margin_gradient_at(b, d, 7, 4, 16.0, site="residual")
+# One external ascent step on logit[7] - logit[4]; model and cache stay frozen.
+d = [x + 0.01 * dx for x, dx in zip(d, g["role_gradient"])]
+logits = p.role_cue_logits_at(b, d, 16.0, site="residual")  # no label required
+```
+
+The labeled call also returns `shared_gradient`, both selected logits, and
+their raw margin. It is not a cross-entropy gradient or an optimizer commit.
+Rust uses `CausalLmRoleSite` with the same two method names; WASM exposes
+`roleCueLogitsAt` and `roleCueMarginGradientAtJson`. Python and WASM call
+the Rust implementation, without a torch or NumPy fallback.
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query

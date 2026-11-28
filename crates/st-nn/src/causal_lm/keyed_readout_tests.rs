@@ -5,6 +5,139 @@ const IDS: [usize; 6] = [2, 4, 6, 7, 3, 1];
 const CAP: usize = 1024;
 
 #[test]
+fn role_sites_differentiate_both_vectors_on_their_actual_forward_paths() {
+    use CausalLmRoleSite::*;
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let selector = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 5,
+        negative_id: 2,
+    };
+    let p = model
+        .prepare_token_routed_readout(SITE, &IDS, CAP, selector)
+        .unwrap();
+    assert_eq!(p.cue_route().unwrap().scale, -1.);
+    let b = [0.25, -0.375, 0.125, 0.5];
+    let d = [-0.125, 0.0625, 0.375, 0.25];
+    let zero = [0.; 4];
+    let ids = [7, 3];
+    let origin = p.role_cue_logits(&b, &zero, 16.).unwrap();
+    let old = p.propose_role_cue_margin(&b, &d, ids, 16., 0., 0.).unwrap();
+    for site in [History, Residual, Normalized] {
+        assert_eq!(p.role_cue_logits_at(&b, &zero, 16., site).unwrap(), origin);
+        #[cfg(not(target_arch = "wasm32"))]
+        decoder::work_counts::take();
+        let g = p
+            .role_cue_margin_gradient_at(&b, &d, ids, 16., site)
+            .unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(decoder::work_counts::take(), [0, 0, 1]);
+        let forward = |b: &[f32], d: &[f32]| {
+            let z = p.role_cue_logits_at(b, d, 16., site).unwrap();
+            ids.map(|i| f64::from(z[i]))
+        };
+        assert_eq!(forward(&b, &d), g.logits);
+        assert_eq!(g.margin, g.logits[0] - g.logits[1]);
+        if site == History {
+            assert_eq!(g.logits, old.before_logits.map(f64::from));
+            assert_eq!(g.role_gradient, old.role_gradient);
+        }
+        for (shared, grad) in [(true, &g.shared_gradient), (false, &g.role_gradient)] {
+            for (j, actual) in grad.iter().enumerate() {
+                let gap = |step: f32| {
+                    let (mut x, mut y) = (b, d);
+                    if shared {
+                        x[j] += step;
+                    } else {
+                        y[j] += step;
+                    }
+                    let [a, c] = forward(&x, &y);
+                    a - c
+                };
+                let h = 1. / 512.;
+                let numerical = (gap(h) - gap(-h)) / f64::from(2. * h);
+                assert!(
+                    (actual - numerical).abs() < 3e-5 + 0.004 * numerical.abs(),
+                    "{site:?} shared={shared} {j}: {actual} vs {numerical}"
+                );
+            }
+        }
+        let inactive = p
+            .role_cue_margin_gradient_at(&b, &d, ids, 0., site)
+            .unwrap();
+        assert_eq!(inactive.shared_gradient, [0.; 4]);
+        assert_eq!(
+            inactive.role_gradient.iter().all(|&v| v == 0.),
+            site == History
+        );
+        assert!(p.role_cue_logits_at(&b, &d[..3], 1., site).is_err());
+        assert!(p.role_cue_logits_at(&b, &[f32::NAN; 4], 0., site).is_err());
+        assert!(p
+            .role_cue_margin_gradient_at(&b, &d, [7, 7], 0., site)
+            .is_err());
+        assert!(p
+            .role_cue_margin_gradient_at(&b, &d, [7, 999], 1., site)
+            .is_err());
+    }
+    assert!(CausalLmRoleSite::from_name("logits").is_err());
+    let raw = model.prepare_keyed_readout(SITE, &IDS, CAP).unwrap();
+    assert!(raw.role_cue_logits_at(&b, &d, 1., Residual).is_err());
+    assert_eq!(p.role_cue_logits(&b, &zero, 16.).unwrap(), origin);
+}
+
+#[test]
+fn role_sites_respect_the_bisector_and_the_actual_untied_head() {
+    use CausalLmRoleSite::*;
+    let mut cfg = config();
+    cfg["tie_word_embeddings"] = serde_json::json!(false);
+    let mut weights = parameters();
+    let token = &mut weights.get_mut("wte.weight").unwrap().1;
+    for (id, x) in [(0, 0.), (2, 1.), (5, -1.)] {
+        token[4 * id..4 * id + 4].copy_from_slice(&[x, 0., 0., 0.]);
+    }
+    let mut head = vec![0.; 44];
+    head[28..32].copy_from_slice(&[0.125, 0.25, -0.375, 0.5]);
+    head[12..16].copy_from_slice(&[0., 0.125, -0.125, 0.25]);
+    weights.insert("lm_head.weight".into(), (vec![11, 4], head));
+    let m = attach(
+        NativeCausalLm::from_gpt2_json(
+            &serde_json::to_vec(&cfg).unwrap(),
+            &archive(&weights),
+            Default::default(),
+        )
+        .unwrap(),
+        SITE,
+    );
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let b = [0.25; 4];
+    let d = [0.125, -0.125, 0., 0.25];
+    let p = m
+        .prepare_token_routed_readout(SITE, &[0, 9, 4], CAP, route)
+        .unwrap();
+    assert_eq!(p.cue_route().unwrap().scale, 0.);
+    let neutral = p.role_cue_logits(&b, &[0.; 4], 8.).unwrap();
+    for site in [History, Residual, Normalized] {
+        assert_eq!(p.role_cue_logits_at(&b, &d, 8., site).unwrap(), neutral);
+        let g = p
+            .role_cue_margin_gradient_at(&b, &d, [7, 3], 8., site)
+            .unwrap();
+        assert_eq!(g.role_gradient, [0.; 4]);
+    }
+    let neg = m
+        .prepare_token_routed_readout(SITE, &[5, 9, 4], CAP, route)
+        .unwrap();
+    let g = neg
+        .role_cue_margin_gradient_at(&b, &d, [7, 3], 0., Normalized)
+        .unwrap();
+    assert_eq!(g.role_gradient, [-0.125, -0.125, 0.25, -0.25]);
+}
+
+#[test]
 fn bounded_role_margin_differentiates_one_raw_gap_and_rescores_without_redecoding() {
     let m =
         attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);

@@ -2,7 +2,9 @@
 use super::*;
 use crate::causal_lm::paired_token_gap;
 mod margin;
+mod site;
 pub use margin::CausalLmRoleMarginProposal;
+pub use site::{CausalLmRoleMarginGradient, CausalLmRoleSite};
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmRoleCueGradient<S> {
@@ -74,6 +76,15 @@ impl NativeCausalLmKeyedReadout {
             return Ok(vec![0.; self.width()]);
         }
         let residual = self.residual_pullback(h, seed)?;
+        self.history_pullback(q, &residual, gain)
+    }
+
+    fn history_pullback(
+        &self,
+        q: &[f32],
+        residual: &Tensor,
+        gain: f32,
+    ) -> CausalLmResult<Vec<f64>> {
         let mut dx = Vec::with_capacity(self.width());
         self.history()?
             .visit_scaled_cue_vjp(q, residual.data(), f64::from(gain), |v| dx.push(v))?;
@@ -113,11 +124,16 @@ impl NativeCausalLmKeyedReadout {
         if seed == 0. || gain == 0. {
             return Ok(vec![0.; self.width()]);
         }
+        self.role_lane_vjp(q, h, gain, &self.gap_seed(tokens, seed)?)
+    }
+
+    // Ordered IDs have already been validated by the public objective.
+    fn gap_seed(&self, tokens: [usize; 2], seed: f32) -> CausalLmResult<Tensor> {
         let v = self.model.config.vocabulary;
         let mut row = vec![0.; v];
         row[tokens[0]] = seed;
         row[tokens[1]] = -seed;
-        self.role_lane_vjp(q, h, gain, &Tensor::from_vec(1, v, row)?)
+        Ok(Tensor::from_vec(1, v, row)?)
     }
 
     /// Train one shared and one role vector against opposite token choices without decoding again.

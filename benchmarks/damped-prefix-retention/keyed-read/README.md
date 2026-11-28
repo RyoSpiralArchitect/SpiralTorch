@@ -208,3 +208,22 @@ Replay without a model:
 `python -I -S -B benchmarks/damped-prefix-retention/keyed-read/audit_role_margin.py`.
 To repeat the actual measurement using a matching local development wheel:
 `python -I -B examples/probe_role_margin.py --output /path/to/new-probe.json`.
+
+## Where the role enters
+
+The [registered site comparison](role-site-plan.json) keeps the same training
+frames, origin, learned vectors, radius and gain. One question needs no new
+decoder run: even if the role were sent straight to the **normalized** row,
+how much could the frozen head move the preferred-minus-alternative margin?
+The route has magnitude at most one. A vector of length at most `r` can
+therefore gain at most `r * ||W_preferred - W_alternative||` at this site
+in real arithmetic. The [exact squared comparison](role-site-head-bound.json)
+rules out a strict crossing on 36/36 initially weak training lanes in **each**
+fold (108/108). No new model was run for that finding. It is about an
+additive shift and a fixed budget relative to the recorded origin; it is
+neither a bound on pre-normalization shifts nor a replay of rounded logits.
+
+Replay the algebra with `python -I -B examples/probe_role_sites.py`. With
+a matching **new** wheel, `python -I -B examples/probe_role_sites.py --native
+--output /path/to/new-sites.json` measures the three actual forward paths
+and their local derivatives. An older wheel is rejected, not simulated.

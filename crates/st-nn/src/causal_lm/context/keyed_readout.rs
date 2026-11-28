@@ -4,8 +4,10 @@ mod axis_fit;
 mod expansion;
 mod role;
 pub use axis_fit::{CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions};
-pub use role::CausalLmRoleCueGradient;
-pub use role::CausalLmRoleMarginProposal;
+pub use role::{
+    CausalLmRoleCueGradient, CausalLmRoleMarginGradient, CausalLmRoleMarginProposal,
+    CausalLmRoleSite,
+};
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};
 
@@ -262,13 +264,12 @@ impl NativeCausalLmKeyedReadout {
         )
     }
 
-    fn project(&self, cue: &[f32], gain: f32) -> CausalLmResult<(Tensor, Tensor)> {
+    fn cued_row(&self, cue: &[f32], gain: f32) -> CausalLmResult<Tensor> {
         let row = self.history()?.cued_residual(self.last.data(), cue, gain)?;
-        let h = Tensor::from_vec(1, self.width(), row)?;
-        let norm = self
-            .model
-            .final_norm
-            .forward(&h, self.model.config.norm_epsilon)?;
+        Ok(Tensor::from_vec(1, self.width(), row)?)
+    }
+
+    fn head_logits(&self, norm: &Tensor) -> CausalLmResult<Tensor> {
         // A first gradient can initialize the optional backward pack. It must not
         // change this already-prepared readout's forward traversal or its forks.
         let pack = if self.use_existing_pack {
@@ -276,11 +277,20 @@ impl NativeCausalLmKeyedReadout {
         } else {
             None
         };
-        let logits = self.model.project_readout_rows(&norm, 1, pack)?;
+        let logits = self.model.project_readout_rows(norm, 1, pack)?;
         if logits.data().iter().any(|v| !v.is_finite()) {
             return Err("non-finite keyed readout logits".into());
         }
-        Ok((h, logits))
+        Ok(logits)
+    }
+
+    fn project(&self, cue: &[f32], gain: f32) -> CausalLmResult<(Tensor, Tensor)> {
+        let h = self.cued_row(cue, gain)?;
+        let norm = self
+            .model
+            .final_norm
+            .forward(&h, self.model.config.norm_epsilon)?;
+        Ok((h, self.head_logits(&norm)?))
     }
 
     /// Vocabulary logits of h_last + gain*(read(s*cue)-read(0)), after final LN.
@@ -345,13 +355,19 @@ impl NativeCausalLmKeyedReadout {
     }
 
     fn residual_pullback(&self, h: &Tensor, seed: &Tensor) -> CausalLmResult<Tensor> {
-        let norm = self.model.vocabulary_head_pullback_as(
-            seed,
-            self.model.readout_accumulator.backward_precision(),
-        )?;
+        let norm = self.head_pullback(seed)?;
+        self.norm_pullback(h, &norm)
+    }
+
+    fn head_pullback(&self, seed: &Tensor) -> CausalLmResult<Tensor> {
+        self.model
+            .vocabulary_head_pullback_as(seed, self.model.readout_accumulator.backward_precision())
+    }
+
+    fn norm_pullback(&self, h: &Tensor, norm: &Tensor) -> CausalLmResult<Tensor> {
         Ok(h.layer_norm_input_backward(
             &self.model.final_norm.gamma,
-            &norm,
+            norm,
             self.model.config.norm_epsilon,
         )?)
     }
