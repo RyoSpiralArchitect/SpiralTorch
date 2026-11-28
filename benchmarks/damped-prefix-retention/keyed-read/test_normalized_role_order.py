@@ -55,6 +55,10 @@ class TestNormalizedOrder(unittest.TestCase):
         with self.assertRaises(ValueError):
             sign([(1., 0.)])
 
+    def test_paired_control_replays_from_the_two_stored_margins(self):
+        path = Path(__file__).with_name("paired-constant-logit-control.json")
+        self.assertEqual(api["paired_control"](), json.loads(path.read_bytes()))
+
     def test_rejects_non_strict_or_unbounded_problem_size(self):
         for edges in [Counter({(1, 1): 1}), Counter({(3, 4): -1}),
                       Counter({(k, k+1): 1 for k in range(11)})]:

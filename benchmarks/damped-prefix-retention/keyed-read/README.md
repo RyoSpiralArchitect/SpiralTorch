@@ -255,3 +255,41 @@ The extended result compares all seven analytic values exactly on this
 fixture (three axis coordinates, both norms, signed change and same-length
 gain); the rounded forward change is checked separately. The original
 65-value check still runs, but its receipt alone does not pass this mode.
+
+### Can a vocabulary bias stand in for the instruction?
+
+These are **training-only algebraic controls**, not new model predictions.
+They use the same 108 saved pairs and the two neutral logits per instruction.
+At the normalized site, one fixed role vector changes the ideal logits by
+`s * u`, with `u = W*d`. Relaxing `u` to arbitrary vocabulary offsets and
+removing the radius limit gives the intervention every advantage.
+
+* **One signed role per fold:** the two anchor markers require opposite signs.
+  Among the 18 anchor-marked weak lanes in each fold, each of the three payload
+  pairs demands both orders three times each. At least 9 lanes per fold must
+  miss. Even granting all 54 non-anchor lanes a success, the ceiling is
+  **81/108 weak lanes**, not an achieved score. [Counts and opposing frame IDs](normalized-role-order-bound.json)
+* **Independent offsets for every marker:** all 36 weak-lane ordering
+  constraints per fold are compatible. In fact, the *same* token order
+  `8 > 7 > 6` satisfies all 108 weak-lane preferences without reading the
+  instruction at all. This is a property of these baseline-selected lanes,
+  not evidence for a marker-specific model. [Orders by marker](normalized-role-marker-order-bound.json)
+* **Require both instructions to win:** a marker-independent offset changes
+  their signed margins to `m_left + x` and `m_right - x`. Both can be
+  strictly positive only if `-m_left < x < m_right`. Using exact differences
+  of the saved logits, **58/108 pairs** have no such interval (22, 18, 18
+  across folds; no ties). The other 50 have an interval *per pair*, not a
+  demonstrated single shared correction. [Paired control](paired-constant-logit-control.json)
+
+Thus an unlimited step does not resolve every signed-role conflict, and a
+gain on the weak lane alone does not demonstrate retrieval. A subsequent
+learning comparison should score both instructions and include a fixed
+token-bias control. These bounds do not cover rounded inference, nonlinear
+history/residual interventions, or unseen prompts. The registered native
+site probe remains separate.
+
+Run `audit_normalized_role_order.py` in this directory with Python, first
+without flags, then with `--per-marker` or `--paired-control`. The first
+two runs count the maximum compatible strict orders by an integer subset
+recurrence; the last checks the interval without fitting offsets. None
+loads a model, updates weights, or reads the study's held-out prompts.

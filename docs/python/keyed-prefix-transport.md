@@ -479,6 +479,10 @@ a guarantee about the generated token, or a prediction for the nonlinear
 `history` and `residual` sites. Rust exposes `normalized_role_contrast`;
 WASM exposes `normalizedRoleContrastJson(delta, i, j)`.
 
+For opposite instructions, check both margins: a shift that improves the
+weaker side may only favor a fixed token. The [paired token-bias control](../../benchmarks/damped-prefix-retention/keyed-read/README.md#can-a-vocabulary-bias-stand-in-for-the-instruction)
+shows exactly when one output bias cannot make both sides win.
+
 ## How the keyed read works
 
 For each plane let `k(x)=x/sqrt(1+dot(x,x))` and let the current query
