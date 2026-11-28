@@ -195,6 +195,11 @@ With the development wheel installed, run
 It compares descent, an unchanged cue, and equal-length ascent on a public
 synthetic decoder. Its labels are fixed by the first token, not by the
 decoder's outputs. It measures token prediction, not natural-language quality.
+In the [frozen synthetic comparison](../../benchmarks/damped-prefix-retention/keyed-read/cued-next-token.json),
+descent lowered mean evaluation NLL from 2.53737 to 2.53544, but all four
+token-7 targets improved and all four token-1 targets worsened. Top-1
+remained 0/8 in all three arms. This is evidence of controllability, not
+of learning the marker rule.
 
 ## How the keyed read works
 

@@ -1,0 +1,175 @@
+{
+  "schema": "spiraltorch.keyed_next_token_readout_receipt.v1",
+  "source_commit": "333c99f5604f07f30564c102af2e5c72deb9955d",
+  "protocol": {
+    "scope": "Artificial decoder and marker labels; not evidence of natural-language quality",
+    "fixture_sha256": "1c76e3a53b92ec9d7496dbd84f2d348abe550656b5afd61822dc27d53d1e21e7",
+    "geometry_id": "sha256:0fd9b1a105bef7392f6eaffbe8d53beefa65c9f53ded6648f9df4982e3ac50d2",
+    "site": "transformer.h.1.mlp",
+    "options": {
+      "rotation": "quarter_turn",
+      "retention": 0.75,
+      "learnable_retention": false
+    },
+    "seed": 20261129,
+    "gain": 16,
+    "step_l2": 0.0625,
+    "steps_per_moving_arm": 4,
+    "model_updates": 0,
+    "data": "Balanced synthetic first-symbol labels (3 -> 7, 5 -> 1), 8 training and 8 separate evaluation prefixes. No pretrained weights.",
+    "raw_example_output_sha256": "9c21c5de921045f56c0904d4276ef9ebead8d324b7709ea8d34d48095bd01c5f",
+    "final_wheel_replay": "Byte-identical example JSON under the final local wheel; not a second independent trial."
+  },
+  "arms": {
+    "unchanged": {
+      "cue": [
+        0,
+        0,
+        0
+      ],
+      "train_nll": 2.5244143350214716,
+      "test_nll": 2.5373715089096005,
+      "test_top1": 0,
+      "test_per_prefix_nll": [
+        2.454623418632555,
+        2.544213845756271,
+        2.7017904886899333,
+        2.610348368671994,
+        2.41770344136642,
+        2.7425827126444458,
+        2.4007906020074636,
+        2.4269191935077203
+      ],
+      "test_per_prefix_target_ranks": [
+        6,
+        8,
+        9,
+        8,
+        6,
+        11,
+        6,
+        6
+      ]
+    },
+    "descent": {
+      "cue": [
+        0.2424561362322622,
+        -0.03209368356735623,
+        -0.051800961201291844
+      ],
+      "train_nll": 2.522201453969352,
+      "test_nll": 2.5354369324271673,
+      "test_top1": 0,
+      "test_per_prefix_nll": [
+        2.44350207317015,
+        2.5536517482731442,
+        2.6843216257628217,
+        2.6107775802166353,
+        2.4132118629452606,
+        2.742739234283032,
+        2.388570085587422,
+        2.4467212491788737
+      ],
+      "test_per_prefix_target_ranks": [
+        6,
+        9,
+        9,
+        8,
+        6,
+        11,
+        6,
+        6
+      ]
+    },
+    "ascent": {
+      "cue": [
+        -0.2420338191117144,
+        0.02892871081621884,
+        0.055464233340172954
+      ],
+      "train_nll": 2.5263702212675403,
+      "test_nll": 2.5390426152048,
+      "test_top1": 0,
+      "test_per_prefix_nll": [
+        2.4645166046514864,
+        2.535246572491555,
+        2.715006728344712,
+        2.609963627834696,
+        2.4220469858523894,
+        2.742418926988955,
+        2.4128238868877734,
+        2.4103175885868304
+      ],
+      "test_per_prefix_target_ranks": [
+        7,
+        8,
+        9,
+        8,
+        6,
+        11,
+        6,
+        6
+      ]
+    }
+  },
+  "descent_vs_unchanged_by_target": {
+    "1": {
+      "n": 4,
+      "better": 0,
+      "worse": 4,
+      "mean_nll_change": 0.007456422842813559
+    },
+    "7": {
+      "n": 4,
+      "better": 4,
+      "worse": 0,
+      "mean_nll_change": -0.011325575807679344
+    }
+  },
+  "clients": {
+    "python_versions": [
+      "3.9.6",
+      "3.12.6"
+    ],
+    "native_dependencies_absent": [
+      "torch",
+      "numpy"
+    ],
+    "installed_wheel_sha256": "2a08155385a369fd28e8bb742306f3e7775f010a42b3ab407ebf34e0d7420da3",
+    "wasm_artifact_sha256": "4d26c017c8e1ea3536104dfb3425a0eb670053e85f7758f706057231e8490280",
+    "python_bridge_sha256": "b900ddf2fa0a928415e17f6268ed0a286ac38b6f962d84ebcb64815a08b593f1",
+    "node": {
+      "f32_values_equal": 39,
+      "nll_f64_equal": 2
+    },
+    "chrome": {
+      "f32_values_equal": 39,
+      "nll_f64_equal": 2
+    },
+    "scope": "Two cues on one five-token prefix and one two-token suffix. Per-value comparison after f32 round trip; the two NLLs were compared as f64.",
+    "native_extension_sha256": "92535e171f8e50ea205b89bf25c071ac026229751353d40ce4d78f65327c8fec",
+    "python_stub_sha256": "83c167cbd554aca40f2a8b96628b78a91af03efa2235dd1ea4df525d3b2b7d6a",
+    "single_token_history": "In native Rust, installed Python and WASM, nonzero cue/gain returned ordinary logits and exactly zero cue gradient.",
+    "rust_library_tests": {
+      "passed": 1413,
+      "failed": 0,
+      "ignored": 1
+    },
+    "toolchain": {
+      "rust": "1.100.0",
+      "maturin": "1.11.5",
+      "wasm_bindgen": "0.2.129",
+      "node": "24.14.0",
+      "chrome": "158.0.8127.88",
+      "math_features": [
+        "portable-host-gelu",
+        "portable-host-attention-exp"
+      ]
+    }
+  },
+  "commands": [
+    "python -I -B examples/learn_keyed_next_token_cue.py",
+    "python -I -B bindings/st-py/tests/test_native_keyed_readout.py --emit-bridge python-readout.json",
+    "ST_KEYED_READOUT_BRIDGE=python-readout.json node bindings/st-wasm/tests/native_causal_lm_node.mjs /path/to/pkg/spiraltorch_wasm.js"
+  ]
+}
