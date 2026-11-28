@@ -114,6 +114,20 @@ impl KeyedTransportState {
         upstream: &[f32],
         gain: f64,
     ) -> Result<Vec<f32>> {
+        let mut result = Vec::with_capacity(self.width);
+        self.visit_scaled_cue_vjp(cue, upstream, gain, |v| result.push(v as f32))?;
+        finite(&result)?;
+        Ok(result)
+    }
+
+    /// Preserve both lanes' contributions until their shared parameter gradient is summed.
+    pub(crate) fn visit_scaled_cue_vjp(
+        &self,
+        cue: &[f32],
+        upstream: &[f32],
+        gain: f64,
+        mut emit: impl FnMut(f64),
+    ) -> Result<()> {
         self.admit_prefix_cue(cue)?;
         if !gain.is_finite() {
             return Err("non-finite keyed readout gain".into());
@@ -123,7 +137,6 @@ impl KeyedTransportState {
         }
         finite(cue)?;
         finite(upstream)?;
-        let mut result = Vec::with_capacity(self.width);
         for ((p, row), g) in self
             .planes
             .iter()
@@ -132,10 +145,11 @@ impl KeyedTransportState {
         {
             let dy = [f64::from(g[0]), f64::from(*g.get(1).unwrap_or(&0.))];
             let dx = p.frozen_cue_vjp(&Cue::from_row(row), dy);
-            result.extend(dx[..row.len()].iter().map(|&v| (gain * v) as f32));
+            for &v in &dx[..row.len()] {
+                emit(gain * v);
+            }
         }
-        finite(&result)?;
-        Ok(result)
+        Ok(())
     }
 
     fn scan(

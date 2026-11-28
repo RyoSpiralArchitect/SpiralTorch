@@ -12,8 +12,8 @@ pub use chunked::{CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan};
 mod keyed_readout;
 pub use keyed_readout::{
     CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions, CausalLmCueResponse,
-    CausalLmCueTokenGradient, CausalLmPreparedCueRoute, CausalLmTokenCueRoute,
-    NativeCausalLmKeyedReadout,
+    CausalLmCueTokenGradient, CausalLmPreparedCueRoute, CausalLmRoleCueGradient,
+    CausalLmTokenCueRoute, NativeCausalLmKeyedReadout,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -239,6 +239,76 @@ impl PyKeyedReadout {
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
     }
+
+    fn role_cue_logits(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<f32>> {
+        let (b, d) = self.role_vectors(shared, role)?;
+        let g = gain_value(gain)?;
+        py.detach(|| self.0.role_cue_logits(&b, &d, g))
+            .map_err(error)
+    }
+
+    fn role_cue_nll_gradient(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        target_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (b, d) = self.role_vectors(shared, role)?;
+        let (id, g) = (dimension(target_id)?, gain_value(gain)?);
+        let r = py
+            .detach(|| self.0.role_cue_nll_gradient(&b, &d, id, g))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(other, shared, role, first_id, second_id, gain, objective, *, reference_center=None, stiffness=None))]
+    fn paired_role_cue_gradient(
+        &self,
+        py: Python<'_>,
+        other: &Self,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        first_id: &Bound<'_, PyAny>,
+        second_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        objective: &str,
+        reference_center: Option<&Bound<'_, PyAny>>,
+        stiffness: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let obj = super::paired_gap::objective(objective, reference_center, stiffness)?;
+        let (b, d) = self.role_vectors(shared, role)?;
+        let ids = [dimension(first_id)?, dimension(second_id)?];
+        let g = gain_value(gain)?;
+        let r = py
+            .detach(|| {
+                self.0
+                    .paired_role_cue_gradient(&other.0, &b, &d, ids, g, obj)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+}
+
+impl PyKeyedReadout {
+    fn role_vectors(
+        &self,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        Ok((
+            hidden_row(shared, self.width(), "shared cue")?,
+            hidden_row(role, self.width(), "role cue")?,
+        ))
+    }
 }
 
 fn cue_response(

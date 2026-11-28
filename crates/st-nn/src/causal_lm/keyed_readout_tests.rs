@@ -278,6 +278,136 @@ fn nll(row: &[f32], target: usize) -> f64 {
 }
 
 #[test]
+fn shared_and_role_cues_differentiate_the_actual_two_prefix_objectives() {
+    use CausalLmPairedGapObjective::*;
+    let m =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let selector = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let ids = [5, 4, 6, 7, 3, 1];
+    let r = m
+        .prepare_token_routed_readout(SITE, &IDS, CAP, selector)
+        .unwrap();
+    let t = m
+        .prepare_token_routed_readout(SITE, &ids, CAP, selector)
+        .unwrap();
+    let raw = m.prepare_keyed_readout(SITE, &ids, CAP).unwrap();
+    let b = [0.25, -0.375, 0.125, 0.5];
+    let d = [-0.125, 0.625, 0.375, 0.25];
+    let zero = [0.; 4];
+    assert_eq!(
+        t.role_cue_logits(&zero, &d, 16.).unwrap(),
+        t.logits(&d, 16.).unwrap()
+    );
+    assert_eq!(
+        t.role_cue_logits(&b, &zero, 16.).unwrap(),
+        raw.logits(&b, 16.).unwrap()
+    );
+    assert!(raw.role_cue_logits(&b, &d, 16.).is_err());
+    assert!(r.role_cue_logits(&b, &d[..3], 16.).is_err());
+    assert!(r
+        .role_cue_logits(&[f32::MAX; 4], &[f32::MAX; 4], 0.)
+        .is_err());
+    let other = m
+        .prepare_token_routed_readout(
+            SITE,
+            &ids,
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 1,
+                ..selector
+            },
+        )
+        .unwrap();
+    assert!(r
+        .paired_role_cue_gradient(&other, &b, &d, [7, 3], 16., Rank)
+        .is_err());
+    assert!(r
+        .paired_role_cue_gradient(&t, &b, &d, [7, 7], 16., Rank)
+        .is_err());
+    let quiet = r
+        .paired_role_cue_gradient(&t, &b, &d, [7, 3], 0., WeakestLane)
+        .unwrap();
+    assert_eq!(
+        (
+            quiet.shared_gradient.as_slice(),
+            quiet.role_gradient.as_slice()
+        ),
+        (&zero[..], &zero[..])
+    );
+    let common = r.role_cue_nll_gradient(&b, &d, 7, 16.).unwrap();
+    assert_eq!(common.shared_gradient, common.role_gradient); // anchor s=1
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decoder::work_counts::take();
+        decoder::work_counts::take_cache_rows();
+    }
+    for obj in [
+        Binary,
+        Rank,
+        WeakestLane,
+        AnchoredRank {
+            reference_center: -0.375,
+            stiffness: 0.5,
+        },
+    ] {
+        let pred = |b: &[f32], d: &[f32]| {
+            let gaps = [&r, &t].map(|r| {
+                let z = r.role_cue_logits(b, d, 16.).unwrap();
+                f64::from(z[7]) - f64::from(z[3])
+            });
+            let [x, y] = gaps;
+            let sp = |x: f64| x.exp().ln_1p();
+            match obj {
+                Binary => (sp(-x) + sp(y)) * 0.5,
+                Rank => sp((y - x) * 0.5),
+                WeakestLane => sp((-x).max(y)),
+                AnchoredRank {
+                    reference_center,
+                    stiffness,
+                } => {
+                    sp((y - x) * 0.5) + 0.5 * stiffness * ((x + y) * 0.5 - reference_center).powi(2)
+                }
+            }
+        };
+        let g = r
+            .paired_role_cue_gradient(&t, &b, &d, [7, 3], 16., obj)
+            .unwrap();
+        assert!((pred(&b, &d) - g.score.loss).abs() < 1e-12);
+        for (role, grad) in [(false, g.shared_gradient), (true, g.role_gradient)] {
+            assert!(grad.iter().any(|x| x.abs() > 1e-6));
+            for j in 0..4 {
+                let loss = |dh| {
+                    let (mut b, mut d) = (b, d);
+                    (if role { &mut d } else { &mut b })[j] += dh;
+                    pred(&b, &d)
+                };
+                let h = 1. / 128.;
+                let observed = (loss(h) - loss(-h)) / f64::from(2. * h);
+                assert!(
+                    (f64::from(grad[j]) - observed).abs() < 8e-6 + 0.008 * observed.abs(),
+                    "{obj:?} role={role} [{j}] {} vs {observed}",
+                    grad[j]
+                );
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Four objectives, each projecting two lanes for one gradient, one baseline
+        // and both sides of eight finite differences. No decoder or cache replay.
+        assert_eq!(
+            decoder::work_counts::take(),
+            [0, 0, 4 * 2 * (1 + 1 + 2 * 8)]
+        );
+        assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
+    }
+}
+
+#[test]
 fn external_cue_reaches_the_actual_tied_and_untied_heads() {
     let mut cfg = config();
     cfg["tie_word_embeddings"] = json!(false);

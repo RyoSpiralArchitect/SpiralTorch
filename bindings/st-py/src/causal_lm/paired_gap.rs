@@ -9,6 +9,23 @@ pub(super) struct Inputs {
     pub objective: Objective,
 }
 
+pub(super) fn objective(
+    name: &str,
+    center: Option<&Bound<'_, PyAny>>,
+    weight: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Objective> {
+    let number = |v: &Bound<'_, PyAny>| {
+        reject_bool(v)?;
+        v.extract::<f64>()
+    };
+    Objective::from_fields(
+        name,
+        center.map(number).transpose()?,
+        weight.map(number).transpose()?,
+    )
+    .map_err(error)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect(
     model: &NativeCausalLm,
@@ -20,17 +37,7 @@ pub(super) fn collect(
     weight: Option<&Bound<'_, PyAny>>,
     training: bool,
 ) -> PyResult<Inputs> {
-    let objective = match (name, center, weight) {
-        ("binary", None, None) => Objective::Binary,
-        ("rank", None, None) => Objective::Rank,
-        ("weakest_lane", None, None) => Objective::WeakestLane,
-        ("anchored_rank", Some(c), Some(w)) => {
-            reject_bool(c)?;
-            reject_bool(w)?;
-            Objective::AnchoredRank { reference_center:c.extract()?, stiffness:w.extract()? }
-        }
-        _ => return Err(error("expected binary, rank or weakest_lane without an anchor, or anchored_rank with reference_center and stiffness")),
-    };
+    let objective = objective(name, center, weight)?;
     if ids.len()? != 2 {
         return Err(error("expected two competing token IDs"));
     }

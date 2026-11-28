@@ -45,6 +45,23 @@ pub struct CausalLmPairedGapReport {
 }
 
 impl CausalLmPairedGapObjective {
+    /// Common binding contract: anchor parameters only belong to anchored rank.
+    pub fn from_fields(
+        name: &str,
+        center: Option<f64>,
+        weight: Option<f64>,
+    ) -> CausalLmResult<Self> {
+        let obj = match (name, center, weight) {
+            ("binary", None, None) => Self::Binary,
+            ("rank", None, None) => Self::Rank,
+            ("weakest_lane", None, None) => Self::WeakestLane,
+            ("anchored_rank", Some(reference_center), Some(stiffness)) => Self::AnchoredRank { reference_center, stiffness },
+            _ => return Err("expected binary, rank or weakest_lane without an anchor, or anchored_rank with reference_center and stiffness".into()),
+        };
+        obj.validate()?;
+        Ok(obj)
+    }
+
     fn validate(self) -> CausalLmResult<()> {
         if let Self::AnchoredRank {
             reference_center,
@@ -62,7 +79,7 @@ impl CausalLmPairedGapObjective {
     }
 }
 
-fn validate(
+pub(super) fn validate(
     vocab: usize,
     tokens: [usize; 2],
     objective: CausalLmPairedGapObjective,
@@ -112,6 +129,15 @@ fn score(
     };
     let (rs, cs) = logits.strides()?;
     let z = [0, 1].map(|r| tokens.map(|c| logits.data()[r * rs + c * cs]));
+    selected_score(z, tokens, objective)
+}
+
+// Callers have admitted token IDs, the objective and both finite logit rows.
+pub(super) fn selected_score(
+    z: [[f32; 2]; 2],
+    tokens: [usize; 2],
+    objective: CausalLmPairedGapObjective,
+) -> CausalLmResult<CausalLmPairedGapReport> {
     let [[a, b], [c, d]] = z.map(|p| p.map(f64::from));
     let gaps = [a - b, c - d];
     // Do not subtract separately rounded gaps; their common term can dwarf the rank signal.
@@ -176,16 +202,21 @@ fn score(
     })
 }
 
+pub(super) fn training_seeds(report: &CausalLmPairedGapReport) -> CausalLmResult<[f32; 2]> {
+    let seed = report.row_derivatives.map(|x| x as f32);
+    if !(report.loss as f32).is_finite() || !seed.iter().all(|v| v.is_finite()) {
+        return Err("paired token loss or seed exceeds the finite f32 training domain".into());
+    }
+    Ok(seed)
+}
+
 pub(super) fn gradient(
     logits: &Tensor,
     tokens: [usize; 2],
     objective: CausalLmPairedGapObjective,
 ) -> CausalLmResult<(CausalLmPairedGapReport, Tensor)> {
     let report = score(logits, tokens, objective)?;
-    let seed = report.row_derivatives.map(|x| x as f32);
-    if !(report.loss as f32).is_finite() || !seed.iter().all(|v| v.is_finite()) {
-        return Err("paired token loss or seed exceeds the finite f32 training domain".into());
-    }
+    let seed = training_seeds(&report)?;
     let cols = logits.shape().1;
     let mut values = vec![0.; logits.len()];
     for (row, w) in values.chunks_exact_mut(cols).zip(seed) {

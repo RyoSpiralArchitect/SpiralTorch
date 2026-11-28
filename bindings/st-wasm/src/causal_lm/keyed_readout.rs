@@ -23,6 +23,25 @@ fn cue_response(radius: &JsValue) -> Result<CausalLmCueResponse, JsValue> {
         .ok_or_else(|| js_error("polarity radius must be a number"))
 }
 
+fn role_vectors(
+    b: &Float32Array,
+    d: &Float32Array,
+    width: usize,
+) -> Result<(Vec<f32>, Vec<f32>), JsValue> {
+    // Both may view the module's linear memory; snapshot both before allocating inside it.
+    let (b, d) = (cue_snapshot(b, width)?, cue_snapshot(d, width)?);
+    Ok((b.to_vec(), d.to_vec()))
+}
+
+fn optional_number(v: &JsValue) -> Result<Option<f64>, JsValue> {
+    if v.is_null() || v.is_undefined() {
+        return Ok(None);
+    }
+    v.as_f64()
+        .map(Some)
+        .ok_or_else(|| js_error("anchor parameter must be a number"))
+}
+
 #[wasm_bindgen]
 impl NativeCausalLm {
     #[wasm_bindgen(js_name=fitTokenCueAxisJson)]
@@ -209,5 +228,72 @@ impl NativeCausalLmKeyedReadout {
             .token_nll_gradient_with_response(&q, id, g, response)
             .map_err(js_error)?;
         serde_json::to_string(&report).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=roleCueLogits)]
+    pub fn role_cue_logits(
+        &self,
+        shared: &Float32Array,
+        role: &Float32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+    ) -> Result<Vec<f32>, JsValue> {
+        let (b, d) = role_vectors(shared, role, self.width())?;
+        self.0
+            .role_cue_logits(&b, &d, gain_value(gain)?)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=roleCueNllGradientJson)]
+    pub fn role_cue_nll_gradient_json(
+        &self,
+        shared: &Float32Array,
+        role: &Float32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] target_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+    ) -> Result<String, JsValue> {
+        let (b, d) = role_vectors(shared, role, self.width())?;
+        let r = self
+            .0
+            .role_cue_nll_gradient(
+                &b,
+                &d,
+                js_u32(target_id, "target ID")? as usize,
+                gain_value(gain)?,
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&r).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=pairedRoleCueGradientJson)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn paired_role_cue_gradient_json(
+        &self,
+        other: &NativeCausalLmKeyedReadout,
+        shared: &Float32Array,
+        role: &Float32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] first_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] second_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+        objective: &JsString,
+        #[wasm_bindgen(unchecked_optional_param_type = "number | null")] reference_center: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number | null")] stiffness: &JsValue,
+    ) -> Result<String, JsValue> {
+        let (b, d) = role_vectors(shared, role, self.width())?;
+        let name = bounded_json_string_from_js(objective, 32, "paired objective")?;
+        let obj = st_nn::causal_lm::CausalLmPairedGapObjective::from_fields(
+            &name,
+            optional_number(reference_center)?,
+            optional_number(stiffness)?,
+        )
+        .map_err(js_error)?;
+        let ids = [
+            js_u32(first_id, "first ID")? as usize,
+            js_u32(second_id, "second ID")? as usize,
+        ];
+        let r = self
+            .0
+            .paired_role_cue_gradient(&other.0, &b, &d, ids, gain_value(gain)?, obj)
+            .map_err(js_error)?;
+        serde_json::to_string(&r).map_err(js_error)
     }
 }

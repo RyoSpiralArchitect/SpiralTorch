@@ -1,7 +1,9 @@
 use super::*;
 use std::borrow::Cow;
 mod axis_fit;
+mod role;
 pub use axis_fit::{CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions};
+pub use role::CausalLmRoleCueGradient;
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};
 
@@ -330,15 +332,7 @@ impl NativeCausalLmKeyedReadout {
                 Default::default(),
                 &Tensor::from_vec(1, 1, vec![1.])?,
             )?;
-            let norm = self.model.vocabulary_head_pullback_as(
-                &seed,
-                self.model.readout_accumulator.backward_precision(),
-            )?;
-            let residual = h.layer_norm_input_backward(
-                &self.model.final_norm.gamma,
-                &norm,
-                self.model.config.norm_epsilon,
-            )?;
+            let residual = self.residual_pullback(&h, &seed)?;
             self.history()?
                 .scaled_cue_vjp(&cue, residual.data(), pullback_scale)?
         };
@@ -346,5 +340,17 @@ impl NativeCausalLmKeyedReadout {
             score,
             cue_gradient,
         })
+    }
+
+    fn residual_pullback(&self, h: &Tensor, seed: &Tensor) -> CausalLmResult<Tensor> {
+        let norm = self.model.vocabulary_head_pullback_as(
+            seed,
+            self.model.readout_accumulator.backward_precision(),
+        )?;
+        Ok(h.layer_norm_input_backward(
+            &self.model.final_norm.gamma,
+            &norm,
+            self.model.config.norm_epsilon,
+        )?)
     }
 }
