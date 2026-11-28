@@ -6,6 +6,10 @@ export function roleCue(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedRea
     return [a.roleCueLogits(b,d,16), c.roleCueNllGradientJson(b,d,4,16), a.pairedRoleCueGradientJson(c,b,d,7,4,16,'anchored_rank',0,1)];
 }
 
+export function marginProposal(a: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): string {
+    return a.proposeRoleCueMarginJson(b,d,7,4,16,0.015625,0.25);
+}
+
 export function fitCueAxis(m: NativeCausalLm, path: string, flat: Uint32Array, lengths: Uint32Array, targets: Uint32Array): string {
     return m.fitTokenCueAxisJson(path, flat, lengths, targets, 0, 16, 256);
 }

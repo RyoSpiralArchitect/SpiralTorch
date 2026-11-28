@@ -5,6 +5,89 @@ const IDS: [usize; 6] = [2, 4, 6, 7, 3, 1];
 const CAP: usize = 1024;
 
 #[test]
+fn bounded_role_margin_differentiates_one_raw_gap_and_rescores_without_redecoding() {
+    let m =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let p = m
+        .prepare_token_routed_readout(
+            SITE,
+            &IDS,
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+        )
+        .unwrap();
+    let b = [0.25, -0.375, 0.125, 0.5];
+    let d = [-0.125, 0.625, 0.375, 0.25];
+    let ids = [7, 3];
+    let row = |d: &[f32]| {
+        let z = p.role_cue_logits(&b, d, 16.).unwrap();
+        ids.map(|i| z[i])
+    };
+    let gap = |d: &[f32]| {
+        let [a, b] = row(d).map(f64::from);
+        a - b
+    };
+    let base = gap(&d);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decoder::work_counts::take();
+        decoder::work_counts::take_cache_rows();
+    }
+    let proposal = p
+        .propose_role_cue_margin(&b, &d, ids, 16., base + 1., 1. / 64.)
+        .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(decoder::work_counts::take(), [0, 0, 2]);
+        assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
+    }
+    assert_eq!(proposal.before_logits, row(&d));
+    assert_eq!(proposal.after_logits, row(&proposal.candidate_role));
+    assert!(proposal.distance > 0. && proposal.distance <= 1. / 64.);
+    assert!(proposal.measured_gain > 0. && proposal.linear_gain > 0.);
+    assert!(proposal.linear_gain <= proposal.linear_budget_gain * (1. + 1e-12));
+    for (j, &g) in proposal.role_gradient.iter().enumerate() {
+        let (mut a, mut c) = (d, d);
+        let h = 1. / 128.;
+        a[j] += h;
+        c[j] -= h;
+        let diff = (gap(&a) - gap(&c)) / f64::from(2. * h);
+        assert!(
+            (g - diff).abs() < 8e-6 + 0.004 * diff.abs(),
+            "{j}: {g} vs {diff}"
+        );
+    }
+    for (goal, radius, gain) in [(base - 1., 1., 16.), (base + 1., 0., 16.), (100., 1., 0.)] {
+        let x = p
+            .propose_role_cue_margin(&b, &d, ids, gain, goal, radius)
+            .unwrap();
+        assert_eq!(x.candidate_role, d);
+        assert_eq!(x.measured_gain, 0.);
+        assert_eq!(x.before_logits, x.after_logits);
+    }
+    for (tokens, r, goal) in [
+        ([7, 7], 1., 0.),
+        ([7, 999], 1., 0.),
+        (ids, -1., 0.),
+        (ids, f64::NAN, 0.),
+        (ids, 1., f64::INFINITY),
+    ] {
+        assert!(p
+            .propose_role_cue_margin(&b, &d, tokens, 16., goal, r)
+            .is_err());
+    }
+    assert!(m
+        .prepare_keyed_readout(SITE, &IDS, CAP)
+        .unwrap()
+        .propose_role_cue_margin(&b, &d, ids, 16., 0., 1.)
+        .is_err());
+}
+
+#[test]
 fn training_axis_matches_individually_routed_gradients_with_one_readout_per_example() {
     let model = attach(load(), SITE);
     let rows: &[&[usize]] = &[

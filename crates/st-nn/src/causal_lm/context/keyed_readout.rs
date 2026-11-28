@@ -1,9 +1,11 @@
 use super::*;
 use std::borrow::Cow;
 mod axis_fit;
+mod expansion;
 mod role;
 pub use axis_fit::{CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions};
 pub use role::CausalLmRoleCueGradient;
+pub use role::CausalLmRoleMarginProposal;
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};
 

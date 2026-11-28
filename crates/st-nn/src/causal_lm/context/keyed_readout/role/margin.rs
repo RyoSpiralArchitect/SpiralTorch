@@ -1,0 +1,216 @@
+use super::super::expansion::Partials;
+use super::*;
+use crate::causal_lm::sum::Sum;
+
+/// One label-informed trial on a frozen readout. The candidate is not an optimizer commit.
+#[derive(Debug, Serialize)]
+pub struct CausalLmRoleMarginProposal {
+    pub schema: &'static str,
+    pub tokens: [usize; 2],
+    pub target_margin: f64,
+    pub max_distance: f64,
+    pub before_logits: [f32; 2],
+    pub after_logits: [f32; 2],
+    pub before_margin: f64,
+    pub after_margin: f64,
+    pub role_gradient: Vec<f64>,
+    pub gradient_l2: f64,
+    /// Cauchy-Schwarz bound for the local linearization, not the nonlinear head.
+    pub linear_budget_gain: f64,
+    pub linear_gain: f64,
+    pub measured_gain: f64,
+    pub distance: f64,
+    pub candidate_role: Vec<f32>,
+    pub meets_target: bool,
+}
+
+fn sum(xs: impl Iterator<Item = f64>) -> f64 {
+    let mut acc = Sum::default();
+    for x in xs {
+        acc.add(x);
+    }
+    acc.value()
+}
+
+fn norm(xs: impl Iterator<Item = f64> + Clone) -> f64 {
+    let top = xs.clone().map(f64::abs).fold(0., f64::max);
+    if top == 0. {
+        return 0.;
+    }
+    top * sum(xs.map(|x| (x / top).powi(2))).sqrt()
+}
+
+// Compare the *stored* f32 displacement, not its rounded f64 norm. For instance,
+// [1, 2^-60] lies outside the unit ball even though hypot rounds to exactly 1.
+fn inside(origin: &[f32], candidate: &[f32], radius: f64) -> bool {
+    if radius < f64::from(f32::from_bits(1)) {
+        return origin == candidate;
+    }
+    let square = radius * radius;
+    let mut excess = Partials::default();
+    excess.add(-square);
+    excess.add(-radius.mul_add(radius, -square));
+    for (&a, &b) in origin.iter().zip(candidate) {
+        if a != b {
+            let (a, b) = (f64::from(a), f64::from(b));
+            for x in [a * a, -2. * a * b, b * b] {
+                excess.add(x);
+            }
+        }
+    }
+    excess.leading() <= 0.
+}
+
+fn rounded_step(origin: &[f32], gradient: &[f64], slope: f64, step: f64, radius: f64) -> Vec<f32> {
+    let mut v = origin.to_vec();
+    if slope == 0. || step == 0. {
+        return v;
+    }
+    let write = |v: &mut [f32], length: f64| {
+        for ((dest, &x), &g) in v.iter_mut().zip(origin).zip(gradient) {
+            let cap = f64::from(f32::MAX);
+            *dest = (g / slope).mul_add(length, f64::from(x)).clamp(-cap, cap) as f32;
+        }
+    };
+    write(&mut v, step);
+    if !inside(origin, &v, radius) {
+        // Each rounded coordinate moves monotonically away from its origin along
+        // this ray. Binary-search positive f64 bit patterns; no model re-evaluation.
+        let (mut lo, mut hi) = (0u64, step.to_bits());
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            write(&mut v, f64::from_bits(mid));
+            if inside(origin, &v, radius) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        write(&mut v, f64::from_bits(lo));
+    }
+    v
+}
+
+fn exact_sum<const N: usize>(xs: [f64; N]) -> f64 {
+    let mut s = Partials::default();
+    for x in xs {
+        s.add(x);
+    }
+    s.total()
+}
+
+impl NativeCausalLmKeyedReadout {
+    /// Propose the minimum linearized role-only displacement needed for a logit margin,
+    /// capped by an L2 radius. Score the quantized candidate with the actual nonlinear readout.
+    /// Neither the model, prefix, shared vector nor caller-owned role vector changes.
+    pub fn propose_role_cue_margin(
+        &self,
+        shared: &[f32],
+        role: &[f32],
+        tokens: [usize; 2],
+        gain: f32,
+        target_margin: f64,
+        max_distance: f64,
+    ) -> CausalLmResult<CausalLmRoleMarginProposal> {
+        if !target_margin.is_finite() || !(0.0..=f64::from(f32::MAX)).contains(&max_distance) {
+            return Err(
+                "role margin requires a finite target and a nonnegative radius within f32 range"
+                    .into(),
+            );
+        }
+        paired_token_gap::validate(
+            self.model.config.vocabulary,
+            tokens,
+            CausalLmPairedGapObjective::Rank,
+        )?;
+        let s = f64::from(self.role_route()?.scale);
+        let q = self.role_query(shared, role)?;
+        let (h, z) = self.project(&q, gain)?;
+        let before = tokens.map(|i| z.data()[i]);
+        let mut grad = if s == 0. {
+            vec![0.; self.width()]
+        } else {
+            self.gap_pullback(&q, &h, gain, tokens, 1.)?
+        };
+        for g in &mut grad {
+            *g *= s;
+        }
+        if !grad.iter().all(|v| v.is_finite()) {
+            return Err("nonfinite role margin derivative".into());
+        }
+        let slope = norm(grad.iter().copied());
+        let bound = max_distance * slope;
+        if !bound.is_finite() {
+            return Err("nonfinite role margin linear budget".into());
+        }
+        let [a, b] = before.map(f64::from);
+        let deficit = exact_sum([target_margin, -a, b]);
+        let step = if slope == 0. || deficit <= 0. {
+            0.
+        } else {
+            (deficit / slope).min(max_distance)
+        };
+        let candidate = rounded_step(role, &grad, slope, step, max_distance);
+        let after = if candidate == role {
+            before
+        } else {
+            let (_, z) = self.project(&self.role_query(shared, &candidate)?, gain)?;
+            tokens.map(|i| z.data()[i])
+        };
+        let [c, d] = after.map(f64::from);
+        let deltas = candidate
+            .iter()
+            .zip(role)
+            .map(|(&y, &x)| f64::from(y) - f64::from(x));
+        let distance = norm(deltas.clone());
+        let linear_gain = sum(deltas.zip(&grad).map(|(dx, g)| dx * g));
+        if !linear_gain.is_finite() {
+            return Err("nonfinite predicted role margin gain".into());
+        }
+        Ok(CausalLmRoleMarginProposal {
+            schema: "spiraltorch.role_cue_margin_proposal.v1",
+            tokens,
+            target_margin,
+            max_distance,
+            before_logits: before,
+            after_logits: after,
+            before_margin: a - b,
+            after_margin: c - d,
+            role_gradient: grad,
+            gradient_l2: slope,
+            linear_budget_gain: bound,
+            linear_gain,
+            measured_gain: exact_sum([c, -d, -a, b]),
+            distance,
+            candidate_role: candidate,
+            meets_target: exact_sum([c, -d, -target_margin]) >= 0.,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finite_radius_applies_to_stored_parameters_even_below_a_binary64_ulp() {
+        let tiny = 2f32.powi(-60);
+        assert!(!inside(&[0., 0.], &[1., tiny], 1.));
+        assert!(!inside(&[-tiny], &[1.], 1.));
+        assert!(inside(&[tiny], &[1.], 1.));
+        assert!(inside(&[0.], &[1.], 1.));
+        let g = [1., f64::from(tiny)];
+        let v = rounded_step(&[0., 0.], &g, norm(g.into_iter()), 1., 1.);
+        assert!(v[0] < 1. && v[1] > 0. && inside(&[0., 0.], &v, 1.));
+        // Nearest f32 would overshoot the cap; at large origins no admissible move exists.
+        let x = 2f32.powi(24);
+        assert_eq!(rounded_step(&[x], &[1.], 1., 1.5, 1.5), [x]);
+        assert_eq!(rounded_step(&[x], &[1.], 1., 2., 2.), [x + 2.]);
+        assert_eq!(rounded_step(&[f32::MAX], &[1.], 1., 1., 1.), [f32::MAX]);
+        assert!(!inside(
+            &[0.],
+            &[f32::from_bits(1)],
+            f64::from(f32::from_bits(1)) * 0.5
+        ));
+    }
+}

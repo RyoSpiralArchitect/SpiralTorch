@@ -13,7 +13,7 @@ mod keyed_readout;
 pub use keyed_readout::{
     CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions, CausalLmCueResponse,
     CausalLmCueTokenGradient, CausalLmPreparedCueRoute, CausalLmRoleCueGradient,
-    CausalLmTokenCueRoute, NativeCausalLmKeyedReadout,
+    CausalLmRoleMarginProposal, CausalLmTokenCueRoute, NativeCausalLmKeyedReadout,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

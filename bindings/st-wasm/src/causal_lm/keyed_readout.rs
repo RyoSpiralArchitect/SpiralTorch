@@ -296,4 +296,34 @@ impl NativeCausalLmKeyedReadout {
             .map_err(js_error)?;
         serde_json::to_string(&r).map_err(js_error)
     }
+
+    #[wasm_bindgen(js_name=proposeRoleCueMarginJson)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_role_cue_margin_json(
+        &self,
+        shared: &Float32Array,
+        role: &Float32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] preferred_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] alternative_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] target_margin: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+    ) -> Result<String, JsValue> {
+        let (b, d) = role_vectors(shared, role, self.width())?;
+        let ids = [
+            js_u32(preferred_id, "preferred ID")? as usize,
+            js_u32(alternative_id, "alternative ID")? as usize,
+        ];
+        let target = target_margin
+            .as_f64()
+            .ok_or_else(|| js_error("target margin must be a number"))?;
+        let radius = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("maximum distance must be a number"))?;
+        let proposal = self
+            .0
+            .propose_role_cue_margin(&b, &d, ids, gain_value(gain)?, target, radius)
+            .map_err(js_error)?;
+        serde_json::to_string(&proposal).map_err(js_error)
+    }
 }

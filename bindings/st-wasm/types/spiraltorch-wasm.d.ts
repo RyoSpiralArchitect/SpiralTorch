@@ -78,6 +78,7 @@ declare module "spiraltorch-wasm" {
         logits(cue: Float32Array, gain: number, polarityRadius?: number | null): Float32Array;
         tokenNllGradientJson(cue: Float32Array, targetId: number, gain: number, polarityRadius?: number | null): string;
         roleCueLogits(shared: Float32Array, role: Float32Array, gain: number): Float32Array;
+        proposeRoleCueMarginJson(shared: Float32Array, role: Float32Array, preferredId: number, alternativeId: number, gain: number, targetMargin: number, maxDistance: number): string;
         roleCueNllGradientJson(shared: Float32Array, role: Float32Array, targetId: number, gain: number): string;
         pairedRoleCueGradientJson(other: NativeCausalLmKeyedReadout, shared: Float32Array, role: Float32Array, firstId: number, secondId: number, gain: number, objective: string, referenceCenter?: number | null, stiffness?: number | null): string;
         withSuffix(suffix: Uint32Array): NativeCausalLmKeyedReadout;

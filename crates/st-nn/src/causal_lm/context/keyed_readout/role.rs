@@ -1,6 +1,8 @@
 //! A shared cue plus a route-conditioned displacement, both in the history's input space.
 use super::*;
 use crate::causal_lm::paired_token_gap;
+mod margin;
+pub use margin::CausalLmRoleMarginProposal;
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmRoleCueGradient<S> {
@@ -100,6 +102,24 @@ impl NativeCausalLmKeyedReadout {
         CausalLmRoleCueGradient::collect(score, g.into_iter().map(|x| (x, s * x)))
     }
 
+    fn gap_pullback(
+        &self,
+        q: &[f32],
+        h: &Tensor,
+        gain: f32,
+        tokens: [usize; 2],
+        seed: f32,
+    ) -> CausalLmResult<Vec<f64>> {
+        if seed == 0. || gain == 0. {
+            return Ok(vec![0.; self.width()]);
+        }
+        let v = self.model.config.vocabulary;
+        let mut row = vec![0.; v];
+        row[tokens[0]] = seed;
+        row[tokens[1]] = -seed;
+        self.role_lane_vjp(q, h, gain, &Tensor::from_vec(1, v, row)?)
+    }
+
     /// Train one shared and one role vector against opposite token choices without decoding again.
     /// Callers supply the matched prefixes; the readouts verify their snapshot, site and input axis,
     /// not that the text differs only by instruction. Each lane keeps its own KV/history.
@@ -139,17 +159,8 @@ impl NativeCausalLmKeyedReadout {
         let (q2, h2, z2) = lane(other)?;
         let score = paired_token_gap::selected_score([z, z2], tokens, objective)?;
         let [u, w] = paired_token_gap::training_seeds(&score)?;
-        let pull = |r: &Self, q: &[f32], h: &Tensor, seed: f32| -> CausalLmResult<Vec<f64>> {
-            if seed == 0. || gain == 0. {
-                return Ok(vec![0.; r.width()]);
-            }
-            let mut row = vec![0.; v];
-            row[tokens[0]] = seed;
-            row[tokens[1]] = -seed;
-            r.role_lane_vjp(q, h, gain, &Tensor::from_vec(1, v, row)?)
-        };
-        let g = pull(self, &q, &h, u)?;
-        let g2 = pull(other, &q2, &h2, w)?;
+        let g = self.gap_pullback(&q, &h, gain, tokens, u)?;
+        let g2 = other.gap_pullback(&q2, &h2, gain, tokens, w)?;
         CausalLmRoleCueGradient::collect(
             score,
             g.into_iter()

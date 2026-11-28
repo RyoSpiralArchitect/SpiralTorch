@@ -270,6 +270,34 @@ impl PyKeyedReadout {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(shared, role, preferred_id, alternative_id, gain, *, target_margin, max_distance))]
+    fn propose_role_cue_margin(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        preferred_id: &Bound<'_, PyAny>,
+        alternative_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        target_margin: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let ids = [dimension(preferred_id)?, dimension(alternative_id)?];
+        let g = gain_value(gain)?;
+        reject_bool(target_margin)?;
+        reject_bool(max_distance)?;
+        let (target, cap) = (
+            target_margin.extract::<f64>()?,
+            max_distance.extract::<f64>()?,
+        );
+        let (b, d) = self.role_vectors(shared, role)?;
+        let report = py
+            .detach(|| self.0.propose_role_cue_margin(&b, &d, ids, g, target, cap))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(other, shared, role, first_id, second_id, gain, objective, *, reference_center=None, stiffness=None))]
     fn paired_role_cue_gradient(
         &self,
