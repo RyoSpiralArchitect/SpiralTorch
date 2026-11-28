@@ -9,6 +9,29 @@
  * camelCase when explicitly configured with `js_name`).
  */
 declare module "spiraltorch-wasm" {
+    export type PairedGapKind = "binary" | "rank" | "weakest_lane" | "anchored_rank";
+    /** Contents of pairedRoleCueGradientJson after parsing, not a second scorer. */
+    export interface PairedRoleCueGradient {
+        shared_gradient: number[];
+        role_gradient: number[];
+        score: {
+            schema: "spiraltorch.paired_token_gap.v1";
+            objective: {kind: Exclude<PairedGapKind, "anchored_rank">} |
+                {kind: "anchored_rank"; reference_center: number; stiffness: number};
+            tokens: [number, number];
+            logits: [[number, number], [number, number]];
+            gaps: [number, number];
+            row_derivatives: [number, number];
+            half_difference: number;
+            center: number;
+            center_drift: number | null;
+            center_penalty: number;
+            binary_loss: number;
+            rank_loss: number;
+            loss: number;
+            weakest_lane?: {signed_margin: number; active: [boolean, boolean]};
+        };
+    }
     /** Full-vocabulary target rank, best rival, raw margin and NLL; no model execution. */
     export function scoreTokenLogitsJsonF32(logits: Float32Array, target_id: number): string;
     /** Native greedy ID, using the configured Z-Space policy when present. No GPU required. */
@@ -83,7 +106,7 @@ declare module "spiraltorch-wasm" {
         normalizedRoleContrastJson(displacement: Float32Array, preferredId: number, alternativeId: number): string;
         proposeRoleCueMarginJson(shared: Float32Array, role: Float32Array, preferredId: number, alternativeId: number, gain: number, targetMargin: number, maxDistance: number): string;
         roleCueNllGradientJson(shared: Float32Array, role: Float32Array, targetId: number, gain: number): string;
-        pairedRoleCueGradientJson(other: NativeCausalLmKeyedReadout, shared: Float32Array, role: Float32Array, firstId: number, secondId: number, gain: number, objective: string, referenceCenter?: number | null, stiffness?: number | null): string;
+        pairedRoleCueGradientJson(other: NativeCausalLmKeyedReadout, shared: Float32Array, role: Float32Array, firstId: number, secondId: number, gain: number, objective: PairedGapKind, referenceCenter?: number | null, stiffness?: number | null): string;
         withSuffix(suffix: Uint32Array): NativeCausalLmKeyedReadout;
         free(): void;
     }

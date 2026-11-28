@@ -1,6 +1,12 @@
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
+import type {PairedRoleCueGradient} from 'spiraltorch-wasm';
+
+export function pairedRoleScore(report: PairedRoleCueGradient): [number, boolean] {
+    const {half_difference, gaps} = report.score;
+    return [half_difference, gaps[0] > 0 && gaps[1] < 0];
+}
 
 export function roleCue(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): [Float32Array,string,string] {
     return [a.roleCueLogits(b,d,16), c.roleCueNllGradientJson(b,d,4,16), a.pairedRoleCueGradientJson(c,b,d,7,4,16,'anchored_rank',0,1)];

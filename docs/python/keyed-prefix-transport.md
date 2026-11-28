@@ -482,11 +482,43 @@ WASM exposes `normalizedRoleContrastJson(delta, i, j)`.
 For opposite instructions, check both margins: a shift that improves the
 weaker side may only favor a fixed token. The [paired token-bias control](../../benchmarks/damped-prefix-retention/keyed-read/README.md#can-a-vocabulary-bias-stand-in-for-the-instruction)
 shows exactly when one output bias cannot make both sides win.
-For a pair that swaps the preferred token, measure
-`(left_gold_minus_foil + right_gold_minus_foil) / 2` before and after the
-intervention as well as counting actual wins on both sides. The learned
+For a pair that swaps the preferred token, use the native score's
+`half_difference` before and after the intervention as well as counting
+actual wins on both sides. The learned
 history cue [improved the initially weak side on 57 recorded training pairs](../../benchmarks/damped-prefix-retention/keyed-read/README.md#did-the-history-cue-change-the-instruction-contrast),
 but on 13 of those the signed contrast moved *away* from the intended ordering.
+
+### Use a WASM role gradient in Python
+
+The native Python result from `left.paired_role_cue_gradient(...)` is a
+typed dictionary. A browser can send the JSON string from
+`left.pairedRoleCueGradientJson(...)` unchanged. Read it without loading a
+decoder or installing torch or NumPy on the receiving side:
+
+```python
+from spiraltorch import decode_paired_role_gradient
+
+step = decode_paired_role_gradient(wasm_json, expected_tokens=(7, 4), expected_width=3)
+score = step["score"]
+# Both rows use token order (7, 4). The second instruction prefers 4.
+both_correct = score["gaps"][0] > 0 and score["gaps"][1] < 0
+instruction_contrast = score["half_difference"]
+role_gradient = step["role_gradient"]  # d(loss)/d(external role), not an update
+```
+
+WASM can print an f32 as a shorter decimal than the native Python result.
+The reader restores only the f32 logits and cue gradients to binary32;
+Rust's f64 losses, rank, and derivative seeds are not narrowed or recomputed.
+Pin the expected hidden width and ordered tokens yourself. Those checks do
+not identify the model, geometry, prefix, gain or parameter state: match
+those separately before reusing a gradient for learning. This is not a
+checkpoint and decoding it neither runs the model nor applies an update.
+Forward the original JSON: if an intermediary discards precision or the
+sign of zero, a reader cannot recover it. On the saved synthetic
+three-channel Python and browser example, all 40 f32 entries (four
+objectives, ten values each) matched the native Python values bit for bit
+after decoding; the f64 fields already agreed. This checks the handoff,
+not training quality or a fresh native build.
 
 ## How the keyed read works
 

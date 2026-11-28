@@ -9554,6 +9554,11 @@ def __getattr__(name: str) -> _Any:
 
     if name.startswith("_"):
         raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+    if name == "decode_paired_role_gradient":
+        from .paired_gap import decode_paired_role_gradient
+
+        globals()[name] = decode_paired_role_gradient
+        return decode_paired_role_gradient
     if name in {"EllipticWarpFunction", "elliptic_warp_autograd",
                 "elliptic_warp_features", "elliptic_warp_partial"}:
         # Optional PyTorch autograd must not load on the native learning path.
@@ -9634,6 +9639,7 @@ def __dir__() -> list[str]:
 
 
 _EXPORTED: set[str] = set()
+_EXPORTED.add("decode_paired_role_gradient")
 _EXPORTED.update(n for n in _EXTRAS if n in globals())
 _EXPORTED.update(n for n in _CORE_EXPORTS if n in globals())
 _EXPORTED.update(n for n in _COMPAT_ALIAS if n in globals())
