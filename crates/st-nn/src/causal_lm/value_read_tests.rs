@@ -27,6 +27,38 @@ fn placed(base: &NativeCausalLm, r: R, g: f32) -> NativeCausalLm {
 const ROUTES: [R; 3] = [R::Attention, R::Uniform, R::Fixed { position: 2 }];
 
 #[test]
+fn value_routes_retain_small_terms_when_large_values_cancel() {
+    let model = placed(&load(), R::Uniform, 1.);
+    let h = 2f32.powi(60);
+    let (w, heads) = (model.config.width, model.config.heads);
+    let mut values = Vec::new();
+    for _ in 0..heads {
+        for value in [h, 1., -h] {
+            values.extend(std::iter::repeat_n(value, w / heads));
+        }
+    }
+    let last = model
+        .mlp_value_source(
+            "transformer.h.1.mlp",
+            &Tensor::from_vec(1, w, vec![0.; w]).unwrap(),
+            &values,
+            [1, 1],
+            3,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.data(), vec![1f32 / 3.; w]);
+    for (route, delta) in [
+        (R::Uniform, [-h, 2., 3. * h]),
+        (R::Fixed { position: 0 }, [-h, 1., h]),
+    ] {
+        let mut dv = [0.; 3];
+        value_read::add_control_vjp(route, &delta, &mut dv, 3, 1).unwrap();
+        assert_eq!(dv[0], 1.);
+    }
+}
+
+#[test]
 fn value_read_gate_uses_causal_per_head_values_and_no_extra_kv_words() {
     let base = load()
         .with_key_lag(CausalLmKeyLag { layer: 1, lag: 1 })
