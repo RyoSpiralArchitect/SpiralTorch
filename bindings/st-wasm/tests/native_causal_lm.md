@@ -161,8 +161,11 @@ tap product (both output and order derivative), or scalar scanned by a
 uniform value read is one unit. Compact
 incremental transport and row-local geometry do not replay a prefix.
 Planning takes a token count, not token IDs, so it cannot validate their
-values. The pair count includes masked pairs; both counters are conservative
-admission bounds shared by the two routes, not timings or peak-memory limits.
+values. The pair count includes masked pairs. When a chunk extends the cache,
+its new buffers copy the previous keys and values. Both routes count these
+elements in `kv_prefix_copy_values` and refuse schedules above 33,554,432
+(128 MiB of cumulative f32 copies). A one-chunk schedule copies no prefix.
+These are admission bounds, not timings or peak-memory limits.
 The existing small-model archive limit and ordinary `prefill` are unchanged.
 
 The `chunked_prefill` report exercises both schedules on the same binary

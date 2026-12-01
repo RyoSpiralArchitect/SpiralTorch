@@ -19,6 +19,7 @@ const CACHE_VALUES: usize = 1 << 20;
 const MAX_CHUNK_STEPS: usize = 64;
 const TOTAL_CHUNK_ATTENTION_PAIRS: usize = 1 << 23;
 const TOTAL_CHUNK_GEOMETRY_WORK: usize = 1 << 23;
+const CHUNK_KV_PREFIX_COPY_VALUES: usize = 1 << 25;
 
 #[wasm_bindgen(inline_js = r#"
 const proto = Object.getPrototypeOf(Uint8Array.prototype);
@@ -87,6 +88,7 @@ fn chunked_limits(value: &JsValue) -> Result<CausalLmChunkedPrefillLimits, JsVal
         max_chunk_steps: steps,
         max_total_attention_pairs: TOTAL_CHUNK_ATTENTION_PAIRS,
         max_total_geometry_work: TOTAL_CHUNK_GEOMETRY_WORK,
+        max_kv_prefix_copy_values: CHUNK_KV_PREFIX_COPY_VALUES,
     })
 }
 
@@ -376,6 +378,7 @@ impl NativeCausalLm {
             "chunks": plan.chunks,
             "attention_pairs": plan.attention_pairs,
             "geometry_prefix_work": plan.geometry_prefix_work,
+            "kv_prefix_copy_values": plan.kv_prefix_copy_values,
         })
         .to_string())
     }
