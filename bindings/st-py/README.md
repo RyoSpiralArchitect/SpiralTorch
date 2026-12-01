@@ -105,7 +105,7 @@ as a whole, without copying the full vocabulary. See the
 In a development build, compare two gradients at the same weights with
 `model.geometry_unit_pair_alignment(left, right)`, or apply just their
 uncancelled motion with `model.step_geometry_unit_pair(left, right, member_l2)`.
-The [paired-gradient example](../../benchmarks/damped-prefix-retention/objective/cue-directions/README.md)
+The [paired-gradient example](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/benchmarks/damped-prefix-retention/objective/cue-directions/README.md)
 shows both calls and what their measurements mean.
 For a fixed choice such as two verb forms, the development API can update
 geometry while protecting their combined probability. See [declared-set training](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/examples/declared_set_geometry.md).
