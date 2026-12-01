@@ -307,6 +307,40 @@ fn training_axis_matches_individually_routed_gradients_with_one_readout_per_exam
 }
 
 #[test]
+fn cue_axis_admits_the_exact_bank_budget_across_layers_and_heads() {
+    let mut cfg = config();
+    cfg["n_positions"] = 33.into();
+    let mut weights = parameters();
+    weights.insert("wpe.weight".into(), (vec![33, 4], vec![0.; 33 * 4]));
+    let model = attach(
+        NativeCausalLm::from_gpt2_json(
+            &serde_json::to_vec(&cfg).unwrap(),
+            &archive(&weights),
+            Default::default(),
+        )
+        .unwrap(),
+        SITE,
+    );
+    let opts = CausalLmCueAxisOptions {
+        position: 0,
+        gain: 1.,
+        max_cache_values: CAP,
+    };
+    // 256 * 2 layers * 2 heads * 32 squared = 1,048,576 pairs.
+    let mut lens = [32; 256];
+    assert_eq!(model.cue_axis_input_count(SITE, &lens, opts).unwrap(), 8192);
+    lens[255] += 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    let err = model
+        .fit_token_cue_axis(SITE, &[], &lens, &[], opts)
+        .unwrap_err();
+    assert!(err.to_string().contains("cue axis attention"));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+}
+
+#[test]
 fn invalid_axis_banks_fail_before_a_decoder_call_and_duplicate_embeddings_tie_by_id() {
     let mut weights = parameters();
     let table = &mut weights.get_mut("wte.weight").unwrap().1;

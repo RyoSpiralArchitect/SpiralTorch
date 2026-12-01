@@ -491,6 +491,19 @@ impl NativeCausalLm {
         )
     }
 
+    fn full_attention_pairs(
+        &self,
+        [batch, steps]: [usize; 2],
+        budget: usize,
+        label: &'static str,
+    ) -> CausalLmResult<usize> {
+        product(
+            &[self.config.layers, batch, self.config.heads, steps, steps],
+            budget,
+            label,
+        )
+    }
+
     fn context_input_count(&self, shape: [usize; 2]) -> CausalLmResult<usize> {
         let [batch, steps] = shape;
         let c = &self.config;
@@ -510,8 +523,8 @@ impl NativeCausalLm {
             self.limits.max_activation_elements,
             "MLP activations",
         )?;
-        product(
-            &[c.layers, batch, c.heads, steps, steps],
+        self.full_attention_pairs(
+            shape,
             self.limits.max_attention_pairs,
             "total attention pairs",
         )?;

@@ -50,6 +50,14 @@ export function causalLmIdSnapshot(value, admitted) {
     copy(result, value);
     return result;
 }
+export function causalLmMenuSnapshot(prompt, n, choices, k) {
+    if (length(prompt) !== n || length(choices) !== k)
+        throw new RangeError('token count changed after admission');
+    const result = new Words(n + k);
+    copy(result, prompt);
+    copy(result, choices, n);
+    return result;
+}
 export function causalLmCueSnapshot(value, width) {
     if (brand(value) !== 'Float32Array') throw new TypeError('keyed prefix vector must be a Float32Array');
     ordinary(buffer(value));
@@ -66,16 +74,34 @@ extern "C" {
     fn id_count(value: &Uint32Array, maximum: usize) -> Result<usize, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmIdSnapshot)]
     fn id_snapshot(value: &Uint32Array, admitted: usize) -> Result<Uint32Array, JsValue>;
+    #[wasm_bindgen(catch, js_name = causalLmMenuSnapshot)]
+    fn menu_snapshot(
+        prompt: &Uint32Array,
+        n: usize,
+        choices: &Uint32Array,
+        k: usize,
+    ) -> Result<Uint32Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmCueSnapshot)]
     fn cue_snapshot(value: &Float32Array, width: usize) -> Result<Float32Array, JsValue>;
 }
 
 fn admitted_ids(ids: &Uint32Array, admitted: usize) -> Result<Vec<usize>, JsValue> {
-    Ok(id_snapshot(ids, admitted)?
-        .to_vec()
-        .into_iter()
-        .map(|id| id as usize)
-        .collect())
+    Ok(snapshot_ids(id_snapshot(ids, admitted)?))
+}
+
+fn snapshot_ids(ids: Uint32Array) -> Vec<usize> {
+    ids.to_vec().into_iter().map(|id| id as usize).collect()
+}
+
+fn menu_inputs(
+    prompt: &Uint32Array,
+    choices: &Uint32Array,
+) -> Result<(usize, usize, Uint32Array), JsValue> {
+    let n = id_count(prompt, WINDOW_IDS)?;
+    let k = id_count(choices, MAX_LINE_MENU_CANDIDATES)?;
+    // Both inputs may alias module memory. Take one bounded JS snapshot before
+    // model-specific admission can allocate; only copy into Rust if it succeeds.
+    Ok((n, k, menu_snapshot(prompt, n, choices, k)?))
 }
 
 fn geometry_site(path: &JsString) -> Result<String, JsValue> {

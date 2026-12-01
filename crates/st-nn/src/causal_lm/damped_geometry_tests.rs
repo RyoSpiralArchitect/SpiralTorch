@@ -70,6 +70,7 @@ fn query_cached_geometry_reads_the_named_site_without_writing_or_decoding() {
         max_chunk_steps: 2,
         max_total_attention_pairs: 128,
         max_total_geometry_work: 0,
+        max_kv_prefix_copy_values: 128,
     };
     assert_eq!(
         model
@@ -233,6 +234,7 @@ fn keyed_transport_has_distinct_ownership_and_matched_trainable_capacity() {
         max_chunk_steps: 2,
         max_total_attention_pairs: 128,
         max_total_geometry_work: 0,
+        max_kv_prefix_copy_values: 128,
     };
     let ctx = NativeCausalLmContext::new_chunked_prefill_last_output(
         restored,
@@ -327,6 +329,7 @@ fn damped_transport_learns_and_restores_through_causal_decoder() {
         max_chunk_steps: 2,
         max_total_attention_pairs: 128,
         max_total_geometry_work: 0,
+        max_kv_prefix_copy_values: 128,
     };
     let plan = restored
         .context_chunked_prefill_plan(ids.len(), budget, limits)

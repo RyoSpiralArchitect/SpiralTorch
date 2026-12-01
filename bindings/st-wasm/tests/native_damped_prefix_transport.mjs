@@ -30,6 +30,26 @@ function nonneutralVjps(ctx, site, cues) {
   });
 }
 
+function checkMenuViews(wasm, model, prompt) {
+  const ids = Uint32Array.from(prompt), choices = Uint32Array.of(7, 8);
+  const score = (p, c) => model.scoreTokenMenuJson(p, c, 0);
+  const grad = (p, c) => {
+    const g = model.geometryTokenMenuGradients(p, c, 0, 1);
+    try { return g.parameterGradientsJson(); } finally { g.free(); }
+  };
+  for (const read of [score, grad]) {
+    const expected = read(ids, choices);
+    const bytes = ids.byteLength + choices.byteLength;
+    const ptr = wasm.__wbindgen_malloc(bytes, 4) >>> 0;
+    try {
+      const p = new Uint32Array(wasm.memory.buffer, ptr, ids.length);
+      const c = new Uint32Array(wasm.memory.buffer, ptr + ids.byteLength, choices.length);
+      p.set(ids); c.set(choices);
+      if (read(p, c) !== expected) throw Error('module-backed inputs changed token menu results');
+    } finally { wasm.__wbindgen_free(ptr, bytes, 4); }
+  }
+}
+
 function checkModuleViews(wasm, ctx, site, q) {
   const dy = Float32Array.of(.25, -.5, 1);
   const expected = ctx.readKeyedPrefixCueVjp(site, q, dy);
@@ -105,6 +125,7 @@ export function checkDampedPrefixTransport(M, fixture, python, keyed = false, wa
       try {
         const options = JSON.stringify({rotation, retention: 0.75, initial_gate: 0.75, strength: 0.75});
         const model = keep(attach(base, site, options));
+        if (wasm && rotation === 'identity') checkMenuViews(wasm, model, prompt);
         const origin = keep(model.geometryArtifact());
         const retention = model.dampedPrefixTransportRetention(site);
         const before = score(model);

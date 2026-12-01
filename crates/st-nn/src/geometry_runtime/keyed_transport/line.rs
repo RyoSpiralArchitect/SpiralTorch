@@ -1,4 +1,4 @@
-use super::{dot, Cue, Moments, PrefixRotation, MATCH, V};
+use super::{dot, Cue, Moments, PrefixRotation, Read, MATCH, V};
 
 /// The mean value remains Cartesian. Only the covariance is factored in the
 /// original f32 key direction and its quarter turn.
@@ -117,6 +117,32 @@ impl Line {
         Some(self.axis.map(|v| (v / len) * diff))
     }
 
+    fn project_cue(self, cue: &Cue, len: f64) -> (f64, f64) {
+        let projection = (dot(self.axis, cue.x) / len) * cue.inv;
+        (
+            projection,
+            1. + MATCH * (self.center + self.mean) * projection,
+        )
+    }
+
+    pub fn read(self, cue: &Cue) -> Read {
+        if self.axis == [0.; 2] {
+            return Read {
+                value: self.value,
+                offset: [0.; 2],
+                den: 1.,
+            };
+        }
+        // An exactly perpendicular cue has no covariance contribution even at large scale.
+        let (projection, den) = self.project_cue(cue, self.length());
+        let offset = from_basis(self.axis, self.cov).map(|v| v * (MATCH * projection / den));
+        Read {
+            value: std::array::from_fn(|i| self.value[i] + offset[i]),
+            offset,
+            den,
+        }
+    }
+
     pub fn cue_vjp(self, cue: &Cue, dy: V) -> V {
         if self.axis == [0.; 2] {
             return [0.; 2];
@@ -124,9 +150,8 @@ impl Line {
         let len = self.length();
         // Project before normalizing: an exactly perpendicular covector stays zero.
         let arrival = [dot(dy, self.axis), det(self.axis, dy)];
-        let along = dot(self.axis, cue.x) / len;
         let across = det(self.axis, cue.x);
-        let den = 1. + MATCH * (self.center + self.mean) * (along * cue.inv);
+        let (_, den) = self.project_cue(cue, len);
         let gain = MATCH * dot(arrival, self.cov) / (den * den);
         // Apply the chart to the original direction, not a difference of two
         // transformed gradients: a large transverse term must not erase a radial one.

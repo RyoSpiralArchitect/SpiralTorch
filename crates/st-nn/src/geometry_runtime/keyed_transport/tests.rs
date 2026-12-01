@@ -387,7 +387,7 @@ fn frozen_cue_rotation_and_promotion_match_written_rows_without_extra_cache() {
                     }
                     sum / mass
                 };
-                let read = f.plane.read(Cue::from_row(&q).key);
+                let read = f.plane.read(&Cue::from_row(&q));
                 assert!((plane::dot(read.value, dy) - loss(q.map(f64::from))).abs() < 2e-14);
                 let dx = f.plane.frozen_cue_vjp(&Cue::from_row(&q), dy);
                 for i in 0..2 {
@@ -412,7 +412,7 @@ fn neutral_quarter_turn_is_cartesian() {
     for x in [[2. * h, 2. * h], [h, h]] {
         f.advance(&Cue::from_row(&x), PrefixRotation::QuarterTurn, 0.5);
     }
-    assert_eq!(f.plane.read([0., 0.]).value[0], 0.);
+    assert_eq!(f.plane.read(&Cue::from_row(&[0., 0.])).value[0], 0.);
 }
 #[test]
 fn off_ray_query_keeps_axis_component() {
@@ -428,6 +428,21 @@ fn off_ray_query_keeps_axis_component() {
     let a = 0.75 * (8. / 9.) * up * inv.powi(3) / (3f64.sqrt() * den * den);
     assert!((g[0] / a - 1.).abs() < 2e-6, "{g:?} vs {a}");
 }
+#[test]
+fn line_read_does_not_amplify_roundoff_from_perpendicular_cues() {
+    let h = 2f32.powi(55);
+    let mut f = Frame::default();
+    for row in [[2. * h, 6. * h], [-h, -3. * h]] {
+        f.advance(&Cue::from_row(&row), PrefixRotation::Identity, 0.5);
+    }
+    for q in [[3., -1.], [-3., 1.]] {
+        let read = f.plane.read(&Cue::from_row(&q));
+        assert_eq!(read.offset, [0.; 2]);
+        assert_eq!(read.value, [0.; 2]);
+    }
+    assert!(f.plane.read(&Cue::from_row(&[1., 3.])).value[0] > f64::from(h) / 2.);
+}
+
 #[test]
 fn forgotten_origin_cannot_choose_the_chart_forever() {
     let a = 2f32.powi(27);

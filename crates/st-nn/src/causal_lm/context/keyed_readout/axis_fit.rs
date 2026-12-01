@@ -38,6 +38,7 @@ impl NativeCausalLm {
     pub const MAX_CUE_AXIS_ROWS: usize = 256;
     pub const MAX_CUE_AXIS_IDS: usize = 16_384;
     pub const MAX_CUE_AXIS_MARKERS: usize = 16;
+    const MAX_CUE_AXIS_ATTENTION_PAIRS: usize = 1 << 20;
 
     pub fn cue_axis_input_count(
         &self,
@@ -62,11 +63,12 @@ impl NativeCausalLm {
                 .checked_add(n)
                 .filter(|&v| v <= Self::MAX_CUE_AXIS_IDS)
                 .ok_or("cue axis training token budget exceeded")?;
-            attention = n
-                .checked_mul(n)
-                .and_then(|v| attention.checked_add(v))
-                .filter(|&v| v <= 1 << 20)
-                .ok_or("cue axis attention budget exceeded")?;
+            // Charge the same rectangular pairs as one real decoder call, across the bank.
+            attention += self.full_attention_pairs(
+                [1, n],
+                Self::MAX_CUE_AXIS_ATTENTION_PAIRS - attention,
+                "cue axis attention",
+            )?;
             if options.position >= n {
                 return Err("cue axis position outside a training prefix".into());
             }

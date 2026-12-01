@@ -97,7 +97,7 @@ impl KeyedTransportState {
             .zip(cue.chunks(2))
             .zip(result.chunks_mut(2))
         {
-            let offset = p.read(Cue::from_row(q).key).offset;
+            let offset = p.read(&Cue::from_row(q)).offset;
             for (x, d) in dest.iter_mut().zip(offset) {
                 if d != 0. {
                     *x = f64::from(gain).mul_add(d, f64::from(*x)) as f32;
@@ -168,7 +168,7 @@ impl KeyedTransportState {
                 let cue = Cue::from_row(x);
                 p.advance(&cue, plane_turn(turn, x.len()), weights);
                 if read {
-                    let y = p.read(cue.key).value;
+                    let y = p.read(&cue).value;
                     for (i, &v) in y[..x.len()].iter().enumerate() {
                         emit(t, 2 * j + i, v as f32);
                     }
@@ -291,7 +291,7 @@ impl KeyedTransportBatch {
                     for t in (begin..end).rev() {
                         let pair = &frames[t - begin..t - begin + 2];
                         let cue = cue_at(t);
-                        let read = pair[1].plane.read(cue.key);
+                        let read = pair[1].plane.read(&cue);
                         let mut d = [0.; 2];
                         for i in 0..n {
                             let g = f64::from(dy.data()[at(t) + i]);

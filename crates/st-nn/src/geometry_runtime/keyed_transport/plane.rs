@@ -171,8 +171,11 @@ impl Plane {
         self.0 = [p.value, p.key, p.cross[0], p.cross[1]];
     }
 
-    pub fn read(&self, q: V) -> Read {
-        self.moments().read(q)
+    pub fn read(&self, cue: &Cue) -> Read {
+        match self.line() {
+            Some(l) => l.read(cue),
+            None => self.moments().read(cue.key),
+        }
     }
 
     pub fn frozen_cue_vjp(&self, cue: &Cue, dy: V) -> V {
@@ -198,7 +201,7 @@ pub(super) fn read_prefix(
         return Err("non-finite keyed prefix cue");
     }
     for ((p, lane), dest) in planes.iter().zip(cue.chunks(2)).zip(out.chunks_mut(2)) {
-        let v = p.read(Cue::from_row(lane).key).value;
+        let v = p.read(&Cue::from_row(lane)).value;
         for (x, y) in dest.iter_mut().zip(v) {
             *x = y as f32;
         }

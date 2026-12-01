@@ -120,14 +120,15 @@ impl NativeCausalLm {
         #[wasm_bindgen(unchecked_param_type = "number")] gold_index: &JsValue,
     ) -> Result<String, JsValue> {
         let gold = js_u32(gold_index, "gold index")? as usize;
-        let n = id_count(prompt, WINDOW_IDS)?;
-        let k = id_count(choices, MAX_LINE_MENU_CANDIDATES)?;
+        let (n, k, snapshot) = menu_inputs(prompt, choices)?;
         self.model
             .token_menu_score_input_count(n, k, gold)
             .map_err(js_error)?;
+        let ids = snapshot_ids(snapshot);
+        let (prompt, choices) = ids.split_at(n);
         let report = self
             .model
-            .score_token_menu(&admitted_ids(prompt, n)?, &admitted_ids(choices, k)?, gold)
+            .score_token_menu(prompt, choices, gold)
             .map_err(js_error)?;
         serde_json::to_string(&report).map_err(js_error)
     }
@@ -145,19 +146,15 @@ impl NativeCausalLm {
         let mix = mix
             .as_f64()
             .ok_or_else(|| js_error("mix must be numeric"))?;
-        let n = id_count(prompt, WINDOW_IDS)?;
-        let k = id_count(choices, MAX_LINE_MENU_CANDIDATES)?;
+        let (n, k, snapshot) = menu_inputs(prompt, choices)?;
         self.model
             .geometry_token_menu_shape(n, k, gold, mix)
             .map_err(js_error)?;
+        let ids = snapshot_ids(snapshot);
+        let (prompt, choices) = ids.split_at(n);
         let gradients = self
             .model
-            .geometry_token_menu_gradients(
-                &admitted_ids(prompt, n)?,
-                &admitted_ids(choices, k)?,
-                gold,
-                mix,
-            )
+            .geometry_token_menu_gradients(prompt, choices, gold, mix)
             .map_err(js_error)?;
         Ok(CausalLmLineGradients {
             gradients,
