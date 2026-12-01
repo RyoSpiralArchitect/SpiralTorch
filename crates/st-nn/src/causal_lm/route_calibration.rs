@@ -35,11 +35,11 @@ pub struct MatchedRouteCalibration<const N: usize> {
     origin_total: Sum,
 }
 
-fn margins(q: &BinaryRouteQuartet) -> Result<[f64; 4], &'static str> {
+fn validate(q: &BinaryRouteQuartet) -> Result<(), &'static str> {
     if !q.iter().flatten().all(|x| x.is_finite()) {
         return Err("nonfinite calibration logit");
     }
-    Ok(q.map(|p| f64::from(p[0]) - f64::from(p[1])))
+    Ok(())
 }
 
 impl<const N: usize> MatchedRouteCalibration<N> {
@@ -65,12 +65,19 @@ impl<const N: usize> MatchedRouteCalibration<N> {
         if self.frames == MAX_ROUTE_CALIBRATION_FRAMES {
             return Err("too many calibration frames");
         }
-        let origin = margins(origin)?;
-        let selectivity = |m: [f64; 4]| (m[1] - m[2]) * 0.5;
-        let baseline = selectivity(origin);
+        validate(origin)?;
         let mut gains = [0.; N];
         for (g, q) in gains.iter_mut().zip(candidates) {
-            let gain = selectivity(margins(q)?) - baseline;
+            validate(q)?;
+            // Form the matched contrast from logits, not four already rounded margins.
+            let mut delta = Sum::default();
+            for (row, sign) in [(1, 1.), (2, -1.)] {
+                for (logits, s) in [(&q[row], sign), (&origin[row], -sign)] {
+                    delta.add(s * f64::from(logits[0]));
+                    delta.add(-s * f64::from(logits[1]));
+                }
+            }
+            let gain = delta.value() * 0.5;
             *g = match self.role {
                 CalibrationRole::First => gain,
                 CalibrationRole::Second => -gain,
@@ -80,8 +87,9 @@ impl<const N: usize> MatchedRouteCalibration<N> {
             self.worst[i] = self.worst[i].min(gain);
             self.total[i].add(gain);
         }
-        for m in origin {
-            self.origin_total.add(m);
+        for &[a, b] in origin {
+            self.origin_total.add(f64::from(a));
+            self.origin_total.add(-f64::from(b));
         }
         self.frames += 1;
         Ok(())
@@ -138,6 +146,26 @@ mod tests {
                 assert_eq!(r.worst_gains, [-2., 1., -3.]);
                 assert_eq!(r.mean_gains, [4., 1.5, -2.5]);
             }
+        }
+    }
+
+    #[test]
+    fn selects_a_gain_smaller_than_a_row_margin_ulp() {
+        let h = 2f32.powi(60);
+        let origin = [[-h, 0.], [h, 0.], [h, 0.], [-h, 1.]];
+        let mut candidate = origin;
+        candidate[2][1] = 2.;
+        for (role, gain, winner) in [
+            (CalibrationRole::First, 1., 1),
+            (CalibrationRole::Second, -1., 0),
+        ] {
+            let mut c = MatchedRouteCalibration::new(role).unwrap();
+            c.add_frame(&origin, &[origin, candidate]).unwrap();
+            let result = c.selection().unwrap();
+            assert_eq!(result.selected, winner);
+            assert_eq!(result.worst_gains, [0., gain]);
+            assert_eq!(result.mean_gains, [0., gain]);
+            assert_eq!(result.origin_mean_margin, -0.25);
         }
     }
 
