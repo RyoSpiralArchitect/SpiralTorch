@@ -1,4 +1,5 @@
 //! A side connection reads the decoder's own attention values, without replacing its attention.
+use super::sum::Sum;
 use super::*;
 use crate::geometry_artifact::AttentionValueRoute as Route;
 
@@ -46,14 +47,14 @@ impl NativeCausalLm {
                     }
                 }
                 Route::Uniform => {
-                    let mut sum = vec![0f64; dim];
+                    let mut sum = vec![Sum::default(); dim];
                     for (t, row) in src.chunks_exact(dim).enumerate() {
                         for (s, v) in sum.iter_mut().zip(row) {
-                            *s += f64::from(*v);
+                            s.add(f64::from(*v));
                         }
                         if t >= offset {
                             for (x, s) in dst[(t - offset) * dim..].iter_mut().zip(&sum) {
-                                *x = (*s / (t + 1) as f64) as f32;
+                                *x = (s.value() / (t + 1) as f64) as f32;
                             }
                         }
                     }
@@ -81,27 +82,31 @@ pub(super) fn add_control_vjp(
         return Err("value source adjoint length mismatch".into());
     }
     for (extra, out) in delta.chunks_exact(n).zip(dv.chunks_exact_mut(n)) {
-        let mut sum = vec![0f64; dim];
+        let mut sum = vec![Sum::default(); dim];
+        let with_base = |mut sum: Sum, base: f32| {
+            sum.add(f64::from(base));
+            sum.value() as f32
+        };
         for t in (0..steps).rev() {
             let row = &extra[t * dim..(t + 1) * dim];
             let dest = &mut out[t * dim..(t + 1) * dim];
             match route {
                 Route::Uniform => {
                     for ((s, x), g) in sum.iter_mut().zip(dest).zip(row) {
-                        *s += f64::from(*g) / (t + 1) as f64;
-                        *x = (f64::from(*x) + *s) as f32;
+                        s.add(f64::from(*g) / (t + 1) as f64);
+                        *x = with_base(*s, *x);
                     }
                 }
                 Route::Fixed { position } => {
                     let j = (position as usize).min(steps - 1);
                     if t >= j {
                         for (s, g) in sum.iter_mut().zip(row) {
-                            *s += f64::from(*g);
+                            s.add(f64::from(*g));
                         }
                     }
                     if t == j {
                         for (x, s) in dest.iter_mut().zip(&sum) {
-                            *x = (f64::from(*x) + *s) as f32;
+                            *x = with_base(*s, *x);
                         }
                     }
                     if t < j {

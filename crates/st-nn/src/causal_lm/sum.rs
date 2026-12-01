@@ -1,5 +1,5 @@
 /// Compensated f64 addition, including cancellation between parameter groups.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Sum {
     high: f64,
     low: f64,

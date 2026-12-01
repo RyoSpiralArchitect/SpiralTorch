@@ -14,6 +14,7 @@ fn limits(
         max_chunk_steps,
         max_total_attention_pairs,
         max_total_geometry_work: 1024,
+        max_kv_prefix_copy_values: 1024,
     }
 }
 
@@ -210,6 +211,7 @@ fn chunked_planner_bounds_every_chunk_before_execution() {
             chunks: 2,
             attention_pairs: 48,
             geometry_prefix_work: 0,
+            kv_prefix_copy_values: 32,
         },
     );
     assert_eq!(
@@ -259,6 +261,34 @@ fn chunked_planner_bounds_every_chunk_before_execution() {
 }
 
 #[test]
+fn repeated_kv_prefix_copies_are_admitted_before_either_route_runs() {
+    let model = load();
+    let scope = |chunk, cap| CausalLmChunkedPrefillLimits {
+        max_kv_prefix_copy_values: cap,
+        ..limits(chunk, 128)
+    };
+    // With four one-token chunks, K and V each copy 0 + 1 + 2 + 3 old rows.
+    let plan = |chunk, cap| model.context_chunked_prefill_plan(4, 64, scope(chunk, cap));
+    assert_eq!(plan(4, 0).unwrap().kv_prefix_copy_values, 0);
+    assert_eq!(plan(1, 96).unwrap().kv_prefix_copy_values, 96);
+    decoder::work_counts::take();
+    decoder::work_counts::take_cache_rows();
+    for last_output in [false, true] {
+        let err = NativeCausalLmContext::chunked_prefill(
+            model.clone(),
+            vec![1, 2, 3, 4],
+            64,
+            scope(1, 95),
+            last_output,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("KV prefix copies"));
+    }
+    assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+}
+
+#[test]
 fn chunked_geometry_budget_sums_replay_and_uniform_scans_before_decoder_work() {
     let base = load();
     let replay = placed(
@@ -299,6 +329,7 @@ fn chunked_geometry_budget_sums_replay_and_uniform_scans_before_decoder_work() {
         max_chunk_steps: 2,
         max_total_attention_pairs: 48,
         max_total_geometry_work: 216,
+        max_kv_prefix_copy_values: 32,
     };
     for (model, expected) in [(&replay, 192), (&read, 24), (&transport, 0)] {
         let exact = CausalLmChunkedPrefillLimits {

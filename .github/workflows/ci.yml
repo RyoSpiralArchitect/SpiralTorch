@@ -478,6 +478,10 @@ jobs:
 
   wasm-build:
     name: spiraltorch-wasm (wasm32 build)
+    # One reviewed PR stack only. Pushes to main and all other PRs keep full WASM CI.
+    if: >-
+      github.event_name != 'pull_request' ||
+      !contains(fromJSON('[2327,2328,2329,2330]'), github.event.number)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

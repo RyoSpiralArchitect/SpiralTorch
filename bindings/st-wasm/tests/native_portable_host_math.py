@@ -102,11 +102,16 @@ def receive(native_path, wasm_path):
                           continued_update=5, cut=CUT_ID, endpoint=NEXT_ID)))
 
 
+def main(args):
+    if not __debug__:
+        raise SystemExit("portable host verification requires Python assertions")
+    if len(args) == 2 and args[0] == "issue":
+        issue(Path(args[1]))
+    elif len(args) == 3 and args[0] == "receive":
+        receive(Path(args[1]), Path(args[2]))
+    else:
+        raise SystemExit("usage: issue NEW_NATIVE.json | receive NATIVE.json WASM.json")
+
+
 if __name__ == "__main__":
-    match sys.argv[1:]:
-        case ["issue", dest]:
-            issue(Path(dest))
-        case ["receive", native, wasm]:
-            receive(Path(native), Path(wasm))
-        case _:
-            sys.exit("usage: issue NEW_NATIVE.json | receive NATIVE.json WASM.json")
+    main(sys.argv[1:])

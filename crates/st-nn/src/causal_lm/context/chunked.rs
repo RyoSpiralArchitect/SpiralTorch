@@ -10,6 +10,8 @@ pub struct CausalLmChunkedPrefillLimits {
     pub max_total_attention_pairs: usize,
     /// One unit per elliptic score cell, fractional tap product, or scanned value.
     pub max_total_geometry_work: usize,
+    /// Existing key and value elements recopied when extending a chunk.
+    pub max_kv_prefix_copy_values: usize,
 }
 
 /// Schedule and conservative work accounting for a single prompt.
@@ -20,6 +22,7 @@ pub struct CausalLmChunkedPrefillPlan {
     pub attention_pairs: usize,
     /// Work of prefix replay or full-prefix value scans, summed over all placements.
     pub geometry_prefix_work: usize,
+    pub kv_prefix_copy_values: usize,
 }
 
 impl NativeCausalLm {
@@ -59,6 +62,7 @@ impl NativeCausalLm {
             .unwrap_or_default();
         let mut attention_pairs = 0usize;
         let mut geometry_prefix_work = 0usize;
+        let mut kv_prefix_copy_values = 0usize;
         for start in (0..steps).step_by(chunk_steps) {
             let count = (steps - start).min(chunk_steps);
             let end = start + count;
@@ -78,6 +82,16 @@ impl NativeCausalLm {
             if start == 0 {
                 self.context_prefill_count(end, max_cache_values)?;
             } else {
+                // The immutable extension owns a new key and value buffer per layer.
+                let copied = product(
+                    &[2, c.layers, c.width, start],
+                    limits.max_kv_prefix_copy_values,
+                    "chunked prefill KV prefix copies",
+                )?;
+                kv_prefix_copy_values = kv_prefix_copy_values
+                    .checked_add(copied)
+                    .filter(|&n| n <= limits.max_kv_prefix_copy_values)
+                    .ok_or("chunked prefill KV prefix copies exceed budget")?;
                 self.cached_query_count(end, count, max_cache_values)?;
             }
         }
@@ -86,6 +100,7 @@ impl NativeCausalLm {
             chunks: steps.div_ceil(chunk_steps),
             attention_pairs,
             geometry_prefix_work,
+            kv_prefix_copy_values,
         })
     }
 

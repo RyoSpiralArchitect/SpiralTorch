@@ -188,7 +188,8 @@ export function checkChunkedPrefill(M, fixture) {
     rejects(() => model.prefill(ids, longCache), /attention pairs/);
     longPlan = JSON.parse(model.planChunkedPrefillJson(ids.length, longCache));
     need(longPlan.schema === schema && longPlan.chunk_steps === 64 && longPlan.chunks === 5 &&
-      longPlan.attention_pairs === 667792 && longPlan.geometry_prefix_work === 0,
+      longPlan.attention_pairs === 667792 && longPlan.geometry_prefix_work === 0 &&
+      longPlan.kv_prefix_copy_values === 32 * (64 + 128 + 192 + 256),
       'long prompt did not use the expected plan');
     const refs = using(model.prefill(ids.subarray(0, 64), longCache), root =>
       using(root.withSuffix(ids.subarray(64)), oracle =>
@@ -221,7 +222,8 @@ export function checkChunkedPrefill(M, fixture) {
     using(artifact, a => using(model.withGeometry(a), decorated => {
       const n = 512, unit = 40;
       const plain = JSON.parse(model.planChunkedPrefillJson(n, unit * n, 1));
-      need(plain.attention_pairs === 2101248 && plain.geometry_prefix_work === 0,
+      need(plain.attention_pairs === 2101248 && plain.geometry_prefix_work === 0 &&
+        plain.kv_prefix_copy_values === 32 * n * (n - 1) / 2,
         'ordinary one-token chunks should pass the attention cap');
       const coarse = JSON.parse(decorated.planChunkedPrefillJson(n, unit * n));
       need(coarse.chunks === 8 && coarse.geometry_prefix_work === 835584,
