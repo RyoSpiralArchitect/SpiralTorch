@@ -1,0 +1,82 @@
+{
+  "axis_choice_gate": false,
+  "benefit_gate": false,
+  "input_sha256": "cd9add35c74cc9ccc47f96c4d6d97bbc9e50e1e997895f66c3b533ffe25e1192",
+  "post_hoc_unseen_role_diagnostic": {
+    "fitted": {
+      "any_tie": 0,
+      "mean_abs_common": 0.36388122131703077,
+      "mean_abs_role": 0.010930250985202965,
+      "reversed_both": 0,
+      "same_payload": 54
+    },
+    "fixed": {
+      "any_tie": 0,
+      "mean_abs_common": 0.36198587757017875,
+      "mean_abs_role": 0.007651457494055784,
+      "reversed_both": 0,
+      "same_payload": 54
+    },
+    "neutral": {
+      "any_tie": 0,
+      "mean_abs_common": 0.36299495047165287,
+      "mean_abs_role": 0.00745706556847802,
+      "reversed_both": 0,
+      "same_payload": 54
+    },
+    "sham": {
+      "any_tie": 0,
+      "mean_abs_common": 0.3623477920751881,
+      "mean_abs_role": 0.00718866336952757,
+      "reversed_both": 0,
+      "same_payload": 54
+    },
+    "shared": {
+      "any_tie": 0,
+      "mean_abs_common": 0.3588525408671962,
+      "mean_abs_role": 0.0069701286653677625,
+      "reversed_both": 0,
+      "same_payload": 54
+    }
+  },
+  "results_sha256": "b68200ffd8c8bf9a4d1563a879aaca0ff866e755c65fd2a0090fded8a69fc428",
+  "schema": "spiraltorch.fitted_axis_retrieval_audit.v1",
+  "scope": "Post-hoc margin decomposition uses saved scores only; no fresh observations.",
+  "unseen": {
+    "fitted": {
+      "both_correct": 0,
+      "mean_nll": 2.4547521280407407,
+      "n": 108,
+      "pairs": 54,
+      "top1": 16
+    },
+    "fixed": {
+      "both_correct": 0,
+      "mean_nll": 2.45218306946057,
+      "n": 108,
+      "pairs": 54,
+      "top1": 21
+    },
+    "neutral": {
+      "both_correct": 0,
+      "mean_nll": 2.453348181302217,
+      "n": 108,
+      "pairs": 54,
+      "top1": 19
+    },
+    "sham": {
+      "both_correct": 0,
+      "mean_nll": 2.4525501017732836,
+      "n": 108,
+      "pairs": 54,
+      "top1": 20
+    },
+    "shared": {
+      "both_correct": 0,
+      "mean_nll": 2.4488855814392605,
+      "n": 108,
+      "pairs": 54,
+      "top1": 25
+    }
+  }
+}

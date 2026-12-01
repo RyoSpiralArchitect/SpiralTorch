@@ -5,6 +5,13 @@ import {checkNativeCausalLm} from './native_causal_lm.mjs';
 import {checkCachedSuffix} from './native_causal_lm_cache.mjs';
 import {checkChunkedPrefill} from './native_chunked_prefill.mjs';
 import {checkPrefixTransport} from './native_prefix_transport.mjs';
+import {checkDampedPrefixTransport} from './native_damped_prefix_transport.mjs';
+import {checkKeyedReadout} from './native_keyed_readout.mjs';
+import {checkTokenCueRoute} from './native_token_cue_route.mjs';
+import {checkCueAxis} from './native_cue_axis.mjs';
+import {checkRoleCue} from './native_role_cue.mjs';
+import {checkRoleMargin} from './native_role_margin.mjs';
+import {checkRoleSites} from './native_role_sites.mjs';
 import {checkCachedLines} from './native_cached_lines.mjs';
 import {checkLineGradients} from './native_line_gradients.mjs';
 import {checkLineOwners} from './native_line_owners.mjs';
@@ -14,14 +21,32 @@ import {checkLineSession} from './native_line_session.mjs';
 
 const glue = pathToFileURL(resolve(process.argv[2]));
 const M = await import(glue);
-await M.default({module_or_path: readFileSync(new URL(glue.href.replace(/\.js$/, '_bg.wasm')))});
+const wasm = await M.default({module_or_path: readFileSync(new URL(glue.href.replace(/\.js$/, '_bg.wasm')))});
 const fixture = JSON.parse(readFileSync(new URL('./native_causal_lm_fixture.json', import.meta.url)));
 const selected = [];
 const report = checkNativeCausalLm(M, fixture, item => selected.push(item));
 const models = JSON.parse(readFileSync(new URL('./native_causal_lm_cache_fixture.json', import.meta.url)));
+const roleSiteCase = JSON.parse(readFileSync(new URL('./native_role_site_case.json', import.meta.url)));
+const contrastWitness = JSON.parse(readFileSync(new URL('./native_normalized_role_witness.json', import.meta.url)));
+report.role_sites = checkRoleSites(M, models, roleSiteCase, process.env.ST_ROLE_SITE_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_ROLE_SITE_BRIDGE)) : undefined, contrastWitness);
+report.role_margin = checkRoleMargin(M,models,process.env.ST_ROLE_MARGIN_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_ROLE_MARGIN_BRIDGE)) : undefined);
+report.role_cue = checkRoleCue(M,models,process.env.ST_ROLE_CUE_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_ROLE_CUE_BRIDGE)) : undefined);
+report.fitted_cue_axis = checkCueAxis(M,models,process.env.ST_CUE_AXIS_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_CUE_AXIS_BRIDGE)) : undefined);
+report.token_cue_route = checkTokenCueRoute(M,models,JSON.parse(readFileSync(new URL('./native_token_cue_midpoints.json',import.meta.url))),process.env.ST_TOKEN_CUE_ROUTE_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_TOKEN_CUE_ROUTE_BRIDGE)) : undefined);
+report.keyed_next_token = checkKeyedReadout(M,models,process.env.ST_KEYED_READOUT_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_KEYED_READOUT_BRIDGE)) : undefined);
 report.cached = checkCachedSuffix(M, models);
 report.chunked_prefill = checkChunkedPrefill(M, models);
 report.prefix_transport = checkPrefixTransport(M, models, JSON.parse(readFileSync(new URL('./native_prefix_transport_fixture.json', import.meta.url))));
+report.damped_prefix_transport = checkDampedPrefixTransport(M, models, process.env.ST_DAMPED_TRANSPORT_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_DAMPED_TRANSPORT_BRIDGE)) : undefined);
+report.keyed_damped_prefix_transport = checkDampedPrefixTransport(M, models, process.env.ST_KEYED_DAMPED_TRANSPORT_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_KEYED_DAMPED_TRANSPORT_BRIDGE)) : undefined, true, wasm);
 const owners = JSON.parse(readFileSync(new URL('./native_line_owners_bridge.json',import.meta.url)));
 report.line_envelope=checkLineEnvelope(M,models,owners,process.env.ST_SYNTHETIC_ENVELOPE_CUTS
   ? JSON.parse(readFileSync(process.env.ST_SYNTHETIC_ENVELOPE_CUTS)) : undefined);

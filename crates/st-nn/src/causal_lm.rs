@@ -19,6 +19,7 @@ mod common_geometry;
 mod competition_pair;
 mod context;
 mod context_preference;
+mod damped_geometry;
 mod declared_set_step;
 mod decoder;
 mod evaluation;
@@ -70,7 +71,11 @@ pub use common_geometry::{
 };
 pub use competition_pair::{CausalLmGeometryCompetitionPair, CausalLmGeometryCompetitionStep};
 pub use context::{
-    CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan, NativeCausalLmContext,
+    CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan, CausalLmCueAxisCandidate,
+    CausalLmCueAxisFit, CausalLmCueAxisOptions, CausalLmCueResponse, CausalLmCueTokenGradient,
+    CausalLmNormalizedRoleContrast, CausalLmPreparedCueRoute, CausalLmRoleCueGradient,
+    CausalLmRoleMarginGradient, CausalLmRoleMarginProposal, CausalLmRoleSite,
+    CausalLmTokenCueRoute, NativeCausalLmContext, NativeCausalLmKeyedReadout,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{
@@ -115,7 +120,8 @@ pub use output_margin::{
     CausalLmOutputMarginRule, MAX_OUTPUT_CONTRAST_ROWS,
 };
 pub use paired_geometry::{
-    CausalLmPairDisplacement, CausalLmPairWeighting, CausalLmPairedGeometryStep,
+    CausalLmGeometryUnitPair, CausalLmGeometryUnitPairStep, CausalLmPairDisplacement,
+    CausalLmPairWeighting, CausalLmPairedGeometryStep, CausalLmUnitPairBlock,
 };
 pub use paired_token_gap::{
     CausalLmPairedGapObjective, CausalLmPairedGapReport, CausalLmWeakestLaneReport,
@@ -171,6 +177,7 @@ pub use st_tensor::classification::{
     MAX_RIVAL_CLASSES,
 };
 use st_tensor::classification::{RivalCoverageGuard, RivalCoverageReference};
+pub use token_menu::CausalLmTokenMenuScore;
 pub use training::{
     CausalLmObservedCheckpointFiles, CausalLmTrainingConfig, CausalLmTrainingResume,
     CausalLmTrainingStep, NativeCausalLmTrainer,
@@ -389,11 +396,29 @@ impl NativeCausalLm {
     pub const MAX_GEOMETRY_SITE_BYTES: usize = 64;
 
     fn supports_geometry_site(&self, path: &str) -> bool {
-        path.len() <= Self::MAX_GEOMETRY_SITE_BYTES
-            && (0..self.config.layers).any(|index| {
-                let block = format!("transformer.h.{index}");
-                matches!(path.strip_prefix(&block), Some("" | ".attn" | ".mlp"))
-            })
+        self.geometry_history_slot(path).is_some()
+    }
+
+    // InferenceBlockCache stores attention, MLP and block-output histories in this order.
+    fn geometry_history_slot(&self, path: &str) -> Option<(usize, usize)> {
+        if path.len() > Self::MAX_GEOMETRY_SITE_BYTES {
+            return None;
+        }
+        let rest = path.strip_prefix("transformer.h.")?;
+        let (layer, slot) = match rest.split_once('.') {
+            None => (rest, 2),
+            Some((layer, "attn")) => (layer, 0),
+            Some((layer, "mlp")) => (layer, 1),
+            _ => return None,
+        };
+        if layer.is_empty()
+            || !layer.bytes().all(|b| b.is_ascii_digit())
+            || (layer.len() > 1 && layer.starts_with('0'))
+        {
+            return None;
+        }
+        let layer = layer.parse::<usize>().ok()?;
+        (layer < self.config.layers).then_some((layer, slot))
     }
 
     /// Move the single attached geometry without changing its weights or recipe.
@@ -466,6 +491,19 @@ impl NativeCausalLm {
         )
     }
 
+    fn full_attention_pairs(
+        &self,
+        [batch, steps]: [usize; 2],
+        budget: usize,
+        label: &'static str,
+    ) -> CausalLmResult<usize> {
+        product(
+            &[self.config.layers, batch, self.config.heads, steps, steps],
+            budget,
+            label,
+        )
+    }
+
     fn context_input_count(&self, shape: [usize; 2]) -> CausalLmResult<usize> {
         let [batch, steps] = shape;
         let c = &self.config;
@@ -485,8 +523,8 @@ impl NativeCausalLm {
             self.limits.max_activation_elements,
             "MLP activations",
         )?;
-        product(
-            &[c.layers, batch, c.heads, steps, steps],
+        self.full_attention_pairs(
+            shape,
             self.limits.max_attention_pairs,
             "total attention pairs",
         )?;

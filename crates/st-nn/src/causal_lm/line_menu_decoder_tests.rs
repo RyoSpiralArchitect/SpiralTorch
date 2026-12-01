@@ -28,6 +28,62 @@ fn oracle(
 }
 
 #[test]
+fn token_menu_score_uses_one_last_row_without_a_training_window() {
+    let mut base = load();
+    let prompt = vec![1; base.config.positions];
+    base.limits.max_logit_elements = base.config.vocabulary;
+    base.limits.max_training_checkpoint_elements = 0;
+    let row = base.next_token_logits(&prompt).unwrap();
+    let greedy = greedy_id(row.data());
+    let ids: Vec<_> = (0..base.config.vocabulary)
+        .filter(|&id| id != greedy)
+        .take(3)
+        .collect();
+    decoder::work_counts::take();
+    let s = base.score_token_menu(&prompt, &ids, 1).unwrap();
+    assert_eq!(decoder::work_counts::take(), [base.blocks.len(), 0, 1]);
+    let picked: Vec<_> = ids.iter().map(|&id| f64::from(row.data()[id])).collect();
+    assert_eq!(s.choice_logits, picked);
+    assert_eq!((s.greedy_id, s.gold_id), (greedy, ids[1]));
+    assert!(!ids.contains(&greedy));
+    assert_eq!(
+        s.gold_minus_best_rival,
+        picked[1] - picked[0].max(picked[2])
+    );
+    let within = picked
+        .iter()
+        .map(|v| (v - picked[1]).exp())
+        .sum::<f64>()
+        .ln();
+    let full = TargetClassScore::from_logits(row.data(), ids[1])
+        .unwrap()
+        .nll;
+    assert!((s.loss.within_nll - within).abs() < 1e-12);
+    assert!((s.loss.coverage_nll - (full - within)).abs() < 1e-12);
+    for (choices, gold) in [
+        (&[][..], 0),
+        (&[1, 1], 0),
+        (&[2, 1], 0),
+        (&[1, 11], 0),
+        (&ids, 3),
+    ] {
+        assert!(base.score_token_menu(&prompt, choices, gold).is_err());
+    }
+    assert_eq!(decoder::work_counts::take(), [0; 3]);
+    base.final_norm.gamma.data_mut().fill(0.);
+    base.final_norm.beta.data_mut().fill(0.);
+    let tie = base.score_token_menu(&prompt, &[1, 3], 1).unwrap();
+    assert_eq!(
+        (tie.greedy_id, tie.menu_winner_id, tie.gold_minus_best_rival),
+        (0, 1, 0.)
+    );
+    let every: Vec<_> = (0..base.config.vocabulary).collect();
+    let all = base.score_token_menu(&prompt, &every, 2).unwrap();
+    assert_eq!(all.loss.coverage_nll, 0.);
+    assert_eq!(all.loss.full_nll, all.loss.within_nll);
+}
+
+#[test]
 fn token_menu_matches_one_masked_target_and_full_vocab_costs() {
     for precision in [
         CausalLmReadoutAccumulator::F32,

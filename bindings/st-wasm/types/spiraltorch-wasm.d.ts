@@ -9,6 +9,29 @@
  * camelCase when explicitly configured with `js_name`).
  */
 declare module "spiraltorch-wasm" {
+    export type PairedGapKind = "binary" | "rank" | "weakest_lane" | "anchored_rank";
+    /** Contents of pairedRoleCueGradientJson after parsing, not a second scorer. */
+    export interface PairedRoleCueGradient {
+        shared_gradient: number[];
+        role_gradient: number[];
+        score: {
+            schema: "spiraltorch.paired_token_gap.v1";
+            objective: {kind: Exclude<PairedGapKind, "anchored_rank">} |
+                {kind: "anchored_rank"; reference_center: number; stiffness: number};
+            tokens: [number, number];
+            logits: [[number, number], [number, number]];
+            gaps: [number, number];
+            row_derivatives: [number, number];
+            half_difference: number;
+            center: number;
+            center_drift: number | null;
+            center_penalty: number;
+            binary_loss: number;
+            rank_loss: number;
+            loss: number;
+            weakest_lane?: {signed_margin: number; active: [boolean, boolean]};
+        };
+    }
     /** Full-vocabulary target rank, best rival, raw margin and NLL; no model execution. */
     export function scoreTokenLogitsJsonF32(logits: Float32Array, target_id: number): string;
     /** Native greedy ID, using the configured Z-Space policy when present. No GPU required. */
@@ -34,6 +57,9 @@ declare module "spiraltorch-wasm" {
         readonly frozenLoraArtifactId: string | undefined;
         frozenLoraJson(): string;
         withSingleGeometryAt(path: string): NativeCausalLm;
+        withDampedPrefixTransport(path: string, optionsJson?: string | null): NativeCausalLm;
+        withKeyedDampedPrefixTransport(path: string, optionsJson?: string | null): NativeCausalLm;
+        dampedPrefixTransportRetention(path: string): number;
         readonly loraArtifactId: string | undefined;
         withLoraJson(payload: string, expectedId: string): NativeCausalLm;
         loraJson(): string;
@@ -41,6 +67,9 @@ declare module "spiraltorch-wasm" {
         geometryArtifact(): GeometryAdapterArtifact | undefined;
         nextLogits(promptJson: string): Float32Array;
         prefill(promptIds: Uint32Array, maxCacheValues: number): NativeCausalLmContext;
+        prepareKeyedReadout(path: string, prompt: Uint32Array, maxCacheValues: number): NativeCausalLmKeyedReadout;
+        prepareTokenRoutedReadout(path: string, prompt: Uint32Array, maxCacheValues: number, position: number, positiveId: number, negativeId: number): NativeCausalLmKeyedReadout;
+        fitTokenCueAxisJson(path: string, flat: Uint32Array, lengths: Uint32Array, targets: Uint32Array, position: number, gain: number, maxCacheValues: number): string;
         /** Preflight only: chunk schedule, rectangular attention pairs and geometry prefix work. */
         planChunkedPrefillJson(promptTokens: number, maxCacheValues: number, maxChunkSteps?: number): string;
         /** Prefill a known prompt in bounded chunks with one terminal vocabulary projection. */
@@ -50,12 +79,35 @@ declare module "spiraltorch-wasm" {
         /** Geometry-only full-vocabulary VJP. Objective JSON kind: set, menu (gold_index, mix), or subset (accepted_indices). */
         geometryLineGradients(prompt: Uint32Array, content: Uint32Array, lengths: Uint32Array, stopId: number, objective: string, maxTileValues?: number): CausalLmLineGradients;
         geometryTokenMenuGradients(prompt: Uint32Array, choices: Uint32Array, goldIndex: number, mix: number): CausalLmLineGradients;
+        /** One last-position readout; choices are sorted unique vocabulary IDs. No geometry required. */
+        scoreTokenMenuJson(prompt: Uint32Array, choices: Uint32Array, goldIndex: number): string;
+        geometryUnitPairAlignmentJson(left: CausalLmLineGradients, right: CausalLmLineGradients): string;
+        stepGeometryUnitPair(left: CausalLmLineGradients, right: CausalLmLineGradients, memberL2: number): CausalLmUnitPairStep;
         lineAdaptationGradients(prompt: Uint32Array, content: Uint32Array, lengths: Uint32Array, stopId: number, objective: string, mode: "lora" | "geometry" | "joint", maxTileValues?: number): CausalLmLineGradients;
         stepLineGradientAtDistance(gradients: CausalLmLineGradients, targetL2: number): CausalLmLineRayStep;
         stepLineAdaptationSgd(gradients: CausalLmLineGradients, learningRate: number): NativeCausalLm;
         stepLineGeometrySgd(gradients: CausalLmLineGradients, learningRate: number): NativeCausalLm;
         declaredSetNllJson(batch: CausalLmDeclaredBatch): string;
         stepDeclaredSetGeometryAtDistance(batch: CausalLmDeclaredBatch, distance: number): CausalLmDeclaredStep;
+        free(): void;
+    }
+    /** Immutable prefix for external cue intervention on the final vocabulary readout. */
+    export class NativeCausalLmKeyedReadout {
+        private constructor();
+        cueRouteJson(): string | undefined;
+        readonly width: number;
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        logits(cue: Float32Array, gain: number, polarityRadius?: number | null): Float32Array;
+        tokenNllGradientJson(cue: Float32Array, targetId: number, gain: number, polarityRadius?: number | null): string;
+        roleCueLogits(shared: Float32Array, role: Float32Array, gain: number): Float32Array;
+        roleCueLogitsAt(shared: Float32Array, role: Float32Array, gain: number, site: "history" | "residual" | "normalized"): Float32Array;
+        roleCueMarginGradientAtJson(shared: Float32Array, role: Float32Array, preferredId: number, alternativeId: number, gain: number, site: "history" | "residual" | "normalized"): string;
+        normalizedRoleContrastJson(displacement: Float32Array, preferredId: number, alternativeId: number): string;
+        proposeRoleCueMarginJson(shared: Float32Array, role: Float32Array, preferredId: number, alternativeId: number, gain: number, targetMargin: number, maxDistance: number): string;
+        roleCueNllGradientJson(shared: Float32Array, role: Float32Array, targetId: number, gain: number): string;
+        pairedRoleCueGradientJson(other: NativeCausalLmKeyedReadout, shared: Float32Array, role: Float32Array, firstId: number, secondId: number, gain: number, objective: PairedGapKind, referenceCenter?: number | null, stiffness?: number | null): string;
+        withSuffix(suffix: Uint32Array): NativeCausalLmKeyedReadout;
         free(): void;
     }
     /** Immutable single-sequence Rust KV cache; fork with already known continuation IDs. */
@@ -66,6 +118,9 @@ declare module "spiraltorch-wasm" {
         readonly geometryArtifactId: string | undefined;
         nextLogits(): Float32Array;
         withSuffix(suffixIds: Uint32Array): NativeCausalLmContext;
+        keyedPrefixWidth(path: string): number;
+        readKeyedPrefix(path: string, cue: Float32Array): Float32Array;
+        readKeyedPrefixCueVjp(path: string, cue: Float32Array, upstream: Float32Array): Float32Array;
         /** Full-vocabulary NLLs including one stop per sorted line; IDs packed by candidate. */
         scoreLinesJson(content: Uint32Array, lengths: Uint32Array, stopId: number, maxTileValues?: number): string;
         free(): void;
@@ -106,6 +161,13 @@ declare module "spiraltorch-wasm" {
         private constructor();
         reportJson(): string;
         /** Consumes the step; the original model and sealed gradient remain usable. */
+        intoModel(): NativeCausalLm;
+        free(): void;
+    }
+    export class CausalLmUnitPairStep {
+        private constructor();
+        reportJson(): string;
+        /** Consumes only the step; the origin and both gradients remain usable. */
         intoModel(): NativeCausalLm;
         free(): void;
     }

@@ -1,0 +1,11 @@
+{
+  "schema": "spiraltorch.keyed_role_site_probe_plan.v1",
+  "parent": "a5e82a0b949258534f1778e43b3e381a841cfc2b",
+  "training_extract_sha256": "46b65e04fac628a91cc05770098ee76f9360e4d68c5bd849ee6a67e8a1ce06e1",
+  "history_results_sha256": "9b8d201a20da65701d185435e61d3574523a077326baa9b976982ed63b7b18d7",
+  "fixture_sha256": "1c76e3a53b92ec9d7496dbd84f2d348abe550656b5afd61822dc27d53d1e21e7",
+  "offline": "Before any new model calls, compare the saved strictly negative weak-lane margin with radius * ||W_preferred - W_alternative|| at the tied vocabulary head. Use exact squared rational comparisons of the stored logits, head rows and radius. Because |s| <= 1, this is an optimistic upper bound on an additive post-normalization role in real arithmetic about the stored origin, not a rounded forward prediction. Count strict crossing ruled out vs not ruled out; never call the latter a recovery.",
+  "native": "Use the same 108 training pairs, the same initially weaker lane as the saved origin, the saved shared vector b and role d=0 for derivatives, and the existing learned role for predictions. Reuse the same labeled token pair, route, physical parameters and gain 16 for history/residual/normalized. Check common zero-role logits, native history role gradient against its saved f64 derivative, and history learned-role logits against the saved logits. Report per-fold and pooled median radius times local gradient norm / deficit and strictly positive learned-role margins per site. These are local responses in three different coordinate systems, not causal fractions or a held-out result.",
+  "budget": {"folds": 3, "training_pairs": 108, "prepared_weak_prefixes": 108, "site_margin_gradients": 324, "site_learned_forwards": 324, "training_updates": 0, "test_prefixes": 0},
+  "stop": "Do not run the new native measurement below the 4 GiB free-space floor or on an old extension. Stop on the first mismatch. No repeated attempts for green; retain originals, all folds and adverse results. No generation, GPU, pretrained models, new data or publication."
+}

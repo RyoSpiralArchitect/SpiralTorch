@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from os import PathLike
-from typing import Any, Callable, ContextManager, Dict, Iterable, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple, overload
+from typing import Any, Callable, ContextManager, Dict, Iterable, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple, TypedDict, overload
 from types import ModuleType
 
 from .optim import Amegagrad, amegagrad
@@ -15,12 +15,78 @@ from .byte_corpus_runs import (
 )
 from .geometry_adapters import GeometryAdapterStack as GeometryAdapterStack
 from .geometry_observation import GeometryObservation as GeometryObservation
+from .paired_gap import (
+    PairedGapKind as _PairedGapKind, PairedGapScore as _PairedGapScore,
+    PairedRoleCueGradient as _PairedRoleCueGradient,
+    decode_paired_role_gradient as decode_paired_role_gradient,
+)
 from .native_supervision import encode_supervised_document as encode_supervised_document
+from .native_session_io import save_native_geometry as save_native_geometry, restore_native_geometry as restore_native_geometry
 from .native_supervision import encode_supervised_completion as encode_supervised_completion
 from .hf_geometry_trainer import hf_geometry_trainer_class as hf_geometry_trainer_class
 
 from .hf_geometry_dataset import HfGeometryDataset as HfGeometryDataset
 from .channel_affine import ChannelAffineAdapter as ChannelAffineAdapter, channel_affine_autograd as channel_affine_autograd
+
+class _TokenCueRoute(TypedDict):
+    position: int
+    positive_id: int
+    negative_id: int
+
+_RoleSite = Literal["history", "residual", "normalized"]
+
+class _RoleSiteGradient(TypedDict):
+    site: _RoleSite
+    tokens: list[int]
+    logits: list[float]
+    margin: float
+    shared_gradient: list[float]
+    role_gradient: list[float]
+
+class _NormalizedRoleContrast(TypedDict):
+    tokens: list[int]
+    route_scale: float
+    axis: list[float]
+    axis_l2: float
+    displacement_l2: float
+    predicted_margin_change: float
+    max_gain_at_same_l2: float
+
+class _RoleMarginProposal(TypedDict):
+    schema: str
+    tokens: list[int]
+    target_margin: float
+    max_distance: float
+    before_logits: list[float]
+    after_logits: list[float]
+    before_margin: float
+    after_margin: float
+    role_gradient: list[float]
+    gradient_l2: float
+    linear_budget_gain: float
+    linear_gain: float
+    measured_gain: float
+    distance: float
+    candidate_role: list[float]
+    meets_target: bool
+
+class _CueAxisCandidate(TypedDict):
+    route: _TokenCueRoute
+    mean_gradient_l2: float
+
+class _CueAxisFit(TypedDict):
+    schema: str
+    base_id: str
+    geometry_id: str | None
+    lora_id: str | None
+    site: str
+    gain: float
+    examples: int
+    observed_ids: list[int]
+    skipped_coincident_pairs: int
+    shared_mean_gradient_l2: float
+    candidates: list[_CueAxisCandidate]
+    route: _TokenCueRoute | None
 
 class ChannelAffineKernel:
     def __init__(self, *, max_values: int | None = None) -> None: ...
@@ -125,6 +191,9 @@ class NativePrefixResidualMetric:
     def report(self) -> dict[str, Any]: ...
 
 class NativeCausalLm:
+    def prepare_keyed_readout(self, path: str, prompt_ids: Sequence[int], *, max_cache_values: int | None = None) -> NativeCausalLmKeyedReadout: ...
+    def prepare_token_routed_readout(self, path: str, prompt_ids: Sequence[int], *, position: int, positive_id: int, negative_id: int, max_cache_values: int | None = None) -> NativeCausalLmKeyedReadout: ...
+    def fit_token_cue_axis(self, path: str, flat_prompt_ids: Sequence[int], lengths: Sequence[int], targets: Sequence[int], *, position: int, gain: float, max_cache_values: int | None = None) -> _CueAxisFit: ...
     def rank_one_projection(self, site: Literal["query", "key", "value", "output"], *,
                             layer: int, left_f64le: bytes, right_f64le: bytes | None = None) -> NativeCausalLmRankOneProjection: ...
     def restore_rank_one_with_retention(self, payload: str | bytes, expected_id: str,
@@ -138,10 +207,10 @@ class NativeCausalLm:
     def geometry_context_token_preference_gradients(self, /, preferred_ids: Sequence[int], other_ids: Sequence[int], target_id: int, *,
                                                    margin: float | None = None) -> NativeCausalLmAdaptationGradients: ...
     def paired_token_gap(self, /, first_ids: Sequence[int], second_ids: Sequence[int], token_ids: Sequence[int],
-                         objective: Literal["binary", "rank", "anchored_rank", "weakest_lane"], *, reference_center: float | None = None,
-                         stiffness: float | None = None) -> dict[str, Any]: ...
+                         objective: _PairedGapKind, *, reference_center: float | None = None,
+                         stiffness: float | None = None) -> _PairedGapScore: ...
     def geometry_paired_token_gap_gradients(self, /, first_ids: Sequence[int], second_ids: Sequence[int], token_ids: Sequence[int],
-                                            objective: Literal["binary", "rank", "anchored_rank", "weakest_lane"], *, reference_center: float | None = None,
+                                            objective: _PairedGapKind, *, reference_center: float | None = None,
                                             stiffness: float | None = None) -> NativeCausalLmAdaptationGradients: ...
     def score_lines(self, /, prompt_ids: Sequence[int], candidates: Sequence[Sequence[int]], *,
                     stop_id: int) -> dict[str, Any]: ...
@@ -156,6 +225,7 @@ class NativeCausalLm:
                                   max_tile_values: int | None = None) -> NativeCausalLmAdaptationGradients: ...
     def geometry_line_set_gradients(self, prompt_ids: Sequence[int], candidates: Sequence[Sequence[int]], *,
                                     stop_id: int, max_tile_values: int | None = None) -> NativeCausalLmAdaptationGradients: ...
+    def score_token_menu(self, prompt_ids: Sequence[int], choices: Sequence[int], *, gold_index: int) -> dict[str, Any]: ...
     def geometry_token_menu_gradients(self, prompt_ids: Sequence[int], choices: Sequence[int], *,
                                       gold_index: int, mix: float) -> NativeCausalLmAdaptationGradients: ...
     def line_menu_loss(self, prompt_ids: Sequence[int], candidates: Sequence[Sequence[int]], *,
@@ -195,6 +265,9 @@ class NativeCausalLm:
                                              mode: Literal["lora", "geometry", "joint"], target_l2: float) -> tuple[NativeCausalLm, dict[str, Any]]: ...
     def step_geometry_sgd_at_distance(self, gradients: NativeCausalLmAdaptationGradients, learning_rate: float,
                                       target_l2: float) -> tuple[NativeCausalLm, dict[str, str | int | float]]: ...
+    def geometry_unit_pair_alignment(self, left: NativeCausalLmAdaptationGradients, right: NativeCausalLmAdaptationGradients) -> dict[str, Any]: ...
+    def step_geometry_unit_pair(self, left: NativeCausalLmAdaptationGradients, right: NativeCausalLmAdaptationGradients,
+                                *, member_l2: float) -> tuple[NativeCausalLm, dict[str, Any]]: ...
     def step_geometry_gradient_at_distance(self, gradients: NativeCausalLmAdaptationGradients,
                                           target_l2: float) -> tuple[NativeCausalLm, dict[str, str | int | float]]: ...
     def step_geometry_cohort_sgd(self, gradients: Sequence[NativeCausalLmAdaptationGradients], learning_rate: float, *,
@@ -221,6 +294,9 @@ class NativeCausalLm:
     def frozen_lora_artifact_id(self) -> str | None: ...
     def frozen_lora_to_json(self) -> str: ...
     def with_single_geometry_at(self, path: str) -> NativeCausalLm: ...
+    def with_damped_prefix_transport(self, path: str, options_json: str | None = None) -> NativeCausalLm: ...
+    def with_keyed_damped_prefix_transport(self, path: str, options_json: str | None = None) -> NativeCausalLm: ...
+    def damped_prefix_transport_retention(self, path: str) -> float: ...
     @property
     def lora_artifact_id(self) -> str | None: ...
     def lora_to_json(self) -> str: ...
@@ -305,7 +381,7 @@ class NativeCausalLmAdaptationGradients:
     @property
     def line_prompt_id(self) -> str | None: ...
     def context_token_preference_report(self) -> dict[str, Any] | None: ...
-    def paired_token_gap_report(self) -> dict[str, Any] | None: ...
+    def paired_token_gap_report(self) -> _PairedGapScore | None: ...
     def line_menu_report(self) -> dict[str, Any] | None: ...
     def line_training_work(self) -> dict[str, Any] | None: ...
     def line_set_report(self) -> dict[str, Any] | None: ...
@@ -538,6 +614,9 @@ class NativeCausalLmQkvAnswerComparison:
     def to_json(self) -> str: ...
 
 class NativeCausalLmContext:
+    def keyed_prefix_width(self, path: str) -> int: ...
+    def read_keyed_prefix(self, path: str, cue: Sequence[float]) -> list[float]: ...
+    def read_keyed_prefix_cue_vjp(self, path: str, cue: Sequence[float], upstream: Sequence[float]) -> list[float]: ...
     @property
     def lora_artifact_id(self) -> str | None: ...
     @property
@@ -559,6 +638,26 @@ class NativeCausalLmContext:
     def geometry_artifact_id(self) -> str | None: ...
     @property
     def execution_backend(self) -> str: ...
+
+class NativeCausalLmKeyedReadout:
+    @property
+    def cue_route(self) -> dict[str, int | float] | None: ...
+    @property
+    def width(self) -> int: ...
+    @property
+    def token_count(self) -> int: ...
+    @property
+    def cache_values(self) -> int: ...
+    def logits(self, cue: Sequence[float], gain: float, *, polarity_radius: float | None = None) -> list[float]: ...
+    def token_nll_gradient(self, cue: Sequence[float], target_id: int, gain: float, *, polarity_radius: float | None = None) -> dict[str, Any]: ...
+    def role_cue_logits(self, shared: Sequence[float], role: Sequence[float], gain: float) -> list[float]: ...
+    def role_cue_logits_at(self, shared: Sequence[float], role: Sequence[float], gain: float, *, site: _RoleSite) -> list[float]: ...
+    def role_cue_margin_gradient_at(self, shared: Sequence[float], role: Sequence[float], preferred_id: int, alternative_id: int, gain: float, *, site: _RoleSite) -> _RoleSiteGradient: ...
+    def normalized_role_contrast(self, displacement: Sequence[float], preferred_id: int, alternative_id: int) -> _NormalizedRoleContrast: ...
+    def propose_role_cue_margin(self, shared: Sequence[float], role: Sequence[float], preferred_id: int, alternative_id: int, gain: float, *, target_margin: float, max_distance: float) -> _RoleMarginProposal: ...
+    def role_cue_nll_gradient(self, shared: Sequence[float], role: Sequence[float], target_id: int, gain: float) -> dict[str, Any]: ...
+    def paired_role_cue_gradient(self, other: NativeCausalLmKeyedReadout, shared: Sequence[float], role: Sequence[float], first_id: int, second_id: int, gain: float, objective: _PairedGapKind, *, reference_center: float | None = None, stiffness: float | None = None) -> _PairedRoleCueGradient: ...
+    def with_suffix(self, suffix_ids: Sequence[int]) -> NativeCausalLmKeyedReadout: ...
 
 class NativeCausalLmGenerator:
     def __init__(self, model: NativeCausalLm, prompt_ids: Sequence[int], config_json: str | bytes) -> None: ...
@@ -14217,6 +14316,7 @@ __all__ = [
     "NativeCausalLmObservedTrainingStep",
     "NativeCausalLmGenerator",
     "NativeCausalLmContext",
+    "NativeCausalLmKeyedReadout",
     "NativeCausalLmGenerationStep",
     "Tensor",
     "AutogradTensor",

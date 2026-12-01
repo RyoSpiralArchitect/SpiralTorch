@@ -1,11 +1,21 @@
 //! Owned single-sequence KV state. Frozen model and adapters travel with the cache.
 //! Updates are built separately and published only after successful execution.
 use super::*;
-use crate::geometry_runtime::{GeometryCacheKind, GeometrySequenceDependency, TransportState};
+use crate::geometry_runtime::{
+    DampedTransportState, GeometryCacheKind, GeometrySequenceDependency, KeyedTransportState,
+    TransportState,
+};
 use st_kernel_contracts::attention::attention_key_lag_reference;
 
 mod chunked;
 pub use chunked::{CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan};
+mod keyed_readout;
+pub use keyed_readout::{
+    CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions, CausalLmCueResponse,
+    CausalLmCueTokenGradient, CausalLmNormalizedRoleContrast, CausalLmPreparedCueRoute,
+    CausalLmRoleCueGradient, CausalLmRoleMarginGradient, CausalLmRoleMarginProposal,
+    CausalLmRoleSite, CausalLmTokenCueRoute, NativeCausalLmKeyedReadout,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastBlockWork {
@@ -25,6 +35,8 @@ pub(super) struct InferenceBlockCache {
 pub(super) enum GeometryHistory {
     Replay(Tensor),
     Transport(TransportState),
+    DampedTransport(DampedTransportState),
+    KeyedTransport(KeyedTransportState),
 }
 
 impl GeometryHistory {
@@ -32,6 +44,8 @@ impl GeometryHistory {
         match self {
             Self::Replay(t) => t.data().len(),
             Self::Transport(s) => s.cache_values(),
+            Self::DampedTransport(s) => s.cache_values(),
+            Self::KeyedTransport(s) => s.cache_values(),
         }
     }
 }
@@ -47,6 +61,21 @@ pub(super) struct KvPrefix<'a> {
 pub(super) struct KvBranch {
     steps: usize,
     blocks: Vec<Arc<InferenceBlockCache>>,
+}
+
+fn block_cache_values(blocks: &[Arc<InferenceBlockCache>]) -> usize {
+    blocks
+        .iter()
+        .map(|b| {
+            b.key.len()
+                + b.value.len()
+                + b.history
+                    .iter()
+                    .flatten()
+                    .map(GeometryHistory::cache_values)
+                    .sum::<usize>()
+        })
+        .sum()
 }
 
 impl KvBranch {
@@ -118,6 +147,24 @@ impl NativeCausalLm {
                 let (out, s) = runtime.extend_transport(path, rows, prev, steps)?;
                 Ok((out, Some(GeometryHistory::Transport(s))))
             }
+            GeometryCacheKind::DampedTransport => {
+                let prev = match previous {
+                    None => None,
+                    Some(GeometryHistory::DampedTransport(s)) => Some(s),
+                    _ => return Err("invalid damped transport history".into()),
+                };
+                let (out, state) = runtime.extend_damped_transport(path, rows, prev, steps)?;
+                Ok((out, Some(GeometryHistory::DampedTransport(state))))
+            }
+            GeometryCacheKind::KeyedTransport => {
+                let prev = match previous {
+                    None => None,
+                    Some(GeometryHistory::KeyedTransport(s)) => Some(s),
+                    _ => return Err("invalid keyed transport history".into()),
+                };
+                let (out, state) = runtime.extend_keyed_transport(path, rows, prev, steps)?;
+                Ok((out, Some(GeometryHistory::KeyedTransport(state))))
+            }
             GeometryCacheKind::Replay(_) => {
                 let input = match previous {
                     None if start == 0 => rows,
@@ -163,13 +210,17 @@ impl NativeCausalLm {
         )?;
         if let Some(runtime) = &self.geometry {
             for p in &runtime.artifact().record().placements {
-                let count = match runtime.cache_kind(&p.path)? {
-                    GeometryCacheKind::RowLocal | GeometryCacheKind::DecoderValues(_) => 0,
-                    GeometryCacheKind::Replay(_) => steps,
-                    GeometryCacheKind::Transport { difference } => 2 + usize::from(difference),
+                let width = self.config.width;
+                let words = match runtime.cache_kind(&p.path)? {
+                    GeometryCacheKind::RowLocal | GeometryCacheKind::DecoderValues(_) => Some(0),
+                    GeometryCacheKind::Replay(_) => steps.checked_mul(width),
+                    GeometryCacheKind::Transport { difference } => {
+                        (2 + usize::from(difference)).checked_mul(width)
+                    }
+                    GeometryCacheKind::DampedTransport => DampedTransportState::cache_words(width),
+                    GeometryCacheKind::KeyedTransport => KeyedTransportState::cache_words(width),
                 };
-                n = count
-                    .checked_mul(self.config.width)
+                n = words
                     .and_then(|v| n.checked_add(v))
                     .filter(|&v| v <= max_cache_values)
                     .ok_or("KV and geometry cache exceeds budget")?;
@@ -369,20 +420,12 @@ impl NativeCausalLmContext {
     pub fn max_cache_values(&self) -> usize {
         self.max_cache_values
     }
+    /// All admitted decoder geometry placements have this hidden width.
+    pub fn hidden_width(&self) -> usize {
+        self.model.config.width
+    }
     pub fn cache_values(&self) -> usize {
-        self.blocks
-            .iter()
-            .map(|block| {
-                block.key.len()
-                    + block.value.len()
-                    + block
-                        .history
-                        .iter()
-                        .flatten()
-                        .map(GeometryHistory::cache_values)
-                        .sum::<usize>()
-            })
-            .sum()
+        block_cache_values(&self.blocks)
     }
     pub fn logits(&self) -> CausalLmResult<NdTensor> {
         Ok(self
@@ -398,6 +441,46 @@ impl NativeCausalLmContext {
     /// The already computed host row; borrowing it does not run the decoder or read a device.
     pub fn logit_values(&self) -> &[f32] {
         self.logits.data()
+    }
+
+    fn keyed_history(&self, path: &str) -> CausalLmResult<&KeyedTransportState> {
+        let (layer, slot) = self
+            .model
+            .geometry_history_slot(path)
+            .ok_or("invalid decoder geometry site")?;
+        match self
+            .blocks
+            .get(layer)
+            .and_then(|b| b.history[slot].as_ref())
+        {
+            Some(GeometryHistory::KeyedTransport(state)) => Ok(state),
+            _ => Err("site has no cached keyed prefix transport".into()),
+        }
+    }
+
+    /// Exact cue and result width. Foreign clients can admit the copy before extracting elements.
+    pub fn keyed_prefix_width(&self, path: &str) -> CausalLmResult<usize> {
+        Ok(self.keyed_history(path)?.width())
+    }
+
+    /// Query the already written geometry memory, before gate/bias/residual, with one
+    /// raw hidden-width cue. Does not append a token, run the decoder, age the history,
+    /// or change logits. A zero cue reads the ordinary age-weighted rotated mean.
+    pub fn read_keyed_prefix(&self, path: &str, cue: &[f32]) -> CausalLmResult<Vec<f32>> {
+        Ok(self.keyed_history(path)?.read_prefix(cue)?)
+    }
+
+    /// Pull an adjoint of the pre-gate read back to its raw cue. The written
+    /// history, decoder, and adapter are constants; no decoder replay or parameter gradients.
+    pub fn read_keyed_prefix_cue_vjp(
+        &self,
+        path: &str,
+        cue: &[f32],
+        upstream: &[f32],
+    ) -> CausalLmResult<Vec<f32>> {
+        Ok(self
+            .keyed_history(path)?
+            .read_prefix_cue_vjp(cue, upstream)?)
     }
 
     pub(super) fn decoder(&self) -> &NativeCausalLm {

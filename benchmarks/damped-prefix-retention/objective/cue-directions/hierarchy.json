@@ -1,0 +1,114 @@
+{
+  "schema": "spiraltorch.same_origin_cue_hierarchy.v1",
+  "kind": "post_hoc",
+  "model_calls": 0,
+  "journal": "f4fabb6e80b7ed89d3210cc443bdb90c4f8a375f89dd9ca87780eb6426293e38",
+  "raw_sha256": "5788e840bf84a16a30064bf329a99aa5d62f4ea3368f4ee78e34d2ce902aefb6",
+  "previous_path_sha256": "200c990afae730aabd20cfbe3c905823a04282b24f729c3987f72f78eecd23f7",
+  "modes": {
+    "full": {
+      "after_query": {
+        "groups": 12,
+        "mean_length": 0.8416965912498969,
+        "median_length": 0.8640424179142496,
+        "bias_mean_length": 0.6826452660725167,
+        "gate_mean_length": 0.49100440399131756
+      },
+      "after_assignment": {
+        "groups": 6,
+        "mean_length": 0.8409018491274827,
+        "median_length": 0.8634301168322775,
+        "bias_mean_length": 0.6825821860183865,
+        "gate_mean_length": 0.48972451006563483
+      },
+      "after_blocks": {
+        "groups": 1,
+        "mean_length": 0.6452801077041436,
+        "median_length": 0.6452801077041436,
+        "bias_mean_length": 0.5400892923953716,
+        "gate_mean_length": 0.35311467491246784
+      },
+      "assignment_cosines": [
+        0.9978133488270763,
+        0.9973959869896882,
+        0.9944180670670267,
+        0.9989320903545417,
+        0.9965730992612423,
+        0.9913331462245926
+      ],
+      "fixed_origin_predicted_l2": 0.060495010097263456,
+      "prior_endpoints": {
+        "13/full": {
+          "checkpoint": "sha256:797d2c74e5579c9a88071e56db24487f010efc47f3c34bea50fe2b715de4cc1d",
+          "actual_l2": 0.0604809776617246,
+          "cosine": 0.9999999822157325,
+          "error_over_actual": 0.0002990105330009344
+        },
+        "29/full": {
+          "checkpoint": "sha256:7f47d874339daf019a07872ae84df9e84cef47eb19d89d8c7a959750915dd60a",
+          "actual_l2": 0.06048143930758507,
+          "cosine": 0.9999999831714872,
+          "error_over_actual": 0.00028984598878306557
+        },
+        "61/full": {
+          "checkpoint": "sha256:fbde4b7a595d6543e5875b813a3543e0615c09de4cc0653fd99cbd4b296ea070",
+          "actual_l2": 0.06048066753022587,
+          "cosine": 0.9999999808882363,
+          "error_over_actual": 0.00030735874004926116
+        }
+      }
+    },
+    "within": {
+      "after_query": {
+        "groups": 12,
+        "mean_length": 0.056020828600044294,
+        "median_length": 0.05734329865670863,
+        "bias_mean_length": 0.004220658359064375,
+        "gate_mean_length": 0.0558271657129924
+      },
+      "after_assignment": {
+        "groups": 6,
+        "mean_length": 0.002517365340534191,
+        "median_length": 0.002115008642282605,
+        "bias_mean_length": 0.0004109669433015799,
+        "gate_mean_length": 0.0024766220604517048
+      },
+      "after_blocks": {
+        "groups": 1,
+        "mean_length": 0.0013314937165103148,
+        "median_length": 0.0013314937165103148,
+        "bias_mean_length": 0.0003017484024897464,
+        "gate_mean_length": 0.0012968513479583296
+      },
+      "assignment_cosines": [
+        -0.9982098330290577,
+        -0.9994631849461946,
+        -0.9884519875414447,
+        -0.9990132168876731,
+        -0.9969141342180873,
+        -0.9864082767455572
+      ],
+      "fixed_origin_predicted_l2": 0.000124827535922842,
+      "prior_endpoints": {
+        "13/within": {
+          "checkpoint": "sha256:58a354cc86ac6fc157fed26bea18ebbe157475a8b5a5482cf6d570099a46a442",
+          "actual_l2": 0.00012474070784278214,
+          "cosine": 0.9999809477379574,
+          "error_over_actual": 0.006214141841895575
+        },
+        "29/within": {
+          "checkpoint": "sha256:af5191049141f8daf6ca197ca03d589cd5387f4395a5b2c6cb62ac2f736aaa3d",
+          "actual_l2": 0.00012468011455535796,
+          "cosine": 0.999981257839666,
+          "error_over_actual": 0.006239126876608153
+        },
+        "61/within": {
+          "checkpoint": "sha256:d6630ac81522869de8d839be14791792dc4b452f717d4bf5c5db8634b7e604a1",
+          "actual_l2": 0.0001246939363964484,
+          "cosine": 0.9999816418497902,
+          "error_over_actual": 0.006156588253586857
+        }
+      }
+    }
+  }
+}

@@ -9554,6 +9554,11 @@ def __getattr__(name: str) -> _Any:
 
     if name.startswith("_"):
         raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+    if name == "decode_paired_role_gradient":
+        from .paired_gap import decode_paired_role_gradient
+
+        globals()[name] = decode_paired_role_gradient
+        return decode_paired_role_gradient
     if name in {"EllipticWarpFunction", "elliptic_warp_autograd",
                 "elliptic_warp_features", "elliptic_warp_partial"}:
         # Optional PyTorch autograd must not load on the native learning path.
@@ -9562,6 +9567,12 @@ def __getattr__(name: str) -> _Any:
         return value
     if name == "HfGeometryDataset":
         value = getattr(import_module("spiraltorch.hf_geometry_dataset"), name)
+        globals()[name] = value
+        return value
+    if (name in {"save_native_geometry", "restore_native_geometry"}
+            and _resolve_rs_attr("NativeCausalLm") is not None
+            and _resolve_rs_attr("GeometryAdapterArtifact") is not None):
+        value = getattr(import_module("spiraltorch.native_session_io"), name)
         globals()[name] = value
         return value
     if ((name == "encode_supervised_document" and _resolve_rs_attr("CausalTargetAlignment") is not None) or
@@ -9628,6 +9639,7 @@ def __dir__() -> list[str]:
 
 
 _EXPORTED: set[str] = set()
+_EXPORTED.add("decode_paired_role_gradient")
 _EXPORTED.update(n for n in _EXTRAS if n in globals())
 _EXPORTED.update(n for n in _CORE_EXPORTS if n in globals())
 _EXPORTED.update(n for n in _COMPAT_ALIAS if n in globals())
@@ -9687,6 +9699,8 @@ if _resolve_rs_attr("CausalTargetAlignment") is not None:
     _EXPORTED.update(("CausalTargetAlignment", "encode_supervised_document"))
 if _resolve_rs_attr("CausalCompletion") is not None:
     _EXPORTED.update(("CausalCompletion", "encode_supervised_completion"))
+if _resolve_rs_attr("NativeCausalLm") is not None and _resolve_rs_attr("GeometryAdapterArtifact") is not None:
+    _EXPORTED.update(("save_native_geometry", "restore_native_geometry"))
 for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAdapterArtifact",
               "NativeGeometryRuntime", "NativeGeometryBatch", "NativeGeometryAdamW", "SafeTensorArchive",
               "NdTensor", "score_token_logits_f32le", "NativeCausalLm", "NativeCausalLmEvaluation", "NativeCausalLmQkvEvaluation", "NativeCausalLmQkvComparison", "NativeCausalLmQkvAnswerComparison", "NativeCausalLmEvaluationComparison", "NativeCausalLmAnswerComparison", "NativeCausalLmGradients",
@@ -9698,7 +9712,7 @@ for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAd
               "NativeCausalLmConditionalAnswerComparison",
               "NativeCausalLmTrainingPrefixCache", "NativeCausalLmTrainingSession", "NativeCausalLmLineTrainingSession", "NativeCausalLmTrainingSessionStep", "NativeCausalLmTrainer",
               "NativeCausalLmTrainingStep", "NativeCausalLmObservedTrainingStep", "NativeCausalLmGenerator",
-              "NativeCausalLmGenerationStep", "NativeCausalLmContext"):
+              "NativeCausalLmGenerationStep", "NativeCausalLmContext", "NativeCausalLmKeyedReadout"):
     if _resolve_rs_attr(_name) is not None:
         _EXPORTED.add(_name)
 _EXPORTED.update(

@@ -1,0 +1,25 @@
+{
+  "execution": "stdlib_explicit_lags",
+  "train_cases": 16,
+  "evaluation_cases": 16,
+  "updates_per_arm": 1,
+  "trainable_scalars": 4,
+  "arms": {
+    "uniform": {
+      "gate": 0.0,
+      "bias": 0.0,
+      "strict_correct": 0,
+      "ties": 16,
+      "both_queries": 0,
+      "mse": 1.0
+    },
+    "keyed": {
+      "gate": 0.2328252351691325,
+      "bias": 0.0,
+      "strict_correct": 16,
+      "ties": 0,
+      "both_queries": 8,
+      "mse": 0.9476236542233129
+    }
+  }
+}

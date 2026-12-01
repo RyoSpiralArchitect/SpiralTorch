@@ -1,0 +1,17 @@
+{
+  "execution": "production Rust planes and read_prefix compiled to in-memory WASM; not a linked decoder client",
+  "source_sha256": "2a5629a3735011ea8051b90ddaefee1bf0cc39f136702f6efba51745cfc9381c",
+  "wasm_sha256": "3651712d5620cf73b6d0e0712f17efc4c2cf96d0810f28543acfe425e9009314",
+  "wasm_bytes": 1990,
+  "oracle_matrix_histories": 180,
+  "cues_per_matrix_history": 4,
+  "identical_repeated_reads": 180,
+  "controlled_two_fact_histories": 8,
+  "both_opposite_queries_correct": 8,
+  "neutral_value_ties": 8,
+  "compared_output_coordinates": 2388,
+  "exact_f32_oracle_coordinates": 2388,
+  "max_abs_f32_oracle_error": 0.0,
+  "rejected_wrong_width_and_nan": true,
+  "python_wasmtime_vs_node_cases": 190
+}

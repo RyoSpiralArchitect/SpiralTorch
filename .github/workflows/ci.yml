@@ -740,6 +740,9 @@ jobs:
           python -I -B bindings/st-py/tests/test_native_geometry_adamw.py -v
           python -I -B bindings/st-py/tests/test_native_weights.py -v
           python -I -B bindings/st-py/tests/test_native_causal_lm.py -v
+          python -I -B bindings/st-py/tests/test_native_damped_prefix_transport.py -v
+          python -I -B bindings/st-py/tests/test_native_geometry_checkpoint_io.py -v
+          python -I -B benchmarks/damped-prefix-retention/keyed-read/test_run.py --native
           python -I -B -m unittest discover -s bindings/st-py/tests -p 'test_native*qkv*.py' -v
           python -I -B bindings/st-py/tests/test_native_causal_supervision.py -v
           python -I -B bindings/st-py/tests/test_native_causal_completion.py -v

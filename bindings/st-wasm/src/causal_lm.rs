@@ -1,7 +1,7 @@
 //! Bounded host-memory access to the st-nn decoder. JS never proposes or selects weights.
 use crate::geometry_artifact::GeometryAdapterArtifact;
 use crate::utils::{bounded_json_string_from_js, js_error, js_u32};
-use js_sys::{JsString, Uint32Array, Uint8Array};
+use js_sys::{Float32Array, JsString, Uint32Array, Uint8Array};
 use serde::Deserialize;
 use st_nn::causal_lm::{
     CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan, CausalLmDeclaredSetStep,
@@ -27,6 +27,7 @@ const getter = (p, k) => Function.prototype.call.bind(Object.getOwnPropertyDescr
 const brand = getter(proto, Symbol.toStringTag), length = getter(proto, 'length');
 const buffer = getter(proto, 'buffer'), ordinary = getter(ArrayBuffer.prototype, 'byteLength');
 const Bytes = Uint8Array, Words = Uint32Array, copy = Function.prototype.call.bind(Bytes.prototype.set);
+const Floats = Float32Array;
 export function causalLmArchiveSnapshot(value, maximum) {
     if (brand(value) !== 'Uint8Array') throw new TypeError('weights must be a Uint8Array');
     ordinary(buffer(value)); // A concurrently writable SharedArrayBuffer is not a snapshot.
@@ -49,6 +50,22 @@ export function causalLmIdSnapshot(value, admitted) {
     copy(result, value);
     return result;
 }
+export function causalLmMenuSnapshot(prompt, n, choices, k) {
+    if (length(prompt) !== n || length(choices) !== k)
+        throw new RangeError('token count changed after admission');
+    const result = new Words(n + k);
+    copy(result, prompt);
+    copy(result, choices, n);
+    return result;
+}
+export function causalLmCueSnapshot(value, width) {
+    if (brand(value) !== 'Float32Array') throw new TypeError('keyed prefix vector must be a Float32Array');
+    ordinary(buffer(value));
+    if (length(value) !== width) throw new RangeError('keyed prefix vector must have exactly the placement width');
+    const result = new Floats(width);
+    copy(result, value);
+    return result;
+}
 "#)]
 extern "C" {
     #[wasm_bindgen(catch, js_name = causalLmArchiveSnapshot)]
@@ -57,14 +74,42 @@ extern "C" {
     fn id_count(value: &Uint32Array, maximum: usize) -> Result<usize, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmIdSnapshot)]
     fn id_snapshot(value: &Uint32Array, admitted: usize) -> Result<Uint32Array, JsValue>;
+    #[wasm_bindgen(catch, js_name = causalLmMenuSnapshot)]
+    fn menu_snapshot(
+        prompt: &Uint32Array,
+        n: usize,
+        choices: &Uint32Array,
+        k: usize,
+    ) -> Result<Uint32Array, JsValue>;
+    #[wasm_bindgen(catch, js_name = causalLmCueSnapshot)]
+    fn cue_snapshot(value: &Float32Array, width: usize) -> Result<Float32Array, JsValue>;
 }
 
 fn admitted_ids(ids: &Uint32Array, admitted: usize) -> Result<Vec<usize>, JsValue> {
-    Ok(id_snapshot(ids, admitted)?
-        .to_vec()
-        .into_iter()
-        .map(|id| id as usize)
-        .collect())
+    Ok(snapshot_ids(id_snapshot(ids, admitted)?))
+}
+
+fn snapshot_ids(ids: Uint32Array) -> Vec<usize> {
+    ids.to_vec().into_iter().map(|id| id as usize).collect()
+}
+
+fn menu_inputs(
+    prompt: &Uint32Array,
+    choices: &Uint32Array,
+) -> Result<(usize, usize, Uint32Array), JsValue> {
+    let n = id_count(prompt, WINDOW_IDS)?;
+    let k = id_count(choices, MAX_LINE_MENU_CANDIDATES)?;
+    // Both inputs may alias module memory. Take one bounded JS snapshot before
+    // model-specific admission can allocate; only copy into Rust if it succeeds.
+    Ok((n, k, menu_snapshot(prompt, n, choices, k)?))
+}
+
+fn geometry_site(path: &JsString) -> Result<String, JsValue> {
+    bounded_json_string_from_js(
+        path,
+        Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
+        "geometry site",
+    )
 }
 
 fn cache_value_limit(value: &JsValue) -> Result<usize, JsValue> {
@@ -94,7 +139,7 @@ fn chunked_limits(value: &JsValue) -> Result<CausalLmChunkedPrefillLimits, JsVal
 
 #[path = "causal_lm_lines.rs"]
 mod lines;
-pub use lines::{CausalLmLineGradients, CausalLmLineRayStep};
+pub use lines::{CausalLmLineGradients, CausalLmLineRayStep, CausalLmUnitPairStep};
 #[path = "causal_lm_line_session.rs"]
 mod line_session;
 pub use line_session::{CausalLmLineCheckpoint, NativeCausalLmLineTrainingSession};
@@ -187,6 +232,9 @@ impl CausalLmDeclaredBatch {
 pub struct NativeCausalLm {
     model: Decoder,
 }
+
+#[path = "causal_lm/keyed_readout.rs"]
+mod keyed_readout;
 
 #[wasm_bindgen]
 impl NativeCausalLm {
@@ -294,6 +342,36 @@ impl NativeCausalLm {
         self.model
             .with_single_geometry_at(&path)
             .map(|model| Self { model })
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = withDampedPrefixTransport)]
+    pub fn with_damped_prefix_transport(
+        &self,
+        path: &JsString,
+        options_json: Option<JsString>,
+    ) -> Result<Self, JsValue> {
+        self.attach_damped(path, options_json, false)
+    }
+
+    #[wasm_bindgen(js_name = withKeyedDampedPrefixTransport)]
+    pub fn with_keyed_damped_prefix_transport(
+        &self,
+        path: &JsString,
+        options_json: Option<JsString>,
+    ) -> Result<Self, JsValue> {
+        self.attach_damped(path, options_json, true)
+    }
+
+    #[wasm_bindgen(js_name = dampedPrefixTransportRetention)]
+    pub fn damped_prefix_transport_retention(&self, path: &JsString) -> Result<f64, JsValue> {
+        let path = bounded_json_string_from_js(
+            path,
+            Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
+            "geometry site",
+        )?;
+        self.model
+            .damped_prefix_transport_retention(&path)
             .map_err(js_error)
     }
 
@@ -439,6 +517,37 @@ impl NativeCausalLm {
 }
 
 impl NativeCausalLm {
+    fn attach_damped(
+        &self,
+        path: &JsString,
+        options: Option<JsString>,
+        keyed: bool,
+    ) -> Result<Self, JsValue> {
+        let path = bounded_json_string_from_js(
+            path,
+            Decoder::MAX_GEOMETRY_SITE_BYTES as u64,
+            "geometry site",
+        )?;
+        let options = options
+            .as_ref()
+            .map(|s| {
+                bounded_json_string_from_js(
+                    s,
+                    Decoder::MAX_DAMPED_OPTIONS_BYTES as u64,
+                    "damped transport options",
+                )
+            })
+            .transpose()?;
+        let json = options.as_deref().unwrap_or("{}").as_bytes();
+        let model = if keyed {
+            self.model
+                .with_keyed_damped_prefix_transport_json(&path, json)
+        } else {
+            self.model.with_damped_prefix_transport_json(&path, json)
+        };
+        model.map(|model| Self { model }).map_err(js_error)
+    }
+
     fn admit_chunked_plan(
         &self,
         count: usize,
@@ -523,6 +632,44 @@ impl NativeCausalLmContext {
     #[wasm_bindgen(js_name = nextLogits)]
     pub fn next_logits(&self) -> Vec<f32> {
         self.inner.logit_values().to_vec()
+    }
+
+    #[wasm_bindgen(js_name = keyedPrefixWidth)]
+    pub fn keyed_prefix_width(&self, path: &JsString) -> Result<usize, JsValue> {
+        let path = geometry_site(path)?;
+        self.inner.keyed_prefix_width(&path).map_err(js_error)
+    }
+
+    /// Content-only query at the cached time coordinate, without writing to the prefix.
+    #[wasm_bindgen(js_name = readKeyedPrefix)]
+    pub fn read_keyed_prefix(
+        &self,
+        path: &JsString,
+        cue: &Float32Array,
+    ) -> Result<Vec<f32>, JsValue> {
+        let q = cue_snapshot(cue, self.inner.hidden_width())?;
+        let path = geometry_site(path)?;
+        self.inner
+            .read_keyed_prefix(&path, &q.to_vec())
+            .map_err(js_error)
+    }
+
+    /// Cue-only pullback at the existing cache position. No decoder or parameter update.
+    #[wasm_bindgen(js_name = readKeyedPrefixCueVjp)]
+    pub fn read_keyed_prefix_cue_vjp(
+        &self,
+        path: &JsString,
+        cue: &Float32Array,
+        upstream: &Float32Array,
+    ) -> Result<Vec<f32>, JsValue> {
+        // Even copying the site string can grow linear memory and detach a JS input view.
+        let width = self.inner.hidden_width();
+        let q = cue_snapshot(cue, width)?;
+        let dy = cue_snapshot(upstream, width)?;
+        let path = geometry_site(path)?;
+        self.inner
+            .read_keyed_prefix_cue_vjp(&path, &q.to_vec(), &dy.to_vec())
+            .map_err(js_error)
     }
 
     #[wasm_bindgen(getter, js_name = cacheValues)]

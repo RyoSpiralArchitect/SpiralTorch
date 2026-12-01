@@ -1,0 +1,30 @@
+{
+  "schema": "spiraltorch.role_margin_local_clients.v1",
+  "design_commit": "f0bbef562a511867d86cf55f72c105f8decce3f9",
+  "frozen_input_and_harness_commit": "f2264051e74c5f0709b60c0d02704379a5dcfed9",
+  "implementation_commit": "ec9fa798c56f6975786f50548af08588e870c2ad",
+  "rust": {
+    "toolchain": "1.100.0", "passed": 1422, "ignored": 1, "failed": 0,
+    "test": "cargo test --locked --offline -p st-nn --no-default-features --lib",
+    "log_sha256": "060220328f28f45f3368e5c596bdbff5a30e2cd656dd2f657eb3197cc8203860"
+  },
+  "python": {
+    "platform": "macOS arm64, CPU",
+    "installed_python": "3.12.6",
+    "second_interpreter": "3.9.6 in isolated, no-site mode, explicitly using the same unpacked abi3 wheel files",
+    "wheel_sha256": "61bb04335a538b03a0ca9fbbdb4c5d64a125475f70014c8bf8c3aa1f14b9e0f8",
+    "extension_sha256": "f82bf4f6bb8b383e6a63351bfb9e630df802f4f3e63dd8d8aa1c4c994eea4784",
+    "checked_installed_init_and_extension_against_wheel": true,
+    "torch_or_numpy_available": false, "control_bridge_byte_identical": true,
+    "bridge_sha256": "ecc3c26daed99106f2e3710f939efa71708b683457111337d5b454e4e47a1e9f"
+  },
+  "wasm": {
+    "features": ["nn", "portable-host-gelu", "portable-host-attention-exp"],
+    "wasm_bindgen": "0.2.129", "node": "24.14.0", "headless_chrome": "158.0.8127.88", "tsc": "5.9.2",
+    "wasm_sha256": "6fb37700d194907a860d1483425a53ffad105caf00f44f92b6a0893d09e2aa6f",
+    "checked_generated_and_shipped_types": true,
+    "comparison": "Both Node and Chrome compared every field of a moving and an already-satisfied proposal with the Python reference (absolute 2e-7 plus relative 2e-5 on numeric values). The normal browser demo also completed without the optional Python reference.",
+    "chrome_report_sha256": "5cce7c00eab322a710782e8cff9a537ff7bbb3f77f9f5e9f02eb02691a731f31"
+  },
+  "study": "One CPU run, frozen tiny synthetic training frames only. Public inference verified the candidate on both lanes. No new training, held-out evaluation, GPU, pretrained GPT-2, CI trigger or package release."
+}

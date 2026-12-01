@@ -1,8 +1,86 @@
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
+import type {CausalLmLineGradients} from 'spiraltorch-wasm';
+import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
+import type {PairedRoleCueGradient} from 'spiraltorch-wasm';
+
+export function pairedRoleScore(report: PairedRoleCueGradient): [number, boolean] {
+    const {half_difference, gaps} = report.score;
+    return [half_difference, gaps[0] > 0 && gaps[1] < 0];
+}
+
+export function roleCue(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): [Float32Array,string,string] {
+    return [a.roleCueLogits(b,d,16), c.roleCueNllGradientJson(b,d,4,16), a.pairedRoleCueGradientJson(c,b,d,7,4,16,'anchored_rank',0,1)];
+}
+
+export function marginProposal(a: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): string {
+    return a.proposeRoleCueMarginJson(b,d,7,4,16,0.015625,0.25);
+}
+
+export function normalizedRoleContrast(a: NativeCausalLmKeyedReadout, d: Float32Array): string {
+    return a.normalizedRoleContrastJson(d, 7, 4);
+}
+
+export function roleSite(a: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): [Float32Array, string] {
+    return [a.roleCueLogitsAt(b,d,16,"residual"), a.roleCueMarginGradientAtJson(b,d,7,4,16,"normalized")];
+}
+
+export function fitCueAxis(m: NativeCausalLm, path: string, flat: Uint32Array, lengths: Uint32Array, targets: Uint32Array): string {
+    return m.fitTokenCueAxisJson(path, flat, lengths, targets, 0, 16, 256);
+}
+
+export function cueFromObservedToken(m: NativeCausalLm, path: string, ids: Uint32Array, cue: Float32Array) {
+    const p: NativeCausalLmKeyedReadout = m.prepareTokenRoutedReadout(path, ids, 1024, 1, 3, 5);
+    try { const route: string | undefined = p.cueRouteJson(); return {route, logits:p.logits(cue, 1, null),
+        polarity:p.logits(cue, 1, 0.5), gradient:p.tokenNllGradientJson(cue, 7, 1, 0.5)}; }
+    finally { p.free(); }
+}
+
+export function cuedNextToken(m: NativeCausalLm, path: string, ids: Uint32Array, cue: Float32Array, target: number) {
+    const p: NativeCausalLmKeyedReadout = m.prepareKeyedReadout(path, ids, 1024);
+    try {
+        const logits: Float32Array = p.logits(cue, 1);
+        const report: string = p.tokenNllGradientJson(cue, target, 1);
+        const next = p.withSuffix(Uint32Array.of(target));
+        try { return {logits, report, count:next.tokenCount, width:p.width, cache:next.cacheValues}; }
+        finally { next.free(); }
+    } finally { p.free(); }
+}
+
+export function pairStep(model: NativeCausalLm, left: CausalLmLineGradients, right: CausalLmLineGradients) {
+    const alignment: string = model.geometryUnitPairAlignmentJson(left, right);
+    const step = model.stepGeometryUnitPair(left, right, 1/32);
+    const receipt: string = step.reportJson();
+    return {alignment, receipt, next: step.intoModel()};
+}
 
 export function usesPortableHostMath(model: NativeCausalLm): boolean {
     return model.hostAttentionExp === 'portable_libm_exp_f64.v1'
         && model.hostGeluTanh === 'portable_libm_tanh_f32.v1';
+}
+
+export function initDampedTransport(model: NativeCausalLm, path: string): number {
+    const damped = model.withDampedPrefixTransport(path, '{"rotation":"quarter_turn","retention":0.75}');
+    try { return damped.dampedPrefixTransportRetention(path); }
+    finally { damped.free(); }
+}
+
+export function initKeyedTransport(model: NativeCausalLm, path: string): number {
+    const branch = model.withKeyedDampedPrefixTransport(path, '{"learnable_retention":false}');
+    try { return branch.dampedPrefixTransportRetention(path); }
+    finally { branch.free(); }
+}
+
+export function queryCachedHistory(ctx: NativeCausalLmContext, path: string, cue: Float32Array): Float32Array {
+    if (cue.length !== ctx.keyedPrefixWidth(path)) throw Error('wrong cue width');
+    return ctx.readKeyedPrefix(path, cue);
+}
+
+export function cachedCueGradient(ctx: NativeCausalLmContext, path: string, cue: Float32Array, upstream: Float32Array): Float32Array {
+    return ctx.readKeyedPrefixCueVjp(path, cue, upstream);
+}
+
+export function scoreChoices(model: NativeCausalLm, prompt: Uint32Array, choices: Uint32Array, gold: number): string {
+    return model.scoreTokenMenuJson(prompt, choices, gold);
 }
 
 export function chunkedPrefill(model: NativeCausalLm, ids: Uint32Array) {

@@ -1,0 +1,340 @@
+{
+  "folds": [
+    {
+      "direct_conflicts_minimum_misses": 0,
+      "groups": [
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 2,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        },
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 3,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        },
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 4,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        },
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 5,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        }
+      ],
+      "minimum_misses": 0,
+      "relaxed_max_possible": 36,
+      "weak_lanes": 36
+    },
+    {
+      "direct_conflicts_minimum_misses": 0,
+      "groups": [
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 0,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        },
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 1,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        },
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 4,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        },
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 5,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        }
+      ],
+      "minimum_misses": 0,
+      "relaxed_max_possible": 36,
+      "weak_lanes": 36
+    },
+    {
+      "direct_conflicts_minimum_misses": 0,
+      "groups": [
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 0,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        },
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 1,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        },
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 2,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        },
+        {
+          "direct_conflicts_minimum_misses": 0,
+          "marker_id": 3,
+          "minimum_misses": 0,
+          "opposite_order_witness": null,
+          "relaxed_max_possible": 9,
+          "required_orders": [
+            [
+              7,
+              6,
+              3
+            ],
+            [
+              8,
+              6,
+              3
+            ],
+            [
+              8,
+              7,
+              3
+            ]
+          ],
+          "weak_lanes": 9
+        }
+      ],
+      "minimum_misses": 0,
+      "relaxed_max_possible": 36,
+      "weak_lanes": 36
+    }
+  ],
+  "model_calls": 0,
+  "parent_plan_sha256": "46df4591b81f22f0f45af52539dbf52f1ab9f854cd5cea092bf1717c0bd07947",
+  "pooled": {
+    "direct_conflicts_minimum_misses": 0,
+    "minimum_misses": 0,
+    "relaxed_max_possible": 108,
+    "weak_lanes": 108
+  },
+  "role_updates": 0,
+  "schema": "spiraltorch.normalized_role_marker_order_bound.v1",
+  "scope": "initially weak training lanes; independent arbitrary token offsets per observed marker per fold",
+  "test_prefixes": 0
+}

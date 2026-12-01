@@ -1,0 +1,97 @@
+{
+  "counts": {
+    "axis_fits": 3,
+    "axis_training_rows": 216,
+    "ce_lane_gradients": 1728,
+    "cue_updates": 60,
+    "decoder_updates": 0,
+    "paired_gradients": 1296,
+    "scored_logits": 648
+  },
+  "folds": [
+    {
+      "nll_ok": false,
+      "posthoc_held_marker_coordinates": [
+        -0.8177860975265503,
+        -0.6800600290298462
+      ],
+      "primary": false
+    },
+    {
+      "nll_ok": false,
+      "posthoc_held_marker_coordinates": [
+        1.0,
+        -1.0
+      ],
+      "primary": false
+    },
+    {
+      "nll_ok": false,
+      "posthoc_held_marker_coordinates": [
+        -0.8054055571556091,
+        1.0
+      ],
+      "primary": false
+    }
+  ],
+  "input_id": "b34e5cebc7fac0f0a2162a4b14c634ee6f948be69a6cb1454f6f727e26120e5e",
+  "nll_ok": false,
+  "primary": false,
+  "result_sha256": "30b04f59e279cb7051586be7dcabbd8bf9b84173bdb1801e3c288dab9282b18b",
+  "summary": {
+    "binary": {
+      "both_correct": 0,
+      "both_wrong": 0,
+      "mean_nll": 2.4891325659190864,
+      "mean_worst_margin": -0.3785571936104033,
+      "pairs": 54,
+      "same_payload": 54,
+      "tied": 0
+    },
+    "ce": {
+      "both_correct": 0,
+      "both_wrong": 0,
+      "mean_nll": 2.488796461923913,
+      "mean_worst_margin": -0.37786852195858955,
+      "pairs": 54,
+      "same_payload": 54,
+      "tied": 0
+    },
+    "neutral": {
+      "both_correct": 0,
+      "both_wrong": 0,
+      "mean_nll": 2.4914727181135587,
+      "mean_worst_margin": -0.3789851826926072,
+      "pairs": 54,
+      "same_payload": 54,
+      "tied": 0
+    },
+    "rank": {
+      "both_correct": 0,
+      "both_wrong": 0,
+      "mean_nll": 2.4891186528363956,
+      "mean_worst_margin": -0.37856949658857453,
+      "pairs": 54,
+      "same_payload": 54,
+      "tied": 0
+    },
+    "shared": {
+      "both_correct": 0,
+      "both_wrong": 0,
+      "mean_nll": 2.4866210096719876,
+      "mean_worst_margin": -0.37581521686580444,
+      "pairs": 54,
+      "same_payload": 54,
+      "tied": 0
+    },
+    "weakest_lane": {
+      "both_correct": 0,
+      "both_wrong": 0,
+      "mean_nll": 2.489036476736081,
+      "mean_worst_margin": -0.3784392745130592,
+      "pairs": 54,
+      "same_payload": 54,
+      "tied": 0
+    }
+  }
+}

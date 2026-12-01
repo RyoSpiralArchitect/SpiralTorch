@@ -1,0 +1,145 @@
+{
+  "schema": "spiraltorch.keyed_prefix_package_check.v1",
+  "scope": "Source-build, CPU-only, artificial decoder and synthetic recall. No pretrained evaluation or performance measurement.",
+  "package_source": {
+    "revision": "97eba3d2c605176f9b43612202076ee032782cb1",
+    "lock_blob": "084e3677042f93ff1ce32c3fe6a3051d86ed9fbf",
+    "rust": "1.100.0",
+    "python_features": "python-default,cpu,portable-host-gelu,portable-host-attention-exp",
+    "wasm_features": "nn,portable-host-gelu,portable-host-attention-exp",
+    "cache_fixture_sha256": "1c76e3a53b92ec9d7496dbd84f2d348abe550656b5afd61822dc27d53d1e21e7"
+  },
+  "installed_wheels": {
+    "linux_x86_64": {
+      "python": "3.12.14",
+      "wheel": "spiraltorch-0.4.33-cp38-abi3-linux_x86_64.whl",
+      "wheel_sha256": "fd1830343545b4ef754f489b0933dcf53820fb80af1a992ad8237976f5b4df90",
+      "extension_sha256": "342f3d3ed5e99452234cfa9926d10ab964e26f19ed1c2e415c28f04b37e292d9",
+      "installed_files_verified": true,
+      "absent": {
+        "torch": true,
+        "numpy": true
+      }
+    },
+    "macos_arm64": {
+      "python": "3.12.6",
+      "wheel": "spiraltorch-0.4.33-cp38-abi3-macosx_11_0_arm64.whl",
+      "wheel_sha256": "382dfabacfd831c604b1c3cb363872a7995c1eeb69600a93a054cb73df349950",
+      "extension_sha256": "e830366aec160fe5865d7a5d4ea6084b6cf0e6c8f0974edb3cc44a4a2e720be9",
+      "installed_files_verified": true,
+      "absent": {
+        "torch": true,
+        "numpy": true
+      }
+    }
+  },
+  "web_package": {
+    "generator": "wasm-bindgen 0.2.129 --target web",
+    "loader_sha256": "742ffc57b74661ac5cfa70e2f34dfc92cb13f175d259d6eeca69043c09df0a36",
+    "wasm_sha256": "b8392f7d1ced3220c4b7a3869923037a1a1f1cb7f7398294f476410749c218e9",
+    "inline_js_sha256": [
+      "84aa9e7e176c00a2a119dfc8d24786d7d29b4849319925db509d2833fbc7818b",
+      "0c11c815b1165ceacd274783411ef7f810fe6e653445df66e211d986dddd5155",
+      "57aa5860930daaae484cfd5ceab1916104283509e6c71e9892cd38ed6226fddd"
+    ],
+    "runtimes": [
+      "Node 22.14.0 Linux x86_64",
+      "Node 24.14.0 macOS arm64",
+      "Chrome 158.0.8127.88 macOS arm64 (headless, GPU disabled)"
+    ]
+  },
+  "python_wasm_python": {
+    "keyed_linux_and_mac": {
+      "arm": "keyed",
+      "scope": "artificial model; not a language-quality measure",
+      "python_to_wasm_id": "sha256:2338385b487fc33b4e3ab7effa04c51d388f87c6f1680a87efc21b6c2edaea3b",
+      "wasm_to_python_id": "sha256:d5442d1ea8ab86b34581f14c1ace70e3c3e8598e6f5b7ed115e75b6d2d7bde35",
+      "independent_end_bytes_equal": true,
+      "max_abs_python_to_wasm": 0,
+      "max_abs_independent_endpoint": 0,
+      "max_abs_wasm_full_vs_cached": 0,
+      "max_abs_wasm_to_python": 0,
+      "max_abs_wasm_to_python_cached": 0
+    },
+    "uniform_linux": {
+      "arm": "uniform",
+      "scope": "artificial model; not a language-quality measure",
+      "python_to_wasm_id": "sha256:b65f5e2d1ce2c6f13d57977381a0b943d726fc84f5197ba8a88a9219b6c28770",
+      "wasm_to_python_id": "sha256:7aeb0cb01c761f8e3c57f4bf329dcaae7bdac52af2fec4544462d732cf43fa77",
+      "independent_end_bytes_equal": true,
+      "max_abs_python_to_wasm": 0,
+      "max_abs_independent_endpoint": 0,
+      "max_abs_wasm_full_vs_cached": 0,
+      "max_abs_wasm_to_python": 0,
+      "max_abs_wasm_to_python_cached": 0
+    }
+  },
+  "synthetic_recall_linux_and_mac": {
+    "execution": "rust_via_python",
+    "train_cases": 16,
+    "evaluation_cases": 16,
+    "updates_per_arm": 1,
+    "trainable_scalars": 4,
+    "arms": {
+      "uniform": {
+        "gate": 0,
+        "bias": 0,
+        "origin": "sha256:759d3a974857020a1b23ee597d8d2e82f61402006975ebe296473fb260bb2a00",
+        "endpoint": "sha256:759d3a974857020a1b23ee597d8d2e82f61402006975ebe296473fb260bb2a00",
+        "strict_correct": 0,
+        "ties": 16,
+        "both_queries": 0,
+        "mse": 1,
+        "max_abs_oracle": 0
+      },
+      "keyed": {
+        "gate": 0.23282523,
+        "bias": 0,
+        "origin": "sha256:77561b99cfdf5ec91473d3f7a2900b7df4f7e0e5521aa7813a85e7f478e5b103",
+        "endpoint": "sha256:1110a9fde8985e4d5eda389ad2baa7b570b6ae74bc36f0eb07e83866ec6ef0f3",
+        "strict_correct": 16,
+        "ties": 0,
+        "both_queries": 8,
+        "mse": 0.9476236540495325,
+        "max_abs_oracle": 8.464017299536497e-10
+      }
+    }
+  },
+  "pinned_cue_bridge": {
+    "python_reference_sha256": "dd5954c7f6e5efdd8b00c1eb96f3b06c5921ab95282ca8dd930ae7ee4c5e9ec7",
+    "linux_node_and_mac_chrome": {
+      "trained_cases": 3,
+      "max_abs_cached": 0,
+      "python_bridge": true,
+      "max_abs_python": 2.9798889134013962e-8,
+      "exact_trained_ids": 3,
+      "fixed_reference_cases": 3,
+      "exact_fixed_ids": 3,
+      "menu_reference_cases": 3,
+      "max_abs_menu": 0,
+      "unit_pair_references": 3,
+      "exact_unit_pair_ids": 3,
+      "pinned_cached_cue_references": 9
+    }
+  },
+  "checks": {
+    "rust_no_default_features": {
+      "passed": 1402,
+      "ignored": 1,
+      "ignored_reason": "Private saved gradient buffers required; not part of this check.",
+      "corrected_test_blob": "a59e5ceeb5628e6dc89c333c7090f833cacbedd4"
+    },
+    "python_per_platform": {
+      "damped_prefix": 6,
+      "checkpoint_io": 4
+    },
+    "mac_study_harness_including_artificial_integration": 8,
+    "browser_test_page": {
+      "blob": "2978682dbdb0685fdd8eebcabe8fa883b5ed9e81",
+      "no_flag": "passed without fetching a reference",
+      "with_reference": "passed with nine pinned cue reads",
+      "missing_reference": "Missing Python keyed bridge: HTTP 404",
+      "null_reference": "Invalid Python keyed bridge"
+    }
+  }
+}

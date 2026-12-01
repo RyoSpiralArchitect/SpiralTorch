@@ -45,6 +45,13 @@ import {checkNativeCausalLm} from './native_causal_lm.mjs';
 import {checkCachedSuffix} from './native_causal_lm_cache.mjs';
 import {checkChunkedPrefill} from './native_chunked_prefill.mjs';
 import {checkPrefixTransport} from './native_prefix_transport.mjs';
+import {checkDampedPrefixTransport} from './native_damped_prefix_transport.mjs';
+import {checkKeyedReadout} from './native_keyed_readout.mjs';
+import {checkTokenCueRoute} from './native_token_cue_route.mjs';
+import {checkCueAxis} from './native_cue_axis.mjs';
+import {checkRoleCue} from './native_role_cue.mjs';
+import {checkRoleMargin} from './native_role_margin.mjs';
+import {checkRoleSites} from './native_role_sites.mjs';
 import {checkCachedLines} from './native_cached_lines.mjs';
 import {checkLineGradients} from './native_line_gradients.mjs';
 import {checkLineOwners} from './native_line_owners.mjs';
@@ -55,13 +62,32 @@ import {checkLineSession} from './native_line_session.mjs';
 const result = document.getElementById('result');
 try {
   const M = await import('../pkg/spiraltorch_wasm.js');
-  await M.default();
+  const wasm = await M.default();
   const fixture = await (await fetch('./native_causal_lm_fixture.json')).json();
   const report = checkNativeCausalLm(M, fixture);
   const models = await (await fetch('./native_causal_lm_cache_fixture.json')).json();
+  report.token_cue_route = checkTokenCueRoute(M, models, await (await fetch('./native_token_cue_midpoints.json')).json());
+  report.fitted_cue_axis = checkCueAxis(M, models);
+  report.role_cue = checkRoleCue(M, models);
+  report.role_margin = checkRoleMargin(M, models);
+  report.role_sites = checkRoleSites(M, models, await (await fetch('./native_role_site_case.json')).json(),
+    undefined, await (await fetch('./native_normalized_role_witness.json')).json());
+  report.keyed_next_token = checkKeyedReadout(M, models);
   report.cached = checkCachedSuffix(M, models);
   report.chunked_prefill = checkChunkedPrefill(M, models);
   report.prefix_transport = checkPrefixTransport(M, models, await (await fetch('./native_prefix_transport_fixture.json')).json());
+  report.damped_prefix_transport = checkDampedPrefixTransport(M, models);
+  const query = new URLSearchParams(location.search);
+  let keyedReference;
+  if (query.has('keyed-bridge')) {
+    const response = await fetch('./native_keyed_python_bridge.json', {cache: 'no-store'});
+    if (!response.ok) throw Error('Missing Python keyed bridge: HTTP ' + response.status);
+    keyedReference = await response.json();
+    if (!keyedReference || typeof keyedReference !== 'object' || Array.isArray(keyedReference)) {
+      throw Error('Invalid Python keyed bridge');
+    }
+  }
+  report.keyed_damped_prefix_transport = checkDampedPrefixTransport(M, models, keyedReference, true, wasm);
   let portable, owners, ray;
   const ownersRef=await (await fetch('./native_line_owners_bridge.json')).json();
   report.line_anchor_kl=checkLineAnchorKl(M,models,ownersRef);
@@ -76,7 +102,7 @@ try {
   const link = document.getElementById('line-download');
   link.href = URL.createObjectURL(new Blob([JSON.stringify(portable)],{type:'application/json'}));
   link.hidden = false;
-  if (new URLSearchParams(location.search).has('capture')) {
+  if (query.has('capture')) {
     document.getElementById('ray-transfer').textContent = JSON.stringify(ray);
     document.getElementById('owner-transfer').textContent = JSON.stringify(owners);
     document.getElementById('line-transfer').textContent = await (await fetch(link.href)).text();

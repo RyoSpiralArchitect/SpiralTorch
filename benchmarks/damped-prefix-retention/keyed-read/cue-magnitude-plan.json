@@ -1,0 +1,16 @@
+{
+  "schema": "spiraltorch.cue_magnitude_plan.v1",
+  "fixture_sha256": "1c76e3a53b92ec9d7496dbd84f2d348abe550656b5afd61822dc27d53d1e21e7",
+  "split_id": "3ca2170665c83f6a98b92611f59c7bbec2c09c44f94771c9f5e86226b5ad388a",
+  "positive_id": 3, "negative_id": 5, "vocab": 11, "position": 0,
+  "targets": [1, 4, 7], "seeds": [32471, 58213, 91367],
+  "site": "transformer.h.1.mlp", "max_cache_values": 256,
+  "suffixes_per_partition": 8, "noise_tokens": 4,
+  "gain": 16.0, "steps": 4, "step_l2": 0.0625,
+  "arms": ["neutral", "coordinate", "unit_polarity", "rms_polarity"],
+  "task": "Sort all non-anchor token IDs. At zero-based rank i the label is targets[i % 3], independent of embeddings, scores and signs. Within fold j withhold all markers satisfying (i // 3 + i % 3) % 3 == j. Each class holds out one marker per fold. This is a public synthetic marker rule, not language modeling on real text.",
+  "contexts": "Cross all six training markers with the same eight training suffixes, and all nine markers with eight new suffixes. In each fold sample noise for BOTH partitions only from non-withheld IDs, so withheld markers never appear in any training input. These tokens are still present in the frozen embedding table and output vocabulary. Never repeat a suffix across draws or folds. Evaluate unseen input markers as primary, report seen markers separately. The 216 scored contexts reuse 24 distinct evaluation tails and nine tokens: they are not independent trials.",
+  "controls": "Same routed prefixes, single shared zero-initialized 3-vector, full-vocab NLL, normalized full-batch descent, four L2=1/16 steps for each fitted arm. Keep model frozen. Coordinate uses the signed clipped distance coordinate. Unit polarity applies -1/0/+1. RMS polarity replaces nonzero magnitude with the training RMS within its sign (global training RMS if that sign was missing). Both controls operate before the nonlinear history read; zero stays zero. Neutral never updates. Radius calibration sees no labels or test inputs. No retraining or tuning after inspection.",
+  "gate": "Require at least two distinct nonzero magnitudes within one sign across held-out markers, lower mean full-vocab NLL for coordinate than BOTH polarity controls on unseen markers in EACH fold, and lower pooled unseen NLL for EACH of the three targets vs both controls. Top-1, seen-marker results and neutral comparisons are descriptive. A pass is limited to this fixture.",
+  "budget": {"model_updates": 0, "cue_updates": 36, "native_gradient_calls": 1728, "scored_logits": 864}
+}

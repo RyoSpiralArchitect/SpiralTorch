@@ -1,11 +1,27 @@
 //! Thin owner transport; no key/value mutation or geometry semantics in Python.
-use super::{dimension, error, limit, tokens, PyNativeCausalLm, PyNdTensor};
+use super::{dimension, error, limit, reject_bool, tokens, PyNativeCausalLm, PyNdTensor};
 use pyo3::prelude::*;
 use st_nn::causal_lm::NativeCausalLmContext;
 
 #[pyclass(name = "NativeCausalLmContext", module = "spiraltorch")]
 pub struct PyNativeCausalLmContext {
     inner: NativeCausalLmContext,
+}
+
+fn hidden_row(value: &Bound<'_, PyAny>, width: usize, role: &str) -> PyResult<Vec<f32>> {
+    if value.len()? != width {
+        return Err(error(format!(
+            "keyed prefix {role} must have exactly the placement width"
+        )));
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(width).map_err(error)?;
+    for i in 0..width {
+        let v = value.get_item(i)?;
+        reject_bool(&v)?;
+        raw.push(v.extract::<f32>()?);
+    }
+    Ok(raw)
 }
 
 #[pymethods]
@@ -81,6 +97,35 @@ impl PyNativeCausalLmContext {
             .map(|inner| PyNdTensor { inner })
             .map_err(error)
     }
+    fn keyed_prefix_width(&self, path: &str) -> PyResult<usize> {
+        self.inner.keyed_prefix_width(path).map_err(error)
+    }
+    /// Read the cached pre-gate geometry with a hidden-width cue without appending a token.
+    fn read_keyed_prefix(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        cue: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<f32>> {
+        let width = self.inner.keyed_prefix_width(path).map_err(error)?;
+        let raw = hidden_row(cue, width, "cue")?;
+        py.detach(|| self.inner.read_keyed_prefix(path, &raw))
+            .map_err(error)
+    }
+    /// Differentiate a cached read with respect to its cue, holding the history fixed.
+    fn read_keyed_prefix_cue_vjp(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        cue: &Bound<'_, PyAny>,
+        upstream: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<f32>> {
+        let width = self.inner.keyed_prefix_width(path).map_err(error)?;
+        let q = hidden_row(cue, width, "cue")?;
+        let dy = hidden_row(upstream, width, "upstream")?;
+        py.detach(|| self.inner.read_keyed_prefix_cue_vjp(path, &q, &dy))
+            .map_err(error)
+    }
     #[getter]
     fn token_ids(&self) -> Vec<usize> {
         self.inner.token_ids().to_vec()
@@ -113,5 +158,252 @@ impl PyNativeCausalLmContext {
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyNativeCausalLmContext>()?;
+    module.add_class::<PyKeyedReadout>()?;
     Ok(())
+}
+
+#[pyclass(name = "NativeCausalLmKeyedReadout", module = "spiraltorch", frozen)]
+pub(super) struct PyKeyedReadout(pub(super) st_nn::causal_lm::NativeCausalLmKeyedReadout);
+
+fn gain_value(v: &Bound<'_, PyAny>) -> PyResult<f32> {
+    reject_bool(v)?;
+    let n = v.extract::<f32>()?;
+    if !n.is_finite() {
+        return Err(error("gain must be finite f32"));
+    }
+    Ok(n)
+}
+
+#[pymethods]
+impl PyKeyedReadout {
+    #[getter]
+    fn cue_route(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .cue_route()
+            .map(|r| crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?))
+            .transpose()
+    }
+    #[getter]
+    fn width(&self) -> usize {
+        self.0.width()
+    }
+    #[getter]
+    fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+    fn with_suffix(&self, py: Python<'_>, suffix_ids: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.with_suffix(&ids))
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(cue, gain, *, polarity_radius=None))]
+    fn logits(
+        &self,
+        py: Python<'_>,
+        cue: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        polarity_radius: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<f32>> {
+        let g = gain_value(gain)?;
+        let response = cue_response(polarity_radius)?;
+        self.0.cue_multiplier(response).map_err(error)?;
+        let q = hidden_row(cue, self.width(), "cue")?;
+        py.detach(|| self.0.logits_with_response(&q, g, response))
+            .map_err(error)
+    }
+    #[pyo3(signature=(cue, target_id, gain, *, polarity_radius=None))]
+    fn token_nll_gradient(
+        &self,
+        py: Python<'_>,
+        cue: &Bound<'_, PyAny>,
+        target_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        polarity_radius: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let g = gain_value(gain)?;
+        let id = dimension(target_id)?;
+        let response = cue_response(polarity_radius)?;
+        self.0.cue_multiplier(response).map_err(error)?;
+        let q = hidden_row(cue, self.width(), "cue")?;
+        let report = py
+            .detach(|| self.0.token_nll_gradient_with_response(&q, id, g, response))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    fn role_cue_logits(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<f32>> {
+        let (b, d) = self.role_vectors(shared, role)?;
+        let g = gain_value(gain)?;
+        py.detach(|| self.0.role_cue_logits(&b, &d, g))
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(shared, role, gain, *, site))]
+    fn role_cue_logits_at(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        site: &str,
+    ) -> PyResult<Vec<f32>> {
+        let site = st_nn::causal_lm::CausalLmRoleSite::from_name(site).map_err(error)?;
+        let (b, d) = self.role_vectors(shared, role)?;
+        let g = gain_value(gain)?;
+        py.detach(|| self.0.role_cue_logits_at(&b, &d, g, site))
+            .map_err(error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(shared, role, preferred_id, alternative_id, gain, *, site))]
+    fn role_cue_margin_gradient_at(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        preferred_id: &Bound<'_, PyAny>,
+        alternative_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        site: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let site = st_nn::causal_lm::CausalLmRoleSite::from_name(site).map_err(error)?;
+        let ids = [dimension(preferred_id)?, dimension(alternative_id)?];
+        let (b, d) = self.role_vectors(shared, role)?;
+        let g = gain_value(gain)?;
+        let r = py
+            .detach(|| self.0.role_cue_margin_gradient_at(&b, &d, ids, g, site))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+
+    /// Predict the post-normalization effect of a role displacement on two logits.
+    fn normalized_role_contrast(
+        &self,
+        py: Python<'_>,
+        displacement: &Bound<'_, PyAny>,
+        preferred_id: &Bound<'_, PyAny>,
+        alternative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let ids = [dimension(preferred_id)?, dimension(alternative_id)?];
+        let d = hidden_row(displacement, self.width(), "role displacement")?;
+        let r = py
+            .detach(|| self.0.normalized_role_contrast(&d, ids))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+
+    fn role_cue_nll_gradient(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        target_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (b, d) = self.role_vectors(shared, role)?;
+        let (id, g) = (dimension(target_id)?, gain_value(gain)?);
+        let r = py
+            .detach(|| self.0.role_cue_nll_gradient(&b, &d, id, g))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(shared, role, preferred_id, alternative_id, gain, *, target_margin, max_distance))]
+    fn propose_role_cue_margin(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        preferred_id: &Bound<'_, PyAny>,
+        alternative_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        target_margin: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let ids = [dimension(preferred_id)?, dimension(alternative_id)?];
+        let g = gain_value(gain)?;
+        reject_bool(target_margin)?;
+        reject_bool(max_distance)?;
+        let (target, cap) = (
+            target_margin.extract::<f64>()?,
+            max_distance.extract::<f64>()?,
+        );
+        let (b, d) = self.role_vectors(shared, role)?;
+        let report = py
+            .detach(|| self.0.propose_role_cue_margin(&b, &d, ids, g, target, cap))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(other, shared, role, first_id, second_id, gain, objective, *, reference_center=None, stiffness=None))]
+    fn paired_role_cue_gradient(
+        &self,
+        py: Python<'_>,
+        other: &Self,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        first_id: &Bound<'_, PyAny>,
+        second_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        objective: &str,
+        reference_center: Option<&Bound<'_, PyAny>>,
+        stiffness: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let obj = super::paired_gap::objective(objective, reference_center, stiffness)?;
+        let (b, d) = self.role_vectors(shared, role)?;
+        let ids = [dimension(first_id)?, dimension(second_id)?];
+        let g = gain_value(gain)?;
+        let r = py
+            .detach(|| {
+                self.0
+                    .paired_role_cue_gradient(&other.0, &b, &d, ids, g, obj)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+}
+
+impl PyKeyedReadout {
+    fn role_vectors(
+        &self,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        Ok((
+            hidden_row(shared, self.width(), "shared cue")?,
+            hidden_row(role, self.width(), "role cue")?,
+        ))
+    }
+}
+
+fn cue_response(
+    radius: Option<&Bound<'_, PyAny>>,
+) -> PyResult<st_nn::causal_lm::CausalLmCueResponse> {
+    use st_nn::causal_lm::CausalLmCueResponse;
+    match radius {
+        None => Ok(CausalLmCueResponse::Coordinate),
+        Some(r) => {
+            reject_bool(r)?;
+            Ok(CausalLmCueResponse::Polarity {
+                radius: r.extract::<f64>()?,
+            })
+        }
+    }
 }

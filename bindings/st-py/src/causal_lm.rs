@@ -295,8 +295,147 @@ impl PyNativeCausalLmLoraGradients {
     }
 }
 
+impl PyNativeCausalLm {
+    fn attach_damped(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        options: Option<&Bound<'_, PyString>>,
+        keyed: bool,
+    ) -> PyResult<Self> {
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let options = options
+            .map(|s| session_input::text_bytes(s, NativeCausalLm::MAX_DAMPED_OPTIONS_BYTES))
+            .transpose()?;
+        let json = options.as_ref().map_or(b"{}".as_slice(), |s| s.as_bytes());
+        py.detach(|| {
+            if keyed {
+                self.inner
+                    .with_keyed_damped_prefix_transport_json(path, json)
+            } else {
+                self.inner.with_damped_prefix_transport_json(path, json)
+            }
+        })
+        .map(|inner| Self { inner })
+        .map_err(error)
+    }
+}
+
+impl PyNativeCausalLm {
+    fn prepare_cue_readout(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        prompt_ids: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+        route: Option<st_nn::causal_lm::CausalLmTokenCueRoute>,
+    ) -> PyResult<context::PyKeyedReadout> {
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let cap = limit(
+            max_cache_values,
+            st_nn::causal_lm::NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+        )?;
+        let n = prompt_ids.len()?;
+        let count = match route {
+            Some(r) => self.inner.token_routed_readout_input_count(path, n, cap, r),
+            None => self.inner.keyed_readout_input_count(path, n, cap),
+        }
+        .map_err(error)?;
+        let ids = tokens(prompt_ids, count)?;
+        py.detach(|| match route {
+            Some(r) => self.inner.prepare_token_routed_readout(path, &ids, cap, r),
+            None => self.inner.prepare_keyed_readout(path, &ids, cap),
+        })
+        .map(context::PyKeyedReadout)
+        .map_err(error)
+    }
+}
+
 #[pymethods]
 impl PyNativeCausalLm {
+    /// Select two observed training IDs by their next-token cue gradients at zero cue.
+    #[pyo3(signature=(path, flat_prompt_ids, lengths, targets, *, position, gain, max_cache_values=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn fit_token_cue_axis(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        flat_prompt_ids: &Bound<'_, PyAny>,
+        lengths: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        use st_nn::causal_lm::{CausalLmCueAxisOptions, NativeCausalLmContext};
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let path = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        reject_bool(gain)?;
+        let options = CausalLmCueAxisOptions {
+            position: dimension(position)?,
+            gain: gain.extract()?,
+            max_cache_values: limit(
+                max_cache_values,
+                NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+            )?,
+        };
+        let n = lengths.len()?;
+        if !(2..=NativeCausalLm::MAX_CUE_AXIS_ROWS).contains(&n) || n != targets.len()? {
+            return Err(error(
+                "cue axis needs one target per training prefix and 2..256 rows",
+            ));
+        }
+        let lengths = tokens(lengths, n)?;
+        let count = self
+            .inner
+            .cue_axis_input_count(path, &lengths, options)
+            .map_err(error)?;
+        let flat = tokens(flat_prompt_ids, count)?;
+        let targets = tokens(targets, n)?;
+        let fit = py
+            .detach(|| {
+                self.inner
+                    .fit_token_cue_axis(path, &flat, &lengths, &targets, options)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(fit).map_err(error)?)
+    }
+
+    /// Prepare one cached prefix for cue-conditioned prediction and cue-only token learning.
+    #[pyo3(signature=(path,prompt_ids,*,max_cache_values=None))]
+    fn prepare_keyed_readout(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        prompt_ids: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<context::PyKeyedReadout> {
+        self.prepare_cue_readout(py, path, prompt_ids, max_cache_values, None)
+    }
+
+    /// Route one learned cue by a known input token's position between two frozen embeddings.
+    #[pyo3(signature=(path,prompt_ids,*,position,positive_id,negative_id,max_cache_values=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_token_routed_readout(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        prompt_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<context::PyKeyedReadout> {
+        let route = st_nn::causal_lm::CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        self.prepare_cue_readout(py, path, prompt_ids, max_cache_values, Some(route))
+    }
+
     /// Train a fixed-left rank-one update in a native attention projection.
     #[pyo3(signature=(site, *, layer, left_f64le, right_f64le=None))]
     fn rank_one_projection(
@@ -494,6 +633,29 @@ impl PyNativeCausalLm {
         })
         .map(|inner| PyNativeCausalLmAdaptationGradients { inner })
         .map_err(error)
+    }
+
+    /// Factor a single gold NLL into menu choice and coverage, with no gradient or vocabulary export.
+    #[pyo3(signature=(prompt_ids, choices, *, gold_index))]
+    fn score_token_menu(
+        &self,
+        py: Python<'_>,
+        prompt_ids: &Bound<'_, PyAny>,
+        choices: &Bound<'_, PyAny>,
+        gold_index: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let gold = dimension(gold_index)?;
+        let k = choices.len()?;
+        let n = self
+            .inner
+            .token_menu_score_input_count(prompt_ids.len()?, k, gold)
+            .map_err(error)?;
+        let choices = tokens(choices, k)?;
+        let prompt = tokens(prompt_ids, n)?;
+        let report = py
+            .detach(|| self.inner.score_token_menu(&prompt, &choices, gold))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
     }
 
     /// Supervise one next-token decision. No prompt or stop token contributes a loss.
@@ -1195,6 +1357,45 @@ impl PyNativeCausalLm {
         .map_err(error)
     }
 
+    /// Same-origin equal-length directions on trainable geometry only. No model work.
+    fn geometry_unit_pair_alignment(
+        &self,
+        py: Python<'_>,
+        left: &PyNativeCausalLmAdaptationGradients,
+        right: &PyNativeCausalLmAdaptationGradients,
+    ) -> PyResult<Py<PyAny>> {
+        let r = py
+            .detach(|| {
+                self.inner
+                    .geometry_unit_pair_alignment(&left.inner, &right.inner)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+
+    /// Average the two unit-gradient steps without amplifying the part left after cancellation.
+    #[pyo3(signature=(left, right, *, member_l2))]
+    fn step_geometry_unit_pair(
+        &self,
+        py: Python<'_>,
+        left: &PyNativeCausalLmAdaptationGradients,
+        right: &PyNativeCausalLmAdaptationGradients,
+        member_l2: &Bound<'_, PyAny>,
+    ) -> PyResult<(Self, Py<PyAny>)> {
+        reject_bool(member_l2)?;
+        let distance = member_l2.extract::<f64>()?;
+        let (inner, r) = py
+            .detach(|| {
+                self.inner
+                    .step_geometry_unit_pair(&left.inner, &right.inner, distance)
+            })
+            .map_err(error)?;
+        Ok((
+            Self { inner },
+            crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)?,
+        ))
+    }
+
     /// Advance only geometry using a sealed gradient and a previously measured step length.
     fn step_geometry_sgd_at_distance(
         &self,
@@ -1568,6 +1769,35 @@ impl PyNativeCausalLm {
         let path = std::str::from_utf8(bytes.as_bytes()).map_err(error)?;
         py.detach(|| self.inner.with_single_geometry_at(path))
             .map(|inner| Self { inner })
+            .map_err(error)
+    }
+
+    /// Attach a causal prefix adapter with trainable gate, bias and retention.
+    #[pyo3(signature = (path, options_json=None))]
+    fn with_damped_prefix_transport(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        options_json: Option<&Bound<'_, PyString>>,
+    ) -> PyResult<Self> {
+        self.attach_damped(py, path, options_json, false)
+    }
+
+    /// Weight transported history by the current hidden row's disk similarity to earlier rows.
+    #[pyo3(signature = (path, options_json=None))]
+    fn with_keyed_damped_prefix_transport(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        options_json: Option<&Bound<'_, PyString>>,
+    ) -> PyResult<Self> {
+        self.attach_damped(py, path, options_json, true)
+    }
+
+    fn damped_prefix_transport_retention(&self, path: &Bound<'_, PyString>) -> PyResult<f64> {
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        self.inner
+            .damped_prefix_transport_retention(std::str::from_utf8(path.as_bytes()).map_err(error)?)
             .map_err(error)
     }
 

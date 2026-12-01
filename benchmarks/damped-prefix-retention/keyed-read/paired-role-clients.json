@@ -1,0 +1,31 @@
+{
+  "schema": "spiraltorch.paired_role_local_clients.v1",
+  "registered_plan_commit": "850b010c648b4caac5c33a734d90d2cccec2f8f6",
+  "implementation_commit": "a8d217dfc97b7324156d8f73c116d1759eb99265",
+  "platform": "macOS arm64, CPU and WebAssembly host memory; no GPU, remote CI or release",
+  "rust": {
+    "toolchain": "1.100.0",
+    "test": "cargo test --locked --offline -p st-nn --no-default-features --lib",
+    "passed": 1420, "ignored": 1,
+    "log_sha256": "725bf2fa26cab4d13213fa9cf54a96129cd1d1cf776333933990dedf2b291172",
+    "first_failure": "The four objectives matched finite differences. The new test misidentified 144 vocabulary projections as decoder replays. The corrected test requires exactly 144 projections and zero decoder blocks/replays or cached attention/MLP rows; production code did not change for this correction.",
+    "first_failure_log_sha256": "1dafed1fba9457390211e269c528f524a6cee276f1f8aa672fe0781efef5eaa5"
+  },
+  "python": {
+    "versions": ["3.9.6", "3.12.6"],
+    "wheel_sha256": "d49d485f366442f92995880fd379b72173ee56f58f6e95573cbc93f15337e3bd",
+    "native_extension_sha256": "baa136285d26b49cbf2ee99f78e373074cd0747590f2bb9e12f8afe88d6cc245",
+    "installed_init_and_extension_match_wheel": true, "torch_or_numpy_installed": false,
+    "bridges_byte_identical": true,
+    "bridge_sha256": "000b230478db94f05bfd281be669a990d29db393b1a77010e7fdda2bd095253b"
+  },
+  "wasm": {
+    "features": ["nn", "portable-host-gelu", "portable-host-attention-exp"],
+    "wasm_sha256": "dd29998c874c4f03553816e54e7c383dc5aa8e591909c128a495ac5b69e9b3ea",
+    "node": "24.14.0", "headless_chrome": "158.0.8127.88", "tsc": "5.9.2",
+    "checked_generated_and_shipped_types": true,
+    "compared": "Node and real Chrome compared both vocabulary rows, single CE and all four paired objective reports including both external gradients against the installed Python result. Absolute tolerance 2e-7 plus relative 2e-5; this is not a bit-identity claim. The ordinary browser demo also passed without a Python reference.",
+    "chrome_bridge_report_sha256": "a52c0bdcac60c91f0ff9f5599466aff9a1ac82100c4332a097233d56a9b1ee24"
+  },
+  "study": "One registered synthetic CPU run on Python 3.12, all 648 full vocabulary rows retained. No pretrained GPT-2, natural text, generation, speed trial, or claim of language improvement."
+}

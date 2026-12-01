@@ -1,0 +1,415 @@
+{
+  "folds": [
+    {
+      "arms": {
+        "learned": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.006214207348724206,
+          "mean_abs_rank_change": 0.0015414730749196475,
+          "mean_rank_change": 0.0004702335637476709,
+          "observed_movements": {
+            "both_down": 0,
+            "both_up": 1,
+            "includes_tie": 0,
+            "trade": 35
+          },
+          "pair_interval_closed": 1,
+          "pair_interval_opened": 2,
+          "rank_change_beyond_output_rounding": {
+            "down": 17,
+            "not_distinguished": 0,
+            "up": 19
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 8,
+            "not_distinguished": 0,
+            "up": 10
+          }
+        },
+        "local": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.006817331641084618,
+          "mean_abs_rank_change": 0.0015149920557936032,
+          "mean_rank_change": -0.000245891407959991,
+          "observed_movements": {
+            "both_down": 0,
+            "both_up": 2,
+            "includes_tie": 0,
+            "trade": 34
+          },
+          "pair_interval_closed": 1,
+          "pair_interval_opened": 2,
+          "rank_change_beyond_output_rounding": {
+            "down": 16,
+            "not_distinguished": 0,
+            "up": 20
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 16,
+            "not_distinguished": 0,
+            "up": 20
+          }
+        },
+        "mirror": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.00627321129043897,
+          "mean_abs_rank_change": 0.0014299642708566454,
+          "mean_rank_change": -0.00045750455723868474,
+          "observed_movements": {
+            "both_down": 1,
+            "both_up": 1,
+            "includes_tie": 0,
+            "trade": 34
+          },
+          "pair_interval_closed": 1,
+          "pair_interval_opened": 1,
+          "rank_change_beyond_output_rounding": {
+            "down": 19,
+            "not_distinguished": 0,
+            "up": 17
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 9,
+            "not_distinguished": 0,
+            "up": 10
+          }
+        },
+        "shared": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.0,
+          "mean_abs_rank_change": 0.0,
+          "mean_rank_change": 0.0,
+          "observed_movements": {
+            "both_down": 0,
+            "both_up": 0,
+            "includes_tie": 36,
+            "trade": 0
+          },
+          "pair_interval_closed": 0,
+          "pair_interval_opened": 0,
+          "rank_change_beyond_output_rounding": {
+            "down": 0,
+            "not_distinguished": 36,
+            "up": 0
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 0,
+            "not_distinguished": 0,
+            "up": 0
+          }
+        }
+      },
+      "frames": 36
+    },
+    {
+      "arms": {
+        "learned": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.004500172928803497,
+          "mean_abs_rank_change": 0.0047401317084829015,
+          "mean_rank_change": 0.001636424929731422,
+          "observed_movements": {
+            "both_down": 9,
+            "both_up": 10,
+            "includes_tie": 0,
+            "trade": 17
+          },
+          "pair_interval_closed": 0,
+          "pair_interval_opened": 0,
+          "rank_change_beyond_output_rounding": {
+            "down": 15,
+            "not_distinguished": 0,
+            "up": 21
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 5,
+            "not_distinguished": 0,
+            "up": 16
+          }
+        },
+        "local": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.004777262297769387,
+          "mean_abs_rank_change": 0.00481578925003608,
+          "mean_rank_change": 0.004398027124504249,
+          "observed_movements": {
+            "both_down": 0,
+            "both_up": 18,
+            "includes_tie": 0,
+            "trade": 18
+          },
+          "pair_interval_closed": 0,
+          "pair_interval_opened": 0,
+          "rank_change_beyond_output_rounding": {
+            "down": 8,
+            "not_distinguished": 0,
+            "up": 28
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 8,
+            "not_distinguished": 0,
+            "up": 28
+          }
+        },
+        "mirror": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.00497287842962477,
+          "mean_abs_rank_change": 0.004704900085926056,
+          "mean_rank_change": -0.0015335120260715485,
+          "observed_movements": {
+            "both_down": 10,
+            "both_up": 9,
+            "includes_tie": 0,
+            "trade": 17
+          },
+          "pair_interval_closed": 1,
+          "pair_interval_opened": 0,
+          "rank_change_beyond_output_rounding": {
+            "down": 21,
+            "not_distinguished": 0,
+            "up": 15
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 5,
+            "not_distinguished": 0,
+            "up": 11
+          }
+        },
+        "shared": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.0,
+          "mean_abs_rank_change": 0.0,
+          "mean_rank_change": 0.0,
+          "observed_movements": {
+            "both_down": 0,
+            "both_up": 0,
+            "includes_tie": 36,
+            "trade": 0
+          },
+          "pair_interval_closed": 0,
+          "pair_interval_opened": 0,
+          "rank_change_beyond_output_rounding": {
+            "down": 0,
+            "not_distinguished": 36,
+            "up": 0
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 0,
+            "not_distinguished": 0,
+            "up": 0
+          }
+        }
+      },
+      "frames": 36
+    },
+    {
+      "arms": {
+        "learned": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.0003737378865480423,
+          "mean_abs_rank_change": 0.0013417214569118288,
+          "mean_rank_change": 0.00042462079889244505,
+          "observed_movements": {
+            "both_down": 18,
+            "both_up": 18,
+            "includes_tie": 0,
+            "trade": 0
+          },
+          "pair_interval_closed": 0,
+          "pair_interval_opened": 6,
+          "rank_change_beyond_output_rounding": {
+            "down": 18,
+            "not_distinguished": 0,
+            "up": 18
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 0,
+            "not_distinguished": 0,
+            "up": 18
+          }
+        },
+        "local": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.0006336787094672521,
+          "mean_abs_rank_change": 0.0023905618323220145,
+          "mean_rank_change": 0.0023905618323220145,
+          "observed_movements": {
+            "both_down": 0,
+            "both_up": 36,
+            "includes_tie": 0,
+            "trade": 0
+          },
+          "pair_interval_closed": 0,
+          "pair_interval_opened": 9,
+          "rank_change_beyond_output_rounding": {
+            "down": 0,
+            "not_distinguished": 0,
+            "up": 36
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 0,
+            "not_distinguished": 0,
+            "up": 36
+          }
+        },
+        "mirror": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.00030008765558401745,
+          "mean_abs_rank_change": 0.0012901073528660669,
+          "mean_rank_change": -0.00046246726479795243,
+          "observed_movements": {
+            "both_down": 18,
+            "both_up": 18,
+            "includes_tie": 0,
+            "trade": 0
+          },
+          "pair_interval_closed": 8,
+          "pair_interval_opened": 3,
+          "rank_change_beyond_output_rounding": {
+            "down": 18,
+            "not_distinguished": 0,
+            "up": 18
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 0,
+            "not_distinguished": 0,
+            "up": 18
+          }
+        },
+        "shared": {
+          "both_correct": 0,
+          "mean_abs_center_change": 0.0,
+          "mean_abs_rank_change": 0.0,
+          "mean_rank_change": 0.0,
+          "observed_movements": {
+            "both_down": 0,
+            "both_up": 0,
+            "includes_tie": 36,
+            "trade": 0
+          },
+          "pair_interval_closed": 0,
+          "pair_interval_opened": 0,
+          "rank_change_beyond_output_rounding": {
+            "down": 0,
+            "not_distinguished": 36,
+            "up": 0
+          },
+          "weak_improvements_by_rank_change": {
+            "down": 0,
+            "not_distinguished": 0,
+            "up": 0
+          }
+        }
+      },
+      "frames": 36
+    }
+  ],
+  "new_model_calls": 0,
+  "new_updates": 0,
+  "parent_plan_sha256": "46df4591b81f22f0f45af52539dbf52f1ab9f854cd5cea092bf1717c0bd07947",
+  "pooled": {
+    "arms": {
+      "learned": {
+        "both_correct": 0,
+        "mean_abs_center_change": 0.0036960393880252486,
+        "mean_abs_rank_change": 0.002541108746771459,
+        "mean_rank_change": 0.000843759764123846,
+        "observed_movements": {
+          "both_down": 27,
+          "both_up": 29,
+          "includes_tie": 0,
+          "trade": 52
+        },
+        "pair_interval_closed": 1,
+        "pair_interval_opened": 8,
+        "rank_change_beyond_output_rounding": {
+          "down": 50,
+          "not_distinguished": 0,
+          "up": 58
+        },
+        "weak_improvements_by_rank_change": {
+          "down": 13,
+          "not_distinguished": 0,
+          "up": 44
+        }
+      },
+      "local": {
+        "both_correct": 0,
+        "mean_abs_center_change": 0.004076090882773753,
+        "mean_abs_rank_change": 0.0029071143793838994,
+        "mean_rank_change": 0.002180899182955424,
+        "observed_movements": {
+          "both_down": 0,
+          "both_up": 56,
+          "includes_tie": 0,
+          "trade": 52
+        },
+        "pair_interval_closed": 1,
+        "pair_interval_opened": 11,
+        "rank_change_beyond_output_rounding": {
+          "down": 24,
+          "not_distinguished": 0,
+          "up": 84
+        },
+        "weak_improvements_by_rank_change": {
+          "down": 24,
+          "not_distinguished": 0,
+          "up": 84
+        }
+      },
+      "mirror": {
+        "both_correct": 0,
+        "mean_abs_center_change": 0.0038487257918825854,
+        "mean_abs_rank_change": 0.002474990569882923,
+        "mean_rank_change": -0.0008178279493693952,
+        "observed_movements": {
+          "both_down": 29,
+          "both_up": 28,
+          "includes_tie": 0,
+          "trade": 51
+        },
+        "pair_interval_closed": 10,
+        "pair_interval_opened": 4,
+        "rank_change_beyond_output_rounding": {
+          "down": 58,
+          "not_distinguished": 0,
+          "up": 50
+        },
+        "weak_improvements_by_rank_change": {
+          "down": 14,
+          "not_distinguished": 0,
+          "up": 39
+        }
+      },
+      "shared": {
+        "both_correct": 0,
+        "mean_abs_center_change": 0.0,
+        "mean_abs_rank_change": 0.0,
+        "mean_rank_change": 0.0,
+        "observed_movements": {
+          "both_down": 0,
+          "both_up": 0,
+          "includes_tie": 108,
+          "trade": 0
+        },
+        "pair_interval_closed": 0,
+        "pair_interval_opened": 0,
+        "rank_change_beyond_output_rounding": {
+          "down": 0,
+          "not_distinguished": 108,
+          "up": 0
+        },
+        "weak_improvements_by_rank_change": {
+          "down": 0,
+          "not_distinguished": 0,
+          "up": 0
+        }
+      }
+    },
+    "frames": 108
+  },
+  "schema": "spiraltorch.recorded_role_response.v1",
+  "site": "history",
+  "source_scores_sha256": "9b8d201a20da65701d185435e61d3574523a077326baa9b976982ed63b7b18d7",
+  "test_prefixes": 0
+}

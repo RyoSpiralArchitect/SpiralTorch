@@ -1,0 +1,17 @@
+{
+  "schema": "spiraltorch.paired_role_retrieval_plan.v1",
+  "input_id": "b34e5cebc7fac0f0a2162a4b14c634ee6f948be69a6cb1454f6f727e26120e5e",
+  "fixture_sha256": "1c76e3a53b92ec9d7496dbd84f2d348abe550656b5afd61822dc27d53d1e21e7",
+  "payloads": [6, 7, 8],
+  "folds": [
+    {"held_pair": 0, "train_fillers": [0, 3, 5], "test_fillers": [1, 4, 6]},
+    {"held_pair": 1, "train_fillers": [9, 12, 14], "test_fillers": [10, 13, 15]},
+    {"held_pair": 2, "train_fillers": [17, 20, 23], "test_fillers": [18, 21, 25]}
+  ],
+  "layout": "marker,n0,left,n1,n2,right,n3,n4; bit i of filler chooses ni=9+bit. Position one was always a payload in the earlier axis study; every full input is new. Every ordered pair of distinct payloads is crossed with every filler and available marker pair. Even marker requests left, odd requests right.",
+  "site": "transformer.h.1.mlp", "gain": 16.0, "cap": 256, "steps": 4, "step_l2": 0.0625,
+  "arms": ["neutral", "shared", "ce", "binary", "rank", "weakest_lane"],
+  "design": "Frozen original_packed tiny decoder. In each fold use only training rows and gold IDs to select one Rust input axis. Fit common b from zero using four full-batch vocabulary CE steps, d=0. Freeze b. Each residual arm starts at d=0 and learns only d on the exact same opposite-marker pairs, with four equal Euclidean-length full-batch steps. Neutral uses neither vector; shared uses only b. CE uses both lanes' full-vocabulary losses; binary, rank and weakest_lane share the native matched-token objective. Do not replace a missing axis, a zero/nonfinite gradient, or a failed run. Construct or score no test readout until fitting is over for its fold. No other settings, decoder updates, real text, or pretrained model.",
+  "primary": "Weakest-lane must strictly exceed BOTH shared-only and residual full-CE in count of opposite-marker pairs with both correct, in every held-marker fold. A tie in either lane is not success. Report separately whether mean full-vocabulary NLL is no worse than shared in every fold. Report all arms, worst correct margin and shared payload choices; no post-hoc winner selection. Counts are paired on the same frames, not independent trials.",
+  "budget": {"axis_fits": 3, "axis_training_rows": 216, "ce_lane_gradients": 1728, "paired_gradients": 1296, "cue_updates": 60, "scored_logits": 648, "decoder_updates": 0}
+}

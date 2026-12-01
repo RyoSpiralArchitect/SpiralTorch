@@ -1,0 +1,261 @@
+{
+  "schema": "spiraltorch.frozen_keyed_prefix_cue_learning.v1",
+  "scope": "Derivative of the normalized pre-gate hidden read on a fixed history. Artificial decoder and teacher. No pretrained model, language task, generation, timing comparison, or published package.",
+  "method": {
+    "fixture": "bindings/st-wasm/tests/native_causal_lm_cache_fixture.json: ordinary/plain",
+    "site": "transformer.h.1.mlp",
+    "random_seed": 20261128,
+    "prefix_length": 6,
+    "token_ids": "random.Random(seed).randrange(11), 16 disjoint six-ID sequences",
+    "loss": "half of the squared Euclidean distance from the fixed teacher read; averaged over prefixes",
+    "fit": "one shared external cue; full-batch gradient, four steps of fixed L2 length 1/16, separate downhill and uphill arms; the last eight prefixes are never used to fit the cue",
+    "rotation": "quarter_turn",
+    "retention": 0.75
+  },
+  "shared_cue": {
+    "scope": "Artificial hidden-read targets, not language-model quality",
+    "teacher": [
+      1,
+      -2,
+      3
+    ],
+    "train_prefixes": 8,
+    "test_prefixes": 8,
+    "steps_per_moving_arm": 4,
+    "step_l2": 0.0625,
+    "model_updates": 0,
+    "decoder_contexts_unchanged": true,
+    "geometry_id": "sha256:0fd9b1a105bef7392f6eaffbe8d53beefa65c9f53ded6648f9df4982e3ac50d2",
+    "arms": {
+      "unchanged": {
+        "cue": [
+          0,
+          0,
+          0
+        ],
+        "train_loss": 9.939977037387668e-7,
+        "test_loss": 8.663444190373727e-7,
+        "test_per_prefix": [
+          4.2698871289843093e-8,
+          0.00000161527799031648,
+          0.000001110316529669142,
+          0.0000013902523710723758,
+          6.823900702713354e-7,
+          5.0489201854075905e-8,
+          8.924145528457772e-7,
+          0.0000011469157649799527
+        ],
+        "test_better_than_unchanged": 0
+      },
+      "descent": {
+        "cue": [
+          0.22034658272013588,
+          -0.030905279760483108,
+          0.1135596951097505
+        ],
+        "train_loss": 5.243915505990832e-7,
+        "test_loss": 4.7550713788534075e-7,
+        "test_per_prefix": [
+          3.454113636823866e-8,
+          9.81127723962208e-7,
+          5.424506849000671e-7,
+          7.428733307460189e-7,
+          3.8552899529059603e-7,
+          3.414340860215248e-8,
+          4.330752041495356e-7,
+          6.503166190639093e-7
+        ],
+        "test_better_than_unchanged": 8
+      },
+      "ascent": {
+        "cue": [
+          -0.22804748298162286,
+          0.02862175201589278,
+          -0.09830107446426764
+        ],
+        "train_loss": 0.0000016446747880172652,
+        "test_loss": 0.0000013865141468946858,
+        "test_per_prefix": [
+          5.1173051763067634e-8,
+          0.000002449103068522321,
+          0.0000018884349097594844,
+          0.000002240444108870046,
+          0.0000010756237911347527,
+          6.920575897073622e-8,
+          0.0000015163003301375128,
+          0.0000018018281559995658
+        ],
+        "test_better_than_unchanged": 0
+      }
+    }
+  },
+  "linked_clients": {
+    "macos_arm64_python": {
+      "python": "3.12.6",
+      "wheel": "spiraltorch-0.4.33-cp38-abi3-macosx_11_0_arm64.whl",
+      "wheel_sha256": "b5abd9326b786a0f171f8a7dd75e7e1c3592f5fb94f82b5f52405ded6de9cb85",
+      "extension_sha256": "fcae42c202a41a61ae7db0c66a8df5b3839a6848c03e9b704809ff0aaef0dc63",
+      "installed_files_verified": true,
+      "absent": {
+        "torch": true,
+        "numpy": true
+      }
+    },
+    "wasm": {
+      "node": "v24.14.0",
+      "chrome": "158.0.8127.88",
+      "wasm_bindgen": "0.2.129",
+      "rust": "1.100.0",
+      "portable_host_math": true,
+      "comparison": "same serialized Python geometry under each rotation; a central difference in both bindings at nonzero cues",
+      "node_and_browser_agree": true,
+      "trained_cases": 3,
+      "max_abs_cached": 0,
+      "python_bridge": true,
+      "cue_steps_checked": 6,
+      "nonneutral_checked": 6,
+      "max_abs_python": 2.9798889134013962e-8,
+      "exact_trained_ids": 3,
+      "fixed_reference_cases": 3,
+      "exact_fixed_ids": 3,
+      "menu_reference_cases": 3,
+      "max_abs_menu": 0,
+      "unit_pair_references": 3,
+      "exact_unit_pair_ids": 3,
+      "pinned_cached_cue_references": 9,
+      "pinned_cue_steps": 6,
+      "pinned_nonneutral_vjps": 6,
+      "module_backed_inputs": "Stored cue and upstream on the module heap and compared their pullback with ordinary typed-array inputs. Forced memory growth during a call was not tested."
+    },
+    "prior_reference_and_refusals": {
+      "old_reads": 9,
+      "old_derivatives": 0,
+      "rejected": [
+        "partial nonneutral",
+        "altered nonneutral",
+        "partial",
+        "nonfinite",
+        "wrong sign",
+        "misreported loss"
+      ]
+    },
+    "keyed_parameter_update_exchange": {
+      "arm": "keyed",
+      "scope": "artificial model; not a language-quality measure",
+      "python_to_wasm_id": "sha256:2338385b487fc33b4e3ab7effa04c51d388f87c6f1680a87efc21b6c2edaea3b",
+      "wasm_to_python_id": "sha256:d5442d1ea8ab86b34581f14c1ace70e3c3e8598e6f5b7ed115e75b6d2d7bde35",
+      "independent_end_bytes_equal": true,
+      "max_abs_python_to_wasm": 0,
+      "max_abs_independent_endpoint": 0,
+      "max_abs_wasm_full_vs_cached": 0,
+      "max_abs_wasm_to_python": 0,
+      "max_abs_wasm_to_python_cached": 0
+    },
+    "python39": {
+      "python": "3.9.6",
+      "wheel": "spiraltorch-0.4.33-cp38-abi3-macosx_11_0_arm64.whl",
+      "wheel_sha256": "b5abd9326b786a0f171f8a7dd75e7e1c3592f5fb94f82b5f52405ded6de9cb85",
+      "extension_sha256": "fcae42c202a41a61ae7db0c66a8df5b3839a6848c03e9b704809ff0aaef0dc63",
+      "installed_files_verified": true,
+      "absent": {
+        "torch": true,
+        "numpy": true
+      },
+      "shared_cue_report_byte_identical_to_python312": true,
+      "bridge_byte_identical_to_python312": true
+    },
+    "python_zero_substitution": "The Python finite-difference test rejected a wrapper that substituted a zero cue (0.0006563521 instead of 0.0002399087 in its first coordinate)."
+  },
+  "core": {
+    "library_tests": {
+      "passed": 1411,
+      "failed": 0,
+      "ignored": 1
+    },
+    "python_tests": {
+      "damped_and_shared_cue": 7,
+      "checkpoint_io": 4,
+      "study_harness_on_artificial_ids": 8,
+      "also_ran_damped_and_shared_cue_on_python39": 7
+    },
+    "geometry_storage": "8 f64 per plane plus one shared f64 mass; independent of prefix length",
+    "first_failures": [
+      {
+        "case": "saturated oblique radial",
+        "prior": [
+          6217.489817555397,
+          -2071.833421013301
+        ],
+        "expected": [
+          0.19895545154935354,
+          0.5968663546480606
+        ],
+        "check": "relative error < 2e-6 per coordinate"
+      },
+      {
+        "case": "orthogonal to the value direction",
+        "prior": [
+          -135.76450198781708,
+          -543.0580079512683
+        ],
+        "expected": [
+          0,
+          0
+        ],
+        "check": "exact zero"
+      },
+      {
+        "case": "same-sign saturated scalar keys",
+        "prior": 0,
+        "expected": 1,
+        "check": "absolute error < 2e-7 for both signs"
+      },
+      {
+        "case": "neutral read after a quarter turn",
+        "prior": 1,
+        "expected": 0,
+        "check": "exact zero in the native Cartesian forward mean"
+      },
+      {
+        "case": "first coordinate of a saturated off-line pullback",
+        "prior": 0,
+        "expected": 0.2939272168806397,
+        "check": "relative error < 2e-6 for the first coordinate"
+      },
+      {
+        "case": "small first write followed by 512 saturated writes and a final doubled write",
+        "prior_f32": 0,
+        "expected": 1.125,
+        "check": "absolute error < 2e-7 for both signs"
+      }
+    ],
+    "regression": "Two rounds of review identified six independent regressions. Each new group was observed to fail in the preceding compiled production plane; all six pass on the revised code. An explicit-lag oracle also follows all three rotations from zero through collinear and noncollinear writes.",
+    "precision": "These are finite-precision regressions, not an arbitrary-precision guarantee for every cache or conditioning.",
+    "measured_edge_cases_f32": {
+      "oblique": [
+        0.19895545,
+        0.59686637
+      ],
+      "orthogonal": [
+        0,
+        0
+      ],
+      "scalar": 1,
+      "neutral": 0,
+      "off_ray_first": 0.29392722,
+      "forgotten_first": 1.125
+    }
+  },
+  "sha256": {
+    "shared-cue.json": "81be0ed7223b4b0fb417e486bb7d4a74f79db896555be5710f6ae0ce2224c289",
+    "shared-cue39.json": "81be0ed7223b4b0fb417e486bb7d4a74f79db896555be5710f6ae0ce2224c289",
+    "keyed-bridge.json": "1b948e445f7b42982c47ffe12b0a23f85d4db19ad79bdf50014d084b77b6ad13",
+    "keyed-bridge39.json": "1b948e445f7b42982c47ffe12b0a23f85d4db19ad79bdf50014d084b77b6ad13",
+    "node.json": "cdede6bfa5a9d0cae5669f27f08f2c3895a5205c09bffed9324a01e0e48fed6e",
+    "pinned-chrome.json": "f028db2fde7c4b8544184d9df664ea02de92a4d18484a1a145531bcd2bf0b732",
+    "web/spiraltorch_wasm.js": "a6287e4a10b00be5b0f19f997f2e42cef3990526f851a9095dd43e0ea57ee69d",
+    "web/spiraltorch_wasm_bg.wasm": "d29d0c6d88d42a9170c158e755f3f5cd7bd2a788fe75f1f9e6991722a2d9e963",
+    "edge-cases.json": "29b6d9ae5e8d65f1d11eb9c32dadc768a35be9b5a6f4110161056c3aa508c58e"
+  },
+  "source_commit": "f141ae9eeb624302af664061f71f980c377c3116"
+}

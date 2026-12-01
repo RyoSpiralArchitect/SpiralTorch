@@ -1,0 +1,38 @@
+{
+  "folds": [
+    {
+      "frames": 36,
+      "higher_id_preferred_on_weak_lane": 36,
+      "negative_interval_width": 22,
+      "positive_interval_width": 14,
+      "zero_interval_width": 0
+    },
+    {
+      "frames": 36,
+      "higher_id_preferred_on_weak_lane": 36,
+      "negative_interval_width": 18,
+      "positive_interval_width": 18,
+      "zero_interval_width": 0
+    },
+    {
+      "frames": 36,
+      "higher_id_preferred_on_weak_lane": 36,
+      "negative_interval_width": 18,
+      "positive_interval_width": 18,
+      "zero_interval_width": 0
+    }
+  ],
+  "model_calls": 0,
+  "parent_plan_sha256": "46df4591b81f22f0f45af52539dbf52f1ab9f854cd5cea092bf1717c0bd07947",
+  "pooled": {
+    "frames": 108,
+    "higher_id_preferred_on_weak_lane": 108,
+    "negative_interval_width": 58,
+    "positive_interval_width": 50,
+    "zero_interval_width": 0
+  },
+  "role_updates": 0,
+  "schema": "spiraltorch.paired_constant_logit_control.v1",
+  "scope": "training pairs; arbitrary real additive token offsets common to both instructions within each frame",
+  "test_prefixes": 0
+}

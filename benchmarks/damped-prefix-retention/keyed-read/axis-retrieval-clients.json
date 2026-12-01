@@ -1,0 +1,71 @@
+{
+  "schema": "spiraltorch.fitted_cue_axis_clients.v1",
+  "implementation_and_frozen_plan": "21257bd923dfdc100811c8121089c5637fe1339e",
+  "rust": {
+    "toolchain": "1.100.0",
+    "crate": "st-nn",
+    "features": [],
+    "lib_tests": {
+      "passed": 1419,
+      "failed": 0,
+      "ignored": 1
+    }
+  },
+  "python": {
+    "versions": [
+      "3.12.6",
+      "3.9.6"
+    ],
+    "wheel": "spiraltorch-0.4.33-cp38-abi3-macosx_11_0_arm64.whl",
+    "wheel_sha256": "6fceeabed8533f75925b5401c537c95f63176d5538327f528b5e1f67dfb7154c",
+    "native_extension_sha256": "2f8f07501ce1e2ffa1ad6a442409a503e40316cba1fb94cb91642af05dcdc954",
+    "installed_bytes_verified": true,
+    "torch_or_numpy_installed": false,
+    "same_emitted_bridge": true,
+    "build_note": "Initial binding compile failed because the PyO3 class had a second method-registration block and targets.len() returned a Result. The corrected source uses its existing method block; no dependency, test, or scientific criterion changed."
+  },
+  "wasm": {
+    "features": [
+      "nn",
+      "portable-host-gelu",
+      "portable-host-attention-exp"
+    ],
+    "binary_sha256": "9bf1da392b5e41d1932ac5dbbf1f187b69950deb677b1fd1e971e7905af91275",
+    "typescript": [
+      "shipped",
+      "generated"
+    ],
+    "public_ragged_fixture": {
+      "node": {
+        "same_fit_report": true,
+        "exact_f64_slopes": 7,
+        "total_slopes": 7,
+        "max_slope_abs": 0.0,
+        "equal_f32_logits": 11,
+        "total_logits": 11
+      },
+      "chrome": {
+        "same_fit_report": true,
+        "exact_f64_slopes": 7,
+        "total_slopes": 7,
+        "max_slope_abs": 0.0,
+        "equal_f32_logits": 11,
+        "total_logits": 11
+      }
+    }
+  },
+  "study": {
+    "inputs_sha256": "cd9add35c74cc9ccc47f96c4d6d97bbc9e50e1e997895f66c3b533ffe25e1192",
+    "results_sha256": "b68200ffd8c8bf9a4d1563a879aaca0ff866e755c65fd2a0090fded8a69fc428",
+    "measured_runs": 1,
+    "counts": {
+      "axis_fits": 6,
+      "cue_gradient_queries": 3456,
+      "cue_updates": 48,
+      "model_updates": 0,
+      "origin_gradient_queries": 432,
+      "scored_logits": 1620
+    }
+  },
+  "scope": "CPU-only development packages, a frozen artificial decoder and local examples. No pretrained GPT-2 run or claim of general language quality."
+}

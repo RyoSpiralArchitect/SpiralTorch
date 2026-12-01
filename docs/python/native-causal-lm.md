@@ -10,6 +10,10 @@ fused QKV, structural causal multi-head attention, tanh-GELU MLP, final
 LayerNorm, and tied or untied output embeddings. Python is transport and
 orchestration, not a second implementation of the transformer.
 
+For a trainable geometry that reads earlier hidden rows differently for each
+query, see [keyed prefix transport](keyed-prefix-transport.md). The example
+trains it, saves only the geometry, and restores it for cached inference.
+
 ## Local Checkpoint to Logits
 
 ```python

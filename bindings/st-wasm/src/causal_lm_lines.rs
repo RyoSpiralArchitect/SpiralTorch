@@ -16,6 +16,24 @@ pub struct CausalLmLineRayStep {
 }
 
 #[wasm_bindgen]
+pub struct CausalLmUnitPairStep {
+    model: Decoder,
+    report: st_nn::causal_lm::CausalLmGeometryUnitPairStep,
+}
+
+#[wasm_bindgen]
+impl CausalLmUnitPairStep {
+    #[wasm_bindgen(js_name=reportJson)]
+    pub fn report_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.report).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=intoModel)]
+    pub fn into_model(self) -> NativeCausalLm {
+        NativeCausalLm { model: self.model }
+    }
+}
+
+#[wasm_bindgen]
 impl CausalLmLineRayStep {
     #[wasm_bindgen(js_name=reportJson)]
     pub fn report_json(&self) -> Result<String, JsValue> {
@@ -64,6 +82,57 @@ impl CausalLmLineGradients {
 
 #[wasm_bindgen]
 impl NativeCausalLm {
+    #[wasm_bindgen(js_name=geometryUnitPairAlignmentJson)]
+    pub fn geometry_unit_pair_alignment_json(
+        &self,
+        left: &CausalLmLineGradients,
+        right: &CausalLmLineGradients,
+    ) -> Result<String, JsValue> {
+        let report = self
+            .model
+            .geometry_unit_pair_alignment(&left.gradients, &right.gradients)
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=stepGeometryUnitPair)]
+    pub fn step_geometry_unit_pair(
+        &self,
+        left: &CausalLmLineGradients,
+        right: &CausalLmLineGradients,
+        #[wasm_bindgen(unchecked_param_type = "number")] member_l2: &JsValue,
+    ) -> Result<CausalLmUnitPairStep, JsValue> {
+        let d = member_l2
+            .as_f64()
+            .ok_or_else(|| js_error("member length must be numeric"))?;
+        self.model
+            .step_geometry_unit_pair(&left.gradients, &right.gradients, d)
+            .map(|(model, report)| CausalLmUnitPairStep { model, report })
+            .map_err(js_error)
+    }
+
+    /// One forward-only next-token choice; no geometry or full vocabulary transfer required.
+    #[wasm_bindgen(js_name = scoreTokenMenuJson)]
+    pub fn score_token_menu_json(
+        &self,
+        prompt: &Uint32Array,
+        choices: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] gold_index: &JsValue,
+    ) -> Result<String, JsValue> {
+        let gold = js_u32(gold_index, "gold index")? as usize;
+        let (n, k, snapshot) = menu_inputs(prompt, choices)?;
+        self.model
+            .token_menu_score_input_count(n, k, gold)
+            .map_err(js_error)?;
+        let ids = snapshot_ids(snapshot);
+        let (prompt, choices) = ids.split_at(n);
+        let report = self
+            .model
+            .score_token_menu(prompt, choices, gold)
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
+
     /// Geometry VJP for one next-token choice, with no terminator target.
     #[wasm_bindgen(js_name = geometryTokenMenuGradients)]
     pub fn geometry_token_menu_gradients(
@@ -77,19 +146,15 @@ impl NativeCausalLm {
         let mix = mix
             .as_f64()
             .ok_or_else(|| js_error("mix must be numeric"))?;
-        let n = id_count(prompt, WINDOW_IDS)?;
-        let k = id_count(choices, MAX_LINE_MENU_CANDIDATES)?;
+        let (n, k, snapshot) = menu_inputs(prompt, choices)?;
         self.model
             .geometry_token_menu_shape(n, k, gold, mix)
             .map_err(js_error)?;
+        let ids = snapshot_ids(snapshot);
+        let (prompt, choices) = ids.split_at(n);
         let gradients = self
             .model
-            .geometry_token_menu_gradients(
-                &admitted_ids(prompt, n)?,
-                &admitted_ids(choices, k)?,
-                gold,
-                mix,
-            )
+            .geometry_token_menu_gradients(prompt, choices, gold, mix)
             .map_err(js_error)?;
         Ok(CausalLmLineGradients {
             gradients,
