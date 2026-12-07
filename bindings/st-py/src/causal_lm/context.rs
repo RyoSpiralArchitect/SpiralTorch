@@ -3,6 +3,9 @@ use super::{dimension, error, limit, reject_bool, tokens, PyNativeCausalLm, PyNd
 use pyo3::prelude::*;
 use st_nn::causal_lm::NativeCausalLmContext;
 
+pub(super) mod bound_role;
+mod paired_bank;
+
 #[pyclass(name = "NativeCausalLmContext", module = "spiraltorch")]
 pub struct PyNativeCausalLmContext {
     inner: NativeCausalLmContext,
@@ -159,6 +162,15 @@ impl PyNativeCausalLmContext {
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyNativeCausalLmContext>()?;
     module.add_class::<PyKeyedReadout>()?;
+    module.add_function(wrap_pyfunction!(
+        paired_bank::propose_paired_role_bank_step,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        paired_bank::propose_paired_role_common_step,
+        module
+    )?)?;
+    bound_role::register(module)?;
     Ok(())
 }
 

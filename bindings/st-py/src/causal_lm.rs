@@ -437,6 +437,57 @@ impl PyNativeCausalLm {
         self.prepare_cue_readout(py, path, prompt_ids, max_cache_values, Some(route))
     }
 
+    /// Keep one bound content prefix for independently routed query suffixes.
+    #[pyo3(signature=(path, prompt_ids, *, bind_positions, axes, max_cache_values=None))]
+    fn prepare_bound_role_prefix(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        prompt_ids: &Bound<'_, PyAny>,
+        bind_positions: &Bound<'_, PyAny>,
+        axes: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<context::bound_role::PyBoundRolePrefix> {
+        context::bound_role::prepare_prefix(
+            self,
+            py,
+            path,
+            prompt_ids,
+            bind_positions,
+            axes,
+            max_cache_values,
+        )
+    }
+
+    /// Prepare role features from two observed positions before accepting any targets.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(path, prompt_ids, *, position, positive_id, negative_id, bind_positions, axes, max_cache_values=None))]
+    fn prepare_bound_role_readout(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        prompt_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+        bind_positions: &Bound<'_, PyAny>,
+        axes: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<context::bound_role::PyBoundRoleReadout> {
+        context::bound_role::prepare(
+            self,
+            py,
+            path,
+            prompt_ids,
+            position,
+            positive_id,
+            negative_id,
+            bind_positions,
+            axes,
+            max_cache_values,
+        )
+    }
+
     /// Train a fixed-left rank-one update in a native attention projection.
     #[pyo3(signature=(site, *, layer, left_f64le, right_f64le=None))]
     fn rank_one_projection(
