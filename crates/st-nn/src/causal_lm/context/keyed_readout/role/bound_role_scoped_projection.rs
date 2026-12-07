@@ -145,18 +145,14 @@ impl DecisionMix<'_> {
                 extra.as_deref(),
                 strength,
             )
-        } else if extra.is_some() {
-            readout.project_normalized_roles(
-                shared,
-                gain,
-                full,
-                full,
-                None,
-                extra.as_deref(),
-                strength,
-            )
         } else {
-            readout.role_project_at(shared, full, gain, site)
+            readout.role_project_with_post_norm(
+                shared,
+                full,
+                gain,
+                site,
+                extra.as_deref().map(|row| (row, strength)),
+            )
         }?;
         if let Some(linked) = self.linked {
             linked.apply(view, self.completed, scale, logits.data_mut())?;

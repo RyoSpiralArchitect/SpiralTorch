@@ -33,6 +33,8 @@ const CARRIER_SCHEMA: &str = "spiraltorch.bound_role_artifact.v7";
 const LANDMARK_SCHEMA: &str = "spiraltorch.bound_role_artifact.v8";
 const CENTERED_DECISION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v9";
 const SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v10";
+const RESIDUAL_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v11";
+const CUE_SCOPED_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v12";
 #[path = "bound_crossed_first.rs"]
 mod crossed_first;
 #[path = "bound_source_plane_learning.rs"]
@@ -41,8 +43,10 @@ pub use crossed_first::{
     CausalLmCrossedFirstReport, CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate,
 };
 pub use source_learning::{
-    CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
-    CausalLmSourcePlaneUpdate,
+    CausalLmCrossedPlaneFit, CausalLmCrossedPlaneReport, CausalLmCrossedPlaneScore,
+    CausalLmCrossedPlaneUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport,
+    CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate, CausalLmSourceRadiusReport,
+    CausalLmSourceRadiusUpdate,
 };
 #[path = "bound_centered_decision.rs"]
 mod centered_decision;
@@ -181,8 +185,15 @@ struct Payload {
 
 impl Payload {
     fn schema(&self) -> &'static str {
-        if self.source_plane.is_some() {
-            return SOURCE_PLANE_SCHEMA;
+        if let Some(plane) = self.source_plane {
+            if plane.scope == CausalLmSourcePlaneScope::CueAnchors {
+                return CUE_SCOPED_SOURCE_PLANE_SCHEMA;
+            }
+            return if self.site == CausalLmRoleSite::Residual {
+                RESIDUAL_SOURCE_PLANE_SCHEMA
+            } else {
+                SOURCE_PLANE_SCHEMA
+            };
         }
         if let Some(bank) = &self.decision_landmarks {
             return if bank.centered.is_some() {
@@ -364,8 +375,8 @@ impl NativeCausalLmBoundRoleArtifact {
         }
         payload.binding.validate(r.context, r.width)?;
         if let Some(plane) = payload.source_plane {
-            if payload.site != CausalLmRoleSite::Normalized {
-                return Err("source plane needs a normalized site".into());
+            if payload.site == CausalLmRoleSite::History {
+                return Err("source plane needs a normalized or residual role site".into());
             }
             plane.validate()?;
         }

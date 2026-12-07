@@ -23,7 +23,7 @@ pub use decision_landmarks::{
     CausalLmCenteredDecisionPolicy, CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan,
     CausalLmDecisionScope,
 };
-pub use source_plane::CausalLmSourcePlanePolicy;
+pub use source_plane::{CausalLmSourcePlanePolicy, CausalLmSourcePlaneScope};
 #[path = "bound_role_companion.rs"]
 mod bound_role_companion;
 #[path = "bound_role_content.rs"]
@@ -82,9 +82,11 @@ pub use bound_artifact::{
 pub use bound_artifact::{
     CausalLmCenteredPairReport, CausalLmCenteredPairScore, CausalLmCenteredPairUpdate,
     CausalLmCrossedFirstReport, CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate,
-    CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
-    CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
-    CausalLmSourcePlaneUpdate,
+    CausalLmCrossedPlaneFit, CausalLmCrossedPlaneReport, CausalLmCrossedPlaneScore,
+    CausalLmCrossedPlaneUpdate, CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore,
+    CausalLmDecisionLandmarkUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport,
+    CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate, CausalLmSourceRadiusReport,
+    CausalLmSourceRadiusUpdate,
 };
 pub use bound_artifact::{
     CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
@@ -198,8 +200,22 @@ impl NativeCausalLmKeyedReadout {
         gain: f32,
         site: CausalLmRoleSite,
     ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
+        self.role_project_with_post_norm(b, d, gain, site, None)
+    }
+
+    fn role_project_with_post_norm<'a>(
+        &self,
+        b: &'a [f32],
+        d: &[f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+        post: Option<(&[f32], f32)>,
+    ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
         let s = self.role_route()?.scale;
         if site == CausalLmRoleSite::History {
+            if post.is_some() {
+                return Err("post-norm displacement is not admitted on history roles".into());
+            }
             let q = self.role_query(b, d)?;
             let (residual, logits) = self.project(&q, gain)?;
             return Ok((
@@ -220,6 +236,9 @@ impl NativeCausalLmKeyedReadout {
         let mut norm = self.normalized_role_row(&h)?;
         if site == CausalLmRoleSite::Normalized {
             shift(&mut norm, d, s)?;
+        }
+        if let Some((row, strength)) = post {
+            shift(&mut norm, row, strength)?;
         }
         Ok((
             RoleProjection {

@@ -6,7 +6,9 @@ use super::{
 use crate::utils::{bounded_json_string_from_js, js_error, js_u32};
 use js_sys::{Float32Array, JsString, Uint32Array};
 use serde::de::DeserializeOwned;
-use st_nn::causal_lm::{CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy};
+use st_nn::causal_lm::{
+    CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy, CausalLmSourcePlaneScope,
+};
 
 fn source_forms(ids: &Uint32Array) -> Result<Vec<usize>, JsValue> {
     let n = id_count_between(ids, 2, CausalLmSourcePlaneObjective::MAX_FORMS)?;
@@ -100,6 +102,25 @@ pub struct NativeCausalLmPreparedBoundRoleContinuation(Arc<PreparedContinuation>
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct NativeCausalLmBoundRoleNllCases(Vec<Arc<PreparedContinuation>>);
+
+/// Calibration bank. The existing eight-case NLL update has a separate budget.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct NativeCausalLmSourceRadiusCases(Vec<Arc<PreparedContinuation>>);
+#[wasm_bindgen]
+impl NativeCausalLmSourceRadiusCases {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(&mut self, c: &NativeCausalLmPreparedBoundRoleContinuation) -> Result<(), JsValue> {
+        if self.0.len() >= Artifact::MAX_SOURCE_RADIUS_CASES {
+            return Err(js_error("too many source radius cases"));
+        }
+        self.0.push(c.0.clone());
+        Ok(())
+    }
+}
 
 impl NativeCausalLmBoundRoleNllCases {
     fn crossed(
@@ -889,6 +910,41 @@ impl NativeCausalLmBoundRoleArtifact {
             .map(Self)
             .map_err(js_error)
     }
+    #[wasm_bindgen(getter, js_name=sourcePlaneGains)]
+    pub fn source_plane_gains(&self) -> Option<Vec<f32>> {
+        self.0.source_plane_gains().map(Vec::from)
+    }
+    #[wasm_bindgen(getter, js_name=sourcePlaneScope)]
+    pub fn source_plane_scope(&self) -> Option<String> {
+        self.0.source_plane_scope().map(|s| s.as_str().to_owned())
+    }
+    #[wasm_bindgen(js_name=withSourcePlaneScale)]
+    pub fn with_source_plane_scale(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] factor: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let v = factor
+            .as_f64()
+            .ok_or_else(|| js_error("source-plane scale must be a number"))?;
+        self.0
+            .with_source_plane_scale(v)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSourcePlaneScope)]
+    pub fn with_source_plane_scope(&self, scope: &str) -> Result<Self, JsValue> {
+        self.0
+            .with_source_plane_scope(CausalLmSourcePlaneScope::from_name(scope).map_err(js_error)?)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSourcePlaneTurn)]
+    pub fn with_source_plane_turn(&self, turns: f64) -> Result<Self, JsValue> {
+        self.0
+            .with_source_plane_turn(turns)
+            .map(Self)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(js_name=withSourcePlane)]
     pub fn with_source_plane(&self) -> Result<Self, JsValue> {
         self.0.with_source_plane().map(Self).map_err(js_error)
@@ -1215,6 +1271,41 @@ impl NativeCausalLmBoundRoleArtifact {
                 outside_weight,
                 max_distance,
             )
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+
+    #[wasm_bindgen(js_name = fitSourcePlaneRadius)]
+    pub fn fit_source_plane_radius(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_scale: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] l2: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let number = |n: &JsValue| {
+            n.as_f64()
+                .ok_or_else(|| js_error("source radius fit requires numeric parameters"))
+        };
+        let rows: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
+        let u = self
+            .0
+            .fit_source_plane_radius(&rows, number(max_scale)?, number(l2)?)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name = proposeCrossedSourcePlaneStep)]
+    pub fn propose_crossed_source_plane_step(
+        &self,
+        cases: &NativeCausalLmBoundRoleNllCases,
+        ab_positive: &Uint32Array,
+        fit: &str,
+        max_distance: f64,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let fit = st_nn::causal_lm::CausalLmCrossedPlaneFit::from_name(fit).map_err(js_error)?;
+        let (samples, prompt) = cases.crossed(ab_positive)?;
+        let u = self
+            .0
+            .propose_crossed_source_plane_step(samples, &prompt, fit, max_distance)
             .map_err(js_error)?;
         NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }

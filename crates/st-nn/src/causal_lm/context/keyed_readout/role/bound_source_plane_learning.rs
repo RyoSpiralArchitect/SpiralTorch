@@ -6,6 +6,19 @@ use super::super::source_plane::dot;
 use super::continuation::raw_score;
 use super::*;
 use st_tensor::classification::{DeclaredRivalRow, DeclaredSetComponent};
+#[path = "bound_crossed_source_learning.rs"]
+mod crossed;
+#[path = "bound_source_radius_fit.rs"]
+mod radius_fit;
+#[path = "bound_source_plane_strength.rs"]
+mod strength;
+pub use radius_fit::{CausalLmSourceRadiusReport, CausalLmSourceRadiusUpdate};
+#[path = "bound_source_plane_turn.rs"]
+mod turn;
+pub use crossed::{
+    CausalLmCrossedPlaneFit, CausalLmCrossedPlaneReport, CausalLmCrossedPlaneScore,
+    CausalLmCrossedPlaneUpdate,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +66,9 @@ pub struct CausalLmSourcePlaneScore {
     pub artifact_id: String,
     pub source_ids: [usize; 2],
     pub route_scale: f64,
+    /// Only present for explicit cue-anchor scope; independent of gain or release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cue_anchor_matched: Option<bool>,
     pub form_ids: Vec<usize>,
     pub target: usize,
     pub greedy: usize,
@@ -115,6 +131,14 @@ pub struct CausalLmSourcePlaneUpdate {
 }
 
 impl NativeCausalLmBoundRoleArtifact {
+    fn with_plane_gains(&self, gains: [f32; 2]) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.source_plane
+            .as_mut()
+            .ok_or("missing source plane")?
+            .gain_bits = gains.map(f32::to_bits);
+        Self::admit(p)
+    }
     /// Add two zero gains, leaving this prior unchanged and removable byte for byte.
     pub fn with_source_plane(&self) -> CausalLmResult<Self> {
         if self.payload.source_plane.is_some() {
@@ -124,6 +148,7 @@ impl NativeCausalLmBoundRoleArtifact {
         p.source_plane = Some(StoredSourcePlane {
             gain_bits: [0; 2],
             policy: CausalLmSourcePlanePolicy::Joint,
+            scope: CausalLmSourcePlaneScope::Continuous,
         });
         p.schema = p.schema().to_owned();
         Self::admit(p)
@@ -181,7 +206,10 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         }];
         let scale = f64::from(release.map_or(1., |r| r.scale(0)));
         let mut grads = [[0.; 2]; 3];
+        let route = site.role_route()?;
+        let in_scope = plane.scope.accepts(route);
         let active = !matches!(request, Gradients::None)
+            && in_scope
             && scale != 0.
             && plane.policy != CausalLmSourcePlanePolicy::Muted;
         let terms = if active {
@@ -227,7 +255,9 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 preparation_id: self.preparation_id().to_owned(),
                 artifact_id: a.id.clone(),
                 source_ids: ids,
-                route_scale: f64::from(site.role_route()?.scale),
+                route_scale: f64::from(route.scale),
+                cue_anchor_matched: (plane.scope == CausalLmSourcePlaneScope::CueAnchors)
+                    .then_some(in_scope),
                 form_ids,
                 target,
                 greedy: raw.top,
@@ -323,19 +353,12 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         };
         let mut artifact = None;
         if len > 0. {
-            let trial = rounded_step(&start, &grad, len, max_distance, max_distance);
-            let end = [trial[0], trial[1]]
-                .map(|x| x.clamp(-StoredSourcePlane::MAX_GAIN, StoredSourcePlane::MAX_GAIN));
+            let end = bounded_plane_step(&start, &grad, len, max_distance);
             report.trial_distance = role_step_distance(&start, &end);
             if end == start {
                 report.status = RoundedToOrigin;
             } else {
-                let mut p = a.payload.clone();
-                p.source_plane
-                    .as_mut()
-                    .ok_or("missing source plane")?
-                    .gain_bits = end.map(f32::to_bits);
-                let candidate = NativeCausalLmBoundRoleArtifact::admit(p)?;
+                let candidate = a.with_plane_gains(end)?;
                 let after = self.score_source_plane(
                     &candidate,
                     &report.before.form_ids,
@@ -359,4 +382,9 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         }
         Ok(CausalLmSourcePlaneUpdate { report, artifact })
     }
+}
+
+fn bounded_plane_step(start: &[f32; 2], grad: &[f64; 2], len: f64, r: f64) -> [f32; 2] {
+    let end = rounded_step(start, grad, len, r, r);
+    [end[0], end[1]].map(|x| x.clamp(-StoredSourcePlane::MAX_GAIN, StoredSourcePlane::MAX_GAIN))
 }

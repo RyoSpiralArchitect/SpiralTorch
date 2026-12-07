@@ -64,6 +64,62 @@ class _TokenCueRoute(TypedDict):
     positive_id: int
     negative_id: int
 
+class _PlaneScopeFields(TypedDict, total=False):
+    cue_anchor_matched: bool
+
+class _PlaneLane(_PlaneScopeFields):
+    preparation_id: str
+    artifact_id: str
+    source_ids: list[int]
+    route_scale: float
+    form_ids: list[int]
+    target: int
+    greedy: int
+    rank: int
+    policy: str
+    objective: str
+    gains: list[float]
+    membership_nll: float
+    conditional_nll: float
+    full_nll: float
+    objective_nll: float
+
+class _SourceRadiusFitReport(TypedDict):
+    schema: Literal["spiraltorch.first_source_radius_fit.v1"]
+    parent_id: str
+    deployed_id: str
+    preparation_ids: list[str]
+    max_scale: float
+    l2: float
+    proposed_scale: float
+    deployed_scale: float
+    derivative_at_one: float
+    derivative_at_proposal: float
+    before_nll: float
+    trial_nll: float
+    trial_penalty: float
+    status: Literal["accepted","no_active_gradient","rounded_to_origin","would_regress","no_measured_gain"]
+
+class _CrossedPlaneScore(TypedDict):
+    artifact_id: str
+    gains: list[float]
+    full_nll: float
+    membership_nll: float
+    conditional_nll: float
+    lanes: list[_PlaneLane]
+
+class _CrossedPlaneReport(TypedDict):
+    schema: Literal["spiraltorch.crossed_source_plane_step.v1"]
+    fit: Literal["full","factorized"]
+    max_distance: float
+    trial_distance: float
+    lane_shift_distances: list[float]
+    credit: list[list[float]]
+    direction: list[float]
+    status: Literal["accepted","no_active_gradient","rounded_to_origin","would_regress","no_measured_gain"]
+    before: _CrossedPlaneScore
+    trial: _CrossedPlaneScore | None
+
 class _OpenOutsideRow(TypedDict):
     loss: float
     eligible: int
@@ -1245,6 +1301,16 @@ class NativeCausalLmPreparedBoundRoleMatch:
     def propose(self, artifact: NativeCausalLmBoundRoleArtifact, *, mix: float, max_distance: float) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
 
 class NativeCausalLmBoundRoleArtifact:
+    @property
+    def source_plane_gains(self) -> tuple[float, float] | None: ...
+    @property
+    def source_plane_scope(self) -> Literal["continuous", "cue_anchors"] | None: ...
+    def with_source_plane_scale(self, factor: float) -> NativeCausalLmBoundRoleArtifact: ...
+    def fit_source_plane_radius(
+        self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], *, max_scale: float, l2: float,
+    ) -> tuple[_SourceRadiusFitReport, NativeCausalLmBoundRoleArtifact | None]: ...
+    def with_source_plane_scope(self, scope: Literal["continuous", "cue_anchors"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_source_plane_turn(self, turns: float) -> NativeCausalLmBoundRoleArtifact: ...
     def with_source_plane(self) -> NativeCausalLmBoundRoleArtifact: ...
     def with_source_plane_policy(self, policy: Literal["joint", "common", "routed", "muted", "reversed"]) -> NativeCausalLmBoundRoleArtifact: ...
     def without_source_plane(self) -> NativeCausalLmBoundRoleArtifact: ...
@@ -1298,6 +1364,10 @@ class NativeCausalLmBoundRoleArtifact:
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], ab_positive: Sequence[int],
         *, mix: float, max_distance: float,
     ) -> tuple[_CrossedFirstReport, NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_crossed_source_plane_step(
+        self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], ab_positive: Sequence[int],
+        *, fit: Literal["full","factorized"], max_distance: float,
+    ) -> tuple[_CrossedPlaneReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def propose_continuation_nll_step(
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes,
         *, competition_json: str | bytes | None = None, objective_json: str | bytes | None = None,

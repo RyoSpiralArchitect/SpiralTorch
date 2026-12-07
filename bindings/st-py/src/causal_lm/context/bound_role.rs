@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use st_nn::causal_lm::{
     CausalLmBoundRoleNllUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy,
-    CausalLmSourcePlaneUpdate,
+    CausalLmSourcePlaneScope, CausalLmSourcePlaneUpdate,
 };
 
 fn nll_plan(value: &Bound<'_, PyAny>) -> PyResult<CausalLmBoundRoleNllPlan> {
@@ -977,6 +977,34 @@ impl PyBoundRoleArtifact {
             .map(Self)
             .map_err(error)
     }
+    #[getter]
+    fn source_plane_gains(&self) -> Option<(f32, f32)> {
+        self.0.source_plane_gains().map(|[c, r]| (c, r))
+    }
+    #[getter]
+    fn source_plane_scope(&self) -> Option<&'static str> {
+        self.0
+            .source_plane_scope()
+            .map(CausalLmSourcePlaneScope::as_str)
+    }
+    fn with_source_plane_scale(&self, py: Python<'_>, factor: &Bound<'_, PyAny>) -> PyResult<Self> {
+        reject_bool(factor)?;
+        let v = factor.extract()?;
+        py.detach(|| self.0.with_source_plane_scale(v))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_source_plane_scope(&self, py: Python<'_>, scope: &str) -> PyResult<Self> {
+        let s = CausalLmSourcePlaneScope::from_name(scope).map_err(error)?;
+        py.detach(|| self.0.with_source_plane_scope(s))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_source_plane_turn(&self, py: Python<'_>, turns: f64) -> PyResult<Self> {
+        py.detach(|| self.0.with_source_plane_turn(turns))
+            .map(Self)
+            .map_err(error)
+    }
     fn with_source_plane(&self, py: Python<'_>) -> PyResult<Self> {
         py.detach(|| self.0.with_source_plane())
             .map(Self)
@@ -1302,6 +1330,63 @@ impl PyBoundRoleArtifact {
             .detach(|| {
                 self.0
                     .propose_crossed_first_outside_step(samples, &prompt, m, policy, w, d)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+
+    #[pyo3(signature=(continuations, *, max_scale, l2))]
+    fn fit_source_plane_radius(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_scale: &Bound<'_, PyAny>,
+        l2: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_scale)?;
+        reject_bool(l2)?;
+        let (cap, penalty) = (max_scale.extract()?, l2.extract()?);
+        let n = continuations.len()?;
+        if !(1..=NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES).contains(&n) {
+            return Err(error("invalid source radius case count"));
+        }
+        let handles = (0..n)
+            .map(|i| {
+                Ok(continuations
+                    .get_item(i)?
+                    .extract::<Py<PyPreparedBoundRoleContinuation>>()?)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let samples = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.fit_source_plane_radius(&samples, cap, penalty))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, ab_positive, *, fit, max_distance))]
+    fn propose_crossed_source_plane_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        ab_positive: &Bound<'_, PyAny>,
+        fit: &str,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let radius = max_distance.extract()?;
+        let fit = st_nn::causal_lm::CausalLmCrossedPlaneFit::from_name(fit).map_err(error)?;
+        let (handles, prompt) = crossed_cases(continuations, ab_positive)?;
+        let samples = handles.each_ref().map(|h| &h.get().0);
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_crossed_source_plane_step(samples, &prompt, fit, radius)
             })
             .map_err(error)?;
         Ok((

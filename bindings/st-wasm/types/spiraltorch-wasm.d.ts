@@ -198,6 +198,11 @@ declare module "spiraltorch-wasm" {
         scoreJson(role: NativeCausalLmBoundRoleArtifact, releaseJson?: string | null, competitionJson?: string | null, objectiveJson?: string | null): string;
         free(): void;
     }
+    export class NativeCausalLmSourceRadiusCases {
+        constructor();
+        add(sample: NativeCausalLmPreparedBoundRoleContinuation): void;
+        free(): void;
+    }
     export class NativeCausalLmBoundRoleNllCases {
         constructor();
         add(sample: NativeCausalLmPreparedBoundRoleContinuation): void;
@@ -212,6 +217,11 @@ declare module "spiraltorch-wasm" {
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
         withSourcePlane(): NativeCausalLmBoundRoleArtifact;
+        readonly sourcePlaneGains: Float32Array | undefined;
+        readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | undefined;
+        withSourcePlaneScale(factor: number): NativeCausalLmBoundRoleArtifact;
+        withSourcePlaneScope(scope: 'continuous' | 'cue_anchors'): NativeCausalLmBoundRoleArtifact;
+        fitSourcePlaneRadius(cases: NativeCausalLmSourceRadiusCases, maxScale: number, l2: number): NativeCausalLmBoundRoleReleaseUpdate;
         withSourcePlanePolicy(policy: 'joint' | 'common' | 'routed' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;
         withoutSourcePlane(): NativeCausalLmBoundRoleArtifact;
         withCenteredDecisionResidual(): NativeCausalLmBoundRoleArtifact;
