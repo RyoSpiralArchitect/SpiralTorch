@@ -370,6 +370,16 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmSpanKeySelector {
+        rankAdmissionReportJson(): string | undefined;
+        fitRankAdmission(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string, evidence: "offset" | "scores" | "lanes"): NativeCausalLmSpanKeySelector;
+        withRankAdmission(trained: NativeCausalLmSpanKeySelector): NativeCausalLmSpanKeySelector;
+        eligibilityReportJson(): string | undefined;
+        withScopeAdmission(policy: "singleton" | "gap_only"): NativeCausalLmSpanKeySelector;
+        readonly sourceScopeSelectorId: string | undefined;
+        withFrozenScope(scope: NativeCausalLmSpanKeySelector): NativeCausalLmSpanKeySelector;
+        readonly frozenSelectorId: string | undefined;
+        fitScopeResidual(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): NativeCausalLmSpanKeySelector;
+        readonly featureSource: string;
         private constructor();
         readonly selectorId: string;
         readonly parentId: string;

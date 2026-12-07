@@ -6,6 +6,31 @@ use std::collections::BTreeMap;
 mod fit;
 pub use fit::{CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport};
 
+#[path = "span_marker_context.rs"]
+mod context_features;
+pub use context_features::CausalLmSpanMarkerWork;
+use context_features::{Feature, Table};
+
+#[path = "span_rank_admission.rs"]
+mod admission;
+pub use admission::{CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport};
+const ADMISSION_SCHEMA: &str = "spiraltorch.span_key_selector.rank_admission.v1";
+
+#[path = "span_lexical_transfer.rs"]
+mod transfer;
+const TRANSFER_SCHEMA: &str = "spiraltorch.span_key_selector.frozen_scope_transfer.v1";
+const CARRIER_SCHEMA: &str = "spiraltorch.span_key_selector.governor_carrier.v1";
+
+#[path = "span_scope_residual.rs"]
+mod residual;
+pub use residual::CausalLmSpanKeyResidualPlan;
+
+#[path = "span_eligibility.rs"]
+mod eligibility;
+pub use eligibility::{CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport};
+const SET_SCHEMA: &str = "spiraltorch.span_key_selector.scope_eligibility.v4";
+const RESIDUAL_SCHEMA: &str = "spiraltorch.span_key_selector.lexical_scope_residual.v3";
+const CONTEXT_SCHEMA: &str = "spiraltorch.span_key_selector.causal_markers.v2";
 const SCHEMA: &str = "spiraltorch.span_key_selector.angular_markers.v1";
 const MAX_WIDTH: usize = 4096;
 
@@ -33,13 +58,34 @@ struct Wire {
     policy: CausalLmSpanInventoryPolicy,
     width: usize,
     mode: Mode,
+    #[serde(default, skip_serializing_if = "Feature::is_embedding")]
+    features: Feature,
     min_margin_bits: u32,
     bias_bits: u32,
     weight_bits: Vec<u32>,
     report: fit::StoredFit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen: Option<residual::Frozen>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set: Option<eligibility::Stored>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer: Option<transfer::Stored>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<admission::Stored>,
 }
 
-/// Scores are unnormalized log odds against a no-omission class fixed at zero.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct CausalLmSpanResidualDecision {
+    pub lexical_selector_id: String,
+    pub lexical_scores: [f64; 3],
+    pub corrections: [f64; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_scope_selector_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lexical_feature_work: Option<CausalLmSpanMarkerWork>,
+}
+
+/// Frozen candidate scores; the null score is zero unless a separate admission model is present.
 /// Candidate IDs label the scores but never enter their features.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct CausalLmSpanKeyDecision {
@@ -49,6 +95,14 @@ pub struct CausalLmSpanKeyDecision {
     pub best_gap: f64,
     pub required_gap: f64,
     pub dropped_id: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_work: Option<CausalLmSpanMarkerWork>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub residual: Option<CausalLmSpanResidualDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eligibility: Option<CausalLmSpanEligibilityDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<CausalLmSpanRankAdmissionDecision>,
 }
 
 pub struct NativeCausalLmSpanKeySelector {
@@ -56,70 +110,11 @@ pub struct NativeCausalLmSpanKeySelector {
     id: String,
     weights: Vec<f32>,
     report: CausalLmSpanKeyFitReport,
+    base: Option<Box<Self>>,
+    transfer_base: Option<Box<Self>>,
 }
 
-fn unit(model: &NativeCausalLm, id: usize) -> CausalLmResult<Vec<f32>> {
-    let row = model.token.gather_rows(&[id])?;
-    let sum = row
-        .data()
-        .iter()
-        .map(|&x| f64::from(x) * f64::from(x))
-        .sum::<f64>();
-    if !sum.is_finite() {
-        return Err("nonfinite span selector embedding".into());
-    }
-    let len = libm::sqrt(sum);
-    Ok(row
-        .data()
-        .iter()
-        .map(|&x| {
-            if len == 0. {
-                0.
-            } else {
-                (f64::from(x) / len) as f32
-            }
-        })
-        .collect())
-}
-
-struct Table {
-    rows: Vec<Vec<f32>>,
-    ids: BTreeMap<usize, usize>,
-}
-impl Table {
-    fn new(width: usize) -> Self {
-        Self {
-            rows: vec![vec![0.; width]],
-            ids: BTreeMap::new(),
-        }
-    }
-    fn markers(
-        &mut self,
-        model: &NativeCausalLm,
-        c: &[Shared; 3],
-    ) -> CausalLmResult<[[usize; 2]; 3]> {
-        let mut m = [[0; 2]; 3];
-        for (i, hit) in c.iter().enumerate() {
-            for (side, marker) in hit.markers.iter().enumerate() {
-                if let Some(id) = marker {
-                    m[i][side] = match self.ids.get(id) {
-                        Some(&index) => index,
-                        None => {
-                            let row = unit(model, *id)?;
-                            let index = self.rows.len();
-                            self.rows.push(row);
-                            self.ids.insert(*id, index);
-                            index
-                        }
-                    };
-                }
-            }
-        }
-        Ok(m)
-    }
-}
-
-fn choose(scores: [f64; 3], required: f64) -> (f64, Option<usize>) {
+fn leader(scores: [f64; 3]) -> (usize, f64) {
     let mut best = 0;
     for i in 1..3 {
         if scores[i] > scores[best] {
@@ -128,9 +123,35 @@ fn choose(scores: [f64; 3], required: f64) -> (f64, Option<usize>) {
     }
     let rival = (0..3)
         .filter(|&i| i != best)
-        .fold(0_f64, |v, i| v.max(scores[i]));
-    let gap = scores[best] - rival;
+        .fold(f64::NEG_INFINITY, |v, i| v.max(scores[i]));
+    (best, rival)
+}
+fn choose_against(scores: [f64; 3], null: f64, required: f64) -> (f64, Option<usize>) {
+    let (best, rival) = leader(scores);
+    let gap = scores[best] - rival.max(null);
     (gap, (gap >= required).then_some(best))
+}
+#[cfg(test)]
+fn choose(scores: [f64; 3], required: f64) -> (f64, Option<usize>) {
+    choose_against(scores, 0., required)
+}
+
+impl Wire {
+    fn rank_schema(&self) -> &'static str {
+        if self.transfer.is_some() {
+            TRANSFER_SCHEMA
+        } else if self.features == Feature::GovernorCarrierDelta {
+            CARRIER_SCHEMA
+        } else if self.set.is_some() {
+            SET_SCHEMA
+        } else if self.features == Feature::LocalScopeEffect {
+            RESIDUAL_SCHEMA
+        } else if self.features.is_embedding() {
+            SCHEMA
+        } else {
+            CONTEXT_SCHEMA
+        }
+    }
 }
 
 impl NativeCausalLmSpanKeySelector {
@@ -140,7 +161,18 @@ impl NativeCausalLmSpanKeySelector {
         let margin = f32::from_bits(wire.min_margin_bits);
         let bias = f32::from_bits(wire.bias_bits);
         let report = wire.report.decode();
-        if wire.schema != SCHEMA
+        if wire.schema
+            != if wire.admission.is_some() {
+                ADMISSION_SCHEMA
+            } else {
+                wire.rank_schema()
+            }
+            || wire
+                .set
+                .as_ref()
+                .is_some_and(|s| wire.features != Feature::LocalScopeEffect || !s.valid(&report))
+            || (wire.frozen.is_some() != (wire.features == Feature::LocalScopeEffect))
+            || (report.feature_work.is_some() == wire.features.is_embedding())
             || !valid_id(&wire.parent_id)
             || !(1..=MAX_WIDTH).contains(&w)
             || !(2..=128).contains(&wire.policy.max_prefix_tokens)
@@ -169,18 +201,43 @@ impl NativeCausalLmSpanKeySelector {
         if raw.len() > Self::MAX_BYTES {
             return Err("span selector exceeds wire budget".into());
         }
-        Ok(Self {
+        let base = wire
+            .frozen
+            .as_ref()
+            .map(|f| f.restore(&wire, &report))
+            .transpose()?;
+        let transfer_base = wire
+            .transfer
+            .as_ref()
+            .map(|t| t.restore(&wire))
+            .transpose()?;
+        let s = Self {
+            base,
+            transfer_base,
             id: format!("sha256:{:x}", Sha256::digest(raw)),
             wire,
             weights,
             report,
-        })
+        };
+        if let Some(g) = &s.wire.admission {
+            g.validate(&s)?;
+        }
+        Ok(s)
     }
     pub fn selector_id(&self) -> &str {
         &self.id
     }
     pub fn parent_id(&self) -> &str {
         &self.wire.parent_id
+    }
+    pub fn feature_source(&self) -> &'static str {
+        self.wire.features.name()
+    }
+    pub fn frozen_selector_id(&self) -> Option<&str> {
+        self.transfer_base
+            .as_deref()
+            .or(self.base.as_deref())
+            .map(Self::selector_id)
     }
     pub fn report(&self) -> &CausalLmSpanKeyFitReport {
         &self.report
@@ -211,29 +268,100 @@ impl NativeCausalLmSpanKeySelector {
         }
         Ok(())
     }
-    pub(super) fn decide(
-        &self,
-        model: &NativeCausalLm,
-        c: &[Shared; 3],
-    ) -> CausalLmResult<CausalLmSpanKeyDecision> {
+    fn projections(&self, table: &Table, m: [[usize; 2]; 3]) -> ([f64; 3], [[f64; 2]; 3]) {
         let w = self.wire.width;
-        let mut table = Table::new(w);
-        let m = table.markers(model, c)?;
-        let scores = m.map(|row| {
+        let lanes = m.map(|row| {
+            std::array::from_fn(|side| {
+                if !self.wire.mode.active(side) {
+                    return 0.;
+                }
+                self.weights[side * w..(side + 1) * w]
+                    .iter()
+                    .zip(&table.rows[row[side]])
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum::<f64>()
+            })
+        });
+        let scores = lanes.map(|row| {
             let mut z = f64::from(f32::from_bits(self.wire.bias_bits));
-            for (side, ix) in row.into_iter().enumerate() {
+            for (side, x) in row.into_iter().enumerate() {
                 if self.wire.mode.active(side) {
-                    z += self.weights[side * w..(side + 1) * w]
-                        .iter()
-                        .zip(&table.rows[ix])
-                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                        .sum::<f64>();
+                    z += x;
                 }
             }
             z
         });
+        (scores, lanes)
+    }
+    fn project(&self, table: &Table, m: [[usize; 2]; 3]) -> [f64; 3] {
+        self.projections(table, m).0
+    }
+    pub(super) fn decide(
+        &self,
+        model: &NativeCausalLm,
+        c: &[Shared; 3],
+        fields: [&[usize]; 2],
+        mask: usize,
+    ) -> CausalLmResult<CausalLmSpanKeyDecision> {
+        let w = self.wire.width;
+        let mut table = Table::new(w, self.wire.features);
+        let m = table.markers(c, fields, mask);
+        let feature_work = table.materialize(model, mask)?;
+        let (increments, root_lanes) = self.projections(&table, m);
+        let (scores, residual, lanes, lex_keys) = if let Some(base) =
+            self.transfer_base.as_deref().or(self.base.as_deref())
+        {
+            let mut lex = Table::new(self.wire.width, base.wire.features);
+            let keys = lex.markers(c, fields, mask);
+            let lexical_feature_work = lex.materialize(model, mask)?;
+            let (lexical_scores, lexical_lanes) = base.projections(&lex, keys);
+            let scores = std::array::from_fn(|i| {
+                if self.wire.set.is_some() && increments[i] == 0. {
+                    lexical_scores[i]
+                } else {
+                    lexical_scores[i] + increments[i]
+                }
+            });
+            (
+                scores,
+                Some(CausalLmSpanResidualDecision {
+                    lexical_selector_id: base.id.clone(),
+                    lexical_scores,
+                    corrections: increments,
+                    source_scope_selector_id: self.source_scope_selector_id().map(str::to_owned),
+                    lexical_feature_work,
+                }),
+                lexical_lanes,
+                keys,
+            )
+        } else {
+            (increments, None, root_lanes, m)
+        };
         let required_gap = f64::from(f32::from_bits(self.wire.min_margin_bits));
-        let (best_gap, drop) = choose(scores, required_gap);
+        let admission = self.wire.admission.as_ref().map(|g| {
+            g.decision(
+                scores,
+                lanes,
+                required_gap,
+                lex_keys.iter().flatten().all(|&v| v != 0),
+            )
+        });
+        let (best_gap, proposed) = choose_against(
+            scores,
+            admission.as_ref().map_or(0., |a| a.null_score),
+            required_gap,
+        );
+        let eligibility = self.wire.set.as_ref().map(|s| {
+            s.decision(
+                scores,
+                m.iter().flatten().any(|&i| i != 0),
+                proposed.is_some(),
+            )
+        });
+        let drop = proposed.filter(|_| {
+            !eligibility.as_ref().is_some_and(|e| e.vetoed)
+                && admission.as_ref().is_none_or(|a| a.complete_markers)
+        });
         Ok(CausalLmSpanKeyDecision {
             selector_id: self.id.clone(),
             candidate_ids: c.map(|x| x.id),
@@ -241,6 +369,10 @@ impl NativeCausalLmSpanKeySelector {
             best_gap,
             required_gap,
             dropped_id: drop.map(|i| c[i].id),
+            feature_work,
+            residual,
+            eligibility,
+            admission,
         })
     }
     /// Admit the parent, grammar, KV budget and horizon before copying foreign IDs.

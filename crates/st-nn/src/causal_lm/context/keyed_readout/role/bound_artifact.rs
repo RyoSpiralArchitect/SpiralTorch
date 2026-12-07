@@ -48,9 +48,12 @@ const PREFIX_KEY_SPAN_SCHEMA: &str = "spiraltorch.bound_role_artifact.v21";
 #[path = "bound_span_query.rs"]
 mod span_query;
 pub use span_query::{
+    CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport,
     CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision,
-    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanQueryObservation,
-    CausalLmSpanQueryPolicy, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
+    CausalLmSpanMarkerWork, CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy,
+    CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanResidualDecision, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
     NativeCausalLmSpanQueryGenerator,
 };
 #[path = "bound_suffix_readout_learning.rs"]

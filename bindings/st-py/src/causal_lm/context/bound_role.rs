@@ -2437,6 +2437,93 @@ struct PySpanKeySelector(st_nn::causal_lm::NativeCausalLmSpanKeySelector);
 #[pymethods]
 impl PySpanKeySelector {
     #[getter]
+    fn rank_admission_report(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .rank_admission_report()
+            .map(|r| crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?))
+            .transpose()
+    }
+    fn with_rank_admission(&self, py: Python<'_>, trained: &Self) -> PyResult<Self> {
+        py.detach(|| self.0.with_rank_admission(&trained.0))
+            .map(Self)
+            .map_err(error)
+    }
+    fn fit_rank_admission(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+        evidence: &Bound<'_, PyString>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::CausalLmSpanKeyFitPlan as Plan;
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let mode = session_input::text_bytes(evidence, 16)?;
+        let mode = std::str::from_utf8(mode.as_bytes()).map_err(error)?;
+        let p = session_input::payload_with_limit(plan, Plan::MAX_BYTES)?;
+        let raw = p.as_bytes();
+        py.detach(|| {
+            self.0
+                .fit_rank_admission(&head.0, &model.inner, site, &Plan::from_json(raw)?, mode)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn with_frozen_scope(&self, py: Python<'_>, scope: &Self) -> PyResult<Self> {
+        py.detach(|| self.0.with_frozen_scope(&scope.0))
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn source_scope_selector_id(&self) -> Option<&str> {
+        self.0.source_scope_selector_id()
+    }
+    #[getter]
+    fn eligibility_report(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .eligibility_report()
+            .map(|r| crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?))
+            .transpose()
+    }
+    fn with_scope_admission(&self, py: Python<'_>, policy: &Bound<'_, PyString>) -> PyResult<Self> {
+        let raw = session_input::text_bytes(policy, 16)?;
+        let name = std::str::from_utf8(raw.as_bytes()).map_err(error)?;
+        py.detach(|| self.0.with_scope_admission(name))
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn frozen_selector_id(&self) -> Option<&str> {
+        self.0.frozen_selector_id()
+    }
+    fn fit_scope_residual(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::CausalLmSpanKeyResidualPlan as Plan;
+        let site = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(site.as_bytes()).map_err(error)?;
+        let data = session_input::payload_with_limit(plan, Plan::MAX_BYTES)?;
+        let raw = data.as_bytes();
+        py.detach(|| {
+            self.0
+                .fit_scope_residual(&head.0, &model.inner, site, &Plan::from_json(raw)?)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    #[getter]
+    fn feature_source(&self) -> &'static str {
+        self.0.feature_source()
+    }
+
+    #[getter]
     fn selector_id(&self) -> &str {
         self.0.selector_id()
     }

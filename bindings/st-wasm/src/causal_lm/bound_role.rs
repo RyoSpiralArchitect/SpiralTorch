@@ -832,6 +832,98 @@ pub struct NativeCausalLmSpanQueryGenerator(st_nn::causal_lm::NativeCausalLmSpan
 pub struct NativeCausalLmSpanKeySelector(st_nn::causal_lm::NativeCausalLmSpanKeySelector);
 #[wasm_bindgen]
 impl NativeCausalLmSpanKeySelector {
+    #[wasm_bindgen(js_name=rankAdmissionReportJson)]
+    pub fn rank_admission_report_json(&self) -> Result<Option<String>, JsValue> {
+        self.0
+            .rank_admission_report()
+            .map(|r| serde_json::to_string(&r).map_err(js_error))
+            .transpose()
+    }
+    #[wasm_bindgen(js_name=withRankAdmission)]
+    pub fn with_rank_admission(&self, trained: &Self) -> Result<Self, JsValue> {
+        self.0
+            .with_rank_admission(&trained.0)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=fitRankAdmission)]
+    pub fn fit_rank_admission(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        model: &NativeCausalLm,
+        path: &JsString,
+        plan_json: &JsString,
+        evidence: &JsString,
+    ) -> Result<Self, JsValue> {
+        use st_nn::causal_lm::CausalLmSpanKeyFitPlan as Plan;
+        let site = geometry_site(path)?;
+        let mode = bounded_json_string_from_js(evidence, 16, "rank admission evidence")?;
+        let raw =
+            bounded_json_string_from_js(plan_json, Plan::MAX_BYTES as u64, "rank admission plan")?;
+        self.0
+            .fit_rank_admission(
+                &head.0,
+                &model.model,
+                &site,
+                &Plan::from_json(raw.as_bytes()).map_err(js_error)?,
+                &mode,
+            )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withFrozenScope)]
+    pub fn with_frozen_scope(&self, scope: &Self) -> Result<Self, JsValue> {
+        self.0
+            .with_frozen_scope(&scope.0)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(getter, js_name=sourceScopeSelectorId)]
+    pub fn source_scope_selector_id(&self) -> Option<String> {
+        self.0.source_scope_selector_id().map(str::to_owned)
+    }
+    #[wasm_bindgen(js_name=eligibilityReportJson)]
+    pub fn eligibility_report_json(&self) -> Result<Option<String>, JsValue> {
+        self.0
+            .eligibility_report()
+            .map(|r| serde_json::to_string(&r).map_err(js_error))
+            .transpose()
+    }
+    #[wasm_bindgen(js_name=withScopeAdmission)]
+    pub fn with_scope_admission(&self, policy: &JsString) -> Result<Self, JsValue> {
+        let p = bounded_json_string_from_js(policy, 16, "scope eligibility admission")?;
+        self.0.with_scope_admission(&p).map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(getter,js_name=frozenSelectorId)]
+    pub fn frozen_selector_id(&self) -> Option<String> {
+        self.0.frozen_selector_id().map(str::to_owned)
+    }
+    #[wasm_bindgen(js_name=fitScopeResidual)]
+    pub fn fit_scope_residual(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        model: &NativeCausalLm,
+        path: &JsString,
+        plan_json: &JsString,
+    ) -> Result<Self, JsValue> {
+        use st_nn::causal_lm::CausalLmSpanKeyResidualPlan as Plan;
+        let site = geometry_site(path)?;
+        let raw = bounded_json_string_from_js(
+            plan_json,
+            Plan::MAX_BYTES as u64,
+            "span scope residual plan",
+        )?;
+        let plan = Plan::from_json(raw.as_bytes()).map_err(js_error)?;
+        self.0
+            .fit_scope_residual(&head.0, &model.model, &site, &plan)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(getter, js_name = featureSource)]
+    pub fn feature_source(&self) -> String {
+        self.0.feature_source().into()
+    }
+
     #[wasm_bindgen(getter,js_name=selectorId)]
     pub fn selector_id(&self) -> String {
         self.0.selector_id().into()

@@ -1,7 +1,7 @@
 //! Full-batch categorical CE on three candidate omissions and an explicit null class.
 use super::*;
 const MAX_CASES: usize = 128;
-const DECAY: f64 = 1. / 512.;
+pub(super) const DECAY: f64 = 1. / 512.;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -11,20 +11,64 @@ enum Target {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Case {
-    prefix_ids: Vec<usize>,
-    header_ids: Vec<usize>,
+pub(super) struct Case {
+    pub(super) prefix_ids: Vec<usize>,
+    pub(super) header_ids: Vec<usize>,
     target: Target,
+}
+
+impl Case {
+    pub(super) fn observe(
+        &self,
+        policy: CausalLmSpanInventoryPolicy,
+        span: ValueSpans,
+        vocab: usize,
+    ) -> CausalLmResult<(Vec<usize>, [Shared; 3], usize)> {
+        let case = self;
+        if case.prefix_ids.len() > policy.max_prefix_tokens
+            || case.header_ids.len() > DeclaredKeyHeader::CAPACITY
+            || case
+                .prefix_ids
+                .iter()
+                .chain(&case.header_ids)
+                .any(|&id| id >= vocab)
+            || case
+                .header_ids
+                .iter()
+                .any(|&id| [policy.boundary_id, span.start, span.delimiter].contains(&id))
+        {
+            return Err("invalid selector training field".into());
+        }
+        let InventoryWindow::Observed { start, ids } =
+            InventoryWindow::read(&case.prefix_ids, policy, span)
+        else {
+            return Err("invalid selector prefix".into());
+        };
+        let cs = shared(&ids, start, &case.header_ids)?;
+        let c: [Shared; 3] = cs
+            .try_into()
+            .map_err(|_| "selector needs exactly three individually unique shared IDs")?;
+        let y = match case.target {
+            Target::Exclude { token_id } => c
+                .iter()
+                .position(|v| v.id == token_id)
+                .ok_or("excluded ID is not a shared candidate")?,
+            Target::Abstain => 3,
+        };
+        Ok((ids, c, y))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CausalLmSpanKeyFitPlan {
-    mode: Mode,
-    epochs: usize,
-    learning_rate: f64,
-    min_margin: f32,
-    cases: Vec<Case>,
+    pub(super) mode: Mode,
+    #[serde(default, skip_serializing_if = "Feature::is_embedding")]
+    pub(super) features: Feature,
+    pub(super) epochs: usize,
+    pub(super) learning_rate: f64,
+    pub(super) min_margin: f32,
+    pub(super) cases: Vec<Case>,
 }
 impl CausalLmSpanKeyFitPlan {
     pub const MAX_BYTES: usize = 128 * 1024;
@@ -42,6 +86,7 @@ impl CausalLmSpanKeyFitPlan {
         };
         let s = Self {
             mode,
+            features: Feature::TokenEmbedding,
             epochs,
             learning_rate,
             min_margin,
@@ -50,8 +95,13 @@ impl CausalLmSpanKeyFitPlan {
         s.controls()?;
         Ok(s)
     }
-    fn controls(&self) -> CausalLmResult<()> {
-        if !(1..=128).contains(&self.epochs)
+    pub fn with_features(mut self, name: &str) -> CausalLmResult<Self> {
+        self.features = Feature::parse(name)?;
+        Ok(self)
+    }
+    pub(super) fn controls(&self) -> CausalLmResult<()> {
+        if self.features == Feature::LocalScopeEffect
+            || !(1..=128).contains(&self.epochs)
             || !(self.learning_rate > 0. && self.learning_rate <= 4.)
             || !(self.min_margin > 0. && self.min_margin <= 16.)
         {
@@ -97,10 +147,16 @@ pub struct CausalLmSpanKeyFitReport {
     pub updates: usize,
     pub initial_mean_ce: f64,
     pub final_mean_ce: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_work: Option<CausalLmSpanMarkerWork>,
 }
 impl CausalLmSpanKeyFitReport {
     pub(super) fn valid(&self) -> bool {
         valid_id(&self.plan_id)
+            && self
+                .feature_work
+                .as_ref()
+                .is_none_or(CausalLmSpanMarkerWork::valid)
             && (2..=MAX_CASES).contains(&self.cases)
             && (1..self.cases).contains(&self.null_cases)
             && (1..=128).contains(&self.updates)
@@ -113,11 +169,13 @@ impl CausalLmSpanKeyFitReport {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredFit {
-    plan_id: String,
-    cases: usize,
-    null_cases: usize,
-    updates: usize,
-    ce_bits: [[u32; 2]; 2],
+    pub(super) plan_id: String,
+    pub(super) cases: usize,
+    pub(super) null_cases: usize,
+    pub(super) updates: usize,
+    pub(super) ce_bits: [[u32; 2]; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) feature_work: Option<CausalLmSpanMarkerWork>,
 }
 impl StoredFit {
     pub(super) fn decode(&self) -> CausalLmSpanKeyFitReport {
@@ -131,22 +189,50 @@ impl StoredFit {
             updates: self.updates,
             initial_mean_ce,
             final_mean_ce,
+            feature_work: self.feature_work.clone(),
         }
     }
 }
-struct Example {
-    m: [[usize; 2]; 3],
-    y: usize,
+pub(super) struct Example {
+    pub(super) lexical: [f64; 3],
+    pub(super) m: [[usize; 2]; 3],
+    pub(super) y: usize,
 }
 
 /// Accumulate each repeated governor's adjoint before the dense embedding VJP.
-fn batch(
+pub(super) fn gradients(
     table: &Table,
     cases: &[Example],
     mode: Mode,
     w: &[f64],
     bias: f64,
-) -> (f64, Vec<f64>, f64) {
+    pairs: &[[usize; 2]],
+    objective: residual::Objective,
+) -> (f64, Vec<f64>, f64, f64) {
+    let out = full_gradient(table, cases, mode, w, bias, pairs, objective, None);
+    (out.ce, out.grad, out.db, out.pair)
+}
+
+pub(super) struct Pass {
+    pub(super) ce: f64,
+    pub(super) grad: Vec<f64>,
+    pub(super) db: f64,
+    pub(super) pair: f64,
+    pub(super) bce: f64,
+    pub(super) anchor_mse: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn full_gradient(
+    table: &Table,
+    cases: &[Example],
+    mode: Mode,
+    w: &[f64],
+    bias: f64,
+    pairs: &[[usize; 2]],
+    objective: residual::Objective,
+    sets: Option<&eligibility::Targets>,
+) -> Pass {
     let d = w.len() / 2;
     let proj: Vec<[f64; 2]> = table
         .rows
@@ -168,20 +254,71 @@ fn batch(
     let mut adj = vec![[0.; 2]; table.rows.len()];
     let mut loss = 0.;
     let mut db = 0.;
-    for e in cases {
-        let z = e.m.map(|[a, b]| bias + proj[a][0] + proj[b][1]);
+    let scores = |e: &Example| {
+        std::array::from_fn::<_, 3, _>(|i| {
+            let [a, b] = e.m[i];
+            e.lexical[i] + (bias + proj[a][0] + proj[b][1])
+        })
+    };
+    let mut bce = 0.;
+    for (row, e) in cases.iter().enumerate() {
+        let z = scores(e);
         let peak = z.into_iter().fold(0_f64, f64::max);
         let exp = z.map(|s| libm::exp(s - peak));
         let sum = exp.iter().sum::<f64>() + libm::exp(-peak);
         loss += peak + libm::log(sum) - z.get(e.y).copied().unwrap_or(0.);
         for (i, [a, b]) in e.m.iter().copied().enumerate() {
-            let delta = exp[i] / sum - f64::from(i == e.y);
+            let delta = if let Some(sets) = sets {
+                let sign = if sets.eligible[row][i] { -1. } else { 1. };
+                let err = sign * z[i];
+                let a = libm::exp(-err.abs());
+                bce += (err.max(0.) + libm::log1p(a)) / 3.;
+                sign * (if err >= 0. { 1. } else { a }) / (3. * (1. + a))
+            } else {
+                exp[i] / sum - f64::from(i == e.y)
+            };
             adj[a][0] += delta;
             adj[b][1] += delta;
             db += delta;
         }
     }
     let inv = 1. / cases.len() as f64;
+    let mut pair_loss = 0.;
+    if let Some(direction) = objective.direction() {
+        for &[i, j] in pairs {
+            let (a, b) = (&cases[i], &cases[j]);
+            let (za, zb) = (scores(a), scores(b));
+            let m = ((za[a.y] - za[b.y]) + (zb[b.y] - zb[a.y])) * 0.5;
+            let err = 2. - direction * m;
+            pair_loss += err.max(0.) + libm::log1p(libm::exp(-err.abs()));
+            let sigmoid = if err >= 0. {
+                1. / (1. + libm::exp(-err))
+            } else {
+                let f = libm::exp(err);
+                f / (1. + f)
+            };
+            let d = -0.5 * direction * sigmoid * cases.len() as f64 / pairs.len() as f64;
+            for (e, other) in [(a, b), (b, a)] {
+                for side in 0..2 {
+                    adj[e.m[e.y][side]][side] += d;
+                    adj[e.m[other.y][side]][side] -= d;
+                }
+            }
+        }
+        pair_loss /= pairs.len() as f64;
+    }
+    let mut anchor_mse = 0.;
+    if let Some(sets) = sets {
+        for &[row, c, side] in &sets.anchors {
+            let ix = cases[row].m[c][side];
+            let diff = proj[ix][side]; // The admitted bare twin has exactly zero feature in this lane.
+            anchor_mse += diff * diff;
+            adj[ix][side] += diff * cases.len() as f64 / sets.anchors.len() as f64;
+        }
+        if !sets.anchors.is_empty() {
+            anchor_mse /= sets.anchors.len() as f64;
+        }
+    }
     let mut grad = vec![0.; w.len()];
     for (row, dy) in table.rows.iter().zip(adj) {
         for side in 0..2 {
@@ -192,12 +329,24 @@ fn batch(
             }
         }
     }
-    (loss * inv, grad, db * inv)
+    Pass {
+        ce: loss * inv,
+        grad,
+        db: db * inv,
+        pair: pair_loss,
+        bce: bce * inv,
+        anchor_mse,
+    }
+}
+
+fn batch(t: &Table, c: &[Example], mode: Mode, w: &[f64], bias: f64) -> (f64, Vec<f64>, f64) {
+    let (ce, g, db, _) = gradients(t, c, mode, w, bias, &[], residual::Objective::None);
+    (ce, g, db)
 }
 
 impl NativeCausalLmBoundRoleArtifact {
     /// Fit just the selector from two declaration fields. This API has no question,
-    /// value, gold answer, decoder forward pass, or mutable path to model weights.
+    /// value, gold answer, or mutable model weights. Contextual features use frozen forwards.
     pub fn fit_span_key_selector(
         &self,
         model: &NativeCausalLm,
@@ -221,45 +370,15 @@ impl NativeCausalLmBoundRoleArtifact {
         {
             return Err("span selector fit exceeds parameter or work budget".into());
         }
-        let mut table = Table::new(width);
+        let mut table = Table::new(width, plan.features);
         let mut cases = Vec::new();
         let mut null_cases = 0;
         for case in &plan.cases {
-            if case.prefix_ids.len() > policy.max_prefix_tokens
-                || case.header_ids.len() > DeclaredKeyHeader::CAPACITY
-                || case
-                    .prefix_ids
-                    .iter()
-                    .chain(&case.header_ids)
-                    .any(|&id| id >= vocab)
-                || case
-                    .header_ids
-                    .iter()
-                    .any(|&id| [policy.boundary_id, span.start, span.delimiter].contains(&id))
-            {
-                return Err("invalid selector training field".into());
-            }
-            let InventoryWindow::Observed { start, ids } =
-                InventoryWindow::read(&case.prefix_ids, policy, span)
-            else {
-                return Err("invalid selector prefix".into());
-            };
-            let cs = shared(&ids, start, &case.header_ids)?;
-            let c: [Shared; 3] = cs
-                .try_into()
-                .map_err(|_| "selector needs exactly three individually unique shared IDs")?;
-            let y = match case.target {
-                Target::Exclude { token_id } => c
-                    .iter()
-                    .position(|v| v.id == token_id)
-                    .ok_or("excluded ID is not a shared candidate")?,
-                Target::Abstain => {
-                    null_cases += 1;
-                    3
-                }
-            };
+            let (ids, c, y) = case.observe(policy, span, vocab)?;
+            null_cases += usize::from(y == 3);
             cases.push(Example {
-                m: table.markers(model, &c)?,
+                lexical: [0.; 3],
+                m: table.markers(&c, [&ids, &case.header_ids], span.start),
                 y,
             });
         }
@@ -268,6 +387,7 @@ impl NativeCausalLmBoundRoleArtifact {
                 "selector fitting requires both omission and abstention supervision".into(),
             );
         }
+        let feature_work = table.materialize(model, span.start)?;
         let plan_id = format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(plan)?));
         let mut w = vec![0.; 2 * width];
         let mut bias = 0.;
@@ -286,7 +406,15 @@ impl NativeCausalLmBoundRoleArtifact {
         let bias = bias as f32;
         let (ce, _, _) = batch(&table, &cases, plan.mode, &rounded, f64::from(bias));
         NativeCausalLmSpanKeySelector::new(Wire {
-            schema: SCHEMA.into(),
+            schema: (if plan.features == Feature::GovernorCarrierDelta {
+                CARRIER_SCHEMA
+            } else if plan.features.is_embedding() {
+                SCHEMA
+            } else {
+                CONTEXT_SCHEMA
+            })
+            .into(),
+            features: plan.features,
             parent_id: self.artifact_id().into(),
             policy,
             width,
@@ -294,8 +422,13 @@ impl NativeCausalLmBoundRoleArtifact {
             min_margin_bits: plan.min_margin.to_bits(),
             bias_bits: bias.to_bits(),
             weight_bits: rounded.into_iter().map(|v| (v as f32).to_bits()).collect(),
+            set: None,
+            frozen: None,
+            transfer: None,
+            admission: None,
             report: StoredFit {
                 plan_id,
+                feature_work,
                 cases: cases.len(),
                 null_cases,
                 updates: plan.epochs,
@@ -310,16 +443,16 @@ mod tests {
     use super::*;
     #[test]
     fn null_class_bias_and_both_embedding_lanes_match_central_differences() {
-        let t = Table {
-            rows: vec![vec![0., 0.], vec![1., 0.], vec![0., 1.]],
-            ids: BTreeMap::new(),
-        };
+        let mut t = Table::new(2, Feature::TokenEmbedding);
+        t.rows = vec![vec![0., 0.], vec![1., 0.], vec![0., 1.]];
         let cases = [
             Example {
+                lexical: [0.; 3],
                 m: [[1, 2], [2, 2], [0, 1]],
                 y: 0,
             },
             Example {
+                lexical: [0.; 3],
                 m: [[2, 1], [1, 1], [2, 0]],
                 y: 3,
             },

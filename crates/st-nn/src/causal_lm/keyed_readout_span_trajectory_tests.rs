@@ -383,6 +383,129 @@ fn check_selector_runtime(coincident: bool) {
     let restored =
         NativeCausalLmSpanKeySelector::from_json(raw.as_bytes(), s.selector_id()).unwrap();
     assert_eq!(s.report(), restored.report());
+    if !coincident {
+        use crate::causal_lm::{decoder::work_counts, CausalLmSpanKeyResidualPlan as Plan};
+        let fit = |bad: bool| {
+            let mut plan = CausalLmSpanKeyFitPlan::new("both", 16, 2., 0.5).unwrap();
+            let hdr = vec![2, 5, 7];
+            plan.add_case(vec![0, 4, 1, 2, 1, 1, 5, 7, 3], hdr.clone(), Some(2))
+                .unwrap();
+            plan.add_case(
+                if bad {
+                    vec![0, 1, 4, 2, 1, 1, 5, 7, 3]
+                } else {
+                    vec![0, 1, 1, 2, 4, 1, 5, 7, 3]
+                },
+                hdr.clone(),
+                Some(5),
+            )
+            .unwrap();
+            plan.add_case(vec![0, 1, 2, 1, 5, 7, 3], hdr, None).unwrap();
+            plan
+        };
+        assert!(Plan::new(fit(false), "aligned", vec![[0, 1], [1, 2]]).is_err());
+        work_counts::take();
+        let bad = Plan::new(fit(true), "aligned", vec![[0, 1]]).unwrap();
+        assert!(s.fit_scope_residual(&head, &m, SITE, &bad).is_err());
+        assert_eq!(work_counts::take(), [0, 0, 0]);
+        let p = Plan::new(fit(false), "aligned", vec![[0, 1]]).unwrap();
+        let sel = s.fit_scope_residual(&head, &m, SITE, &p).unwrap();
+        let saved = sel.to_json().unwrap();
+        let restored =
+            NativeCausalLmSpanKeySelector::from_json(saved.as_bytes(), sel.selector_id()).unwrap();
+        assert_eq!(restored.frozen_selector_id(), Some(s.selector_id()));
+        assert!(restored.with_scope_admission("singleton").is_err());
+        let make_set = |labels, eq| {
+            let mut f = fit(false);
+            f.add_case(vec![0, 1, 2, 1, 1, 5, 7, 3], vec![2, 5, 7], Some(2))
+                .unwrap();
+            f.add_case(vec![0, 1, 2, 5, 7, 3], vec![2, 5, 7], None)
+                .unwrap();
+            Plan::new(f, "aligned", vec![[0, 1]])
+                .unwrap()
+                .with_eligibility(labels, eq)
+        };
+        let sets = vec![vec![2], vec![5], vec![2, 5], vec![2], vec![]];
+        for (i, v) in [(0, vec![5]), (2, vec![2, 2]), (2, vec![2, 4]), (4, vec![2])] {
+            let mut bad = sets.clone();
+            bad[i] = v;
+            let p = make_set(bad, vec![[0, 3]]).unwrap();
+            work_counts::take();
+            assert!(s.fit_scope_residual(&head, &m, SITE, &p).is_err());
+            assert_eq!(work_counts::take(), [0, 0, 0]);
+        }
+        for eq in [vec![[3, 0]], vec![[0, 1]], vec![[2, 4]]] {
+            let p = make_set(sets.clone(), eq).unwrap();
+            work_counts::take();
+            assert!(s.fit_scope_residual(&head, &m, SITE, &p).is_err());
+            assert_eq!(work_counts::take(), [0, 0, 0]);
+        }
+        let p = make_set(sets, vec![[0, 3]]).unwrap();
+        let set = s.fit_scope_residual(&head, &m, SITE, &p).unwrap();
+        let report = set.eligibility_report().unwrap();
+        assert_eq!(
+            (report.empty_sets, report.multiple_sets, report.equivalences),
+            (1, 1, 1)
+        );
+        let gap = set.with_scope_admission("gap_only").unwrap();
+        assert_ne!(gap.selector_id(), set.selector_id());
+        assert_eq!(
+            gap.with_scope_admission("singleton")
+                .unwrap()
+                .to_json()
+                .unwrap(),
+            set.to_json().unwrap()
+        );
+        assert!(set.with_scope_admission("arbitrary").is_err());
+        let plain = head
+            .prepare_span_inventory(&m, SITE, &[0, 1, 2, 1, 5, 7, 3], CAP, policy)
+            .unwrap();
+        let suf = [5, 3, 4, 2, 5, 4, 7, 0, 4, 6, 1, 6];
+        let a = set.query_generator(&head, &plain, &suf, 1).unwrap();
+        let b = s.query_generator(&head, &plain, &suf, 1).unwrap();
+        let decision = a.selection().unwrap();
+        assert_eq!(decision.dropped_id, b.selection().unwrap().dropped_id);
+        assert!(
+            !decision.eligibility.as_ref().unwrap().scoped
+                && !decision.eligibility.as_ref().unwrap().vetoed
+        );
+        assert_eq!(
+            decision.scores.map(f64::to_bits),
+            b.selection().unwrap().scores.map(f64::to_bits)
+        );
+        assert!(sel.fit_scope_residual(&head, &m, SITE, &p).is_err());
+        assert_eq!(s.to_json().unwrap(), raw);
+        assert!(sel.report().final_mean_ce < sel.report().initial_mean_ce);
+        let inv = head
+            .prepare_span_inventory(&m, SITE, &[0, 1, 2, 1, 5, 7, 3], CAP, policy)
+            .unwrap();
+        let ids = [5, 3, 4, 2, 5, 4, 7, 0, 4, 6, 1, 6];
+        let mut base = s.query_generator(&head, &inv, &ids, 2).unwrap();
+        let mut replay = restored.query_generator(&head, &inv, &ids, 2).unwrap();
+        let dec = replay.selection().unwrap();
+        assert_eq!(dec.scores, base.selection().unwrap().scores);
+        assert_eq!(dec.residual.as_ref().unwrap().corrections, [0.; 3]);
+        assert_eq!(dec.feature_work.as_ref().unwrap().windows, 0);
+        while let Some((step, row)) = base.step_with_logits().unwrap() {
+            let (other, copy) = replay.step_with_logits().unwrap().unwrap();
+            assert_eq!((step, row.data()), (other, copy.data()));
+        }
+        let hdr = [5, 3, 2, 5, 7, 0, 4, 6, 1, 6];
+        for pre in [[0, 4, 1, 2, 1, 1, 5, 7, 3], [0, 1, 1, 2, 4, 1, 5, 7, 3]] {
+            let inv = head
+                .prepare_span_inventory(&m, SITE, &pre, CAP, policy)
+                .unwrap();
+            let a = restored.query_generator(&head, &inv, &hdr, 1).unwrap();
+            let d = a.selection().unwrap();
+            let decomp = d.residual.as_ref().unwrap();
+            assert!(d.feature_work.as_ref().unwrap().windows > 0);
+            assert!(decomp.corrections.iter().any(|v| *v != 0.));
+            assert_eq!(
+                d.scores,
+                std::array::from_fn(|i| decomp.lexical_scores[i] + decomp.corrections[i])
+            );
+        }
+    }
     let inv = head
         .prepare_span_inventory(&m, SITE, &[0, 1, 2, 1, 5, 7, 3], CAP, policy)
         .unwrap();
@@ -417,6 +540,58 @@ fn check_selector_runtime(coincident: bool) {
             if a.finish_reason().is_none() {
                 plain.append(step.token_id).unwrap();
             }
+        }
+    }
+    if !coincident {
+        use crate::causal_lm::decoder::work_counts;
+        let bytes = serde_json::to_vec(&plan).unwrap();
+        assert!(!raw.contains("feature_work") && !raw.contains("\"features\""));
+        for name in [
+            "causal_hidden",
+            "masked_hidden",
+            "causal_delta",
+            "masked_delta",
+        ] {
+            let configured = CausalLmSpanKeyFitPlan::from_json(&bytes)
+                .unwrap()
+                .with_features(name)
+                .unwrap();
+            work_counts::take();
+            let fitted = head
+                .fit_span_key_selector(&m, SITE, policy, &configured)
+                .unwrap();
+            let [forward, back, heads] = work_counts::take();
+            let work = fitted.report().feature_work.as_ref().unwrap();
+            assert!(work.windows > 0);
+            assert_eq!(
+                (forward, back, heads),
+                (work.windows * m.config.layers, 0, 0)
+            );
+            assert_eq!(work.block_tokens, work.tokens * m.config.layers);
+            assert_eq!(fitted.feature_source(), name);
+            assert_ne!(fitted.selector_id(), s.selector_id());
+            let saved = fitted.to_json().unwrap();
+            let restored =
+                NativeCausalLmSpanKeySelector::from_json(saved.as_bytes(), fitted.selector_id())
+                    .unwrap();
+            let original = fitted.query_generator(&head, &inv, &ids, 1).unwrap();
+            let mut different = ids;
+            different[0] = 7;
+            different[8] = 2;
+            let updated = restored
+                .query_generator(&head, &inv, &different, 1)
+                .unwrap();
+            assert_eq!(original.selection(), updated.selection());
+            assert!(
+                original
+                    .selection()
+                    .unwrap()
+                    .feature_work
+                    .as_ref()
+                    .unwrap()
+                    .windows
+                    <= 12
+            );
         }
     }
     let duplicate = [5, 3, 2, 5, 5, 7, 0, 4, 6, 1, 6];

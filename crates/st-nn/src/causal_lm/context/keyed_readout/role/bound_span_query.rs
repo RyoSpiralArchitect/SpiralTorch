@@ -5,9 +5,11 @@ use super::*;
 #[path = "bound_span_inventory.rs"]
 mod inventory;
 pub use inventory::{
+    CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport,
     CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision,
-    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, NativeCausalLmSpanInventory,
-    NativeCausalLmSpanKeySelector,
+    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
+    CausalLmSpanMarkerWork, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanResidualDecision, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
 };
 use st_core::inference::token_decoding::{greedy_token_id_f32, TokenDecodingConfig};
 

@@ -6,8 +6,10 @@ use std::sync::Arc;
 #[path = "span_key_selector.rs"]
 mod selector;
 pub use selector::{
-    CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport,
-    NativeCausalLmSpanKeySelector,
+    CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport, CausalLmSpanKeyDecision,
+    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
+    CausalLmSpanMarkerWork, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanResidualDecision, NativeCausalLmSpanKeySelector,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,7 +49,7 @@ enum InventoryWindow {
 struct Shared {
     id: usize,
     position: usize,
-    markers: [Option<usize>; 2],
+    offsets: [usize; 2],
 }
 
 fn shared(field: &[usize], start: usize, header: &[usize]) -> Result<Vec<Shared>, &'static str> {
@@ -63,21 +65,8 @@ fn shared(field: &[usize], start: usize, header: &[usize]) -> Result<Vec<Shared>
         hits.push(Shared {
             id,
             position: start + i,
-            markers: [
-                i.checked_sub(1).map(|k| field[k]),
-                j.checked_sub(1).map(|k| header[k]),
-            ],
+            offsets: [i, j],
         });
-    }
-    // Adjacent candidates are not governors. A rename/permutation must not
-    // enter a different candidate's score through its neighbour.
-    let ids: Vec<_> = hits.iter().map(|h| h.id).collect();
-    for hit in &mut hits {
-        for marker in &mut hit.markers {
-            if marker.is_some_and(|m| ids.contains(&m)) {
-                *marker = None;
-            }
-        }
     }
     Ok(hits)
 }
@@ -319,7 +308,12 @@ impl NativeCausalLmBoundRoleArtifact {
             if let Ok(candidates) = shared(field, *start, &ids[lo - pre..hi - pre]) {
                 if let [x, y, z] = candidates.as_slice() {
                     let all = [*x, *y, *z];
-                    let decision = selector.decide(&inv.cache.model, &all)?;
+                    let decision = selector.decide(
+                        &inv.cache.model,
+                        &all,
+                        [field, &ids[lo - pre..hi - pre]],
+                        p.start,
+                    )?;
                     if let Some(drop) = decision.dropped_id {
                         let mut kept = all.into_iter().filter(|c| c.id != drop);
                         let (Some(x), Some(y)) = (kept.next(), kept.next()) else {

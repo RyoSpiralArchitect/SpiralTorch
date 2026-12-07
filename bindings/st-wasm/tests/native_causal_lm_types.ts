@@ -4,6 +4,31 @@ import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
 import {NativeCausalLmBoundRoleArtifact, NativeCausalLmSpanKeySelector} from 'spiraltorch-wasm';
 import type {NativeCausalLmSpanInventory, NativeCausalLmSpanQueryGenerator} from 'spiraltorch-wasm';
 
+export function compareEligibilityPolicy(fitted: NativeCausalLmSpanKeySelector): string | undefined {
+    const gap = fitted.withScopeAdmission("gap_only");
+    try { return gap.eligibilityReportJson(); } finally { gap.free(); }
+}
+
+export function admissionProbe(prior: NativeCausalLmSpanKeySelector, source: NativeCausalLmSpanKeySelector,
+    head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, plan: string): string | undefined {
+    const gate = prior.fitRankAdmission(head, model, 'transformer.h.11.mlp', plan, 'lanes');
+    try {
+        const composed = source.withRankAdmission(gate);
+        try { return composed.rankAdmissionReportJson(); } finally { composed.free(); }
+    } finally { gate.free(); }
+}
+
+export function transferScope(prior: NativeCausalLmSpanKeySelector, scope: NativeCausalLmSpanKeySelector): string | undefined {
+    const composed = prior.withFrozenScope(scope);
+    try { return composed.sourceScopeSelectorId; } finally { composed.free(); }
+}
+
+export function fitModifierResidual(base: NativeCausalLmSpanKeySelector, head: NativeCausalLmBoundRoleArtifact,
+    model: NativeCausalLm, plan: string): string | undefined {
+    const fitted = base.fitScopeResidual(head, model, 'transformer.h.11.mlp', plan);
+    try { return fitted.frozenSelectorId; } finally { fitted.free(); }
+}
+
 export function fitAndReadOmission(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact,
     inv: NativeCausalLmSpanInventory, suffix: Uint32Array, grammar: string, labels: string) {
     const fitted = head.fitSpanKeySelector(model, 'transformer.h.11.mlp', grammar, labels);
@@ -11,7 +36,7 @@ export function fitAndReadOmission(model: NativeCausalLm, head: NativeCausalLmBo
         const restored = NativeCausalLmSpanKeySelector.fromJson(fitted.toJson(), fitted.selectorId);
         try {
             const cursor = restored.queryGenerator(head, inv, suffix, 4);
-            try { return {decision: cursor.selectionJson(), token: cursor.stepTokenId(), fit: restored.fitReportJson()}; }
+            try { return {features: restored.featureSource, decision: cursor.selectionJson(), token: cursor.stepTokenId(), fit: restored.fitReportJson()}; }
             finally { cursor.free(); }
         } finally { restored.free(); }
     } finally { fitted.free(); }
