@@ -13,7 +13,7 @@ declare module "spiraltorch-wasm" {
     export type CausalLmRoleSite = "history" | "residual" | "normalized";
     export type CausalLmReadoutAccumulator = "f32" | "f64" | "f32_wide_backward";
     export type CausalLmForwardReadoutStorage = "auto" | "original_packed" | "prefer_cached_transpose";
-    export type PairedRoleDirection = "common" | "weakest";
+    export type PairedRoleDirection = "common" | "weakest" | "raw_maximin";
     export interface PairedRoleStep {
         schema: "spiraltorch.paired_role_step.v1";
         site: CausalLmRoleSite;
