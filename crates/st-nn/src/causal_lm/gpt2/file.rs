@@ -18,13 +18,18 @@ impl NativeCausalLm {
         archive_limits: WeightLoadLimits,
         observe: impl FnMut(CausalLmGpt2ImportProgress) -> CausalLmResult<()>,
     ) -> CausalLmResult<Self> {
-        if !expected_archive_id.strip_prefix("sha256:").is_some_and(|digest| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        }) {
-            return Err("expected GPT-2 archive ID must be sha256 plus 64 lowercase hex digits".into());
+        if !expected_archive_id
+            .strip_prefix("sha256:")
+            .is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err(
+                "expected GPT-2 archive ID must be sha256 plus 64 lowercase hex digits".into(),
+            );
         }
         let (mut file, file_len) = open_regular_weight_file(path.as_ref(), archive_limits)?;
         let mut offset = 0;
@@ -34,7 +39,8 @@ impl NativeCausalLm {
                     return Err("nonsequential GPT-2 file read".into());
                 }
                 let mut bytes = Vec::new();
-                bytes.try_reserve_exact(range.len())
+                bytes
+                    .try_reserve_exact(range.len())
                     .map_err(|e| WeightLoadError::Allocation(e.to_string()))?;
                 bytes.resize(range.len(), 0);
                 file.read_exact(&mut bytes)?;
@@ -56,7 +62,10 @@ impl NativeCausalLm {
             Some(expected_archive_id),
         ));
         // Every file read has completed before returning its ready future.
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
             Poll::Ready(model) => model,
             Poll::Pending => Err("synchronous GPT-2 file import unexpectedly suspended".into()),
         }

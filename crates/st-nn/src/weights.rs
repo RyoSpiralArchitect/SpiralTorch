@@ -308,7 +308,8 @@ pub(crate) fn open_regular_weight_file(
     if !metadata.is_file() {
         return Err(WeightLoadError::Format("expected a regular file".into()));
     }
-    let len = usize::try_from(metadata.len()).map_err(|_| WeightLoadError::Limit("file too large"))?;
+    let len =
+        usize::try_from(metadata.len()).map_err(|_| WeightLoadError::Limit("file too large"))?;
     check_file_len(len, limits)?;
     Ok((file, len))
 }

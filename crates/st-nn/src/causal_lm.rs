@@ -64,7 +64,6 @@ pub use anchor_kl::{
     CausalLmSensitivityReport, CausalLmSensitivitySelect,
 };
 pub use checkpoint::{CausalLmPreparedCheckpointFile, CheckpointPublicationUncertain};
-pub use gpt2::{CausalLmGpt2ImportPhase, CausalLmGpt2ImportProgress};
 pub use common_geometry::hull::CommonDirectionRefusal;
 pub use common_geometry::{
     CausalLmCommonGeometryStep, CausalLmGeometrySteeringStep, CausalLmGeometryStepGuard,
@@ -94,6 +93,7 @@ pub use geometry_cohort::{
     PrefixMetricRule, PrefixResidualStep, MAX_GEOMETRY_COHORT_ELEMENTS,
     MAX_GEOMETRY_COHORT_MEMBERS,
 };
+pub use gpt2::{CausalLmGpt2ImportPhase, CausalLmGpt2ImportProgress};
 pub use gradient_alignment::{CausalLmGradientAlignment, CausalLmGradientPairStats};
 pub use key_lag::CausalLmKeyLag;
 pub use learning::{NativeCausalLmAccumulator, NativeCausalLmGradients};
@@ -391,7 +391,16 @@ impl NativeCausalLm {
         Fut: std::future::Future<Output = CausalLmResult<Vec<u8>>>,
         Observe: FnMut(CausalLmGpt2ImportProgress) -> CausalLmResult<()>,
     {
-        gpt2::load_tied_stream(config, file_len, limits, archive_limits, read, observe, None).await
+        gpt2::load_tied_stream(
+            config,
+            file_len,
+            limits,
+            archive_limits,
+            read,
+            observe,
+            None,
+        )
+        .await
     }
 
     pub fn config(&self) -> &CausalLmConfig {

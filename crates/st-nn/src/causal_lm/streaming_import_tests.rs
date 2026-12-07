@@ -84,13 +84,24 @@ fn regular_file_pin_gates_assembly_and_matches_the_owned_archive() {
     let pin = format!("sha256:{:x}", Sha256::digest(&file));
     let mut events = Vec::new();
     let result = NativeCausalLm::from_gpt2_file_observed(
-        &cfg, &path, &pin, Default::default(), Default::default(),
-        |p| { events.push(p); Ok(()) },
-    ).unwrap();
+        &cfg,
+        &path,
+        &pin,
+        Default::default(),
+        Default::default(),
+        |p| {
+            events.push(p);
+            Ok(())
+        },
+    )
+    .unwrap();
     assert_eq!(events.last().unwrap().phase, CausalLmGpt2ImportPhase::Ready);
     let eager = NativeCausalLm::from_gpt2_json(
-        &cfg, &SafeTensorArchive::from_bytes(&file, Default::default()).unwrap(), Default::default(),
-    ).unwrap();
+        &cfg,
+        &SafeTensorArchive::from_bytes(&file, Default::default()).unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     assert_eq!(result.base_model_identity(), eager.base_model_identity());
     assert_eq!(
         bits(result.logits(&[1, 2, 3], [1, 3], true).unwrap().data()),
@@ -98,12 +109,26 @@ fn regular_file_pin_gates_assembly_and_matches_the_owned_archive() {
     );
     events.clear();
     let rejected = NativeCausalLm::from_gpt2_file_observed(
-        &cfg, &path, &format!("sha256:{}", "0".repeat(64)), Default::default(), Default::default(),
-        |p| { events.push(p); Ok(()) },
+        &cfg,
+        &path,
+        &format!("sha256:{}", "0".repeat(64)),
+        Default::default(),
+        Default::default(),
+        |p| {
+            events.push(p);
+            Ok(())
+        },
     );
-    assert!(rejected.err().unwrap().to_string().contains("pinned archive identity"));
+    assert!(rejected
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("pinned archive identity"));
     assert_eq!(events.last().unwrap().bytes_read, file.len());
-    assert_eq!(events.last().unwrap().phase, CausalLmGpt2ImportPhase::Tensors);
+    assert_eq!(
+        events.last().unwrap().phase,
+        CausalLmGpt2ImportPhase::Tensors
+    );
 }
 
 #[test]
@@ -150,8 +175,10 @@ fn staged_observer_reports_progress_and_can_decline_payload_reads() {
     assert_eq!(last.bytes_read, file.len());
     assert_eq!(last.tensors_prepared, weights.len());
     assert!(progress.iter().all(|e| e.total_bytes == file.len()));
-    assert!(progress.windows(2).all(|p| p[0].bytes_read <= p[1].bytes_read
-        && p[0].tensors_prepared <= p[1].tensors_prepared));
+    assert!(progress
+        .windows(2)
+        .all(|p| p[0].bytes_read <= p[1].bytes_read
+            && p[0].tensors_prepared <= p[1].tensors_prepared));
 
     let mut aborted = Vec::new();
     let result = pollster::block_on(NativeCausalLm::from_gpt2_tied_stream_observed(
@@ -316,13 +343,21 @@ fn raw_causal_masks_do_not_consume_the_f32_materialization_budget() {
     cfg["n_positions"] = json!(32);
     let cfg = serde_json::to_vec(&cfg).unwrap();
     let mut weights = entries(11);
-    weights.insert("wpe.weight".into(), (vec![32, 4], "F32", vec![0; 32 * 4 * 4]));
-    let limits = WeightLoadLimits { max_tensor_elements: 128, ..Default::default() };
+    weights.insert(
+        "wpe.weight".into(),
+        (vec![32, 4], "F32", vec![0; 32 * 4 * 4]),
+    );
+    let limits = WeightLoadLimits {
+        max_tensor_elements: 128,
+        ..Default::default()
+    };
     for dtype in ["BOOL", "U8", "F32"] {
         let mask = (0..1024).map(|i| u8::from(i % 32 <= i / 32));
         let raw = if dtype == "F32" {
             mask.flat_map(|v| f32::from(v).to_le_bytes()).collect()
-        } else { mask.collect() };
+        } else {
+            mask.collect()
+        };
         weights.insert("h.0.attn.bias".into(), (vec![1, 1, 32, 32], dtype, raw));
         let bytes = file_bytes(&weights, false);
         let owned = SafeTensorArchive::from_bytes(&bytes, limits).unwrap();
@@ -333,7 +368,10 @@ fn raw_causal_masks_do_not_consume_the_f32_materialization_budget() {
             assert!(eager.is_err() && staged.is_err());
             assert_eq!(ranges.len(), 2);
         } else {
-            assert_eq!(eager.unwrap().base_model_identity(), staged.unwrap().base_model_identity());
+            assert_eq!(
+                eager.unwrap().base_model_identity(),
+                staged.unwrap().base_model_identity()
+            );
         }
     }
 }
@@ -345,14 +383,21 @@ fn cancelling_after_a_payload_window_does_not_read_the_next_range() {
     let mut ranges = Vec::new();
     let mut events = Vec::new();
     let result = pollster::block_on(NativeCausalLm::from_gpt2_tied_stream_observed(
-        &serde_json::to_vec(&config()).unwrap(), file.len(), Default::default(), Default::default(),
+        &serde_json::to_vec(&config()).unwrap(),
+        file.len(),
+        Default::default(),
+        Default::default(),
         |range| {
             ranges.push(range.clone());
             std::future::ready(Ok(file[range].to_vec()))
         },
         |event| {
             events.push(event);
-            if event.bytes_read > header_end { Err("cancelled after payload".into()) } else { Ok(()) }
+            if event.bytes_read > header_end {
+                Err("cancelled after payload".into())
+            } else {
+                Ok(())
+            }
         },
     ));
     assert_eq!(result.unwrap_err().to_string(), "cancelled after payload");

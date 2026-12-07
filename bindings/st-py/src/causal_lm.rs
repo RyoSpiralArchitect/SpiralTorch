@@ -7,8 +7,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyBytesMethods, PyString};
 use st_nn::causal_lm::{
-    CausalLmForwardStorage, CausalLmObjective, CausalLmReadoutAccumulator,
-    NativeCausalLm, NativeCausalLmGradients, NativeCausalLmLoraGradients, TargetClassScore,
+    CausalLmForwardStorage, CausalLmObjective, CausalLmReadoutAccumulator, NativeCausalLm,
+    NativeCausalLmGradients, NativeCausalLmLoraGradients, TargetClassScore,
 };
 use std::collections::BTreeMap;
 
@@ -2114,7 +2114,15 @@ impl PyNativeCausalLm {
             max_logit_elements,
             max_training_checkpoint_elements,
         )?;
-        gpt2_import::load(py, config_json, weights, expected_archive_id, progress, max_file_bytes, limits)
+        gpt2_import::load(
+            py,
+            config_json,
+            weights,
+            expected_archive_id,
+            progress,
+            max_file_bytes,
+            limits,
+        )
     }
 
     #[getter]
