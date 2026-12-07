@@ -26,21 +26,46 @@ impl NativeCausalLmKeyedReadout {
         tokens: [usize; 2],
     ) -> CausalLmResult<CausalLmNormalizedRoleContrast> {
         let scale = self.role_route()?.scale;
+        let rows = self.output_weight_rows(tokens)?;
+        if displacement.len() != rows[0].len() || !displacement.iter().all(|v| v.is_finite()) {
+            return Err("role displacement must be a finite hidden-width vector".into());
+        }
+        Ok(contrast(rows, displacement, scale, tokens))
+    }
+
+    pub(super) fn output_weight_rows(&self, tokens: [usize; 2]) -> CausalLmResult<[&[f32]; 2]> {
         let head = &self.model.head;
         paired_token_gap::validate(head.cols(), tokens, CausalLmPairedGapObjective::Rank)?;
+        Ok([
+            self.output_weight_row(tokens[0])?,
+            self.output_weight_row(tokens[1])?,
+        ])
+    }
+
+    pub(super) fn output_weight_row(&self, id: usize) -> CausalLmResult<&[f32]> {
+        let head = &self.model.head;
         let width = head.inner();
-        if head.layout() != st_tensor::PackedLayout::ColMajor
+        if id >= head.cols()
+            || head.layout() != st_tensor::PackedLayout::ColMajor
             || width == 0
             || head.cols().checked_mul(width) != Some(head.as_slice().len())
         {
             return Err("expected contiguous vocabulary weight rows".into());
         }
-        if displacement.len() != width || !displacement.iter().all(|v| v.is_finite()) {
-            return Err("role displacement must be a finite hidden-width vector".into());
-        }
-        let rows = tokens.map(|i| &head.as_slice()[i * width..(i + 1) * width]);
-        Ok(contrast(rows, displacement, scale, tokens))
+        Ok(&head.as_slice()[id * width..(id + 1) * width])
     }
+}
+
+pub(super) fn projected_gap([preferred, alternative]: [&[f32]; 2], displacement: &[f32]) -> f64 {
+    let mut change = Partials::default();
+    for ((&a, &b), &d) in preferred.iter().zip(alternative).zip(displacement) {
+        let (a, b, d) = (f64::from(a), f64::from(b), f64::from(d));
+        // Each f32-by-f32 product is exact in f64. Differencing the rounded
+        // axis first could discard a small term that survives cancellation.
+        change.add(a * d);
+        change.add(-b * d);
+    }
+    change.total()
 }
 
 fn contrast(
@@ -50,16 +75,11 @@ fn contrast(
     tokens: [usize; 2],
 ) -> CausalLmNormalizedRoleContrast {
     let scale = f64::from(scale);
-    let mut axis = Vec::with_capacity(displacement.len());
-    let mut change = Partials::default();
-    for ((&a, &b), &d) in preferred.iter().zip(alternative).zip(displacement) {
-        let (a, b, d) = (f64::from(a), f64::from(b), f64::from(d));
-        axis.push(scale * (a - b));
-        // Each f32-by-f32 product is exact in f64. Differencing the rounded
-        // axis first could discard a small term that survives cancellation.
-        change.add(a * d);
-        change.add(-b * d);
-    }
+    let axis: Vec<_> = preferred
+        .iter()
+        .zip(alternative)
+        .map(|(&a, &b)| scale * (f64::from(a) - f64::from(b)))
+        .collect();
     let axis_l2 = norm(axis.iter().copied());
     let displacement_l2 = norm(displacement.iter().copied().map(f64::from));
     CausalLmNormalizedRoleContrast {
@@ -68,7 +88,7 @@ fn contrast(
         axis,
         axis_l2,
         displacement_l2,
-        predicted_margin_change: scale * change.total(),
+        predicted_margin_change: scale * projected_gap([preferred, alternative], displacement),
         max_gain_at_same_l2: axis_l2 * displacement_l2,
     }
 }

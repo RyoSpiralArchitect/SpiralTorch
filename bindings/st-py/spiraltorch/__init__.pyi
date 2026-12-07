@@ -871,6 +871,8 @@ class NativeCausalLmBoundRolePrefix:
     ) -> NativeCausalLmBoundRoleReadout: ...
 
 class NativeCausalLmBoundRoleReadout:
+    def observe_companions(self, prompt_ids: Sequence[int], positions: Sequence[int], *, key_decision: int, apply_decision: int) -> NativeCausalLmBoundRoleReadout: ...
+    def prepare_continuation(self, plan_json: str | bytes) -> NativeCausalLmPreparedBoundRoleContinuation: ...
     @property
     def width(self) -> int: ...
     @property
@@ -880,9 +882,201 @@ class NativeCausalLmBoundRoleReadout:
     @property
     def cache_values(self) -> int: ...
     def with_suffix(self, suffix_ids: Sequence[int]) -> NativeCausalLmBoundRoleReadout: ...
+    def reversed_binding(self) -> NativeCausalLmBoundRoleReadout: ...
     def role_logits(self, shared: Sequence[float], role: Sequence[float], gain: float, *, site: _RoleSite) -> list[float]: ...
 
+class _BoundRoleReleaseSettings(TypedDict):
+    hold_steps: int
+    fade_steps: int
+    final_scale: float
+
+class _BoundRoleContinuationFoil(TypedDict):
+    token_id: int
+    logit: float
+    margin: float
+
+class _BoundRoleRivalRow(TypedDict):
+    strongest_rival_id: int
+    target_minus_best_rival: float
+    rival_nll: float
+
+class _BoundRoleRivalRecipe(TypedDict):
+    rivals: int
+    mix: float
+
+class _BoundPairRow(TypedDict):
+    bound_ids: list[int]
+    target_in_pair: bool
+    membership_nll: float
+    conditional_nll: float
+
+class _BoundRoleContinuationOptionalFoil(TypedDict, total=False):
+    bound_pair: _BoundPairRow
+    competition: _BoundRoleRivalRow
+    foil: _BoundRoleContinuationFoil
+
+class _BoundRoleContinuationStep(_BoundRoleContinuationOptionalFoil):
+    decision: int
+    evaluated_tokens: int
+    role_scale: float
+    target_id: int
+    target_logit: float
+    greedy_token_id: int
+    target_rank: int
+    nll: float
+
+class _BoundRoleContinuationOptionalSchedule(TypedDict, total=False):
+    bound_pair: Literal["membership", "conditional"]
+    competition: _BoundRoleRivalRecipe
+    mean_objective_nll: float
+    role_release: _BoundRoleReleaseSettings
+
+class _BoundRoleContinuationScore(_BoundRoleContinuationOptionalSchedule):
+    schema: Literal["spiraltorch.bound_role_continuation_score.v1", "spiraltorch.bound_role_continuation_rival_score.v1", "spiraltorch.bound_role_continuation_pair_score.v1"]
+    preparation_id: str
+    artifact_id: str
+    mean_nll: float
+    greedy_hits: int
+    foil_count: int
+    foil_wins: int
+    steps: list[_BoundRoleContinuationStep]
+
+class _BoundRoleOptionalObjectiveGain(TypedDict, total=False):
+    objective_gain: float
+
+class _BoundRoleNllCheck(_BoundRoleOptionalObjectiveGain):
+    guard_only: bool
+    protect_foils: bool
+    before: _BoundRoleContinuationScore
+    trial: _BoundRoleContinuationScore | None
+    nll_gain: float | None
+    min_foil_gain: float | None
+
+class _BoundRoleNllReport(TypedDict):
+    schema: Literal["spiraltorch.bound_role_continuation_nll_step.v1", "spiraltorch.bound_role_continuation_rival_step.v1", "spiraltorch.bound_role_continuation_pair_step.v1"]
+    site: _RoleSite
+    origin_artifact_id: str
+    candidate_artifact_id: str | None
+    max_distance: float
+    trial_distance: float
+    status: _RoleCommonStatus
+    active_training_cases: int
+    search_steps: int
+    min_direction_cosine: float | None
+    checks: list[_BoundRoleNllCheck]
+
+class NativeCausalLmPreparedBoundRoleContinuation:
+    @property
+    def training_example_id(self) -> str: ...
+    def score_source_plane(self, artifact: NativeCausalLmBoundRoleArtifact, forms: Sequence[int], *, objective: Literal["full", "membership", "conditional"] = "full", role_release_json: str | bytes | None = None) -> dict[str, Any]: ...
+    def propose_source_plane_step(self, artifact: NativeCausalLmBoundRoleArtifact, forms: Sequence[int], *, objective: Literal["full", "membership", "conditional"] = "full", max_distance: float, role_release_json: str | bytes | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def score_centered_decision_pair(self, other: NativeCausalLmPreparedBoundRoleContinuation, artifact: NativeCausalLmBoundRoleArtifact, decision: int, *, mix: float, role_release_json: str | bytes | None = None) -> dict[str, Any]: ...
+    def propose_centered_decision_pair(self, other: NativeCausalLmPreparedBoundRoleContinuation, artifact: NativeCausalLmBoundRoleArtifact, decision: int, *, mix: float, max_distance: float, role_release_json: str | bytes | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def decision_logits(self, artifact: NativeCausalLmBoundRoleArtifact, decision: int, *, role_release_json: str | bytes | None = None) -> list[float]: ...
+    def score_decision(self, artifact: NativeCausalLmBoundRoleArtifact, decision: int, *, role_release_json: str | bytes | None = None) -> dict[str, Any]: ...
+    def propose_decision_landmark_step(self, artifact: NativeCausalLmBoundRoleArtifact, decision: int, *, max_distance: float, role_release_json: str | bytes | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    @property
+    def preparation_id(self) -> str: ...
+    @property
+    def target_count(self) -> int: ...
+    def score(
+        self, artifact: NativeCausalLmBoundRoleArtifact, *, role_release_json: str | bytes | None = None,
+        competition_json: str | bytes | None = None,
+        objective_json: str | bytes | None = None,
+    ) -> _BoundRoleContinuationScore: ...
+
+class _BoundRoleReleaseObservation(TypedDict):
+    decision: int
+    role_scale: float
+    evaluated_tokens: list[int]
+
+class _BoundRoleReleaseReport(TypedDict):
+    schema: Literal["spiraltorch.bound_role_release_training.v1"]
+    origin_artifact_id: str
+    candidate_artifact_id: str | None
+    planned_decisions: int
+    role_release: _BoundRoleReleaseSettings
+    observations: list[_BoundRoleReleaseObservation]
+    step: _PairedBoundRoleCommonStep
+
+class _BoundRoleReleaseBankObservation(_BoundRoleReleaseObservation):
+    case_index: int
+
+class _BoundRoleReleaseCalibrateFlag(TypedDict, total=False):
+    calibrate: bool
+
+class _BoundRoleReleaseBankCaseReport(_BoundRoleReleaseCalibrateFlag):
+    guard_only: bool
+    planned_decisions: int
+    role_release: _BoundRoleReleaseSettings
+
+class _BoundRoleReleaseCalibrationReport(TypedDict):
+    status: Literal[
+        "no_training_direction", "no_active_calibration", "direct", "turned",
+        "anchor_unresolved", "anchor_below_floor", "turn_unresolved",
+    ]
+    active_lanes: int
+    min_cosine: float
+    original_min_calibration_cosine: float | None
+    anchor_min_calibration_cosine: float | None
+    certified_min_calibration_cosine: float | None
+    anchor_search_steps: int | None
+    anchor_mix: float | None
+
+class _BoundRoleReleaseOptionalCalibration(TypedDict, total=False):
+    calibration: _BoundRoleReleaseCalibrationReport
+
+class _BoundRoleReleaseBankReport(_BoundRoleReleaseOptionalCalibration):
+    schema: Literal["spiraltorch.bound_role_release_bank.v1", "spiraltorch.bound_role_release_bank.v2"]
+    origin_artifact_id: str
+    candidate_artifact_id: str | None
+    retained_snapshot_bound_values: int
+    cases: list[_BoundRoleReleaseBankCaseReport]
+    observations: list[_BoundRoleReleaseBankObservation]
+    step: _PairedBoundRoleCommonStep
+
+class NativeCausalLmPreparedBoundRoleReleaseBank:
+    @property
+    def case_count(self) -> int: ...
+    def propose(
+        self, artifact: NativeCausalLmBoundRoleArtifact, *, max_distance: float,
+    ) -> tuple[_BoundRoleReleaseBankReport, NativeCausalLmBoundRoleArtifact | None]: ...
+
+class NativeCausalLmPreparedBoundRoleMatch:
+    @property
+    def preparation_id(self) -> str: ...
+    def score(self, artifact: NativeCausalLmBoundRoleArtifact, *, mix: float) -> dict[str, Any]: ...
+    def propose(self, artifact: NativeCausalLmBoundRoleArtifact, *, mix: float, max_distance: float) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+
 class NativeCausalLmBoundRoleArtifact:
+    def with_source_plane(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_source_plane_policy(self, policy: Literal["joint", "common", "routed", "muted", "reversed"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_source_plane(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_centered_decision_residual(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_centered_decision_policy(self, policy: Literal["active", "muted", "reversed"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_centered_decision_residual(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_decision_landmarks(self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_decision_landmark_policy(self, basis: Literal["angular", "uniform"], scope: Literal["selected", "all", "muted"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_decision_landmarks(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def prepare_matched_contrast(self, low: NativeCausalLmBoundRoleReadout, high: NativeCausalLmBoundRoleReadout, low_ids: Sequence[int], high_ids: Sequence[int], *, low_target: int, high_target: int) -> NativeCausalLmPreparedBoundRoleMatch: ...
+    def role_distance_to(self, endpoint: NativeCausalLmBoundRoleArtifact) -> float: ...
+    def role_toward(self, endpoint: NativeCausalLmBoundRoleArtifact, *, max_distance: float) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_prefix_rotation(self, low: NativeCausalLmBoundRoleReadout, high: NativeCausalLmBoundRoleReadout, *, mode: str = "contextual") -> NativeCausalLmBoundRoleArtifact: ...
+    def with_prefix_rotation_mode(self, mode: str) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_prefix_rotation(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_prefix_cue_carrier(self, mode: Literal["muted", "route_odd", "route_even"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_prefix_cue_carrier(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def prefix_rotation_observation(self, readout: NativeCausalLmBoundRoleReadout) -> tuple[float, float, list[float]]: ...
+    def with_companion_link(self, readout: NativeCausalLmBoundRoleReadout) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_companion_link(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_observed_content_prefix(self, decisions: int) -> NativeCausalLmBoundRoleArtifact: ...
+    def role_logits_after(self, readout: NativeCausalLmBoundRoleReadout, completed_decisions: int) -> list[float]: ...
+    def normalized_content_precision_json(self, readout: NativeCausalLmBoundRoleReadout) -> str: ...
+    def with_content_output_scope(self, scope: Literal["vocabulary", "observed_tokens"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_content_contrast(
+        self, contrast_json: str | bytes | None = None,
+    ) -> NativeCausalLmBoundRoleArtifact: ...
+
     @staticmethod
     def from_readouts(
         readouts: Sequence[NativeCausalLmBoundRoleReadout],
@@ -896,6 +1090,18 @@ class NativeCausalLmBoundRoleArtifact:
     @property
     def role_parameters(self) -> list[float]: ...
     def role_logits(self, readout: NativeCausalLmBoundRoleReadout) -> list[float]: ...
+    def propose_release_step(
+        self, first: NativeCausalLmBoundRoleReadout, second: NativeCausalLmBoundRoleReadout,
+        plan_json: str | bytes,
+    ) -> tuple[_BoundRoleReleaseReport, NativeCausalLmBoundRoleArtifact | None]: ...
+    def prepare_release_bank(
+        self, pairs: Sequence[tuple[NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleReadout]],
+        plan_json: str | bytes,
+    ) -> NativeCausalLmPreparedBoundRoleReleaseBank: ...
+    def propose_continuation_nll_step(
+        self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes,
+        *, competition_json: str | bytes | None = None, objective_json: str | bytes | None = None,
+    ) -> tuple[_BoundRoleNllReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def greedy_generator(
         self, readout: NativeCausalLmBoundRoleReadout, max_new_tokens: int, *,
         eos_token_ids: Sequence[int] | None = None,
@@ -924,6 +1130,7 @@ class _BoundRoleGenerationDecision(TypedDict):
 class _BoundRoleGenerationTelemetry(TypedDict, total=False):
     decoding: _BoundRoleGenerationDecision
     sampling_uniform: float
+    role_scale: float
 
 class _BoundRoleGenerationStep(_BoundRoleGenerationTelemetry):
     step: int
@@ -14710,6 +14917,9 @@ __all__ = [
     "NativeCausalLmBoundRoleReadout",
     "NativeCausalLmBoundRolePrefix",
     "NativeCausalLmBoundRoleArtifact",
+    "NativeCausalLmPreparedBoundRoleReleaseBank",
+    "NativeCausalLmPreparedBoundRoleMatch",
+    "NativeCausalLmPreparedBoundRoleContinuation",
     "NativeCausalLmBoundRoleGenerator",
     "NativeCausalLmBoundRoleOrigin",
     "NativeCausalLmBoundRoleRecovery",
