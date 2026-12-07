@@ -6,6 +6,7 @@ use super::bound_role_scoped_projection::{
     BoundRoleMix, BoundRoleProjectionScratch, LiveRotation, ObservedContent,
 };
 use super::source_plane::StoredSourcePlane;
+use super::suffix_readout::StoredSuffixReadout;
 use super::*;
 use crate::causal_lm::readout_policy::TrainingHeadPack;
 use serde::Deserialize;
@@ -34,6 +35,32 @@ const CARRIER_SCHEMA: &str = "spiraltorch.bound_role_artifact.v7";
 const LANDMARK_SCHEMA: &str = "spiraltorch.bound_role_artifact.v8";
 const CENTERED_DECISION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v9";
 const SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v10";
+const RESIDUAL_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v11";
+const CUE_SCOPED_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v12";
+const TAIL_SCOPED_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v13";
+const SUFFIX_READOUT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v14";
+const MODULATED_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v15";
+const OCCURRENCE_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v16";
+const PERMUTED_OCCURRENCE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v17";
+const KEY_VALUE_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v18";
+const OBSERVED_KEY_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v19";
+const OBSERVED_SPAN_SCHEMA: &str = "spiraltorch.bound_role_artifact.v20";
+const PREFIX_KEY_SPAN_SCHEMA: &str = "spiraltorch.bound_role_artifact.v21";
+#[path = "bound_suffix_readout_learning.rs"]
+mod suffix_learning;
+pub use suffix_learning::{
+    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
+    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
+    CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
+    CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric,
+    CausalLmSuffixMassProbe, CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport,
+    CausalLmSuffixMassVisit, CausalLmSuffixModulationReport, CausalLmSuffixPairBiasReport,
+    CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore,
+    CausalLmSuffixPairReduction, CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight,
+    CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
+    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    NativeCausalLmSuffixPositionPair,
+};
 #[path = "bound_crossed_first.rs"]
 mod crossed_first;
 #[path = "bound_source_plane_learning.rs"]
@@ -42,8 +69,11 @@ pub use crossed_first::{
     CausalLmCrossedFirstReport, CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate,
 };
 pub use source_learning::{
-    CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
-    CausalLmSourcePlaneUpdate,
+    CausalLmCrossedPlaneFit, CausalLmCrossedPlaneReport, CausalLmCrossedPlaneScore,
+    CausalLmCrossedPlaneUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport,
+    CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate, CausalLmSourceRadiusCohortReport,
+    CausalLmSourceRadiusCohortUpdate, CausalLmSourceRadiusMember, CausalLmSourceRadiusReport,
+    CausalLmSourceRadiusUpdate,
 };
 #[path = "bound_centered_decision.rs"]
 mod centered_decision;
@@ -227,12 +257,53 @@ struct Payload {
     decision_landmarks: Option<StoredLandmarks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_plane: Option<StoredSourcePlane>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suffix_readout: Option<StoredSuffixReadout>,
 }
 
 impl Payload {
     fn schema(&self) -> &'static str {
-        if self.source_plane.is_some() {
-            return SOURCE_PLANE_SCHEMA;
+        if let Some(slot) = self.suffix_readout {
+            if slot.value_spans.is_some_and(|p| p.prefix_keys) {
+                return PREFIX_KEY_SPAN_SCHEMA;
+            }
+            if slot.value_spans.is_some() {
+                return OBSERVED_SPAN_SCHEMA;
+            }
+            if slot.uses_observed_keys() {
+                return OBSERVED_KEY_SUFFIX_SCHEMA;
+            }
+            if slot
+                .occurrence_origin
+                .is_some_and(|o| o.key_value.is_some())
+            {
+                return KEY_VALUE_SUFFIX_SCHEMA;
+            }
+            return if slot
+                .occurrence_origin
+                .is_some_and(|o| o.reverse_on_descending_binding)
+            {
+                PERMUTED_OCCURRENCE_SCHEMA
+            } else if slot.occurrence_origin.is_some() {
+                OCCURRENCE_SUFFIX_SCHEMA
+            } else if slot.modulation.is_some() {
+                MODULATED_SUFFIX_SCHEMA
+            } else {
+                SUFFIX_READOUT_SCHEMA
+            };
+        }
+        if let Some(plane) = self.source_plane {
+            if plane.scope.required_tail().is_some() {
+                return TAIL_SCOPED_SOURCE_PLANE_SCHEMA;
+            }
+            if plane.scope == CausalLmSourcePlaneScope::CueAnchors {
+                return CUE_SCOPED_SOURCE_PLANE_SCHEMA;
+            }
+            return if self.site == CausalLmRoleSite::Residual {
+                RESIDUAL_SOURCE_PLANE_SCHEMA
+            } else {
+                SOURCE_PLANE_SCHEMA
+            };
         }
         if let Some(bank) = &self.decision_landmarks {
             return if bank.centered.is_some() {
@@ -289,6 +360,7 @@ fn valid_id(id: &str) -> bool {
 
 /// A bound matrix and its application contract, not a certificate of training
 /// or of a margin guarantee on new inputs. The caller pins the artifact ID.
+#[derive(Clone)]
 pub struct NativeCausalLmBoundRoleArtifact {
     payload: Payload,
     id: String,
@@ -375,6 +447,7 @@ impl NativeCausalLmBoundRoleArtifact {
             prefix_rotation: None,
             decision_landmarks: None,
             source_plane: None,
+            suffix_readout: None,
         })
     }
 
@@ -413,9 +486,21 @@ impl NativeCausalLmBoundRoleArtifact {
             return Err("invalid bound role artifact runtime".into());
         }
         payload.binding.validate(r.context, r.width)?;
+        if let Some(taps) = payload.suffix_readout {
+            if payload.site == CausalLmRoleSite::History {
+                return Err("suffix readout needs a normalized or residual role site".into());
+            }
+            taps.validate()?;
+            if taps
+                .value_spans
+                .is_some_and(|p| !p.valid(r.vocabulary) || !taps.span_layout_valid())
+            {
+                return Err("span readout needs distinct in-vocabulary markers, 1..=8 value tokens and chronological lexical or observed [0,2] addressing".into());
+            }
+        }
         if let Some(plane) = payload.source_plane {
-            if payload.site != CausalLmRoleSite::Normalized {
-                return Err("source plane needs a normalized site".into());
+            if payload.site == CausalLmRoleSite::History {
+                return Err("source plane needs a normalized or residual role site".into());
             }
             plane.validate()?;
         }
@@ -690,6 +775,7 @@ impl NativeCausalLmBoundRoleArtifact {
             .transpose()?;
         let mut mix = BoundRoleMix {
             source_plane: self.payload.source_plane,
+            suffix_readout: self.payload.suffix_readout,
             landmarks: self.landmarks.clone(),
             full: match &rotation {
                 Some(r) => r.prior.clone(),
@@ -736,7 +822,29 @@ impl NativeCausalLmBoundRoleArtifact {
         readout: &NativeCausalLmBoundRoleReadout,
     ) -> CausalLmResult<()> {
         let (r, binding) = readout.layout();
-        let key = route_key(&r.role_route()?.selector);
+        let cue = r.role_route()?;
+        let key = route_key(&cue.selector);
+        let route_allowed = if self
+            .payload
+            .suffix_readout
+            .and_then(|s| s.value_spans)
+            .is_some_and(|p| p.prefix_keys)
+        {
+            let bound = readout.bound_token_ids();
+            bound == [cue.selector.positive_id, cue.selector.negative_id]
+                && bound.contains(&cue.observed_id)
+                && binding.positions.iter().all(|&p| p < cue.selector.position)
+                && self
+                    .payload
+                    .routes
+                    .iter()
+                    .any(|r| r.position == cue.selector.position)
+        } else {
+            self.payload
+                .routes
+                .binary_search_by_key(&key, route_key)
+                .is_ok()
+        };
         if let Some(link) = self.payload.companion_link {
             if readout.companion.map(|t| t.link) != Some(link) {
                 return Err("bound role companion mapping mismatch".into());
@@ -744,11 +852,7 @@ impl NativeCausalLmBoundRoleArtifact {
         }
         if !self.payload.runtime.matches_current(Runtime::of(r)?)
             || binding != &self.payload.binding
-            || self
-                .payload
-                .routes
-                .binary_search_by_key(&key, route_key)
-                .is_err()
+            || !route_allowed
         {
             return Err("bound role artifact readout runtime, binding or route mismatch".into());
         }

@@ -7,7 +7,7 @@ use super::common_direction::PreparedSearch;
 use super::direction_control::{control, ControlledDirection};
 use super::direction_refinement::MAX_CORRECTIONS;
 use super::paired_step::validate_role_step_radius;
-use super::prompt_history::BoundRolePromptHistory;
+use super::prompt_history::{BoundRolePromptHistory, DeclaredKeyHeader};
 use super::*;
 use crate::causal_lm::sum::Sum;
 use std::sync::Arc;
@@ -96,7 +96,7 @@ impl CausalLmRoleBinding {
 }
 
 pub(super) struct BoundRoleObservation {
-    token_ids: [usize; 2],
+    pub(super) token_ids: [usize; 2],
     pub(super) features: Vec<f32>,
 }
 
@@ -108,6 +108,7 @@ pub struct NativeCausalLmBoundRoleReadout {
     binding: CausalLmRoleBinding,
     observation: Arc<BoundRoleObservation>,
     history: BoundRolePromptHistory,
+    header: DeclaredKeyHeader,
     pub(super) companion: Option<CompanionTrace>,
 }
 
@@ -142,6 +143,7 @@ impl NativeCausalLm {
             binding,
             observation,
             BoundRolePromptHistory::new(ids),
+            DeclaredKeyHeader::default().appended(&ids[route.position + 1..]),
         ))
     }
 }
@@ -156,12 +158,14 @@ impl NativeCausalLmBoundRoleReadout {
         binding: CausalLmRoleBinding,
         observation: Arc<BoundRoleObservation>,
         history: BoundRolePromptHistory,
+        header: DeclaredKeyHeader,
     ) -> Self {
         Self {
             inner: Arc::new(inner),
             binding,
             observation,
             history,
+            header,
             companion: None,
         }
     }
@@ -172,6 +176,44 @@ impl NativeCausalLmBoundRoleReadout {
 
     pub(super) fn bound_token_ids(&self) -> [usize; 2] {
         self.observation.token_ids
+    }
+    pub(super) fn declared_keys(&self, offsets: [usize; 2]) -> Option<[usize; 2]> {
+        self.header.get(offsets)
+    }
+
+    /// Locate unique occurrences of the two bound prefix IDs after the cue.
+    /// No labels, declaration offsets, vocabulary scan or additional decode.
+    pub fn observed_suffix_bound_keys(&self) -> CausalLmResult<CausalLmSuffixBoundKeys> {
+        let cue = self.inner.role_route()?.selector.position;
+        Ok(CausalLmSuffixBoundKeys::resolve(
+            self.header.observed(),
+            self.token_count() - cue - 1,
+            self.bound_token_ids(),
+        ))
+    }
+
+    pub(super) fn post_cue_tail_repeated(&self, cue_position: usize) -> Option<bool> {
+        (self.token_count().saturating_sub(cue_position) >= 3)
+            .then(|| self.history.terminal_repeat())
+    }
+
+    pub(super) fn post_cue_recent(&self, cue: usize) -> Option<&[usize]> {
+        self.history
+            .recent(self.token_count().checked_sub(cue.checked_add(1)?)?)
+    }
+
+    pub(super) fn bound_keys_before(&self, before: usize) -> Option<[usize; 2]> {
+        CausalLmSuffixBoundKeys::resolve_before(
+            self.header.observed(),
+            before,
+            self.bound_token_ids(),
+        )
+        .located()
+        .map(|(_, ids)| ids)
+    }
+
+    pub(super) fn post_cue_window(&self, cue_position: usize) -> Option<[usize; 4]> {
+        (self.token_count().saturating_sub(cue_position) >= 5).then(|| self.history.tail())
     }
 
     pub(super) fn matches_history(&self, ids: &[usize]) -> bool {
@@ -243,6 +285,7 @@ impl NativeCausalLmBoundRoleReadout {
             binding,
             observation,
             history: self.history.clone(),
+            header: self.header,
             companion: self.companion.map(CompanionTrace::reversed),
         })
     }
@@ -254,6 +297,7 @@ impl NativeCausalLmBoundRoleReadout {
             self.binding.clone(),
             self.observation.clone(),
             self.history.with_suffix(ids),
+            self.header.appended(ids),
         );
         next.companion = self.companion.map(|s| s.advanced(self.token_count(), ids));
         Ok(next)

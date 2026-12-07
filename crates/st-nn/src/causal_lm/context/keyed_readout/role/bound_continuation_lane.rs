@@ -54,14 +54,13 @@ impl ObjectiveLane {
                     .then(|| raw.logp_seed(logits, step.target_id))
                     .transpose()?;
                 if let Some(r) = recipe.and_then(|r| r.rival_for(step.decision)) {
-                    let score =
-                        r.logp_row(logits, step.target_id, dense.as_mut().map(|g| g.data_mut()))?;
-                    self.loss
-                        .add(if r.mix == 0. || r.rivals == logits.len() - 1 {
-                            raw.nll
-                        } else {
-                            (1. - r.mix) * raw.nll + r.mix * score.rival_nll
-                        });
+                    let (nll, score) = r.logp_row_with_nll(
+                        logits,
+                        step.target_id,
+                        raw.nll,
+                        dense.as_mut().map(|g| g.data_mut()),
+                    )?;
+                    self.loss.add(nll);
                     step.competition = Some(score);
                 } else if recipe.is_some() {
                     // Outside a selected position, CE still contributes to both loss and direction.
