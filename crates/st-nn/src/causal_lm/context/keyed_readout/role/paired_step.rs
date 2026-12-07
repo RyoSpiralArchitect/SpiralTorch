@@ -1,4 +1,4 @@
-use super::super::margin::{exact_sum, norm, rounded_step};
+use super::super::margin::{exact_sum, norm, rounded_step, stored_distance};
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -54,7 +54,12 @@ pub struct CausalLmPairedRoleStep {
     /// Distance of the tested candidate, even if it was rejected.
     pub trial_distance: f64,
     /// Candidate on acceptance; otherwise the original role, unchanged.
+    #[serde(serialize_with = "serialize_role")]
     pub next_role: Vec<f32>,
+}
+
+fn serialize_role<S: serde::Serializer>(role: &[f32], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(role.iter().copied().map(f64::from))
 }
 
 fn margin_change([a, b]: [f64; 2], [c, d]: [f64; 2]) -> f64 {
@@ -141,7 +146,7 @@ impl NativeCausalLmKeyedReadout {
             let (ctx, z) = p.role_project_at(shared, role, gain, site)?;
             let logits = ids.map(|i| f64::from(z.data()[i]));
             drop(z);
-            let (_, grad) = p.role_site_vjp(&ctx, ids, gain, scale, site, 1.)?;
+            let grad = p.role_only_pullback(&ctx, ids, gain, scale, site)?;
             if !grad.iter().all(|g| g.is_finite()) {
                 return Err("nonfinite paired role gradient".into());
             }
@@ -185,12 +190,7 @@ impl NativeCausalLmKeyedReadout {
         report.status = verdict(gains);
         report.trial_logits = Some(trials);
         report.margin_gains = Some(gains);
-        report.trial_distance = norm(
-            candidate
-                .iter()
-                .zip(role)
-                .map(|(&y, &x)| f64::from(y) - f64::from(x)),
-        );
+        report.trial_distance = stored_distance(role, &candidate);
         if report.status == CausalLmPairedRoleStepStatus::Accepted {
             report.next_role = candidate;
         }
@@ -207,6 +207,11 @@ mod tests {
         let hi = 2f64.powi(80);
         assert_eq!(hi - 1., hi);
         assert_eq!(margin_change([hi, 0.], [hi, 1.]), -1.);
+        let next = f64::from_bits(1f64.to_bits() + 1);
+        assert_eq!(
+            margin_change([0., 2f64.powi(-107)], [1., -2f64.powi(-53)]),
+            next
+        );
         assert_eq!(
             verdict([-1., 2.]),
             CausalLmPairedRoleStepStatus::WouldRegress

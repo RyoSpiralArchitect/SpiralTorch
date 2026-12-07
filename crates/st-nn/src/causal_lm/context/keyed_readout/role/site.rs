@@ -210,6 +210,36 @@ impl NativeCausalLmKeyedReadout {
         )
     }
 
+    fn role_only_pullback(
+        &self,
+        p: &RoleProjection<'_>,
+        tokens: [usize; 2],
+        gain: f32,
+        scale: f64,
+        site: CausalLmRoleSite,
+    ) -> CausalLmResult<Vec<f64>> {
+        if scale == 0. {
+            return Ok(vec![0.; self.width()]);
+        }
+        let mut gradient = match site {
+            CausalLmRoleSite::History => {
+                self.gap_pullback(&p.query, &p.residual, gain, tokens, 1.)?
+            }
+            CausalLmRoleSite::Residual | CausalLmRoleSite::Normalized => {
+                let seed = self.gap_seed(tokens, 1.)?;
+                // Stop at the parameter's injection site; the frozen shared cue has no VJP.
+                let local = if site == CausalLmRoleSite::Residual {
+                    self.residual_pullback(&p.residual, &seed)?
+                } else {
+                    self.head_pullback(&seed)?
+                };
+                local.data().iter().copied().map(f64::from).collect()
+            }
+        };
+        gradient.iter_mut().for_each(|g| *g *= scale);
+        Ok(gradient)
+    }
+
     fn role_site_vjp(
         &self,
         p: &RoleProjection<'_>,

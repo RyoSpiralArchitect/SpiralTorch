@@ -53,7 +53,6 @@ try {
     const before = logits(role, site), reports = {};
     for (const direction of ['common', 'weakest']) {
       const p = JSON.parse(a.proposePairedRoleStepJson(b, shared, role, first, second, gain, site, cap, direction));
-      p.next_role = p.next_role.map(Math.fround);
       assert.deepEqual(p.before_logits, before);
       assert(p.trial_distance >= 0 && p.trial_distance <= cap);
       if (p.status === 'accepted') {
@@ -69,9 +68,14 @@ try {
       Math.abs(lengths[0] - lengths[1]) <= cap * spec.distance_match_relative;
     sites[site] = reports;
   }
+  assert.equal(matched_distances.normalized, true, 'normalized policies must exercise a matched nonzero trial');
+  const stored = Float32Array.from([0.1, ...role.slice(1)]);
+  const zero = JSON.parse(a.proposePairedRoleStepJson(b, shared, stored, first, second, gain, 'normalized', 0, 'common'));
+  assert.deepEqual(zero.next_role, Array.from(stored));
   assert.throws(() => a.proposePairedRoleStepJson(b, shared, role, first, second, gain, 'history', true, 'common'));
   writeFileSync(fd, JSON.stringify({schema, client: 'wasm', status: 'matched', case: spec, profile, sites,
-    matched_distances, python_receipt_sha256: sha(pythonBytes), wasm_sha256: sha(binary)}, null, 2) + '\n');
+    matched_distances, all_sites_distance_matched: Object.values(matched_distances).every(Boolean),
+    python_receipt_sha256: sha(pythonBytes), wasm_sha256: sha(binary)}, null, 2) + '\n');
 } catch (e) {
   writeFileSync(fd, JSON.stringify({schema, client: 'wasm', status: 'failed', error: String(e)}) + '\n');
   throw e;

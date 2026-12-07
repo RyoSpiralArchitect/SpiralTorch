@@ -50,15 +50,25 @@ fn inside(origin: &[f32], candidate: &[f32], radius: f64) -> bool {
     let mut excess = Partials::default();
     excess.add(-square);
     excess.add(-radius.mul_add(radius, -square));
+    add_squared_displacement(&mut excess, origin, candidate);
+    excess.leading() <= 0.
+}
+
+fn add_squared_displacement(sum: &mut Partials, origin: &[f32], candidate: &[f32]) {
     for (&a, &b) in origin.iter().zip(candidate) {
         if a != b {
             let (a, b) = (f64::from(a), f64::from(b));
             for x in [a * a, -2. * a * b, b * b] {
-                excess.add(x);
+                sum.add(x);
             }
         }
     }
-    excess.leading() <= 0.
+}
+
+pub(super) fn stored_distance(origin: &[f32], candidate: &[f32]) -> f64 {
+    let mut square = Partials::default();
+    add_squared_displacement(&mut square, origin, candidate);
+    square.total().sqrt()
 }
 
 pub(super) fn rounded_step(
@@ -168,7 +178,7 @@ impl NativeCausalLmKeyedReadout {
             .iter()
             .zip(role)
             .map(|(&y, &x)| f64::from(y) - f64::from(x));
-        let distance = norm(deltas.clone());
+        let distance = stored_distance(role, &candidate);
         let linear_gain = sum(deltas.zip(&grad).map(|(dx, g)| dx * g));
         if !linear_gain.is_finite() {
             return Err("nonfinite predicted role margin gain".into());
@@ -200,6 +210,8 @@ mod tests {
 
     #[test]
     fn finite_radius_applies_to_stored_parameters_even_below_a_binary64_ulp() {
+        assert!(inside(&[0., 0.], &[21., 220.], 221.));
+        assert_eq!(stored_distance(&[0., 0.], &[21., 220.]), 221.);
         let tiny = 2f32.powi(-60);
         assert!(!inside(&[0., 0.], &[1., tiny], 1.));
         assert!(!inside(&[-tiny], &[1.], 1.));

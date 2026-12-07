@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import struct
 from pathlib import Path
 import runpy
 import sys
@@ -52,6 +53,9 @@ def check(t):
                 (p["site"], p["direction"], p["max_distance"]), (site, direction, cap)
             )
             t.assertTrue(0 <= p["trial_distance"] <= cap)
+            if site == "normalized":
+                t.assertGreater(p["trial_distance"], 0)
+                t.assertIsNotNone(p["trial_logits"])
             if p["trial_logits"] is None:
                 t.assertIsNone(p["margin_gains"])
                 t.assertEqual(p["trial_distance"], 0)
@@ -78,6 +82,11 @@ def check(t):
             policies[direction] = p
         sites[site] = policies
 
+    stored_role = [struct.unpack("<f", struct.pack("<f", 0.1))[0], *role[1:]]
+    zero = a.propose_paired_role_step(
+        b, shared, stored_role, first, second, gain, site="normalized", max_distance=0
+    )
+    t.assertEqual(zero["next_role"], stored_role)
     with t.assertRaises((ValueError, TypeError)):
         a.propose_paired_role_step(
             b, shared, role, first, second, gain, site="history", max_distance=True

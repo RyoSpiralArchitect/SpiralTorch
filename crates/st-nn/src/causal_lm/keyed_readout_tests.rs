@@ -715,6 +715,66 @@ fn shared_and_role_cues_differentiate_the_actual_two_prefix_objectives() {
 }
 
 #[test]
+fn normalized_role_step_never_differentiates_the_frozen_shared_path() {
+    let mut cfg = config();
+    cfg["layer_norm_epsilon"] = json!(0.0625);
+    let mut weights = parameters();
+    for (_, row) in weights.values_mut() {
+        row.fill(0.);
+    }
+    let token = &mut weights.get_mut("wte.weight").unwrap().1;
+    token[2 * 4] = 1.;
+    token[5 * 4] = -1.;
+    token[7 * 4..8 * 4].copy_from_slice(&[1., -1., 0., 0.]);
+    weights
+        .get_mut("ln_f.weight")
+        .unwrap()
+        .1
+        .fill(2f32.powi(127));
+    let m = attach(
+        NativeCausalLm::from_gpt2_json(
+            &serde_json::to_vec(&cfg).unwrap(),
+            &archive(&weights),
+            Default::default(),
+        )
+        .unwrap(),
+        SITE,
+    );
+    let selector = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let [a, b] = [2, 5].map(|id| {
+        m.prepare_token_routed_readout(SITE, &[id, 9], CAP, selector)
+            .unwrap()
+    });
+    let site = CausalLmRoleSite::Normalized;
+    let zero = [0.; 4];
+    let ids = [7, 3];
+    // The requested shared VJP overflows, but neither the forward row nor the role VJP does.
+    assert!(a
+        .role_cue_margin_gradient_at(&zero, &zero, ids, 1., site)
+        .is_err());
+    let trial = a
+        .propose_paired_role_step(
+            &b,
+            &zero,
+            &zero,
+            ids,
+            CausalLmPairedRoleStepOptions {
+                site,
+                gain: 1.,
+                max_distance: 0.125,
+                direction: CausalLmPairedRoleDirection::Common,
+            },
+        )
+        .unwrap();
+    assert_eq!(trial.status, CausalLmPairedRoleStepStatus::Accepted);
+    assert!(trial.margin_gains.unwrap().iter().all(|g| *g > 0.));
+}
+
+#[test]
 fn paired_role_step_keeps_origin_on_conflict_and_rescores_on_acceptance() {
     use CausalLmPairedRoleDirection::{Common, Weakest};
     use CausalLmPairedRoleStepStatus::*;
