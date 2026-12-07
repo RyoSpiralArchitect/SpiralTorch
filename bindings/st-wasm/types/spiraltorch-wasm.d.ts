@@ -364,6 +364,9 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmSpanInventory {
+        /** A new view sharing the fixed prefill, with a private, empty 1..64-row LRU. */
+        withMarkerCache(maxRows: number): NativeCausalLmSpanInventory;
+        markerCacheReportJson(): string | undefined;
         private constructor();
         readonly tokenCount: number;
         readonly cacheValues: number;
@@ -378,6 +381,10 @@ declare module "spiraltorch-wasm" {
         readonly sourceScopeSelectorId: string | undefined;
         withFrozenScope(scope: NativeCausalLmSpanKeySelector): NativeCausalLmSpanKeySelector;
         readonly frozenSelectorId: string | undefined;
+        /** JSON modifier_basis: governed (default), fixed_carrier, governor_interaction, or polarized_carrier.
+         * The polarized carrier uses the training prior; fitReportJson includes its per-field polar_frame.
+         * Optional quartets group aligned, set-supervised pairs across opposite governors.
+         * Configure singleton scope admission before attaching the rank gate for an additional veto. */
         fitScopeResidual(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): NativeCausalLmSpanKeySelector;
         readonly featureSource: string;
         private constructor();

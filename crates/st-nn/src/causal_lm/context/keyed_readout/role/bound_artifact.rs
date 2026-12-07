@@ -51,10 +51,10 @@ pub use span_query::{
     CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport,
     CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision,
     CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
-    CausalLmSpanMarkerWork, CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy,
-    CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
-    CausalLmSpanResidualDecision, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
-    NativeCausalLmSpanQueryGenerator,
+    CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork, CausalLmSpanPolarFrameReport,
+    CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy, CausalLmSpanRankAdmissionDecision,
+    CausalLmSpanRankAdmissionReport, CausalLmSpanResidualDecision, NativeCausalLmSpanInventory,
+    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
 };
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;

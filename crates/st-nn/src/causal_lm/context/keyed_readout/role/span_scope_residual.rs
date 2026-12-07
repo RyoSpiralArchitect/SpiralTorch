@@ -67,6 +67,10 @@ pub struct CausalLmSpanKeyResidualPlan {
     pairs: Vec<[usize; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     set_supervision: Option<eligibility::Supervision>,
+    #[serde(default, skip_serializing_if = "modifier::Basis::legacy")]
+    modifier_basis: modifier::Basis,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quartets: Vec<[usize; 4]>,
 }
 impl CausalLmSpanKeyResidualPlan {
     pub const MAX_BYTES: usize = CausalLmSpanKeyFitPlan::MAX_BYTES;
@@ -86,9 +90,27 @@ impl CausalLmSpanKeyResidualPlan {
             pair_objective,
             pairs,
             set_supervision: None,
+            modifier_basis: modifier::Basis::Governed,
+            quartets: Vec::new(),
         };
         plan.admit()?;
         Ok(plan)
+    }
+    /// Select the frozen decoder contrast; omission, set, pair and admission rules are unchanged.
+    /// The default `governed` preserves the original plan and artifact bytes.
+    pub fn with_modifier_basis(mut self, name: &str) -> CausalLmResult<Self> {
+        self.modifier_basis = modifier::Basis::parse(name)?;
+        Ok(self)
+    }
+    /// Couple two placement swaps across opposite governors. Each group is ordered
+    /// [polarity0/placement0, 0/1, 1/0, 1/1]. Replaces, rather than adds to, the pair loss.
+    pub fn with_crossed_quartets(mut self, groups: Vec<[usize; 4]>) -> CausalLmResult<Self> {
+        if groups.is_empty() {
+            return Err("expected nonempty crossed scope groups".into());
+        }
+        self.quartets = groups;
+        self.admit()?;
+        Ok(self)
     }
     /// Eligibility IDs are training labels only. Each equivalence is [modified row, bare row].
     pub fn with_eligibility(
@@ -125,6 +147,15 @@ impl CausalLmSpanKeyResidualPlan {
         if let Some(s) = &self.set_supervision {
             s.admit(n)?;
         }
+        if !self.quartets.is_empty()
+            && (self.pair_objective != Objective::Aligned
+                || self.set_supervision.is_none()
+                || !crossed::partition(&self.quartets, &self.pairs))
+        {
+            return Err(
+                "crossed quartets must partition the aligned, set-supervised swap pairs".into(),
+            );
+        }
         let mut seen = vec![false; n];
         for &pair in &self.pairs {
             for i in pair {
@@ -156,6 +187,10 @@ impl Frozen {
             || !valid_id(&self.lexical_selector_id)
             || self.pair_count > (report.cases - report.null_cases) / 2
             || (self.pair_objective != Objective::None && self.pair_count == 0)
+            || w.report.crossed.as_ref().is_some_and(|g| {
+                self.pair_objective != Objective::Aligned
+                    || g.count.checked_mul(2) != Some(self.pair_count)
+            })
         {
             return Err("invalid frozen scope controls".into());
         }
@@ -197,7 +232,7 @@ impl Observed<'_> {
     }
 }
 
-fn swapped(a: &Observed<'_>, b: &Observed<'_>) -> bool {
+pub(super) fn swapped(a: &Observed<'_>, b: &Observed<'_>) -> bool {
     if a.y >= 3
         || b.y >= 3
         || a.y == b.y
@@ -293,13 +328,21 @@ impl NativeCausalLmSpanKeySelector {
                 );
             }
         }
+        if !plan
+            .quartets
+            .iter()
+            .all(|&q| crossed::matched(&observations, q))
+        {
+            return Err("crossed quartet must reverse the same local governors and opposite targets at both placements".into());
+        }
         let targets = plan
             .set_supervision
             .as_ref()
             .map(|s| s.resolve(&observations))
             .transpose()?;
         let mut lex = Table::new(width, Feature::TokenEmbedding);
-        let mut ctx = Table::new(width, Feature::LocalScopeEffect);
+        let feature = plan.modifier_basis.feature();
+        let mut ctx = Table::new(width, feature);
         let indices: Vec<_> = observations
             .iter()
             .map(|r| {
@@ -312,17 +355,30 @@ impl NativeCausalLmSpanKeySelector {
             .collect();
         let feature_work = ctx.materialize(model, span.start)?;
         lex.materialize(model, span.start)?;
-        let cases: Vec<_> = indices
-            .into_iter()
-            .map(|(keys, m, y)| fit::Example {
-                lexical: self.project(&lex, keys),
-                m,
-                y,
-            })
-            .collect();
+        let mut cases = Vec::with_capacity(indices.len());
+        let mut coordinates = Vec::new();
+        for (keys, m, y) in indices {
+            let (lexical, lanes) = self.projections(&lex, keys);
+            if feature == Feature::LocalPolarizedCarrier {
+                coordinates.push((keys, lanes));
+            }
+            cases.push(fit::Example { lexical, m, y });
+        }
+        let polar_frame = if coordinates.is_empty() {
+            None
+        } else {
+            let frame = polar::Frame::fit(&coordinates)?;
+            let mut lanes: Vec<_> = coordinates.into_iter().map(|(_, l)| l).collect();
+            let mut markers: Vec<_> = cases.iter().map(|e| e.m).collect();
+            frame.orient(&mut ctx, &mut markers, &mut lanes)?;
+            for (e, m) in cases.iter_mut().zip(markers) {
+                e.m = m;
+            }
+            Some(frame)
+        };
         let mut w = vec![0.; 2 * width];
         let pass = |w: &[f64]| {
-            fit::full_gradient(
+            fit::grouped_gradient(
                 &ctx,
                 &cases,
                 Mode::Both,
@@ -331,14 +387,17 @@ impl NativeCausalLmSpanKeySelector {
                 &plan.pairs,
                 plan.pair_objective,
                 targets.as_ref(),
+                &plan.quartets,
             )
         };
         let mut initial = 0.;
+        let mut initial_crossed = 0.;
         let mut first = [0.; 2];
         for step in 0..p.epochs {
             let result = pass(&w);
             if step == 0 {
                 initial = result.ce;
+                initial_crossed = result.pair;
                 first = [result.bce, result.anchor_mse];
             }
             for (v, d) in w.iter_mut().zip(result.grad) {
@@ -352,7 +411,13 @@ impl NativeCausalLmSpanKeySelector {
             .as_ref()
             .map(|s| eligibility::Stored::new(s, first, [last.bce, last.anchor_mse]));
         Self::new(Wire {
-            schema: if set.is_some() {
+            schema: if polar_frame.is_some() {
+                POLAR_SCHEMA
+            } else if !plan.quartets.is_empty() {
+                CROSSED_SCHEMA
+            } else if feature.is_scope_contrast() {
+                CONTRAST_SCHEMA
+            } else if set.is_some() {
                 SET_SCHEMA
             } else {
                 RESIDUAL_SCHEMA
@@ -363,7 +428,7 @@ impl NativeCausalLmSpanKeySelector {
             policy,
             width,
             mode: Mode::Both,
-            features: Feature::LocalScopeEffect,
+            features: feature,
             min_margin_bits: self.wire.min_margin_bits,
             bias_bits: 0,
             weight_bits: rounded.into_iter().map(|v| (v as f32).to_bits()).collect(),
@@ -382,6 +447,10 @@ impl NativeCausalLmSpanKeySelector {
                 updates: p.epochs,
                 ce_bits: [initial, ce].map(|v| [v.to_bits() as u32, (v.to_bits() >> 32) as u32]),
                 feature_work,
+                polar_frame,
+                crossed: (!plan.quartets.is_empty()).then(|| {
+                    crossed::Stored::new(plan.quartets.len(), [initial_crossed, last.pair])
+                }),
             },
         })
     }

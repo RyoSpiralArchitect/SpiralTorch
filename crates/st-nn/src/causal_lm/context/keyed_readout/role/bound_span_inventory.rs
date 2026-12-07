@@ -3,13 +3,16 @@
 use super::super::super::prompt_history::DeclaredKeyHeader;
 use super::*;
 use std::sync::Arc;
+#[path = "span_marker_cache.rs"]
+mod marker_cache;
+pub use marker_cache::CausalLmSpanMarkerCacheReport;
 #[path = "span_key_selector.rs"]
 mod selector;
 pub use selector::{
     CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport, CausalLmSpanKeyDecision,
     CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
-    CausalLmSpanMarkerWork, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
-    CausalLmSpanResidualDecision, NativeCausalLmSpanKeySelector,
+    CausalLmSpanMarkerWork, CausalLmSpanPolarFrameReport, CausalLmSpanRankAdmissionDecision,
+    CausalLmSpanRankAdmissionReport, CausalLmSpanResidualDecision, NativeCausalLmSpanKeySelector,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,6 +43,7 @@ pub struct CausalLmSpanInventoryObservation {
     pub token_ids: Option<[usize; 2]>,
 }
 
+#[derive(Clone)]
 enum InventoryWindow {
     Invalid(&'static str),
     Observed { start: usize, ids: Vec<usize> },
@@ -177,6 +181,7 @@ impl InventoryWindow {
 /// registration field is retained as token metadata; no targets or full prompt copies.
 pub struct NativeCausalLmSpanInventory {
     cache: Arc<CachedRolePrefix>,
+    marker_cache: Option<marker_cache::Local>,
     window: InventoryWindow,
     policy: CausalLmSpanInventoryPolicy,
     template: CausalLmRoleBinding,
@@ -184,6 +189,27 @@ pub struct NativeCausalLmSpanInventory {
 }
 
 impl NativeCausalLmSpanInventory {
+    /// Share this exact frozen prefill, but start an independent, empty local marker LRU.
+    /// The extra FP32 storage is bounded by max_rows * model width, separate from the KV budget.
+    pub fn with_marker_cache(&self, max_rows: usize) -> CausalLmResult<Self> {
+        Ok(Self {
+            cache: Arc::clone(&self.cache),
+            window: self.window.clone(),
+            policy: self.policy,
+            template: self.template.clone(),
+            markers: self.markers,
+            marker_cache: Some(marker_cache::Local::new(
+                max_rows,
+                self.cache.model.config.width,
+            )?),
+        })
+    }
+    pub fn marker_cache_report(&self) -> CausalLmResult<Option<CausalLmSpanMarkerCacheReport>> {
+        self.marker_cache
+            .as_ref()
+            .map(marker_cache::Local::report)
+            .transpose()
+    }
     pub fn token_count(&self) -> usize {
         self.cache.token_count()
     }
@@ -243,6 +269,7 @@ impl NativeCausalLmBoundRoleArtifact {
         let window = InventoryWindow::read(ids, policy, p);
         Ok(NativeCausalLmSpanInventory {
             cache: CachedRolePrefix::prefill(model, ids, a)?,
+            marker_cache: None,
             policy,
             window,
             template: self.payload.binding.clone(),
@@ -313,6 +340,7 @@ impl NativeCausalLmBoundRoleArtifact {
                         &all,
                         [field, &ids[lo - pre..hi - pre]],
                         p.start,
+                        inv.marker_cache.as_ref(),
                     )?;
                     if let Some(drop) = decision.dropped_id {
                         let mut kept = all.into_iter().filter(|c| c.id != drop);

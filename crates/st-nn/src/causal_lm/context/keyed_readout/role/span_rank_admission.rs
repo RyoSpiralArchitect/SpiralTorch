@@ -233,8 +233,8 @@ impl Stored {
 }
 impl NativeCausalLmSpanKeySelector {
     fn lexical_for_admission(&self) -> CausalLmResult<&Self> {
-        if self.wire.mode != Mode::Both || self.wire.set.as_ref().is_some_and(|s| !s.gap_only()) {
-            return Err("rank admission requires both lanes and unchanged gap-only serving".into());
+        if self.wire.mode != Mode::Both {
+            return Err("rank admission requires both lexical lanes".into());
         }
         let lex = if self.wire.features.is_embedding() {
             self
@@ -262,11 +262,12 @@ impl NativeCausalLmSpanKeySelector {
         }
         gate.source_selector_id = self.id.clone();
         let mut w = self.wire.clone();
-        w.schema = ADMISSION_SCHEMA.into();
+        w.schema = w.admission_schema().into();
         w.admission = Some(gate);
         Self::new(w)
     }
-    /// Reuse a gate fitted on the exact same lexical ranker. Scope increments are not learned again.
+    /// Reuse a gate fitted on the exact same lexical ranker. A scoped singleton policy
+    /// may only veto its decision; neither the candidate ranks nor the null score are refitted.
     pub fn with_rank_admission(&self, trained: &Self) -> CausalLmResult<Self> {
         if !trained.wire.features.is_embedding() {
             return Err("provide the original fitted lexical admission".into());

@@ -100,7 +100,7 @@ impl CausalLmSpanKeyFitPlan {
         Ok(self)
     }
     pub(super) fn controls(&self) -> CausalLmResult<()> {
-        if self.features == Feature::LocalScopeEffect
+        if self.features.is_scope()
             || !(1..=128).contains(&self.epochs)
             || !(self.learning_rate > 0. && self.learning_rate <= 4.)
             || !(self.min_margin > 0. && self.min_margin <= 16.)
@@ -149,10 +149,29 @@ pub struct CausalLmSpanKeyFitReport {
     pub final_mean_ce: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature_work: Option<CausalLmSpanMarkerWork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossed_quartets: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_final_crossed_loss: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polar_frame: Option<CausalLmSpanPolarFrameReport>,
 }
 impl CausalLmSpanKeyFitReport {
     pub(super) fn valid(&self) -> bool {
         valid_id(&self.plan_id)
+            && self
+                .polar_frame
+                .as_ref()
+                .is_none_or(CausalLmSpanPolarFrameReport::valid)
+            && match (self.crossed_quartets, self.initial_final_crossed_loss) {
+                (None, None) => true,
+                (Some(n), Some(loss)) => {
+                    (1..=32).contains(&n)
+                        && n * 4 <= self.cases.saturating_sub(self.null_cases)
+                        && loss.iter().all(|x| x.is_finite() && *x >= 0.)
+                }
+                _ => false,
+            }
             && self
                 .feature_work
                 .as_ref()
@@ -176,6 +195,10 @@ pub(super) struct StoredFit {
     pub(super) ce_bits: [[u32; 2]; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) feature_work: Option<CausalLmSpanMarkerWork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) crossed: Option<crossed::Stored>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) polar_frame: Option<polar::Frame>,
 }
 impl StoredFit {
     pub(super) fn decode(&self) -> CausalLmSpanKeyFitReport {
@@ -190,6 +213,9 @@ impl StoredFit {
             initial_mean_ce,
             final_mean_ce,
             feature_work: self.feature_work.clone(),
+            crossed_quartets: self.crossed.as_ref().map(|g| g.count),
+            initial_final_crossed_loss: self.crossed.as_ref().map(crossed::Stored::loss),
+            polar_frame: self.polar_frame.as_ref().map(polar::Frame::report),
         }
     }
 }
@@ -232,6 +258,21 @@ pub(super) fn full_gradient(
     pairs: &[[usize; 2]],
     objective: residual::Objective,
     sets: Option<&eligibility::Targets>,
+) -> Pass {
+    grouped_gradient(table, cases, mode, w, bias, pairs, objective, sets, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn grouped_gradient(
+    table: &Table,
+    cases: &[Example],
+    mode: Mode,
+    w: &[f64],
+    bias: f64,
+    pairs: &[[usize; 2]],
+    objective: residual::Objective,
+    sets: Option<&eligibility::Targets>,
+    quartets: &[[usize; 4]],
 ) -> Pass {
     let d = w.len() / 2;
     let proj: Vec<[f64; 2]> = table
@@ -284,7 +325,27 @@ pub(super) fn full_gradient(
     }
     let inv = 1. / cases.len() as f64;
     let mut pair_loss = 0.;
-    if let Some(direction) = objective.direction() {
+    if !quartets.is_empty() {
+        let mass = cases.len() as f64 / quartets.len() as f64;
+        for q in quartets {
+            let margins = std::array::from_fn(|j| {
+                let e = &cases[q[j]];
+                let z = scores(e);
+                z[e.y] - z[cases[q[j ^ 1]].y]
+            });
+            let (loss, gradient) = crossed::penalty(margins);
+            pair_loss += loss;
+            for (j, g) in gradient.into_iter().enumerate() {
+                let e = &cases[q[j]];
+                let other = cases[q[j ^ 1]].y;
+                for side in 0..2 {
+                    adj[e.m[e.y][side]][side] += mass * g;
+                    adj[e.m[other][side]][side] -= mass * g;
+                }
+            }
+        }
+        pair_loss /= quartets.len() as f64;
+    } else if let Some(direction) = objective.direction() {
         for &[i, j] in pairs {
             let (a, b) = (&cases[i], &cases[j]);
             let (za, zb) = (scores(a), scores(b));
@@ -429,6 +490,8 @@ impl NativeCausalLmBoundRoleArtifact {
             report: StoredFit {
                 plan_id,
                 feature_work,
+                crossed: None,
+                polar_frame: None,
                 cases: cases.len(),
                 null_cases,
                 updates: plan.epochs,

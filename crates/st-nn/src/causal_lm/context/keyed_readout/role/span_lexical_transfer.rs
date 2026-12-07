@@ -13,7 +13,7 @@ impl Stored {
     pub(super) fn restore(&self, w: &Wire) -> CausalLmResult<Box<NativeCausalLmSpanKeySelector>> {
         if w.frozen.is_none()
             || w.set.is_none()
-            || w.features != Feature::LocalScopeEffect
+            || !w.features.is_scope()
             || !valid_id(&self.source_scope_selector_id)
             || !valid_id(&self.lexical_selector_id)
         {
@@ -21,9 +21,9 @@ impl Stored {
         }
         // Recover the exact scope artifact, including the original training prior and admission rule.
         let mut scope = w.clone();
-        scope.schema = SET_SCHEMA.into();
         scope.transfer = None;
         scope.admission = None;
+        scope.schema = scope.rank_schema().into();
         if format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&scope)?))
             != self.source_scope_selector_id
         {
@@ -59,7 +59,10 @@ impl NativeCausalLmSpanKeySelector {
     /// Use this lexical selector with an independently fitted scope correction.
     /// The source fit report and admission policy belong to `scope`; no update is performed.
     pub fn with_frozen_scope(&self, scope: &Self) -> CausalLmResult<Self> {
-        if scope.wire.schema != SET_SCHEMA
+        if !matches!(
+            scope.wire.schema.as_str(),
+            SET_SCHEMA | CONTRAST_SCHEMA | CROSSED_SCHEMA | POLAR_SCHEMA
+        ) || scope.wire.set.is_none()
             || !matches!(self.wire.schema.as_str(), SCHEMA | CARRIER_SCHEMA)
             || self.wire.mode != Mode::Both
             || self.wire.width != scope.wire.width

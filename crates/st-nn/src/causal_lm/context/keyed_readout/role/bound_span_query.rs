@@ -8,7 +8,8 @@ pub use inventory::{
     CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport,
     CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision,
     CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
-    CausalLmSpanMarkerWork, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork, CausalLmSpanPolarFrameReport,
+    CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
     CausalLmSpanResidualDecision, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
 };
 use st_core::inference::token_decoding::{greedy_token_id_f32, TokenDecodingConfig};

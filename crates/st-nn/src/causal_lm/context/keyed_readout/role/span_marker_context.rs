@@ -16,8 +16,22 @@ pub(super) enum Feature {
     MaskedDelta,
     LocalScopeEffect,
     GovernorCarrierDelta,
+    LocalModifierCarrier,
+    LocalGovernorInteraction,
+    LocalPolarizedCarrier,
 }
 impl Feature {
+    pub(super) fn is_scope_contrast(self) -> bool {
+        matches!(
+            self,
+            Self::LocalModifierCarrier
+                | Self::LocalGovernorInteraction
+                | Self::LocalPolarizedCarrier
+        )
+    }
+    pub(super) fn is_scope(self) -> bool {
+        self == Self::LocalScopeEffect || self.is_scope_contrast()
+    }
     pub(super) fn is_embedding(&self) -> bool {
         *self == Self::TokenEmbedding
     }
@@ -31,6 +45,9 @@ impl Feature {
                 | Self::MaskedDelta
                 | Self::LocalScopeEffect
                 | Self::GovernorCarrierDelta
+                | Self::LocalModifierCarrier
+                | Self::LocalGovernorInteraction
+                | Self::LocalPolarizedCarrier
         )
     }
     pub(super) fn name(self) -> &'static str {
@@ -42,6 +59,9 @@ impl Feature {
             Self::MaskedDelta => "masked_delta",
             Self::LocalScopeEffect => "local_scope_effect",
             Self::GovernorCarrierDelta => "governor_carrier_delta",
+            Self::LocalModifierCarrier => "local_modifier_carrier",
+            Self::LocalGovernorInteraction => "local_governor_interaction",
+            Self::LocalPolarizedCarrier => "local_polarized_carrier",
         }
     }
     pub(super) fn parse(name: &str) -> CausalLmResult<Self> {
@@ -82,8 +102,13 @@ impl CausalLmSpanMarkerWork {
 }
 
 fn unit(x: &[f32], origin: Option<&[f32]>) -> CausalLmResult<Vec<f32>> {
-    let at = |i: usize| f64::from(x[i]) - origin.map_or(0., |o| f64::from(o[i]));
-    let sum = (0..x.len())
+    unit_from(x.len(), |i| {
+        f64::from(x[i]) - origin.map_or(0., |o| f64::from(o[i]))
+    })
+}
+
+pub(super) fn unit_from(width: usize, at: impl Fn(usize) -> f64) -> CausalLmResult<Vec<f32>> {
+    let sum = (0..width)
         .map(|i| {
             let v = at(i);
             v * v
@@ -93,7 +118,7 @@ fn unit(x: &[f32], origin: Option<&[f32]>) -> CausalLmResult<Vec<f32>> {
         return Err("nonfinite span selector feature".into());
     }
     let len = libm::sqrt(sum);
-    Ok((0..x.len())
+    Ok((0..width)
         .map(|i| if len == 0. { 0. } else { (at(i) / len) as f32 })
         .collect())
 }
@@ -125,9 +150,19 @@ fn key(
         // Both forwards end at the same grammar token; only its predecessor changes.
         return Some(vec![marker, mask]);
     }
-    if feature == Feature::LocalScopeEffect {
+    if feature.is_scope() {
         let start = local_start(field, at, candidates);
-        return (at - start >= 2).then(|| field[start..at].to_vec());
+        return (at - start >= 2).then(|| {
+            let phrase = &field[start..at];
+            if matches!(
+                feature,
+                Feature::LocalModifierCarrier | Feature::LocalPolarizedCarrier
+            ) {
+                modifier::carrier(phrase, mask)
+            } else {
+                phrase.to_vec()
+            }
+        });
     }
     let mut window = field[at.saturating_sub(WINDOW)..at].to_vec();
     let n = window.len() - 1;
@@ -176,6 +211,14 @@ impl Table {
         model: &NativeCausalLm,
         mask: usize,
     ) -> CausalLmResult<Option<CausalLmSpanMarkerWork>> {
+        self.materialize_cached(model, mask, None)
+    }
+    pub(super) fn materialize_cached(
+        &mut self,
+        model: &NativeCausalLm,
+        mask: usize,
+        cache: Option<&marker_cache::Local>,
+    ) -> CausalLmResult<Option<CausalLmSpanMarkerWork>> {
         let width = model.config.width;
         if self.source.is_embedding() {
             self.rows.resize_with(self.ids.len() + 1, Vec::new);
@@ -188,7 +231,7 @@ impl Table {
             let mut v = k.to_vec();
             if self.source == Feature::GovernorCarrierDelta {
                 v[0] = mask;
-            } else if self.source == Feature::LocalScopeEffect {
+            } else if self.source.is_scope() {
                 let n = v.len() - 1;
                 v[..n].fill(mask);
             } else {
@@ -201,6 +244,11 @@ impl Table {
             states.entry(k.clone()).or_default();
             if self.source.delta() {
                 states.entry(neutral(k)).or_default();
+            }
+            if self.source == Feature::LocalGovernorInteraction {
+                let carrier = modifier::carrier(k, mask);
+                states.entry(neutral(&carrier)).or_default();
+                states.entry(carrier).or_default();
             }
         }
         let tokens = states.keys().map(Vec::len).sum::<usize>();
@@ -226,15 +274,35 @@ impl Table {
             model.context_input_count([1, k.len()])?;
         }
         for (k, row) in &mut states {
+            // Even hits go through the logical work and model input admission above.
+            if let Some(c) = cache {
+                if let Some(hit) = c.get(k)? {
+                    *row = hit;
+                    continue;
+                }
+            }
             let h = model.decode_hidden(k, [1, k.len()])?;
             let last = h.gather_rows(&[k.len() - 1])?;
             let z = model.final_norm.forward(&last, model.config.norm_epsilon)?;
             *row = z.data().to_vec();
+            if let Some(c) = cache {
+                c.store(k, row)?;
+            }
         }
         self.rows.resize_with(self.ids.len() + 1, Vec::new);
         for (k, &i) in &self.ids {
-            let origin = self.source.delta().then(|| states[&neutral(k)].as_slice());
-            self.rows[i] = unit(&states[k], origin)?;
+            self.rows[i] = if self.source == Feature::LocalGovernorInteraction {
+                let carrier = modifier::carrier(k, mask);
+                modifier::interaction(
+                    &states[k],
+                    &states[&neutral(k)],
+                    &states[&carrier],
+                    &states[&neutral(&carrier)],
+                )?
+            } else {
+                let origin = self.source.delta().then(|| states[&neutral(k)].as_slice());
+                unit(&states[k], origin)?
+            };
         }
         Ok(Some(work))
     }
@@ -243,6 +311,22 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_carrier_keeps_only_this_keys_ordered_modifiers() {
+        let names = [8, 10, 12];
+        let feature = Feature::LocalModifierCarrier;
+        let a = [18, 31, 8, 23, 24, 32, 10, 33, 12];
+        let b = [99, 77, 8, 23, 24, 55, 10, 33, 12];
+        assert_eq!(key(&a, 6, names, feature, 1), Some(vec![23, 24, 1]));
+        assert_eq!(key(&a, 6, names, feature, 1), key(&b, 6, names, feature, 1));
+        assert_eq!(
+            key(&a, 6, names, Feature::LocalGovernorInteraction, 1),
+            Some(vec![23, 24, 32])
+        );
+        assert_eq!(key(&a, 8, names, feature, 1), None);
+        assert_eq!(key(&[10, 8], 1, names, feature, 1), None);
+        assert!(Feature::parse(feature.name()).is_err());
+    }
     #[test]
     fn windows_end_at_the_marker_mask_candidate_names_and_bound_left_context() {
         let ids = [8, 10, 12];

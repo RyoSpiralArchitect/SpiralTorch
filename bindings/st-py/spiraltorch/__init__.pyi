@@ -1558,6 +1558,11 @@ class _BoundRoleGenerationStep(_BoundRoleGenerationTelemetry):
     finish_reason: Literal["length", "eos"] | None
 
 class NativeCausalLmSpanInventory:
+    def with_marker_cache(self, max_rows: int) -> NativeCausalLmSpanInventory:
+        """Share this prefill with a fresh, private 1..64-row decoder marker cache."""
+        ...
+    @property
+    def marker_cache_report(self) -> dict[str, Any] | None: ...
     @property
     def token_count(self) -> int: ...
     @property
@@ -1576,7 +1581,13 @@ class NativeCausalLmSpanKeySelector:
     def with_scope_admission(self, policy: str) -> NativeCausalLmSpanKeySelector: ...
     @property
     def frozen_selector_id(self) -> str | None: ...
-    def fit_scope_residual(self, head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: str, plan: str) -> NativeCausalLmSpanKeySelector: ...
+    def fit_scope_residual(self, head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: str, plan: str) -> NativeCausalLmSpanKeySelector:
+        """Rust scope fit. modifier_basis: governed (default), fixed_carrier, governor_interaction, or polarized_carrier.
+        polarized_carrier uses fixed training-prior coordinates; fit_report["polar_frame"] reports them for both fields.
+        Optional quartets partition the aligned, set-supervised pairs across two governor polarities.
+        with_scope_admission("singleton") before with_rank_admission adds only a scoped veto.
+        """
+        ...
     @property
     def feature_source(self) -> str: ...
     @property

@@ -973,6 +973,26 @@ impl NativeCausalLmSpanKeySelector {
 pub struct NativeCausalLmSpanInventory(st_nn::causal_lm::NativeCausalLmSpanInventory);
 #[wasm_bindgen]
 impl NativeCausalLmSpanInventory {
+    #[wasm_bindgen(js_name=withMarkerCache)]
+    pub fn with_marker_cache(
+        &self,
+        max_rows: usize,
+    ) -> Result<NativeCausalLmSpanInventory, JsValue> {
+        self.0
+            .with_marker_cache(max_rows)
+            .map(NativeCausalLmSpanInventory)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=markerCacheReportJson)]
+    pub fn marker_cache_report_json(&self) -> Result<Option<String>, JsValue> {
+        self.0
+            .marker_cache_report()
+            .map_err(js_error)?
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(js_error)
+    }
     #[wasm_bindgen(getter,js_name=tokenCount)]
     pub fn token_count(&self) -> usize {
         self.0.token_count()

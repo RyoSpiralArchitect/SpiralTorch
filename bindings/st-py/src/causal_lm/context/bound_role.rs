@@ -2422,6 +2422,18 @@ impl PyBoundRoleArtifact {
 struct PySpanInventory(st_nn::causal_lm::NativeCausalLmSpanInventory);
 #[pymethods]
 impl PySpanInventory {
+    /// New view over the identical frozen prefix; the original stays uncached.
+    fn with_marker_cache(&self, max_rows: usize) -> PyResult<Self> {
+        self.0.with_marker_cache(max_rows).map(Self).map_err(error)
+    }
+    #[getter]
+    fn marker_cache_report(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .marker_cache_report()
+            .map_err(error)?
+            .map(|r| crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?))
+            .transpose()
+    }
     #[getter]
     fn token_count(&self) -> usize {
         self.0.token_count()
