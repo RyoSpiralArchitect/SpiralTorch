@@ -120,6 +120,18 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         decision: usize,
         release: Option<CausalLmBoundRoleRelease>,
     ) -> CausalLmResult<Vec<f32>> {
+        Ok(self
+            .decision_logit_tensor(a, decision, release)?
+            .data()
+            .to_vec())
+    }
+
+    pub(super) fn decision_logit_tensor(
+        &self,
+        a: &NativeCausalLmBoundRoleArtifact,
+        decision: usize,
+        release: Option<CausalLmBoundRoleRelease>,
+    ) -> CausalLmResult<Tensor> {
         let (origin, v, _) = self.point(decision)?;
         if let Some(r) = release {
             r.validate(NativeCausalLmBoundRoleGenerator::MAX_NEW_TOKENS)?;
@@ -136,7 +148,7 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         if z.data().iter().any(|x| !x.is_finite()) {
             return Err("nonfinite decision logits".into());
         }
-        Ok(z.data().to_vec())
+        Ok(z)
     }
 
     fn landmark_pass(

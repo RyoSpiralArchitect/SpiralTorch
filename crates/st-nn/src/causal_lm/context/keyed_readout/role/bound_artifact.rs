@@ -34,8 +34,13 @@ const CARRIER_SCHEMA: &str = "spiraltorch.bound_role_artifact.v7";
 const LANDMARK_SCHEMA: &str = "spiraltorch.bound_role_artifact.v8";
 const CENTERED_DECISION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v9";
 const SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v10";
+#[path = "bound_crossed_first.rs"]
+mod crossed_first;
 #[path = "bound_source_plane_learning.rs"]
 mod source_learning;
+pub use crossed_first::{
+    CausalLmCrossedFirstReport, CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate,
+};
 pub use source_learning::{
     CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
     CausalLmSourcePlaneUpdate,
@@ -48,9 +53,12 @@ pub use centered_decision::{
 };
 #[path = "bound_decision_learning.rs"]
 mod decision_learning;
+#[path = "bound_rival_transition.rs"]
+mod rival_transition;
 pub use decision_learning::{
     CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
 };
+pub use rival_transition::CausalLmDecisionRivalTransition;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,23 +80,41 @@ impl CachedRolePack {
 mod content_precision;
 #[path = "bound_role_continuation.rs"]
 mod continuation;
+#[path = "bound_doublet_step.rs"]
+mod doublet;
 #[path = "bound_role_endpoint.rs"]
 mod endpoint;
+#[path = "bound_role_gradient_trials.rs"]
+mod gradient_trials;
 pub use content_precision::{
     CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
+};
+pub use gradient_trials::CausalLmBoundRoleGradientTrials;
+#[path = "bound_successor_credit.rs"]
+mod successor_credit;
+#[path = "bound_witness_credit.rs"]
+mod witness_credit;
+pub use successor_credit::{
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate,
+};
+pub use witness_credit::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmWitnessCreditReport, CausalLmWitnessCreditUpdate,
 };
 #[path = "bound_role_continuation_nll.rs"]
 mod continuation_nll;
 pub use continuation_nll::{
-    CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan,
-    CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRoleNllAlternatives, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
 };
 #[path = "bound_role_release_bank.rs"]
 mod release_bank;
 pub use continuation::{
     CausalLmBoundRoleContinuationFoil, CausalLmBoundRoleContinuationPlan,
     CausalLmBoundRoleContinuationReport, CausalLmBoundRoleContinuationStep,
-    CausalLmBoundRoleContinuationTarget, NativeCausalLmPreparedBoundRoleContinuation,
+    CausalLmBoundRoleContinuationTarget, CausalLmBoundRoleDecisionGradient,
+    CausalLmBoundRoleGradientComponents, NativeCausalLmPreparedBoundRoleContinuation,
 };
 #[path = "bound_role_release_calibration.rs"]
 mod release_calibration;

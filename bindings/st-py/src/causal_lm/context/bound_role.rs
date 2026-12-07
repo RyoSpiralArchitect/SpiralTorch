@@ -3,8 +3,63 @@ use super::{
 };
 use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString, PyTuple};
-use st_nn::causal_lm::{CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use st_nn::causal_lm::{
+    CausalLmBoundRoleNllUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy,
+    CausalLmSourcePlaneUpdate,
+};
+
+fn nll_plan(value: &Bound<'_, PyAny>) -> PyResult<CausalLmBoundRoleNllPlan> {
+    let bytes = session_input::payload_with_limit(value, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
+    CausalLmBoundRoleNllPlan::from_json(bytes.as_bytes()).map_err(error)
+}
+
+fn nll_cases(
+    value: &Bound<'_, PyAny>,
+    plan: &CausalLmBoundRoleNllPlan,
+) -> PyResult<Vec<Py<PyPreparedBoundRoleContinuation>>> {
+    let n = value.len()?;
+    plan.admit_case_count(n).map_err(error)?;
+    (0..n).map(|i| Ok(value.get_item(i)?.extract()?)).collect()
+}
+
+fn crossed_cases(
+    continuations: &Bound<'_, PyAny>,
+    ab_positive: &Bound<'_, PyAny>,
+) -> PyResult<([Py<PyPreparedBoundRoleContinuation>; 4], Vec<usize>)> {
+    if continuations.len()? != 4 {
+        return Err(error("expected four crossed first cases"));
+    }
+    let case = |i: usize| -> PyResult<_> {
+        Ok(continuations
+            .get_item(i)?
+            .extract::<Py<PyPreparedBoundRoleContinuation>>()?)
+    };
+    let handles = [case(0)?, case(1)?, case(2)?, case(3)?];
+    let n = handles[0].get().0.first_prompt_token_count();
+    if ab_positive.len()? != n {
+        return Err(error("expected complete crossed first reference prompt"));
+    }
+    Ok((handles, tokens(ab_positive, n)?))
+}
+
+fn nll_update(
+    py: Python<'_>,
+    update: CausalLmBoundRoleNllUpdate,
+) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+    let report = crate::json::json_to_py(py, &serde_json::to_value(update.report).map_err(error)?)?;
+    Ok((report, update.artifact.map(PyBoundRoleArtifact)))
+}
+
+fn source_update(
+    py: Python<'_>,
+    step: CausalLmSourcePlaneUpdate,
+) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+    Ok((
+        crate::json::json_to_py(py, &serde_json::to_value(step.report).map_err(error)?)?,
+        step.artifact.map(PyBoundRoleArtifact),
+    ))
+}
 
 fn source_forms(value: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     let n = value.len()?;
@@ -65,16 +120,15 @@ fn objective(
             .map_err(error);
     }
     rival
-        .map(|value| {
-            let bytes = session_input::payload_with_limit(
-                value,
-                CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES,
-            )?;
-            CausalLmBoundRoleNllPlan::competition_from_json(bytes.as_bytes())
-                .map(CausalLmBoundRoleObjective::Rival)
-                .map_err(error)
-        })
+        .map(competition)
         .transpose()
+        .map(|r| r.map(CausalLmBoundRoleObjective::Rival))
+}
+
+fn competition(value: &Bound<'_, PyAny>) -> PyResult<st_nn::causal_lm::RivalCrossEntropy> {
+    let bytes =
+        session_input::payload_with_limit(value, CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES)?;
+    CausalLmBoundRoleNllPlan::competition_from_json(bytes.as_bytes()).map_err(error)
 }
 
 #[pyclass(
@@ -348,6 +402,146 @@ impl PyPreparedBoundRoleContinuation {
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
     }
 
+    /// Raw per-decision ascent gradients at the supplied role, without an optimizer step.
+    #[pyo3(signature=(artifact, competition_json, *, role_release_json=None))]
+    fn decision_gradient_components(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        competition_json: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let r = competition(competition_json)?;
+        let release = continuation_release(role_release_json)?;
+        let a = &artifact.0;
+        let report = py
+            .detach(|| self.0.decision_gradient_components(a, r, release))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    /// Independent finite trials, not optimizer-admitted updates.
+    #[pyo3(signature=(artifact, decision, competition_json, *, max_distance, role_release_json=None))]
+    fn decision_gradient_trials<'py>(
+        &self,
+        py: Python<'py>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        decision: &Bound<'_, PyAny>,
+        competition_json: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let i = dimension(decision)?;
+        let r = competition(competition_json)?;
+        let release = continuation_release(role_release_json)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let a = &artifact.0;
+        let Some(trials) = py
+            .detach(|| self.0.decision_gradient_trials(a, i, r, release, d))
+            .map_err(error)?
+        else {
+            return Ok(None);
+        };
+        let out = PyDict::new(py);
+        for (name, trial) in trials.into_named() {
+            out.set_item(name, Py::new(py, PyBoundRoleArtifact(trial))?)?;
+        }
+        Ok(Some(out))
+    }
+
+    /// Train on a two-token continuation, protecting the ordinary update by default.
+    #[pyo3(signature=(artifact, competition_json, *, max_distance, policy="baseline_protected", role_release_json=None))]
+    fn propose_successor_credit(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        competition_json: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        policy: &str,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+        let r = competition(competition_json)?;
+        let policy =
+            st_nn::causal_lm::CausalLmSuccessorCreditPolicy::from_name(policy).map_err(error)?;
+        let release = continuation_release(role_release_json)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let a = &artifact.0;
+        let step = py
+            .detach(|| self.0.propose_successor_credit(a, r, policy, release, d))
+            .map_err(error)?;
+        let report =
+            crate::json::json_to_py(py, &serde_json::to_value(step.report).map_err(error)?)?;
+        Ok((report, step.artifact.map(PyBoundRoleArtifact)))
+    }
+
+    /// Both witnesses can veto a source-protected step; neither supplies a gradient.
+    #[pyo3(signature=(artifact, left, right, competition_json, *, max_distance, role_release_json=None))]
+    fn propose_witnessed_successor_credit(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        left: PyRef<'_, PyPreparedBoundRoleContinuation>,
+        right: PyRef<'_, PyPreparedBoundRoleContinuation>,
+        competition_json: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+        let r = competition(competition_json)?;
+        let release = continuation_release(role_release_json)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let (a, l, h) = (&artifact.0, &left.0, &right.0);
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_witnessed_successor_credit(a, [l, h], r, release, d)
+            })
+            .map_err(error)?;
+        let report = crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?;
+        Ok((report, u.artifact.map(PyBoundRoleArtifact)))
+    }
+
+    /// Propose two sequential, immutable steps. Only a completed doublet returns a final role.
+    fn propose_role_doublet(
+        &self,
+        py: Python<'_>,
+        other: PyRef<'_, PyPreparedBoundRoleContinuation>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        plan_json: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+        use st_nn::causal_lm::CausalLmRoleDoubletPlan as Plan;
+        let bytes = session_input::payload_with_limit(plan_json, Plan::MAX_JSON_BYTES)?;
+        let plan = Plan::from_json(bytes.as_bytes()).map_err(error)?;
+        let (b, a) = (&other.0, &artifact.0);
+        let u = py
+            .detach(|| self.0.propose_role_doublet(b, a, &plan))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(PyBoundRoleArtifact),
+        ))
+    }
+
+    #[pyo3(signature=(origin, trial, decision, *, role_release_json=None))]
+    fn compare_decision_rivals(
+        &self,
+        py: Python<'_>,
+        origin: PyRef<'_, PyBoundRoleArtifact>,
+        trial: PyRef<'_, PyBoundRoleArtifact>,
+        decision: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let i = dimension(decision)?;
+        let release = continuation_release(role_release_json)?;
+        let (a, b) = (&origin.0, &trial.0);
+        let report = py
+            .detach(|| self.0.compare_decision_rivals(a, b, i, release))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
     #[pyo3(signature=(artifact, decision, *, role_release_json=None))]
     fn decision_logits(
         &self,
@@ -438,10 +632,36 @@ impl PyPreparedBoundRoleContinuation {
         let step = py
             .detach(|| self.0.propose_source_plane_step(a, &ids, o, r, d))
             .map_err(error)?;
-        Ok((
-            crate::json::json_to_py(py, &serde_json::to_value(step.report).map_err(error)?)?,
-            step.artifact.map(PyBoundRoleArtifact),
-        ))
+        source_update(py, step)
+    }
+    #[pyo3(signature=(artifact, forms, *, max_distance, role_release_json=None))]
+    fn propose_source_plane_alternatives<'py>(
+        &self,
+        py: Python<'py>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        forms: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let ids = source_forms(forms)?;
+        let release = continuation_release(role_release_json)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let a = &artifact.0;
+        let steps = py
+            .detach(|| {
+                self.0
+                    .propose_source_plane_alternatives(a, &ids, release, d)
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        for step in steps {
+            out.set_item(
+                step.report.before.objective.as_str(),
+                source_update(py, step)?,
+            )?;
+        }
+        Ok(out)
     }
     #[pyo3(signature=(other,artifact,decision,*,mix,role_release_json=None))]
     fn score_centered_decision_pair(
@@ -1032,6 +1252,64 @@ impl PyBoundRoleArtifact {
         Ok((report, update.artifact.map(Self)))
     }
 
+    #[pyo3(signature=(continuations, ab_positive, *, mix, max_distance))]
+    fn propose_crossed_first_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        ab_positive: &Bound<'_, PyAny>,
+        mix: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(mix)?;
+        reject_bool(max_distance)?;
+        let (m, d) = (mix.extract()?, max_distance.extract()?);
+        let (handles, prompt) = crossed_cases(continuations, ab_positive)?;
+        let samples = handles.each_ref().map(|h| &h.get().0);
+        let u = py
+            .detach(|| self.0.propose_crossed_first_step(samples, &prompt, m, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+
+    #[pyo3(signature=(continuations, ab_positive, *, mix, outside_policy, outside_weight, max_distance))]
+    fn propose_crossed_first_outside_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        ab_positive: &Bound<'_, PyAny>,
+        mix: &Bound<'_, PyAny>,
+        outside_policy: &str,
+        outside_weight: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        for v in [mix, outside_weight, max_distance] {
+            reject_bool(v)?;
+        }
+        let (m, w, d) = (
+            mix.extract()?,
+            outside_weight.extract()?,
+            max_distance.extract()?,
+        );
+        let policy =
+            st_nn::causal_lm::OpenOutsidePressure::from_name(outside_policy).map_err(error)?;
+        let (handles, prompt) = crossed_cases(continuations, ab_positive)?;
+        let samples = handles.each_ref().map(|h| &h.get().0);
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_crossed_first_outside_step(samples, &prompt, m, policy, w, d)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+
     #[pyo3(signature=(continuations, plan_json, *, competition_json=None, objective_json=None))]
     fn propose_continuation_nll_step(
         &self,
@@ -1041,17 +1319,9 @@ impl PyBoundRoleArtifact {
         competition_json: Option<&Bound<'_, PyAny>>,
         objective_json: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Py<PyAny>, Option<Self>)> {
-        let bytes =
-            session_input::payload_with_limit(plan_json, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
-        let plan = CausalLmBoundRoleNllPlan::from_json(bytes.as_bytes()).map_err(error)?;
+        let plan = nll_plan(plan_json)?;
         let recipe = objective(competition_json, objective_json)?;
-        let n = continuations.len()?;
-        plan.admit_case_count(n).map_err(error)?;
-        let handles = (0..n)
-            .map(|i| -> PyResult<Py<PyPreparedBoundRoleContinuation>> {
-                Ok(continuations.get_item(i)?.extract()?)
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let handles = nll_cases(continuations, &plan)?;
         let samples: Vec<_> = handles.iter().map(|h| &h.get().0).collect();
         let update = py
             .detach(|| {
@@ -1059,9 +1329,29 @@ impl PyBoundRoleArtifact {
                     .propose_continuation_nll_with_objective(&samples, &plan, recipe)
             })
             .map_err(error)?;
-        let report =
-            crate::json::json_to_py(py, &serde_json::to_value(update.report).map_err(error)?)?;
-        Ok((report, update.artifact.map(Self)))
+        nll_update(py, update)
+    }
+
+    fn propose_continuation_nll_alternatives<'py>(
+        &self,
+        py: Python<'py>,
+        continuations: &Bound<'_, PyAny>,
+        plan_json: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let plan = nll_plan(plan_json)?;
+        let handles = nll_cases(continuations, &plan)?;
+        let samples: Vec<_> = handles.iter().map(|h| &h.get().0).collect();
+        let alternatives = py
+            .detach(|| {
+                self.0
+                    .propose_continuation_nll_alternatives(&samples, &plan)
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        for (name, u) in alternatives.into_named() {
+            out.set_item(name, nll_update(py, u)?)?;
+        }
+        Ok(out)
     }
 
     fn prepare_release_bank(
@@ -1225,6 +1515,21 @@ impl PyBoundRoleGenerator {
 
     fn step_token_id(&mut self, py: Python<'_>) -> PyResult<Option<usize>> {
         py.detach(|| self.0.step_token_id()).map_err(error)
+    }
+
+    /// Return (step, SpiralTorch Tensor[1, vocabulary]) from the same decision.
+    fn step_with_logits(
+        &mut self,
+        py: Python<'_>,
+    ) -> PyResult<Option<(Py<PyAny>, crate::tensor::PyTensor)>> {
+        py.detach(|| self.0.step_with_logits())
+            .map_err(error)?
+            .map(|(step, row)| {
+                let step =
+                    crate::json::json_to_py(py, &serde_json::to_value(step).map_err(error)?)?;
+                Ok((step, crate::tensor::PyTensor::from_tensor(row)))
+            })
+            .transpose()
     }
 
     fn advance_ids(&mut self, py: Python<'_>, count: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {

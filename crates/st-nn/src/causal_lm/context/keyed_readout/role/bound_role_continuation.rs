@@ -4,8 +4,17 @@ use super::release_learning::snapshot_bound;
 use super::*;
 use crate::causal_lm::sum::Sum;
 use crate::causal_lm::CausalLmBoundRoleObjective;
+#[path = "bound_continuation_lane.rs"]
+mod lane;
+use lane::ObjectiveLane;
+#[path = "bound_role_gradient_components.rs"]
+mod gradient_components;
+pub use gradient_components::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+};
 use st_tensor::classification::{
-    BoundPairComponent, BoundPairScore, RivalCrossEntropy, RivalRowScore,
+    BoundOutsideRival, BoundOutsideScore, BoundPairComponent, BoundPairLogpRow, BoundPairScore,
+    LogpRowSeed, RivalCrossEntropy, RivalRowScore,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -49,7 +58,7 @@ pub struct NativeCausalLmPreparedBoundRoleContinuation {
     preparation_id: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CausalLmBoundRoleContinuationFoil {
     pub token_id: usize,
     pub logit: f64,
@@ -57,7 +66,7 @@ pub struct CausalLmBoundRoleContinuationFoil {
     pub margin: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CausalLmBoundRoleContinuationStep {
     pub decision: usize,
     pub evaluated_tokens: usize,
@@ -74,6 +83,8 @@ pub struct CausalLmBoundRoleContinuationStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_pair: Option<BoundPairScore>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_rival: Option<BoundOutsideScore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub foil: Option<CausalLmBoundRoleContinuationFoil>,
 }
 
@@ -88,7 +99,13 @@ pub struct CausalLmBoundRoleContinuationReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub competition: Option<RivalCrossEntropy>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub competition_decision: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_pair: Option<BoundPairComponent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_pair_decision: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_rival: Option<BoundOutsideRival>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mean_objective_nll: Option<f64>,
     pub greedy_hits: usize,
@@ -200,32 +217,35 @@ impl RawScore {
     }
 }
 
-fn logp_role_pullback(
+pub(super) fn logp_role_pullback(
     view: &NativeCausalLmKeyedReadout,
     projection: &super::super::RoleProjection<'_>,
-    seed: &Tensor,
+    seed: &LogpRowSeed,
     gain: f32,
     site: CausalLmRoleSite,
 ) -> CausalLmResult<Vec<f64>> {
     let s = f64::from(view.role_route()?.scale);
-    if s == 0. || seed.data().iter().all(|&g| g == 0.) {
+    if s == 0. || seed.is_zero() {
         return Ok(vec![0.; view.width()]);
     }
-    match site {
-        CausalLmRoleSite::History => {
-            let mut g = view.role_lane_vjp(&projection.query, &projection.residual, gain, seed)?;
-            g.iter_mut().for_each(|v| *v *= s);
-            Ok(g)
-        }
-        CausalLmRoleSite::Residual | CausalLmRoleSite::Normalized => {
-            let g = if site == CausalLmRoleSite::Residual {
-                view.residual_pullback(&projection.residual, seed)?
-            } else {
-                view.head_pullback(seed)?
-            };
-            Ok(g.data().iter().map(|&v| s * f64::from(v)).collect())
-        }
+    if site == CausalLmRoleSite::History && gain == 0. {
+        return Ok(vec![0.0 * s; view.width()]);
     }
+    let head = match seed {
+        LogpRowSeed::Dense(g) => view.head_pullback(g)?,
+        LogpRowSeed::Indexed(entries) => view.model.vocabulary_head_pullback_indexed(entries)?,
+    };
+    let routed = |g: &Tensor| g.data().iter().map(|&v| s * f64::from(v)).collect();
+    if site == CausalLmRoleSite::Normalized {
+        return Ok(routed(&head));
+    }
+    let residual = view.norm_pullback(&projection.residual, &head)?;
+    if site == CausalLmRoleSite::Residual {
+        return Ok(routed(&residual));
+    }
+    let mut g = view.history_pullback(&projection.query, &residual, gain)?;
+    g.iter_mut().for_each(|v| *v *= s);
+    Ok(g)
 }
 
 pub(super) struct ContinuationPass {
@@ -250,6 +270,10 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
     }
     pub fn preparation_id(&self) -> &str {
         &self.preparation_id
+    }
+
+    pub fn first_prompt_token_count(&self) -> usize {
+        self.snapshots[0].token_count()
     }
 
     pub fn target_count(&self) -> usize {
@@ -311,28 +335,44 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         differentiate: bool,
         recipe: Option<CausalLmBoundRoleObjective>,
     ) -> CausalLmResult<ContinuationPass> {
-        if let Some(value) = recipe {
-            value.validate(artifact.payload.runtime.vocabulary)?;
+        let [pass] = self.score_passes(artifact, release, differentiate, [recipe])?;
+        Ok(pass)
+    }
+
+    pub(super) fn score_passes<const N: usize>(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        release: Option<CausalLmBoundRoleRelease>,
+        differentiate: bool,
+        recipes: [Option<CausalLmBoundRoleObjective>; N],
+    ) -> CausalLmResult<[ContinuationPass; N]> {
+        self.visit_score_passes(artifact, release, differentiate, recipes, |_, _, _, _| {})
+    }
+
+    fn visit_score_passes<const N: usize>(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        release: Option<CausalLmBoundRoleRelease>,
+        differentiate: bool,
+        recipes: [Option<CausalLmBoundRoleObjective>; N],
+        mut visit: impl FnMut(usize, usize, usize, f64),
+    ) -> CausalLmResult<[ContinuationPass; N]> {
+        for r in recipes.iter().flatten() {
+            r.validate(artifact.payload.runtime.vocabulary)?;
+            r.admit_target_count(self.target_count())?;
         }
-        let (competition, bound_pair) = match recipe {
-            Some(CausalLmBoundRoleObjective::Rival(r)) => (Some(r), None),
-            Some(CausalLmBoundRoleObjective::BoundPair { bound_pair }) => (None, Some(bound_pair)),
-            None => (None, None),
-        };
         if let Some(r) = release {
             r.validate(self.target_count())?;
         }
         let cue = artifact.generation_cue(&self.snapshots[0])?;
-        let mut direction =
-            differentiate.then(|| vec![Sum::default(); artifact.role_parameters().len()]);
-        let mut steps = Vec::with_capacity(self.target_count());
+        let width = differentiate.then(|| artifact.role_parameters().len());
+        let mut lanes = recipes.map(|r| ObjectiveLane::new(r, self.target_count(), width));
         let mut sum = Sum::default();
-        let mut objective = Sum::default();
         let (mut greedy_hits, mut foil_count, mut foil_wins) = (0, 0, 0);
         let mut scratch = BoundRoleProjectionScratch::default();
         for (i, (view, target)) in self.snapshots.iter().zip(&self.targets).enumerate() {
             let scale = release.map(|r| r.scale(i));
-            let readout = view.layout().0;
+            let role_scale = f64::from(scale.unwrap_or(1.));
             let (ctx, z) = cue.mixed.at_decision(i).project_at(
                 view,
                 &cue.shared,
@@ -342,61 +382,13 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 &mut scratch,
             )?;
             let logits = z.data();
-            let scored = raw_score(logits, target.token_id);
-            let role_scale = f64::from(scale.unwrap_or(1.));
-            let mut seed = if !differentiate || role_scale == 0. {
-                None
-            } else if bound_pair.is_some() {
-                Some(Tensor::zeros(1, logits.len())?)
-            } else {
-                Some(scored.logp_seed(logits, target.token_id)?)
-            };
-            let pair_score = bound_pair
-                .map(|component| {
-                    let row = component.logp_row(
-                        logits,
-                        target.token_id,
-                        view.bound_token_ids(),
-                        seed.as_mut().map(|g| g.data_mut()),
-                    )?;
-                    objective.add(component.nll(row));
-                    Ok::<_, st_tensor::TensorError>(row)
-                })
+            let raw = raw_score(logits, target.token_id);
+            let pair = recipes
+                .iter()
+                .flatten()
+                .any(|r| r.bound_pair_for(i + 1).is_some())
+                .then(|| BoundPairLogpRow::new(logits, target.token_id, view.bound_token_ids()))
                 .transpose()?;
-            let rival = competition
-                .map(|recipe| {
-                    let row = recipe.logp_row(
-                        logits,
-                        target.token_id,
-                        seed.as_mut().map(|g| g.data_mut()),
-                    )?;
-                    let nll = if recipe.mix == 0. || recipe.rivals == logits.len() - 1 {
-                        scored.nll
-                    } else {
-                        (1. - recipe.mix) * scored.nll + recipe.mix * row.rival_nll
-                    };
-                    objective.add(nll);
-                    Ok::<_, st_tensor::TensorError>(row)
-                })
-                .transpose()?;
-            if let (Some(gradient), Some(seed)) = (&mut direction, seed) {
-                let lane = logp_role_pullback(readout, &ctx, &seed, cue.gain, cue.site)?;
-                for (row, &f) in gradient
-                    .chunks_exact_mut(view.width())
-                    .zip(scratch.features_for(view))
-                {
-                    let scale = role_scale * f64::from(f);
-                    for (g, &v) in row.iter_mut().zip(&lane) {
-                        g.add(scale * v);
-                    }
-                }
-            }
-            let RawScore {
-                top: greedy_token_id,
-                rank: target_rank,
-                nll,
-                ..
-            } = scored;
             let target_logit = f64::from(logits[target.token_id]);
             let foil = target.foil_id.map(|token_id| {
                 let logit = f64::from(logits[token_id]);
@@ -409,58 +401,212 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                     margin,
                 }
             });
-            greedy_hits += usize::from(greedy_token_id == target.token_id);
-            sum.add(nll);
-            steps.push(CausalLmBoundRoleContinuationStep {
+            sum.add(raw.nll);
+            greedy_hits += usize::from(raw.top == target.token_id);
+            let common = CausalLmBoundRoleContinuationStep {
                 decision: i + 1,
                 evaluated_tokens: view.token_count(),
                 role_scale,
                 target_id: target.token_id,
                 target_logit,
-                target_rank,
-                greedy_token_id,
-                nll,
-                competition: rival,
-                bound_pair: pair_score,
+                greedy_token_id: raw.top,
+                target_rank: raw.rank,
+                nll: raw.nll,
+                competition: None,
+                bound_pair: None,
+                outside_rival: None,
                 foil,
-            });
+            };
+            for (lane_index, lane) in lanes.iter_mut().enumerate() {
+                let seed = lane.observe(&common, &raw, logits, pair.as_ref())?;
+                if let (Some(gradient), Some(seed)) = (&mut lane.direction, seed) {
+                    let dx = logp_role_pullback(view.layout().0, &ctx, &seed, cue.gain, cue.site)?;
+                    for (axis, (row, &f)) in gradient
+                        .chunks_exact_mut(view.width())
+                        .zip(scratch.features_for(view))
+                        .enumerate()
+                    {
+                        let scale = role_scale * f64::from(f);
+                        for (k, (g, &v)) in row.iter_mut().zip(&dx).enumerate() {
+                            let contribution = scale * v;
+                            g.add(contribution);
+                            visit(lane_index, i, axis * view.width() + k, contribution);
+                        }
+                    }
+                }
+            }
         }
-        let report = CausalLmBoundRoleContinuationReport {
-            schema: if bound_pair.is_some() {
-                "spiraltorch.bound_role_continuation_pair_score.v1"
-            } else if competition.is_some() {
-                "spiraltorch.bound_role_continuation_rival_score.v1"
-            } else {
-                "spiraltorch.bound_role_continuation_score.v1"
-            },
-            artifact_id: artifact.artifact_id().to_owned(),
-            preparation_id: self.preparation_id.clone(),
-            role_release: release,
-            steps,
-            mean_nll: sum.mean(self.target_count() as u64),
-            competition,
-            bound_pair,
-            mean_objective_nll: recipe.map(|_| objective.mean(self.target_count() as u64)),
-            greedy_hits,
-            foil_count,
-            foil_wins,
-        };
-        let mean_logp_gradient = direction.map(|values| {
-            values
-                .into_iter()
-                .map(|g| g.mean(self.target_count() as u64))
-                .collect()
-        });
-        Ok(ContinuationPass {
-            report,
-            mean_logp_gradient,
-        })
+        let n = self.target_count() as u64;
+        let mean_nll = sum.mean(n);
+        Ok(lanes.map(|lane| {
+            let (schema, competition, competition_decision, bound_pair) = match lane.recipe {
+                Some(CausalLmBoundRoleObjective::BoundPair { bound_pair }) => (
+                    "spiraltorch.bound_role_continuation_pair_score.v1",
+                    None,
+                    None,
+                    Some(bound_pair),
+                ),
+                Some(CausalLmBoundRoleObjective::BoundPairAt { bound_pair, .. }) => (
+                    "spiraltorch.bound_role_continuation_decision_pair_score.v1",
+                    None,
+                    None,
+                    Some(bound_pair),
+                ),
+                Some(CausalLmBoundRoleObjective::OutsideRivalAt { .. }) => (
+                    "spiraltorch.bound_role_continuation_outside_rival_score.v1",
+                    None,
+                    None,
+                    Some(BoundPairComponent::Conditional),
+                ),
+                Some(CausalLmBoundRoleObjective::Rival(r)) => (
+                    "spiraltorch.bound_role_continuation_rival_score.v1",
+                    Some(r),
+                    None,
+                    None,
+                ),
+                Some(CausalLmBoundRoleObjective::RivalAt {
+                    at_decision,
+                    competition,
+                }) => (
+                    "spiraltorch.bound_role_continuation_decision_rival_score.v1",
+                    Some(competition),
+                    Some(at_decision),
+                    None,
+                ),
+                None => (
+                    "spiraltorch.bound_role_continuation_score.v1",
+                    None,
+                    None,
+                    None,
+                ),
+            };
+            ContinuationPass {
+                report: CausalLmBoundRoleContinuationReport {
+                    schema,
+                    preparation_id: self.preparation_id.clone(),
+                    artifact_id: artifact.artifact_id().to_owned(),
+                    role_release: release,
+                    mean_nll,
+                    competition,
+                    competition_decision,
+                    bound_pair,
+                    bound_pair_decision: match lane.recipe {
+                        Some(
+                            CausalLmBoundRoleObjective::BoundPairAt { at_decision, .. }
+                            | CausalLmBoundRoleObjective::OutsideRivalAt { at_decision, .. },
+                        ) => Some(at_decision),
+                        _ => None,
+                    },
+                    outside_rival: match lane.recipe {
+                        Some(CausalLmBoundRoleObjective::OutsideRivalAt {
+                            outside_rival, ..
+                        }) => Some(outside_rival),
+                        _ => None,
+                    },
+                    mean_objective_nll: lane.recipe.map(|_| lane.loss.mean(n)),
+                    greedy_hits,
+                    foil_count,
+                    foil_wins,
+                    steps: lane.steps,
+                },
+                mean_logp_gradient: lane
+                    .direction
+                    .map(|g| g.into_iter().map(|v| v.mean(n)).collect()),
+            }
+        }))
     }
 }
 
 #[cfg(test)]
+#[path = "decision_rival_tests.rs"]
+mod decision_rival_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{raw_score, RawScore};
+
+    #[test]
+    fn compact_role_gradient_matches_original_dense_chain_for_every_site() {
+        use super::*;
+        use crate::causal_lm::{
+            CausalLmForwardStorage, CausalLmReadoutAccumulator, CausalLmTokenCueRoute,
+        };
+        let path = "transformer.h.1.mlp";
+        let bits = |g: Vec<f64>| g.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+        for precision in [
+            CausalLmReadoutAccumulator::F32,
+            CausalLmReadoutAccumulator::F32WideBackward,
+            CausalLmReadoutAccumulator::F64,
+        ] {
+            let model = crate::causal_lm::tests::load()
+                .with_readout_accumulator(precision)
+                .with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked)
+                .with_keyed_damped_prefix_transport_json(
+                    path,
+                    br#"{"rotation":"quarter_turn","retention":0.75}"#,
+                )
+                .unwrap();
+            for first in [2, 5] {
+                let view = model
+                    .prepare_token_routed_readout(
+                        path,
+                        &[first, 1, 7, 0, 3],
+                        1024,
+                        CausalLmTokenCueRoute {
+                            position: 0,
+                            positive_id: 2,
+                            negative_id: 5,
+                        },
+                    )
+                    .unwrap();
+                let route = f64::from(view.role_route().unwrap().scale);
+                for site in [
+                    CausalLmRoleSite::History,
+                    CausalLmRoleSite::Residual,
+                    CausalLmRoleSite::Normalized,
+                ] {
+                    for gain in [0., 2.] {
+                        let (ctx, z) = view
+                            .role_project_at(&[0.125; 4], &[-0.25; 4], gain, site)
+                            .unwrap();
+                        for (target, ids, c) in [
+                            (7, [7, 3], BoundPairComponent::Conditional),
+                            (3, [3, 7], BoundPairComponent::Conditional),
+                            (7, [7, 7], BoundPairComponent::Conditional),
+                            (1, [7, 3], BoundPairComponent::Conditional),
+                            (7, [7, 3], BoundPairComponent::Membership),
+                        ] {
+                            let mut dense = Tensor::zeros(1, z.data().len()).unwrap();
+                            c.logp_row(z.data(), target, ids, Some(dense.data_mut()))
+                                .unwrap();
+                            let (_, seed) = c.logp_row_gradient(z.data(), target, ids).unwrap();
+                            let expected = if route == 0. || dense.data().iter().all(|x| *x == 0.) {
+                                vec![0.; view.width()]
+                            } else if site == CausalLmRoleSite::History {
+                                let mut g = view
+                                    .role_lane_vjp(&ctx.query, &ctx.residual, gain, &dense)
+                                    .unwrap();
+                                g.iter_mut().for_each(|x| *x *= route);
+                                g
+                            } else {
+                                let g = if site == CausalLmRoleSite::Residual {
+                                    view.residual_pullback(&ctx.residual, &dense)
+                                } else {
+                                    view.head_pullback(&dense)
+                                }
+                                .unwrap();
+                                g.data().iter().map(|&x| route * f64::from(x)).collect()
+                            };
+                            assert_eq!(
+                                bits(logp_role_pullback(&view, &ctx, &seed, gain, site).unwrap()),
+                                bits(expected)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn raw_rank_breaks_ties_by_id_and_keeps_small_nll() {
