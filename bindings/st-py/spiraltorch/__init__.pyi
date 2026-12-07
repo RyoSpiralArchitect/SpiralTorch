@@ -64,6 +64,89 @@ class _TokenCueRoute(TypedDict):
     positive_id: int
     negative_id: int
 
+class _PlaneScopeFields(TypedDict, total=False):
+    cue_anchor_matched: bool
+    post_cue_tail_repeated: bool
+    tail_scope_applied: bool
+
+class _PlaneLane(_PlaneScopeFields):
+    preparation_id: str
+    artifact_id: str
+    source_ids: list[int]
+    route_scale: float
+    form_ids: list[int]
+    target: int
+    greedy: int
+    rank: int
+    policy: str
+    objective: str
+    gains: list[float]
+    membership_nll: float
+    conditional_nll: float
+    full_nll: float
+    objective_nll: float
+
+class _SourceRadiusFitReport(TypedDict):
+    schema: Literal["spiraltorch.first_source_radius_fit.v1"]
+    parent_id: str
+    deployed_id: str
+    preparation_ids: list[str]
+    max_scale: float
+    l2: float
+    proposed_scale: float
+    deployed_scale: float
+    derivative_at_one: float
+    derivative_at_proposal: float
+    before_nll: float
+    trial_nll: float
+    trial_penalty: float
+    status: Literal["accepted","no_active_gradient","rounded_to_origin","would_regress","no_measured_gain"]
+
+class _SourceRadiusMember(TypedDict):
+    parent_id: str
+    trial_id: str
+    deployed_id: str
+    preparation_ids: list[str]
+    before_nll: float
+    trial_nll: float
+    derivative_at_one: float
+    derivative_at_proposal: float
+
+class _SourceRadiusCohortReport(TypedDict):
+    schema: Literal["spiraltorch.source_radius_cohort.v1"]
+    max_scale: float
+    l2: float
+    proposed_scale: float
+    deployed_scale: float
+    before_nll: float
+    trial_nll: float
+    mean_nll_gain: float
+    trial_penalty: float
+    derivative_at_one: float
+    derivative_at_proposal: float
+    status: Literal["accepted","no_active_gradient","rounded_to_origin","would_regress","no_measured_gain"]
+    members: list[_SourceRadiusMember]
+
+class _CrossedPlaneScore(TypedDict):
+    artifact_id: str
+    gains: list[float]
+    full_nll: float
+    membership_nll: float
+    conditional_nll: float
+    lanes: list[_PlaneLane]
+
+class _CrossedPlaneReport(TypedDict):
+    schema: Literal["spiraltorch.crossed_source_plane_step.v1"]
+    fit: Literal["full","factorized"]
+    max_distance: float
+    trial_distance: float
+    lane_shift_distances: list[float]
+    credit: list[list[float]]
+    direction: list[float]
+    status: Literal["accepted","no_active_gradient","rounded_to_origin","would_regress","no_measured_gain"]
+    before: _CrossedPlaneScore
+    trial: _CrossedPlaneScore | None
+
 class _OpenOutsideRow(TypedDict):
     loss: float
     eligible: int
@@ -920,12 +1003,87 @@ class NativeCausalLmBoundRolePrefix:
     def features(self) -> list[float]: ...
     @property
     def cache_values(self) -> int: ...
+    def bind_suffix_from_prefix_keys(self, suffix_ids: Sequence[int], *, position: int) -> NativeCausalLmBoundRoleReadout: ...
     def bind_suffix(
         self, suffix_ids: Sequence[int], *,
         position: int, positive_id: int, negative_id: int,
     ) -> NativeCausalLmBoundRoleReadout: ...
+    def probe_suffix_positions(
+        self, suffix_ids: Sequence[int], position_ids: Sequence[int], *,
+        position: int, positive_id: int, negative_id: int,
+    ) -> NativeCausalLmPositionedRoleProbe: ...
+    def prepare_suffix_position_pair(
+        self, suffix_ids: Sequence[int], left_positions: Sequence[int], right_positions: Sequence[int],
+        target_id: int, *, position: int, positive_id: int, negative_id: int,
+    ) -> NativeCausalLmSuffixPositionPair: ...
+    def prepare_observed_suffix_key_swap_pair(
+        self, suffix_ids: Sequence[int], value_slots: Sequence[int], targets: Sequence[int], *,
+        position: int, positive_id: int, negative_id: int,
+    ) -> NativeCausalLmSuffixKeySwapPair: ...
+    def prepare_suffix_key_swap_pair(
+        self, suffix_ids: Sequence[int], key_offsets: Sequence[int], value_slots: Sequence[int],
+        targets: Sequence[int], *, position: int, positive_id: int, negative_id: int,
+    ) -> NativeCausalLmSuffixKeySwapPair: ...
+
+class NativeCausalLmSuffixCeTrack:
+    @property
+    def attempts(self) -> int: ...
+    @property
+    def committed_steps(self) -> int: ...
+    @property
+    def finished(self) -> bool: ...
+    @property
+    def checkpoint_id(self) -> str: ...
+    def student_artifact(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def reference_artifact(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def advance(self) -> dict[str, Any]: ...
+    def replay_to_checkpoint(self, attempts: int, expected_id: str) -> None: ...
+
+class NativeCausalLmSuffixKeySwapPair:
+    @property
+    def preparation_ids(self) -> tuple[str, str]: ...
+    def role_logits(self, artifact: NativeCausalLmBoundRoleArtifact) -> tuple[list[float], list[float]]: ...
+
+class _SuffixViewCredit(TypedDict):
+    active: bool
+    nll: float
+    logp_gradient: list[float]
+    modulation_logp_gradient: list[float] | None
+
+class _SuffixPositionCredit(TypedDict):
+    schema: Literal["spiraltorch.suffix_position_credit.v1"]
+    parent_id: str
+    prompt_id: str
+    target_id: int
+    modulation_signal: Literal["cue", "bound_order"] | None
+    preparation_ids: list[str]
+    views: list[_SuffixViewCredit]
+
+class NativeCausalLmSuffixPositionPair:
+    @property
+    def prompt_id(self) -> str: ...
+    def role_logits(self, artifact: NativeCausalLmBoundRoleArtifact) -> tuple[list[float], list[float]]: ...
+    def observe_credit(self, artifact: NativeCausalLmBoundRoleArtifact) -> _SuffixPositionCredit: ...
+
+class NativeCausalLmPositionedRoleProbe:
+    @property
+    def token_count(self) -> int: ...
+    @property
+    def cache_values(self) -> int: ...
+    def role_logits(self, artifact: NativeCausalLmBoundRoleArtifact) -> list[float]: ...
+
+class _LocatedSuffixKeys(TypedDict):
+    status: Literal["unique"]
+    inspected: int
+    offsets: list[int]
+    ids: list[int]
+
+class _UnresolvedSuffixKeys(TypedDict):
+    status: Literal["missing", "ambiguous", "identical_bound_ids"]
+    inspected: int
 
 class NativeCausalLmBoundRoleReadout:
+    def observed_suffix_bound_keys(self) -> _LocatedSuffixKeys | _UnresolvedSuffixKeys: ...
     def observe_companions(self, prompt_ids: Sequence[int], positions: Sequence[int], *, key_decision: int, apply_decision: int) -> NativeCausalLmBoundRoleReadout: ...
     def prepare_continuation(self, plan_json: str | bytes) -> NativeCausalLmPreparedBoundRoleContinuation: ...
     @property
@@ -1245,6 +1403,51 @@ class NativeCausalLmPreparedBoundRoleMatch:
     def propose(self, artifact: NativeCausalLmBoundRoleArtifact, *, mix: float, max_distance: float) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
 
 class NativeCausalLmBoundRoleArtifact:
+    @property
+    def source_plane_gains(self) -> tuple[float, float] | None: ...
+    @property
+    def source_plane_scope(self) -> Literal["continuous", "cue_anchors", "cue_anchors_repeat_tail", "cue_anchors_distinct_tail"] | None: ...
+    def with_source_plane_scale(self, factor: float) -> NativeCausalLmBoundRoleArtifact: ...
+    @staticmethod
+    def fit_source_radius_cohort(
+        groups: Sequence[tuple[NativeCausalLmBoundRoleArtifact, Sequence[NativeCausalLmPreparedBoundRoleContinuation]]], *,
+        max_scale: float, l2: float,
+    ) -> tuple[_SourceRadiusCohortReport, list[NativeCausalLmBoundRoleArtifact] | None]: ...
+    def with_suffix_occurrence_contrast(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_suffix_occurrence_order_control(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_observed_suffix_key_value_readout(self, value_slots: Sequence[int], *, assignment: Literal["aligned", "bound_order_control"] = "aligned", initialization: Literal["keep", "shared_only", "signal_only", "zero"] = "keep") -> NativeCausalLmBoundRoleArtifact: ...
+    def with_observed_suffix_key_source(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_suffix_value_spans(self, start_id: int, delimiter_id: int, max_tokens: int, *, follow: bool = True) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_suffix_value_spans(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_span_prefix_keys(self, enabled: bool = True) -> NativeCausalLmBoundRoleArtifact: ...
+    def propose_span_trajectory_step(self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], *, max_distance: float,
+        fit: Literal["full_answer", "first_token"] = "full_answer") -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def with_suffix_key_value_readout(self, key_offsets: Sequence[int], value_slots: Sequence[int], *, assignment: Literal["aligned", "bound_order_control"] = "aligned", initialization: Literal["keep", "shared_only", "signal_only", "zero"] = "keep") -> NativeCausalLmBoundRoleArtifact: ...
+    def without_suffix_key_value_readout(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_suffix_occurrence_contrast(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_suffix_modulation(self, signal: Literal["cue", "bound_order"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_suffix_modulation(self) -> NativeCausalLmBoundRoleArtifact: ...
+    @property
+    def suffix_modulation_weights(self) -> list[float] | None: ...
+    def with_suffix_readout(self, mode: Literal["position", "id_rank"], scope: Literal["continuous", "cue_anchors", "cue_anchors_repeat_tail", "cue_anchors_distinct_tail"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_suffix_readout(self) -> NativeCausalLmBoundRoleArtifact: ...
+    @property
+    def suffix_readout_weights(self) -> list[float] | None: ...
+    def propose_suffix_readout_step(self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], *, max_distance: float, competition_json: str | bytes | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_suffix_pair_ce_step(self, pairs: Sequence[NativeCausalLmSuffixKeySwapPair], *, max_distance: float) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_suffix_address_step(self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], *, max_distance: float, fit: str) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_suffix_position_pair_step(self, pairs: Sequence[NativeCausalLmSuffixPositionPair], *, max_distance: float) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_suffix_key_swap_step(self, pairs: Sequence[NativeCausalLmSuffixKeySwapPair], *, max_distance: float, strength: float, right_order: Sequence[int] | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def suffix_pairing_preflight(self, pairs: Sequence[NativeCausalLmSuffixKeySwapPair], *, right_order: Sequence[int] | None = None) -> dict[str, Any]: ...
+    def propose_suffix_pair_margin_step(self, pairs: Sequence[NativeCausalLmSuffixKeySwapPair], *, max_distance: float, strength: float, reduction: Literal["mean", "worst", "worst_excess", "fixed_left", "fixed_right"], right_order: Sequence[int] | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_suffix_mass_guard_step(self, pairs: Sequence[NativeCausalLmSuffixKeySwapPair], *, max_distance: float, strength: float, right_order: Sequence[int] | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_suffix_mass_search_step(self, pairs: Sequence[NativeCausalLmSuffixKeySwapPair], *, max_distance: float, strength: float, search: Literal["fixed", "bracket", "grid"], right_order: Sequence[int] | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def begin_suffix_ce_track(self, pairs: Sequence[NativeCausalLmSuffixKeySwapPair], *, max_distance: float, strength: float, gate: Literal["observe", "mass", "mass_and_ce"], max_steps: int, right_order: Sequence[int] | None = None) -> NativeCausalLmSuffixCeTrack: ...
+    def fit_source_plane_radius(
+        self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], *, max_scale: float, l2: float,
+    ) -> tuple[_SourceRadiusFitReport, NativeCausalLmBoundRoleArtifact | None]: ...
+    def with_source_plane_scope(self, scope: Literal["continuous", "cue_anchors", "cue_anchors_repeat_tail", "cue_anchors_distinct_tail"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_source_plane_turn(self, turns: float) -> NativeCausalLmBoundRoleArtifact: ...
     def with_source_plane(self) -> NativeCausalLmBoundRoleArtifact: ...
     def with_source_plane_policy(self, policy: Literal["joint", "common", "routed", "muted", "reversed"]) -> NativeCausalLmBoundRoleArtifact: ...
     def without_source_plane(self) -> NativeCausalLmBoundRoleArtifact: ...
@@ -1298,6 +1501,10 @@ class NativeCausalLmBoundRoleArtifact:
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], ab_positive: Sequence[int],
         *, mix: float, max_distance: float,
     ) -> tuple[_CrossedFirstReport, NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_crossed_source_plane_step(
+        self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], ab_positive: Sequence[int],
+        *, fit: Literal["full","factorized"], max_distance: float,
+    ) -> tuple[_CrossedPlaneReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def propose_continuation_nll_step(
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes,
         *, competition_json: str | bytes | None = None, objective_json: str | bytes | None = None,
