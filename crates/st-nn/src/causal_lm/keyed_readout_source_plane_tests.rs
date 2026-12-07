@@ -31,6 +31,52 @@ fn gain(
     NativeCausalLmBoundRoleArtifact::from_json(s.as_bytes(), &id)
 }
 #[test]
+fn teacher_ids_distinguish_untied_heads_even_when_the_prompt_features_match() {
+    let mut cfg = config();
+    cfg["tie_word_embeddings"] = false.into();
+    let prepare = |scale: f32| {
+        let mut weights = parameters();
+        let mut head = vec![0.; 44];
+        head[7 * 4] = scale;
+        weights.insert("lm_head.weight".into(), (vec![11, 4], head));
+        let model = NativeCausalLm::from_gpt2_json(
+            &serde_json::to_vec(&cfg).unwrap(),
+            &archive(&weights),
+            Default::default(),
+        )
+        .unwrap();
+        let view = attach(model, SITE)
+            .prepare_bound_role_readout(
+                SITE,
+                &[2, 1, 7, 0, 3],
+                CAP,
+                CausalLmTokenCueRoute {
+                    position: 0,
+                    positive_id: 2,
+                    negative_id: 5,
+                },
+                CausalLmRoleBinding {
+                    positions: [2, 4],
+                    axes: vec![0, 1, 2, 3],
+                },
+            )
+            .unwrap();
+        let prepared = sample(&view, 7);
+        let logit = prepared.score(&original(&view), None).unwrap().steps[0].target_logit;
+        (view.features().to_vec(), logit, prepared)
+    };
+    let (features, logit, first) = prepare(0.);
+    let (other_features, other_logit, second) = prepare(1.);
+    let (_, _, restored) = prepare(1.);
+    assert_eq!(features, other_features);
+    assert_ne!(logit, other_logit);
+    assert_ne!(first.training_example_id(), second.training_example_id());
+    assert_ne!(first.preparation_id(), second.preparation_id());
+    assert_eq!(second.training_example_id(), restored.training_example_id());
+    assert_eq!(second.preparation_id(), restored.preparation_id());
+}
+
+#[test]
 fn preparations_distinguish_binding_slots_but_teacher_identity_ignores_foils() {
     let m = attach(load(), SITE)
         .with_readout_accumulator(CausalLmReadoutAccumulator::F64)

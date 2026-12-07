@@ -119,9 +119,12 @@ impl NativeCausalLmBoundRoleReadout {
             .checked_mul(steps)
             .filter(|&n| n <= CausalLmBoundRoleReleasePlan::MAX_SNAPSHOT_VALUES)
             .ok_or("bound role continuation exceeds retained prefix budget")?;
-        let binding = self.layout().1;
+        let (readout, binding) = self.layout();
+        let runtime = serde_json::to_vec(&Runtime::of(readout)?)?;
         let mut teacher = Sha256::new();
-        teacher.update(b"spiraltorch.bound_role.training_example.v1\0");
+        teacher.update(b"spiraltorch.bound_role.training_example.v2\0");
+        teacher.update((runtime.len() as u64).to_le_bytes());
+        teacher.update(runtime);
         teacher.update(readout_id(self)?.as_bytes());
         for position in binding.positions {
             teacher.update((position as u64).to_le_bytes());
@@ -136,7 +139,7 @@ impl NativeCausalLmBoundRoleReadout {
         }
         let training_example_id = format!("sha256:{:x}", teacher.finalize());
         let mut hash = Sha256::new();
-        hash.update(b"spiraltorch.bound_role.continuation.v2\0");
+        hash.update(b"spiraltorch.bound_role.continuation.v3\0");
         hash.update(training_example_id.as_bytes());
         for t in &plan.targets {
             hash.update([u8::from(t.foil_id.is_some())]);
