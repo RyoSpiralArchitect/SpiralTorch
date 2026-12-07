@@ -50,6 +50,12 @@ pub use role::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
     CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
 };
+pub use role::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
+};
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};
 

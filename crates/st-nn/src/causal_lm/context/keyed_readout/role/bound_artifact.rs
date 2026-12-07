@@ -66,6 +66,18 @@ pub use content_precision::{
     CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
 };
 pub use gradient_trials::CausalLmBoundRoleGradientTrials;
+#[path = "bound_successor_credit.rs"]
+mod successor_credit;
+#[path = "bound_witness_credit.rs"]
+mod witness_credit;
+pub use successor_credit::{
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate,
+};
+pub use witness_credit::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmWitnessCreditReport, CausalLmWitnessCreditUpdate,
+};
 #[path = "bound_role_continuation_nll.rs"]
 mod continuation_nll;
 pub use continuation_nll::{

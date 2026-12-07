@@ -1017,7 +1017,54 @@ class _BoundGradientTrials(TypedDict):
     direction_only: NativeCausalLmBoundRoleArtifact
     both: NativeCausalLmBoundRoleArtifact
 
+class _SuccessorCreditScore(TypedDict):
+    artifact_id: str
+    distance: float
+    first_nll: float
+    second_nll: float
+    mean_nll: float
+    second_objective_nll: float
+    mixed_objective_nll: float
+
+class _SuccessorCreditReport(TypedDict):
+    schema: Literal["spiraltorch.successor_credit_step.v1"]
+    preparation_id: str
+    competition: dict[str, float | int]
+    role_release: dict[str, float | int] | None
+    max_distance: float
+    policy: Literal["baseline_protected", "origin_guarded"]
+    before: _SuccessorCreditScore
+    baseline: _SuccessorCreditScore | None
+    norm_trial: _SuccessorCreditScore | None
+    baseline_eligible: bool
+    norm_eligible: bool
+    baseline_protected: bool
+    choice: Literal["hold", "baseline", "norm_only"]
+
+class _CreditWitnessScore(TypedDict):
+    artifact_id: str
+    first_nll: float
+    second_nll: float
+    mean_nll: float
+
+class _CreditWitnessComparison(TypedDict):
+    baseline: _CreditWitnessScore
+    alternative: _CreditWitnessScore
+    passed: bool
+
+class _CreditWitness(TypedDict):
+    preparation_id: str
+    comparison: _CreditWitnessComparison | None
+
+class _WitnessCreditReport(TypedDict):
+    schema: Literal["spiraltorch.witnessed_successor_credit.v1"]
+    source: _SuccessorCreditReport
+    witnesses: list[_CreditWitness]
+    choice: Literal["hold", "baseline", "norm_only"]
+
 class NativeCausalLmPreparedBoundRoleContinuation:
+    def propose_witnessed_successor_credit(self, artifact: NativeCausalLmBoundRoleArtifact, left: NativeCausalLmPreparedBoundRoleContinuation, right: NativeCausalLmPreparedBoundRoleContinuation, competition_json: str | bytes, *, max_distance: float, role_release_json: str | bytes | None = None) -> tuple[_WitnessCreditReport, NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_successor_credit(self, artifact: NativeCausalLmBoundRoleArtifact, competition_json: str | bytes, *, max_distance: float, policy: Literal["baseline_protected", "origin_guarded"] = "baseline_protected", role_release_json: str | bytes | None = None) -> tuple[_SuccessorCreditReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def decision_gradient_trials(self, artifact: NativeCausalLmBoundRoleArtifact, decision: int, competition_json: str | bytes, *, max_distance: float, role_release_json: str | bytes | None = None) -> _BoundGradientTrials | None: ...
     def decision_gradient_components(self, artifact: NativeCausalLmBoundRoleArtifact, competition_json: str | bytes, *, role_release_json: str | bytes | None = None) -> _BoundGradientComponents: ...
     def compare_decision_rivals(self, origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact, decision: int, *, role_release_json: str | bytes | None = None) -> _BoundDecisionRivalTransition: ...

@@ -5,6 +5,16 @@ import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';
+export function successorCredit(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string {
+    const step = c.proposeSuccessorCredit(a, '{"rivals":1,"mix":0.5}', 1/64);
+    try {const role=step.takeArtifact(); try{return step.reportJson();} finally {role?.free();}}
+    finally {step.free();}
+}
+export function witnessed(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact, l: NativeCausalLmPreparedBoundRoleContinuation, r: NativeCausalLmPreparedBoundRoleContinuation): string {
+    const step=c.proposeWitnessedSuccessorCredit(a,l,r,'{"rivals":1,"mix":0.5}',1/64);
+    try {const role=step.takeArtifact();try{return step.reportJson();}finally{role?.free();}}
+    finally {step.free();}
+}
 export function finiteTrialIds(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string[] {
     const trials = c.decisionGradientTrials(a, 1, '{"rivals":1,"mix":0.5}', 1/64);
     if (!trials) return [];

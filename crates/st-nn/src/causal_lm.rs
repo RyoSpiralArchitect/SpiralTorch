@@ -121,6 +121,12 @@ pub use context::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
     CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
 };
+pub use context::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
+};
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{
     CausalLmAnswerComparison, CausalLmAnswerContrast, CausalLmAnswerScore, CausalLmEvaluation,

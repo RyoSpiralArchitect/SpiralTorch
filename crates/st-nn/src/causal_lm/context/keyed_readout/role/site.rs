@@ -85,6 +85,12 @@ pub use bound_artifact::{
     CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
     CausalLmSourcePlaneUpdate,
 };
+pub use bound_artifact::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
+};
 pub use bound_generation::{
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
     CausalLmPreparedBoundRoleGenerationInterval, CausalLmPreparedBoundRoleRestore,

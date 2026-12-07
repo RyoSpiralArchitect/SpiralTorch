@@ -430,6 +430,59 @@ impl PyPreparedBoundRoleContinuation {
         Ok(Some(out))
     }
 
+    /// Train on a two-token continuation, protecting the ordinary update by default.
+    #[pyo3(signature=(artifact, competition_json, *, max_distance, policy="baseline_protected", role_release_json=None))]
+    fn propose_successor_credit(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        competition_json: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        policy: &str,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+        let r = competition(competition_json)?;
+        let policy =
+            st_nn::causal_lm::CausalLmSuccessorCreditPolicy::from_name(policy).map_err(error)?;
+        let release = continuation_release(role_release_json)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let a = &artifact.0;
+        let step = py
+            .detach(|| self.0.propose_successor_credit(a, r, policy, release, d))
+            .map_err(error)?;
+        let report =
+            crate::json::json_to_py(py, &serde_json::to_value(step.report).map_err(error)?)?;
+        Ok((report, step.artifact.map(PyBoundRoleArtifact)))
+    }
+
+    /// Both witnesses can veto a source-protected step; neither supplies a gradient.
+    #[pyo3(signature=(artifact, left, right, competition_json, *, max_distance, role_release_json=None))]
+    fn propose_witnessed_successor_credit(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        left: PyRef<'_, PyPreparedBoundRoleContinuation>,
+        right: PyRef<'_, PyPreparedBoundRoleContinuation>,
+        competition_json: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+        let r = competition(competition_json)?;
+        let release = continuation_release(role_release_json)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let (a, l, h) = (&artifact.0, &left.0, &right.0);
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_witnessed_successor_credit(a, [l, h], r, release, d)
+            })
+            .map_err(error)?;
+        let report = crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?;
+        Ok((report, u.artifact.map(PyBoundRoleArtifact)))
+    }
+
     #[pyo3(signature=(origin, trial, decision, *, role_release_json=None))]
     fn compare_decision_rivals(
         &self,

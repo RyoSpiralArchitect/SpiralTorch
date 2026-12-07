@@ -180,6 +180,8 @@ declare module "spiraltorch-wasm" {
     }
     export class NativeCausalLmPreparedBoundRoleContinuation {
         decisionGradientComponentsJson(artifact: NativeCausalLmBoundRoleArtifact, competitionJson: string, releaseJson?: string | null): string;
+        proposeSuccessorCredit(artifact: NativeCausalLmBoundRoleArtifact, competitionJson: string, maxDistance: number, policy?: 'baseline_protected' | 'origin_guarded' | null, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeWitnessedSuccessorCredit(artifact: NativeCausalLmBoundRoleArtifact, left: NativeCausalLmPreparedBoundRoleContinuation, right: NativeCausalLmPreparedBoundRoleContinuation, competitionJson: string, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         decisionGradientTrials(artifact: NativeCausalLmBoundRoleArtifact, decision: number, competitionJson: string, maxDistance: number, releaseJson?: string | null): Record<'baseline' | 'norm_only' | 'direction_only' | 'both', NativeCausalLmBoundRoleArtifact> | undefined;
         compareDecisionRivalsJson(origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): string;
         scoreSourcePlaneJson(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', releaseJson?: string | null): string;

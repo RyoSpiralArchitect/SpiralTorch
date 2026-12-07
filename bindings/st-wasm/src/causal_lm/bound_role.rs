@@ -235,6 +235,61 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         Ok(out.into())
     }
 
+    #[wasm_bindgen(js_name=proposeSuccessorCredit)]
+    pub fn propose_successor_credit(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        competition_json: JsString,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+        policy: Option<String>,
+        role_release_json: Option<JsString>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("role distance must be a number"))?;
+        let policy = st_nn::causal_lm::CausalLmSuccessorCreditPolicy::from_name(
+            policy.as_deref().unwrap_or("baseline_protected"),
+        )
+        .map_err(js_error)?;
+        let u = self
+            .0
+            .propose_successor_credit(
+                &artifact.0,
+                competition(&competition_json)?,
+                policy,
+                continuation_release(role_release_json)?,
+                d,
+            )
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+
+    #[wasm_bindgen(js_name=proposeWitnessedSuccessorCredit)]
+    pub fn propose_witnessed_successor_credit(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        left: &NativeCausalLmPreparedBoundRoleContinuation,
+        right: &NativeCausalLmPreparedBoundRoleContinuation,
+        competition_json: JsString,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("role distance must be a number"))?;
+        let u = self
+            .0
+            .propose_witnessed_successor_credit(
+                &artifact.0,
+                [&left.0, &right.0],
+                competition(&competition_json)?,
+                continuation_release(role_release_json)?,
+                d,
+            )
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+
     #[wasm_bindgen(js_name=compareDecisionRivalsJson)]
     pub fn compare_decision_rivals_json(
         &self,

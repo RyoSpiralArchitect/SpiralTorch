@@ -28,12 +28,30 @@ impl CausalLmBoundRoleGradientTrials {
 }
 
 // Source and donor lengths can be equal at mix=0; in that case preserve all bits.
-fn transfer_length(x: f64, src: f64, donor: f64) -> f64 {
+pub(super) fn transfer_length(x: f64, src: f64, donor: f64) -> f64 {
     if src == donor {
         x
     } else {
         (x / src) * donor
     }
+}
+
+pub(super) fn trial_from_mean(
+    artifact: &NativeCausalLmBoundRoleArtifact,
+    mean: Vec<f64>,
+    max_distance: f64,
+) -> CausalLmResult<Option<NativeCausalLmBoundRoleArtifact>> {
+    let Ok(ray) = search(vec![mean], MAX_SEARCH_STEPS)?.ray else {
+        return Ok(None);
+    };
+    let values = rounded_step(
+        artifact.role_parameters(),
+        &ray.vector,
+        ray.length,
+        max_distance,
+        max_distance,
+    );
+    artifact.replace_role(&values).map(Some)
 }
 
 impl NativeCausalLmPreparedBoundRoleContinuation {
@@ -86,17 +104,7 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         }
         let build = |sum: Vec<Sum>| -> CausalLmResult<Option<NativeCausalLmBoundRoleArtifact>> {
             let mean = sum.into_iter().map(|v| v.mean(n as u64)).collect();
-            let Ok(ray) = search(vec![mean], MAX_SEARCH_STEPS)?.ray else {
-                return Ok(None);
-            };
-            let values = rounded_step(
-                artifact.role_parameters(),
-                &ray.vector,
-                ray.length,
-                max_distance,
-                max_distance,
-            );
-            artifact.replace_role(&values).map(Some)
+            trial_from_mean(artifact, mean, max_distance)
         };
         let [base, m, d, b] = sums;
         let (Some(baseline), Some(norm_only), Some(direction_only), Some(both)) =

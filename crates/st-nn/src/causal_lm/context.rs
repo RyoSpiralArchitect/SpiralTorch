@@ -59,6 +59,12 @@ pub use keyed_readout::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
     CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
 };
+pub use keyed_readout::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastBlockWork {

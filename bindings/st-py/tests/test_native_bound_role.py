@@ -63,6 +63,39 @@ class BoundRoleTest(unittest.TestCase):
         values = [0., -0., 1.25, -2.5]
         self.assertEqual(st.Tensor(values, shape=(2, 2)).to_f32le_bytes(), pack("<4f", *values))
 
+    def test_successor_credit_falls_back_and_holds_without_mutating_origin(self):
+        v = self.readout([2, 1, 7, 0, 4])
+        a = st.NativeCausalLmBoundRoleArtifact.from_readouts([v], SHARED, [0.25]*9, 1., site="residual")
+        x = v.prepare_continuation('{"targets":[{"token_id":7},{"token_id":1}]}')
+        before = a.to_json()
+        report,b = x.propose_successor_credit(a, '{"rivals":1,"mix":0}', max_distance=1/64)
+        standard,ref = a.propose_continuation_nll_step([x], '{"cases":[{}],"max_distance":0.015625}')
+        self.assertIn(report["choice"], ("baseline","hold"))
+        self.assertEqual(report["policy"], "baseline_protected")
+        self.assertEqual(b.artifact_id if b else None,ref.artifact_id if ref else None)
+        hold,none = x.propose_successor_credit(a, '{"rivals":1,"mix":0.5}', max_distance=0)
+        self.assertEqual((hold["choice"],none),("hold",None))
+        with self.assertRaises(ValueError):
+            x.propose_successor_credit(a, '{"rivals":1,"mix":0.5}', policy="ignore_baseline", max_distance=1/64)
+        with self.assertRaises((ValueError, TypeError)):
+            x.propose_successor_credit(a, '{"rivals":1,"mix":0.5}', max_distance=True)
+        self.assertEqual(a.to_json(),before)
+
+    def test_witnesses_are_validated_even_on_hold(self):
+        v = self.readout([2, 1, 7, 0, 4])
+        a = st.NativeCausalLmBoundRoleArtifact.from_readouts([v], SHARED, [0.25]*9, 1., site="residual")
+        def make(ids):
+            return v.prepare_continuation(json.dumps({"targets":[{"token_id":i} for i in ids]}))
+        s,l,h = make([7,1]),make([2,3]),make([3,2])
+        before = a.to_json()
+        rep,no = s.propose_witnessed_successor_credit(a,l,h,'{"rivals":1,"mix":0.5}',max_distance=0.)
+        self.assertEqual((rep["choice"],no),("hold",None))
+        self.assertEqual(rep["witnesses"],[{"preparation_id":w.preparation_id,"comparison":None} for w in (l,h)])
+        for x,y in ((s,h),(l,l),(l,make([3]))):
+            with self.assertRaises(ValueError):
+                s.propose_witnessed_successor_credit(a,x,y,'{"rivals":1,"mix":0.5}',max_distance=0.)
+        self.assertEqual(a.to_json(),before)
+
     def test_finite_gradient_trials_are_independent_owned_artifacts(self):
         v = self.readout([2, 1, 7, 0, 4])
         a = st.NativeCausalLmBoundRoleArtifact.from_readouts([v], SHARED, [0.25] * 9, 1., site="residual")

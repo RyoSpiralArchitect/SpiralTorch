@@ -51,6 +51,12 @@ pub use site::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
     CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
 };
+pub use site::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
+};
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmRoleCueGradient<S> {
