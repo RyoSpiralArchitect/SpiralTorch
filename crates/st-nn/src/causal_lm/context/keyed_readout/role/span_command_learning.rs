@@ -191,15 +191,40 @@ pub(super) fn admit_counts(
     answers: usize,
     decisions: usize,
 ) -> CausalLmResult<()> {
+    admit_counts_with_budget(
+        head,
+        prefix,
+        policy,
+        n,
+        k,
+        answers,
+        decisions,
+        NativeCausalLmSpanCommandFit::DEFAULT_VOCAB_SCORES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn admit_counts_with_budget(
+    head: &NativeCausalLmBoundRoleArtifact,
+    prefix: &NativeCausalLmBoundRolePrefix,
+    policy: CausalLmSpanQueryPolicy,
+    n: usize,
+    k: usize,
+    answers: usize,
+    decisions: usize,
+    max_vocab_scores: usize,
+) -> CausalLmResult<()> {
     if !(1..=NativeCausalLmSpanCommandFit::MAX_ANSWER).contains(&k)
         || answers >= 128
-        || decisions + k > 512
-        || head
-            .payload
-            .runtime
-            .vocabulary
-            .checked_mul(decisions + k)
-            .is_none_or(|v| v > 1 << 22)
+        || decisions.checked_add(k).is_none_or(|d| {
+            d > 512
+                || head
+                    .payload
+                    .runtime
+                    .vocabulary
+                    .checked_mul(d)
+                    .is_none_or(|v| v > max_vocab_scores)
+        })
     {
         return Err("command-fit answer or vocabulary work budget exceeded".into());
     }
@@ -227,6 +252,7 @@ pub(super) fn check_ids(
 
 impl NativeCausalLmSpanCommandFit {
     pub const MAX_ANSWER: usize = 32;
+    pub(crate) const DEFAULT_VOCAB_SCORES: usize = 1 << 22;
     /// Check sizes before a binding copies token IDs. No KV or vocabulary rows are retained between calls.
     pub fn input_counts(
         &self,

@@ -1,7 +1,12 @@
 //! Fit a direction using a smooth risk gradient, then test the actual hard routing loss.
 use super::*;
 use crate::causal_lm::span_command::{axis, declaration::Conditioning, value};
+use crate::causal_lm::span_command::{
+    SpanCommandMarginReport, SpanValueReliability, SpanValueReliabilityFitReport,
+};
 use std::collections::BTreeMap;
+#[path = "span_command_margin_fit.rs"]
+mod search;
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmSpanCommandAxisReport {
@@ -14,9 +19,14 @@ pub struct CausalLmSpanCommandAxisReport {
     pub step_ticks: u16,
     pub deployed_norm: f64,
     pub max_fit_score_shift: f64,
+    /// Zero for a value axis: its support consists of value tokens, not commands.
     pub support_commands: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub support_value_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin: Option<SpanCommandMarginReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reliability: Option<SpanValueReliabilityFitReport>,
     pub partitions: usize,
     pub answers: usize,
     pub decisions: usize,
@@ -34,21 +44,9 @@ pub struct CausalLmSpanCommandAxisUpdate {
     pub gate: Option<NativeCausalLmSpanCommandGate>,
 }
 
+#[cfg(test)]
 fn first_change(score: f64, slope: f64, limit: u16) -> Option<u16> {
-    let open = score > 0.;
-    if (axis::adjusted(score, slope, limit) > 0.) == open {
-        return None;
-    }
-    let (mut lo, mut hi) = (0, limit);
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if (axis::adjusted(score, slope, mid) > 0.) == open {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Some(hi)
+    search::first_change_at(score, slope, 0., limit)
 }
 
 impl NativeCausalLmSpanCommandRiskFit {
@@ -60,7 +58,7 @@ impl NativeCausalLmSpanCommandRiskFit {
         model: &NativeCausalLm,
         max_norm: f64,
     ) -> CausalLmResult<CausalLmSpanCommandAxisUpdate> {
-        self.propose_axis_step(model, max_norm, Conditioning::Command)
+        self.propose_axis_step(model, max_norm, Conditioning::Command, search::Window::None)
     }
 
     /// Fit the same protected direction and hard risk, with opposite residuals for
@@ -70,7 +68,12 @@ impl NativeCausalLmSpanCommandRiskFit {
         model: &NativeCausalLm,
         max_norm: f64,
     ) -> CausalLmResult<CausalLmSpanCommandAxisUpdate> {
-        self.propose_axis_step(model, max_norm, Conditioning::ByDeclaration)
+        self.propose_axis_step(
+            model,
+            max_norm,
+            Conditioning::ByDeclaration,
+            search::Window::None,
+        )
     }
 
     /// Learn a frozen-embedding direction for the addressed value relative to its competitor.
@@ -83,7 +86,46 @@ impl NativeCausalLmSpanCommandRiskFit {
         if !self.capture_values {
             return Err("value contrast capture was not enabled".into());
         }
-        self.propose_axis_step(model, max_norm, Conditioning::ByValue)
+        self.propose_axis_step(model, max_norm, Conditioning::ByValue, search::Window::None)
+    }
+
+    /// Keep nominal and worst-case paired answer loss no worse than the parent.
+    /// At equal nominal loss prefer smaller worst-case loss, then the shortest step.
+    /// Radius is 0..=1023 ticks of 1/1024 in normalized command score; not a logit margin.
+    pub fn propose_value_margin_step(
+        &self,
+        model: &NativeCausalLm,
+        max_norm: f64,
+        margin_ticks: usize,
+    ) -> CausalLmResult<CausalLmSpanCommandAxisUpdate> {
+        if !self.capture_values || margin_ticks > 1023 {
+            return Err("expected enabled value contrast and 0..=1023 score margin ticks".into());
+        }
+        self.propose_axis_step(
+            model,
+            max_norm,
+            Conditioning::ByValue,
+            search::Window::Additive(margin_ticks as u16),
+        )
+    }
+
+    /// Guard two observable components independently: command score and effective value slope.
+    /// This changes selection of the deployed gain, not the learned direction or inference recipe.
+    pub fn propose_value_reliability_step(
+        &self,
+        model: &NativeCausalLm,
+        max_norm: f64,
+        bounds: SpanValueReliability,
+    ) -> CausalLmResult<CausalLmSpanCommandAxisUpdate> {
+        if !self.capture_values {
+            return Err("value contrast capture was not enabled".into());
+        }
+        self.propose_axis_step(
+            model,
+            max_norm,
+            Conditioning::ByValue,
+            search::Window::Relative(bounds),
+        )
     }
 
     fn propose_axis_step(
@@ -91,6 +133,7 @@ impl NativeCausalLmSpanCommandRiskFit {
         model: &NativeCausalLm,
         max_norm: f64,
         condition: Conditioning,
+        window: search::Window,
     ) -> CausalLmResult<CausalLmSpanCommandAxisUpdate> {
         if self.cases.is_empty()
             || !(0. ..=16.).contains(&max_norm)
@@ -153,42 +196,20 @@ impl NativeCausalLmSpanCommandRiskFit {
                 *out = value::slope(terms.iter().copied(), |id| Ok(projections[&id]))?;
             }
         }
-        let mut trials = vec![];
-        for (c, &slope) in self.cases.iter().zip(&slopes) {
-            if let Some(t) = c.score.and_then(|s| first_change(s, slope, limit)) {
-                trials.push(t);
-            }
-        }
-        trials.sort_unstable();
-        trials.dedup();
+        let choice = search::choose(&self.cases, &slopes, limit, window);
+        let winner = choice.ticks;
         let opens =
             |c: &Case, slope: f64, t| c.score.is_some_and(|s| axis::adjusted(s, slope, t) > 0.);
-        let cost = |c: &Case, slope: f64, t| {
-            if opens(c, slope, t) {
-                c.role_nll.expect("scored command has a role loss")
-            } else {
-                c.base_nll
-            }
-        };
-        let before = risk(&self.cases, 0);
-        let (mut winner, mut best) = (0, before);
-        for &t in &trials {
-            let mut s = Sum::default();
-            for (c, &slope) in self.cases.iter().zip(&slopes) {
-                s.add(cost(c, slope, t));
-            }
-            let next = s.mean(self.cases.len() as u64);
-            if next < best {
-                winner = t;
-                best = next;
-            }
-        }
         let (mut opened, mut closed, mut helped, mut hurt) = (0, 0, 0, 0);
         for (c, &slope) in self.cases.iter().zip(&slopes) {
             let active = opens(c, slope, winner);
             opened += usize::from(active && !c.opens(0));
             closed += usize::from(!active && c.opens(0));
-            let after = cost(c, slope, winner);
+            let after = if active {
+                c.role_nll.expect("scored command has a role loss")
+            } else {
+                c.base_nll
+            };
             helped += usize::from(after < c.nll(0));
             hurt += usize::from(after > c.nll(0));
         }
@@ -208,6 +229,12 @@ impl NativeCausalLmSpanCommandRiskFit {
             schema: match condition {
                 Conditioning::Command => "spiraltorch.command_axis_fit.v1",
                 Conditioning::ByDeclaration => "spiraltorch.command_declaration_axis_fit.v1",
+                Conditioning::ByValue if matches!(window, search::Window::Relative(_)) => {
+                    "spiraltorch.source_component_reliability_fit.v1"
+                }
+                Conditioning::ByValue if matches!(window, search::Window::Additive(_)) => {
+                    "spiraltorch.source_value_margin_fit.v1"
+                }
                 Conditioning::ByValue => "spiraltorch.source_value_axis_fit.v1",
             },
             parent_gate_id: self.gate.gate_id().into(),
@@ -224,15 +251,17 @@ impl NativeCausalLmSpanCommandRiskFit {
                 support
             },
             support_value_tokens: (condition == Conditioning::ByValue).then_some(support),
-            partitions: trials.len() + 1,
+            margin: choice.margin,
+            reliability: choice.reliability,
+            partitions: choice.partitions,
             answers: self.cases.len(),
             decisions: self.decisions,
             helped,
             hurt,
             opened,
             closed,
-            before_mean_nll: before,
-            deployed_mean_nll: best,
+            before_mean_nll: choice.before,
+            deployed_mean_nll: choice.best,
             status: if winner > 0 {
                 "accepted"
             } else if limit == 0 {

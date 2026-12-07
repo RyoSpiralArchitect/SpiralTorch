@@ -3690,6 +3690,8 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<command_gate::PySpanCommandGate>()?;
     module.add_class::<command_gate::PySpanCommandFit>()?;
     module.add_class::<command_gate::PySpanCommandRiskFit>()?;
+    module.add_class::<command_gate::PySpanDelegateFit>()?;
+    module.add_class::<command_gate::PySpanDelegateResponse>()?;
     module.add_class::<PyPreparedPolarityQuery>()?;
     module.add_class::<PySpanTapDeployment>()?;
     module.add_class::<PySpanInventory>()?;

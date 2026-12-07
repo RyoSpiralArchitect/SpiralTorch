@@ -31,7 +31,8 @@ impl Case {
     }
 }
 
-/// One sealed learning batch. Only a digest, command score and two answer means survive each call.
+/// A sealed batch of prompt digests, command metadata and paired mean losses.
+/// Unordered, signed value-token counts are retained only with explicit opt-in.
 pub struct NativeCausalLmSpanCommandRiskFit {
     head: NativeCausalLmBoundRoleArtifact,
     gate: NativeCausalLmSpanCommandGate,
@@ -211,7 +212,7 @@ impl NativeCausalLmSpanCommandRiskFit {
             self.policy,
             (&mut obs, slot),
             &self.gate,
-            SpanCommandMode::Geometry,
+            (SpanCommandMode::Geometry, None),
         )?;
         let mut base_nll = Vec::with_capacity(k);
         let role_nll = if command.score.is_some() {

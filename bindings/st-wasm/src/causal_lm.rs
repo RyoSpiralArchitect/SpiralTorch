@@ -286,6 +286,8 @@ pub use bound_role::{
     NativeCausalLmPositionedRoleProbe, NativeCausalLmPreparedBoundRoleContinuation,
     NativeCausalLmPreparedBoundRoleReleaseBank, NativeCausalLmSourceRadiusCases,
     NativeCausalLmSourceRadiusCohort, NativeCausalLmSourceRadiusCohortUpdate,
+    NativeCausalLmSpanCommandGate, NativeCausalLmSpanDelegateFit,
+    NativeCausalLmSpanDelegateResponse, NativeCausalLmSpanDelegateUpdate,
 };
 
 #[wasm_bindgen]

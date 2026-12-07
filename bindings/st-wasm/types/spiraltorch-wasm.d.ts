@@ -421,8 +421,32 @@ declare module "spiraltorch-wasm" {
         readonly gateId: string;
         toJson(): string;
         queryGenerator(head: NativeCausalLmBoundRoleArtifact, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, policy: string, horizon: number, mode: SpanCommandMode): NativeCausalLmSpanQueryGenerator;
+        valueConsensusGenerator(head: NativeCausalLmBoundRoleArtifact, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, policy: string, horizon: number, commandErrorTicks: number, evidenceErrorTicks: number): NativeCausalLmSpanQueryGenerator;
         successorFit(head: NativeCausalLmBoundRoleArtifact, policy: string, maxDistance: number, mode: SpanCommandMode): NativeCausalLmSpanCommandFit;
         riskFit(head: NativeCausalLmBoundRoleArtifact, policy: string, maxTicks: number): NativeCausalLmSpanCommandRiskFit;
+        delegateResponseFit(head: NativeCausalLmBoundRoleArtifact, policy: string): NativeCausalLmSpanDelegateFit;
+        free(): void;
+    }
+    export class NativeCausalLmSpanDelegateFit {
+        declareOutputSupport(ids: Uint32Array, maxVocabScores?: number): void;
+        storageReportJson(): string;
+        private constructor();
+        addAnswer(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): number;
+        proposeStep(maxGain: number, features: "bias" | "hidden_affine"): NativeCausalLmSpanDelegateUpdate;
+        free(): void;
+    }
+    export class NativeCausalLmSpanDelegateUpdate {
+        private constructor();
+        reportJson(): string;
+        takeResponse(): NativeCausalLmSpanDelegateResponse | undefined;
+        free(): void;
+    }
+    export class NativeCausalLmSpanDelegateResponse {
+        private constructor();
+        static fromJson(recipe: string, expectedId: string): NativeCausalLmSpanDelegateResponse;
+        readonly artifactId: string;
+        toJson(): string;
+        queryGenerator(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, policy: string, horizon: number): NativeCausalLmSpanQueryGenerator;
         free(): void;
     }
     export class NativeCausalLmSpanCommandRiskFit {
@@ -433,6 +457,8 @@ declare module "spiraltorch-wasm" {
         proposeDeclarationStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanCommandRiskUpdate;
         enableValueContrast(): void;
         proposeValueStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanCommandRiskUpdate;
+        proposeValueMarginStep(model: NativeCausalLm, maxNorm: number, marginTicks: number): NativeCausalLmSpanCommandRiskUpdate;
+        proposeValueReliabilityStep(model: NativeCausalLm, maxNorm: number, commandErrorTicks: number, evidenceErrorTicks: number): NativeCausalLmSpanCommandRiskUpdate;
         free(): void;
     }
     export class NativeCausalLmSpanCommandRiskUpdate {

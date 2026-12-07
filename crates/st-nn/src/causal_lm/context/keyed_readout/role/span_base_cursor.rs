@@ -4,6 +4,7 @@ use st_core::inference::token_decoding::{greedy_token_id_f32, TokenDecodingConfi
 
 pub(super) struct BaseCursor {
     row: NativeCausalLmKeyedReadout,
+    response: Option<crate::causal_lm::span_delegate_response::NativeCausalLmSpanDelegateResponse>,
     pending: Option<usize>,
     completed: usize,
 }
@@ -12,11 +13,25 @@ impl BaseCursor {
     pub(super) fn new(row: NativeCausalLmKeyedReadout) -> Self {
         Self {
             row,
+            response: None,
             pending: None,
             completed: 0,
         }
     }
 
+    pub(super) fn attach_response(
+        &mut self,
+        response: crate::causal_lm::span_delegate_response::NativeCausalLmSpanDelegateResponse,
+    ) {
+        self.response = Some(response);
+    }
+    fn scores(&self, current: &NativeCausalLmKeyedReadout) -> CausalLmResult<Tensor> {
+        let mut scores = current.model.context_readout(&current.last)?;
+        if let Some(r) = &self.response {
+            r.apply(current.last.data(), scores.data_mut())?
+        }
+        Ok(scores)
+    }
     pub(super) fn finish_reason(&self, horizon: usize, eos: usize) -> Option<&'static str> {
         if self.pending == Some(eos) {
             Some("eos")
@@ -47,7 +62,7 @@ impl BaseCursor {
                 staged = Some(staged.as_ref().unwrap_or(&self.row).with_suffix(&[id])?);
             }
             let current = staged.as_ref().unwrap_or(&self.row);
-            let scores = current.model.context_readout(&current.last)?;
+            let scores = self.scores(current)?;
             let id = greedy_token_id_f32(scores.data(), &[], &TokenDecodingConfig::default())?;
             collect(id, scores);
             completed += 1;
@@ -64,19 +79,32 @@ impl BaseCursor {
         Ok(())
     }
 
-    pub(super) fn teacher_row(&mut self, target: usize) -> CausalLmResult<Tensor> {
+    fn teacher<T>(
+        &mut self,
+        target: usize,
+        consume: impl FnOnce(&Tensor, Tensor) -> T,
+    ) -> CausalLmResult<T> {
         let staged = self
             .pending
             .map(|id| self.row.with_suffix(&[id]))
             .transpose()?;
         let row = staged.as_ref().unwrap_or(&self.row);
-        let scores = row.model.context_readout(&row.last)?;
+        let observed = consume(&row.last, self.scores(row)?);
         if let Some(next) = staged {
             self.row = next;
         }
         self.pending = Some(target);
         self.completed += 1;
-        Ok(scores)
+        Ok(observed)
+    }
+    pub(super) fn teacher_row(&mut self, target: usize) -> CausalLmResult<Tensor> {
+        self.teacher(target, |_, row| row)
+    }
+    pub(super) fn teacher_observation(
+        &mut self,
+        target: usize,
+    ) -> CausalLmResult<(Vec<f32>, Tensor)> {
+        self.teacher(target, |hidden, row| (hidden.data().to_vec(), row))
     }
 
     pub(super) fn step_with_logits(

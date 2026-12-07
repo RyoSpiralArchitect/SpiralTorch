@@ -9,10 +9,15 @@ use sha2::{Digest, Sha256};
 pub(crate) mod axis;
 #[path = "span_command_declaration.rs"]
 pub(crate) mod declaration;
+#[path = "span_value_reliability.rs"]
+mod reliability;
 #[path = "span_source_value.rs"]
 pub(crate) mod value;
 use axis::{AxisRecipe, LearnedAxis};
 use declaration::Conditioning;
+pub use reliability::{
+    SpanValueReliability, SpanValueReliabilityDecision, SpanValueReliabilityFitReport,
+};
 const SCHEMA: &str = "spiraltorch.span_command_contrast.v1";
 const ORIENTED: &str = "spiraltorch.span_command_axis_gate.v1";
 const DECLARATION: &str = "spiraltorch.span_command_declaration_axis_gate.v1";
@@ -53,6 +58,17 @@ impl SpanCommandMode {
     }
 }
 
+/// Training risk under independently bounded additive errors in each normalized command score.
+#[derive(Debug, Serialize)]
+pub struct SpanCommandMarginReport {
+    pub score_radius_ticks: u16,
+    pub before_worst_mean_nll: f64,
+    pub deployed_worst_mean_nll: f64,
+    pub before_ambiguous: usize,
+    pub deployed_ambiguous: usize,
+    pub selection: &'static str,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SpanCommandDecision {
     pub gate_id: String,
@@ -70,6 +86,11 @@ pub struct SpanCommandDecision {
     /// Only for a contextual geometry score: 0 or 1 in observed declaration order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declaration_index: Option<u8>,
+    /// Only for explicit value-consensus serving. A malformed clause has no score or bounds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reliability: Option<SpanValueReliabilityDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegate_response: Option<super::span_delegate_response::DelegateResponseApplication>,
     pub allow_role: bool,
     pub reason: &'static str,
 }
@@ -205,6 +226,13 @@ impl NativeCausalLmSpanCommandGate {
     pub(crate) fn protects_examples(&self, ticks: i16) -> bool {
         let cut = f64::from(ticks) / TICK_SCALE;
         self.score_raw(self.lo) <= cut && self.score_raw(self.hi) > cut
+    }
+
+    pub(crate) fn require_value_axis(&self) -> CausalLmResult<()> {
+        if self.recipe.schema != VALUE {
+            return Err("value consensus requires a learned source-value gate".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn is_calibrated(&self) -> bool {
@@ -363,10 +391,22 @@ impl NativeCausalLmSpanCommandGate {
         self.decide_at(model, mode, syntax, command, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn decide_at(
         &self,
         model: &NativeCausalLm,
         mode: SpanCommandMode,
+        syntax: &'static str,
+        command: Option<usize>,
+        pair: Option<value::DeclaredValues<'_>>,
+    ) -> CausalLmResult<SpanCommandDecision> {
+        self.decide_with_policy(model, (mode, None), syntax, command, pair)
+    }
+
+    pub(crate) fn decide_with_policy(
+        &self,
+        model: &NativeCausalLm,
+        (mode, bounds): (SpanCommandMode, Option<SpanValueReliability>),
         syntax: &'static str,
         command: Option<usize>,
         pair: Option<value::DeclaredValues<'_>>,
@@ -383,6 +423,8 @@ impl NativeCausalLmSpanCommandGate {
             threshold_ticks: None,
             parent_score: None,
             declaration_index: None,
+            reliability: None,
+            delegate_response: None,
             allow_role: false,
             reason: "syntax_abstained",
         };
@@ -432,6 +474,7 @@ impl NativeCausalLmSpanCommandGate {
                             dot(v, &x)
                         };
                         d.parent_score = Some(parent);
+                        d.reliability = bounds.map(|b| b.decision(parent, slope, a.ticks));
                         axis::adjusted(parent, slope, a.ticks)
                     }
                     (None, None) => parent,
@@ -441,6 +484,14 @@ impl NativeCausalLmSpanCommandGate {
                 d.threshold_ticks = self.recipe.calibration.as_ref().map(|c| c.ticks);
                 d.allow_role = s > f64::from(d.threshold_ticks.unwrap_or(0)) / TICK_SCALE;
             }
+        }
+        if d.reliability
+            .as_ref()
+            .is_some_and(|w| w.consensus == "ambiguous")
+        {
+            d.allow_role = false;
+            d.reason = "source_value_uncertain";
+            return Ok(d);
         }
         d.reason = if d.allow_role {
             "command_copy"

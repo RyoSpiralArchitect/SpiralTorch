@@ -1,5 +1,8 @@
 use super::*;
 use st_nn::causal_lm::span_command::{NativeCausalLmSpanCommandGate as Gate, SpanCommandMode};
+#[path = "span_delegate_response.rs"]
+mod delegate;
+pub(super) use delegate::{PySpanDelegateFit, PySpanDelegateResponse};
 
 #[pyclass(name = "NativeCausalLmSpanCommandGate", module = "spiraltorch", frozen)]
 pub(super) struct PySpanCommandGate(Gate);
@@ -49,6 +52,22 @@ impl PySpanCommandGate {
     #[getter]
     fn gate_id(&self) -> &str {
         self.0.gate_id()
+    }
+    #[pyo3(signature=(head, *, boundary_id, max_query_tokens))]
+    fn delegate_response_fit(
+        &self,
+        head: &PyBoundRoleArtifact,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanDelegateFit> {
+        let p = st_nn::causal_lm::CausalLmSpanQueryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        head.0
+            .delegate_response_fit(&self.0, p)
+            .map(PySpanDelegateFit)
+            .map_err(error)
     }
     #[pyo3(signature=(head, *, boundary_id, max_query_tokens, max_ticks))]
     fn risk_fit(
@@ -119,6 +138,48 @@ impl PySpanCommandGate {
         .map(PySpanQueryGenerator)
         .map_err(error)
     }
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(head, prefix, suffix_ids, *, boundary_id, max_query_tokens, max_new_tokens, command_error_ticks, evidence_error_ticks))]
+    fn value_consensus_generator(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+        command_error_ticks: &Bound<'_, PyAny>,
+        evidence_error_ticks: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let bounds = reliability(command_error_ticks, evidence_error_ticks)?;
+        let p = st_nn::causal_lm::CausalLmSpanQueryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        let h = dimension(max_new_tokens)?;
+        let n = head
+            .0
+            .span_query_input_count(&prefix.0, suffix_ids.len()?, p, h)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| {
+            head.0
+                .value_consensus_query_generator(&self.0, bounds, &prefix.0, &ids, p, h)
+        })
+        .map(PySpanQueryGenerator)
+        .map_err(error)
+    }
+}
+
+fn reliability(
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+) -> PyResult<st_nn::causal_lm::span_command::SpanValueReliability> {
+    reject_bool(a)?;
+    reject_bool(b)?;
+    st_nn::causal_lm::span_command::SpanValueReliability::new(dimension(a)?, dimension(b)?)
+        .map_err(error)
 }
 
 fn teacher_ids(
@@ -202,6 +263,51 @@ impl PySpanCommandRiskFit {
         let limit = max_norm.extract()?;
         let u = py
             .detach(|| self.0.propose_value_step(&model.inner, limit))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.gate.map(PySpanCommandGate),
+        ))
+    }
+    /// Learn the same value axis using a bounded command-score error during step selection.
+    #[pyo3(signature=(model, *, max_norm, margin_ticks))]
+    fn propose_value_margin_step(
+        &self,
+        py: Python<'_>,
+        model: &PyNativeCausalLm,
+        max_norm: &Bound<'_, PyAny>,
+        margin_ticks: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<PySpanCommandGate>)> {
+        reject_bool(max_norm)?;
+        let limit = max_norm.extract()?;
+        reject_bool(margin_ticks)?;
+        let ticks = dimension(margin_ticks)?;
+        let u = py
+            .detach(|| self.0.propose_value_margin_step(&model.inner, limit, ticks))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.gate.map(PySpanCommandGate),
+        ))
+    }
+    /// Fit the value-axis step against independent relative command and evidence errors.
+    #[pyo3(signature=(model, *, max_norm, command_error_ticks, evidence_error_ticks))]
+    fn propose_value_reliability_step(
+        &self,
+        py: Python<'_>,
+        model: &PyNativeCausalLm,
+        max_norm: &Bound<'_, PyAny>,
+        command_error_ticks: &Bound<'_, PyAny>,
+        evidence_error_ticks: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<PySpanCommandGate>)> {
+        reject_bool(max_norm)?;
+        let limit = max_norm.extract()?;
+        let bounds = reliability(command_error_ticks, evidence_error_ticks)?;
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_value_reliability_step(&model.inner, limit, bounds)
+            })
             .map_err(error)?;
         Ok((
             crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,

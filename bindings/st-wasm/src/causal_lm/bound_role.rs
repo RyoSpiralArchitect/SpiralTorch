@@ -1,6 +1,10 @@
 //! Bound-role inference transport. Rust owns the role, cache, policy, RNG, and checkpoint bytes.
 #[path = "span_command_gate.rs"]
 mod command_gate;
+pub use command_gate::{
+    NativeCausalLmSpanCommandGate, NativeCausalLmSpanDelegateFit,
+    NativeCausalLmSpanDelegateResponse, NativeCausalLmSpanDelegateUpdate,
+};
 use super::{
     admitted_ids, cache_value_limit, cue_snapshot, geometry_site, id_count, id_count_between,
     id_snapshot, keyed_readout, snapshot_ids, NativeCausalLm, WINDOW_IDS,

@@ -1,5 +1,11 @@
 use super::*;
 use st_nn::causal_lm::span_command::{NativeCausalLmSpanCommandGate as Gate, SpanCommandMode};
+#[path = "span_delegate_response.rs"]
+mod delegate;
+pub use delegate::{
+    NativeCausalLmSpanDelegateFit, NativeCausalLmSpanDelegateResponse,
+    NativeCausalLmSpanDelegateUpdate,
+};
 
 #[wasm_bindgen]
 pub struct NativeCausalLmSpanCommandGate(Gate);
@@ -38,6 +44,19 @@ impl NativeCausalLmSpanCommandGate {
     #[wasm_bindgen(getter,js_name=gateId)]
     pub fn gate_id(&self) -> String {
         self.0.gate_id().to_owned()
+    }
+    #[wasm_bindgen(js_name=delegateResponseFit)]
+    pub fn delegate_response_fit(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        policy: &JsString,
+    ) -> Result<NativeCausalLmSpanDelegateFit, JsValue> {
+        let p =
+            small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy, "span query policy")?;
+        head.0
+            .delegate_response_fit(&self.0, p)
+            .map(NativeCausalLmSpanDelegateFit)
+            .map_err(js_error)
     }
     #[wasm_bindgen(js_name=riskFit)]
     pub fn risk_fit(
@@ -98,6 +117,49 @@ impl NativeCausalLmSpanCommandGate {
             .map(NativeCausalLmSpanQueryGenerator)
             .map_err(js_error)
     }
+    #[wasm_bindgen(js_name=valueConsensusGenerator)]
+    pub fn value_consensus_generator(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        policy: &JsString,
+        horizon: &JsValue,
+        command_error_ticks: &JsValue,
+        evidence_error_ticks: &JsValue,
+    ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let n = id_count(suffix, WINDOW_IDS)?;
+        let p =
+            small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy, "span query policy")?;
+        let h = js_u32(horizon, "generation horizon")? as usize;
+        let bounds = reliability(command_error_ticks, evidence_error_ticks)?;
+        head.0
+            .span_query_input_count(&prefix.0, n, p, h)
+            .map_err(js_error)?;
+        let suffix = id_snapshot(suffix, n)?;
+        head.0
+            .value_consensus_query_generator(
+                &self.0,
+                bounds,
+                &prefix.0,
+                &snapshot_ids(suffix),
+                p,
+                h,
+            )
+            .map(NativeCausalLmSpanQueryGenerator)
+            .map_err(js_error)
+    }
+}
+
+fn reliability(
+    a: &JsValue,
+    b: &JsValue,
+) -> Result<st_nn::causal_lm::span_command::SpanValueReliability, JsValue> {
+    st_nn::causal_lm::span_command::SpanValueReliability::new(
+        js_u32(a, "command error ticks")? as usize,
+        js_u32(b, "evidence error ticks")? as usize,
+    )
+    .map_err(js_error)
 }
 
 fn teacher_ids(
@@ -185,6 +247,53 @@ impl NativeCausalLmSpanCommandRiskFit {
         let u = self
             .0
             .propose_value_step(&model.model, limit)
+            .map_err(js_error)?;
+        Ok(NativeCausalLmSpanCommandRiskUpdate {
+            report: serde_json::to_string(&u.report).map_err(js_error)?,
+            gate: u.gate,
+        })
+    }
+    #[wasm_bindgen(js_name=proposeValueMarginStep)]
+    pub fn propose_value_margin_step(
+        &self,
+        model: &NativeCausalLm,
+        max_norm: &JsValue,
+        margin_ticks: &JsValue,
+    ) -> Result<NativeCausalLmSpanCommandRiskUpdate, JsValue> {
+        let limit = max_norm
+            .as_f64()
+            .ok_or_else(|| js_error("expected numeric command direction norm"))?;
+        let u = self
+            .0
+            .propose_value_margin_step(
+                &model.model,
+                limit,
+                js_u32(margin_ticks, "score margin ticks")? as usize,
+            )
+            .map_err(js_error)?;
+        Ok(NativeCausalLmSpanCommandRiskUpdate {
+            report: serde_json::to_string(&u.report).map_err(js_error)?,
+            gate: u.gate,
+        })
+    }
+    #[wasm_bindgen(js_name=proposeValueReliabilityStep)]
+    pub fn propose_value_reliability_step(
+        &self,
+        model: &NativeCausalLm,
+        max_norm: &JsValue,
+        command_error_ticks: &JsValue,
+        evidence_error_ticks: &JsValue,
+    ) -> Result<NativeCausalLmSpanCommandRiskUpdate, JsValue> {
+        let limit = max_norm
+            .as_f64()
+            .ok_or_else(|| js_error("expected numeric command direction norm"))?;
+        let u = self
+            .0
+            .propose_value_reliability_step(
+                &model.model,
+                limit,
+                reliability(command_error_ticks, evidence_error_ticks)?,
+            )
             .map_err(js_error)?;
         Ok(NativeCausalLmSpanCommandRiskUpdate {
             report: serde_json::to_string(&u.report).map_err(js_error)?,

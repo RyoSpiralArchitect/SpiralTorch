@@ -4,7 +4,7 @@ use super::super::suffix_readout::ValueSpans;
 use super::*;
 use crate::causal_lm::span_command::{
     declaration::DeclarationSlot, value::DeclaredValues, NativeCausalLmSpanCommandGate,
-    SpanCommandDecision, SpanCommandMode,
+    SpanCommandDecision, SpanCommandMode, SpanValueReliability,
 };
 #[path = "bound_span_inventory.rs"]
 mod inventory;
@@ -21,6 +21,8 @@ pub use inventory::{
 };
 #[path = "span_base_cursor.rs"]
 mod base_cursor;
+#[path = "span_delegate_fit.rs"]
+mod delegate_fit;
 use base_cursor::BaseCursor;
 #[path = "span_command_risk.rs"]
 mod risk;
@@ -243,7 +245,28 @@ impl NativeCausalLmBoundRoleArtifact {
         policy: CausalLmSpanQueryPolicy,
         horizon: usize,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
-        self.fixed_query(prefix, ids, policy, horizon, Some((gate, mode)))
+        self.fixed_query(prefix, ids, policy, horizon, Some((gate, mode, None)))
+    }
+
+    /// Apply the whole source readout only if every score in the declared component box opens it.
+    /// On disagreement keep the same keyed base cursor, without generating any role tokens first.
+    pub fn value_consensus_query_generator(
+        &self,
+        gate: &NativeCausalLmSpanCommandGate,
+        bounds: SpanValueReliability,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        ids: &[usize],
+        policy: CausalLmSpanQueryPolicy,
+        horizon: usize,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
+        gate.require_value_axis()?;
+        self.fixed_query(
+            prefix,
+            ids,
+            policy,
+            horizon,
+            Some((gate, SpanCommandMode::Geometry, Some(bounds))),
+        )
     }
 
     fn inspect_command(
@@ -256,7 +279,7 @@ impl NativeCausalLmBoundRoleArtifact {
             Option<DeclaredValues<'_>>,
         ),
         gate: &NativeCausalLmSpanCommandGate,
-        mode: SpanCommandMode,
+        routing: (SpanCommandMode, Option<SpanValueReliability>),
     ) -> CausalLmResult<SpanCommandDecision> {
         gate.check_scope(self.artifact_id(), policy)?;
         observation.admit_anchor_geometry(Some(prefix));
@@ -269,7 +292,13 @@ impl NativeCausalLmBoundRoleArtifact {
         } else {
             None
         };
-        gate.decide_at(&prefix.cache.model, mode, observation.reason, token, pair)
+        gate.decide_with_policy(
+            &prefix.cache.model,
+            routing,
+            observation.reason,
+            token,
+            pair,
+        )
     }
 
     fn fixed_query(
@@ -278,16 +307,26 @@ impl NativeCausalLmBoundRoleArtifact {
         ids: &[usize],
         policy: CausalLmSpanQueryPolicy,
         horizon: usize,
-        gate: Option<(&NativeCausalLmSpanCommandGate, SpanCommandMode)>,
+        gate: Option<(
+            &NativeCausalLmSpanCommandGate,
+            SpanCommandMode,
+            Option<SpanValueReliability>,
+        )>,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         self.span_query_input_count(prefix, ids.len(), policy, horizon)?;
         let p = self.query_span(policy)?;
         let start = prefix.token_count();
         let (mut observation, slot) =
             policy.locate_with_declaration(start, ids, prefix.query_keys(), p);
-        let command = if let Some((gate, mode)) = gate {
-            let d =
-                self.inspect_command(prefix, ids, policy, (&mut observation, slot), gate, mode)?;
+        let command = if let Some((gate, mode, bounds)) = gate {
+            let d = self.inspect_command(
+                prefix,
+                ids,
+                policy,
+                (&mut observation, slot),
+                gate,
+                (mode, bounds),
+            )?;
             if observation.cue_position.is_some() && !d.allow_role {
                 observation.cue_position = None;
                 observation.reason = d.reason;
@@ -313,6 +352,12 @@ impl NativeCausalLmBoundRoleArtifact {
             h.update(b"span_command_gate.v1\0");
             h.update(d.gate_id.as_bytes());
             h.update(d.mode.name().as_bytes());
+            if let Some((_, _, Some(bounds))) = gate {
+                h.update(b"value_consensus.v1\0");
+                for ticks in bounds.widths() {
+                    h.update(ticks.to_le_bytes());
+                }
+            }
         }
         Ok(NativeCausalLmSpanQueryGenerator {
             observation,
