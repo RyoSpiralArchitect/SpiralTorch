@@ -156,6 +156,14 @@ declare module "spiraltorch-wasm" {
         readonly features: Float32Array;
         readonly cacheValues: number;
         bindSuffix(suffix: Uint32Array, routeJson: string): NativeCausalLmBoundRoleReadout;
+        probeSuffixPositions(suffix: Uint32Array, positionIds: Uint32Array, routeJson: string): NativeCausalLmPositionedRoleProbe;
+        free(): void;
+    }
+    export class NativeCausalLmPositionedRoleProbe {
+        private constructor();
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        roleLogits(artifact: NativeCausalLmBoundRoleArtifact): Float32Array;
         free(): void;
     }
     export class NativeCausalLmBoundRoleReadout {
@@ -232,6 +240,13 @@ declare module "spiraltorch-wasm" {
         readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail' | undefined;
         withSourcePlaneScale(factor: number): NativeCausalLmBoundRoleArtifact;
         withSourcePlaneScope(scope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail'): NativeCausalLmBoundRoleArtifact;
+        withSuffixModulation(signal: "cue" | "bound_order"): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixModulation(): NativeCausalLmBoundRoleArtifact;
+        suffixModulationWeights(): Float32Array | undefined;
+        withSuffixReadout(mode: "position" | "id_rank", scope: "continuous" | "cue_anchors" | "cue_anchors_repeat_tail" | "cue_anchors_distinct_tail"): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixReadout(): NativeCausalLmBoundRoleArtifact;
+        suffixReadoutWeights(): Float32Array | undefined;
+        proposeSuffixReadoutStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, competitionJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         fitSourcePlaneRadius(cases: NativeCausalLmSourceRadiusCases, maxScale: number, l2: number): NativeCausalLmBoundRoleReleaseUpdate;
         static fitSourceRadiusCohort(cohort: NativeCausalLmSourceRadiusCohort, maxScale: number, l2: number): NativeCausalLmSourceRadiusCohortUpdate;
         withSourcePlanePolicy(policy: 'joint' | 'common' | 'routed' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;

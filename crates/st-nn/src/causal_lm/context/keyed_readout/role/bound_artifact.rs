@@ -6,6 +6,7 @@ use super::bound_role_scoped_projection::{
     BoundRoleMix, BoundRoleProjectionScratch, LiveRotation, ObservedContent,
 };
 use super::source_plane::StoredSourcePlane;
+use super::suffix_readout::StoredSuffixReadout;
 use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -36,6 +37,14 @@ const SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v10";
 const RESIDUAL_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v11";
 const CUE_SCOPED_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v12";
 const TAIL_SCOPED_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v13";
+const SUFFIX_READOUT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v14";
+const MODULATED_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v15";
+#[path = "bound_suffix_readout_learning.rs"]
+mod suffix_learning;
+pub use suffix_learning::{
+    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSuffixModulationReport, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
+};
 #[path = "bound_crossed_first.rs"]
 mod crossed_first;
 #[path = "bound_source_plane_learning.rs"]
@@ -183,10 +192,19 @@ struct Payload {
     decision_landmarks: Option<StoredLandmarks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_plane: Option<StoredSourcePlane>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suffix_readout: Option<StoredSuffixReadout>,
 }
 
 impl Payload {
     fn schema(&self) -> &'static str {
+        if let Some(slot) = self.suffix_readout {
+            return if slot.modulation.is_some() {
+                MODULATED_SUFFIX_SCHEMA
+            } else {
+                SUFFIX_READOUT_SCHEMA
+            };
+        }
         if let Some(plane) = self.source_plane {
             if plane.scope.required_tail().is_some() {
                 return TAIL_SCOPED_SOURCE_PLANE_SCHEMA;
@@ -341,6 +359,7 @@ impl NativeCausalLmBoundRoleArtifact {
             prefix_rotation: None,
             decision_landmarks: None,
             source_plane: None,
+            suffix_readout: None,
         })
     }
 
@@ -379,6 +398,12 @@ impl NativeCausalLmBoundRoleArtifact {
             return Err("invalid bound role artifact runtime".into());
         }
         payload.binding.validate(r.context, r.width)?;
+        if let Some(taps) = payload.suffix_readout {
+            if payload.site == CausalLmRoleSite::History {
+                return Err("suffix readout needs a normalized or residual role site".into());
+            }
+            taps.validate()?;
+        }
         if let Some(plane) = payload.source_plane {
             if payload.site == CausalLmRoleSite::History {
                 return Err("source plane needs a normalized or residual role site".into());
@@ -656,6 +681,7 @@ impl NativeCausalLmBoundRoleArtifact {
             .transpose()?;
         let mut mix = BoundRoleMix {
             source_plane: self.payload.source_plane,
+            suffix_readout: self.payload.suffix_readout,
             landmarks: self.landmarks.clone(),
             full: match &rotation {
                 Some(r) => r.prior.clone(),

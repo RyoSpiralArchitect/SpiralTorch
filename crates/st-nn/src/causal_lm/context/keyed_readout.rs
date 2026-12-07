@@ -46,9 +46,10 @@ pub use role::{
     CausalLmSourceRadiusCohortUpdate, CausalLmSourceRadiusMember, CausalLmSourceRadiusReport,
     CausalLmSourceRadiusUpdate, NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleGenerator,
     NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
-    NativeCausalLmBoundRoleRecovery, NativeCausalLmPreparedBoundRoleContinuation,
-    NativeCausalLmPreparedBoundRoleMatch, NativeCausalLmPreparedBoundRoleReleaseBank,
-    MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+    NativeCausalLmBoundRoleRecovery, NativeCausalLmPositionedRoleProbe,
+    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
+    NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
+    MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use role::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
@@ -59,6 +60,11 @@ pub use role::{
     CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
     CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
     CausalLmWitnessCreditUpdate,
+};
+pub use role::{
+    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSuffixModulationReport, CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport,
+    CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
 };
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};

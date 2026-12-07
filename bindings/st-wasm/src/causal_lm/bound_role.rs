@@ -94,6 +94,30 @@ fn prompt_snapshot(prompt: &Uint32Array, cap: usize) -> Result<(usize, Uint32Arr
 pub struct NativeCausalLmBoundRolePrefix(Prefix);
 
 #[wasm_bindgen]
+pub struct NativeCausalLmPositionedRoleProbe(st_nn::causal_lm::NativeCausalLmPositionedRoleProbe);
+
+#[wasm_bindgen]
+impl NativeCausalLmPositionedRoleProbe {
+    #[wasm_bindgen(getter, js_name = tokenCount)]
+    pub fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+
+    #[wasm_bindgen(getter, js_name = cacheValues)]
+    pub fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    #[wasm_bindgen(js_name = roleLogits)]
+    pub fn role_logits(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Vec<f32>, JsValue> {
+        self.0.role_logits(&artifact.0).map_err(js_error)
+    }
+}
+
+#[wasm_bindgen]
 pub struct NativeCausalLmBoundRoleReadout(Readout);
 
 #[wasm_bindgen]
@@ -808,6 +832,26 @@ impl NativeCausalLmBoundRolePrefix {
             .map(NativeCausalLmBoundRoleReadout)
             .map_err(js_error)
     }
+
+    #[wasm_bindgen(js_name = probeSuffixPositions)]
+    pub fn probe_suffix_positions(
+        &self,
+        suffix: &Uint32Array,
+        positions: &Uint32Array,
+        route_json: &JsString,
+    ) -> Result<NativeCausalLmPositionedRoleProbe, JsValue> {
+        let n = id_count(suffix, WINDOW_IDS)?;
+        id_count_between(positions, n, n)?;
+        let pair = super::menu_snapshot(suffix, n, positions, n)?;
+        let route = small_json::<CausalLmTokenCueRoute>(route_json, "token cue route")?;
+        self.0.suffix_input_count(n, route).map_err(js_error)?;
+        let pair = snapshot_ids(pair);
+        let (ids, coords) = pair.split_at(n);
+        self.0
+            .probe_suffix_positions(ids, coords, route)
+            .map(NativeCausalLmPositionedRoleProbe)
+            .map_err(js_error)
+    }
 }
 
 #[wasm_bindgen]
@@ -995,6 +1039,57 @@ impl NativeCausalLmBoundRoleArtifact {
             .with_source_plane_scale(v)
             .map(Self)
             .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSuffixModulation)]
+    pub fn with_suffix_modulation(&self, signal: &str) -> Result<Self, JsValue> {
+        let signal = st_nn::causal_lm::CausalLmSuffixSignal::from_name(signal).map_err(js_error)?;
+        self.0
+            .with_suffix_modulation(signal)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSuffixModulation)]
+    pub fn without_suffix_modulation(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_suffix_modulation()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=suffixModulationWeights)]
+    pub fn suffix_modulation_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_modulation_weights().map(Vec::from)
+    }
+    #[wasm_bindgen(js_name=withSuffixReadout)]
+    pub fn with_suffix_readout(&self, mode: &str, scope: &str) -> Result<Self, JsValue> {
+        let m = st_nn::causal_lm::CausalLmSuffixReadoutMode::from_name(mode).map_err(js_error)?;
+        let s = CausalLmSourcePlaneScope::from_name(scope).map_err(js_error)?;
+        self.0.with_suffix_readout(m, s).map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSuffixReadout)]
+    pub fn without_suffix_readout(&self) -> Result<Self, JsValue> {
+        self.0.without_suffix_readout().map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=suffixReadoutWeights)]
+    pub fn suffix_readout_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_readout_weights().map(Vec::from)
+    }
+    #[wasm_bindgen(js_name=proposeSuffixReadoutStep)]
+    pub fn propose_suffix_readout_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+        competition_json: Option<JsString>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let recipe = competition_json.as_ref().map(competition).transpose()?;
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("suffix step requires a numeric distance"))?;
+        let rows: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
+        let u = self
+            .0
+            .propose_suffix_readout_step_with_competition(&rows, d, recipe)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }
     #[wasm_bindgen(js_name=withSourcePlaneScope)]
     pub fn with_source_plane_scope(&self, scope: &str) -> Result<Self, JsValue> {

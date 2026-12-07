@@ -1,4 +1,6 @@
 use super::*;
+#[path = "keyed_readout_suffix_tap_tests.rs"]
+mod suffix_taps;
 #[path = "keyed_readout_source_tail_tests.rs"]
 mod tail;
 use sha2::{Digest, Sha256};

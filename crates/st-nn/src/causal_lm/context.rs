@@ -54,7 +54,7 @@ pub use keyed_readout::{
     CausalLmSourceRadiusReport, CausalLmSourceRadiusUpdate, CausalLmTokenCueRoute,
     NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleGenerator,
     NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
-    NativeCausalLmBoundRoleRecovery, NativeCausalLmKeyedReadout,
+    NativeCausalLmBoundRoleRecovery, NativeCausalLmKeyedReadout, NativeCausalLmPositionedRoleProbe,
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
     NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
     MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
@@ -68,6 +68,11 @@ pub use keyed_readout::{
     CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
     CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
     CausalLmWitnessCreditUpdate,
+};
+pub use keyed_readout::{
+    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSuffixModulationReport, CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport,
+    CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -699,11 +704,36 @@ impl NativeCausalLmContext {
         edit: Option<(usize, usize, &[f32])>,
         work: LastBlockWork,
     ) -> CausalLmResult<(KvBranch, Option<Tensor>)> {
+        Self::suffix_hidden_with_positions(
+            model,
+            max_cache_values,
+            prefix,
+            suffix,
+            None,
+            edit,
+            work,
+        )
+    }
+
+    fn suffix_hidden_with_positions(
+        model: &NativeCausalLm,
+        max_cache_values: usize,
+        prefix: KvPrefix<'_>,
+        suffix: &[usize],
+        positions: Option<&[usize]>,
+        edit: Option<(usize, usize, &[f32])>,
+        work: LastBlockWork,
+    ) -> CausalLmResult<(KvBranch, Option<Tensor>)> {
         let c = &model.config;
         let added = suffix.len();
         let start = prefix.steps;
         let steps = checked_suffix_end(model, start, added, max_cache_values)?;
-        let mut hidden = model.embed_at(suffix, [1, added], start)?;
+        // Only the learned embedding rows change. KV slots, causal masks and geometry
+        // history below must always use the number of actual tokens, never these IDs.
+        let mut hidden = match positions {
+            Some(p) => model.embed_positioned_suffix(suffix, p)?,
+            None => model.embed_at(suffix, [1, added], start)?,
+        };
         #[cfg(all(test, not(target_arch = "wasm32")))]
         decoder::work_counts::suffix(added);
         let mut blocks = Vec::with_capacity(c.layers);

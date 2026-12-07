@@ -209,6 +209,33 @@ pub(in crate::causal_lm) fn prepare(
 #[pyclass(name = "NativeCausalLmBoundRolePrefix", module = "spiraltorch", frozen)]
 pub(in crate::causal_lm) struct PyBoundRolePrefix(NativeCausalLmBoundRolePrefix);
 
+#[pyclass(
+    name = "NativeCausalLmPositionedRoleProbe",
+    module = "spiraltorch",
+    frozen
+)]
+struct PyPositionedRoleProbe(st_nn::causal_lm::NativeCausalLmPositionedRoleProbe);
+
+#[pymethods]
+impl PyPositionedRoleProbe {
+    #[getter]
+    fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<Vec<f32>> {
+        let a = &artifact.0;
+        py.detach(|| self.0.role_logits(a)).map_err(error)
+    }
+}
+
 pub(in crate::causal_lm) fn prepare_prefix(
     model: &PyNativeCausalLm,
     py: Python<'_>,
@@ -278,6 +305,35 @@ impl PyBoundRolePrefix {
         let ids = tokens(suffix_ids, n)?;
         py.detach(|| self.0.bind_suffix(&ids, route))
             .map(PyBoundRoleReadout)
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(suffix_ids, position_ids, *, position, positive_id, negative_id))]
+    fn probe_suffix_positions(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        position_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PyPositionedRoleProbe> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        if position_ids.len()? != n {
+            return Err(error("suffix requires one position per token"));
+        }
+        let ids = tokens(suffix_ids, n)?;
+        let positions = tokens(position_ids, n)?;
+        py.detach(|| self.0.probe_suffix_positions(&ids, &positions, route))
+            .map(PyPositionedRoleProbe)
             .map_err(error)
     }
 }
@@ -1350,6 +1406,61 @@ impl PyBoundRoleArtifact {
         ))
     }
 
+    fn with_suffix_modulation(&self, py: Python<'_>, signal: &str) -> PyResult<Self> {
+        let signal = st_nn::causal_lm::CausalLmSuffixSignal::from_name(signal).map_err(error)?;
+        py.detach(|| self.0.with_suffix_modulation(signal))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_modulation(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_modulation())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn suffix_modulation_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_modulation_weights().map(Vec::from)
+    }
+    fn with_suffix_readout(&self, py: Python<'_>, mode: &str, scope: &str) -> PyResult<Self> {
+        let m = st_nn::causal_lm::CausalLmSuffixReadoutMode::from_name(mode).map_err(error)?;
+        let s = CausalLmSourcePlaneScope::from_name(scope).map_err(error)?;
+        py.detach(|| self.0.with_suffix_readout(m, s))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_readout(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_readout())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn suffix_readout_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_readout_weights().map(Vec::from)
+    }
+    #[pyo3(signature=(continuations, *, max_distance, competition_json=None))]
+    fn propose_suffix_readout_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        competition_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let recipe = competition_json.map(competition).transpose()?;
+        let handles = radius_cases(continuations)?;
+        let samples = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_suffix_readout_step_with_competition(&samples, d, recipe)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
     #[pyo3(signature=(continuations, *, max_scale, l2))]
     fn fit_source_plane_radius(
         &self,
@@ -2007,6 +2118,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPreparedReleaseBank>()?;
     module.add_class::<PyBoundRoleGenerator>()?;
     module.add_class::<PyBoundRolePrefix>()?;
+    module.add_class::<PyPositionedRoleProbe>()?;
     module.add_class::<PyBoundRoleReadout>()?;
     module.add_class::<PyBoundRoleOrigin>()?;
     module.add_class::<PyBoundRoleRecovery>()?;

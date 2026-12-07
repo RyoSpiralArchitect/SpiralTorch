@@ -7,6 +7,7 @@ pub(super) struct BoundRolePromptHistory {
     segments: Sha256,
     last: Option<usize>,
     repeated: bool,
+    tail: [usize; 4],
 }
 
 impl BoundRolePromptHistory {
@@ -16,6 +17,7 @@ impl BoundRolePromptHistory {
             segments: Sha256::new(),
             last: None,
             repeated: false,
+            tail: [0; 4],
         };
         history
             .ids
@@ -36,7 +38,14 @@ impl BoundRolePromptHistory {
             h.repeated = prior.last().copied().or(self.last) == Some(last);
             h.last = Some(last);
         }
+        let n = ids.len().min(4);
+        h.tail.copy_within(n.., 0);
+        h.tail[4 - n..].copy_from_slice(&ids[ids.len() - n..]);
         h
+    }
+
+    pub(super) fn tail(&self) -> [usize; 4] {
+        self.tail
     }
 
     pub(super) fn terminal_repeat(&self) -> bool {

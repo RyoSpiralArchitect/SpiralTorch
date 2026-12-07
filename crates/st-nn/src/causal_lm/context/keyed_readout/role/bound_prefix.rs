@@ -109,14 +109,39 @@ impl NativeCausalLmBoundRolePrefix {
         ids: &[usize],
         route: CausalLmTokenCueRoute,
     ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
+        self.read_suffix(ids, route, None)
+    }
+
+    /// Override only the learned absolute position of each actual suffix token.
+    /// Repeated or skipped coordinates do not insert, delete or mask KV entries.
+    pub fn probe_suffix_positions(
+        &self,
+        ids: &[usize],
+        positions: &[usize],
+        route: CausalLmTokenCueRoute,
+    ) -> CausalLmResult<NativeCausalLmPositionedRoleProbe> {
+        if ids.len() != positions.len() {
+            return Err("suffix requires one position per token".into());
+        }
+        self.read_suffix(ids, route, Some(positions))
+            .map(NativeCausalLmPositionedRoleProbe)
+    }
+
+    fn read_suffix(
+        &self,
+        ids: &[usize],
+        route: CausalLmTokenCueRoute,
+        positions: Option<&[usize]>,
+    ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
         self.suffix_input_count(ids.len(), route)?;
         let observed = ids[route.position - self.token_count()];
         let route = route.prepare_observed(&self.model, observed)?;
-        let (branch, hidden) = NativeCausalLmContext::suffix_hidden_for(
+        let (branch, hidden) = NativeCausalLmContext::suffix_hidden_with_positions(
             &self.model,
             self.kv_limit,
             self.branch.prefix(),
             ids,
+            positions,
             None,
             LastBlockWork::Full,
         )?;
@@ -135,5 +160,26 @@ impl NativeCausalLmBoundRolePrefix {
             self.observation.clone(),
             self.history.with_suffix(ids),
         ))
+    }
+}
+
+/// Terminal readout at explicit embedding coordinates. No resumable cursor is
+/// exposed: a future token's lookup coordinate is not implied by the KV length.
+pub struct NativeCausalLmPositionedRoleProbe(NativeCausalLmBoundRoleReadout);
+
+impl NativeCausalLmPositionedRoleProbe {
+    pub fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+
+    pub fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    pub fn role_logits(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> CausalLmResult<Vec<f32>> {
+        artifact.role_logits(&self.0)
     }
 }

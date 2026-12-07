@@ -18,12 +18,22 @@ mod bound_role_carrier;
 mod decision_landmarks;
 #[path = "source_plane.rs"]
 mod source_plane;
+#[path = "suffix_readout.rs"]
+mod suffix_readout;
+pub use bound_artifact::{
+    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSuffixModulationReport, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
+};
 pub use bound_role_carrier::CausalLmPrefixCueCarrier;
 pub use decision_landmarks::{
     CausalLmCenteredDecisionPolicy, CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan,
     CausalLmDecisionScope,
 };
 pub use source_plane::{CausalLmSourcePlanePolicy, CausalLmSourcePlaneScope};
+#[path = "suffix_modulation.rs"]
+mod suffix_modulation;
+pub use suffix_modulation::CausalLmSuffixSignal;
+pub use suffix_readout::CausalLmSuffixReadoutMode;
 #[path = "bound_role_companion.rs"]
 mod bound_role_companion;
 #[path = "bound_role_content.rs"]
@@ -102,7 +112,7 @@ pub use bound_generation::{
 };
 #[path = "bound_role_release.rs"]
 mod bound_role_release;
-pub use bound_prefix::NativeCausalLmBoundRolePrefix;
+pub use bound_prefix::{NativeCausalLmBoundRolePrefix, NativeCausalLmPositionedRoleProbe};
 pub use bound_role::{
     propose_paired_bound_role_backtracked_step, propose_paired_bound_role_common_step,
     propose_paired_bound_role_controlled_step, propose_paired_bound_role_refined_step,

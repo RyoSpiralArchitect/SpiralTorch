@@ -47,9 +47,10 @@ pub use site::{
     CausalLmSourceRadiusMember, CausalLmSourceRadiusReport, CausalLmSourceRadiusUpdate,
     NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleGenerator,
     NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
-    NativeCausalLmBoundRoleRecovery, NativeCausalLmPreparedBoundRoleContinuation,
-    NativeCausalLmPreparedBoundRoleMatch, NativeCausalLmPreparedBoundRoleReleaseBank,
-    MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+    NativeCausalLmBoundRoleRecovery, NativeCausalLmPositionedRoleProbe,
+    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
+    NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
+    MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use site::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
@@ -60,6 +61,11 @@ pub use site::{
     CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
     CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
     CausalLmWitnessCreditUpdate,
+};
+pub use site::{
+    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSuffixModulationReport, CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport,
+    CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
 };
 
 #[derive(Debug, Serialize)]

@@ -122,10 +122,30 @@ impl NativeCausalLm {
             return Err("native causal LM token count or ID is invalid".into());
         }
         let positions: Vec<_> = (0..ids.len()).map(|row| offset + row % shape[1]).collect();
+        self.gather_embeddings(ids, &positions)
+    }
+
+    fn gather_embeddings(&self, ids: &[usize], positions: &[usize]) -> CausalLmResult<Tensor> {
         Ok(self.token.gather_rows(ids)?.add_with_backend(
-            &self.position.gather_rows(&positions)?,
+            &self.position.gather_rows(positions)?,
             TensorUtilBackend::Cpu,
         )?)
+    }
+
+    pub(super) fn embed_positioned_suffix(
+        &self,
+        ids: &[usize],
+        positions: &[usize],
+    ) -> CausalLmResult<Tensor> {
+        if ids.len() != positions.len()
+            || positions.iter().any(|&p| p >= self.config.positions)
+            || ids.iter().any(|&id| id >= self.config.vocabulary)
+        {
+            return Err(
+                "suffix requires one valid learned position per token and valid token IDs".into(),
+            );
+        }
+        self.gather_embeddings(ids, positions)
     }
 
     fn attention_scale(&self, layer: usize) -> f32 {
