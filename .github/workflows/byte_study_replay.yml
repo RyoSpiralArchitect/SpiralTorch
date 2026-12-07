@@ -1,86 +1,103 @@
 name: Byte Study Replay Diagnosis
+run-name: Case 23 first diagnostic on ${{ inputs.harness_commit }}
 
 on:
   workflow_dispatch:
     inputs:
-      source_commit:
-        description: "Native source: historical failure or integrated hardening; never publishes"
-        type: choice
+      harness_commit:
+        type: string
+        description: Exact disposable controller SHA, first dispatch only
         required: true
-        default: "7ad0c100e9b5beddb224182b728e648d376ac8b8"
-        options:
-          - "7ad0c100e9b5beddb224182b728e648d376ac8b8"
-          - "073254cf5dce4074a930ff29aef6e2e48aa7fce3"
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
-  group: byte-study-replay-${{ github.ref }}
+  group: case23-metal-once-20261207
   cancel-in-progress: false
 
 jobs:
-  diagnose:
+  observe:
+    if: github.repository == 'RyoSpiralArchitect/SpiralTorch' && github.ref == 'refs/heads/codex/diag-case23-metal-20261207-once' && github.run_attempt == 1
     runs-on: macos-26
-    timeout-minutes: 180
+    timeout-minutes: 30
+    defaults:
+      run: {shell: bash}
     env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
+      CONTROLLER: ${{ inputs.harness_commit }}
+      CODE: .github/diagnostics/case23/observe.py
+      SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS: '1'
+      SPIRALTORCH_STRICT_GPU: '1'
     steps:
-      - uses: actions/checkout@v5
+      - name: Pin this dispatch and prepare private evidence
+        env:
+          HOSTED_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_SHA" = "$CONTROLLER"
+          test "$HOSTED_KIND" = github-hosted
+          umask 077
+          root="$RUNNER_TEMP/case23-once"
+          mkdir -m 700 "$root" "$root/evidence" "$root/sealed"
+          printf 'CASE_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+          printf 'HOSTED_KIND=%s\n' "$HOSTED_KIND" >> "$GITHUB_ENV"
+          printf '%s\n' "$GITHUB_RUN_ID" > "$root/evidence/run-id"
+          curl -fsSL --max-time 90 --max-filesize 18106798 https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-darwin-arm64.tar.gz -o "$root/age.tgz"
+          printf '%s  %s\n' e2020b073c44f692685a24d6abc378817eb81ffaaf49fd0531ef8565f767f2f5 "$root/age.tgz" | shasum -a 256 --check
+          tar -xzf "$root/age.tgz" -C "$root" age/age
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.sha }}
-          path: harness
           persist-credentials: false
-      - name: Validate the declared native source
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/diagnostics/case23/
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12.10'
+      - name: Match original runner before training and verify first dispatch
         env:
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          case "$SOURCE_COMMIT" in
-            7ad0c100e9b5beddb224182b728e648d376ac8b8|073254cf5dce4074a930ff29aef6e2e48aa7fce3) ;;
-            *) echo "Source is not a declared immutable revision." >&2; exit 1 ;;
-          esac
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.source_commit }}
-          path: native-source
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.99.1"
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12.10"
-      - name: Test the non-GPU replay supervisor
-        working-directory: harness
-        run: python -I -S -B tools/test_run_byte_study_replay.py
-      - name: Build a private native wheel
-        working-directory: native-source
+          set -euo pipefail
+          umask 077
+          python -I -S -B "$CODE" admit
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/byte_study_replay.yml/runs" -f head_sha="$GITHUB_SHA" -f branch="${GITHUB_REF#refs/heads/}" -f event=workflow_dispatch -F per_page=2 --jq '{count:.total_count,ids:[.workflow_runs[].id]}' > "$CASE_ROOT/roster.json"
+          python -I -S -B "$CODE" roster
+      - name: Fetch only the original two public CI archives
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git diff --exit-code HEAD --
-          test "$(rustc --version | cut -d ' ' -f 2)" = "1.99.1"
-          rustc --version --verbose
-          cargo --version --verbose
-          python -m venv "$RUNNER_TEMP/replay-env"
-          "$RUNNER_TEMP/replay-env/bin/python" -m pip install "maturin==1.15.0"
-          "$RUNNER_TEMP/replay-env/bin/maturin" build --release --locked \
-            -m bindings/st-py/Cargo.toml --out "$RUNNER_TEMP/replay-wheel"
-          "$RUNNER_TEMP/replay-env/bin/python" -m pip install --no-deps \
-            --no-cache-dir "$RUNNER_TEMP/replay-wheel/"*.whl
-      - name: Run the fixed two-phase diagnosis once
-        working-directory: harness
+          set -euo pipefail
+          umask 077
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16107024417/zip" > "$CASE_ROOT/wheel.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16113930358/zip" > "$CASE_ROOT/failure.zip"
+          python -I -S -B "$CODE" prepare
+      - name: Install original wheel without dependencies or a build
         run: |
-          wheels=("$RUNNER_TEMP/replay-wheel/"*.whl)
-          test "${#wheels[@]}" -eq 1
-          "$RUNNER_TEMP/replay-env/bin/python" -I -B tools/run_byte_study_replay.py \
-            --source-root ../native-source \
-            --wheel "${wheels[0]}" \
-            --output "$RUNNER_TEMP/byte-study-replay" \
-            --timeout-seconds 7200
-      - name: Retain the first outcome, including incomplete runs
+          set -euo pipefail
+          python -m venv "$CASE_ROOT/venv"
+          "$CASE_ROOT/venv/bin/python" -m pip --disable-pip-version-check install --no-index --no-deps --no-cache-dir --no-compile "$CASE_ROOT/"*.whl
+      - name: Observe one uninterrupted synthetic study
+        run: |
+          set -euo pipefail
+          umask 077
+          "$CASE_ROOT/venv/bin/python" -I -B "$CODE" supervise
+      - name: Seal available evidence, including a preflight denial
         if: always()
-        uses: actions/upload-artifact@v7
+        run: |
+          set -euo pipefail
+          umask 077
+          test -x "$CASE_ROOT/age/age"
+          tar -czf "$CASE_ROOT/evidence.tgz" -C "$CASE_ROOT/evidence" .
+          "$CASE_ROOT/age/age" -e -r age170kpd8tgc705mhu4hxzq2qr7uraf53v4nlevqsf7p4n52cjfx95sag20f3 -o "$CASE_ROOT/sealed/result.tgz.age" "$CASE_ROOT/evidence.tgz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
         with:
-          name: synthetic-byte-study-replay-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/byte-study-replay/
-          if-no-files-found: warn
+          name: case23-sealed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/case23-once/sealed/result.tgz.age
+          if-no-files-found: error
           retention-days: 1
