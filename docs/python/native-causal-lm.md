@@ -14,6 +14,10 @@ For a trainable geometry that reads earlier hidden rows differently for each
 query, see [keyed prefix transport](keyed-prefix-transport.md). The example
 trains it, saves only the geometry, and restores it for cached inference.
 
+To change an external role vector while protecting two frozen prefixes, see
+[paired role updates](paired-role-updates.md). The example uses a small public
+fixture, not a downloaded checkpoint.
+
 ## Local Checkpoint to Logits
 
 ```python
