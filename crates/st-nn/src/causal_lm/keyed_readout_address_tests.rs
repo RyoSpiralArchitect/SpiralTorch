@@ -4,6 +4,8 @@ use CausalLmSuffixKeyValueAssignment::{Aligned, BoundOrderControl};
 mod key_init_tests;
 #[path = "keyed_readout_key_swap_tests.rs"]
 mod key_swap_tests;
+#[path = "keyed_readout_span_trajectory_tests.rs"]
+mod span_trajectory_tests;
 
 fn model() -> NativeCausalLm {
     let mut m = attach(load(), SITE);
