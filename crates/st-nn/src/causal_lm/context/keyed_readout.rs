@@ -62,7 +62,9 @@ pub use role::{
     CausalLmWitnessCreditUpdate,
 };
 pub use role::{
-    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
+    CausalLmSpanFit, CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy,
+    CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanLoss,
+    CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy, CausalLmSpanStep, CausalLmSpanUpdate,
     CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixBoundKeys,
     CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
@@ -73,7 +75,8 @@ pub use role::{
     CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
     CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
     CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
-    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    CausalLmSuffixViewCredit, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    NativeCausalLmSpanQueryGenerator, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};

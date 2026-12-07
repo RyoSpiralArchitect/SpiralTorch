@@ -63,7 +63,9 @@ pub use site::{
     CausalLmWitnessCreditUpdate,
 };
 pub use site::{
-    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
+    CausalLmSpanFit, CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy,
+    CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanLoss,
+    CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy, CausalLmSpanStep, CausalLmSpanUpdate,
     CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixBoundKeys,
     CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
@@ -74,7 +76,8 @@ pub use site::{
     CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
     CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
     CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
-    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    CausalLmSuffixViewCredit, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    NativeCausalLmSpanQueryGenerator, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 
 #[derive(Debug, Serialize)]

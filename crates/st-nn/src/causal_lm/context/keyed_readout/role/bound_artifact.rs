@@ -45,6 +45,14 @@ const KEY_VALUE_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v18";
 const OBSERVED_KEY_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v19";
 const OBSERVED_SPAN_SCHEMA: &str = "spiraltorch.bound_role_artifact.v20";
 const PREFIX_KEY_SPAN_SCHEMA: &str = "spiraltorch.bound_role_artifact.v21";
+#[path = "bound_span_query.rs"]
+mod span_query;
+pub use span_query::{
+    CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision,
+    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanQueryObservation,
+    CausalLmSpanQueryPolicy, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    NativeCausalLmSpanQueryGenerator,
+};
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;
 pub use suffix_learning::{
@@ -160,7 +168,10 @@ struct Runtime {
 
 impl Runtime {
     fn of(r: &NativeCausalLmKeyedReadout) -> CausalLmResult<Self> {
-        let m = &r.model;
+        Self::for_model(&r.model, r.slot, r.use_existing_pack)
+    }
+
+    fn for_model(m: &NativeCausalLm, slot: (usize, usize), packed: bool) -> CausalLmResult<Self> {
         Ok(Self {
             base_model_identity: m.base_model_identity().to_owned(),
             geometry_artifact_id: m
@@ -168,14 +179,14 @@ impl Runtime {
                 .ok_or("missing keyed geometry")?
                 .to_owned(),
             lora_artifact_id: m.lora_artifact_id().map(str::to_owned),
-            slot: r.slot,
+            slot,
             width: m.config.width,
             vocabulary: m.config.vocabulary,
             context: m.config.positions,
             readout_accumulator: m.readout_accumulator,
             forward_storage: m.forward_storage.as_str().to_owned(),
             use_existing_pack: m.forward_storage != CausalLmForwardStorage::OriginalPacked
-                && r.use_existing_pack,
+                && packed,
             host_attention_exp: m.host_attention_exp().to_owned(),
             host_gelu_tanh: m.host_gelu_tanh().to_owned(),
         })

@@ -290,6 +290,10 @@ declare module "spiraltorch-wasm" {
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
+        fitSpanKeySelector(model: NativeCausalLm, path: string, policyJson: string, planJson: string): NativeCausalLmSpanKeySelector;
+        prepareSpanInventory(model: NativeCausalLm, path: string, prefix: Uint32Array, maxCacheValues: number, policyJson: string): NativeCausalLmSpanInventory;
+        inventoryQueryGenerator(inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        spanQueryGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, boundary: number, cap: number, horizon: number): NativeCausalLmSpanQueryGenerator;
         withSourcePlane(): NativeCausalLmBoundRoleArtifact;
         readonly sourcePlaneGains: Float32Array | undefined;
         readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail' | undefined;
@@ -357,6 +361,34 @@ declare module "spiraltorch-wasm" {
         generator(readout: NativeCausalLmBoundRoleReadout, prompt: Uint32Array, configJson: string): NativeCausalLmBoundRoleGenerator;
         /** Keep the payload and its independent pin verbatim. Configured decoding needs the original IDs. */
         restoreGenerator(readout: NativeCausalLmBoundRoleReadout, payload: string, expectedId: string, prompt?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
+        free(): void;
+    }
+    export class NativeCausalLmSpanInventory {
+        private constructor();
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        free(): void;
+    }
+    export class NativeCausalLmSpanKeySelector {
+        private constructor();
+        readonly selectorId: string;
+        readonly parentId: string;
+        fitReportJson(): string;
+        toJson(): string;
+        static fromJson(raw: string, pin: string): NativeCausalLmSpanKeySelector;
+        queryGenerator(head: NativeCausalLmBoundRoleArtifact, inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        free(): void;
+    }
+    export class NativeCausalLmSpanQueryGenerator {
+        selectionJson(): string | undefined;
+        inventoryJson(): string | undefined;
+        private constructor();
+        readonly parentId: string;
+        readonly policyId: string;
+        readonly finishReason: "length" | "eos" | undefined;
+        observationJson(): string;
+        stepWithLogits(): [string, Float32Array] | undefined;
+        stepTokenId(): number | undefined;
         free(): void;
     }
     export class NativeCausalLmBoundRoleGenerator {

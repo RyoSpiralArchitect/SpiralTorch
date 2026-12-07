@@ -826,6 +826,127 @@ impl NativeCausalLmPreparedBoundRoleMatch {
 pub struct NativeCausalLmBoundRoleGenerator(Generator);
 
 #[wasm_bindgen]
+pub struct NativeCausalLmSpanQueryGenerator(st_nn::causal_lm::NativeCausalLmSpanQueryGenerator);
+
+#[wasm_bindgen]
+pub struct NativeCausalLmSpanKeySelector(st_nn::causal_lm::NativeCausalLmSpanKeySelector);
+#[wasm_bindgen]
+impl NativeCausalLmSpanKeySelector {
+    #[wasm_bindgen(getter,js_name=selectorId)]
+    pub fn selector_id(&self) -> String {
+        self.0.selector_id().into()
+    }
+    #[wasm_bindgen(getter,js_name=parentId)]
+    pub fn parent_id(&self) -> String {
+        self.0.parent_id().into()
+    }
+    #[wasm_bindgen(js_name=fitReportJson)]
+    pub fn fit_report_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(self.0.report()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=toJson)]
+    pub fn to_json(&self) -> Result<String, JsValue> {
+        self.0.to_json().map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=fromJson)]
+    pub fn from_json(raw: &JsString, pin: &JsString) -> Result<Self, JsValue> {
+        use st_nn::causal_lm::NativeCausalLmSpanKeySelector as S;
+        let id = bounded_json_string_from_js(pin, 71, "span selector pin")?;
+        let raw = bounded_json_string_from_js(raw, S::MAX_BYTES as u64, "span selector artifact")?;
+        S::from_json(raw.as_bytes(), &id)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=queryGenerator)]
+    pub fn query_generator(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        inventory: &NativeCausalLmSpanInventory,
+        suffix: &Uint32Array,
+        horizon: &JsValue,
+    ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let h = js_u32(horizon, "span selector horizon")? as usize;
+        let n = id_count(suffix, WINDOW_IDS)?;
+        self.0
+            .input_count(&head.0, &inventory.0, n, h)
+            .map_err(js_error)?;
+        self.0
+            .query_generator(&head.0, &inventory.0, &admitted_ids(suffix, n)?, h)
+            .map(NativeCausalLmSpanQueryGenerator)
+            .map_err(js_error)
+    }
+}
+
+#[wasm_bindgen]
+pub struct NativeCausalLmSpanInventory(st_nn::causal_lm::NativeCausalLmSpanInventory);
+#[wasm_bindgen]
+impl NativeCausalLmSpanInventory {
+    #[wasm_bindgen(getter,js_name=tokenCount)]
+    pub fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+    #[wasm_bindgen(getter,js_name=cacheValues)]
+    pub fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+}
+
+#[wasm_bindgen]
+impl NativeCausalLmSpanQueryGenerator {
+    #[wasm_bindgen(js_name=selectionJson)]
+    pub fn selection_json(&self) -> Result<Option<String>, JsValue> {
+        self.0
+            .selection()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=inventoryJson)]
+    pub fn inventory_json(&self) -> Result<Option<String>, JsValue> {
+        self.0
+            .inventory()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(getter,js_name=parentId)]
+    pub fn parent_id(&self) -> String {
+        self.0.parent_id().to_owned()
+    }
+    #[wasm_bindgen(getter,js_name=policyId)]
+    pub fn policy_id(&self) -> String {
+        self.0.policy_id().to_owned()
+    }
+    #[wasm_bindgen(getter,js_name=finishReason)]
+    pub fn finish_reason(&self) -> Option<String> {
+        self.0.finish_reason().map(str::to_owned)
+    }
+    #[wasm_bindgen(js_name=observationJson)]
+    pub fn observation_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(self.0.observation()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=stepWithLogits,unchecked_return_type="[string, Float32Array] | undefined")]
+    pub fn step_with_logits(&mut self) -> Result<JsValue, JsValue> {
+        let Some((step, row)) = self.0.step_with_logits().map_err(js_error)? else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let json = serde_json::to_string(&step).map_err(js_error)?;
+        Ok(js_sys::Array::of2(
+            &JsValue::from_str(&json),
+            Float32Array::from(row.data()).as_ref(),
+        )
+        .into())
+    }
+    #[wasm_bindgen(js_name=stepTokenId)]
+    pub fn step_token_id(&mut self) -> Result<Option<u32>, JsValue> {
+        self.0
+            .step_with_logits()
+            .map(|r| r.map(|(s, _)| s.token_id as u32))
+            .map_err(js_error)
+    }
+}
+
+#[wasm_bindgen]
 pub struct NativeCausalLmBoundRoleReleaseUpdate {
     report: String,
     artifact: Option<Artifact>,
@@ -1279,6 +1400,93 @@ impl NativeCausalLmBoundRoleArtifact {
 
 #[wasm_bindgen]
 impl NativeCausalLmBoundRoleArtifact {
+    #[wasm_bindgen(js_name=fitSpanKeySelector)]
+    pub fn fit_span_key_selector(
+        &self,
+        model: &NativeCausalLm,
+        path: &JsString,
+        policy_json: &JsString,
+        plan_json: &JsString,
+    ) -> Result<NativeCausalLmSpanKeySelector, JsValue> {
+        use st_nn::causal_lm::{CausalLmSpanInventoryPolicy, CausalLmSpanKeyFitPlan};
+        let site = geometry_site(path)?;
+        let policy =
+            small_json::<CausalLmSpanInventoryPolicy>(policy_json, "span inventory policy")?;
+        let raw = bounded_json_string_from_js(
+            plan_json,
+            CausalLmSpanKeyFitPlan::MAX_BYTES as u64,
+            "span selector plan",
+        )?;
+        let plan = CausalLmSpanKeyFitPlan::from_json(raw.as_bytes()).map_err(js_error)?;
+        self.0
+            .fit_span_key_selector(&model.model, &site, policy, &plan)
+            .map(NativeCausalLmSpanKeySelector)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=prepareSpanInventory)]
+    pub fn prepare_span_inventory(
+        &self,
+        model: &NativeCausalLm,
+        path: &JsString,
+        prefix: &Uint32Array,
+        max_cache_values: &JsValue,
+        policy_json: &JsString,
+    ) -> Result<NativeCausalLmSpanInventory, JsValue> {
+        let cap = cache_value_limit(max_cache_values)?;
+        let site = geometry_site(path)?;
+        let policy = small_json::<st_nn::causal_lm::CausalLmSpanInventoryPolicy>(
+            policy_json,
+            "span inventory policy",
+        )?;
+        let n = id_count(prefix, WINDOW_IDS)?;
+        self.0
+            .span_inventory_input_count(&model.model, &site, n, cap, policy)
+            .map_err(js_error)?;
+        self.0
+            .prepare_span_inventory(&model.model, &site, &admitted_ids(prefix, n)?, cap, policy)
+            .map(NativeCausalLmSpanInventory)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=inventoryQueryGenerator)]
+    pub fn inventory_query_generator(
+        &self,
+        inventory: &NativeCausalLmSpanInventory,
+        suffix: &Uint32Array,
+        horizon: &JsValue,
+    ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let h = js_u32(horizon, "generation horizon")? as usize;
+        let n = id_count(suffix, WINDOW_IDS)?;
+        self.0
+            .inventory_query_input_count(&inventory.0, n, h)
+            .map_err(js_error)?;
+        self.0
+            .inventory_query_generator(&inventory.0, &admitted_ids(suffix, n)?, h)
+            .map(NativeCausalLmSpanQueryGenerator)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=spanQueryGenerator)]
+    pub fn span_query_generator(
+        &self,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        boundary: &JsValue,
+        cap: &JsValue,
+        horizon: &JsValue,
+    ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let policy = st_nn::causal_lm::CausalLmSpanQueryPolicy {
+            boundary_id: js_u32(boundary, "question boundary")? as usize,
+            max_query_tokens: js_u32(cap, "question token cap")? as usize,
+        };
+        let max = js_u32(horizon, "generation horizon")? as usize;
+        let n = id_count(suffix, WINDOW_IDS)?;
+        self.0
+            .span_query_input_count(&prefix.0, n, policy, max)
+            .map_err(js_error)?;
+        self.0
+            .span_query_generator(&prefix.0, &admitted_ids(suffix, n)?, policy, max)
+            .map(NativeCausalLmSpanQueryGenerator)
+            .map_err(js_error)
+    }
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name=prepareMatchedContrast)]
     pub fn prepare_matched_contrast(

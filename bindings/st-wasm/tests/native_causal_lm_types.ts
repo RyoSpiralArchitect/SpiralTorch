@@ -1,7 +1,31 @@
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
-import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
+import {NativeCausalLmBoundRoleArtifact, NativeCausalLmSpanKeySelector} from 'spiraltorch-wasm';
+import type {NativeCausalLmSpanInventory, NativeCausalLmSpanQueryGenerator} from 'spiraltorch-wasm';
+
+export function fitAndReadOmission(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact,
+    inv: NativeCausalLmSpanInventory, suffix: Uint32Array, grammar: string, labels: string) {
+    const fitted = head.fitSpanKeySelector(model, 'transformer.h.11.mlp', grammar, labels);
+    try {
+        const restored = NativeCausalLmSpanKeySelector.fromJson(fitted.toJson(), fitted.selectorId);
+        try {
+            const cursor = restored.queryGenerator(head, inv, suffix, 4);
+            try { return {decision: cursor.selectionJson(), token: cursor.stepTokenId(), fit: restored.fitReportJson()}; }
+            finally { cursor.free(); }
+        } finally { restored.free(); }
+    } finally { fitted.free(); }
+}
+
+export function firstInventoryToken(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact,
+    prefix: Uint32Array, suffix: Uint32Array): number | undefined {
+    const inventory: NativeCausalLmSpanInventory = head.prepareSpanInventory(model,
+        'transformer.h.11.mlp', prefix, 65536, '{"boundary_id":13,"max_prefix_tokens":20,"max_query_tokens":5}');
+    try {
+        const cursor: NativeCausalLmSpanQueryGenerator = head.inventoryQueryGenerator(inventory, suffix, 4);
+        try { return cursor.stepTokenId(); } finally { cursor.free(); }
+    } finally { inventory.free(); }
+}
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';

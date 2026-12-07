@@ -1259,6 +1259,120 @@ impl PyBoundRoleArtifact {
 #[pymethods]
 impl PyBoundRoleArtifact {
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(model,path,plan,*,boundary_id,max_prefix_tokens,max_query_tokens))]
+    fn fit_span_key_selector(
+        &self,
+        py: Python<'_>,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_prefix_tokens: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanKeySelector> {
+        use st_nn::causal_lm::{CausalLmSpanInventoryPolicy, CausalLmSpanKeyFitPlan};
+        let site = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(site.as_bytes()).map_err(error)?;
+        let data = session_input::payload_with_limit(plan, CausalLmSpanKeyFitPlan::MAX_BYTES)?;
+        let policy = CausalLmSpanInventoryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_prefix_tokens: dimension(max_prefix_tokens)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        let bytes = data.as_bytes();
+        py.detach(|| {
+            self.0.fit_span_key_selector(
+                &model.inner,
+                site,
+                policy,
+                &CausalLmSpanKeyFitPlan::from_json(bytes)?,
+            )
+        })
+        .map(PySpanKeySelector)
+        .map_err(error)
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(model,path,prefix_ids,*,boundary_id,max_prefix_tokens,max_query_tokens,max_cache_values=None))]
+    fn prepare_span_inventory(
+        &self,
+        py: Python<'_>,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        prefix_ids: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_prefix_tokens: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySpanInventory> {
+        let label = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(label.as_bytes()).map_err(error)?;
+        let cap = limit(
+            max_cache_values,
+            NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+        )?;
+        let policy = st_nn::causal_lm::CausalLmSpanInventoryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_prefix_tokens: dimension(max_prefix_tokens)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        let n = self
+            .0
+            .span_inventory_input_count(&model.inner, site, prefix_ids.len()?, cap, policy)
+            .map_err(error)?;
+        let ids = tokens(prefix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_span_inventory(&model.inner, site, &ids, cap, policy)
+        })
+        .map(PySpanInventory)
+        .map_err(error)
+    }
+    #[pyo3(signature=(inventory,suffix_ids,*,max_new_tokens))]
+    fn inventory_query_generator(
+        &self,
+        py: Python<'_>,
+        inventory: &PySpanInventory,
+        suffix_ids: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let h = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .inventory_query_input_count(&inventory.0, suffix_ids.len()?, h)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.inventory_query_generator(&inventory.0, &ids, h))
+            .map(PySpanQueryGenerator)
+            .map_err(error)
+    }
+    #[pyo3(signature=(prefix, suffix_ids, *, boundary_id, max_query_tokens, max_new_tokens))]
+    fn span_query_generator(
+        &self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let policy = st_nn::causal_lm::CausalLmSpanQueryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        let horizon = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .span_query_input_count(&prefix.0, suffix_ids.len()?, policy, horizon)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .span_query_generator(&prefix.0, &ids, policy, horizon)
+        })
+        .map(PySpanQueryGenerator)
+        .map_err(error)
+    }
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(low, high, low_ids, high_ids, *, low_target, high_target))]
     fn prepare_matched_contrast(
         &self,
@@ -2304,6 +2418,134 @@ impl PyBoundRoleArtifact {
     }
 }
 
+#[pyclass(name = "NativeCausalLmSpanInventory", module = "spiraltorch", frozen)]
+struct PySpanInventory(st_nn::causal_lm::NativeCausalLmSpanInventory);
+#[pymethods]
+impl PySpanInventory {
+    #[getter]
+    fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+}
+
+#[pyclass(name = "NativeCausalLmSpanKeySelector", module = "spiraltorch", frozen)]
+struct PySpanKeySelector(st_nn::causal_lm::NativeCausalLmSpanKeySelector);
+#[pymethods]
+impl PySpanKeySelector {
+    #[getter]
+    fn selector_id(&self) -> &str {
+        self.0.selector_id()
+    }
+    #[getter]
+    fn parent_id(&self) -> &str {
+        self.0.parent_id()
+    }
+    #[getter]
+    fn fit_report(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(py, &serde_json::to_value(self.0.report()).map_err(error)?)
+    }
+    fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.0.to_json()).map_err(error)
+    }
+    #[staticmethod]
+    #[pyo3(signature=(payload,*,expected_id))]
+    fn from_json(
+        py: Python<'_>,
+        payload: &Bound<'_, PyAny>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::NativeCausalLmSpanKeySelector as Selector;
+        let pin = session_input::pin(expected_id)?;
+        let data = session_input::payload_with_limit(payload, Selector::MAX_BYTES)?;
+        let bytes = data.as_bytes();
+        py.detach(|| Selector::from_json(bytes, &pin))
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(head,inventory,suffix_ids,*,max_new_tokens))]
+    fn query_generator(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        inventory: &PySpanInventory,
+        suffix_ids: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let h = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .input_count(&head.0, &inventory.0, suffix_ids.len()?, h)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.query_generator(&head.0, &inventory.0, &ids, h))
+            .map(PySpanQueryGenerator)
+            .map_err(error)
+    }
+}
+
+#[pyclass(name = "NativeCausalLmSpanQueryGenerator", module = "spiraltorch")]
+struct PySpanQueryGenerator(st_nn::causal_lm::NativeCausalLmSpanQueryGenerator);
+
+#[pymethods]
+impl PySpanQueryGenerator {
+    #[getter]
+    fn selection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(
+            py,
+            &serde_json::to_value(self.0.selection()).map_err(error)?,
+        )
+    }
+    #[getter]
+    fn inventory(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(
+            py,
+            &serde_json::to_value(self.0.inventory()).map_err(error)?,
+        )
+    }
+    #[getter]
+    fn parent_id(&self) -> &str {
+        self.0.parent_id()
+    }
+    #[getter]
+    fn policy_id(&self) -> &str {
+        self.0.policy_id()
+    }
+    #[getter]
+    fn finish_reason(&self) -> Option<&'static str> {
+        self.0.finish_reason()
+    }
+    #[getter]
+    fn observation(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(
+            py,
+            &serde_json::to_value(self.0.observation()).map_err(error)?,
+        )
+    }
+    fn step_with_logits(
+        &mut self,
+        py: Python<'_>,
+    ) -> PyResult<Option<(Py<PyAny>, crate::tensor::PyTensor)>> {
+        py.detach(|| self.0.step_with_logits())
+            .map_err(error)?
+            .map(|(step, row)| {
+                Ok((
+                    crate::json::json_to_py(py, &serde_json::to_value(step).map_err(error)?)?,
+                    crate::tensor::PyTensor::from_tensor(row),
+                ))
+            })
+            .transpose()
+    }
+    fn step_token_id(&mut self, py: Python<'_>) -> PyResult<Option<usize>> {
+        py.detach(|| self.0.step_with_logits())
+            .map(|r| r.map(|(s, _)| s.token_id))
+            .map_err(error)
+    }
+}
+
 #[pyclass(name = "NativeCausalLmBoundRoleGenerator", module = "spiraltorch")]
 struct PyBoundRoleGenerator(NativeCausalLmBoundRoleGenerator);
 
@@ -2705,6 +2947,9 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPreparedBoundRoleContinuation>()?;
     module.add_class::<PyPreparedReleaseBank>()?;
     module.add_class::<PyBoundRoleGenerator>()?;
+    module.add_class::<PySpanQueryGenerator>()?;
+    module.add_class::<PySpanInventory>()?;
+    module.add_class::<PySpanKeySelector>()?;
     module.add_class::<PyBoundRolePrefix>()?;
     module.add_class::<PyPositionedRoleProbe>()?;
     module.add_class::<PySuffixPositionPair>()?;

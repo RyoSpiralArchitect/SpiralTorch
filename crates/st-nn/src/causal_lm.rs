@@ -141,7 +141,9 @@ pub use context::{
     CausalLmWitnessCreditUpdate,
 };
 pub use context::{
-    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
+    CausalLmSpanFit, CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy,
+    CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanLoss,
+    CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy, CausalLmSpanStep, CausalLmSpanUpdate,
     CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixBoundKeys,
     CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
@@ -152,7 +154,8 @@ pub use context::{
     CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
     CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
     CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
-    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    CausalLmSuffixViewCredit, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    NativeCausalLmSpanQueryGenerator, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{

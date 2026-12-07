@@ -21,7 +21,9 @@ mod source_plane;
 #[path = "suffix_readout.rs"]
 mod suffix_readout;
 pub use bound_artifact::{
-    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
+    CausalLmSpanFit, CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy,
+    CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanLoss,
+    CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy, CausalLmSpanStep, CausalLmSpanUpdate,
     CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
     CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
     CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric,
@@ -30,7 +32,8 @@ pub use bound_artifact::{
     CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore,
     CausalLmSuffixPairReduction, CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight,
     CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
-    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    CausalLmSuffixViewCredit, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    NativeCausalLmSpanQueryGenerator, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
     NativeCausalLmSuffixPositionPair,
 };
 pub use bound_role_carrier::CausalLmPrefixCueCarrier;
