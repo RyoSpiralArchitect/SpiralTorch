@@ -5,9 +5,10 @@ use super::super::{
     common_direction::{search, MAX_SEARCH_STEPS},
     paired_step::{margin_change, validate_role_step_radius},
 };
+use super::continuation::ContinuationPass;
 use super::*;
 use crate::causal_lm::CausalLmBoundRoleObjective;
-use st_tensor::classification::RivalCrossEntropy;
+use st_tensor::classification::{BoundPairComponent, RivalCrossEntropy};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +96,23 @@ pub struct CausalLmBoundRoleNllUpdate {
     pub artifact: Option<NativeCausalLmBoundRoleArtifact>,
 }
 
+/// Independent role-only candidates from one frozen origin, not successive updates.
+pub struct CausalLmBoundRoleNllAlternatives {
+    pub full: CausalLmBoundRoleNllUpdate,
+    pub membership: CausalLmBoundRoleNllUpdate,
+    pub conditional: CausalLmBoundRoleNllUpdate,
+}
+
+impl CausalLmBoundRoleNllAlternatives {
+    pub fn into_named(self) -> [(&'static str, CausalLmBoundRoleNllUpdate); 3] {
+        [
+            ("full", self.full),
+            ("membership", self.membership),
+            ("conditional", self.conditional),
+        ]
+    }
+}
+
 fn minimum_foil_gain(
     before: &CausalLmBoundRoleContinuationReport,
     after: &CausalLmBoundRoleContinuationReport,
@@ -149,24 +167,72 @@ impl NativeCausalLmBoundRoleArtifact {
         plan: &CausalLmBoundRoleNllPlan,
         recipe: Option<CausalLmBoundRoleObjective>,
     ) -> CausalLmResult<CausalLmBoundRoleNllUpdate> {
-        use CausalLmPairedRoleCommonStatus::*;
+        let [origin] = self.nll_origins(continuations, plan, [recipe])?;
+        self.nll_candidate(continuations, plan, recipe, origin)
+    }
+
+    /// Evaluate full CE and both observed-pair factors from the same role.
+    /// Project each origin decision once; search, round and score each trial
+    /// independently, including all guard-only cases and protected foils.
+    pub fn propose_continuation_nll_alternatives(
+        &self,
+        continuations: &[&NativeCausalLmPreparedBoundRoleContinuation],
+        plan: &CausalLmBoundRoleNllPlan,
+    ) -> CausalLmResult<CausalLmBoundRoleNllAlternatives> {
+        let group = |bound_pair| Some(CausalLmBoundRoleObjective::BoundPair { bound_pair });
+        let membership = group(BoundPairComponent::Membership);
+        let conditional = group(BoundPairComponent::Conditional);
+        let [a, b, c] = self.nll_origins(continuations, plan, [None, membership, conditional])?;
+        Ok(CausalLmBoundRoleNllAlternatives {
+            full: self.nll_candidate(continuations, plan, None, a)?,
+            membership: self.nll_candidate(continuations, plan, membership, b)?,
+            conditional: self.nll_candidate(continuations, plan, conditional, c)?,
+        })
+    }
+
+    fn nll_origins<const N: usize>(
+        &self,
+        continuations: &[&NativeCausalLmPreparedBoundRoleContinuation],
+        plan: &CausalLmBoundRoleNllPlan,
+        recipes: [Option<CausalLmBoundRoleObjective>; N],
+    ) -> CausalLmResult<[Vec<ContinuationPass>; N]> {
         plan.admit_case_count(continuations.len())?;
-        if let Some(value) = recipe {
+        for value in recipes.iter().flatten() {
             value.validate(self.payload.runtime.vocabulary)?;
         }
         let mut count = 0usize;
         for (&sample, options) in continuations.iter().zip(&plan.cases) {
+            for r in recipes.iter().flatten() {
+                r.admit_target_count(sample.target_count())?;
+            }
             count = count
                 .checked_add(sample.target_count())
                 .filter(|&n| n <= CausalLmBoundRoleNllPlan::MAX_DECISIONS)
                 .ok_or("bound role NLL exceeds its total decision budget")?;
             sample.admit_score(self, options.role_release, options.protect_foils)?;
         }
-        let mut checks = Vec::with_capacity(continuations.len());
-        let mut gradients = Vec::with_capacity(continuations.len());
+        let mut origins = std::array::from_fn(|_| Vec::with_capacity(continuations.len()));
         for (&sample, options) in continuations.iter().zip(&plan.cases) {
-            let pass =
-                sample.score_pass(self, options.role_release, !options.guard_only, recipe)?;
+            let passes =
+                sample.score_passes(self, options.role_release, !options.guard_only, recipes)?;
+            for (origin, pass) in origins.iter_mut().zip(passes) {
+                origin.push(pass);
+            }
+        }
+        Ok(origins)
+    }
+
+    fn nll_candidate(
+        &self,
+        continuations: &[&NativeCausalLmPreparedBoundRoleContinuation],
+        plan: &CausalLmBoundRoleNllPlan,
+        recipe: Option<CausalLmBoundRoleObjective>,
+        origin: Vec<ContinuationPass>,
+    ) -> CausalLmResult<CausalLmBoundRoleNllUpdate> {
+        use CausalLmPairedRoleCommonStatus::*;
+        let mut checks = Vec::with_capacity(origin.len());
+        let mut gradients = Vec::with_capacity(origin.len());
+        for (pass, options) in origin.into_iter().zip(&plan.cases) {
             if let Some(g) = pass.mean_logp_gradient {
                 gradients.push(g);
             }
@@ -183,12 +249,17 @@ impl NativeCausalLmBoundRoleArtifact {
         let direction = search(gradients, MAX_SEARCH_STEPS)?;
         let mut update = CausalLmBoundRoleNllUpdate {
             report: CausalLmBoundRoleNllReport {
-                schema: if matches!(recipe, Some(CausalLmBoundRoleObjective::BoundPair { .. })) {
-                    "spiraltorch.bound_role_continuation_pair_step.v1"
-                } else if recipe.is_some() {
-                    "spiraltorch.bound_role_continuation_rival_step.v1"
-                } else {
-                    "spiraltorch.bound_role_continuation_nll_step.v1"
+                schema: match recipe {
+                    Some(CausalLmBoundRoleObjective::BoundPair { .. }) => {
+                        "spiraltorch.bound_role_continuation_pair_step.v1"
+                    }
+                    Some(CausalLmBoundRoleObjective::RivalAt { .. }) => {
+                        "spiraltorch.bound_role_continuation_decision_rival_step.v1"
+                    }
+                    Some(CausalLmBoundRoleObjective::Rival(_)) => {
+                        "spiraltorch.bound_role_continuation_rival_step.v1"
+                    }
+                    None => "spiraltorch.bound_role_continuation_nll_step.v1",
                 },
                 site: self.payload.site,
                 origin_artifact_id: self.artifact_id().to_owned(),

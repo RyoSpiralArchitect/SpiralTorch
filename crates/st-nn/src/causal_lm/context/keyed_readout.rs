@@ -4,6 +4,7 @@ mod axis_fit;
 mod expansion;
 mod role;
 pub use axis_fit::{CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions};
+pub use role::CausalLmDecisionRivalTransition;
 pub use role::{
     admit_paired_role_bank, prepare_paired_bound_role_origin,
     prepare_paired_bound_role_origin_with_route_policy, propose_paired_bound_role_backtracked_step,
@@ -16,9 +17,9 @@ pub use role::{
     CausalLmBoundRoleContinuationStep, CausalLmBoundRoleContinuationTarget,
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
     CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore, CausalLmBoundRoleMatchUpdate,
-    CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan,
-    CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate, CausalLmBoundRolePair,
-    CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
+    CausalLmBoundRoleNllAlternatives, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRolePair, CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
     CausalLmBoundRoleReleaseBankCaseReport, CausalLmBoundRoleReleaseBankObservation,
     CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleaseBankReport,
     CausalLmBoundRoleReleaseBankUpdate, CausalLmBoundRoleReleaseCalibrationReport,

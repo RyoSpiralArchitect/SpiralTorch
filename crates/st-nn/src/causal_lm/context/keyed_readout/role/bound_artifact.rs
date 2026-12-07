@@ -47,9 +47,12 @@ pub use centered_decision::{
 };
 #[path = "bound_decision_learning.rs"]
 mod decision_learning;
+#[path = "bound_rival_transition.rs"]
+mod rival_transition;
 pub use decision_learning::{
     CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
 };
+pub use rival_transition::CausalLmDecisionRivalTransition;
 
 #[path = "bound_role_content_precision.rs"]
 mod content_precision;
@@ -63,8 +66,8 @@ pub use content_precision::{
 #[path = "bound_role_continuation_nll.rs"]
 mod continuation_nll;
 pub use continuation_nll::{
-    CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan,
-    CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRoleNllAlternatives, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
 };
 #[path = "bound_role_release_bank.rs"]
 mod release_bank;

@@ -6,6 +6,7 @@ mod margin;
 mod site;
 pub use contrast::CausalLmNormalizedRoleContrast;
 pub use margin::CausalLmRoleMarginProposal;
+pub use site::CausalLmDecisionRivalTransition;
 pub use site::{
     admit_paired_role_bank, prepare_paired_bound_role_origin,
     prepare_paired_bound_role_origin_with_route_policy, propose_paired_bound_role_backtracked_step,
@@ -18,9 +19,9 @@ pub use site::{
     CausalLmBoundRoleContinuationStep, CausalLmBoundRoleContinuationTarget,
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
     CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore, CausalLmBoundRoleMatchUpdate,
-    CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan,
-    CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate, CausalLmBoundRolePair,
-    CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
+    CausalLmBoundRoleNllAlternatives, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRolePair, CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
     CausalLmBoundRoleReleaseBankCaseReport, CausalLmBoundRoleReleaseBankObservation,
     CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleaseBankReport,
     CausalLmBoundRoleReleaseBankUpdate, CausalLmBoundRoleReleaseCalibrationReport,

@@ -63,6 +63,48 @@ class BoundRoleTest(unittest.TestCase):
         values = [0., -0., 1.25, -2.5]
         self.assertEqual(st.Tensor(values, shape=(2, 2)).to_f32le_bytes(), pack("<4f", *values))
 
+    def test_rival_transition_against_two_full_rows(self):
+        v = self.readout([2, 1, 7, 0, 4])
+        make = st.NativeCausalLmBoundRoleArtifact.from_readouts
+        a = make([v], SHARED, [0.25] * 9, 1., site="residual")
+        b = make([v], SHARED, [-0.375] * 9, 1., site="normalized")
+        x = v.prepare_continuation('{"targets":[{"token_id":7},{"token_id":1}]}')
+        release = '{"hold_steps":0,"fade_steps":2,"final_scale":0.25}'
+        z, w = [x.decision_logits(u, 2, role_release_json=release) for u in (a, b)]
+        r = x.compare_decision_rivals(a, b, 2, role_release_json=release)
+        rival = lambda row: max((i for i in range(len(row)) if i != 1), key=row.__getitem__)
+        i, j = rival(z), rival(w)
+        self.assertEqual((r["before"]["strongest_rival_id"], r["after"]["strongest_rival_id"]), (i, j))
+        self.assertEqual((r["fixed_rival_gain"], r["takeover_cost"], r["realized_gain"]),
+                         (math.fsum([w[1], -w[i], -z[1], z[i]]), w[j]-w[i],
+                          math.fsum([w[1], -w[j], -z[1], z[i]])))
+        self.assertEqual((r["bound_ids"], r["role_scale"], r["preparation_id"]), ([7, 4], 0.25, x.preparation_id))
+        self.assertEqual(x.compare_decision_rivals(a, a, 1)["realized_gain"], 0)
+        for bad in (True, 0, 3):
+            with self.assertRaises((TypeError, ValueError)):
+                x.compare_decision_rivals(a, b, bad)
+
+    def test_decision_scoped_rivals_are_training_only(self):
+        view = self.readout([2, 1, 7, 0, 4])
+        role = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+            [view], SHARED, [0.125] * 9, 1., site="residual"
+        )
+        sample = view.prepare_continuation('{"targets":[{"token_id":7},{"token_id":4}]}')
+        obj = '{"at_decision":2,"competition":{"rivals":1,"mix":0.5}}'
+        plan = '{"cases":[{}],"max_distance":0.015625}'
+        before = role.to_json()
+        score = sample.score(role, objective_json=obj)
+        self.assertEqual(score["competition_decision"], 2)
+        self.assertEqual(["competition" in step for step in score["steps"]], [False, True])
+        self.assertEqual(score["mean_nll"], sample.score(role)["mean_nll"])
+        report, candidate = role.propose_continuation_nll_step([sample], plan, objective_json=obj)
+        self.assertEqual(report["checks"][0]["before"], score)
+        self.assertEqual(candidate is not None, report["status"] == "accepted")
+        self.assertEqual(role.to_json(), before)
+        short = view.prepare_continuation('{"targets":[{"token_id":4}]}')
+        with self.assertRaises((ValueError, RuntimeError)):
+            short.score(role, objective_json=obj)
+
     def test_first_source_plane_forms_are_training_only_and_bounded(self):
         view = self.readout([2, 1, 7, 0, 4])
         prior = st.NativeCausalLmBoundRoleArtifact.from_readouts(
@@ -110,6 +152,30 @@ class BoundRoleTest(unittest.TestCase):
         for bad, distance in [(forms, True), (forms, float("nan")), ([7, 4], 0.1), ([7, 4, 5, 5], 0.1)]:
             with self.assertRaises((TypeError, ValueError, RuntimeError)):
                 case.propose_source_plane_alternatives(role, bad, max_distance=distance)
+
+    def test_continuation_nll_alternatives_are_independent_guarded_candidates(self):
+        v = self.readout([2, 1, 7, 0, 4])
+        role = st.NativeCausalLmBoundRoleArtifact.from_readouts([v], SHARED, [0.25] * 9, 1., site="normalized")
+        def sample(t):
+            return v.prepare_continuation(json.dumps({"targets": [{"token_id": i, "foil_id": 1} for i in t]}))
+        bank = [sample([7, 5]), sample([4, 7])]
+        plan = json.dumps({"cases": [{}, {"guard_only": True, "protect_foils": True}], "max_distance": 1/64}).encode()
+        original = role.to_json()
+        alternatives = role.propose_continuation_nll_alternatives(bank, plan)
+        self.assertEqual(set(alternatives), {"full", "membership", "conditional"})
+        for name, (r, a) in alternatives.items():
+            objective = None if name == "full" else json.dumps({"bound_pair": name})
+            separate, expected = role.propose_continuation_nll_step(bank, plan, objective_json=objective)
+            self.assertEqual(json.dumps(r, sort_keys=True), json.dumps(separate, sort_keys=True))
+            self.assertEqual(a.to_json() if a else None, expected.to_json() if expected else None)
+        self.assertEqual(role.to_json(), original)
+        with self.assertRaises((TypeError, ValueError, RuntimeError)):
+            role.propose_continuation_nll_alternatives([object(), bank[1]], plan)
+        class Oversized:
+            def __len__(self): return 9
+            def __getitem__(self, i): raise AssertionError("read a rejected collection")
+        with self.assertRaises((TypeError, ValueError, RuntimeError)):
+            role.propose_continuation_nll_alternatives(Oversized(), plan)
 
     def test_history_aware_sampler_refuses_a_different_sequence_and_replays_chunks(self):
         prefix = [0, 9, 7, 1, 4]

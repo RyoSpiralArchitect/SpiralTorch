@@ -179,6 +179,7 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmPreparedBoundRoleContinuation {
+        compareDecisionRivalsJson(origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): string;
         scoreSourcePlaneJson(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', releaseJson?: string | null): string;
         proposeSourcePlaneStep(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSourcePlaneAlternatives(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, maxDistance: number, releaseJson?: string | null): Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>;
@@ -239,6 +240,7 @@ declare module "spiraltorch-wasm" {
         toJson(): string;
         roleLogits(readout: NativeCausalLmBoundRoleReadout): Float32Array;
         proposeContinuationNllStep(cases: NativeCausalLmBoundRoleNllCases, planJson: string, competitionJson?: string | null, objectiveJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeContinuationNllAlternatives(cases: NativeCausalLmBoundRoleNllCases, planJson: string): Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>;
         greedyGenerator(readout: NativeCausalLmBoundRoleReadout, maxNewTokens: number, eosIds?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
         generator(readout: NativeCausalLmBoundRoleReadout, prompt: Uint32Array, configJson: string): NativeCausalLmBoundRoleGenerator;
         /** Keep the payload and its independent pin verbatim. Configured decoding needs the original IDs. */

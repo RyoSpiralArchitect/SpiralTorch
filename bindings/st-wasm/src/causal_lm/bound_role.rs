@@ -99,6 +99,15 @@ pub struct NativeCausalLmPreparedBoundRoleContinuation(Arc<PreparedContinuation>
 #[derive(Default)]
 pub struct NativeCausalLmBoundRoleNllCases(Vec<Arc<PreparedContinuation>>);
 
+fn nll_plan(text: &JsString) -> Result<CausalLmBoundRoleNllPlan, JsValue> {
+    let text = bounded_json_string_from_js(
+        text,
+        CausalLmBoundRoleNllPlan::MAX_JSON_BYTES as u64,
+        "bound role NLL plan",
+    )?;
+    CausalLmBoundRoleNllPlan::from_json(text.as_bytes()).map_err(js_error)
+}
+
 #[wasm_bindgen]
 impl NativeCausalLmBoundRoleNllCases {
     #[wasm_bindgen(constructor)]
@@ -168,6 +177,25 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             )
             .map_err(js_error)?;
         Ok(Float32Array::from(row.as_slice()))
+    }
+    #[wasm_bindgen(js_name=compareDecisionRivalsJson)]
+    pub fn compare_decision_rivals_json(
+        &self,
+        origin: &NativeCausalLmBoundRoleArtifact,
+        trial: &NativeCausalLmBoundRoleArtifact,
+        #[wasm_bindgen(unchecked_param_type = "number")] decision: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<String, JsValue> {
+        let report = self
+            .0
+            .compare_decision_rivals(
+                &origin.0,
+                &trial.0,
+                js_u32(decision, "decision")? as usize,
+                continuation_release(role_release_json)?,
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
     }
     #[wasm_bindgen(js_name=scoreDecisionJson)]
     pub fn score_decision_json(
@@ -1010,12 +1038,7 @@ impl NativeCausalLmBoundRoleArtifact {
         competition_json: Option<JsString>,
         objective_json: Option<JsString>,
     ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
-        let text = bounded_json_string_from_js(
-            plan_json,
-            CausalLmBoundRoleNllPlan::MAX_JSON_BYTES as u64,
-            "bound role NLL plan",
-        )?;
-        let plan = CausalLmBoundRoleNllPlan::from_json(text.as_bytes()).map_err(js_error)?;
+        let plan = nll_plan(plan_json)?;
         let samples: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
         let update = self
             .0
@@ -1026,6 +1049,33 @@ impl NativeCausalLmBoundRoleArtifact {
             )
             .map_err(js_error)?;
         NativeCausalLmBoundRoleReleaseUpdate::new(&update.report, update.artifact)
+    }
+
+    #[wasm_bindgen(js_name=proposeContinuationNllAlternatives, unchecked_return_type="Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>")]
+    pub fn propose_continuation_nll_alternatives(
+        &self,
+        cases: &NativeCausalLmBoundRoleNllCases,
+        plan_json: &JsString,
+    ) -> Result<js_sys::Object, JsValue> {
+        let plan = nll_plan(plan_json)?;
+        let samples: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
+        let all = self
+            .0
+            .propose_continuation_nll_alternatives(&samples, &plan)
+            .map_err(js_error)?;
+        let updates = all
+            .into_named()
+            .into_iter()
+            .map(|(name, u)| {
+                NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+                    .map(|update| (name, update))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let out = js_sys::Object::new();
+        for (name, update) in updates {
+            js_sys::Reflect::set(&out, &JsValue::from_str(name), &JsValue::from(update))?;
+        }
+        Ok(out)
     }
 
     #[wasm_bindgen(js_name = greedyGenerator)]

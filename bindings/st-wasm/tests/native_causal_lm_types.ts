@@ -5,6 +5,17 @@ import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';
+import type {NativeCausalLmBoundRoleNllCases} from 'spiraltorch-wasm';
+
+export function rivalTransition(sample: NativeCausalLmPreparedBoundRoleContinuation, origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact): string {
+    return sample.compareDecisionRivalsJson(origin, trial, 2);
+}
+
+export function continuationAlternatives(artifact: NativeCausalLmBoundRoleArtifact, bank: NativeCausalLmBoundRoleNllCases, plan: string): string[] {
+    const {full, membership, conditional} = artifact.proposeContinuationNllAlternatives(bank, plan);
+    try { return [full.reportJson(), membership.reportJson(), conditional.reportJson()]; }
+    finally { full.free(); membership.free(); conditional.free(); }
+}
 
 export function compareSourceObjectives(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact, forms: Uint32Array): string[] {
     const updates = c.proposeSourcePlaneAlternatives(a, forms, 1/8);

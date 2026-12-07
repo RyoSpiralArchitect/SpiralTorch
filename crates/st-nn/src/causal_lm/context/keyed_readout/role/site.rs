@@ -58,20 +58,21 @@ pub use backtrack::{
     CausalLmPairedRoleBacktrackedStep, CausalLmRoleBacktrackOptions, CausalLmRoleRadiusTrial,
     MAX_ROLE_RADIUS_TRIALS,
 };
+pub use bound_artifact::CausalLmDecisionRivalTransition;
 pub use bound_artifact::NativeCausalLmBoundRoleArtifact;
 pub use bound_artifact::{
     CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
     CausalLmBoundRoleContinuationFoil, CausalLmBoundRoleContinuationPlan,
     CausalLmBoundRoleContinuationReport, CausalLmBoundRoleContinuationStep,
     CausalLmBoundRoleContinuationTarget, CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore,
-    CausalLmBoundRoleMatchUpdate, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
-    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
-    CausalLmBoundRoleReleaseBankCase, CausalLmBoundRoleReleaseBankCaseReport,
-    CausalLmBoundRoleReleaseBankObservation, CausalLmBoundRoleReleaseBankPlan,
-    CausalLmBoundRoleReleaseBankReport, CausalLmBoundRoleReleaseBankUpdate,
-    CausalLmBoundRoleReleaseCalibrationReport, CausalLmBoundRoleReleaseCalibrationStatus,
-    CausalLmBoundRoleReleaseObservation, CausalLmBoundRoleReleasePlan,
-    CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
+    CausalLmBoundRoleMatchUpdate, CausalLmBoundRoleNllAlternatives, CausalLmBoundRoleNllCase,
+    CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport,
+    CausalLmBoundRoleNllUpdate, CausalLmBoundRoleReleaseBankCase,
+    CausalLmBoundRoleReleaseBankCaseReport, CausalLmBoundRoleReleaseBankObservation,
+    CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleaseBankReport,
+    CausalLmBoundRoleReleaseBankUpdate, CausalLmBoundRoleReleaseCalibrationReport,
+    CausalLmBoundRoleReleaseCalibrationStatus, CausalLmBoundRoleReleaseObservation,
+    CausalLmBoundRoleReleasePlan, CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
     NativeCausalLmPreparedBoundRoleReleaseBank,
 };

@@ -5,8 +5,31 @@ use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use st_nn::causal_lm::{
-    CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy, CausalLmSourcePlaneUpdate,
+    CausalLmBoundRoleNllUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy,
+    CausalLmSourcePlaneUpdate,
 };
+
+fn nll_plan(value: &Bound<'_, PyAny>) -> PyResult<CausalLmBoundRoleNllPlan> {
+    let bytes = session_input::payload_with_limit(value, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
+    CausalLmBoundRoleNllPlan::from_json(bytes.as_bytes()).map_err(error)
+}
+
+fn nll_cases(
+    value: &Bound<'_, PyAny>,
+    plan: &CausalLmBoundRoleNllPlan,
+) -> PyResult<Vec<Py<PyPreparedBoundRoleContinuation>>> {
+    let n = value.len()?;
+    plan.admit_case_count(n).map_err(error)?;
+    (0..n).map(|i| Ok(value.get_item(i)?.extract()?)).collect()
+}
+
+fn nll_update(
+    py: Python<'_>,
+    update: CausalLmBoundRoleNllUpdate,
+) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+    let report = crate::json::json_to_py(py, &serde_json::to_value(update.report).map_err(error)?)?;
+    Ok((report, update.artifact.map(PyBoundRoleArtifact)))
+}
 
 fn source_update(
     py: Python<'_>,
@@ -356,6 +379,24 @@ impl PyPreparedBoundRoleContinuation {
         let recipe = objective(competition_json, objective_json)?;
         let report = py
             .detach(|| self.0.score_with_objective(artifact, release, recipe))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    #[pyo3(signature=(origin, trial, decision, *, role_release_json=None))]
+    fn compare_decision_rivals(
+        &self,
+        py: Python<'_>,
+        origin: PyRef<'_, PyBoundRoleArtifact>,
+        trial: PyRef<'_, PyBoundRoleArtifact>,
+        decision: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let i = dimension(decision)?;
+        let release = continuation_release(role_release_json)?;
+        let (a, b) = (&origin.0, &trial.0);
+        let report = py
+            .detach(|| self.0.compare_decision_rivals(a, b, i, release))
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
     }
@@ -1079,17 +1120,9 @@ impl PyBoundRoleArtifact {
         competition_json: Option<&Bound<'_, PyAny>>,
         objective_json: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Py<PyAny>, Option<Self>)> {
-        let bytes =
-            session_input::payload_with_limit(plan_json, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
-        let plan = CausalLmBoundRoleNllPlan::from_json(bytes.as_bytes()).map_err(error)?;
+        let plan = nll_plan(plan_json)?;
         let recipe = objective(competition_json, objective_json)?;
-        let n = continuations.len()?;
-        plan.admit_case_count(n).map_err(error)?;
-        let handles = (0..n)
-            .map(|i| -> PyResult<Py<PyPreparedBoundRoleContinuation>> {
-                Ok(continuations.get_item(i)?.extract()?)
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let handles = nll_cases(continuations, &plan)?;
         let samples: Vec<_> = handles.iter().map(|h| &h.get().0).collect();
         let update = py
             .detach(|| {
@@ -1097,9 +1130,29 @@ impl PyBoundRoleArtifact {
                     .propose_continuation_nll_with_objective(&samples, &plan, recipe)
             })
             .map_err(error)?;
-        let report =
-            crate::json::json_to_py(py, &serde_json::to_value(update.report).map_err(error)?)?;
-        Ok((report, update.artifact.map(Self)))
+        nll_update(py, update)
+    }
+
+    fn propose_continuation_nll_alternatives<'py>(
+        &self,
+        py: Python<'py>,
+        continuations: &Bound<'_, PyAny>,
+        plan_json: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let plan = nll_plan(plan_json)?;
+        let handles = nll_cases(continuations, &plan)?;
+        let samples: Vec<_> = handles.iter().map(|h| &h.get().0).collect();
+        let alternatives = py
+            .detach(|| {
+                self.0
+                    .propose_continuation_nll_alternatives(&samples, &plan)
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        for (name, u) in alternatives.into_named() {
+            out.set_item(name, nll_update(py, u)?)?;
+        }
+        Ok(out)
     }
 
     fn prepare_release_bank(

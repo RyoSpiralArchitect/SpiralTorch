@@ -965,7 +965,34 @@ class _BoundRoleNllReport(TypedDict):
     min_direction_cosine: float | None
     checks: list[_BoundRoleNllCheck]
 
+class _DecisionRivalRank(TypedDict):
+    target_id: int
+    target_rank: int
+    greedy_id: int
+    strongest_rival_id: int
+    target_logit: float
+    strongest_rival_logit: float
+    target_minus_best_rival: float
+
+class _BoundDecisionRivalTransition(TypedDict):
+    schema: Literal["spiraltorch.bound_role_decision_rival_transition.v1"]
+    preparation_id: str
+    origin_artifact_id: str
+    trial_artifact_id: str
+    decision: int
+    evaluated_tokens: int
+    role_scale: float
+    bound_ids: list[int]
+    before: _DecisionRivalRank
+    after: _DecisionRivalRank
+    origin_rival_logit_after: float
+    trial_rival_logit_before: float
+    fixed_rival_gain: float
+    takeover_cost: float
+    realized_gain: float
+
 class NativeCausalLmPreparedBoundRoleContinuation:
+    def compare_decision_rivals(self, origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact, decision: int, *, role_release_json: str | bytes | None = None) -> _BoundDecisionRivalTransition: ...
     def score_source_plane(self, artifact: NativeCausalLmBoundRoleArtifact, forms: Sequence[int], *, objective: Literal["full", "membership", "conditional"] = "full", role_release_json: str | bytes | None = None) -> dict[str, Any]: ...
     def propose_source_plane_step(self, artifact: NativeCausalLmBoundRoleArtifact, forms: Sequence[int], *, objective: Literal["full", "membership", "conditional"] = "full", max_distance: float, role_release_json: str | bytes | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
     def propose_source_plane_alternatives(self, artifact: NativeCausalLmBoundRoleArtifact, forms: Sequence[int], *, max_distance: float, role_release_json: str | bytes | None = None) -> dict[Literal["full", "membership", "conditional"], tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]]: ...
@@ -1101,6 +1128,9 @@ class NativeCausalLmBoundRoleArtifact:
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes,
         *, competition_json: str | bytes | None = None, objective_json: str | bytes | None = None,
     ) -> tuple[_BoundRoleNllReport, NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_continuation_nll_alternatives(
+        self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes,
+    ) -> dict[Literal["full", "membership", "conditional"], tuple[_BoundRoleNllReport, NativeCausalLmBoundRoleArtifact | None]]: ...
     def greedy_generator(
         self, readout: NativeCausalLmBoundRoleReadout, max_new_tokens: int, *,
         eos_token_ids: Sequence[int] | None = None,
