@@ -93,6 +93,7 @@ pub use geometry_cohort::{
     PrefixMetricRule, PrefixResidualStep, MAX_GEOMETRY_COHORT_ELEMENTS,
     MAX_GEOMETRY_COHORT_MEMBERS,
 };
+pub use gpt2::{CausalLmGpt2ImportPhase, CausalLmGpt2ImportProgress};
 pub use gradient_alignment::{CausalLmGradientAlignment, CausalLmGradientPairStats};
 pub use key_lag::CausalLmKeyLag;
 pub use learning::{NativeCausalLmAccumulator, NativeCausalLmGradients};
@@ -352,6 +353,54 @@ impl NativeCausalLm {
         limits: CausalLmLimits,
     ) -> CausalLmResult<Self> {
         gpt2::load(config, weights, limits)
+    }
+
+    /// Import a tied GPT-2 archive from stable, exact byte ranges. The header,
+    /// complete model shape and budgets are validated before payload reads.
+    /// Payload windows are at most 1 MiB; identity hashes all original bytes.
+    pub async fn from_gpt2_tied_stream<F, Fut>(
+        config: &[u8],
+        file_len: usize,
+        limits: CausalLmLimits,
+        archive_limits: crate::weights::WeightLoadLimits,
+        read: F,
+    ) -> CausalLmResult<Self>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Fut,
+        Fut: std::future::Future<Output = CausalLmResult<Vec<u8>>>,
+    {
+        Self::from_gpt2_tied_stream_observed(config, file_len, limits, archive_limits, read, |_| {
+            Ok(())
+        })
+        .await
+    }
+
+    /// The same staged importer, reporting byte and tensor progress at read
+    /// boundaries. Returning an error from the observer stops the import and
+    /// drops any partial weights. There is no model until all checks pass.
+    pub async fn from_gpt2_tied_stream_observed<F, Fut, Observe>(
+        config: &[u8],
+        file_len: usize,
+        limits: CausalLmLimits,
+        archive_limits: crate::weights::WeightLoadLimits,
+        read: F,
+        observe: Observe,
+    ) -> CausalLmResult<Self>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Fut,
+        Fut: std::future::Future<Output = CausalLmResult<Vec<u8>>>,
+        Observe: FnMut(CausalLmGpt2ImportProgress) -> CausalLmResult<()>,
+    {
+        gpt2::load_tied_stream(
+            config,
+            file_len,
+            limits,
+            archive_limits,
+            read,
+            observe,
+            None,
+        )
+        .await
     }
 
     pub fn config(&self) -> &CausalLmConfig {

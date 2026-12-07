@@ -9704,6 +9704,7 @@ if _resolve_rs_attr("NativeCausalLm") is not None and _resolve_rs_attr("Geometry
 for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAdapterArtifact",
               "NativeGeometryRuntime", "NativeGeometryBatch", "NativeGeometryAdamW", "SafeTensorArchive",
               "NdTensor", "score_token_logits_f32le", "NativeCausalLm", "NativeCausalLmEvaluation", "NativeCausalLmQkvEvaluation", "NativeCausalLmQkvComparison", "NativeCausalLmQkvAnswerComparison", "NativeCausalLmEvaluationComparison", "NativeCausalLmAnswerComparison", "NativeCausalLmGradients",
+              "CausalLmGpt2ImportProgress",
               "NativeCausalLmLoraGradients", "NativeCausalLmAccumulator", "NativeCausalLmAdaptationGradients", "NativeCausalLmScalarOutput", "NativeCausalLmQkvAdamW", "NativeCausalLmQkvTrainer", "NativeCausalLmProjectionPrefix",
               "NativeCausalLmOutputContrastBank", "NativeCausalLmOutputMarginDirection", "NativePrefixResidualMetric",
               "NativeCausalLmRankOneProjection", "NativeCausalLmConditionalPrefixBank", "NativeCausalLmConditionalRetention",

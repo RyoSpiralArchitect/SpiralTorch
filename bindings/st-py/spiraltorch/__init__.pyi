@@ -204,6 +204,18 @@ def score_token_logits_f32le(logits: bytes, target_id: int) -> dict[str, int | f
 class NativePrefixResidualMetric:
     def report(self) -> dict[str, Any]: ...
 
+class CausalLmGpt2ImportProgress:
+    @property
+    def phase(self) -> Literal["header", "tensors", "assembly", "ready"]: ...
+    @property
+    def bytes_read(self) -> int: ...
+    @property
+    def total_bytes(self) -> int: ...
+    @property
+    def tensors_prepared(self) -> int: ...
+    @property
+    def total_tensors(self) -> int | None: ...
+
 class NativeCausalLm:
     def prepare_keyed_readout(self, path: str, prompt_ids: Sequence[int], *, max_cache_values: int | None = None) -> NativeCausalLmKeyedReadout: ...
     def prepare_token_routed_readout(self, path: str, prompt_ids: Sequence[int], *, position: int, positive_id: int, negative_id: int, max_cache_values: int | None = None) -> NativeCausalLmKeyedReadout: ...
@@ -362,6 +374,13 @@ class NativeCausalLm:
                   max_parameter_elements: int | None = None, max_activation_elements: int | None = None,
                   max_attention_pairs: int | None = None, max_logit_elements: int | None = None,
                   max_training_checkpoint_elements: int | None = None) -> NativeCausalLm: ...
+    @staticmethod
+    def from_gpt2_file(config_json: str, weights: str | PathLike[str], *,
+        expected_archive_id: str, progress: Callable[[CausalLmGpt2ImportProgress], bool | None] | None = None,
+        max_file_bytes: int | None = None, max_parameter_elements: int | None = None,
+        max_activation_elements: int | None = None, max_attention_pairs: int | None = None,
+        max_logit_elements: int | None = None,
+        max_training_checkpoint_elements: int | None = None) -> NativeCausalLm: ...
     @property
     def execution_backend(self) -> str: ...
     @property
@@ -14302,6 +14321,7 @@ def softlogic_signal() -> Optional[dict[str, object]]: ...
 
 __all__ = [
     "NativeCausalLm",
+    "CausalLmGpt2ImportProgress",
     "NativeCausalLmEvaluation",
     "NativeCausalLmQkvEvaluation",
     "NativeCausalLmQkvComparison",

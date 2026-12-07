@@ -129,23 +129,7 @@ impl SafeTensorArchive {
         path: impl AsRef<std::path::Path>,
         limits: WeightLoadLimits,
     ) -> Result<Self, WeightLoadError> {
-        limits.validate()?;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Inspect the opened descriptor, but do not wait for a FIFO writer
-            // before we can reject non-regular files. Regular files ignore this.
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let mut file = options.open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(WeightLoadError::Format("expected a regular file".into()));
-        }
-        let len = usize::try_from(metadata.len())
-            .map_err(|_| WeightLoadError::Limit("file too large"))?;
+        let (mut file, len) = open_regular_weight_file(path.as_ref(), limits)?;
         Self::read_file(&mut file, len, limits)
     }
 
@@ -185,6 +169,10 @@ impl SafeTensorArchive {
         let mut names = self.metadata.offset_keys();
         names.sort();
         names
+    }
+
+    pub(crate) fn index(&self) -> &Metadata {
+        &self.metadata
     }
 
     pub fn metadata(&self) -> BTreeMap<String, String> {
@@ -233,11 +221,7 @@ impl SafeTensorArchive {
             .metadata
             .info(name)
             .ok_or_else(|| WeightLoadError::Missing(name.into()))?;
-        let width = match info.dtype {
-            Dtype::F32 => 4,
-            Dtype::F16 | Dtype::BF16 => 2,
-            _ => return Err(WeightLoadError::Dtype(info.dtype.to_string())),
-        };
+        let width = f32_word_bytes(info.dtype)?;
         let count: usize = info.shape.iter().product();
         if count > self.limits.max_tensor_elements {
             return Err(WeightLoadError::Limit("tensor exceeds element budget"));
@@ -247,30 +231,87 @@ impl SafeTensorArchive {
         let mut values = Vec::new();
         values.try_reserve_exact(count).map_err(allocation)?;
         for (index, chunk) in raw.chunks_exact(width).enumerate() {
-            let value = match info.dtype {
-                Dtype::F32 => f32::from_le_bytes(chunk.try_into().unwrap()),
-                Dtype::F16 => {
-                    f16::from_bits(u16::from_le_bytes(chunk.try_into().unwrap())).to_f32()
-                }
-                Dtype::BF16 => {
-                    bf16::from_bits(u16::from_le_bytes(chunk.try_into().unwrap())).to_f32()
-                }
-                _ => unreachable!(),
-            };
-            if !value.is_finite() {
-                return Err(WeightLoadError::NonFinite {
-                    name: name.into(),
-                    index,
-                });
-            }
-            values.push(value);
+            values.push(finite_f32_word(name, info.dtype, chunk, index)?);
         }
         Ok(values)
     }
 }
 
+pub(crate) fn f32_word_bytes(dtype: Dtype) -> Result<usize, WeightLoadError> {
+    match dtype {
+        Dtype::F32 => Ok(4),
+        Dtype::F16 | Dtype::BF16 => Ok(2),
+        _ => Err(WeightLoadError::Dtype(dtype.to_string())),
+    }
+}
+
+fn finite_f32_word(
+    name: &str,
+    dtype: Dtype,
+    word: &[u8],
+    index: usize,
+) -> Result<f32, WeightLoadError> {
+    let value = match dtype {
+        Dtype::F32 => f32::from_le_bytes(word.try_into().unwrap()),
+        Dtype::F16 => f16::from_bits(u16::from_le_bytes(word.try_into().unwrap())).to_f32(),
+        Dtype::BF16 => bf16::from_bits(u16::from_le_bytes(word.try_into().unwrap())).to_f32(),
+        _ => unreachable!("dtype was checked before decoding"),
+    };
+    if !value.is_finite() {
+        return Err(WeightLoadError::NonFinite {
+            name: name.into(),
+            index,
+        });
+    }
+    Ok(value)
+}
+
+pub(crate) fn decode_f32_chunk(
+    name: &str,
+    dtype: Dtype,
+    raw: &[u8],
+    start: usize,
+    values: &mut [f32],
+) -> Result<(), WeightLoadError> {
+    let width = f32_word_bytes(dtype)?;
+    if values.len().checked_mul(width) != Some(raw.len())
+        || start.checked_add(values.len()).is_none()
+    {
+        return Err(WeightLoadError::Format("invalid f32 chunk extent".into()));
+    }
+    for (i, (word, value)) in raw.chunks_exact(width).zip(values).enumerate() {
+        *value = finite_f32_word(name, dtype, word, start + i)?;
+    }
+    Ok(())
+}
+
 fn allocation(error: std::collections::TryReserveError) -> WeightLoadError {
     WeightLoadError::Allocation(error.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_regular_weight_file(
+    path: &std::path::Path,
+    limits: WeightLoadLimits,
+) -> Result<(std::fs::File, usize), WeightLoadError> {
+    limits.validate()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Inspect the descriptor without waiting for a FIFO writer.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(WeightLoadError::Format("expected a regular file".into()));
+    }
+    let len =
+        usize::try_from(metadata.len()).map_err(|_| WeightLoadError::Limit("file too large"))?;
+    check_file_len(len, limits)?;
+    Ok((file, len))
 }
 
 fn check_file_len(len: usize, limits: WeightLoadLimits) -> Result<(), WeightLoadError> {
@@ -307,4 +348,30 @@ fn validate(bytes: &[u8], limits: WeightLoadLimits) -> Result<(usize, Metadata),
     let (_, metadata) = SafeTensors::read_metadata(bytes)
         .map_err(|err| WeightLoadError::Format(err.to_string()))?;
     Ok((start, metadata))
+}
+
+pub(crate) fn staged_header_len(
+    prefix: &[u8; 8],
+    file_len: usize,
+    limits: WeightLoadLimits,
+) -> Result<usize, WeightLoadError> {
+    limits.validate()?;
+    check_file_len(file_len, limits)?;
+    Ok(data_start(prefix, file_len, limits)? - 8)
+}
+
+pub(crate) fn staged_index(
+    bytes: &[u8],
+    payload_len: usize,
+    limits: WeightLoadLimits,
+) -> Result<Metadata, WeightLoadError> {
+    header::check(bytes, payload_len, limits)?;
+    let metadata: Metadata =
+        serde_json::from_slice(bytes).map_err(|e| WeightLoadError::Format(e.to_string()))?;
+    if metadata.data_len() != payload_len {
+        return Err(WeightLoadError::Format(
+            "safetensors payload length mismatch".into(),
+        ));
+    }
+    Ok(metadata)
 }

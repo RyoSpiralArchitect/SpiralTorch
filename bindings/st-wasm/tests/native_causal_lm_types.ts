@@ -66,6 +66,19 @@ export function usesPortableHostMath(model: NativeCausalLm): boolean {
         && model.hostGeluTanh === 'portable_libm_tanh_f32.v1';
 }
 
+export function importFile(config: string, file: Blob): Promise<NativeCausalLm> {
+    return NativeCausalLm.fromGpt2Blob(config, file);
+}
+
+export async function importFileWithProgress(config: string, file: Blob): Promise<NativeCausalLm> {
+    const job = NativeCausalLm.startGpt2Blob(config, file);
+    try {
+        const progress: string = job.progressJson();
+        if (!progress) job.cancel();
+        return await job.result();
+    } finally { job.free(); }
+}
+
 export function initDampedTransport(model: NativeCausalLm, path: string): number {
     const damped = model.withDampedPrefixTransport(path, '{"rotation":"quarter_turn","retention":0.75}');
     try { return damped.dampedPrefixTransportRetention(path); }

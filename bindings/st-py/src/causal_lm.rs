@@ -7,8 +7,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyBytesMethods, PyString};
 use st_nn::causal_lm::{
-    CausalLmForwardStorage, CausalLmLimits, CausalLmObjective, CausalLmReadoutAccumulator,
-    NativeCausalLm, NativeCausalLmGradients, NativeCausalLmLoraGradients, TargetClassScore,
+    CausalLmForwardStorage, CausalLmObjective, CausalLmReadoutAccumulator, NativeCausalLm,
+    NativeCausalLmGradients, NativeCausalLmLoraGradients, TargetClassScore,
 };
 use std::collections::BTreeMap;
 
@@ -19,6 +19,7 @@ mod declared;
 mod documents;
 mod evaluation;
 mod generation;
+mod gpt2_import;
 mod groups;
 mod line_menu;
 mod line_session;
@@ -2077,23 +2078,51 @@ impl PyNativeCausalLm {
         max_logit_elements: Option<&Bound<'_, PyAny>>,
         max_training_checkpoint_elements: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let defaults = CausalLmLimits::default();
-        let limits = CausalLmLimits {
-            max_parameter_elements: limit(max_parameter_elements, defaults.max_parameter_elements)?,
-            max_activation_elements: limit(
-                max_activation_elements,
-                defaults.max_activation_elements,
-            )?,
-            max_attention_pairs: limit(max_attention_pairs, defaults.max_attention_pairs)?,
-            max_logit_elements: limit(max_logit_elements, defaults.max_logit_elements)?,
-            max_training_checkpoint_elements: limit(
-                max_training_checkpoint_elements,
-                defaults.max_training_checkpoint_elements,
-            )?,
-        };
+        let limits = gpt2_import::model_limits(
+            max_parameter_elements,
+            max_activation_elements,
+            max_attention_pairs,
+            max_logit_elements,
+            max_training_checkpoint_elements,
+        )?;
         py.detach(|| NativeCausalLm::from_gpt2_json(config_json.as_bytes(), &weights.inner, limits))
             .map(|inner| Self { inner })
             .map_err(error)
+    }
+
+    /// Import a pinned tied GPT-2 file without retaining the entire archive.
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (config_json, weights, *, expected_archive_id, progress=None, max_file_bytes=None, max_parameter_elements=None, max_activation_elements=None, max_attention_pairs=None, max_logit_elements=None, max_training_checkpoint_elements=None))]
+    fn from_gpt2_file(
+        py: Python<'_>,
+        config_json: &Bound<'_, PyString>,
+        weights: std::path::PathBuf,
+        expected_archive_id: &Bound<'_, PyAny>,
+        progress: Option<&Bound<'_, PyAny>>,
+        max_file_bytes: Option<&Bound<'_, PyAny>>,
+        max_parameter_elements: Option<&Bound<'_, PyAny>>,
+        max_activation_elements: Option<&Bound<'_, PyAny>>,
+        max_attention_pairs: Option<&Bound<'_, PyAny>>,
+        max_logit_elements: Option<&Bound<'_, PyAny>>,
+        max_training_checkpoint_elements: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let limits = gpt2_import::model_limits(
+            max_parameter_elements,
+            max_activation_elements,
+            max_attention_pairs,
+            max_logit_elements,
+            max_training_checkpoint_elements,
+        )?;
+        gpt2_import::load(
+            py,
+            config_json,
+            weights,
+            expected_archive_id,
+            progress,
+            max_file_bytes,
+            limits,
+        )
     }
 
     #[getter]
@@ -2384,6 +2413,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<supervision::PyCausalTargetAlignment>()?;
     module.add_class::<supervision::PyCausalCompletion>()?;
     module.add_class::<PyNativeCausalLm>()?;
+    module.add_class::<gpt2_import::PyGpt2ImportProgress>()?;
     module.add_class::<prefix_metric::PyPrefixResidualMetric>()?;
     module.add_class::<scalar_output::PyScalarOutput>()?;
     output_margin::register(module)?;

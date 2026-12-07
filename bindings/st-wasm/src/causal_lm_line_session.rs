@@ -4,6 +4,7 @@ use st_nn::causal_lm::NativeCausalLmLineTrainingSession as Session;
 #[wasm_bindgen]
 pub struct NativeCausalLmLineTrainingSession {
     inner: Session,
+    max_chunked_cache_values: usize,
 }
 
 #[wasm_bindgen]
@@ -37,7 +38,10 @@ impl NativeCausalLmLineTrainingSession {
             "complete-line plan",
         )?;
         Session::new(origin.model.clone(), bytes.as_bytes())
-            .map(|inner| Self { inner })
+            .map(|inner| Self {
+                inner,
+                max_chunked_cache_values: origin.max_chunked_cache_values,
+            })
             .map_err(js_error)
     }
 
@@ -60,7 +64,10 @@ impl NativeCausalLmLineTrainingSession {
             "line checkpoint",
         )?;
         Session::restore(origin.model.clone(), plan.as_bytes(), bytes.as_bytes(), &id)
-            .map(|inner| Self { inner })
+            .map(|inner| Self {
+                inner,
+                max_chunked_cache_values: origin.max_chunked_cache_values,
+            })
             .map_err(js_error)
     }
 
@@ -68,6 +75,7 @@ impl NativeCausalLmLineTrainingSession {
     pub fn model_snapshot(&self) -> NativeCausalLm {
         NativeCausalLm {
             model: self.inner.model().clone(),
+            max_chunked_cache_values: self.max_chunked_cache_values,
         }
     }
     #[wasm_bindgen(getter,js_name=planId)]

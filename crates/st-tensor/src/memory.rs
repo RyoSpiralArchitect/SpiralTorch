@@ -25,6 +25,16 @@ unsafe impl Send for AlignedVec {}
 unsafe impl Sync for AlignedVec {}
 
 impl AlignedVec {
+    pub(crate) fn try_zeroed(len: usize) -> Option<Self> {
+        if len == 0 {
+            return Some(Self::default());
+        }
+        let layout = Self::checked_layout(len)?;
+        // SAFETY: this nonempty layout matches Drop; all-zero bits initialize every f32.
+        let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }.cast::<f32>())?;
+        Some(Self { ptr, len, cap: len })
+    }
+
     pub fn with_capacity(capacity: usize) -> Self {
         if capacity == 0 {
             return Self {
@@ -291,6 +301,17 @@ mod tests {
         assert_eq!(data.len(), 8);
         assert!(data.as_slice().iter().all(|&value| value == 0.0));
         assert!(is_ptr_aligned(data.as_slice().as_ptr(), ALIGNMENT));
+    }
+
+    #[test]
+    fn fallible_zeroed_storage_checks_layout_before_allocation() {
+        assert!(AlignedVec::try_zeroed(usize::MAX).is_none());
+        for len in [0, 3, 127] {
+            let values = AlignedVec::try_zeroed(len).unwrap();
+            assert!(is_ptr_aligned(values.as_ptr(), ALIGNMENT));
+            assert_eq!(values.len(), len);
+            assert!(values.iter().all(|v| v.to_bits() == 0));
+        }
     }
 
     #[test]
