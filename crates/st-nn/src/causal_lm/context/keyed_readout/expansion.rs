@@ -26,7 +26,31 @@ impl Partials {
     }
 
     pub(super) fn total(&self) -> f64 {
-        self.0.iter().sum()
+        let Some((&largest, mut tail)) = self.0.split_last() else {
+            return 0.;
+        };
+        let mut hi = largest;
+        while let Some((&y, rest)) = tail.split_last() {
+            let next = hi + y;
+            let lo = y - (next - hi);
+            hi = next;
+            if lo != 0. {
+                // A same-sign remainder distinguishes a strict crossing from a half-even tie.
+                if rest
+                    .last()
+                    .is_some_and(|x| x.is_sign_positive() == lo.is_sign_positive())
+                {
+                    let step = 2. * lo;
+                    let next = hi + step;
+                    if next - hi == step {
+                        hi = next;
+                    }
+                }
+                break;
+            }
+            tail = rest;
+        }
+        hi
     }
 
     pub(super) fn leading(&self) -> f64 {

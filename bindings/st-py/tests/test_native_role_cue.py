@@ -76,9 +76,43 @@ def check(t):
     return dict(logits=zs, ce=ce, pairs=reports)
 
 
+def check_paired_sites(t):
+    m = api["public_model"]().with_forward_readout_storage("original_packed")
+    a, c = (
+        m.prepare_token_routed_readout(
+            api["SITE"], [marker, 9, 7, 1, 4], position=0, positive_id=2, negative_id=5
+        )
+        for marker in (2, 5)
+    )
+    b, d = [0.25, -0.375, 0.125], [-0.125, 0.625, 0.375]
+    report = a.paired_role_cue_gradient(c, b, d, 7, 4, 16, "weakest_lane")
+    placements = {}
+
+    def weakest(scores):
+        x, y = scores
+        return min(x[7] - x[4], y[4] - y[7])
+
+    for site in ("history", "residual", "normalized"):
+        step = a.paired_role_cue_gradient(c, b, d, 7, 4, 16, "weakest_lane", site=site)
+        before = [p.role_cue_logits_at(b, d, 16, site=site) for p in (a, c)]
+        t.assertEqual(step["score"]["logits"], [[z[7], z[4]] for z in before])
+        if site == "history":
+            t.assertEqual(report, step)
+        moved = [x - g / 32 for x, g in zip(d, step["role_gradient"])]
+        after = [p.role_cue_logits_at(b, moved, 16, site=site) for p in (a, c)]
+        t.assertGreater(weakest(after), weakest(before), site)
+        placements[site] = dict(step=step, before=before, after=after)
+    with t.assertRaisesRegex(ValueError, "role site"):
+        a.paired_role_cue_gradient(c, b, d, 7, 4, 16, "rank", site="output")
+    return placements
+
+
 class TestRoleCue(unittest.TestCase):
     def test_public_model(self):
         check(self)
+
+    def test_paired_sites_train_on_the_same_readout_used_by_inference(self):
+        check_paired_sites(self)
 
     def test_interior_coordinate_and_snapshot_admission(self):
         m = api["public_model"]().with_forward_readout_storage("original_packed")
@@ -99,8 +133,9 @@ class TestRoleCue(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--emit-bridge":
+    emit = {"--emit-bridge": check, "--emit-site-bridge": check_paired_sites}
+    if len(sys.argv) == 3 and sys.argv[1] in emit:
         with Path(sys.argv[2]).open("x") as f:
-            json.dump(check(unittest.TestCase()), f, allow_nan=False)
+            json.dump(emit[sys.argv[1]](unittest.TestCase()), f, allow_nan=False)
     else:
         unittest.main()

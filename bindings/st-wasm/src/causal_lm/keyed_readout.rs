@@ -324,6 +324,42 @@ impl NativeCausalLmKeyedReadout {
         serde_json::to_string(&r).map_err(js_error)
     }
 
+    #[wasm_bindgen(js_name=proposePairedRoleStepJson)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_paired_role_step_json(
+        &self,
+        other: &NativeCausalLmKeyedReadout,
+        shared: &Float32Array,
+        role: &Float32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] first_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] second_id: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain: &JsValue,
+        site: &JsString,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+        direction: &JsString,
+    ) -> Result<String, JsValue> {
+        use st_nn::causal_lm::{CausalLmPairedRoleDirection, CausalLmPairedRoleStepOptions};
+        let (b, d) = role_vectors(shared, role, self.width())?;
+        let direction = bounded_json_string_from_js(direction, 8, "paired role direction")?;
+        let options = CausalLmPairedRoleStepOptions {
+            gain: gain_value(gain)?,
+            site: role_site(site)?,
+            max_distance: max_distance
+                .as_f64()
+                .ok_or_else(|| js_error("maximum distance must be a number"))?,
+            direction: CausalLmPairedRoleDirection::from_name(&direction).map_err(js_error)?,
+        };
+        let ids = [
+            js_u32(first_id, "first ID")? as usize,
+            js_u32(second_id, "second ID")? as usize,
+        ];
+        let report = self
+            .0
+            .propose_paired_role_step(&other.0, &b, &d, ids, options)
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name=pairedRoleCueGradientJson)]
     #[allow(clippy::too_many_arguments)]
     pub fn paired_role_cue_gradient_json(
@@ -337,8 +373,20 @@ impl NativeCausalLmKeyedReadout {
         objective: &JsString,
         #[wasm_bindgen(unchecked_optional_param_type = "number | null")] reference_center: &JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "number | null")] stiffness: &JsValue,
+        #[wasm_bindgen(
+            unchecked_optional_param_type = "\"history\" | \"residual\" | \"normalized\""
+        )]
+        site: &JsValue,
     ) -> Result<String, JsValue> {
         let (b, d) = role_vectors(shared, role, self.width())?;
+        let site = if site.is_undefined() {
+            CausalLmRoleSite::History
+        } else {
+            let name = site
+                .dyn_ref::<JsString>()
+                .ok_or_else(|| js_error("role site must be a string"))?;
+            role_site(name)?
+        };
         let name = bounded_json_string_from_js(objective, 32, "paired objective")?;
         let obj = st_nn::causal_lm::CausalLmPairedGapObjective::from_fields(
             &name,
@@ -352,7 +400,7 @@ impl NativeCausalLmKeyedReadout {
         ];
         let r = self
             .0
-            .paired_role_cue_gradient(&other.0, &b, &d, ids, gain_value(gain)?, obj)
+            .paired_role_cue_gradient_at(&other.0, &b, &d, ids, gain_value(gain)?, obj, site)
             .map_err(js_error)?;
         serde_json::to_string(&r).map_err(js_error)
     }

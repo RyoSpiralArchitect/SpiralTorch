@@ -23,6 +23,14 @@ def _utc_timestamp() -> str:
     return _datetime.datetime.now(_datetime.timezone.utc).isoformat()
 
 
+def _build_user() -> str | None:
+    try:
+        return _getpass.getuser()
+    except (OSError, KeyError, ImportError):
+        # A numeric container UID may have neither a login environment nor a passwd entry.
+        return None
+
+
 def _git_capture(*args: str) -> str | None:
     try:
         result = _subprocess.run(
@@ -73,7 +81,7 @@ _BUILD_MANIFEST_MUT: dict[str, _Any] = {
     "id": BUILD_ID,
     "timestamp": _timestamp,
     "seed": _seed,
-    "user": _getpass.getuser(),
+    "user": _build_user(),
     "host": _platform.node(),
     "platform": {
         "python": _sys.version.split()[0],

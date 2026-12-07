@@ -1,4 +1,4 @@
-//! A shared cue plus a route-conditioned displacement, both in the history's input space.
+//! A shared history cue plus a route-conditioned displacement.
 use super::*;
 use crate::causal_lm::paired_token_gap;
 mod contrast;
@@ -6,7 +6,10 @@ mod margin;
 mod site;
 pub use contrast::CausalLmNormalizedRoleContrast;
 pub use margin::CausalLmRoleMarginProposal;
-pub use site::{CausalLmRoleMarginGradient, CausalLmRoleSite};
+pub use site::{
+    CausalLmPairedRoleDirection, CausalLmPairedRoleStep, CausalLmPairedRoleStepOptions,
+    CausalLmPairedRoleStepStatus, CausalLmRoleMarginGradient, CausalLmRoleSite,
+};
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmRoleCueGradient<S> {
@@ -150,40 +153,14 @@ impl NativeCausalLmKeyedReadout {
         gain: f32,
         objective: CausalLmPairedGapObjective,
     ) -> CausalLmResult<CausalLmRoleCueGradient<CausalLmPairedGapReport>> {
-        let (a, b) = (&self.model, &other.model);
-        let (s, t) = (self.role_route()?, other.role_route()?);
-        if self.slot != other.slot
-            || s.selector != t.selector
-            || a.base_model_identity() != b.base_model_identity()
-            || a.lora_artifact_id() != b.lora_artifact_id()
-            || a.geometry_artifact_id() != b.geometry_artifact_id()
-            || a.readout_accumulator != b.readout_accumulator
-            || a.forward_storage != b.forward_storage
-            || (a.forward_storage != CausalLmForwardStorage::OriginalPacked
-                && self.use_existing_pack != other.use_existing_pack)
-        {
-            return Err(
-                "paired role cues need the same model, site, route and readout arithmetic".into(),
-            );
-        }
-        let v = a.config.vocabulary;
-        paired_token_gap::validate(v, tokens, objective)?;
-        let lane = |r: &Self| -> CausalLmResult<_> {
-            let q = r.role_query(shared, role)?;
-            let (h, z) = r.project(&q, gain)?;
-            Ok((q, h, tokens.map(|i| z.data()[i])))
-        };
-        let (q, h, z) = lane(self)?;
-        let (q2, h2, z2) = lane(other)?;
-        let score = paired_token_gap::selected_score([z, z2], tokens, objective)?;
-        let [u, w] = paired_token_gap::training_seeds(&score)?;
-        let g = self.gap_pullback(&q, &h, gain, tokens, u)?;
-        let g2 = other.gap_pullback(&q2, &h2, gain, tokens, w)?;
-        CausalLmRoleCueGradient::collect(
-            score,
-            g.into_iter()
-                .zip(g2)
-                .map(|(x, y)| (x + y, f64::from(s.scale) * x + f64::from(t.scale) * y)),
+        self.paired_role_cue_gradient_at(
+            other,
+            shared,
+            role,
+            tokens,
+            gain,
+            objective,
+            CausalLmRoleSite::History,
         )
     }
 }

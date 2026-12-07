@@ -1,7 +1,7 @@
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
-import type {PairedRoleCueGradient} from 'spiraltorch-wasm';
+import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 
 export function pairedRoleScore(report: PairedRoleCueGradient): [number, boolean] {
     const {half_difference, gaps} = report.score;
@@ -10,6 +10,14 @@ export function pairedRoleScore(report: PairedRoleCueGradient): [number, boolean
 
 export function roleCue(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): [Float32Array,string,string] {
     return [a.roleCueLogits(b,d,16), c.roleCueNllGradientJson(b,d,4,16), a.pairedRoleCueGradientJson(c,b,d,7,4,16,'anchored_rank',0,1)];
+}
+
+export function pairedRoleAt(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array, site: CausalLmRoleSite): string {
+    return a.pairedRoleCueGradientJson(c,b,d,7,4,16,'weakest_lane',undefined,undefined,site);
+}
+
+export function proposePairedRole(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): string {
+    return a.proposePairedRoleStepJson(c,b,d,7,4,16,"residual",1/1024,"common");
 }
 
 export function marginProposal(a: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): string {

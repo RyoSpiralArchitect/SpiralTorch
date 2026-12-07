@@ -33,7 +33,8 @@ report.role_sites = checkRoleSites(M, models, roleSiteCase, process.env.ST_ROLE_
 report.role_margin = checkRoleMargin(M,models,process.env.ST_ROLE_MARGIN_BRIDGE
   ? JSON.parse(readFileSync(process.env.ST_ROLE_MARGIN_BRIDGE)) : undefined);
 report.role_cue = checkRoleCue(M,models,process.env.ST_ROLE_CUE_BRIDGE
-  ? JSON.parse(readFileSync(process.env.ST_ROLE_CUE_BRIDGE)) : undefined);
+  ? JSON.parse(readFileSync(process.env.ST_ROLE_CUE_BRIDGE)) : undefined, process.env.ST_PAIRED_ROLE_SITE_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_PAIRED_ROLE_SITE_BRIDGE)) : undefined);
 report.fitted_cue_axis = checkCueAxis(M,models,process.env.ST_CUE_AXIS_BRIDGE
   ? JSON.parse(readFileSync(process.env.ST_CUE_AXIS_BRIDGE)) : undefined);
 report.token_cue_route = checkTokenCueRoute(M,models,JSON.parse(readFileSync(new URL('./native_token_cue_midpoints.json',import.meta.url))),process.env.ST_TOKEN_CUE_ROUTE_BRIDGE
