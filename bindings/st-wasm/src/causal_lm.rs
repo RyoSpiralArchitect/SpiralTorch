@@ -301,11 +301,12 @@ pub use bound_role::{
     NativeCausalLmBoundRoleGenerator, NativeCausalLmBoundRoleNllCases,
     NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
     NativeCausalLmBoundRoleReleasePairs, NativeCausalLmBoundRoleReleaseUpdate,
-    NativeCausalLmPositionedRoleProbe, NativeCausalLmPreparedBoundRoleContinuation,
-    NativeCausalLmPreparedBoundRoleReleaseBank, NativeCausalLmSourceRadiusCases,
-    NativeCausalLmSourceRadiusCohort, NativeCausalLmSourceRadiusCohortUpdate,
-    NativeCausalLmSpanCommandGate, NativeCausalLmSpanDelegateFit,
-    NativeCausalLmSpanDelegateResponse, NativeCausalLmSpanDelegateUpdate,
+    NativeCausalLmInstructionPairFit, NativeCausalLmPositionedRoleProbe,
+    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleReleaseBank,
+    NativeCausalLmSourceRadiusCases, NativeCausalLmSourceRadiusCohort,
+    NativeCausalLmSourceRadiusCohortUpdate, NativeCausalLmSpanCommandGate,
+    NativeCausalLmSpanDelegateFit, NativeCausalLmSpanDelegateResponse,
+    NativeCausalLmSpanDelegateUpdate, NativeCausalLmSpanFieldReader,
     NativeCausalLmSpanResponseRoute, NativeCausalLmSpanResponseRouteFit,
     NativeCausalLmSpanResponseRouteUpdate,
 };
@@ -368,6 +369,34 @@ impl NativeCausalLm {
     #[wasm_bindgen(getter, js_name = forwardReadoutStorage)]
     pub fn forward_readout_storage(&self) -> String {
         self.model.forward_readout_storage().as_str().to_owned()
+    }
+
+    #[wasm_bindgen(getter, js_name = readoutPanelBytes)]
+    pub fn readout_panel_bytes(&self) -> usize {
+        self.model.readout_panel_bytes()
+    }
+
+    #[wasm_bindgen(getter, js_name = readoutPanelLaneKernel)]
+    pub fn readout_panel_lane_kernel(&self) -> String {
+        self.model.readout_panel_lane_kernel().to_owned()
+    }
+
+    #[wasm_bindgen(getter, js_name = preparedReadoutPanelBytes)]
+    pub fn prepared_readout_panel_bytes(&self) -> usize {
+        self.model.prepared_readout_panel_bytes()
+    }
+
+    /// Prepare optional f32 readout storage, enforcing the payload budget before allocation.
+    #[wasm_bindgen(js_name = withPreparedReadoutPanels)]
+    pub fn with_prepared_readout_panels(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_panel_bytes: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let limit = js_u32(max_panel_bytes, "readout panel bytes")? as usize;
+        self.model
+            .with_prepared_readout_panels(limit)
+            .map(|model| self.with_model(model))
+            .map_err(js_error)
     }
 
     #[wasm_bindgen(js_name = withForwardReadoutStorage)]

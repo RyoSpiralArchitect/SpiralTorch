@@ -75,6 +75,14 @@ declare module "spiraltorch-wasm" {
         readonly hostGeluTanh: "platform_tanh_f32.v1" | "portable_libm_tanh_f32.v1";
         readonly readoutAccumulator: CausalLmReadoutAccumulator;
         readonly forwardReadoutStorage: CausalLmForwardReadoutStorage;
+        /** Size of one interleaved vocabulary weight payload; not the model's total memory. */
+        readonly readoutPanelBytes: number;
+        /** Zero until this view has an explicit inference panel. */
+        readonly preparedReadoutPanelBytes: number;
+        /** Build capability, not a promise that this call used a prepared panel. */
+        readonly readoutPanelLaneKernel: "portable_rust" | "wasm_simd128_x2";
+        /** Return a new inference view; the caller owns it. Throws if the payload exceeds the cap. */
+        withPreparedReadoutPanels(maxPanelBytes: number): NativeCausalLm;
         withReadoutAccumulator(policy: CausalLmReadoutAccumulator): NativeCausalLm;
         withForwardReadoutStorage(storage: CausalLmForwardReadoutStorage): NativeCausalLm;
         withLora(layer: number, rank: number, alpha: number): NativeCausalLm;
@@ -461,6 +469,34 @@ declare module "spiraltorch-wasm" {
         takeResponse(): NativeCausalLmSpanDelegateResponse | undefined;
         free(): void;
     }
+    export class CausalLmInstructionFitCheckpoint {
+        private constructor();
+        readonly payload: string;
+        readonly id: string;
+        free(): void;
+    }
+    export class NativeCausalLmInstructionCandidateScan {
+        private constructor();
+        consider(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array): number;
+        rankingJson(): string;
+        free(): void;
+    }
+    export class NativeCausalLmInstructionPairFit {
+        candidateScan(objective: "ordinary" | "response"): NativeCausalLmInstructionCandidateScan;
+        proposeCrossFitStep(objective: "ordinary" | "response"): NativeCausalLmSpanResponseRouteUpdate;
+        checkpoint(): CausalLmInstructionFitCheckpoint;
+        restoreCheckpoint(payload: string, expectedId: string): void;
+        /** Cross-fit on existing complete training pairs. Returns no deployable route. */
+        pairHoldoutJson(objective: "ordinary" | "response", radiusTicks: number): string;
+        choicePairCacheValues(pre: NativeCausalLmBoundRolePrefix, tailTokens: number, firstTokens: number, secondTokens: number): number;
+        addSharedChoicePairJson(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array, answerA: Uint32Array, answerB: Uint32Array, firstChoice: 0 | 1, secondChoice: 0 | 1, maxPairCacheValues: number): string;
+        proposeStableStep(objective: "ordinary" | "response", radiusTicks: number): NativeCausalLmSpanResponseRouteUpdate;
+        private constructor();
+        addPairJson(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array, first: Uint32Array, second: Uint32Array): string;
+        addChoicePairJson(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array, answerA: Uint32Array, answerB: Uint32Array, firstChoice: 0 | 1, secondChoice: 0 | 1): string;
+        proposeStep(objective: "ordinary" | "response"): NativeCausalLmSpanResponseRouteUpdate;
+        free(): void;
+    }
     export class NativeCausalLmSpanResponseRouteFit {
         private constructor();
         addAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
@@ -477,6 +513,8 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmSpanResponseRoute {
+        sharedTeacherAnswerJson(other: NativeCausalLmSpanResponseRoute, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
+        teacherAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
         private constructor();
         static fromJson(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, response: NativeCausalLmSpanDelegateResponse, recipe: string, pin: string): NativeCausalLmSpanResponseRoute;
         static fromModelJson(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, response: NativeCausalLmSpanDelegateResponse, recipe: string, pin: string): NativeCausalLmSpanResponseRoute;
@@ -488,7 +526,21 @@ declare module "spiraltorch-wasm" {
         queryGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
         free(): void;
     }
+    export class NativeCausalLmSpanFieldReader {
+        sharedTeacherAnswerJson(other: NativeCausalLmSpanResponseRoute, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
+        tiedInstructionPairFit(model: NativeCausalLm, first: number, second: number, maxTicks: number, gradeSchemaJson: string): NativeCausalLmInstructionPairFit;
+        private constructor();
+        static fromJson(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, response: NativeCausalLmSpanDelegateResponse, recipe: string, expectedId: string): NativeCausalLmSpanFieldReader;
+        readonly artifactId: string;
+        toJson(): string;
+        fieldStart(prefix: NativeCausalLmBoundRolePrefix): number;
+        teacherAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
+        queryGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        free(): void;
+    }
     export class NativeCausalLmSpanDelegateResponse {
+        fieldReader(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, policyJson: string, marker: Uint32Array, skipTokens: number): NativeCausalLmSpanFieldReader;
+        instructionPairFit(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, policyJson: string, first: number, second: number, maxTicks: number): NativeCausalLmInstructionPairFit;
         routeFit(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, policy: string, maxTicks: number): NativeCausalLmSpanResponseRouteFit;
         private constructor();
         static fromJson(recipe: string, expectedId: string): NativeCausalLmSpanDelegateResponse;
@@ -550,6 +602,8 @@ declare module "spiraltorch-wasm" {
         stepWithLogits(): [stepJson: string, logits: Float32Array] | undefined;
         stepTokenId(): number | undefined;
         advanceIds(count: number): Uint32Array;
+        /** Advance once; return token IDs and KV, role/vocabulary and selection times in ms. */
+        advanceIdsProfiledJson(count: number): string;
         /** Share the frozen cache while keeping independent cursor state. */
         fork(): NativeCausalLmBoundRoleGenerator;
         checkpoint(): CausalLmBoundRoleGenerationCheckpoint;

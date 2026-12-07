@@ -189,6 +189,7 @@ pub(super) struct RawScore {
     pub(super) top: usize,
     pub(super) rank: usize,
     pub(super) nll: f64,
+    pub(super) centered_log_partition: f64,
     tail: f64,
 }
 
@@ -213,10 +214,12 @@ pub(super) fn raw_score(logits: &[f32], target: usize) -> RawScore {
     }
     let tail = tail.value();
     // log1p retains the loss when the winning target is overwhelmingly likely.
+    let centered_log_partition = libm::log1p(tail);
     RawScore {
         top,
         rank,
-        nll: (max - f64::from(target_value)) + libm::log1p(tail),
+        nll: (max - f64::from(target_value)) + centered_log_partition,
+        centered_log_partition,
         tail,
     }
 }

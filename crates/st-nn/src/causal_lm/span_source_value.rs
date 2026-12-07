@@ -10,6 +10,14 @@ pub(crate) struct DeclaredValues<'a> {
     pub(crate) values: [&'a [usize]; 2],
 }
 
+/// A field reader needs an actual item on both sides of the declaration.
+pub(crate) fn readable_items([left, right]: [&[usize]; 2], skip: usize) -> Option<[&[usize]; 2]> {
+    Some([
+        left.get(skip..).filter(|v| !v.is_empty())?,
+        right.get(skip..).filter(|v| !v.is_empty())?,
+    ])
+}
+
 pub(crate) struct ValueContrast(Vec<(usize, f64)>);
 
 impl DeclaredValues<'_> {

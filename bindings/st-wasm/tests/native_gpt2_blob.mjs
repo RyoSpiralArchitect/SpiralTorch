@@ -51,6 +51,19 @@ export async function checkGpt2Blob(M, fixture, trainingFixture) {
       rootArray = left.prefillChunked(rootIds, 1024, 2);
       rootBlob = right.prefillChunked(rootIds, cap, 2);
       compare(rootArray, rootBlob);
+      if (f.name === 'ordinary/plain') {
+        const cfg = JSON.parse(f.config), size = cfg.n_embd * cfg.vocab_size * 4;
+        const panels = right.withPreparedReadoutPanels(size);
+        let context;
+        try {
+          need(right.readoutPanelBytes === size && right.preparedReadoutPanelBytes === 0
+            && panels.preparedReadoutPanelBytes === size && panels.baseModelIdentity === right.baseModelIdentity,
+            'readout preparation changed the source or has the wrong byte count');
+          context = panels.prefillChunked(rootIds, cap, 2);
+          const x = f32Words(context.nextLogits()), y = f32Words(rootBlob.nextLogits());
+          need(x.length === y.length && x.every((v,i) => v === y[i]), 'explicit panels changed logits');
+        } finally { context?.free(); panels.free(); }
+      }
       for (const suffix of fixture.tails) {
         let a, b;
         try {

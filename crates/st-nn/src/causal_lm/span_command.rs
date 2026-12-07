@@ -69,7 +69,7 @@ pub struct SpanCommandMarginReport {
     pub selection: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SpanCommandDecision {
     pub gate_id: String,
     pub mode: SpanCommandMode,
@@ -91,8 +91,18 @@ pub struct SpanCommandDecision {
     pub reliability: Option<SpanValueReliabilityDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegate_response: Option<super::span_delegate_response::DelegateResponseApplication>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instruction_shift: Option<super::span_response_route::InstructionShiftDecision>,
     pub allow_role: bool,
     pub reason: &'static str,
+}
+impl SpanCommandDecision {
+    pub(crate) fn confirmed_delegate(&self) -> bool {
+        self.mode == SpanCommandMode::Geometry
+            && self.score.is_some()
+            && !self.allow_role
+            && self.reason == "command_delegate"
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -223,6 +233,30 @@ impl NativeCausalLmSpanCommandGate {
         2. * libm::sqrt(u * (1. - u))
     }
 
+    pub(crate) fn original_anchor(&self, id: usize) -> bool {
+        self.recipe.copy.binary_search(&id).is_ok()
+            || self.recipe.delegate.binary_search(&id).is_ok()
+    }
+    pub(crate) fn instruction_axis(
+        &self,
+        m: &NativeCausalLm,
+        ends: [usize; 2],
+    ) -> CausalLmResult<axis::LearnedAxis> {
+        if m.base_model_identity() != self.base_id()
+            || ends[0] == ends[1]
+            || ends.iter().any(|&id| self.original_anchor(id))
+        {
+            return Err(
+                "instruction endpoints must be distinct, non-anchor commands on the frozen model"
+                    .into(),
+            );
+        }
+        let root = Self::fit(m, &self.recipe.copy, &self.recipe.delegate)?;
+        let mut terms = [(ends[0], -i16::MAX), (ends[1], i16::MAX)];
+        terms.sort_unstable();
+        axis::restore(&root, m, &terms)
+    }
+
     pub(crate) fn protects_examples(&self, ticks: i16) -> bool {
         let cut = f64::from(ticks) / TICK_SCALE;
         self.score_raw(self.lo) <= cut && self.score_raw(self.hi) > cut
@@ -237,6 +271,10 @@ impl NativeCausalLmSpanCommandGate {
 
     pub(crate) fn is_calibrated(&self) -> bool {
         self.recipe.calibration.is_some() || self.recipe.axis.is_some()
+    }
+
+    pub(crate) fn threshold_ticks(&self) -> Option<i16> {
+        self.recipe.calibration.as_ref().map(|c| c.ticks)
     }
 
     pub(crate) fn check_scope(
@@ -468,6 +506,7 @@ impl NativeCausalLmSpanCommandGate {
             declaration_index: None,
             reliability: None,
             delegate_response: None,
+            instruction_shift: None,
             allow_role: false,
             reason: "syntax_abstained",
         };
@@ -524,7 +563,7 @@ impl NativeCausalLmSpanCommandGate {
                     _ => return Err("incomplete command direction".into()),
                 };
                 d.score = Some(s);
-                d.threshold_ticks = self.recipe.calibration.as_ref().map(|c| c.ticks);
+                d.threshold_ticks = self.threshold_ticks();
                 d.allow_role = s > f64::from(d.threshold_ticks.unwrap_or(0)) / TICK_SCALE;
             }
         }
