@@ -1,7 +1,56 @@
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
-import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
+import {NativeCausalLmBoundRoleArtifact, NativeCausalLmSpanKeySelector} from 'spiraltorch-wasm';
+import type {NativeCausalLmSpanInventory, NativeCausalLmSpanQueryGenerator} from 'spiraltorch-wasm';
+
+export function compareEligibilityPolicy(fitted: NativeCausalLmSpanKeySelector): string | undefined {
+    const gap = fitted.withScopeAdmission("gap_only");
+    try { return gap.eligibilityReportJson(); } finally { gap.free(); }
+}
+
+export function admissionProbe(prior: NativeCausalLmSpanKeySelector, source: NativeCausalLmSpanKeySelector,
+    head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, plan: string): string | undefined {
+    const gate = prior.fitRankAdmission(head, model, 'transformer.h.11.mlp', plan, 'lanes');
+    try {
+        const composed = source.withRankAdmission(gate);
+        try { return composed.rankAdmissionReportJson(); } finally { composed.free(); }
+    } finally { gate.free(); }
+}
+
+export function transferScope(prior: NativeCausalLmSpanKeySelector, scope: NativeCausalLmSpanKeySelector): string | undefined {
+    const composed = prior.withFrozenScope(scope);
+    try { return composed.sourceScopeSelectorId; } finally { composed.free(); }
+}
+
+export function fitModifierResidual(base: NativeCausalLmSpanKeySelector, head: NativeCausalLmBoundRoleArtifact,
+    model: NativeCausalLm, plan: string): string | undefined {
+    const fitted = base.fitScopeResidual(head, model, 'transformer.h.11.mlp', plan);
+    try { return fitted.frozenSelectorId; } finally { fitted.free(); }
+}
+
+export function fitAndReadOmission(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact,
+    inv: NativeCausalLmSpanInventory, suffix: Uint32Array, grammar: string, labels: string) {
+    const fitted = head.fitSpanKeySelector(model, 'transformer.h.11.mlp', grammar, labels);
+    try {
+        const restored = NativeCausalLmSpanKeySelector.fromJson(fitted.toJson(), fitted.selectorId);
+        try {
+            const cursor = restored.queryGenerator(head, inv, suffix, 4);
+            try { return {features: restored.featureSource, decision: cursor.selectionJson(), token: cursor.stepTokenId(), fit: restored.fitReportJson()}; }
+            finally { cursor.free(); }
+        } finally { restored.free(); }
+    } finally { fitted.free(); }
+}
+
+export function firstInventoryToken(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact,
+    prefix: Uint32Array, suffix: Uint32Array): number | undefined {
+    const inventory: NativeCausalLmSpanInventory = head.prepareSpanInventory(model,
+        'transformer.h.11.mlp', prefix, 65536, '{"boundary_id":13,"max_prefix_tokens":20,"max_query_tokens":5}');
+    try {
+        const cursor: NativeCausalLmSpanQueryGenerator = head.inventoryQueryGenerator(inventory, suffix, 4);
+        try { return cursor.stepTokenId(); } finally { cursor.free(); }
+    } finally { inventory.free(); }
+}
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';

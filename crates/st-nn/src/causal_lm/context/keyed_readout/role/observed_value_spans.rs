@@ -23,7 +23,11 @@ impl ValueSpans {
 
     /// `recent` is exactly the physical post-cue sequence, including only the
     /// actually generated prefix. No target, answer length or candidate mask is supplied.
-    pub(super) fn column(self, recent: &[usize], completed: usize) -> Option<([usize; 4], usize)> {
+    pub(in super::super) fn column(
+        self,
+        recent: &[usize],
+        completed: usize,
+    ) -> Option<([usize; 4], usize)> {
         if completed > self.max_tokens || (!self.follow && completed != 0) {
             return None;
         }
