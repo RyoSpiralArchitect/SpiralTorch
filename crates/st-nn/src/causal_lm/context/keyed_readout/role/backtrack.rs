@@ -55,6 +55,7 @@ pub struct CausalLmPairedRoleBacktrackedStep {
     pub trials: Vec<CausalLmRoleRadiusTrial>,
     pub accepted_trial: Option<usize>,
     /// Only an accepted stored matrix is exposed as an update.
+    #[serde(serialize_with = "super::paired_step::serialize_role")]
     pub next_role: Vec<f32>,
 }
 
@@ -216,6 +217,42 @@ mod tests {
             }],
             score,
         )
+    }
+
+    #[test]
+    fn report_measures_the_stored_vector_and_preserves_a_refused_origin_in_json() {
+        let gradient = vec![vec![21., 220.], vec![21., 220.]];
+        let check = CausalLmPairedRoleBankCheck {
+            pair_index: 0,
+            tokens: [0, 1],
+            before_logits: [[0., 0.]; 2],
+            trial_logits: None,
+            margin_gains: None,
+        };
+        let step = backtracked_common_step(
+            &[0., 0.],
+            CommonStepOptions {
+                schema: "test",
+                gain: 1.,
+                site: CausalLmRoleSite::Residual,
+                max_distance: 221.,
+            },
+            1,
+            gradient,
+            vec![check],
+            |_, v| {
+                assert_eq!(v, [21., 220.]);
+                Ok([[1., 0.]; 2])
+            },
+        )
+        .unwrap();
+        assert_eq!(step.trials[0].trial_distance, 221.);
+        let origin = [0.1f32];
+        let refused = setup(&origin, 0., 1, |_, _| panic!("unexpected trial")).unwrap();
+        assert_eq!(
+            serde_json::to_value(refused).unwrap()["next_role"][0].as_f64(),
+            Some(f64::from(origin[0]))
+        );
     }
 
     #[test]

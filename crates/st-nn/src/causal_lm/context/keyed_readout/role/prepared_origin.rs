@@ -158,7 +158,7 @@ impl NativeCausalLmBoundRoleOrigin {
         fallback: CausalLmRoleDirectionFallback,
     ) -> CausalLmResult<ControlledDirection> {
         fallback.validate()?;
-        fallback.admit_capture(self.gradient_values())?;
+        fallback.admit_capture(self.gradient_values(), self.role_values())?;
         Ok(control(&self.search, fallback))
     }
 }

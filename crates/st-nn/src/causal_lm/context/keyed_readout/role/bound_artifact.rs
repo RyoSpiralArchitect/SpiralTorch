@@ -1,9 +1,26 @@
 //! Durable inference parameters for compatible prepared bound-role readouts.
 use super::*;
+use crate::causal_lm::readout_policy::TrainingHeadPack;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const SCHEMA: &str = "spiraltorch.bound_role_artifact.v1";
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CachedRolePack {
+    Panels,
+    Transpose,
+}
+
+impl CachedRolePack {
+    pub(super) fn of(m: &NativeCausalLm, captured: bool) -> Option<Self> {
+        m.keyed_cached_pack(captured).map(|p| match p {
+            TrainingHeadPack::Panels(_) => Self::Panels,
+            TrainingHeadPack::Transpose(_) => Self::Transpose,
+        })
+    }
+}
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +35,8 @@ struct Runtime {
     readout_accumulator: CausalLmReadoutAccumulator,
     forward_storage: String,
     use_existing_pack: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pack_kind: Option<CachedRolePack>,
     host_attention_exp: String,
     host_gelu_tanh: String,
 }
@@ -25,6 +44,7 @@ struct Runtime {
 impl Runtime {
     fn of(r: &NativeCausalLmKeyedReadout) -> CausalLmResult<Self> {
         let m = &r.model;
+        let pack_kind = CachedRolePack::of(m, r.use_existing_pack);
         Ok(Self {
             base_model_identity: m.base_model_identity().to_owned(),
             geometry_artifact_id: m
@@ -38,8 +58,8 @@ impl Runtime {
             context: m.config.positions,
             readout_accumulator: m.readout_accumulator,
             forward_storage: m.forward_storage.as_str().to_owned(),
-            use_existing_pack: m.forward_storage != CausalLmForwardStorage::OriginalPacked
-                && r.use_existing_pack,
+            use_existing_pack: pack_kind.is_some(),
+            pack_kind,
             host_attention_exp: m.host_attention_exp().to_owned(),
             host_gelu_tanh: m.host_gelu_tanh().to_owned(),
         })
@@ -164,7 +184,10 @@ impl NativeCausalLmBoundRoleArtifact {
             || r.lora_artifact_id
                 .as_deref()
                 .is_some_and(|id| !valid_id(id))
-            || (storage == CausalLmForwardStorage::OriginalPacked && r.use_existing_pack)
+            || r.use_existing_pack != r.pack_kind.is_some()
+            || ((storage == CausalLmForwardStorage::OriginalPacked
+                || r.readout_accumulator.forward_precision() == CausalLmHeadPrecision::F64)
+                && r.use_existing_pack)
         {
             return Err("invalid bound role artifact runtime".into());
         }

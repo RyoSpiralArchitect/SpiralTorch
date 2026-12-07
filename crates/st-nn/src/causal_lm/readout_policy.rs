@@ -76,6 +76,33 @@ impl NativeCausalLm {
         )
     }
 
+    fn selected_training_pack<'a>(
+        &self,
+        rows: usize,
+        width: usize,
+        pack: Option<&'a TrainingHeadPack>,
+    ) -> Option<&'a TrainingHeadPack> {
+        if self.readout_accumulator.forward_precision() != CausalLmHeadPrecision::F32
+            || self.forward_storage == CausalLmForwardStorage::OriginalPacked
+        {
+            return None;
+        }
+        pack.filter(|p| match p {
+            TrainingHeadPack::Panels(_) => (1..=3).contains(&rows),
+            TrainingHeadPack::Transpose(_) => {
+                self.forward_storage
+                    .borrows_existing_transpose(rows, width, self.head.cols())
+            }
+        })
+    }
+
+    pub(super) fn keyed_cached_pack(&self, captured: bool) -> Option<&TrainingHeadPack> {
+        captured
+            .then(|| self.backward_head.get()?.as_ref().ok())
+            .flatten()
+            .and_then(|p| self.selected_training_pack(1, self.config.width, Some(p)))
+    }
+
     // Freeze the traversal policy across tiled forward and replay, even when
     // the first pullback initializes the shared training pack between them.
     pub(super) fn project_readout_rows(
@@ -88,25 +115,12 @@ impl NativeCausalLm {
         decoder::work_counts::head();
         let width = lhs.shape().1;
         let precision = self.readout_accumulator.forward_precision();
-        if precision == CausalLmHeadPrecision::F32
-            && self.forward_storage != CausalLmForwardStorage::OriginalPacked
-        {
-            match pack {
-                Some(TrainingHeadPack::Panels(p)) if (1..=3).contains(&rows) => {
-                    return Ok(p.forward(lhs)?)
-                }
-                Some(TrainingHeadPack::Transpose(tr))
-                    if self.forward_storage.borrows_existing_transpose(
-                        rows,
-                        width,
-                        self.head.cols(),
-                    ) =>
-                {
-                    // (W^T)^T uses the orientation already paid for by the first VJP.
-                    return Ok(lhs.matmul_prepacked_transpose_cpu(tr)?);
-                }
-                _ => {}
+        match self.selected_training_pack(rows, width, pack) {
+            Some(TrainingHeadPack::Panels(p)) => return Ok(p.forward(lhs)?),
+            Some(TrainingHeadPack::Transpose(tr)) => {
+                return Ok(lhs.matmul_prepacked_transpose_cpu(tr)?)
             }
+            None => {}
         }
         precision.multiply(lhs, &self.head)
     }

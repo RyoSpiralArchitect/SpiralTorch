@@ -464,7 +464,8 @@ pub fn propose_paired_bound_role_controlled_step(
     options.validate()?;
     fallback.validate()?;
     admit_paired_role_bank(pairs.len(), 0)?;
-    fallback.admit_capture(2 * pairs.len() * pairs[0].first.role_values())?;
+    let width = pairs[0].first.role_values();
+    fallback.admit_capture(2 * pairs.len() * width, width)?;
     let BoundLanes { gradients, checks } = bound_lanes(pairs, shared, role, gain, site)?;
     guarded_controlled_step(
         role,

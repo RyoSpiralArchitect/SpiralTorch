@@ -43,14 +43,20 @@ impl CausalLmRoleDirectionFallback {
         }
     }
 
-    pub(super) fn admit_capture(self, gradient_values: usize) -> CausalLmResult<()> {
+    pub(super) fn admit_capture(
+        self,
+        gradient_values: usize,
+        ray_values: usize,
+    ) -> CausalLmResult<()> {
         if matches!(
             self,
             Self::RefineFace {
                 capture_vectors: true,
                 ..
             }
-        ) && gradient_values > 16_384
+        ) && gradient_values
+            .checked_add(ray_values)
+            .is_none_or(|n| n > 16_384)
         {
             return Err("refinement vector capture exceeds 16384 values".into());
         }
@@ -127,6 +133,20 @@ pub(super) fn control(
 mod tests {
     use super::super::common_direction::{search_normalized, MAX_SEARCH_STEPS};
     use super::*;
+
+    #[test]
+    fn capture_budget_includes_the_possible_full_width_ray() {
+        let f = CausalLmRoleDirectionFallback::RefineFace {
+            max_corrections: 1,
+            capture_vectors: true,
+        };
+        assert!(f.admit_capture(4 * 4096, 4096).is_err());
+        assert!(f.admit_capture(3 * 4096, 4096).is_ok());
+        assert!(f.admit_capture(usize::MAX, 1).is_err());
+        assert!(CausalLmRoleDirectionFallback::None
+            .admit_capture(usize::MAX, 1)
+            .is_ok());
+    }
 
     #[test]
     fn continuation_matches_the_same_uninterrupted_path_after_a_refusal() {

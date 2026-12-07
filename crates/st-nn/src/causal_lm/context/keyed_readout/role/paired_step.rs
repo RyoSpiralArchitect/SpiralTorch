@@ -58,7 +58,7 @@ pub struct CausalLmPairedRoleStep {
     pub next_role: Vec<f32>,
 }
 
-fn serialize_role<S: serde::Serializer>(role: &[f32], s: S) -> Result<S::Ok, S::Error> {
+pub(super) fn serialize_role<S: serde::Serializer>(role: &[f32], s: S) -> Result<S::Ok, S::Error> {
     if s.is_human_readable() {
         s.collect_seq(role.iter().copied().map(f64::from))
     } else {

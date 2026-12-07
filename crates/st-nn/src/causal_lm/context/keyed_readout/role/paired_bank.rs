@@ -79,6 +79,7 @@ pub struct CausalLmPairedRoleBankStep {
     /// Input order if the primary accepted; otherwise only the primary check.
     pub checks: Vec<CausalLmPairedRoleBankCheck>,
     /// Candidate only when accepted by the entire bank, otherwise the origin.
+    #[serde(serialize_with = "super::paired_step::serialize_role")]
     pub next_role: Vec<f32>,
 }
 

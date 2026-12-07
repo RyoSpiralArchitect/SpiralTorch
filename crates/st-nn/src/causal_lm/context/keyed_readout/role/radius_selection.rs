@@ -30,6 +30,7 @@ pub struct CausalLmRoleRadiusSelection {
     pub trials: Vec<CausalLmRoleRadiusTrial>,
     pub selected_trial: Option<usize>,
     pub objective: Option<CausalLmRoleRadiusObjective>,
+    #[serde(serialize_with = "super::paired_step::serialize_role")]
     pub next_role: Vec<f32>,
 }
 

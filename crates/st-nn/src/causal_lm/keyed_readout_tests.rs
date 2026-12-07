@@ -1808,6 +1808,70 @@ fn bound_role_generation_matches_single_token_cache_queries_and_stops_without_ap
 }
 
 #[test]
+fn f64_bound_artifact_and_cursor_restore_across_an_unused_warmed_pack() {
+    let m = attach(load(), SITE).with_readout_accumulator(CausalLmReadoutAccumulator::F64);
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let prep = || {
+        m.prepare_bound_role_readout(
+            SITE,
+            &IDS,
+            CAP,
+            route,
+            CausalLmRoleBinding {
+                positions: [0, 2],
+                axes: vec![1, 3],
+            },
+        )
+        .unwrap()
+    };
+    let cold = prep();
+    let freeze = |r: &NativeCausalLmBoundRoleReadout| {
+        NativeCausalLmBoundRoleArtifact::from_readouts(
+            &[r],
+            &[0.25; 4],
+            &[0.125; 8],
+            1.,
+            CausalLmRoleSite::Residual,
+        )
+        .unwrap()
+    };
+    let artifact = freeze(&cold);
+    let mut cursor = artifact
+        .generator(
+            &cold,
+            IDS.to_vec(),
+            CausalLmBoundRoleGenerationConfig {
+                max_new_tokens: 2,
+                eos_token_ids: vec![],
+                seed: 17,
+                decoding: Default::default(),
+            },
+        )
+        .unwrap();
+    cursor.step().unwrap();
+    let (bytes, id) = cursor.checkpoint_with_id().unwrap();
+    assert!(m.backward_head.get().is_none());
+    let seed = Tensor::from_vec(1, m.config.vocabulary, vec![1.; m.config.vocabulary]).unwrap();
+    m.vocabulary_head_pullback_as(&seed, CausalLmHeadPrecision::F64)
+        .unwrap();
+    assert!(m.backward_head.get().is_some());
+    let warm = prep();
+    assert_eq!(freeze(&warm).artifact_id(), artifact.artifact_id());
+    assert_eq!(
+        artifact.role_logits(&cold).unwrap(),
+        artifact.role_logits(&warm).unwrap()
+    );
+    let mut resumed = artifact
+        .restore_generator(&warm, bytes.as_bytes(), &id, IDS.to_vec())
+        .unwrap();
+    assert_eq!(cursor.step().unwrap(), resumed.step().unwrap());
+}
+
+#[test]
 fn frozen_bound_role_uses_exact_values_and_only_the_admitted_readouts() {
     let model = attach(load(), SITE)
         .with_readout_accumulator(CausalLmReadoutAccumulator::F32)

@@ -1,5 +1,5 @@
 //! Propose from every active margin, then score the actual stored displacement.
-use super::super::margin::{norm, rounded_step};
+use super::super::margin::{rounded_step, stored_distance};
 use super::common_direction::{search, DirectionRefusal, MAX_SEARCH_STEPS};
 use super::paired_bank::validate_role_bank;
 use super::paired_step::validate_role_step_radius;
@@ -32,6 +32,7 @@ pub struct CausalLmPairedRoleCommonStep {
     /// Each pair is always listed, even on refusal before a trial.
     pub checks: Vec<CausalLmPairedRoleBankCheck>,
     /// On refusal, the original role, unchanged.
+    #[serde(serialize_with = "super::paired_step::serialize_role")]
     pub next_role: Vec<f32>,
 }
 
@@ -71,12 +72,7 @@ pub(super) fn measure_common_trial(
 }
 
 pub(super) fn role_step_distance(origin: &[f32], candidate: &[f32]) -> f64 {
-    norm(
-        candidate
-            .iter()
-            .zip(origin)
-            .map(|(&a, &b)| f64::from(a) - f64::from(b)),
-    )
+    stored_distance(origin, candidate)
 }
 
 /// Use all nonzero lane gradients, rather than a primary pair, to propose one

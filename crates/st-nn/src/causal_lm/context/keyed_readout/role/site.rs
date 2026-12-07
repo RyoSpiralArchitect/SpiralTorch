@@ -259,8 +259,8 @@ impl NativeCausalLmKeyedReadout {
             && a.geometry_artifact_id() == b.geometry_artifact_id()
             && a.readout_accumulator == b.readout_accumulator
             && a.forward_storage == b.forward_storage
-            && (a.forward_storage == CausalLmForwardStorage::OriginalPacked
-                || self.use_existing_pack == other.use_existing_pack)
+            && bound_artifact::CachedRolePack::of(a, self.use_existing_pack)
+                == bound_artifact::CachedRolePack::of(b, other.use_existing_pack)
     }
 
     fn matched_role_scales(&self, other: &Self) -> CausalLmResult<[f64; 2]> {
