@@ -3,7 +3,8 @@ use super::super::bound_prefix::CachedRolePrefix;
 use super::super::suffix_readout::ValueSpans;
 use super::*;
 use crate::causal_lm::span_command::{
-    NativeCausalLmSpanCommandGate, SpanCommandDecision, SpanCommandMode,
+    declaration::DeclarationSlot, value::DeclaredValues, NativeCausalLmSpanCommandGate,
+    SpanCommandDecision, SpanCommandMode,
 };
 #[path = "bound_span_inventory.rs"]
 mod inventory;
@@ -21,6 +22,18 @@ pub use inventory::{
 #[path = "span_base_cursor.rs"]
 mod base_cursor;
 use base_cursor::BaseCursor;
+#[path = "span_command_risk.rs"]
+mod risk;
+pub use risk::{
+    CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate, CausalLmSpanCommandRiskAnswer,
+    CausalLmSpanCommandRiskReport, CausalLmSpanCommandRiskUpdate, NativeCausalLmSpanCommandRiskFit,
+};
+#[path = "span_command_learning.rs"]
+mod learning;
+pub use learning::{
+    CausalLmSpanCommandFitAnswer, CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate,
+    NativeCausalLmSpanCommandFit,
+};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -63,8 +76,18 @@ impl CausalLmSpanQueryPolicy {
         keys: [usize; 2],
         p: ValueSpans,
     ) -> CausalLmSpanQueryObservation {
+        self.locate_with_declaration(start, ids, keys, p).0
+    }
+
+    fn locate_with_declaration(
+        self,
+        start: usize,
+        ids: &[usize],
+        keys: [usize; 2],
+        p: ValueSpans,
+    ) -> (CausalLmSpanQueryObservation, Option<DeclaredValues<'_>>) {
         let (end, mut out) = self.question(start, ids);
-        let Some(end) = end else { return out };
+        let Some(end) = end else { return (out, None) };
         let clause = &ids[..end];
         if keys[0] == keys[1]
             || keys
@@ -84,21 +107,25 @@ impl CausalLmSpanQueryPolicy {
                 (Some(_), Some(_)) => out.reason = "ambiguous_query_key",
                 (Some((i, _)), None) => {
                     let source = &ids[end + 1..];
-                    let header = p.column(source, 0).map(|(_, n)| n);
-                    if header.is_some_and(|n| {
-                        CausalLmSuffixBoundKeys::resolve_before(source, n, keys)
-                            .located()
-                            .is_some()
-                    }) {
+                    let pair = p.source_values(source).and_then(|(n, values)| {
+                        let (_, ordered) =
+                            CausalLmSuffixBoundKeys::resolve_before(source, n, keys).located()?;
+                        Some(DeclaredValues {
+                            slot: DeclarationSlot::locate(clause[i], ordered)?,
+                            values,
+                        })
+                    });
+                    if pair.is_some() {
                         out.reason = "located";
                         out.cue_position = Some(start + i);
+                        return (out, pair);
                     } else {
                         out.reason = "invalid_declarations_or_values";
                     }
                 }
             }
         }
-        out
+        (out, None)
     }
 }
 
@@ -219,6 +246,32 @@ impl NativeCausalLmBoundRoleArtifact {
         self.fixed_query(prefix, ids, policy, horizon, Some((gate, mode)))
     }
 
+    fn inspect_command(
+        &self,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        ids: &[usize],
+        policy: CausalLmSpanQueryPolicy,
+        (observation, pair): (
+            &mut CausalLmSpanQueryObservation,
+            Option<DeclaredValues<'_>>,
+        ),
+        gate: &NativeCausalLmSpanCommandGate,
+        mode: SpanCommandMode,
+    ) -> CausalLmResult<SpanCommandDecision> {
+        gate.check_scope(self.artifact_id(), policy)?;
+        observation.admit_anchor_geometry(Some(prefix));
+        let start = prefix.token_count();
+        let token = if observation.reason == "located"
+            && observation.cue_position == start.checked_add(1)
+            && observation.boundary_position == start.checked_add(2)
+        {
+            ids.first().copied()
+        } else {
+            None
+        };
+        gate.decide_at(&prefix.cache.model, mode, observation.reason, token, pair)
+    }
+
     fn fixed_query(
         &self,
         prefix: &NativeCausalLmBoundRolePrefix,
@@ -230,18 +283,11 @@ impl NativeCausalLmBoundRoleArtifact {
         self.span_query_input_count(prefix, ids.len(), policy, horizon)?;
         let p = self.query_span(policy)?;
         let start = prefix.token_count();
-        let mut observation = policy.locate(start, ids, prefix.query_keys(), p);
+        let (mut observation, slot) =
+            policy.locate_with_declaration(start, ids, prefix.query_keys(), p);
         let command = if let Some((gate, mode)) = gate {
-            observation.admit_anchor_geometry(Some(prefix));
-            let token = if observation.reason == "located"
-                && observation.cue_position == start.checked_add(1)
-                && observation.boundary_position == start.checked_add(2)
-            {
-                ids.first().copied()
-            } else {
-                None
-            };
-            let d = gate.decide(&prefix.cache.model, mode, observation.reason, token)?;
+            let d =
+                self.inspect_command(prefix, ids, policy, (&mut observation, slot), gate, mode)?;
             if observation.cue_position.is_some() && !d.allow_role {
                 observation.cue_position = None;
                 observation.reason = d.reason;
@@ -414,6 +460,18 @@ mod tests {
             policy.locate(11, &[clause, source].concat(), [5, 7], p)
         };
         let src = [7, 5, 25, 8, 26, 9, 26];
+        let slot = |key, a, b| {
+            policy
+                .locate_with_declaration(11, &[1, key, 13, a, b, 25, 7, 26, 5, 26], [5, 7], p)
+                .1
+                .map(|pair| pair.slot)
+        };
+        for (a, b) in [(5, 7), (7, 5)] {
+            assert_eq!(slot(a, a, b), Some(DeclarationSlot::First));
+            assert_eq!(slot(b, a, b), Some(DeclarationSlot::Second));
+        }
+        assert_eq!(slot(5, 5, 5), None);
+        assert_eq!(slot(5, 7, 1), None);
         for pos in 0..4 {
             let mut a = [1, 1, 1, 1, 13];
             a[pos] = 5;

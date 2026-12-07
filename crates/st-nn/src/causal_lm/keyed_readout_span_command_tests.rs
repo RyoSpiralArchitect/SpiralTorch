@@ -24,6 +24,29 @@ fn command_contrast_transfers_without_an_identity_lookup_and_rejects_foreign_rec
     m.token = st_tensor::Tensor::from_vec(n, w, values).unwrap();
     let g = Gate::fit(&m, &[1, 0], &[3, 2]).unwrap();
     let raw = g.to_json().unwrap();
+    assert!(!raw.contains("calibration"));
+    let policy = CausalLmSpanQueryPolicy {
+        boundary_id: 3,
+        max_query_tokens: 4,
+    };
+    let head_id = format!("sha256:{}", "ab".repeat(32));
+    for ticks in [-1023, 1023] {
+        let moved = g.with_threshold(&head_id, policy, ticks).unwrap();
+        let saved = moved.to_json().unwrap();
+        let restored = Gate::from_json(&m, saved.as_bytes(), moved.gate_id()).unwrap();
+        assert!(Gate::from_json(&m, saved.as_bytes(), g.gate_id()).is_err());
+        assert!(restored.check_scope(&head_id, policy).is_ok());
+        for (id, want) in [(0, true), (1, true), (2, false), (3, false)] {
+            let d = restored
+                .decide(&m, Mode::Geometry, "located", Some(id))
+                .unwrap();
+            assert_eq!(d.allow_role, want);
+            assert_eq!(d.threshold_ticks, Some(ticks));
+        }
+    }
+    for bad in [-1024, 0, 1024] {
+        assert!(g.with_threshold(&head_id, policy, bad).is_err());
+    }
     let ready = Gate::from_json(&m, raw.as_bytes(), g.gate_id()).unwrap();
     assert_eq!(
         ready.gate_id(),
@@ -69,6 +92,137 @@ fn command_contrast_transfers_without_an_identity_lookup_and_rejects_foreign_rec
     assert!(g
         .decide(&m, Mode::Bypass, "missing_query_key", None)
         .is_err());
+}
+
+#[test]
+fn fitted_axis_transfers_to_an_unseen_row_without_moving_orthogonal_commands() {
+    use crate::causal_lm::span_command::axis;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    let mut m = model();
+    let n = m.config.vocabulary;
+    let mut z = vec![0.; 4 * n];
+    for (i, row) in [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 3., 1., 0.],
+        [0., 2., 1., 0.],
+        [0., 0., 0., 1.],
+        [0., 3., 0., 1.],
+        [0., 0., -1., 0.],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        z[4 * i..4 * i + 4].copy_from_slice(&row);
+    }
+    m.token = st_tensor::Tensor::from_vec(n, 4, z).unwrap();
+    let g = Gate::fit(&m, &[0], &[1]).unwrap();
+    let att = axis::fit(&g, &m, &BTreeMap::from([(0, 99.), (2, 1.)]))
+        .unwrap()
+        .unwrap();
+    let policy = CausalLmSpanQueryPolicy {
+        boundary_id: 3,
+        max_query_tokens: 4,
+    };
+    let gid = format!("sha256:{}", "31".repeat(32));
+    use crate::causal_lm::span_command::declaration::{Conditioning, DeclarationSlot};
+    let contrast = axis::fit(&g, &m, &BTreeMap::from([(2, 1.)]))
+        .unwrap()
+        .unwrap();
+    let signed = g
+        .with_axis(&gid, policy, 4096, contrast, Conditioning::ByDeclaration)
+        .unwrap();
+    let signed =
+        Gate::from_json(&m, signed.to_json().unwrap().as_bytes(), signed.gate_id()).unwrap();
+    for (slot, expected) in [
+        (None, None),
+        (Some(DeclarationSlot::First), Some(true)),
+        (Some(DeclarationSlot::Second), Some(false)),
+    ] {
+        let d = signed
+            .decide_at(
+                &m,
+                Mode::Geometry,
+                "located",
+                Some(3),
+                slot.map(
+                    |slot| crate::causal_lm::span_command::value::DeclaredValues {
+                        slot,
+                        values: [&[2], &[3]],
+                    },
+                ),
+            )
+            .unwrap();
+        assert_eq!(d.score.map(|_| d.allow_role), expected);
+        assert_eq!(d.declaration_index, slot.map(DeclarationSlot::index));
+        assert_eq!(d.allow_role, expected.unwrap_or(false));
+    }
+    let rotated = g
+        .with_axis(&gid, policy, 4096, att, Conditioning::Command)
+        .unwrap();
+    assert_ne!(signed.gate_id(), rotated.gate_id());
+    let raw = rotated.to_json().unwrap();
+    let saved = Gate::from_json(&m, raw.as_bytes(), rotated.gate_id()).unwrap();
+    for (id, allow, moves) in [
+        (0, true, false),
+        (1, false, false),
+        (2, true, true),
+        (3, true, true),
+        (4, false, false),
+        (5, false, false),
+    ] {
+        let a = g.decide(&m, Mode::Geometry, "located", Some(id)).unwrap();
+        let b = saved
+            .decide(&m, Mode::Geometry, "located", Some(id))
+            .unwrap();
+        assert_eq!(b.parent_score, a.score);
+        assert_eq!(b.allow_role, allow);
+        assert_eq!(a.score != b.score, moves);
+        assert!(b.threshold_ticks.is_none());
+    }
+    assert!(saved
+        .decide(&m, Mode::SeenCopy, "located", Some(3))
+        .unwrap()
+        .parent_score
+        .is_none());
+    for terms in [
+        serde_json::json!([[2, 1]]),
+        serde_json::json!([[2, 32767], [2, 32767]]),
+        serde_json::json!([[2, 32767], [1, 1]]),
+        serde_json::json!([[0, 32767]]),
+        serde_json::json!([[2, 32767], [6, 0]]),
+        serde_json::json!([[2, -32768]]),
+    ] {
+        let field = r#""terms":[[2,32767]]"#;
+        assert!(raw.contains(field));
+        let bytes = raw
+            .replace(field, &format!(r#""terms":{terms}"#))
+            .into_bytes();
+        let pin = format!("sha256:{:x}", Sha256::digest(&bytes));
+        assert!(Gate::from_json(&m, &bytes, &pin).is_err());
+    }
+    assert!(axis::fit(&g, &m, &BTreeMap::from([(0, 1.), (1, -2.)]))
+        .unwrap()
+        .is_none());
+    // Equal and opposite residuals can cancel even when both terms are individually valid.
+    let mut cancel = vec![0.; 4 * n];
+    for (i, x) in [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., -1., 0.],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cancel[4 * i..4 * i + 4].copy_from_slice(&x);
+    }
+    m.token = st_tensor::Tensor::from_vec(n, 4, cancel).unwrap();
+    let cg = Gate::fit(&m, &[0], &[1]).unwrap();
+    assert!(axis::fit(&cg, &m, &BTreeMap::from([(2, 1.), (3, 1.)]))
+        .unwrap()
+        .is_none());
 }
 
 #[test]

@@ -413,7 +413,45 @@ declare module "spiraltorch-wasm" {
         queryGenerator(head: NativeCausalLmBoundRoleArtifact, inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
         free(): void;
     }
+    export type SpanCommandMode = "geometry" | "seen_copy" | "bypass";
+    export class NativeCausalLmSpanCommandGate {
+        private constructor();
+        static fit(model: NativeCausalLm, copy: Uint32Array, delegate: Uint32Array): NativeCausalLmSpanCommandGate;
+        static fromJson(model: NativeCausalLm, raw: string, pin: string): NativeCausalLmSpanCommandGate;
+        readonly gateId: string;
+        toJson(): string;
+        queryGenerator(head: NativeCausalLmBoundRoleArtifact, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, policy: string, horizon: number, mode: SpanCommandMode): NativeCausalLmSpanQueryGenerator;
+        successorFit(head: NativeCausalLmBoundRoleArtifact, policy: string, maxDistance: number, mode: SpanCommandMode): NativeCausalLmSpanCommandFit;
+        riskFit(head: NativeCausalLmBoundRoleArtifact, policy: string, maxTicks: number): NativeCausalLmSpanCommandRiskFit;
+        free(): void;
+    }
+    export class NativeCausalLmSpanCommandRiskFit {
+        private constructor();
+        addAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targetIds: Uint32Array): string;
+        proposeStep(): NativeCausalLmSpanCommandRiskUpdate;
+        proposeDirectionStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanCommandRiskUpdate;
+        proposeDeclarationStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanCommandRiskUpdate;
+        enableValueContrast(): void;
+        proposeValueStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanCommandRiskUpdate;
+        free(): void;
+    }
+    export class NativeCausalLmSpanCommandRiskUpdate {
+        private constructor();
+        reportJson(): string;
+        takeGate(): NativeCausalLmSpanCommandGate | undefined;
+        free(): void;
+    }
+    export class NativeCausalLmSpanCommandFit {
+        private constructor();
+        addAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
+        proposeStep(): NativeCausalLmBoundRoleReleaseUpdate;
+        free(): void;
+    }
     export class NativeCausalLmSpanQueryGenerator {
+        commandDecisionJson(): string | undefined;
+        advanceIds(count: number): Uint32Array;
+        successorGainCrossoverJson(target: number): string;
+        successorLogitsAtGain(gain: number): Float32Array | undefined;
         selectionJson(): string | undefined;
         inventoryJson(): string | undefined;
         private constructor();

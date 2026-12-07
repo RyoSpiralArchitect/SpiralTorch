@@ -64,6 +64,21 @@ impl BaseCursor {
         Ok(())
     }
 
+    pub(super) fn teacher_row(&mut self, target: usize) -> CausalLmResult<Tensor> {
+        let staged = self
+            .pending
+            .map(|id| self.row.with_suffix(&[id]))
+            .transpose()?;
+        let row = staged.as_ref().unwrap_or(&self.row);
+        let scores = row.model.context_readout(&row.last)?;
+        if let Some(next) = staged {
+            self.row = next;
+        }
+        self.pending = Some(target);
+        self.completed += 1;
+        Ok(scores)
+    }
+
     pub(super) fn step_with_logits(
         &mut self,
         horizon: usize,

@@ -81,7 +81,10 @@ pub use keyed_readout::{
     CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
     CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
     CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
-    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    CausalLmSpanCommandFitAnswer, CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate,
+    CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate,
+    CausalLmSpanCommandRiskAnswer, CausalLmSpanCommandRiskReport, CausalLmSpanCommandRiskUpdate, NativeCausalLmSpanCommandRiskFit,
+    NativeCausalLmSpanCommandFit, NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
     NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 pub use keyed_readout::{

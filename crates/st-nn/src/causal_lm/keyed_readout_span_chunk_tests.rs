@@ -64,6 +64,89 @@ fn parts(
 }
 
 #[test]
+fn rejected_teacher_branch_does_not_spend_the_physical_prompt_or_mask_base_loss() {
+    let (pre, _, gate) = parts(true);
+    let view = pre.bind_suffix_from_prefix_keys(&WIRE, 4).unwrap();
+    let head = residual(&view)
+        .with_suffix_readout(Position, Scope)
+        .unwrap()
+        .with_suffix_modulation(CausalLmSuffixSignal::Cue)
+        .unwrap()
+        .with_observed_suffix_key_value_readout(
+            [0, 2],
+            CausalLmSuffixKeyValueAssignment::Aligned,
+            CausalLmSuffixKeyValueInit::Keep,
+        )
+        .unwrap()
+        .with_suffix_value_spans(4, 6, 2, true)
+        .unwrap()
+        .with_span_prefix_keys(true)
+        .unwrap()
+        .with_span_successor("addressed_logit")
+        .unwrap();
+    for mode in [Mode::Geometry, Mode::Bypass] {
+        let mut fit = head.command_successor_fit(&gate, POLICY, mode, 1.).unwrap();
+        assert!(fit.propose_step().is_err());
+        assert!(fit.add_answer(&pre, &WIRE, &[6, 2]).is_err());
+        // The first target can be scored, but appending it overflows the next embedding.
+        assert!(fit.add_answer(&pre, &WIRE, &[0, 2]).is_err());
+        assert!(fit.propose_step().is_err());
+        let a = fit.add_answer(&pre, &WIRE, &[3]).unwrap();
+        assert_eq!(a.command.allow_role, mode == Mode::Geometry);
+        assert_eq!(a.greedy_ids, [0]);
+        assert!(a.nll[0] > 0.);
+        assert!(fit.add_answer(&pre, &WIRE, &[9]).is_err());
+        let u = fit.propose_step().unwrap();
+        assert!(u.artifact.is_none());
+        assert_eq!(u.report.answers, 1);
+        assert_eq!(u.report.before_mean_nll, a.nll[0]);
+        assert_eq!(u.report.before_mean_nll, u.report.deployed_mean_nll);
+        assert_eq!(u.report.status, "no_active_successor");
+        assert_eq!(u.report.deployed_id, head.artifact_id());
+    }
+}
+
+#[test]
+fn two_head_command_risk_uses_one_cache_and_commits_only_whole_answers() {
+    use crate::causal_lm::decoder::work_counts;
+    let (pre, head, gate) = parts(false);
+    let mut fit = head.command_risk_fit(&gate, POLICY, 1023).unwrap();
+    assert!(head.command_risk_fit(&gate, POLICY, 1024).is_err());
+    work_counts::take_cache_rows();
+    let mut g = head
+        .command_query_generator(&gate, Mode::Geometry, &pre, &WIRE, POLICY, 3)
+        .unwrap();
+    let ids = g.advance_ids(3).unwrap();
+    let reference = work_counts::take_cache_rows();
+    assert!(reference.iter().all(|&n| n > 0));
+    let a = fit.add_answer(&pre, &WIRE, &ids).unwrap();
+    assert_eq!(work_counts::take_cache_rows(), reference);
+    assert!(a.command.allow_role && a.role_nll.is_some());
+    assert!(fit.add_answer(&pre, &WIRE, &[5]).is_err());
+    let u = fit.propose_step().unwrap();
+    assert_eq!(u.report.answers, 1);
+    let pinned = gate
+        .with_threshold(head.artifact_id(), POLICY, 512)
+        .unwrap();
+    assert!(head.command_risk_fit(&pinned, POLICY, 1023).is_err());
+    let changed = CausalLmSpanQueryPolicy {
+        max_query_tokens: 3,
+        ..POLICY
+    };
+    for mode in [Mode::Geometry, Mode::SeenCopy, Mode::Bypass] {
+        assert!(head
+            .command_query_generator(&pinned, mode, &pre, &WIRE, changed, 1)
+            .is_err());
+    }
+
+    let (pre, bad, gate) = parts(true);
+    let mut broken = bad.command_risk_fit(&gate, POLICY, 1023).unwrap();
+    assert!(broken.add_answer(&pre, &WIRE, &[0, 3]).is_err());
+    assert!(broken.propose_step().is_err());
+    assert!(broken.add_answer(&pre, &WIRE, &[2]).is_ok());
+}
+
+#[test]
 fn mixed_span_chunks_emit_only_new_ids_and_preserve_the_diagnostic_frontier() {
     let (pre, head, gate) = parts(false);
     for mode in [Mode::Geometry, Mode::Bypass] {

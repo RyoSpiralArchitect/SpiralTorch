@@ -1,10 +1,32 @@
 //! Opt-in whole-role veto for the bounded `command key boundary` query grammar.
-//! Only frozen token embeddings and the two training label sets define the separator.
-use super::{CausalLmResult, NativeCausalLm};
+//! Frozen command examples define the initial contrast. Paired full-answer losses
+//! can learn a head-bound offset or a direction orthogonal to the original anchors.
+use super::{CausalLmResult, CausalLmSpanQueryPolicy, NativeCausalLm};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "span_command_axis.rs"]
+pub(crate) mod axis;
+#[path = "span_command_declaration.rs"]
+pub(crate) mod declaration;
+#[path = "span_source_value.rs"]
+pub(crate) mod value;
+use axis::{AxisRecipe, LearnedAxis};
+use declaration::Conditioning;
 const SCHEMA: &str = "spiraltorch.span_command_contrast.v1";
+const ORIENTED: &str = "spiraltorch.span_command_axis_gate.v1";
+const DECLARATION: &str = "spiraltorch.span_command_declaration_axis_gate.v1";
+const VALUE: &str = "spiraltorch.span_source_value_axis_gate.v1";
+const ROUTED: &str = "spiraltorch.span_command_risk_gate.v1";
+pub(crate) const TICK_SCALE: f64 = 1024.;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Calibration {
+    head: String,
+    policy: CausalLmSpanQueryPolicy,
+    ticks: i16,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,23 +61,38 @@ pub struct SpanCommandDecision {
     pub command_id: Option<usize>,
     /// Signed distance in units of the training half-gap. No score for controls or malformed clauses.
     pub score: Option<f64>,
+    /// Nonzero only for a scored learned geometry decision; compare score to ticks/1024.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold_ticks: Option<i16>,
+    /// For a learned direction only: the original normalized contrast score, before the residual.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_score: Option<f64>,
+    /// Only for a contextual geometry score: 0 or 1 in observed declaration order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declaration_index: Option<u8>,
     pub allow_role: bool,
     pub reason: &'static str,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Recipe {
     schema: String,
     base: String,
     copy: Vec<usize>,
     delegate: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calibration: Option<Calibration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    axis: Option<AxisRecipe>,
 }
 
+#[derive(Clone)]
 pub struct NativeCausalLmSpanCommandGate {
     recipe: Recipe,
     id: String,
     direction: Vec<f64>,
+    residual: Option<Vec<f64>>,
     lo: f64,
     hi: f64,
 }
@@ -81,7 +118,7 @@ fn unit(model: &NativeCausalLm, id: usize) -> CausalLmResult<Option<Vec<f64>>> {
 
 impl NativeCausalLmSpanCommandGate {
     pub const MAX_PER_CLASS: usize = 32;
-    pub const MAX_JSON_BYTES: usize = 2048;
+    pub const MAX_JSON_BYTES: usize = 4096;
 
     /// Two unordered, disjoint sets of instruction IDs. No prompt, payload or answer is observed.
     pub fn fit(model: &NativeCausalLm, copy: &[usize], delegate: &[usize]) -> CausalLmResult<Self> {
@@ -136,15 +173,135 @@ impl NativeCausalLmSpanCommandGate {
             base: model.base_id.clone(),
             copy,
             delegate,
+            calibration: None,
+            axis: None,
         };
         let id = format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&recipe)?));
         Ok(Self {
             recipe,
             id,
             direction,
+            residual: None,
             lo,
             hi,
         })
+    }
+
+    pub(crate) fn base_id(&self) -> &str {
+        &self.recipe.base
+    }
+
+    fn score_raw(&self, raw: f64) -> f64 {
+        (raw - (self.hi + self.lo) * 0.5) / ((self.hi - self.lo) * 0.5)
+    }
+
+    pub(crate) fn value_leverage(&self, s: f64) -> f64 {
+        // Semicircle through the immutable class margins: zero at and outside either training anchor.
+        let lo = self.score_raw(self.lo);
+        let u = ((s - lo) / (self.score_raw(self.hi) - lo)).clamp(0., 1.);
+        2. * libm::sqrt(u * (1. - u))
+    }
+
+    pub(crate) fn protects_examples(&self, ticks: i16) -> bool {
+        let cut = f64::from(ticks) / TICK_SCALE;
+        self.score_raw(self.lo) <= cut && self.score_raw(self.hi) > cut
+    }
+
+    pub(crate) fn is_calibrated(&self) -> bool {
+        self.recipe.calibration.is_some() || self.recipe.axis.is_some()
+    }
+
+    pub(crate) fn check_scope(
+        &self,
+        head: &str,
+        policy: CausalLmSpanQueryPolicy,
+    ) -> CausalLmResult<()> {
+        if self
+            .recipe
+            .calibration
+            .as_ref()
+            .is_some_and(|c| c.head != head || c.policy != policy)
+            || self
+                .recipe
+                .axis
+                .as_ref()
+                .is_some_and(|a| a.head != head || a.policy != policy)
+        {
+            return Err("learned command gate belongs to another head or query policy".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_threshold(
+        &self,
+        head: &str,
+        policy: CausalLmSpanQueryPolicy,
+        ticks: i16,
+    ) -> CausalLmResult<Self> {
+        if self.is_calibrated()
+            || ticks == 0
+            || ticks.unsigned_abs() > 1023
+            || !self.protects_examples(ticks)
+            || !Self::valid_scope(head, policy)
+        {
+            return Err("invalid or unprotected command threshold".into());
+        }
+        let mut g = self.clone();
+        g.recipe.schema = ROUTED.into();
+        g.recipe.calibration = Some(Calibration {
+            head: head.into(),
+            policy,
+            ticks,
+        });
+        g.id = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&g.recipe)?)
+        );
+        Ok(g)
+    }
+
+    fn valid_scope(head: &str, policy: CausalLmSpanQueryPolicy) -> bool {
+        (1..=64).contains(&policy.max_query_tokens)
+            && head.strip_prefix("sha256:").is_some_and(|h| {
+                h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+    }
+
+    pub(crate) fn with_axis(
+        &self,
+        head: &str,
+        policy: CausalLmSpanQueryPolicy,
+        ticks: u16,
+        axis: LearnedAxis,
+        condition: Conditioning,
+    ) -> CausalLmResult<Self> {
+        if self.is_calibrated()
+            || !Self::valid_scope(head, policy)
+            || !(1..=axis::MAX_TICKS).contains(&ticks)
+        {
+            return Err("invalid command direction scope or step".into());
+        }
+        let mut g = self.clone();
+        g.recipe.schema = match condition {
+            Conditioning::Command => ORIENTED,
+            Conditioning::ByDeclaration => DECLARATION,
+            Conditioning::ByValue => VALUE,
+        }
+        .into();
+        g.recipe.axis = Some(AxisRecipe {
+            head: head.into(),
+            policy,
+            ticks,
+            terms: axis.terms,
+        });
+        g.residual = Some(axis.vector);
+        g.id = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&g.recipe)?)
+        );
+        Ok(g)
     }
 
     pub fn gate_id(&self) -> &str {
@@ -163,23 +320,56 @@ impl NativeCausalLmSpanCommandGate {
         if raw.len() > Self::MAX_JSON_BYTES || expected_id.len() != 71 {
             return Err("invalid command recipe size or identity".into());
         }
+        if format!("sha256:{:x}", Sha256::digest(raw)) != expected_id {
+            return Err("command gate recipe hash mismatch".into());
+        }
         let r: Recipe = serde_json::from_slice(raw)?;
-        if r.schema != SCHEMA || r.base != model.base_id {
-            return Err("command gate schema or frozen base mismatch".into());
+        if r.base != model.base_id {
+            return Err("command gate frozen base mismatch".into());
         }
         let gate = Self::fit(model, &r.copy, &r.delegate)?;
+        let gate = match (r.schema.as_str(), r.calibration, r.axis) {
+            (SCHEMA, None, None) => gate,
+            (ROUTED, Some(c), None) if c.policy.boundary_id < model.config.vocabulary => {
+                gate.with_threshold(&c.head, c.policy, c.ticks)?
+            }
+            (schema @ (ORIENTED | DECLARATION | VALUE), None, Some(a))
+                if a.policy.boundary_id < model.config.vocabulary =>
+            {
+                let axis = axis::restore(&gate, model, &a.terms)?;
+                let condition = match schema {
+                    VALUE => Conditioning::ByValue,
+                    DECLARATION => Conditioning::ByDeclaration,
+                    _ => Conditioning::Command,
+                };
+                gate.with_axis(&a.head, a.policy, a.ticks, axis, condition)?
+            }
+            _ => return Err("command gate schema or calibration mismatch".into()),
+        };
         if gate.id != expected_id || gate.to_json()?.as_bytes() != raw {
             return Err("command gate identity or canonical recipe mismatch".into());
         }
         Ok(gate)
     }
 
+    #[cfg(test)]
     pub(crate) fn decide(
         &self,
         model: &NativeCausalLm,
         mode: SpanCommandMode,
         syntax: &'static str,
         command: Option<usize>,
+    ) -> CausalLmResult<SpanCommandDecision> {
+        self.decide_at(model, mode, syntax, command, None)
+    }
+
+    pub(crate) fn decide_at(
+        &self,
+        model: &NativeCausalLm,
+        mode: SpanCommandMode,
+        syntax: &'static str,
+        command: Option<usize>,
+        pair: Option<value::DeclaredValues<'_>>,
     ) -> CausalLmResult<SpanCommandDecision> {
         if self.recipe.base != model.base_id {
             return Err("command gate belongs to a different frozen base".into());
@@ -190,6 +380,9 @@ impl NativeCausalLmSpanCommandGate {
             syntax_reason: syntax,
             command_id: command,
             score: None,
+            threshold_ticks: None,
+            parent_score: None,
+            declaration_index: None,
             allow_role: false,
             reason: "syntax_abstained",
         };
@@ -214,9 +407,39 @@ impl NativeCausalLmSpanCommandGate {
                     return Ok(d);
                 };
                 let raw = dot(&self.direction, &x);
-                let s = (raw - (self.hi + self.lo) * 0.5) / ((self.hi - self.lo) * 0.5);
+                let parent = self.score_raw(raw);
+                let s = match (&self.recipe.axis, &self.residual) {
+                    (Some(a), Some(v)) => {
+                        let slope = if matches!(self.recipe.schema.as_str(), DECLARATION | VALUE) {
+                            let Some(observed) = pair else {
+                                d.reason = "missing_declaration_context";
+                                return Ok(d);
+                            };
+                            d.declaration_index = Some(observed.slot.index());
+                            if self.recipe.schema == VALUE {
+                                let weight = self.value_leverage(parent);
+                                if weight == 0. {
+                                    0.
+                                } else {
+                                    value::slope(observed.contrast().weighted(weight), |id| {
+                                        value::project(model, v, id)
+                                    })?
+                                }
+                            } else {
+                                observed.slot.sign() * dot(v, &x)
+                            }
+                        } else {
+                            dot(v, &x)
+                        };
+                        d.parent_score = Some(parent);
+                        axis::adjusted(parent, slope, a.ticks)
+                    }
+                    (None, None) => parent,
+                    _ => return Err("incomplete command direction".into()),
+                };
                 d.score = Some(s);
-                d.allow_role = s > 0.;
+                d.threshold_ticks = self.recipe.calibration.as_ref().map(|c| c.ticks);
+                d.allow_role = s > f64::from(d.threshold_ticks.unwrap_or(0)) / TICK_SCALE;
             }
         }
         d.reason = if d.allow_role {

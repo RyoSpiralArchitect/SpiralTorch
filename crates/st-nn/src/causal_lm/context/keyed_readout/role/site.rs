@@ -40,7 +40,10 @@ pub use bound_artifact::{
     CausalLmSuffixPairReduction, CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight,
     CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
     CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
-    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    CausalLmSpanCommandFitAnswer, CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate,
+    CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate,
+    CausalLmSpanCommandRiskAnswer, CausalLmSpanCommandRiskReport, CausalLmSpanCommandRiskUpdate, NativeCausalLmSpanCommandRiskFit,
+    NativeCausalLmSpanCommandFit, NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
     NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
     NativeCausalLmSuffixPositionPair,
 };

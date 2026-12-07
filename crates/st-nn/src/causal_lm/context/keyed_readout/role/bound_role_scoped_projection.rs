@@ -114,6 +114,32 @@ impl DecisionMix<'_> {
         Ok(Some((basis, f64::from(w), trust)))
     }
 
+    // Suppress only the direct successor, keeping all other role operations.
+    // Unlike gain inspection, a zero coefficient still has a learnable basis.
+    pub(super) fn direct_fit_row(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        shared: &[f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+        scratch: &mut BoundRoleProjectionScratch,
+    ) -> CausalLmResult<(Tensor, [(usize, f64); 2])> {
+        let columns = match self
+            .suffix_readout
+            .map(|s| s.successor_basis(view, self.completed))
+            .transpose()?
+            .flatten()
+        {
+            Some(SuccessorBasis::Logit(columns)) => columns,
+            Some(SuccessorBasis::Embedding(_)) => {
+                return Err("expected a direct-logit successor".into())
+            }
+            None => [(0, 0.); 2],
+        };
+        let (_, logits) = self.project_with_term(view, shared, gain, site, None, scratch, None)?;
+        Ok((logits, columns))
+    }
+
     pub(super) fn direct_gain_row(
         &self,
         view: &NativeCausalLmBoundRoleReadout,
@@ -131,7 +157,9 @@ impl DecisionMix<'_> {
             return Err("this decision has no active direct-logit successor".into());
         };
         if weight <= 0. {
-            return Err("successor competition requires a positive direct-logit coefficient".into());
+            return Err(
+                "successor competition requires a positive direct-logit coefficient".into(),
+            );
         }
         let term = (forced != 0.).then_some((SuccessorBasis::Logit(columns), weight * forced));
         let (_, logits) = self.project_with_term(

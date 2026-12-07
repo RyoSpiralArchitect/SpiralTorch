@@ -225,6 +225,14 @@ impl NativeCausalLmBoundRolePrefix {
         self.observation.distinct_anchors
     }
 
+    pub(super) fn physical_query_digest(&self, suffix: &[usize]) -> [u8; 32] {
+        self.cache
+            .history
+            .with_suffix(suffix)
+            .preparation_digests()
+            .0
+    }
+
     pub(super) fn query_keys(&self) -> [usize; 2] {
         self.observation.token_ids
     }
