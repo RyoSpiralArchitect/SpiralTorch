@@ -76,25 +76,46 @@ fn indexed_weights_are_bitwise_equal_to_per_candidate_scans() {
 
 #[test]
 fn singleton_shortlist_skips_unrequested_followers_before_weighting() {
-    let history: Vec<u64> = (1..8192).flat_map(|id| [0, id]).chain([0, 1, 0]).collect();
-    let c = Config {
+    use crate::inference::token_decoding::{
+        greedy_token_id_f32, prepare_token_candidates_f32, sample_token_id_f32,
+        TokenDecodingConfig, TokenDistribution, TokenSelection,
+    };
+    let history: Vec<usize> = (1..8191).flat_map(|id| [0, id]).chain([0, 1, 0]).collect();
+    let control = Config {
         ngram_size: 2,
+        ngram_window: history.len(),
         ngram_decay: 0.99997,
         ngram_repression_strength: 1.75,
         ..Default::default()
-    }
-    .resolve()
-    .unwrap();
-    for id in [1, 8192] {
-        let index = FollowerIndex::build(&history, &c, CandidateScope::One(id));
-        assert_eq!(index.0.len(), usize::from(id == 1));
-        assert_eq!(
-            index
-                .penalty(id, c.ngram_repression_strength)
-                .unwrap()
-                .to_bits(),
-            scan_candidate(&history, id, &c).unwrap().to_bits()
-        );
+    };
+    for (id, evaluations) in [(1, 2), (8192, 0)] {
+        let mut logits = vec![0.; 8193];
+        logits[id] = 1.;
+        let mut config = TokenDecodingConfig {
+            distribution: TokenDistribution::ZSpace {
+                config: control.clone(),
+            },
+            top_k: Some(1),
+            ..Default::default()
+        };
+        WEIGHT_EVALUATIONS.with(|n| {
+            n.set(0);
+            assert_eq!(greedy_token_id_f32(&logits, &history, &config).unwrap(), id);
+            assert_eq!(n.replace(0), evaluations);
+            assert_eq!(
+                prepare_token_candidates_f32(&logits, &history, &config)
+                    .unwrap()
+                    .token_ids(),
+                [id]
+            );
+            assert_eq!(n.replace(0), evaluations);
+            config.selection = TokenSelection::Sample;
+            assert_eq!(
+                sample_token_id_f32(&logits, &history, &config, 0.5).unwrap(),
+                id
+            );
+            assert_eq!(n.replace(0), evaluations);
+        });
     }
 }
 

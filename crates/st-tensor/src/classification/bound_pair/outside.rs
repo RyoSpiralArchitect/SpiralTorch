@@ -275,10 +275,12 @@ mod tests {
             .logp_row(&row, 0, Some(&mut dense))
             .unwrap();
         assert_eq!(dense[2].to_bits(), (-0.0f32).to_bits());
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.iter().map(|e| e.0).collect::<Vec<_>>(), [0, 1, 2]);
+        let mut scattered = [0.; 4];
         for (id, value) in entries {
-            assert_eq!(value.to_bits(), dense[id].to_bits());
+            scattered[id] = value;
         }
+        assert_eq!(scattered.map(f32::to_bits), dense.map(f32::to_bits));
     }
 
     #[test]
