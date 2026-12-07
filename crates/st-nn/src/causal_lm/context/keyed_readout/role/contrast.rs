@@ -36,14 +36,23 @@ impl NativeCausalLmKeyedReadout {
     pub(super) fn output_weight_rows(&self, tokens: [usize; 2]) -> CausalLmResult<[&[f32]; 2]> {
         let head = &self.model.head;
         paired_token_gap::validate(head.cols(), tokens, CausalLmPairedGapObjective::Rank)?;
+        Ok([
+            self.output_weight_row(tokens[0])?,
+            self.output_weight_row(tokens[1])?,
+        ])
+    }
+
+    pub(super) fn output_weight_row(&self, id: usize) -> CausalLmResult<&[f32]> {
+        let head = &self.model.head;
         let width = head.inner();
-        if head.layout() != st_tensor::PackedLayout::ColMajor
+        if id >= head.cols()
+            || head.layout() != st_tensor::PackedLayout::ColMajor
             || width == 0
             || head.cols().checked_mul(width) != Some(head.as_slice().len())
         {
             return Err("expected contiguous vocabulary weight rows".into());
         }
-        Ok(tokens.map(|i| &head.as_slice()[i * width..(i + 1) * width]))
+        Ok(&head.as_slice()[id * width..(id + 1) * width])
     }
 }
 

@@ -5,6 +5,7 @@ use super::bound_role_rotation::{Frame, Mode, StoredRotation};
 use super::bound_role_scoped_projection::{
     BoundRoleMix, BoundRoleProjectionScratch, LiveRotation, ObservedContent,
 };
+use super::source_plane::StoredSourcePlane;
 use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -30,7 +31,20 @@ const COMPANION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v5";
 const ROTATION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v6";
 const CARRIER_SCHEMA: &str = "spiraltorch.bound_role_artifact.v7";
 const LANDMARK_SCHEMA: &str = "spiraltorch.bound_role_artifact.v8";
+const CENTERED_DECISION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v9";
+const SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v10";
+#[path = "bound_source_plane_learning.rs"]
+mod source_learning;
+pub use source_learning::{
+    CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
+    CausalLmSourcePlaneUpdate,
+};
+#[path = "bound_centered_decision.rs"]
+mod centered_decision;
 use super::decision_landmarks::StoredLandmarks;
+pub use centered_decision::{
+    CausalLmCenteredPairReport, CausalLmCenteredPairScore, CausalLmCenteredPairUpdate,
+};
 #[path = "bound_decision_learning.rs"]
 mod decision_learning;
 pub use decision_learning::{
@@ -135,12 +149,21 @@ struct Payload {
     prefix_rotation: Option<StoredRotation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_landmarks: Option<StoredLandmarks>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_plane: Option<StoredSourcePlane>,
 }
 
 impl Payload {
     fn schema(&self) -> &'static str {
-        if self.decision_landmarks.is_some() {
-            return LANDMARK_SCHEMA;
+        if self.source_plane.is_some() {
+            return SOURCE_PLANE_SCHEMA;
+        }
+        if let Some(bank) = &self.decision_landmarks {
+            return if bank.centered.is_some() {
+                CENTERED_DECISION_SCHEMA
+            } else {
+                LANDMARK_SCHEMA
+            };
         }
         if let Some(rotation) = &self.prefix_rotation {
             return if rotation.frame.cue_carrier.is_some() {
@@ -275,6 +298,7 @@ impl NativeCausalLmBoundRoleArtifact {
             companion_link: None,
             prefix_rotation: None,
             decision_landmarks: None,
+            source_plane: None,
         })
     }
 
@@ -313,6 +337,12 @@ impl NativeCausalLmBoundRoleArtifact {
             return Err("invalid bound role artifact runtime".into());
         }
         payload.binding.validate(r.context, r.width)?;
+        if let Some(plane) = payload.source_plane {
+            if payload.site != CausalLmRoleSite::Normalized {
+                return Err("source plane needs a normalized site".into());
+            }
+            plane.validate()?;
+        }
         if let Some(l) = &payload.decision_landmarks {
             if payload.site != CausalLmRoleSite::Normalized {
                 return Err("decision landmarks need a normalized site".into());
@@ -583,6 +613,7 @@ impl NativeCausalLmBoundRoleArtifact {
             })
             .transpose()?;
         let mut mix = BoundRoleMix {
+            source_plane: self.payload.source_plane,
             landmarks: self.landmarks.clone(),
             full: match &rotation {
                 Some(r) => r.prior.clone(),

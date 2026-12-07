@@ -151,7 +151,58 @@ def matched_witness(role_type, scheduled, view, spec, peer):
         assert landmarks == sent
         received = role_type.from_json(sent["role"]["payload"], expected_id=sent["role"]["id"])
         assert step(received.restore_generator(low, sent["cut"]["payload"], expected_id=sent["cut"]["id"])) == sent["next"]
-    return match, carrier, landmarks
+    def reciprocal(key, target, foil):
+        return low.prepare_continuation(json.dumps({"targets": [{"token_id": key}, {"token_id": target, "foil_id": foil}]}))
+
+    left, right = reciprocal(a, 1, 2), reciprocal(b, 2, 1)
+    opts = dict(role_release_json=release)
+    tied = fit.with_decision_landmark_policy("uniform", "selected")
+    _, common = left.propose_decision_landmark_step(tied, 2, max_distance=0.25, **opts)
+    assert common is not None
+    no_grad, nil = left.propose_centered_decision_pair(right, common, 2, mix=1, max_distance=1/64, **opts)
+    assert nil is None and no_grad["gradient_l2"] == 0
+    split = common.with_centered_decision_residual()
+    anchor_score = left.score_centered_decision_pair(right, split, 2, mix=0.5, **opts)
+    follow, learned = left.propose_centered_decision_pair(right, split, 2, mix=0, max_distance=1/64, **opts)
+    assert learned is not None and follow["trial"]["mean_nll"] < follow["before"]["mean_nll"]
+    assert learned.without_centered_decision_residual().to_json() == common.to_json()
+    assert raw(learned, 1) == raw(common, 1)
+    assert raw(learned.with_centered_decision_policy("muted"), 2) == raw(common, 2)
+    c = learned.greedy_generator(low, 2)
+    step(c)
+    cut = checkpoint(c)
+    centered = dict(role=wire(learned), common=common.artifact_id, pair=anchor_score, cut=cut, next=step(c), second=raw(learned, 2))
+    if "centered_decision" in peer or "centered_contract" in peer:
+        assert peer["centered_contract"] == "spiraltorch.centered_pair_bridge.v1"
+        sent = peer["centered_decision"]
+        assert sent == centered
+        rec = role_type.from_json(sent["role"]["payload"], expected_id=sent["role"]["id"])
+        assert step(rec.restore_generator(low, sent["cut"]["payload"], expected_id=sent["cut"]["id"])) == sent["next"]
+    forms = list(dict.fromkeys([a, b, 0, 1, 2, 3]))[:4]
+    zero = updated.with_source_plane()
+    assert f32_bytes(raw(zero, 1)) == f32_bytes(raw(updated, 1))
+    report, learned = training.propose_source_plane_step(zero, forms, max_distance=1/64, **opts)
+    assert learned is not None and report["status"] == "accepted"
+    for obj in ("full", "membership", "conditional"):
+        s = training.score_source_plane(learned, forms, objective=obj, **opts)
+        assert abs(s["membership_nll"] + s["conditional_nll"] - s["full_nll"]) < 1e-12
+    assert learned.without_source_plane().to_json() == updated.to_json()
+    assert f32_bytes(raw(learned, 1)) != f32_bytes(raw(updated, 1))
+    assert f32_bytes(raw(learned.with_source_plane_policy("muted"), 1)) == f32_bytes(raw(updated, 1))
+    assert f32_bytes(raw(learned, 2)) == f32_bytes(raw(updated, 2))
+    c = learned.greedy_generator(low, 2)
+    cut, first = checkpoint(c), step(c)
+    after, following = checkpoint(c), step(c)
+    plane = dict(role=wire(learned), prior=updated.artifact_id, first_row=raw(learned, 1),
+                 cut=cut, first=first, after=after, next=following)
+    if "source_plane" in peer or "source_plane_contract" in peer:
+        assert peer["source_plane_contract"] == "spiraltorch.first_source_plane_bridge.v1"
+        x = peer["source_plane"]
+        assert x == plane
+        rec = role_type.from_json(x["role"]["payload"], expected_id=x["role"]["id"])
+        for key, expected in [("cut", "first"), ("after", "next")]:
+            assert step(rec.restore_generator(low, x[key]["payload"], expected_id=x[key]["id"])) == x[expected]
+    return match, carrier, landmarks, centered, plane
 
 
 def run(st, spec, readout, case, peer):
@@ -303,7 +354,7 @@ def run(st, spec, readout, case, peer):
         w, ck = peer["rotation"]["trained"], peer["rotation"]["cut"]
         imported_rot = role_type.from_json(w["payload"], expected_id=w["id"])
         assert step(imported_rot.restore_generator(readout, ck["payload"], expected_id=ck["id"])) == rot_second
-    match, carrier, landmarks = matched_witness(role_type,prefix_role,readout,spec,peer)
+    match, carrier, landmarks, centered, plane = matched_witness(role_type,prefix_role,readout,spec,peer)
     companion = companion_witness(role_type, prefix_role, readout, spec, case, peer.get("companion"))
     first_only = readout.prepare_continuation(json.dumps({"targets": [{"token_id": a}]}))
     options = '{"cases":[{}],"max_distance":0.015625}'
@@ -367,7 +418,9 @@ def run(st, spec, readout, case, peer):
                 rotation_contract="spiraltorch.prefix_rotation_bridge.v1", rotation=rotation,
                 match_contract="spiraltorch.matched_prefix_bridge.v1", match=match, peer_replay=True,
                 cue_carrier_contract="spiraltorch.prefix_cue_carrier_bridge.v1", cue_carrier=carrier,
-                decision_landmark_contract="spiraltorch.decision_landmark_bridge.v1", decision_landmarks=landmarks)
+                decision_landmark_contract="spiraltorch.decision_landmark_bridge.v1", decision_landmarks=landmarks,
+                centered_contract="spiraltorch.centered_pair_bridge.v1", centered_decision=centered,
+                source_plane_contract="spiraltorch.first_source_plane_bridge.v1", source_plane=plane)
 
 
 def main():

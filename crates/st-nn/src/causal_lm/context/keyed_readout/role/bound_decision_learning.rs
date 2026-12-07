@@ -20,6 +20,8 @@ pub struct CausalLmDecisionLandmarkScore {
     pub role_scale: f64,
     pub active: bool,
     pub weights: Vec<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centered_coordinates: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -184,6 +186,15 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 role_scale: f64::from(scale),
                 active,
                 weights: weights.into_iter().map(f64::from).collect(),
+                centered_coordinates: a
+                    .landmarks
+                    .as_ref()
+                    .filter(|b| b.centered.is_some())
+                    .map(|b| {
+                        b.contrast_features(keyed.last.data())
+                            .map(|v| v.into_iter().map(f64::from).collect())
+                    })
+                    .transpose()?,
             },
             grad,
         ))
@@ -217,6 +228,9 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         use CausalLmPairedRoleCommonStatus::*;
         validate_role_step_radius(max_distance)?;
         let bank = a.landmarks.as_ref().ok_or("missing decision landmarks")?;
+        if bank.centered.is_some() {
+            return Err("the common landmark rows are frozen; use a centered pair step".into());
+        }
         if decision != bank.decision {
             return Err("landmark training must use its fitted decision".into());
         }

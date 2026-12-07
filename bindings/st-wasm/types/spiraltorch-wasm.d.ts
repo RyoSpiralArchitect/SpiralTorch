@@ -179,6 +179,10 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmPreparedBoundRoleContinuation {
+        scoreSourcePlaneJson(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', releaseJson?: string | null): string;
+        proposeSourcePlaneStep(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        scoreCenteredDecisionPairJson(other: NativeCausalLmPreparedBoundRoleContinuation, role: NativeCausalLmBoundRoleArtifact, decision: number, mix: number, releaseJson?: string | null): string;
+        proposeCenteredDecisionPair(other: NativeCausalLmPreparedBoundRoleContinuation, role: NativeCausalLmBoundRoleArtifact, decision: number, mix: number, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         decisionLogits(role: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): Float32Array;
         scoreDecisionJson(role: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): string;
         proposeDecisionLandmarkStep(role: NativeCausalLmBoundRoleArtifact, decision: number, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
@@ -201,6 +205,12 @@ declare module "spiraltorch-wasm" {
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
+        withSourcePlane(): NativeCausalLmBoundRoleArtifact;
+        withSourcePlanePolicy(policy: 'joint' | 'common' | 'routed' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;
+        withoutSourcePlane(): NativeCausalLmBoundRoleArtifact;
+        withCenteredDecisionResidual(): NativeCausalLmBoundRoleArtifact;
+        withCenteredDecisionPolicy(policy: 'active' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;
+        withoutCenteredDecisionResidual(): NativeCausalLmBoundRoleArtifact;
         withDecisionLandmarks(cases: NativeCausalLmBoundRoleNllCases, planJson: string): NativeCausalLmBoundRoleArtifact;
         withDecisionLandmarkPolicy(basis: 'angular' | 'uniform', scope: 'selected' | 'all' | 'muted'): NativeCausalLmBoundRoleArtifact;
         withoutDecisionLandmarks(): NativeCausalLmBoundRoleArtifact;

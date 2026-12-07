@@ -32,6 +32,30 @@ class BoundRoleTest(unittest.TestCase):
             SITE, ids, **route, **(config | kwargs)
         )
 
+    def test_first_source_plane_forms_are_training_only_and_bounded(self):
+        view = self.readout([2, 1, 7, 0, 4])
+        prior = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+            [view], SHARED, [0.] * 9, 0., site="normalized",
+        )
+        role = prior.with_source_plane()
+        sample = view.prepare_continuation('{"targets":[{"token_id":5}]}')
+        score = sample.score_source_plane(role, [7, 4, 5, 1])
+        self.assertEqual(score["form_ids"], [1, 4, 5, 7])
+        self.assertEqual(score["source_ids"], [7, 4])
+        self.assertAlmostEqual(score["membership_nll"] + score["conditional_nll"], score["full_nll"])
+        self.assertEqual(role.role_logits(view), prior.role_logits(view))
+        self.assertEqual(role.without_source_plane().to_json(), prior.to_json())
+        class Unreadable:
+            def __len__(self): return 17
+            def __getitem__(self, i): raise AssertionError("read before admission")
+        for forms in (Unreadable(), [4, 7], [7, 7, 5], [True, 4, 5, 7]):
+            with self.subTest(forms=type(forms).__name__), self.assertRaises((TypeError, ValueError, RuntimeError)):
+                sample.score_source_plane(role, forms)
+        with self.assertRaises((TypeError, ValueError, RuntimeError)):
+            sample.propose_source_plane_step(role, [7, 4, 5], max_distance=True)
+        with self.assertRaises((TypeError, ValueError, RuntimeError)):
+            role.with_source_plane_policy("unknown")
+
     def test_history_aware_sampler_refuses_a_different_sequence_and_replays_chunks(self):
         prefix = [0, 9, 7, 1, 4]
         route = dict(position=5, positive_id=2, negative_id=5)

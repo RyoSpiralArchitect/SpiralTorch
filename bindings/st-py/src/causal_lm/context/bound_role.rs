@@ -4,6 +4,13 @@ use super::{
 use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
+use st_nn::causal_lm::{CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy};
+
+fn source_forms(value: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+    let n = value.len()?;
+    CausalLmSourcePlaneObjective::admit_form_count(n).map_err(error)?;
+    tokens(value, n)
+}
 use st_nn::causal_lm::{
     admit_paired_role_bank, prepare_paired_bound_role_origin_with_route_policy as prepare_origin,
     propose_paired_bound_role_backtracked_step as propose_backtracked,
@@ -394,6 +401,93 @@ impl PyPreparedBoundRoleContinuation {
             crate::json::json_to_py(py, &serde_json::to_value(step.report).map_err(error)?)?;
         Ok((report, step.artifact.map(PyBoundRoleArtifact)))
     }
+    #[pyo3(signature=(artifact, forms, *, objective="full", role_release_json=None))]
+    fn score_source_plane(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        forms: &Bound<'_, PyAny>,
+        objective: &str,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let ids = source_forms(forms)?;
+        let r = continuation_release(role_release_json)?;
+        let o = CausalLmSourcePlaneObjective::from_name(objective).map_err(error)?;
+        let a = &artifact.0;
+        let score = py
+            .detach(|| self.0.score_source_plane(a, &ids, o, r))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(score).map_err(error)?)
+    }
+    #[pyo3(signature=(artifact, forms, *, objective="full", max_distance, role_release_json=None))]
+    fn propose_source_plane_step(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        forms: &Bound<'_, PyAny>,
+        objective: &str,
+        max_distance: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+        let ids = source_forms(forms)?;
+        let r = continuation_release(role_release_json)?;
+        let o = CausalLmSourcePlaneObjective::from_name(objective).map_err(error)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let a = &artifact.0;
+        let step = py
+            .detach(|| self.0.propose_source_plane_step(a, &ids, o, r, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(step.report).map_err(error)?)?,
+            step.artifact.map(PyBoundRoleArtifact),
+        ))
+    }
+    #[pyo3(signature=(other,artifact,decision,*,mix,role_release_json=None))]
+    fn score_centered_decision_pair(
+        &self,
+        py: Python<'_>,
+        other: PyRef<'_, Self>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        decision: &Bound<'_, PyAny>,
+        mix: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let i = dimension(decision)?;
+        reject_bool(mix)?;
+        let m = mix.extract()?;
+        let r = continuation_release(role_release_json)?;
+        let (b, a) = (&other.0, &artifact.0);
+        let s = py
+            .detach(|| self.0.score_centered_decision_pair(b, a, i, r, m))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(s).map_err(error)?)
+    }
+    #[pyo3(signature=(other,artifact,decision,*,mix,max_distance,role_release_json=None))]
+    fn propose_centered_decision_pair(
+        &self,
+        py: Python<'_>,
+        other: PyRef<'_, Self>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        decision: &Bound<'_, PyAny>,
+        mix: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+        let i = dimension(decision)?;
+        reject_bool(mix)?;
+        reject_bool(max_distance)?;
+        let (m, d) = (mix.extract()?, max_distance.extract()?);
+        let r = continuation_release(role_release_json)?;
+        let (b, a) = (&other.0, &artifact.0);
+        let s = py
+            .detach(|| self.0.propose_centered_decision_pair(b, a, i, r, m, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(s.report).map_err(error)?)?,
+            s.artifact.map(PyBoundRoleArtifact),
+        ))
+    }
 }
 
 type OwnedPair = (Py<PyBoundRoleReadout>, Py<PyBoundRoleReadout>, [usize; 2]);
@@ -660,6 +754,39 @@ impl PyBoundRoleArtifact {
         let basis = CausalLmDecisionBasis::from_name(basis).map_err(error)?;
         let scope = CausalLmDecisionScope::from_name(scope).map_err(error)?;
         py.detach(|| self.0.with_decision_landmark_policy(basis, scope))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_source_plane(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_source_plane())
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_source_plane_policy(&self, py: Python<'_>, policy: &str) -> PyResult<Self> {
+        let p = CausalLmSourcePlanePolicy::from_name(policy).map_err(error)?;
+        py.detach(|| self.0.with_source_plane_policy(p))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_source_plane(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_source_plane())
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_centered_decision_residual(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_centered_decision_residual())
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_centered_decision_policy(&self, py: Python<'_>, policy: &str) -> PyResult<Self> {
+        let policy =
+            st_nn::causal_lm::CausalLmCenteredDecisionPolicy::from_name(policy).map_err(error)?;
+        py.detach(|| self.0.with_centered_decision_policy(policy))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_centered_decision_residual(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_centered_decision_residual())
             .map(Self)
             .map_err(error)
     }

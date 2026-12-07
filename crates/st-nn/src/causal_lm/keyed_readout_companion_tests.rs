@@ -1,4 +1,6 @@
 use super::*;
+#[path = "keyed_readout_source_plane_tests.rs"]
+mod source_plane_training;
 
 fn view(ids: &[usize]) -> NativeCausalLmBoundRoleReadout {
     view_on_route(ids, [2, 5])
@@ -64,6 +66,167 @@ fn probe_matrix(
     );
     let id = format!("sha256:{:x}", Sha256::digest(wire.as_bytes()));
     NativeCausalLmBoundRoleArtifact::from_json(wire.as_bytes(), &id).unwrap()
+}
+
+#[test]
+fn centered_decision_pair_removes_common_bias_and_matches_finite_differences() {
+    use sha2::{Digest, Sha256};
+    let v = view(&[2, 1, 7, 0, 3, 4]);
+    let prior = original(&v);
+    let make = |noun, target, foil| {
+        v.prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+            targets: vec![
+                CausalLmBoundRoleContinuationTarget {
+                    token_id: noun,
+                    foil_id: None,
+                },
+                CausalLmBoundRoleContinuationTarget {
+                    token_id: target,
+                    foil_id: Some(foil),
+                },
+            ],
+        })
+        .unwrap()
+    };
+    let (a, b) = (make(7, 1, 2), make(3, 2, 1));
+    let release = Some(CausalLmBoundRoleRelease {
+        hold_steps: 1,
+        fade_steps: 3,
+        final_scale: 0.,
+    });
+    let bank = prior
+        .with_decision_landmarks(
+            &[&a, &b],
+            CausalLmDecisionLandmarkPlan {
+                decision: 2,
+                sharpness: 4.,
+                basis: CausalLmDecisionBasis::Uniform,
+                scope: CausalLmDecisionScope::Selected,
+            },
+        )
+        .unwrap();
+    let common = a
+        .propose_decision_landmark_step(&bank, 2, release, 0.25)
+        .unwrap()
+        .artifact
+        .unwrap();
+    assert!(common
+        .with_decision_landmark_policy(
+            CausalLmDecisionBasis::Angular,
+            CausalLmDecisionScope::Selected
+        )
+        .unwrap()
+        .with_centered_decision_residual()
+        .is_err());
+    let flat = a
+        .propose_centered_decision_pair(&b, &common, 2, release, 1., 0.05)
+        .unwrap();
+    assert_eq!(
+        flat.report.status,
+        CausalLmPairedRoleCommonStatus::NoActiveGradient
+    );
+    assert_eq!(flat.report.gradient_l2, 0.);
+    let split = common.with_centered_decision_residual().unwrap();
+    assert!(split
+        .to_json()
+        .unwrap()
+        .contains("spiraltorch.bound_role_artifact.v9"));
+    assert!(a
+        .propose_decision_landmark_step(&split, 2, release, 0.05)
+        .is_err());
+    let bad = make(3, 2, 4);
+    assert!(a
+        .score_centered_decision_pair(&bad, &split, 2, release, 0.5)
+        .is_err());
+    assert!(a
+        .score_centered_decision_pair(&b, &split, 2, release, f64::NAN)
+        .is_err());
+    let step = a
+        .propose_centered_decision_pair(&b, &split, 2, release, 0., 1. / 64.)
+        .unwrap();
+    let trained = step.artifact.unwrap();
+    assert_eq!(
+        trained
+            .without_centered_decision_residual()
+            .unwrap()
+            .to_json()
+            .unwrap(),
+        common.to_json().unwrap()
+    );
+    assert_eq!(
+        trained.without_decision_landmarks().unwrap().artifact_id(),
+        prior.artifact_id()
+    );
+    let off = trained
+        .with_centered_decision_policy(CausalLmCenteredDecisionPolicy::Muted)
+        .unwrap();
+    let flip = trained
+        .with_centered_decision_policy(CausalLmCenteredDecisionPolicy::Reversed)
+        .unwrap();
+    for c in [&a, &b] {
+        assert_eq!(
+            c.decision_logits(&trained, 1, release).unwrap(),
+            c.decision_logits(&common, 1, release).unwrap()
+        );
+        assert_eq!(
+            c.decision_logits(&off, 2, release).unwrap(),
+            c.decision_logits(&common, 2, release).unwrap()
+        );
+        assert_ne!(
+            c.decision_logits(&flip, 2, release).unwrap(),
+            c.decision_logits(&trained, 2, release).unwrap()
+        );
+    }
+    let wire = trained.to_json().unwrap();
+    let val: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    let bits: Vec<u32> =
+        serde_json::from_value(val["decision_landmarks"]["centered"]["coefficient_bits"].clone())
+            .unwrap();
+    let field = serde_json::to_string(&bits).unwrap();
+    let altered = |j: usize, d: f32| {
+        let mut w = bits.clone();
+        w[j] = (f32::from_bits(w[j]) + d).to_bits();
+        let s = wire.replace(
+            &format!("\"coefficient_bits\":{field}"),
+            &format!(
+                "\"coefficient_bits\":{}",
+                serde_json::to_string(&w).unwrap()
+            ),
+        );
+        assert_ne!(s, wire);
+        let id = format!("sha256:{:x}", Sha256::digest(s.as_bytes()));
+        NativeCausalLmBoundRoleArtifact::from_json(s.as_bytes(), &id).unwrap()
+    };
+    for mix in [0., 0.5, 1.] {
+        let score = a
+            .score_centered_decision_pair(&b, &trained, 2, release, mix)
+            .unwrap();
+        let ab = a.test_centered_pair_direction(&b, &trained, 2, release, mix);
+        let ba = b.test_centered_pair_direction(&a, &trained, 2, release, mix);
+        assert_eq!(
+            score.objective,
+            b.score_centered_decision_pair(&a, &trained, 2, release, mix)
+                .unwrap()
+                .objective
+        );
+        let (mut err, mut mass) = (0., 0.);
+        for j in 0..bits.len() {
+            assert!((ab[j] - ba[j]).abs() < 1e-12);
+            let h = 1. / 64.;
+            let f = |d| {
+                a.score_centered_decision_pair(&b, &altered(j, d), 2, release, mix)
+                    .unwrap()
+                    .objective
+            };
+            let num = (f(-h) - f(h)) / (2. * f64::from(h));
+            err += (num - ab[j]).powi(2);
+            mass += num * num;
+        }
+        assert!(
+            mass > 0. && (err / mass).sqrt() < 0.005,
+            "{mix} {err}/{mass}"
+        );
+    }
 }
 
 #[test]

@@ -16,10 +16,14 @@ mod bound_role;
 mod bound_role_carrier;
 #[path = "decision_landmarks.rs"]
 mod decision_landmarks;
+#[path = "source_plane.rs"]
+mod source_plane;
 pub use bound_role_carrier::CausalLmPrefixCueCarrier;
 pub use decision_landmarks::{
-    CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan, CausalLmDecisionScope,
+    CausalLmCenteredDecisionPolicy, CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan,
+    CausalLmDecisionScope,
 };
+pub use source_plane::CausalLmSourcePlanePolicy;
 #[path = "bound_role_companion.rs"]
 mod bound_role_companion;
 #[path = "bound_role_content.rs"]
@@ -72,7 +76,10 @@ pub use bound_artifact::{
     NativeCausalLmPreparedBoundRoleReleaseBank,
 };
 pub use bound_artifact::{
+    CausalLmCenteredPairReport, CausalLmCenteredPairScore, CausalLmCenteredPairUpdate,
     CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
+    CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
+    CausalLmSourcePlaneUpdate,
 };
 pub use bound_generation::{
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,

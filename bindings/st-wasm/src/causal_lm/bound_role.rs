@@ -6,6 +6,12 @@ use super::{
 use crate::utils::{bounded_json_string_from_js, js_error, js_u32};
 use js_sys::{Float32Array, JsString, Uint32Array};
 use serde::de::DeserializeOwned;
+use st_nn::causal_lm::{CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy};
+
+fn source_forms(ids: &Uint32Array) -> Result<Vec<usize>, JsValue> {
+    let n = id_count_between(ids, 2, CausalLmSourcePlaneObjective::MAX_FORMS)?;
+    admitted_ids(ids, n)
+}
 use st_core::inference::token_decoding::MAX_HISTORY;
 use st_nn::causal_lm::{
     CausalLmBoundRoleContentContrast as ContentContrast, CausalLmBoundRoleContinuationPlan,
@@ -201,6 +207,102 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             )
             .map_err(js_error)?;
         NativeCausalLmBoundRoleReleaseUpdate::new(&step.report, step.artifact)
+    }
+    #[wasm_bindgen(js_name=scoreSourcePlaneJson)]
+    pub fn score_source_plane_json(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        forms: &Uint32Array,
+        objective: &str,
+        role_release_json: Option<JsString>,
+    ) -> Result<String, JsValue> {
+        let score = self
+            .0
+            .score_source_plane(
+                &artifact.0,
+                &source_forms(forms)?,
+                CausalLmSourcePlaneObjective::from_name(objective).map_err(js_error)?,
+                continuation_release(role_release_json)?,
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&score).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSourcePlaneStep)]
+    pub fn propose_source_plane_step(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        forms: &Uint32Array,
+        objective: &str,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("source-plane distance must be a number"))?;
+        let step = self
+            .0
+            .propose_source_plane_step(
+                &artifact.0,
+                &source_forms(forms)?,
+                CausalLmSourcePlaneObjective::from_name(objective).map_err(js_error)?,
+                continuation_release(role_release_json)?,
+                d,
+            )
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&step.report, step.artifact)
+    }
+    #[wasm_bindgen(js_name=scoreCenteredDecisionPairJson)]
+    pub fn score_centered_decision_pair_json(
+        &self,
+        other: &NativeCausalLmPreparedBoundRoleContinuation,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        #[wasm_bindgen(unchecked_param_type = "number")] decision: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] mix: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<String, JsValue> {
+        let m = mix
+            .as_f64()
+            .ok_or_else(|| js_error("reciprocal mix must be numeric"))?;
+        let s = self
+            .0
+            .score_centered_decision_pair(
+                &other.0,
+                &artifact.0,
+                js_u32(decision, "decision")? as usize,
+                continuation_release(role_release_json)?,
+                m,
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&s).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeCenteredDecisionPair)]
+    pub fn propose_centered_decision_pair(
+        &self,
+        other: &NativeCausalLmPreparedBoundRoleContinuation,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        #[wasm_bindgen(unchecked_param_type = "number")] decision: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] mix: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let m = mix
+            .as_f64()
+            .ok_or_else(|| js_error("reciprocal mix must be numeric"))?;
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("decision radius must be numeric"))?;
+        let s = self
+            .0
+            .propose_centered_decision_pair(
+                &other.0,
+                &artifact.0,
+                js_u32(decision, "decision")? as usize,
+                continuation_release(role_release_json)?,
+                m,
+                d,
+            )
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&s.report, s.artifact)
     }
 }
 
@@ -577,6 +679,46 @@ impl NativeCausalLmBoundRoleArtifact {
                 CausalLmDecisionBasis::from_name(basis).map_err(js_error)?,
                 CausalLmDecisionScope::from_name(scope).map_err(js_error)?,
             )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSourcePlane)]
+    pub fn with_source_plane(&self) -> Result<Self, JsValue> {
+        self.0.with_source_plane().map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSourcePlanePolicy)]
+    pub fn with_source_plane_policy(&self, policy: &str) -> Result<Self, JsValue> {
+        self.0
+            .with_source_plane_policy(
+                CausalLmSourcePlanePolicy::from_name(policy).map_err(js_error)?,
+            )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSourcePlane)]
+    pub fn without_source_plane(&self) -> Result<Self, JsValue> {
+        self.0.without_source_plane().map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withCenteredDecisionResidual)]
+    pub fn with_centered_decision_residual(&self) -> Result<Self, JsValue> {
+        self.0
+            .with_centered_decision_residual()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withCenteredDecisionPolicy)]
+    pub fn with_centered_decision_policy(&self, policy: &str) -> Result<Self, JsValue> {
+        let policy = st_nn::causal_lm::CausalLmCenteredDecisionPolicy::from_name(policy)
+            .map_err(js_error)?;
+        self.0
+            .with_centered_decision_policy(policy)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutCenteredDecisionResidual)]
+    pub fn without_centered_decision_residual(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_centered_decision_residual()
             .map(Self)
             .map_err(js_error)
     }

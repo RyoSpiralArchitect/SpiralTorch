@@ -300,6 +300,44 @@ try {
   const landCut = checkpoint(landCursor);
   const landmarks = {role:roleWire(changed), cut:landCut, next:step(landCursor),
     first:raw(changed,1), second:raw(changed,2), weights:measured.trial.weights};
+  const sourcePlane = (() => {
+    const forms=Uint32Array.from([...new Set([a,b,0,1,2,3])].slice(0,4));
+    const zero=own(changed.withSourcePlane());
+    assert.deepEqual(raw(zero,1),raw(changed,1));
+    assert.throws(()=>trainAnchor.scoreSourcePlaneJson(zero,new Uint32Array([a,a]),'membership'));
+    assert.throws(()=>trainAnchor.proposeSourcePlaneStep(zero,forms,'full',true,decay));
+    const update=own(trainAnchor.proposeSourcePlaneStep(zero,forms,'full',1/64,decay));
+    const report=JSON.parse(update.reportJson()),learned=own(update.takeArtifact());
+    assert.equal(report.status,'accepted');
+    for(const obj of ['full','membership','conditional']){
+      const s=JSON.parse(trainAnchor.scoreSourcePlaneJson(learned,forms,obj,decay));
+      assert(Math.abs(s.membership_nll+s.conditional_nll-s.full_nll)<1e-12);
+    }
+    assert.equal(own(learned.withoutSourcePlane()).toJson(),changed.toJson());
+    assert.notDeepEqual(raw(learned,1),raw(changed,1));
+    assert.deepEqual(raw(own(learned.withSourcePlanePolicy('muted')),1),raw(changed,1));
+    assert.deepEqual(raw(learned,2),raw(changed,2));
+    const c=own(learned.greedyGenerator(low,2)),cut=checkpoint(c);
+    const first=step(c),after=checkpoint(c);
+    return {role:roleWire(learned),prior:changed.artifactId,first_row:raw(learned,1),cut,first,after,next:step(c)};
+  })();
+  const centered = (() => {
+    const sample=(k,t,f)=>own(low.prepareContinuation(JSON.stringify({targets:[{token_id:k},{token_id:t,foil_id:f}]})));
+    const left=sample(a,1,2),right=sample(b,2,1),tied=own(landFit.withDecisionLandmarkPolicy('uniform','selected'));
+    const common=own(own(left.proposeDecisionLandmarkStep(tied,2,0.25,decay)).takeArtifact());
+    const noGrad=own(left.proposeCenteredDecisionPair(right,common,2,1,1/64,decay));
+    assert.equal(noGrad.takeArtifact(),undefined); assert.equal(JSON.parse(noGrad.reportJson()).gradient_l2,0);
+    const split=own(common.withCenteredDecisionResidual());
+    assert.throws(()=>left.scoreCenteredDecisionPairJson(right,split,2,true,decay));
+    const pair=JSON.parse(left.scoreCenteredDecisionPairJson(right,split,2,0.5,decay));
+    const delta=own(left.proposeCenteredDecisionPair(right,split,2,0,1/64,decay)), learned=own(delta.takeArtifact());
+    const check=JSON.parse(delta.reportJson());assert(check.trial.mean_nll<check.before.mean_nll);
+    assert.equal(own(learned.withoutCenteredDecisionResidual()).toJson(),common.toJson());
+    assert.deepEqual(raw(learned,1),raw(common,1));
+    assert.deepEqual(raw(own(learned.withCenteredDecisionPolicy('muted')),2),raw(common,2));
+    const cur=own(learned.greedyGenerator(low,2));step(cur);const cut=checkpoint(cur);
+    return {role:roleWire(learned),common:common.artifactId,pair,cut,next:step(cur),second:raw(learned,2)};
+  })();
   assert.throws(() => linked.roleLogits(swappedView));
   assert.throws(() => observe([1, 2]));
   assert.deepEqual(roleWire(own(linked.withoutCompanionLink())), prefixWire);
@@ -404,6 +442,19 @@ try {
   let peerReplay = false;
   if (peerPath) {
     const peer = JSON.parse(readFileSync(peerPath));
+    if ('source_plane' in peer || 'source_plane_contract' in peer) {
+      assert.equal(peer.source_plane_contract,'spiraltorch.first_source_plane_bridge.v1');
+      const x=peer.source_plane;assert.deepEqual(x,sourcePlane);
+      const role=own(Type.fromJson(x.role.payload,x.role.id));
+      assert.deepEqual(step(own(role.restoreGenerator(low,x.cut.payload,x.cut.id))),x.first);
+      assert.deepEqual(step(own(role.restoreGenerator(low,x.after.payload,x.after.id))),x.next);
+    }
+    if ('centered_decision' in peer || 'centered_contract' in peer) {
+      assert.equal(peer.centered_contract,'spiraltorch.centered_pair_bridge.v1');
+      const sent=peer.centered_decision;assert.deepEqual(centered,sent);
+      const rec=own(Type.fromJson(sent.role.payload,sent.role.id));
+      assert.deepEqual(step(own(rec.restoreGenerator(low,sent.cut.payload,sent.cut.id))),sent.next);
+    }
     if ('decision_landmarks' in peer || 'decision_landmark_contract' in peer) {
       assert.equal(peer.decision_landmark_contract, 'spiraltorch.decision_landmark_bridge.v1');
       const sent = peer.decision_landmarks;
@@ -483,6 +534,8 @@ try {
     match_contract: 'spiraltorch.matched_prefix_bridge.v1', match, peer_replay: peerReplay,
     cue_carrier_contract: 'spiraltorch.prefix_cue_carrier_bridge.v1', cue_carrier: carrier,
     decision_landmark_contract: 'spiraltorch.decision_landmark_bridge.v1', decision_landmarks: landmarks,
+    centered_contract:'spiraltorch.centered_pair_bridge.v1',centered_decision:centered,
+    source_plane_contract:'spiraltorch.first_source_plane_bridge.v1',source_plane:sourcePlane,
   }) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({artifact: wires.full.id, checkpoint: cut.id, shifts, peer_replay: peerReplay}));
 } finally {

@@ -4,10 +4,12 @@ use super::bound_role_content::add_content_to_mix;
 use super::bound_role_release::scaled_role;
 use super::bound_role_rotation::Frame;
 use super::decision_landmarks::StoredLandmarks;
+use super::source_plane::StoredSourcePlane;
 use super::*;
 
 #[derive(Clone)]
 pub(super) struct BoundRoleMix {
+    pub(super) source_plane: Option<StoredSourcePlane>,
     pub(super) landmarks: Option<std::sync::Arc<StoredLandmarks>>,
     pub(super) rotation: Option<LiveRotation>,
     pub(super) full: Vec<f32>,
@@ -31,6 +33,7 @@ pub(super) struct ObservedContent {
 }
 
 pub(super) struct DecisionMix<'m> {
+    source_plane: Option<StoredSourcePlane>,
     landmarks: Option<&'m StoredLandmarks>,
     rotation: Option<&'m LiveRotation>,
     full: &'m [f32],
@@ -62,6 +65,7 @@ impl BoundRoleProjectionScratch {
 impl BoundRoleMix {
     pub(super) fn at_decision(&self, completed: usize) -> DecisionMix<'_> {
         DecisionMix {
+            source_plane: self.source_plane.filter(|_| completed == 0),
             landmarks: self.landmarks.as_deref(),
             rotation: self.rotation.as_ref(),
             completed,
@@ -108,11 +112,23 @@ impl DecisionMix<'_> {
         };
         let full = scaled_role(full, scale, &mut scratch.full)?;
         let strength = scale.unwrap_or(1.);
-        let extra = self
+        let mut extra = self
             .landmarks
             .map(|l| l.displacement(readout.last.data(), self.completed, strength))
             .transpose()?
             .flatten();
+        if let Some(plane) = self.source_plane.filter(|_| strength != 0.) {
+            if let Some(shift) = plane.displacement(view)? {
+                if let Some(ref mut row) = extra {
+                    add_content_to_mix(row, &shift)?;
+                    if row.iter().all(|&x| x == 0.) {
+                        extra = None;
+                    }
+                } else {
+                    extra = Some(shift);
+                }
+            }
+        }
         let (ctx, mut logits) = if let Some(observed) = self.observed {
             debug_assert_eq!(site, CausalLmRoleSite::Normalized);
             let learned = scaled_role(
