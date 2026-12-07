@@ -81,6 +81,7 @@ pub use bound_artifact::{
 };
 pub use bound_artifact::{
     CausalLmCenteredPairReport, CausalLmCenteredPairScore, CausalLmCenteredPairUpdate,
+    CausalLmCrossedFirstReport, CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate,
     CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
     CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
     CausalLmSourcePlaneUpdate,

@@ -5,6 +5,7 @@ use crate::geometry_artifact::GeometryAdapterArtifact;
 use crate::geometry_runtime::NativeGeometryRuntime;
 use crate::weights::SafeTensorArchive;
 use serde::{Deserialize, Serialize};
+pub use st_tensor::classification::OpenOutsidePressure;
 use st_tensor::{
     CrossEntropyConfig, LayerNormBackend, MatmulBackend, NdTensor, PackedB, Tensor,
     TensorUtilBackend,
@@ -100,7 +101,8 @@ pub use context::{
     CausalLmBoundRoleReleasePlan, CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
     CausalLmBoundRoleRoutePolicy, CausalLmCenteredDecisionPolicy, CausalLmCenteredPairReport,
     CausalLmCenteredPairScore, CausalLmCenteredPairUpdate, CausalLmChunkedPrefillLimits,
-    CausalLmChunkedPrefillPlan, CausalLmCueAxisCandidate, CausalLmCueAxisFit,
+    CausalLmChunkedPrefillPlan, CausalLmCrossedFirstReport, CausalLmCrossedFirstScore,
+    CausalLmCrossedFirstUpdate, CausalLmCueAxisCandidate, CausalLmCueAxisFit,
     CausalLmCueAxisOptions, CausalLmCueResponse, CausalLmCueTokenGradient, CausalLmDecisionBasis,
     CausalLmDecisionLandmarkPlan, CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore,
     CausalLmDecisionLandmarkUpdate, CausalLmDecisionScope, CausalLmNormalizedRoleContrast,

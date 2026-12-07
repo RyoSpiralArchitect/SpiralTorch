@@ -101,6 +101,19 @@ pub struct NativeCausalLmPreparedBoundRoleContinuation(Arc<PreparedContinuation>
 #[derive(Default)]
 pub struct NativeCausalLmBoundRoleNllCases(Vec<Arc<PreparedContinuation>>);
 
+impl NativeCausalLmBoundRoleNllCases {
+    fn crossed(
+        &self,
+        ab: &Uint32Array,
+    ) -> Result<([&PreparedContinuation; 4], Vec<usize>), JsValue> {
+        let [a, b, c, d] = self.0.as_slice() else {
+            return Err(js_error("expected four crossed first cases"));
+        };
+        let n = a.first_prompt_token_count();
+        Ok(([a, b, c, d], admitted_ids(ab, id_count_between(ab, n, n)?)?))
+    }
+}
+
 fn nll_plan(text: &JsString) -> Result<CausalLmBoundRoleNllPlan, JsValue> {
     let text = bounded_json_string_from_js(
         text,
@@ -1161,6 +1174,49 @@ impl NativeCausalLmBoundRoleArtifact {
             .prepare_release_bank(&views, &plan)
             .map(NativeCausalLmPreparedBoundRoleReleaseBank)
             .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = proposeCrossedFirstStep)]
+    pub fn propose_crossed_first_step(
+        &self,
+        cases: &NativeCausalLmBoundRoleNllCases,
+        ab_positive: &Uint32Array,
+        mix: f64,
+        max_distance: f64,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let (samples, prompt) = cases.crossed(ab_positive)?;
+        let u = self
+            .0
+            .propose_crossed_first_step(samples, &prompt, mix, max_distance)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+
+    #[wasm_bindgen(js_name = proposeCrossedFirstOutsideStep)]
+    pub fn propose_crossed_first_outside_step(
+        &self,
+        cases: &NativeCausalLmBoundRoleNllCases,
+        ab_positive: &Uint32Array,
+        mix: f64,
+        outside_policy: &str,
+        outside_weight: f64,
+        max_distance: f64,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let policy =
+            st_nn::causal_lm::OpenOutsidePressure::from_name(outside_policy).map_err(js_error)?;
+        let (samples, prompt) = cases.crossed(ab_positive)?;
+        let u = self
+            .0
+            .propose_crossed_first_outside_step(
+                samples,
+                &prompt,
+                mix,
+                policy,
+                outside_weight,
+                max_distance,
+            )
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }
 
     #[wasm_bindgen(js_name = proposeContinuationNllStep)]

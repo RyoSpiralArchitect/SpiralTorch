@@ -217,7 +217,7 @@ impl RawScore {
     }
 }
 
-fn logp_role_pullback(
+pub(super) fn logp_role_pullback(
     view: &NativeCausalLmKeyedReadout,
     projection: &super::super::RoleProjection<'_>,
     seed: &LogpRowSeed,
@@ -270,6 +270,10 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
     }
     pub fn preparation_id(&self) -> &str {
         &self.preparation_id
+    }
+
+    pub fn first_prompt_token_count(&self) -> usize {
+        self.snapshots[0].token_count()
     }
 
     pub fn target_count(&self) -> usize {

@@ -33,8 +33,13 @@ const CARRIER_SCHEMA: &str = "spiraltorch.bound_role_artifact.v7";
 const LANDMARK_SCHEMA: &str = "spiraltorch.bound_role_artifact.v8";
 const CENTERED_DECISION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v9";
 const SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v10";
+#[path = "bound_crossed_first.rs"]
+mod crossed_first;
 #[path = "bound_source_plane_learning.rs"]
 mod source_learning;
+pub use crossed_first::{
+    CausalLmCrossedFirstReport, CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate,
+};
 pub use source_learning::{
     CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
     CausalLmSourcePlaneUpdate,

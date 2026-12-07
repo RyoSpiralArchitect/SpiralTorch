@@ -1,6 +1,8 @@
 use super::*;
 #[path = "keyed_readout_continuation_alternatives_tests.rs"]
 mod continuation_alternatives;
+#[path = "keyed_readout_crossed_first_tests.rs"]
+mod crossed_first;
 #[path = "keyed_readout_rival_transition_tests.rs"]
 mod rival_transitions;
 #[path = "keyed_readout_source_plane_tests.rs"]

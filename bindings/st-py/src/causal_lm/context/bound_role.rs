@@ -23,6 +23,26 @@ fn nll_cases(
     (0..n).map(|i| Ok(value.get_item(i)?.extract()?)).collect()
 }
 
+fn crossed_cases(
+    continuations: &Bound<'_, PyAny>,
+    ab_positive: &Bound<'_, PyAny>,
+) -> PyResult<([Py<PyPreparedBoundRoleContinuation>; 4], Vec<usize>)> {
+    if continuations.len()? != 4 {
+        return Err(error("expected four crossed first cases"));
+    }
+    let case = |i: usize| -> PyResult<_> {
+        Ok(continuations
+            .get_item(i)?
+            .extract::<Py<PyPreparedBoundRoleContinuation>>()?)
+    };
+    let handles = [case(0)?, case(1)?, case(2)?, case(3)?];
+    let n = handles[0].get().0.first_prompt_token_count();
+    if ab_positive.len()? != n {
+        return Err(error("expected complete crossed first reference prompt"));
+    }
+    Ok((handles, tokens(ab_positive, n)?))
+}
+
 fn nll_update(
     py: Python<'_>,
     update: CausalLmBoundRoleNllUpdate,
@@ -1230,6 +1250,64 @@ impl PyBoundRoleArtifact {
         let report =
             crate::json::json_to_py(py, &serde_json::to_value(update.report).map_err(error)?)?;
         Ok((report, update.artifact.map(Self)))
+    }
+
+    #[pyo3(signature=(continuations, ab_positive, *, mix, max_distance))]
+    fn propose_crossed_first_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        ab_positive: &Bound<'_, PyAny>,
+        mix: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(mix)?;
+        reject_bool(max_distance)?;
+        let (m, d) = (mix.extract()?, max_distance.extract()?);
+        let (handles, prompt) = crossed_cases(continuations, ab_positive)?;
+        let samples = handles.each_ref().map(|h| &h.get().0);
+        let u = py
+            .detach(|| self.0.propose_crossed_first_step(samples, &prompt, m, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+
+    #[pyo3(signature=(continuations, ab_positive, *, mix, outside_policy, outside_weight, max_distance))]
+    fn propose_crossed_first_outside_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        ab_positive: &Bound<'_, PyAny>,
+        mix: &Bound<'_, PyAny>,
+        outside_policy: &str,
+        outside_weight: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        for v in [mix, outside_weight, max_distance] {
+            reject_bool(v)?;
+        }
+        let (m, w, d) = (
+            mix.extract()?,
+            outside_weight.extract()?,
+            max_distance.extract()?,
+        );
+        let policy =
+            st_nn::causal_lm::OpenOutsidePressure::from_name(outside_policy).map_err(error)?;
+        let (handles, prompt) = crossed_cases(continuations, ab_positive)?;
+        let samples = handles.each_ref().map(|h| &h.get().0);
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_crossed_first_outside_step(samples, &prompt, m, policy, w, d)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
     }
 
     #[pyo3(signature=(continuations, plan_json, *, competition_json=None, objective_json=None))]

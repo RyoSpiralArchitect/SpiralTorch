@@ -27,6 +27,32 @@ use st_tensor::{
 use std::sync::Arc;
 use tracing::warn;
 
+pub(crate) fn crossed_token_ids(
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+) -> PyResult<[usize; 2]> {
+    if a.is_instance_of::<pyo3::types::PyBool>() || b.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(PyTypeError::new_err(
+            "crossed role token IDs must be integers, not bool",
+        ));
+    }
+    Ok([a.extract()?, b.extract()?])
+}
+
+pub(crate) fn crossed_role_report(
+    py: Python<'_>,
+    tensor: &Tensor,
+    ids: [usize; 2],
+) -> PyResult<Py<PyAny>> {
+    let r = py
+        .detach(|| tensor.crossed_role_contrast(ids))
+        .map_err(tensor_err_to_py)?;
+    crate::json::json_to_py(
+        py,
+        &serde_json::to_value(r).map_err(|e| PyValueError::new_err(e.to_string()))?,
+    )
+}
+
 pub(crate) fn parse_row_indices(value: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     value
         .try_iter()?
@@ -1239,6 +1265,16 @@ impl PyTensor {
         py.detach(|| self.inner.row_log_softmax())
             .map(Self::from_tensor)
             .map_err(tensor_err_to_py)
+    }
+
+    /// Inspect the four raw rows AB/left, AB/right, BA/left, BA/right.
+    pub fn crossed_role_contrast(
+        &self,
+        first_id: &Bound<'_, PyAny>,
+        second_id: &Bound<'_, PyAny>,
+        py: Python<'_>,
+    ) -> PyResult<Py<PyAny>> {
+        crossed_role_report(py, &self.inner, crossed_token_ids(first_id, second_id)?)
     }
 
     /// VJP with respect to these logits, not an already normalized output.

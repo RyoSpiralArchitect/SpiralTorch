@@ -28,10 +28,65 @@ from .hf_geometry_trainer import hf_geometry_trainer_class as hf_geometry_traine
 from .hf_geometry_dataset import HfGeometryDataset as HfGeometryDataset
 from .channel_affine import ChannelAffineAdapter as ChannelAffineAdapter, channel_affine_autograd as channel_affine_autograd
 
+class _CrossedRoleContrast(TypedDict):
+    tokens: list[int]
+    bias: float
+    layout: float
+    cue: float
+    binding: float
+    layout_gains: list[float]
+    weakest: float
+    pair_winners: list[int]
+    greedy_ids: list[int]
+    pair_ties: list[bool]
+
+class _CrossedFirstScore(TypedDict):
+    artifact_id: str
+    full_nll: float
+    crossed_loss: float
+    objective_loss: float
+    target_ranks: list[int]
+    contrast: _CrossedRoleContrast
+
+class _CrossedFirstReport(TypedDict):
+    schema: Literal["spiraltorch.crossed_first_role_step.v1"]
+    preparation_ids: list[str]
+    mix: float
+    max_distance: float
+    descent_norm: float
+    trial_distance: float
+    status: Literal["accepted", "no_active_gradient", "rounded_to_origin", "would_regress", "no_measured_gain"]
+    before: _CrossedFirstScore
+    trial: _CrossedFirstScore | None
+
 class _TokenCueRoute(TypedDict):
     position: int
     positive_id: int
     negative_id: int
+
+class _OpenOutsideRow(TypedDict):
+    loss: float
+    eligible: int
+    strongest_id: int
+    strongest_ties: int
+    gold_minus_strongest: float
+
+class _CrossedOutsideScore(_CrossedFirstScore):
+    outside_loss: float
+    outside_rows: list[_OpenOutsideRow]
+
+class _CrossedOutsideReport(TypedDict):
+    schema: Literal["spiraltorch.crossed_first_outside_step.v1"]
+    preparation_ids: list[str]
+    mix: float
+    outside_policy: Literal["hardest", "uniform"]
+    outside_weight: float
+    max_distance: float
+    descent_norm: float
+    trial_distance: float
+    status: Literal["accepted", "no_active_gradient", "rounded_to_origin", "would_regress", "no_measured_gain"]
+    before: _CrossedOutsideScore
+    trial: _CrossedOutsideScore | None
 
 _RoleSite = Literal["history", "residual", "normalized"]
 _BoundRoleRoutePolicy = Literal["bank_wide", "pair_local"]
@@ -1239,10 +1294,18 @@ class NativeCausalLmBoundRoleArtifact:
         self, pairs: Sequence[tuple[NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleReadout]],
         plan_json: str | bytes,
     ) -> NativeCausalLmPreparedBoundRoleReleaseBank: ...
+    def propose_crossed_first_step(
+        self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], ab_positive: Sequence[int],
+        *, mix: float, max_distance: float,
+    ) -> tuple[_CrossedFirstReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def propose_continuation_nll_step(
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes,
         *, competition_json: str | bytes | None = None, objective_json: str | bytes | None = None,
     ) -> tuple[_BoundRoleNllReport, NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_crossed_first_outside_step(
+        self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], ab_positive: Sequence[int],
+        *, mix: float, outside_policy: Literal["hardest","uniform"], outside_weight: float, max_distance: float,
+    ) -> tuple[_CrossedOutsideReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def propose_continuation_nll_alternatives(
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes,
     ) -> dict[Literal["full", "membership", "conditional"], tuple[_BoundRoleNllReport, NativeCausalLmBoundRoleArtifact | None]]: ...
@@ -4926,6 +4989,7 @@ def semantic_scale_stack_partial(
 ) -> ZSpacePartialBundle: ...
 
 class Tensor:
+    def crossed_role_contrast(self, first_id: int, second_id: int) -> _CrossedRoleContrast: ...
     def __init__(self, *args: object, **kwargs: object) -> None: ...
     def to_f32le_bytes(self) -> bytes: ...
     def snapshot(self) -> Tensor: ...
@@ -5033,6 +5097,8 @@ class AutogradPackedRhs:
     def requires_grad(self) -> bool: ...
 
 class AutogradTensor:
+    def crossed_role_contrast(self, first_id: int, second_id: int) -> _CrossedRoleContrast: ...
+    def crossed_role_loss(self, first_id: int, second_id: int) -> AutogradTensor: ...
     def __init__(self, value: Tensor, requires_grad: bool = ...) -> None: ...
     @staticmethod
     def variable(value: Tensor) -> AutogradTensor: ...
