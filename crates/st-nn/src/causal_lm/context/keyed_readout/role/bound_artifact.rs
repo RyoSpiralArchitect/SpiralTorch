@@ -42,6 +42,36 @@ struct Runtime {
 }
 
 impl Runtime {
+    // A v1 writer could record a warm training cache without its layout. Only
+    // f64 forward is independent of both possible layouts. Keep the wire
+    // fields unchanged so the pinned artifact and its checkpoints stay valid.
+    fn legacy_f64_pack(&self) -> bool {
+        self.use_existing_pack
+            && self.pack_kind.is_none()
+            && self.readout_accumulator.forward_precision() == CausalLmHeadPrecision::F64
+    }
+
+    fn admits_pack(&self, storage: CausalLmForwardStorage) -> bool {
+        match (self.use_existing_pack, self.pack_kind) {
+            (false, None) => true,
+            (true, _) if storage == CausalLmForwardStorage::OriginalPacked => false,
+            (true, None) => self.legacy_f64_pack(),
+            (true, Some(kind)) => {
+                self.readout_accumulator.forward_precision() == CausalLmHeadPrecision::F32
+                    && (kind == CachedRolePack::Panels
+                        || storage == CausalLmForwardStorage::PreferCachedTranspose)
+            }
+            _ => false,
+        }
+    }
+
+    fn matches_current(&self, mut current: Self) -> bool {
+        if self.legacy_f64_pack() {
+            current.use_existing_pack = true;
+        }
+        *self == current
+    }
+
     fn of(r: &NativeCausalLmKeyedReadout) -> CausalLmResult<Self> {
         let m = &r.model;
         let pack_kind = CachedRolePack::of(m, r.use_existing_pack);
@@ -184,10 +214,7 @@ impl NativeCausalLmBoundRoleArtifact {
             || r.lora_artifact_id
                 .as_deref()
                 .is_some_and(|id| !valid_id(id))
-            || r.use_existing_pack != r.pack_kind.is_some()
-            || ((storage == CausalLmForwardStorage::OriginalPacked
-                || r.readout_accumulator.forward_precision() == CausalLmHeadPrecision::F64)
-                && r.use_existing_pack)
+            || !r.admits_pack(storage)
         {
             return Err("invalid bound role artifact runtime".into());
         }
@@ -270,7 +297,7 @@ impl NativeCausalLmBoundRoleArtifact {
     ) -> CausalLmResult<()> {
         let (r, binding) = readout.layout();
         let key = route_key(&r.role_route()?.selector);
-        if Runtime::of(r)? != self.payload.runtime
+        if !self.payload.runtime.matches_current(Runtime::of(r)?)
             || binding != &self.payload.binding
             || self
                 .payload

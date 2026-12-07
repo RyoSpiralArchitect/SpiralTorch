@@ -249,9 +249,11 @@ mod tests {
         assert_eq!(step.trials[0].trial_distance, 221.);
         let origin = [0.1f32];
         let refused = setup(&origin, 0., 1, |_, _| panic!("unexpected trial")).unwrap();
+        let text = serde_json::to_string(&refused).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
-            serde_json::to_value(refused).unwrap()["next_role"][0].as_f64(),
-            Some(f64::from(origin[0]))
+            wire["next_role"][0].as_f64().unwrap().to_bits(),
+            f64::from(origin[0]).to_bits()
         );
     }
 

@@ -9,7 +9,9 @@ pub struct CausalLmRoleMarginProposal {
     pub tokens: [usize; 2],
     pub target_margin: f64,
     pub max_distance: f64,
+    #[serde(serialize_with = "serialize_logit_pair")]
     pub before_logits: [f32; 2],
+    #[serde(serialize_with = "serialize_logit_pair")]
     pub after_logits: [f32; 2],
     pub before_margin: f64,
     pub after_margin: f64,
@@ -20,8 +22,17 @@ pub struct CausalLmRoleMarginProposal {
     pub linear_gain: f64,
     pub measured_gain: f64,
     pub distance: f64,
+    #[serde(serialize_with = "super::paired_step::serialize_role")]
     pub candidate_role: Vec<f32>,
     pub meets_target: bool,
+}
+
+fn serialize_logit_pair<S: serde::Serializer>(pair: &[f32; 2], s: S) -> Result<S::Ok, S::Error> {
+    if s.is_human_readable() {
+        pair.map(f64::from).serialize(s)
+    } else {
+        pair.serialize(s)
+    }
 }
 
 fn sum(xs: impl Iterator<Item = f64>) -> f64 {

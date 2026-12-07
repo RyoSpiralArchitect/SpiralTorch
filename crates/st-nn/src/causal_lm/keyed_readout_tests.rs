@@ -208,6 +208,24 @@ fn bounded_role_margin_differentiates_one_raw_gap_and_rescores_without_redecodin
     assert!(proposal.distance > 0. && proposal.distance <= 1. / 64.);
     assert!(proposal.measured_gain > 0. && proposal.linear_gain > 0.);
     assert!(proposal.linear_gain <= proposal.linear_budget_gain * (1. + 1e-12));
+    let origin = [0.1f32, -0., 0.375, 0.25];
+    let exact = p
+        .propose_role_cue_margin(&b, &origin, ids, 16., base + 1., 0.)
+        .unwrap();
+    let wire: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&exact).unwrap()).unwrap();
+    for (name, values) in [
+        ("candidate_role", &origin[..]),
+        ("before_logits", &exact.before_logits[..]),
+        ("after_logits", &exact.after_logits[..]),
+    ] {
+        for (i, &value) in values.iter().enumerate() {
+            assert_eq!(
+                wire[name][i].as_f64().unwrap().to_bits(),
+                f64::from(value).to_bits()
+            );
+        }
+    }
     for (j, &g) in proposal.role_gradient.iter().enumerate() {
         let (mut a, mut c) = (d, d);
         let h = 1. / 128.;
@@ -1809,7 +1827,10 @@ fn bound_role_generation_matches_single_token_cache_queries_and_stops_without_ap
 
 #[test]
 fn f64_bound_artifact_and_cursor_restore_across_an_unused_warmed_pack() {
-    let m = attach(load(), SITE).with_readout_accumulator(CausalLmReadoutAccumulator::F64);
+    use sha2::{Digest, Sha256};
+    let m = attach(load(), SITE)
+        .with_readout_accumulator(CausalLmReadoutAccumulator::F64)
+        .with_forward_readout_storage(CausalLmForwardStorage::Auto);
     let route = CausalLmTokenCueRoute {
         position: 0,
         positive_id: 2,
@@ -1868,7 +1889,60 @@ fn f64_bound_artifact_and_cursor_restore_across_an_unused_warmed_pack() {
     let mut resumed = artifact
         .restore_generator(&warm, bytes.as_bytes(), &id, IDS.to_vec())
         .unwrap();
-    assert_eq!(cursor.step().unwrap(), resumed.step().unwrap());
+    let expected = cursor.step().unwrap();
+    assert_eq!(expected, resumed.step().unwrap());
+
+    let pin = |s: &str| format!("sha256:{:x}", Sha256::digest(s.as_bytes()));
+    let canonical = artifact.to_json().unwrap();
+    let legacy = canonical.replace(
+        r#""use_existing_pack":false"#,
+        r#""use_existing_pack":true"#,
+    );
+    assert_ne!(canonical, legacy);
+    let legacy_id = pin(&legacy);
+    let restored =
+        NativeCausalLmBoundRoleArtifact::from_json(legacy.as_bytes(), &legacy_id).unwrap();
+    assert_eq!(restored.to_json().unwrap(), legacy);
+    assert_eq!(restored.artifact_id(), legacy_id);
+    assert!(
+        NativeCausalLmBoundRoleArtifact::from_json(legacy.as_bytes(), artifact.artifact_id())
+            .is_err()
+    );
+    let checkpoint = bytes.replace(artifact.artifact_id(), &legacy_id);
+    assert_ne!(checkpoint, bytes);
+    for view in [&cold, &warm] {
+        let mut cursor = restored
+            .restore_generator(view, checkpoint.as_bytes(), &pin(&checkpoint), IDS.to_vec())
+            .unwrap();
+        assert_eq!(cursor.step().unwrap(), expected);
+    }
+    let ambiguous = legacy.replace(
+        r#""readout_accumulator":"f64""#,
+        r#""readout_accumulator":"f32""#,
+    );
+    assert_ne!(ambiguous, legacy);
+    let auto_transpose = ambiguous.replace(
+        r#""use_existing_pack":true"#,
+        r#""use_existing_pack":true,"pack_kind":"transpose""#,
+    );
+    let impossible_original = legacy.replace(
+        r#""forward_storage":"auto""#,
+        r#""forward_storage":"original_packed""#,
+    );
+    let false_panels = canonical.replace(
+        r#""use_existing_pack":false"#,
+        r#""use_existing_pack":false,"pack_kind":"panels""#,
+    );
+    for invalid in [
+        ambiguous.as_str(),
+        &auto_transpose,
+        &impossible_original,
+        &false_panels,
+    ] {
+        assert!(
+            NativeCausalLmBoundRoleArtifact::from_json(invalid.as_bytes(), &pin(invalid)).is_err()
+        );
+    }
 }
 
 #[test]
