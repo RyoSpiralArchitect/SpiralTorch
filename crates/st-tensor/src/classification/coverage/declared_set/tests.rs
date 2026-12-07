@@ -9,6 +9,105 @@ fn decl(position: usize, target: usize, rivals: &[usize]) -> DeclaredRivalRow {
 }
 
 #[test]
+fn compact_row_seed_preserves_dense_bits_for_subsets_full_sets_and_saturation() {
+    let bits = |t: &Tensor| t.data().iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for layout in [Layout::RowMajor, Layout::ColMajor] {
+        for gold in 0..5 {
+            for values in [
+                [0., -3., 1.5, 7., 2.],
+                [0., -200., -210., -220., -230.],
+                [0., -900., -951., -960., -990.],
+            ] {
+                let z = Tensor::from_vec(1, 5, values.to_vec())
+                    .unwrap()
+                    .to_layout(layout)
+                    .unwrap();
+                let other = (0..5).filter(|i| *i != gold).collect::<Vec<_>>();
+                for rivals in [&other[..1], &other[1..3], &other[..]] {
+                    let d = decl(0, gold, rivals);
+                    let (expected, mass, conditional) = z
+                        .declared_set_nll_capture_within(
+                            &[gold as i64],
+                            std::slice::from_ref(&d),
+                            |s| Ok::<_, TensorError>(bits(s)),
+                        )
+                        .unwrap();
+                    for want_mass in [false, true] {
+                        let compact = z.declared_set_row_gradient(&d, want_mass).unwrap();
+                        assert_eq!(expected, compact.loss);
+                        assert_eq!(
+                            compact.coverage.as_ref().map(bits),
+                            want_mass.then(|| bits(&mass))
+                        );
+                        assert!(compact.within.windows(2).all(|p| p[0].0 < p[1].0));
+                        assert_eq!(compact.within.len(), rivals.len() + 1);
+                        let mut expanded = vec![0f32.to_bits(); 5];
+                        for (i, value) in compact.within {
+                            expanded[i] = value.to_bits();
+                        }
+                        assert_eq!(expanded, conditional);
+                    }
+                }
+            }
+        }
+    }
+    let z = Tensor::zeros(1, 4).unwrap();
+    for bad in [
+        decl(1, 0, &[1]),
+        decl(0, 4, &[1]),
+        decl(0, 0, &[0]),
+        decl(0, 0, &[2, 1]),
+        decl(0, 0, &[]),
+    ] {
+        assert!(z.declared_set_row_gradient(&bad, true).is_err());
+    }
+    assert!(Tensor::zeros(2, 4)
+        .unwrap()
+        .declared_set_row_gradient(&decl(0, 1, &[2]), false)
+        .is_err());
+    assert!(Tensor::from_vec(1, 4, vec![0., 0., 1., f32::NAN])
+        .unwrap()
+        .declared_set_row_gradient(&decl(0, 1, &[2]), false)
+        .is_err());
+}
+
+#[test]
+fn selective_gradients_match_each_captured_seed_bit_for_bit() {
+    let data = [0., 0., -40., 0., 7., 3., -1., 11., 2., 0., -3., 1.];
+    let labels = [0, -100, 3];
+    for layout in [Layout::RowMajor, Layout::ColMajor] {
+        let z = Tensor::from_vec(3, 4, data.to_vec())
+            .unwrap()
+            .to_layout(layout)
+            .unwrap();
+        for plan in [
+            vec![],
+            vec![decl(0, 0, &[1, 3])],
+            vec![decl(0, 0, &[1, 2, 3]), decl(2, 3, &[0, 1])],
+            vec![decl(0, 0, &[1]), decl(2, 3, &[0])],
+        ] {
+            let bits = |x: &Tensor| x.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let (r, m, w) = z
+                .declared_set_nll_capture_within(&labels, &plan, |s| Ok::<_, TensorError>(bits(s)))
+                .unwrap();
+            for (want, split) in [
+                (w, DeclaredSetComponent::Within),
+                (bits(&m), DeclaredSetComponent::Coverage),
+            ] {
+                let (score, seed) = z.declared_set_nll_gradient(&labels, &plan, split).unwrap();
+                assert_eq!(score, r);
+                assert_eq!(bits(&seed), want);
+            }
+        }
+        for c in [DeclaredSetComponent::Coverage, DeclaredSetComponent::Within] {
+            assert!(z
+                .declared_set_nll_gradient(&labels, &[decl(1, 0, &[2])], c)
+                .is_err());
+        }
+    }
+}
+
+#[test]
 fn conditional_and_mass_vjps_match_independent_probabilities_and_finite_differences() {
     let values = [0.125, -0.75, 1.0, 0.5, 9., 8., 3., 2., -1., 1., 1.5, -0.5];
     let labels = [2, -100, 1];

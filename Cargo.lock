@@ -3443,6 +3443,7 @@ dependencies = [
  "criterion",
  "faer",
  "getrandom 0.2.17",
+ "libm",
  "naga",
  "ndarray",
  "once_cell",

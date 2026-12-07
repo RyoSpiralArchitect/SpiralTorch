@@ -8,8 +8,14 @@
 //! but must not reconstruct these formulas.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use thiserror::Error;
+
+#[path = "candidate_repression.rs"]
+mod candidate_repression;
+#[path = "ngram_repression.rs"]
+mod ngram_repression;
+pub(super) use candidate_repression::CandidateRepression;
+pub(super) use ngram_repression::CandidateScope;
 
 pub const ZSPACE_GENERATION_CONTROL_CONTRACT_VERSION: &str =
     "spiraltorch.zspace_generation_control.v1";
@@ -182,6 +188,27 @@ impl ZSpaceSoftmaxConfig {
     pub fn curvature_scale(&self) -> f64 {
         (-self.curvature).sqrt()
     }
+
+    /// Certify that skipped temperature arithmetic cannot fail for any entropy of
+    /// a bounded row. None requests the ordinary projection, not an admission error.
+    pub(super) fn greedy_scale_ceiling(&self, candidates: usize) -> Option<f64> {
+        let floor = if let Some(target) = self.entropy_target {
+            // Each entropy term is <= -ln(floor). An integral upper bound also
+            // bounds the rounded sum for rows admitted by the typed decoder.
+            let entropy_bound = (-ZSPACE_SOFTMAX_LOG_FLOOR.ln()).ceil() * candidates as f64;
+            let delta_bound = target.max(entropy_bound);
+            if !(1.0 + self.entropy_gain * delta_bound).is_finite()
+                || !(self.fixed_temperature() * ZSPACE_SOFTMAX_ADJUST_MAX).is_finite()
+            {
+                return None;
+            }
+            self.min_temperature
+        } else {
+            self.fixed_temperature()
+        };
+        let scale = self.curvature_scale() / floor;
+        scale.is_finite().then_some(scale)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -265,75 +292,10 @@ pub fn zspace_entropy(probabilities: &[f64]) -> Result<f64, ZSpaceGenerationCont
         })
 }
 
-pub fn project_zspace_softmax(
-    logits: &[f64],
-    config: ZSpaceSoftmaxConfig,
-) -> Result<ZSpaceSoftmaxProjection, ZSpaceGenerationControlError> {
-    let base_temperature = config.fixed_temperature();
-    require_derived_finite("zspace_softmax_base_temperature", base_temperature)?;
-    let curvature_scale = config.curvature_scale();
-    require_derived_finite("zspace_softmax_curvature_scale", curvature_scale)?;
-    let base_scale = require_derived_finite(
-        "zspace_softmax_base_scale",
-        curvature_scale / base_temperature,
-    )?;
-    let base_probabilities = stable_softmax(logits, base_scale)?;
-    let base_entropy = zspace_entropy(&base_probabilities)?;
-
-    let mut effective_temperature = base_temperature;
-    let mut adaptive_temperature = false;
-    let mut temperature_gradient_active = false;
-    if let Some(target) = config.entropy_target {
-        let delta = require_derived_finite("zspace_softmax_entropy_delta", target - base_entropy)?;
-        if delta.abs() > config.entropy_tolerance {
-            let raw_adjust = require_derived_finite(
-                "zspace_softmax_temperature_adjust",
-                1.0 + config.entropy_gain * delta,
-            )?;
-            let adjust = raw_adjust.clamp(ZSPACE_SOFTMAX_ADJUST_MIN, ZSPACE_SOFTMAX_ADJUST_MAX);
-            let raw_temperature = require_derived_finite(
-                "zspace_softmax_effective_temperature",
-                base_temperature * adjust,
-            )?;
-            effective_temperature =
-                raw_temperature.clamp(config.min_temperature, config.max_temperature);
-            adaptive_temperature = true;
-            temperature_gradient_active = config.entropy_gain > 0.0
-                && raw_adjust > ZSPACE_SOFTMAX_ADJUST_MIN
-                && raw_adjust < ZSPACE_SOFTMAX_ADJUST_MAX
-                && raw_temperature > config.min_temperature
-                && raw_temperature < config.max_temperature;
-        }
-    }
-
-    let scale = require_derived_finite(
-        "zspace_softmax_scale",
-        curvature_scale / effective_temperature,
-    )?;
-    let probabilities = if adaptive_temperature {
-        stable_softmax(logits, scale)?
-    } else {
-        base_probabilities.clone()
-    };
-    let entropy = if adaptive_temperature {
-        zspace_entropy(&probabilities)?
-    } else {
-        base_entropy
-    };
-
-    Ok(ZSpaceSoftmaxProjection {
-        probabilities,
-        base_probabilities,
-        entropy,
-        base_entropy,
-        effective_temperature,
-        base_temperature,
-        adaptive_temperature,
-        temperature_gradient_active,
-        scale,
-        base_scale,
-    })
-}
+#[path = "generation_projection.rs"]
+mod projection;
+pub(super) use projection::decoding_probabilities;
+pub use projection::project_zspace_softmax;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -512,42 +474,6 @@ fn checked_mul(
     require_derived_finite(field, left * right)
 }
 
-fn ngram_penalty(
-    recent_tokens: &[u64],
-    candidate_token: u64,
-    config: &ResolvedZSpaceGenerationControlConfig,
-) -> Result<f64, ZSpaceGenerationControlError> {
-    if config.ngram_size <= 1
-        || config.ngram_repression_strength <= 0.0
-        || recent_tokens.len() < config.ngram_size
-    {
-        return Ok(0.0);
-    }
-
-    let prefix_size = config.ngram_size - 1;
-    let prefix = &recent_tokens[recent_tokens.len() - prefix_size..];
-    let latest_start = recent_tokens.len() - config.ngram_size;
-    let mut weighted_matches = 0.0;
-    for start in 0..=latest_start {
-        let candidate_matches = recent_tokens[start..start + prefix_size] == *prefix
-            && recent_tokens[start + prefix_size] == candidate_token;
-        if !candidate_matches {
-            continue;
-        }
-        let distance = latest_start - start;
-        let weight = require_derived_finite(
-            "ngram_decay_weight",
-            config.ngram_decay.powf(distance as f64),
-        )?;
-        weighted_matches = checked_add("ngram_weighted_matches", weighted_matches, weight)?;
-    }
-    checked_mul(
-        "ngram_repression_penalty",
-        config.ngram_repression_strength,
-        weighted_matches,
-    )
-}
-
 fn first_argmax(values: &[f64]) -> Option<usize> {
     let mut best = None;
     for (index, &value) in values.iter().enumerate() {
@@ -572,53 +498,24 @@ pub fn apply_zspace_generation_control(
     }
     let config = request.config.resolve()?;
 
-    let repression_start = request
-        .recent_tokens
-        .len()
-        .saturating_sub(config.repression_window);
-    let repression_history = &request.recent_tokens[repression_start..];
-    let mut token_counts = HashMap::<u64, usize>::new();
-    for &token in repression_history {
-        *token_counts.entry(token).or_default() += 1;
-    }
-    let last_token = repression_history.last().copied();
-
-    let effective_ngram_window = if config.ngram_window == 0 {
-        config.repression_window
-    } else {
-        config.ngram_window
-    };
-    let ngram_start = request
-        .recent_tokens
-        .len()
-        .saturating_sub(effective_ngram_window);
-    let ngram_history = &request.recent_tokens[ngram_start..];
+    let history = CandidateRepression::new(
+        &request.recent_tokens,
+        &config,
+        CandidateScope::from_ids(request.token_ids.iter().copied()),
+    );
 
     let mut adjusted_logits = Vec::with_capacity(request.logits.len());
     let mut repression_penalties = Vec::with_capacity(request.logits.len());
     let mut ngram_repression_penalties = Vec::with_capacity(request.logits.len());
     for (&logit, &token) in request.logits.iter().zip(request.token_ids.iter()) {
-        let count = token_counts.get(&token).copied().unwrap_or(0) as f64;
-        let mut penalty = checked_mul(
-            "token_repression_penalty",
-            config.repression_strength,
-            count,
-        )?;
-        if last_token == Some(token) {
-            penalty = checked_add(
-                "last_token_repression_penalty",
-                penalty,
-                config.last_token_repression,
-            )?;
-        }
-        let candidate_ngram_penalty = ngram_penalty(ngram_history, token, &config)?;
-        penalty = checked_add("total_repression_penalty", penalty, candidate_ngram_penalty)?;
-        let adjusted = require_derived_finite("adjusted_logit", logit - penalty)?;
+        let (adjusted, penalty, candidate_ngram_penalty) = history.adjust(token, logit)?;
         adjusted_logits.push(adjusted);
         repression_penalties.push(penalty);
         ngram_repression_penalties.push(candidate_ngram_penalty);
     }
 
+    let (repression_history_length, ngram_history_length) =
+        (history.token_window_len, history.ngram_window_len);
     let projection = project_zspace_softmax(&adjusted_logits, config.softmax_config())?;
     let log_probabilities = projection
         .probabilities
@@ -670,8 +567,8 @@ pub fn apply_zspace_generation_control(
         temperature_gradient_active: projection.temperature_gradient_active,
         candidate_count: request.logits.len(),
         history_length: request.recent_tokens.len(),
-        repression_history_length: repression_history.len(),
-        ngram_history_length: ngram_history.len(),
+        repression_history_length,
+        ngram_history_length,
         repressed_token_count,
         max_repression,
         ngram_repressed_token_count,

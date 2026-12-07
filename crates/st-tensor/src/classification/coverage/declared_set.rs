@@ -1,6 +1,8 @@
 //! Factor unsmoothed target CE into -log P(target | S) and -log P(S).
 use super::*;
 use crate::classification::competition::RestrictedRow;
+mod row;
+pub use row::DeclaredSetRowGradient;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +15,13 @@ pub struct DeclaredSetNll {
     pub coverage_nll: f64,
     /// Sum of the two components, not a subtraction of rounded scalar losses.
     pub full_nll: f64,
+}
+
+/// Which mean NLL to differentiate. Both component losses are still reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclaredSetComponent {
+    Within,
+    Coverage,
 }
 
 struct Batch<'a> {
@@ -54,7 +63,7 @@ impl<'a> Batch<'a> {
     fn components(
         &self,
         mut within_seed: Option<&mut [f32]>,
-        mut keep: impl FnMut(&'a DeclaredRivalRow, Split),
+        mut keep: impl FnMut(&'a DeclaredRivalRow, Split, RestrictedRow),
     ) -> PureResult<DeclaredSetNll> {
         let classes = self.input.shape().1;
         let (mut within, mut coverage) = (0., 0.);
@@ -95,7 +104,7 @@ impl<'a> Batch<'a> {
                         1.,
                     )?;
                 }
-                keep(r, split);
+                keep(r, split, part);
             } else {
                 let p = RowPartition::new(row);
                 within += (p.maximum - f64::from(row[gold])) + p.log_partition();
@@ -111,6 +120,40 @@ impl<'a> Batch<'a> {
             full_nll: within_nll + coverage_nll,
         })
     }
+
+    fn initial_within_seed(&self) -> PureResult<Tensor> {
+        let (rows, classes) = self.input.shape();
+        if self.plan.len() == self.n && self.plan.iter().all(|r| r.rivals.len() < classes - 1) {
+            Tensor::zeros(rows, classes)
+        } else {
+            // Undeclared and whole-vocabulary rows use ordinary cross entropy.
+            self.input.cross_entropy_with_logits_backward(
+                self.labels,
+                CrossEntropyConfig::default(),
+                &Tensor::from_vec(1, 1, vec![1.])?,
+            )
+        }
+    }
+
+    fn fill_coverage(
+        &self,
+        seed: &mut Tensor,
+        splits: Vec<(&DeclaredRivalRow, Split)>,
+    ) -> PureResult<()> {
+        let classes = self.input.shape().1;
+        let mut inside = Vec::new();
+        for (r, split) in splits {
+            members(r, &mut inside);
+            let range = r.position * classes..(r.position + 1) * classes;
+            split.add_gradient(
+                &self.input.data()[range.clone()],
+                &inside,
+                &mut seed.data_mut()[range],
+                1. / self.n as f64,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Tensor {
@@ -120,7 +163,33 @@ impl Tensor {
         labels: &[i64],
         plan: &[DeclaredRivalRow],
     ) -> PureResult<DeclaredSetNll> {
-        Batch::new(self, labels, plan)?.components(None, |_, _| {})
+        Batch::new(self, labels, plan)?.components(None, |_, _, _| {})
+    }
+
+    /// Compute only the requested logit VJP. No dense seed for the other
+    /// component is filled, and coverage is never a difference of f32 seeds.
+    pub fn declared_set_nll_gradient(
+        &self,
+        labels: &[i64],
+        plan: &[DeclaredRivalRow],
+        component: DeclaredSetComponent,
+    ) -> PureResult<(DeclaredSetNll, Tensor)> {
+        let b = Batch::new(self, labels, plan)?;
+        match component {
+            DeclaredSetComponent::Within => {
+                let mut seed = b.initial_within_seed()?;
+                let report = b.components(Some(seed.data_mut()), |_, _, _| {})?;
+                Ok((report, seed))
+            }
+            DeclaredSetComponent::Coverage => {
+                let (rows, classes) = b.input.shape();
+                let mut seed = Tensor::zeros(rows, classes)?;
+                let mut splits = Vec::with_capacity(plan.len());
+                let report = b.components(None, |r, s, _| splits.push((r, s)))?;
+                b.fill_coverage(&mut seed, splits)?;
+                Ok((report, seed))
+            }
+        }
     }
 
     /// Project the within-set VJP, then reuse its buffer for the directly computed
@@ -132,31 +201,12 @@ impl Tensor {
         project_within: impl FnOnce(&Tensor) -> Result<T, E>,
     ) -> Result<(DeclaredSetNll, Tensor, T), E> {
         let b = Batch::new(self, labels, plan)?;
-        let (rows, classes) = b.input.shape();
-        let mut seed = if plan.len() == b.n && plan.iter().all(|r| r.rivals.len() < classes - 1) {
-            Tensor::zeros(rows, classes)?
-        } else {
-            b.input.cross_entropy_with_logits_backward(
-                labels,
-                CrossEntropyConfig::default(),
-                &Tensor::from_vec(1, 1, vec![1.])?,
-            )?
-        };
+        let mut seed = b.initial_within_seed()?;
         let mut splits = Vec::with_capacity(plan.len());
-        let report = b.components(Some(seed.data_mut()), |r, split| splits.push((r, split)))?;
+        let report = b.components(Some(seed.data_mut()), |r, split, _| splits.push((r, split)))?;
         let within = project_within(&seed)?;
         seed.data_mut().fill(0.);
-        let mut inside = Vec::new();
-        for (r, split) in splits {
-            members(r, &mut inside);
-            let range = r.position * classes..(r.position + 1) * classes;
-            split.add_gradient(
-                &b.input.data()[range.clone()],
-                &inside,
-                &mut seed.data_mut()[range],
-                1. / b.n as f64,
-            )?;
-        }
+        b.fill_coverage(&mut seed, splits)?;
         Ok((report, seed, within))
     }
 }

@@ -8,18 +8,30 @@ use crate::{emit_tensor_op, emit_tensor_op_meta, Layout, PureResult, Tensor, Ten
 use st_kernel_contracts::classification::{decode_class_index, ClassReduction, CrossEntropySpec};
 use std::str::FromStr;
 
+mod bound_pair;
 mod competition;
-pub use competition::{RivalCrossEntropy, RivalCrossEntropyReport, MAX_RIVAL_CLASSES};
+pub use bound_pair::{
+    BoundOutsidePool, BoundOutsideRival, BoundOutsideRow, BoundOutsideScore, BoundOutsideSelection,
+    BoundPairComponent, BoundPairLogpRow, BoundPairScore, LogpRowSeed,
+};
+pub use competition::{
+    RivalCrossEntropy, RivalCrossEntropyReport, RivalRowScore, MAX_RIVAL_CLASSES,
+};
 mod declared;
 pub use declared::{DeclaredRivalReport, DeclaredRivalRow, MAX_DECLARED_RIVAL_IDS};
 mod coverage;
 pub use coverage::{
-    DeclaredSetNll, RivalCoverageGuard, RivalCoverageGuardReport, RivalCoverageReference,
+    DeclaredSetComponent, DeclaredSetNll, DeclaredSetRowGradient, RivalCoverageGuard,
+    RivalCoverageGuardReport, RivalCoverageReference,
 };
 mod target;
-pub use target::TargetClassScore;
+pub use target::{TargetClassScore, TargetRivalRank};
 mod context_preference;
 pub use context_preference::ContextTokenPreference;
+mod crossed_role;
+pub use crossed_role::CrossedRoleContrast;
+mod open_outside;
+pub use open_outside::{OpenOutsidePressure, OpenOutsideScore};
 mod unlikelihood;
 pub use unlikelihood::UnlikelihoodPosition;
 

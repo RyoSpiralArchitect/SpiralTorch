@@ -29,7 +29,7 @@ impl ContextTokenPreference {
 
 // Keep short nonoverlapping residuals: subtracting already-rounded NLLs can erase
 // the entire log-ratio when the target is very unlikely in both contexts.
-fn expansion_sum<const N: usize>(terms: [f64; N]) -> f64 {
+pub(super) fn expansion_sum<const N: usize>(terms: [f64; N]) -> f64 {
     let mut parts = [0.; N];
     let mut n = 0;
     for mut x in terms {
@@ -50,7 +50,35 @@ fn expansion_sum<const N: usize>(terms: [f64; N]) -> f64 {
         parts[kept] = x;
         n = kept + 1;
     }
-    parts[..n].iter().sum()
+    if n == 0 {
+        return 0.;
+    }
+    n -= 1;
+    let mut hi = parts[n];
+    while n > 0 {
+        n -= 1;
+        let y = parts[n];
+        let rounded = hi + y;
+        let lo = y - (rounded - hi);
+        hi = rounded;
+        if lo != 0. {
+            // A still smaller same-sign residual can turn an exact half-ulp
+            // into a strict round-away. Don't round it into the half-ulp first.
+            if n > 0 && (lo > 0.) == (parts[n - 1] > 0.) {
+                let step = 2. * lo;
+                let next = hi + step;
+                if next - hi == step {
+                    hi = next;
+                }
+            }
+            break;
+        }
+    }
+    if hi == 0. {
+        0.
+    } else {
+        hi
+    }
 }
 
 impl Tensor {

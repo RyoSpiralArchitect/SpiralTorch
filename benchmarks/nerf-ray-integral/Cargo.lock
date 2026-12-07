@@ -1652,6 +1652,7 @@ version = "0.1.0"
 dependencies = [
  "faer",
  "getrandom 0.2.17",
+ "libm",
  "once_cell",
  "rand",
  "rand_distr",

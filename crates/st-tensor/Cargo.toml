@@ -13,6 +13,8 @@ crate-type = ["rlib", "cdylib"]
 default = ["cpu", "faer", "wgpu_frac", "wgpu_dense"]
 faer = ["dep:faer"]
 simd = []
+# Opt-in WASM module requirement, local to the already-prepared f32 panel kernel.
+wasm-readout-simd128 = []
 portable-host-gelu = ["st-kernel-contracts/portable-host-gelu"]
 portable-host-attention-exp = ["st-kernel-contracts/portable-host-attention-exp"]
 
@@ -41,6 +43,7 @@ hip = ["dep:st-backend-hip"]
 hip-real = ["hip", "st-backend-hip/hip-real"]
 
 [dependencies]
+libm = "=0.2.16"
 # Deterministic sampling helpers for pure tensor stochastic initialisers.
 rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
 rand_distr = { version = "0.4", default-features = false, features = ["std"] }

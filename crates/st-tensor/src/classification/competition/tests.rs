@@ -1,5 +1,45 @@
 use super::*;
 
+#[test]
+fn supplied_logp_seed_matches_finite_differences_and_preserves_identity_cases() {
+    let row = [0.7, 1.4, -0.3, 0.2, 0.9];
+    let target = 3;
+    let z: f64 = row.iter().map(|&v| f64::from(v).exp()).sum();
+    let full = row.map(|v| -(f64::from(v).exp() / z) as f32);
+    let mut full = full;
+    full[target] += 1.;
+    for (k, mix) in [(1, 0.5), (2, 1.), (1, 0.), (4, 0.37)] {
+        let recipe = RivalCrossEntropy { rivals: k, mix };
+        let mut seed = full;
+        let profile = recipe.logp_row(&row, target, Some(&mut seed)).unwrap();
+        assert_eq!(profile.strongest_rival_id, 1);
+        assert!((profile.rival_nll - objective(&row, &[3], k, 1.)).abs() < 1e-12);
+        for i in 0..5 {
+            let (mut lo, mut hi) = (row, row);
+            lo[i] -= 0.001;
+            hi[i] += 0.001;
+            let ascent = (objective(&lo, &[3], k, mix) - objective(&hi, &[3], k, mix))
+                / (f64::from(hi[i]) - f64::from(lo[i]));
+            assert!((f64::from(seed[i]) - ascent).abs() < 2e-6);
+        }
+        if mix == 0. || k == 4 {
+            assert_eq!(seed.map(f32::to_bits), full.map(f32::to_bits));
+        }
+    }
+    let recipe = RivalCrossEntropy { rivals: 1, mix: 1. };
+    let mut seed = [0.; 3];
+    let s = recipe
+        .logp_row(&[100., 0., 0.], 0, Some(&mut seed))
+        .unwrap();
+    assert_eq!(s.strongest_rival_id, 1);
+    assert!(seed[0] > 0. && s.rival_nll > 0.);
+    assert_eq!(seed[0], -seed[1]);
+    assert_eq!(seed[2], 0.);
+    assert!(recipe.logp_row(&row, 5, None).is_err());
+    assert!(recipe.logp_row(&row, 3, Some(&mut seed)).is_err());
+    assert!(recipe.logp_row(&[0., f32::NAN], 0, None).is_err());
+}
+
 fn objective(data: &[f32], labels: &[i64], k: usize, mix: f64) -> f64 {
     let mut losses = Vec::new();
     for (row, &label) in data.as_chunks::<5>().0.iter().zip(labels) {

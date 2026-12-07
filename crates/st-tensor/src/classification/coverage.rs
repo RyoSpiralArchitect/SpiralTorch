@@ -2,7 +2,7 @@
 //! One-sided coverage loss on the reference-selected target plus strongest incorrect classes.
 use super::*;
 mod declared_set;
-pub use declared_set::DeclaredSetNll;
+pub use declared_set::{DeclaredSetComponent, DeclaredSetNll, DeclaredSetRowGradient};
 
 #[derive(Clone, Copy, Debug)]
 pub struct RivalCoverageGuard(f64);

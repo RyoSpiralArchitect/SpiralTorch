@@ -178,11 +178,39 @@ pub fn matmul_packed_wide_into(
         return Ok(());
     }
     for (out, row) in dst.chunks_exact_mut(cols).zip(lhs.chunks_exact(inner)) {
-        for (value, column) in out.iter_mut().zip(packed_rhs.chunks_exact(inner)) {
+        let (groups, row_tail) = row.as_chunks::<4>();
+        let (pairs, tail) = out.as_chunks_mut::<2>();
+        let mut columns = packed_rhs.chunks_exact(inner);
+        for pair in pairs {
+            let first = columns.next().unwrap();
+            let second = columns.next().unwrap();
+            *pair = wide_dot_pair(groups, row_tail, first, second);
+        }
+        if let [value] = tail {
+            let column = columns.next().unwrap();
             *value = wide_dot(row, |k| column[k]);
         }
     }
     Ok(())
+}
+
+#[inline]
+fn wide_dot_pair(groups: &[[f32; 4]], tail: &[f32], first: &[f32], second: &[f32]) -> [f32; 2] {
+    let (first_groups, first_tail) = first.as_chunks::<4>();
+    let (second_groups, second_tail) = second.as_chunks::<4>();
+    let (mut left, mut right) = ([0.0f64; 4], [0.0f64; 4]);
+    // Share the f32-to-f64 input conversion, not the order of either sum.
+    for ((row, first), second) in groups.iter().zip(first_groups).zip(second_groups) {
+        for lane in 0..4 {
+            let a = f64::from(row[lane]);
+            left[lane] += a * f64::from(first[lane]);
+            right[lane] += a * f64::from(second[lane]);
+        }
+    }
+    [
+        finish_wide_dot(left, tail.iter().copied().zip(first_tail.iter().copied())),
+        finish_wide_dot(right, tail.iter().copied().zip(second_tail.iter().copied())),
+    ]
 }
 
 #[inline]
