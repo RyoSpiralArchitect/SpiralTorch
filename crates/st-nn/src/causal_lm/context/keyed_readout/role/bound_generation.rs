@@ -7,7 +7,8 @@ use crate::causal_lm::{
 };
 use serde::{Deserialize, Serialize};
 use st_core::inference::token_decoding::{
-    greedy_token_id_f32, TokenDecision, TokenDecodingConfig, TokenSelection, MAX_HISTORY,
+    greedy_token_id_f32, TokenDecision, TokenDecodingConfig, TokenDistribution, TokenSelection,
+    MAX_HISTORY,
 };
 use std::sync::Arc;
 
@@ -95,6 +96,20 @@ fn admit(
     let (r, _) = readout.layout();
     let vocab = r.model.config.vocabulary;
     validate_eos_ids(eos_token_ids, vocab)?;
+    if let TokenDistribution::ZSpace { config } = &decoding.distribution {
+        // These counters survive in a pinned checkpoint, including when a
+        // short prompt makes the requested window immaterial on this host.
+        if [
+            config.repression_window,
+            config.ngram_window,
+            config.ngram_size,
+        ]
+        .into_iter()
+        .any(|n| u32::try_from(n).is_err())
+        {
+            return Err("bound role decoding windows must fit a portable u32 checkpoint".into());
+        }
+    }
     let total = r
         .token_count()
         .checked_add(max_new_tokens)

@@ -1,6 +1,8 @@
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
+import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
+import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 
 export function pairedRoleScore(report: PairedRoleCueGradient): [number, boolean] {
@@ -77,6 +79,27 @@ export async function importFileWithProgress(config: string, file: Blob): Promis
         if (!progress) job.cancel();
         return await job.result();
     } finally { job.free(); }
+}
+
+export function boundRoleCursor(model: NativeCausalLm, path: string, ids: Uint32Array,
+    roleJson: string, roleId: string, configJson: string): NativeCausalLmBoundRoleGenerator {
+    const view = model.withForwardReadoutStorage("original_packed");
+    const readout = view.prepareBoundRoleReadout(path, ids, 1024,
+        '{"position":2,"positive_id":3,"negative_id":5}', '{"positions":[0,1],"axes":[0,2]}');
+    const artifact = NativeCausalLmBoundRoleArtifact.fromJson(roleJson, roleId);
+    try {
+        const cursor = artifact.generator(readout, ids, configJson);
+        try {
+            const sample: string | undefined = cursor.stepJson();
+            const checkpoint: CausalLmBoundRoleGenerationCheckpoint = cursor.checkpoint();
+            try {
+                const restored = artifact.restoreGenerator(readout, checkpoint.payload, checkpoint.id, ids);
+                const tokens: Uint32Array = restored.generatedIds;
+                if (sample === undefined || !tokens.length) { restored.free(); throw Error("empty cursor"); }
+                return restored;
+            } finally { checkpoint.free(); }
+        } finally { cursor.free(); }
+    } finally { artifact.free(); readout.free(); view.free(); }
 }
 
 export function initDampedTransport(model: NativeCausalLm, path: string): number {

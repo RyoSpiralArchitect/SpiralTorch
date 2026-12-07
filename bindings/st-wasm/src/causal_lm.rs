@@ -32,7 +32,11 @@ const GPT2_LIMITS: CausalLmLimits = CausalLmLimits {
 const proto = Object.getPrototypeOf(Uint8Array.prototype);
 const getter = (p, k) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(p, k).get);
 const brand = getter(proto, Symbol.toStringTag), length = getter(proto, 'length');
+const offset = getter(proto, 'byteOffset');
 const buffer = getter(proto, 'buffer'), ordinary = getter(ArrayBuffer.prototype, 'byteLength');
+const wasmBuffer = getter(WebAssembly.Memory.prototype, 'buffer');
+const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')
+    && getter(ArrayBuffer.prototype, 'resizable');
 const Bytes = Uint8Array, Words = Uint32Array, copy = Function.prototype.call.bind(Bytes.prototype.set);
 const Floats = Float32Array;
 export function causalLmArchiveSnapshot(value, maximum) {
@@ -44,11 +48,11 @@ export function causalLmArchiveSnapshot(value, maximum) {
     copy(result, value);
     return result;
 }
-export function causalLmIdCount(value, maximum) {
+export function causalLmIdCount(value, minimum, maximum) {
     if (brand(value) !== 'Uint32Array') throw new TypeError('token IDs must be a Uint32Array');
     ordinary(buffer(value));
     const n = length(value);
-    if (n === 0 || n > maximum) throw new RangeError('invalid cached token count');
+    if (n < minimum || n > maximum) throw new RangeError('invalid cached token count');
     return n;
 }
 export function causalLmIdSnapshot(value, admitted) {
@@ -56,6 +60,14 @@ export function causalLmIdSnapshot(value, admitted) {
     const result = new Words(admitted);
     copy(result, value);
     return result;
+}
+export function causalLmStableIds(value, admitted, memory) {
+    const backing = buffer(value);
+    // Model admission and hashing may grow linear memory. Fixed host arrays can
+    // wait for successful admission; aliases and resizable views cannot.
+    // Expose only the intrinsic range, never caller-provided view properties.
+    return backing === wasmBuffer(memory) || (resizable && resizable(backing))
+        ? causalLmIdSnapshot(value, admitted) : new Words(backing, offset(value), admitted);
 }
 export function causalLmMenuSnapshot(prompt, n, choices, k) {
     if (length(prompt) !== n || length(choices) !== k)
@@ -78,9 +90,19 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = causalLmArchiveSnapshot)]
     fn archive_snapshot(value: &JsValue, maximum: usize) -> Result<Uint8Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmIdCount)]
-    fn id_count(value: &Uint32Array, maximum: usize) -> Result<usize, JsValue>;
+    fn id_count_between(
+        value: &Uint32Array,
+        minimum: usize,
+        maximum: usize,
+    ) -> Result<usize, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmIdSnapshot)]
     fn id_snapshot(value: &Uint32Array, admitted: usize) -> Result<Uint32Array, JsValue>;
+    #[wasm_bindgen(catch, js_name = causalLmStableIds)]
+    fn stable_ids(
+        value: &Uint32Array,
+        admitted: usize,
+        memory: &JsValue,
+    ) -> Result<Uint32Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmMenuSnapshot)]
     fn menu_snapshot(
         prompt: &Uint32Array,
@@ -90,6 +112,10 @@ extern "C" {
     ) -> Result<Uint32Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmCueSnapshot)]
     fn cue_snapshot(value: &Float32Array, width: usize) -> Result<Float32Array, JsValue>;
+}
+
+fn id_count(value: &Uint32Array, maximum: usize) -> Result<usize, JsValue> {
+    id_count_between(value, 1, maximum)
 }
 
 fn admitted_ids(ids: &Uint32Array, admitted: usize) -> Result<Vec<usize>, JsValue> {
@@ -250,8 +276,15 @@ pub struct NativeCausalLm {
     max_chunked_cache_values: usize,
 }
 
+#[path = "causal_lm/bound_role.rs"]
+mod bound_role;
 #[path = "causal_lm/keyed_readout.rs"]
 mod keyed_readout;
+pub use bound_role::{
+    CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleArtifact,
+    NativeCausalLmBoundRoleGenerator, NativeCausalLmBoundRolePrefix,
+    NativeCausalLmBoundRoleReadout,
+};
 
 #[wasm_bindgen]
 impl NativeCausalLm {

@@ -7,7 +7,7 @@ use st_nn::causal_lm::{
 #[wasm_bindgen]
 pub struct NativeCausalLmKeyedReadout(CoreReadout);
 
-fn gain_value(v: &JsValue) -> Result<f32, JsValue> {
+pub(super) fn gain_value(v: &JsValue) -> Result<f32, JsValue> {
     v.as_f64()
         .map(|n| n as f32)
         .filter(|n| n.is_finite())
@@ -43,7 +43,7 @@ fn optional_number(v: &JsValue) -> Result<Option<f64>, JsValue> {
         .ok_or_else(|| js_error("anchor parameter must be a number"))
 }
 
-fn role_site(site: &JsString) -> Result<CausalLmRoleSite, JsValue> {
+pub(super) fn role_site(site: &JsString) -> Result<CausalLmRoleSite, JsValue> {
     CausalLmRoleSite::from_name(&bounded_json_string_from_js(site, 16, "role site")?)
         .map_err(js_error)
 }

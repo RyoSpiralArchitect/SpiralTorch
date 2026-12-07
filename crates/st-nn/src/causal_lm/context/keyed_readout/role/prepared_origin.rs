@@ -72,13 +72,11 @@ pub fn prepare_paired_bound_role_origin_with_route_policy(
     route_policy: CausalLmBoundRoleRoutePolicy,
 ) -> CausalLmResult<NativeCausalLmBoundRoleOrigin> {
     admit_paired_role_bank(pairs.len(), 0)?;
-    let cells = 2 * pairs.len() * pairs[0].first.role_values();
-    if cells > max_gradient_values {
-        return Err(format!(
-            "bound role origin needs {cells} gradient values, limit is {max_gradient_values}"
-        )
-        .into());
-    }
+    NativeCausalLmBoundRoleOrigin::admit_gradient_values(
+        pairs.len(),
+        pairs[0].first.role_values(),
+        max_gradient_values,
+    )?;
     let BoundLanes { gradients, checks } =
         bound_lanes_with_route_policy(pairs, shared, role, gain, site, route_policy)?;
     let search = PreparedSearch::new(gradients)?;
@@ -101,6 +99,26 @@ pub fn prepare_paired_bound_role_origin_with_route_policy(
 
 impl NativeCausalLmBoundRoleOrigin {
     pub const DEFAULT_MAX_GRADIENT_VALUES: usize = 1_048_576;
+
+    /// Check the retained gradient budget before extracting foreign parameter rows.
+    pub fn admit_gradient_values(
+        pairs: usize,
+        role_values: usize,
+        limit: usize,
+    ) -> CausalLmResult<()> {
+        admit_paired_role_bank(pairs, 0)?;
+        let cells = pairs
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(role_values))
+            .ok_or("bound role gradient count overflow")?;
+        if cells > limit {
+            return Err(format!(
+                "bound role origin needs {cells} gradient values, limit is {limit}"
+            )
+            .into());
+        }
+        Ok(())
+    }
 
     pub fn pair_count(&self) -> usize {
         self.scorer.pairs.len()
