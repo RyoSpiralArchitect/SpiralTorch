@@ -7,11 +7,12 @@ export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
   };
   const keep = [], own = value => (keep.push(value), value);
   const eq = (a,b) => a.length === b.length && Array.from(a).every((v,i) => Object.is(v,b[i]));
-  const step = cursor => {
+  const stepWire = cursor => {
     const text = cursor.stepJson();
     need(typeof text === 'string', 'early termination');
-    return JSON.parse(text);
+    return text;
   };
+  const step = cursor => JSON.parse(stepWire(cursor));
   const ids = Uint32Array.of(...spec.prefix,...spec.suffix);
   const pre = Uint32Array.from(spec.prefix), suffix = Uint32Array.from(spec.suffix);
   const binding = JSON.stringify(spec.binding), route = JSON.stringify(spec.route);
@@ -55,13 +56,13 @@ export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
     need(JSON.parse(maxCut.payload).decoding.config.distribution.config.repression_window === 0xffffffff,
       'portable maximum window was truncated');
     const maxResume = own(artifact.restoreGenerator(rebuilt,maxCut.payload,maxCut.id,ids));
-    const firstMax = JSON.stringify(step(maxWindow));
-    need(JSON.stringify(step(maxResume)) === firstMax, 'portable window restore changed a decision');
+    const firstMax = stepWire(maxWindow);
+    need(stepWire(maxResume) === firstMax, 'portable window restore changed a decision');
     const padded = Uint32Array.of(0,...ids,0);
     const sub = padded.subarray(1,-1);
     Object.defineProperty(sub,'length',{value:1});
     const ranged = own(artifact.generator(view,sub,windowConfig(0xffffffff)));
-    need(JSON.stringify(step(ranged)) === firstMax, 'prompt did not use the intrinsic view range');
+    need(stepWire(ranged) === firstMax, 'prompt did not use the intrinsic view range');
     if (wasm) {
       const ptr = wasm.__wbindgen_malloc(ids.byteLength,4) >>> 0;
       const aliased = () => new Uint32Array(wasm.memory.buffer,ptr,ids.length);
@@ -71,7 +72,7 @@ export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
         const restored = own(artifact.restoreGenerator(rebuilt,maxCut.payload,maxCut.id,aliased()));
         aliased().fill(0);
         wasm.memory.grow(0);
-        need(JSON.stringify(step(started)) === firstMax && JSON.stringify(step(restored)) === firstMax,
+        need(stepWire(started) === firstMax && stepWire(restored) === firstMax,
           'module-backed input changed a decision');
       } finally { wasm.__wbindgen_free(ptr,ids.byteLength,4); }
     }
@@ -81,7 +82,7 @@ export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
       input.set(ids);
       const restored = own(artifact.restoreGenerator(rebuilt,maxCut.payload,maxCut.id,input));
       buffer.resize(0);
-      need(JSON.stringify(step(restored)) === firstMax, 'resizable input changed a decision');
+      need(stepWire(restored) === firstMax, 'resizable input changed a decision');
     }
     reject(() => artifact.generator(view,ids,windowConfig(0x100000000)));
     const cursor = own(artifact.generator(view,ids,spec.config_json));
