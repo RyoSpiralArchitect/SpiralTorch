@@ -195,6 +195,161 @@ fn paired_loss_matches_direct_rows_and_all_gradients_in_both_pairings() {
 }
 
 #[test]
+fn supervised_pair_margins_use_true_ids_and_the_stored_weight_vjp() {
+    use crate::causal_lm::CausalLmSuffixPairReduction::{
+        FixedLeft, FixedRight, Mean, Worst, WorstExcess,
+    };
+    let m = model();
+    let p = prefix(&m);
+    let wires = [
+        [2, 2, 5, 4, 6, 1, 6],
+        [2, 5, 2, 4, 6, 1, 6],
+        [2, 2, 5, 1, 6, 4, 6],
+        [2, 5, 2, 1, 6, 4, 6],
+    ];
+    let views = wires.map(|x| p.bind_suffix(&x, route()).unwrap());
+    let make = |i: usize, t| {
+        p.prepare_suffix_key_swap_pair(&wires[i], route(), [1, 2], [0, 2], t)
+            .unwrap()
+    };
+    // The second pair lists the two value slots in reverse, but has the SAME
+    // physical left target. Never infer a label from slot order or permutation.
+    let pairs = [make(0, [4, 1]), make(2, [4, 1])];
+    let a = residual(&views[0])
+        .with_suffix_readout(Position, Scope)
+        .unwrap()
+        .with_suffix_modulation(Cue)
+        .unwrap()
+        .with_suffix_key_value_readout([1, 2], [0, 2], Aligned)
+        .unwrap();
+    let w = [0.25, -0.5, 0.125, 0.375, -0.25, 0.125, 0.5, 0.25];
+    let at = |x: [f32; 8]| {
+        mod_weights(
+            &weighted(&a, x[..4].try_into().unwrap()).unwrap(),
+            x[4..].try_into().unwrap(),
+        )
+        .unwrap()
+    };
+    let root = at(w);
+    let gold = [4, 1, 4, 1];
+    let ce_rows: Vec<_> = views.iter().zip(gold).map(|(v, t)| case(v, t)).collect();
+    let ce = root
+        .propose_suffix_readout_step(&ce_rows.iter().collect::<Vec<_>>(), 0.125)
+        .unwrap();
+    for mode in [Worst, WorstExcess] {
+        let zero = root
+            .propose_suffix_pair_margin_step(&pairs.each_ref(), 0.125, 0., mode, None)
+            .unwrap();
+        assert_eq!(ce.report.trial_id, zero.report.trial_id);
+        assert_eq!(ce.report.deployed_id, zero.report.deployed_id);
+    }
+    let invalid = make(2, [1, 4]);
+    assert!(root
+        .propose_suffix_pair_margin_step(&[&pairs[0], &invalid], 0.125, 1., Worst, Some(&[1, 0]))
+        .is_err());
+    assert!(root
+        .suffix_pairing_preflight(&[&pairs[0], &invalid], Some(&[1, 0]))
+        .is_err());
+    assert!(root
+        .suffix_pairing_preflight(&[&pairs[0], &pairs[0]], None)
+        .is_err());
+    assert!(root.suffix_pairing_preflight(&[], None).is_err());
+    let split = root
+        .suffix_pairing_preflight(&[&pairs[0], &invalid], None)
+        .unwrap();
+    assert_eq!(split.legal_blocks.len(), 2);
+    assert_eq!(split.maximum.changed_rows, 0);
+    let parent = root.artifact_id().to_string();
+    for order in [[0, 1], [1, 0]] {
+        let screen = root
+            .suffix_pairing_preflight(&pairs.each_ref(), Some(&order))
+            .unwrap();
+        assert_eq!(screen.parent_id, parent);
+        assert_eq!(screen.legal_blocks, [vec![0, 1]]);
+        assert_eq!(screen.tested.right_order, order);
+        assert!(screen.tested.changed_rows <= screen.maximum.changed_rows);
+        for mode in [Mean, Worst, WorstExcess, FixedLeft, FixedRight] {
+            let eval = |artifact: &NativeCausalLmBoundRoleArtifact| {
+                let gaps: Vec<_> = views
+                    .iter()
+                    .zip(gold)
+                    .map(|(v, id)| {
+                        let z = artifact.role_logits(v).unwrap();
+                        let foil = if id == 4 { 1 } else { 4 };
+                        f64::from(z[id]) - f64::from(z[foil])
+                    })
+                    .collect();
+                let mut margins = [[0.; 2]; 2];
+                let mut loss = 0.;
+                for (i, &j) in order.iter().enumerate() {
+                    let d = [gaps[2 * i], gaps[2 * j + 1]];
+                    margins[i] = d;
+                    let [x, y] = d.map(|m| (-m).exp().ln_1p());
+                    loss += match mode {
+                        Mean => (x + y) / 2.,
+                        Worst => x.max(y),
+                        WorstExcess => 0.5 * (x - y).abs(),
+                        FixedLeft => x,
+                        FixedRight => y,
+                    };
+                }
+                (margins, loss / 2.)
+            };
+            let u = root
+                .propose_suffix_pair_margin_step(&pairs.each_ref(), 0.125, 0.75, mode, Some(&order))
+                .unwrap();
+            assert_eq!(
+                u.report.schema,
+                if mode == WorstExcess {
+                    "spiraltorch.suffix_readout_step.v12"
+                } else if matches!(mode, FixedLeft | FixedRight) {
+                    "spiraltorch.suffix_readout_step.v11"
+                } else {
+                    "spiraltorch.suffix_readout_step.v10"
+                }
+            );
+            let h = u.report.pair_margin.unwrap();
+            let (direct, loss) = eval(&root);
+            for (i, &j) in order.iter().enumerate() {
+                assert_eq!(
+                    direct[i],
+                    [
+                        screen.physical_gold_margins[i][0],
+                        screen.physical_gold_margins[j][1]
+                    ]
+                );
+            }
+            assert_eq!(h.before.gold_margins, direct);
+            assert!((loss - h.before.mean_pair_loss).abs() < 1e-14);
+            assert!((h.before.objective - (u.report.before_nll + 0.75 * loss)).abs() < 1e-14);
+            assert_eq!(h.row_targets, [[4, 1], [4, 1]]);
+            for i in 0..8 {
+                let (mut hi, mut lo) = (w, w);
+                hi[i] += 0.005;
+                lo[i] -= 0.005;
+                let num = (eval(&at(hi)).1 - eval(&at(lo)).1) / f64::from(hi[i] - lo[i]);
+                assert!(
+                    (num - h.loss_gradient[i]).abs() < 8e-5,
+                    "{mode:?} {order:?} tap {i}: {num} vs {}",
+                    h.loss_gradient[i]
+                );
+            }
+            if let Some(child) = u.artifact {
+                let (gaps, loss) = eval(&child);
+                let s = h.trial.unwrap();
+                assert_eq!(gaps.as_slice(), s.gold_margins);
+                assert!((loss - s.mean_pair_loss).abs() < 1e-14);
+                assert!(
+                    s.objective < h.before.objective
+                        && u.report.trial_nll.unwrap() < u.report.before_nll
+                );
+            }
+        }
+    }
+    assert_eq!(parent, root.artifact_id());
+}
+
+#[test]
 fn ce_track_uses_an_independent_reference_and_replay_cannot_replace_a_cursor_on_mismatch() {
     use crate::causal_lm::CausalLmSuffixCeGate as Gate;
     use std::sync::Arc;
@@ -275,6 +430,84 @@ fn ce_track_uses_an_independent_reference_and_replay_cannot_replace_a_cursor_on_
     assert!(a
         .begin_suffix_ce_track(vec![pair], 0.5, 1., Gate::Mass, 65, None)
         .is_err());
+}
+
+#[test]
+fn ce_track_does_not_commit_a_real_teacher_if_the_student_refuses() {
+    use crate::causal_lm::CausalLmSuffixCeGate as Gate;
+    use std::sync::Arc;
+    // Only the declared values have nonzero output embeddings: their logits
+    // are +h and -h. Reducing a strong shared bias can improve CE while lowering
+    // 2*cosh(h)/(9+2*cosh(h)), the mass on the two values.
+    let mut weights = parameters();
+    let (_, wte) = weights.get_mut("wte.weight").unwrap();
+    let mut head = vec![0.; 11 * 4];
+    head[4 * 4] = 1.;
+    head[4] = -1.;
+    // Preserve the distinct input embeddings required by the cue router.
+    for id in [1, 4] {
+        wte[4 * id..4 * id + 4].copy_from_slice(&head[4 * id..4 * id + 4]);
+    }
+    weights.insert("lm_head.weight".into(), (vec![11, 4], head));
+    let (shape, wpe) = weights.get_mut("wpe.weight").unwrap();
+    shape[0] *= 2;
+    wpe.extend_from_within(..);
+    let mut cfg = config();
+    cfg["n_positions"] = 16.into();
+    cfg["tie_word_embeddings"] = false.into();
+    let model = NativeCausalLm::from_gpt2_json(
+        &serde_json::to_vec(&cfg).unwrap(),
+        &archive(&weights),
+        Default::default(),
+    )
+    .unwrap();
+    let m = attach(model, SITE);
+    let p = prefix(&m);
+    let left = [2, 2, 5, 4, 6, 1, 6];
+    let v = p.bind_suffix(&left, route()).unwrap();
+    let start = residual(&v)
+        .with_suffix_readout(Position, Scope)
+        .unwrap()
+        .with_suffix_modulation(Cue)
+        .unwrap()
+        .with_suffix_key_value_readout([1, 2], [0, 2], Aligned)
+        .unwrap();
+    let a = weighted(&start, [4., 0., 0., 0.]).unwrap();
+    let pair = Arc::new(
+        p.prepare_suffix_key_swap_pair(&left, route(), [1, 2], [0, 2], [4, 1])
+            .unwrap(),
+    );
+    let begin = || {
+        a.begin_suffix_ce_track(vec![Arc::clone(&pair)], 0.125, 0., Gate::Mass, 3, None)
+            .unwrap()
+    };
+    let mut track = begin();
+    let before = track.checkpoint_id().to_owned();
+    let step = track.advance().unwrap();
+    let trial = step.reference_proposal.trial_id.unwrap();
+    assert_ne!(trial, a.artifact_id());
+    assert!(step.reference_proposal.trial_nll.unwrap() < step.reference_proposal.before_nll);
+    let guard = step.student_proposal.unwrap().mass_guard.unwrap();
+    assert_eq!(guard.probes.len(), 1);
+    let t = &guard.probes[0];
+    assert_eq!(t.artifact_id, trial);
+    assert!(
+        t.mass.mean_set_nll > guard.before.mean_set_nll
+            && t.mass.mean_set_probability < guard.before.mean_set_probability
+    );
+    assert_eq!(step.status, "student_refused");
+    assert!(guard.selected.is_none() && !t.feasible);
+    assert!(track.finished() && track.attempts() == 1 && track.committed_steps() == 0);
+    assert_ne!(track.checkpoint_id(), before);
+    assert_eq!(track.reference().artifact_id(), a.artifact_id());
+    assert_eq!(track.student().artifact_id(), a.artifact_id());
+    let mut replay = begin();
+    replay
+        .replay_to_checkpoint(1, track.checkpoint_id())
+        .unwrap();
+    assert_eq!(replay.reference().artifact_id(), a.artifact_id());
+    assert_eq!(replay.student().artifact_id(), a.artifact_id());
+    assert!(replay.finished() && replay.advance().is_err());
 }
 
 #[test]

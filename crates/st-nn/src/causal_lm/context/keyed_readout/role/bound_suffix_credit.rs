@@ -29,14 +29,14 @@ pub(super) fn pullback(
     c: &NativeCausalLmPreparedBoundRoleContinuation,
     slot: StoredSuffixReadout,
     competition: Option<&mut CompetitionTotals>,
-    bias: Option<&mut pair_bias::BiasRows<'_>>,
+    pairs: Option<&mut pair_rows::PairRows<'_>>,
     mass: Option<&mut mass_guard::MassRows<'_>>,
 ) -> CausalLmResult<CausalLmSuffixViewCredit> {
     let (v, _, t) = c.point(1)?;
     let z = c.decision_logit_tensor(artifact, 1, None)?;
     let raw = raw_score(z.data(), t.token_id);
     let axes = slot.axes(v)?;
-    if let Some(lane) = bias {
+    if let Some(lane) = pairs {
         lane.observe(
             v,
             slot,

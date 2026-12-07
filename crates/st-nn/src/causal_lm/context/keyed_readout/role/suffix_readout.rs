@@ -8,6 +8,9 @@ use occurrence::contrasts;
 #[path = "suffix_key_value.rs"]
 mod key_value;
 pub use key_value::CausalLmSuffixKeyValueAssignment;
+#[path = "suffix_key_init.rs"]
+mod key_init;
+pub use key_init::CausalLmSuffixKeyValueInit;
 use key_value::KeyValueLayout;
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -150,6 +153,7 @@ impl StoredSuffixReadout {
         key_offsets: [usize; 2],
         value_slots: [usize; 2],
         assignment: CausalLmSuffixKeyValueAssignment,
+        init: CausalLmSuffixKeyValueInit,
     ) -> CausalLmResult<()> {
         let layout = KeyValueLayout {
             key_offsets,
@@ -157,8 +161,11 @@ impl StoredSuffixReadout {
             assignment,
         };
         layout.validate()?;
-        self.enable_occurrence(false)?;
-        self.occurrence_origin.as_mut().unwrap().key_value = Some(layout);
+        let mut next = *self;
+        init.select(&mut next)?;
+        next.enable_occurrence(false)?;
+        next.occurrence_origin.as_mut().unwrap().key_value = Some(layout);
+        *self = next;
         Ok(())
     }
     pub(super) fn witnesses_for(

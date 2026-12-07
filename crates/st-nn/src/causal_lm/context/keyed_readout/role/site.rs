@@ -26,9 +26,11 @@ pub use bound_artifact::{
     CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric,
     CausalLmSuffixMassProbe, CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport,
     CausalLmSuffixMassVisit, CausalLmSuffixModulationReport, CausalLmSuffixPairBiasReport,
-    CausalLmSuffixPairBiasScore, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport,
-    CausalLmSuffixReadoutUpdate, CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack,
-    NativeCausalLmSuffixKeySwapPair, NativeCausalLmSuffixPositionPair,
+    CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore,
+    CausalLmSuffixPairReduction, CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight,
+    CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
+    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    NativeCausalLmSuffixPositionPair,
 };
 pub use bound_role_carrier::CausalLmPrefixCueCarrier;
 pub use decision_landmarks::{
@@ -39,7 +41,9 @@ pub use source_plane::{CausalLmSourcePlanePolicy, CausalLmSourcePlaneScope};
 #[path = "suffix_modulation.rs"]
 mod suffix_modulation;
 pub use suffix_modulation::CausalLmSuffixSignal;
-pub use suffix_readout::{CausalLmSuffixKeyValueAssignment, CausalLmSuffixReadoutMode};
+pub use suffix_readout::{
+    CausalLmSuffixKeyValueAssignment, CausalLmSuffixKeyValueInit, CausalLmSuffixReadoutMode,
+};
 #[path = "bound_role_companion.rs"]
 mod bound_role_companion;
 #[path = "bound_role_content.rs"]

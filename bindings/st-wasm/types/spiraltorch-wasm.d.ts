@@ -294,7 +294,7 @@ declare module "spiraltorch-wasm" {
         withSourcePlaneScope(scope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail'): NativeCausalLmBoundRoleArtifact;
         withSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
         withSuffixOccurrenceOrderControl(): NativeCausalLmBoundRoleArtifact;
-        withSuffixKeyValueReadout(keyOffsets: Uint32Array, valueSlots: Uint32Array, assignment?: "aligned" | "bound_order_control"): NativeCausalLmBoundRoleArtifact;
+        withSuffixKeyValueReadout(keyOffsets: Uint32Array, valueSlots: Uint32Array, assignment?: "aligned" | "bound_order_control", initialization?: "keep" | "shared_only" | "signal_only" | "zero"): NativeCausalLmBoundRoleArtifact;
         withoutSuffixKeyValueReadout(): NativeCausalLmBoundRoleArtifact;
         withoutSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
         withSuffixModulation(signal: "cue" | "bound_order"): NativeCausalLmBoundRoleArtifact;
@@ -307,6 +307,8 @@ declare module "spiraltorch-wasm" {
         proposeSuffixPositionPairStep(cases: NativeCausalLmSuffixPositionPairs, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSuffixAddressStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, fit: "joint" | "address_only" | "complement_only" | "equal_energy"): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSuffixKeySwapStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
+        suffixPairingPreflightJson(pairs: NativeCausalLmSuffixKeySwapPairs, rightOrder?: Uint32Array | null): string;
+        proposeSuffixPairMarginStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, reduction: "mean" | "worst" | "worst_excess" | "fixed_left" | "fixed_right", rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSuffixMassGuardStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSuffixMassSearchStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, search: "fixed" | "bracket" | "grid", rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
         beginSuffixCeTrack(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, gate: "observe" | "mass" | "mass_and_ce", maxSteps: number, rightOrder?: Uint32Array | null): NativeCausalLmSuffixCeTrack;

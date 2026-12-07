@@ -1,5 +1,7 @@
 use super::*;
 use CausalLmSuffixKeyValueAssignment::{Aligned, BoundOrderControl};
+#[path = "keyed_readout_key_init_tests.rs"]
+mod key_init_tests;
 #[path = "keyed_readout_key_swap_tests.rs"]
 mod key_swap_tests;
 

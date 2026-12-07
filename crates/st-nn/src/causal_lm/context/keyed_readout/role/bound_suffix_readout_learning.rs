@@ -33,16 +33,27 @@ pub use mass_search::{
 };
 #[path = "bound_suffix_pair_bias.rs"]
 mod pair_bias;
+#[path = "bound_suffix_pair_margin.rs"]
+mod pair_margin;
+#[path = "bound_suffix_pair_preflight.rs"]
+mod pair_preflight;
+pub use pair_preflight::{CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight};
+#[path = "bound_suffix_pair_rows.rs"]
+mod pair_rows;
 pub use key_swap::NativeCausalLmSuffixKeySwapPair;
 pub use mass_guard::{
     CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric, CausalLmSuffixMassProbe,
 };
 pub use pair_bias::{CausalLmSuffixPairBiasReport, CausalLmSuffixPairBiasScore};
+pub use pair_margin::{
+    CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction,
+};
 
 enum SuffixObjective {
     Ce(Option<RivalCrossEntropy>),
     Positions(Vec<String>),
     Address(CausalLmSuffixAddressFit),
+    Margins(key_swap::PairSpec, pair_margin::MarginPlan),
     KeySwaps(
         key_swap::PairSpec,
         Option<CausalLmSuffixMassSearch>,
@@ -90,6 +101,8 @@ pub struct CausalLmSuffixReadoutReport {
     pub address_step: Option<CausalLmSuffixAddressStepReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pair_bias: Option<CausalLmSuffixPairBiasReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_margin: Option<CausalLmSuffixPairMarginReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mass_guard: Option<CausalLmSuffixMassGuardReport>,
 }
@@ -168,11 +181,27 @@ impl NativeCausalLmBoundRoleArtifact {
         value_slots: [usize; 2],
         assignment: CausalLmSuffixKeyValueAssignment,
     ) -> CausalLmResult<Self> {
+        self.with_suffix_key_value_readout_init(
+            key_offsets,
+            value_slots,
+            assignment,
+            CausalLmSuffixKeyValueInit::Keep,
+        )
+    }
+    /// Retain selected lexical tap channels *before* freezing the key/value origin.
+    /// This is a new artifact, not a rewrite of an existing addressed checkpoint.
+    pub fn with_suffix_key_value_readout_init(
+        &self,
+        key_offsets: [usize; 2],
+        value_slots: [usize; 2],
+        assignment: CausalLmSuffixKeyValueAssignment,
+        init: CausalLmSuffixKeyValueInit,
+    ) -> CausalLmResult<Self> {
         let mut p = self.payload.clone();
         p.suffix_readout
             .as_mut()
             .ok_or("missing suffix readout")?
-            .enable_key_value(key_offsets, value_slots, assignment)?;
+            .enable_key_value(key_offsets, value_slots, assignment, init)?;
         p.schema = p.schema().to_owned();
         Self::admit(p)
     }
@@ -317,11 +346,16 @@ impl NativeCausalLmBoundRoleArtifact {
         };
         let guarded = policy.is_some();
         let search = policy.filter(|p| *p != CausalLmSuffixMassSearch::Fixed);
-        let (recipe, pair_ids, address_fit, bias_spec, track) = match objective {
-            SuffixObjective::Ce(recipe) => (recipe, None, None, None, None),
-            SuffixObjective::Positions(ids) => (None, Some(ids), None, None, None),
-            SuffixObjective::Address(fit) => (None, None, Some(fit), None, None),
-            SuffixObjective::KeySwaps(spec, _, track) => (None, None, None, Some(spec), track),
+        let (recipe, pair_ids, address_fit, bias_spec, track, margin) = match objective {
+            SuffixObjective::Ce(recipe) => (recipe, None, None, None, None, None),
+            SuffixObjective::Positions(ids) => (None, Some(ids), None, None, None, None),
+            SuffixObjective::Address(fit) => (None, None, Some(fit), None, None, None),
+            SuffixObjective::KeySwaps(spec, _, track) => {
+                (None, None, None, Some(spec), track, None)
+            }
+            SuffixObjective::Margins(spec, plan) => {
+                (None, None, None, Some(spec), None, Some(plan))
+            }
         };
         if let Some(r) = recipe {
             r.validate(self.payload.runtime.vocabulary)?;
@@ -350,7 +384,7 @@ impl NativeCausalLmBoundRoleArtifact {
         let mut pressures = recipe.map(CompetitionTotals::new);
         let mut grads: [Sum; 4] = std::array::from_fn(|_| Sum::default());
         let mut mod_grads: [Sum; 4] = std::array::from_fn(|_| Sum::default());
-        let mut biased = bias_spec.as_ref().map(pair_bias::BiasRows::new);
+        let mut paired = bias_spec.as_ref().map(pair_rows::PairRows::new);
         let mut mass = bias_spec
             .as_ref()
             .filter(|_| guarded)
@@ -362,7 +396,7 @@ impl NativeCausalLmBoundRoleArtifact {
                 c,
                 slot,
                 pressures.as_mut(),
-                biased.as_mut(),
+                paired.as_mut(),
                 mass.as_mut(),
             )?;
             loss.add(view.nll);
@@ -401,25 +435,44 @@ impl NativeCausalLmBoundRoleArtifact {
             direction.clone_from(&h.direction);
         }
         let before_nll = loss.mean(n);
-        let pair_bias = biased
-            .map(|rows| -> CausalLmResult<_> {
-                let spec = bias_spec.as_ref().unwrap();
-                let (before, g) = rows.finish(before_nll)?;
-                let penalty_gradient = g[..direction.len()].to_vec();
-                for (d, &p) in direction.iter_mut().zip(&penalty_gradient) {
+        let mut pair_bias = None;
+        let mut pair_margin = None;
+        if let Some((rows, spec)) = paired.zip(bias_spec.as_ref()) {
+            let mut combine = |g: [f64; 8]| {
+                let auxiliary = g[..direction.len()].to_vec();
+                for (d, &p) in direction.iter_mut().zip(&auxiliary) {
                     *d -= spec.strength * p;
                 }
-                Ok(CausalLmSuffixPairBiasReport {
+                (auxiliary, direction.clone())
+            };
+            if let Some(plan) = &margin {
+                let (before, g) = rows.finish_margin(before_nll, plan)?;
+                let (loss_gradient, direction) = combine(g);
+                pair_margin = Some(CausalLmSuffixPairMarginReport {
+                    reduction: plan.reduction,
+                    strength: spec.strength,
+                    right_order: spec.order.clone(),
+                    value_ids: spec.values.clone(),
+                    row_targets: plan.targets.clone(),
+                    loss_gradient,
+                    direction,
+                    before,
+                    trial: None,
+                });
+            } else {
+                let (before, g) = rows.finish_bias(before_nll)?;
+                let (penalty_gradient, direction) = combine(g);
+                pair_bias = Some(CausalLmSuffixPairBiasReport {
                     strength: spec.strength,
                     right_order: spec.order.clone(),
                     value_ids: spec.values.clone(),
                     penalty_gradient,
-                    direction: direction.clone(),
+                    direction,
                     before,
                     trial: None,
-                })
-            })
-            .transpose()?;
+                });
+            }
+        }
         let slope = norm(direction.iter().copied());
         if !before_nll.is_finite() || !slope.is_finite() || direction.iter().any(|x| !x.is_finite())
         {
@@ -434,7 +487,22 @@ impl NativeCausalLmBoundRoleArtifact {
                     trial: None,
                 }),
             mass_guard: None,
-            schema: if track.is_some() {
+            schema: if pair_margin
+                .as_ref()
+                .is_some_and(|r| r.reduction == CausalLmSuffixPairReduction::WorstExcess)
+            {
+                "spiraltorch.suffix_readout_step.v12"
+            } else if pair_margin.as_ref().is_some_and(|r| {
+                matches!(
+                    r.reduction,
+                    CausalLmSuffixPairReduction::FixedLeft
+                        | CausalLmSuffixPairReduction::FixedRight
+                )
+            }) {
+                "spiraltorch.suffix_readout_step.v11"
+            } else if pair_margin.is_some() {
+                "spiraltorch.suffix_readout_step.v10"
+            } else if track.is_some() {
                 "spiraltorch.suffix_readout_step.v9"
             } else if search.is_some() {
                 "spiraltorch.suffix_readout_step.v8"
@@ -457,6 +525,7 @@ impl NativeCausalLmBoundRoleArtifact {
             parent_id: self.id.clone(),
             address_step,
             pair_bias,
+            pair_margin,
             position_pair_prompt_ids: pair_ids,
             preparation_ids: cases
                 .iter()
@@ -528,13 +597,13 @@ impl NativeCausalLmBoundRoleArtifact {
                 let trial = Self::admit(p)?;
                 let mut sum = Sum::default();
                 let mut trial_pressures = recipe.map(CompetitionTotals::new);
-                let mut trial_bias = bias_spec.as_ref().map(pair_bias::BiasRows::new);
+                let mut trial_pairs = bias_spec.as_ref().map(pair_rows::PairRows::new);
                 for c in cases {
                     let z = c.decision_logit_tensor(&trial, 1, None)?;
                     let target = c.point(1)?.2.token_id;
                     let nll = raw_score(z.data(), target).nll;
                     sum.add(nll);
-                    if let Some(lane) = &mut trial_bias {
+                    if let Some(lane) = &mut trial_pairs {
                         lane.candidate(z.data())?;
                     }
                     if let Some(lane) = &mut trial_pressures {
@@ -553,11 +622,22 @@ impl NativeCausalLmBoundRoleArtifact {
                         let values = (r.before.mean_objective_nll, score.mean_objective_nll);
                         r.trial = Some(score);
                         values
-                    } else if let Some((r, lane)) = report.pair_bias.as_mut().zip(trial_bias) {
-                        let (score, _) = lane.finish(loss)?;
-                        let values = (r.before.objective, score.objective);
-                        r.trial = Some(score);
-                        values
+                    } else if let Some(lane) = trial_pairs {
+                        if let Some((r, plan)) = report.pair_margin.as_mut().zip(margin.as_ref()) {
+                            let (score, _) = lane.finish_margin(loss, plan)?;
+                            let values = (r.before.objective, score.objective);
+                            r.trial = Some(score);
+                            values
+                        } else {
+                            let r = report
+                                .pair_bias
+                                .as_mut()
+                                .ok_or("missing paired training report")?;
+                            let (score, _) = lane.finish_bias(loss)?;
+                            let values = (r.before.objective, score.objective);
+                            r.trial = Some(score);
+                            values
+                        }
                     } else {
                         (before_nll, loss)
                     };

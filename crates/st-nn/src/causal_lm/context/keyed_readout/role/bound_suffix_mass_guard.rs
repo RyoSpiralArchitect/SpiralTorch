@@ -239,7 +239,7 @@ impl NativeCausalLmBoundRoleArtifact {
             }
             let trial = self.frontier_trial(slot, &w)?;
             let mut rows = MassRows::new(spec);
-            let mut bias_rows = pair_bias::BiasRows::new(spec);
+            let mut bias_rows = pair_rows::PairRows::new(spec);
             let mut total = Sum::default();
             for c in cases {
                 let z = c.decision_logit_tensor(&trial, 1, None)?;
@@ -249,7 +249,7 @@ impl NativeCausalLmBoundRoleArtifact {
                 rows.observe(&z, target, None)?;
             }
             let loss = total.mean(cases.len() as u64);
-            let (pair, _) = bias_rows.finish(loss)?;
+            let (pair, _) = bias_rows.finish_bias(loss)?;
             let (mass, _) = rows.finish(point.len())?;
             let mut t = CausalLmSuffixMassProbe {
                 kind,

@@ -1108,14 +1108,19 @@ fn swap_inputs(
     let s = strength
         .as_f64()
         .ok_or_else(|| js_error("expected numeric bias strength"))?;
+    Ok((d, s, swap_order(pairs, right_order)?))
+}
+fn swap_order(
+    pairs: &NativeCausalLmSuffixKeySwapPairs,
+    right_order: Option<Uint32Array>,
+) -> Result<Option<Vec<usize>>, JsValue> {
     let n = pairs.0.len();
-    let order = right_order
+    right_order
         .map(|v| {
             id_count_between(&v, n, n)?;
-            Ok::<_, JsValue>(snapshot_ids(id_snapshot(&v, n)?))
+            Ok(snapshot_ids(id_snapshot(&v, n)?))
         })
-        .transpose()?;
-    Ok((d, s, order))
+        .transpose()
 }
 #[wasm_bindgen]
 pub struct NativeCausalLmSuffixCeTrack(st_nn::causal_lm::NativeCausalLmSuffixCeTrack);
@@ -1161,6 +1166,15 @@ impl NativeCausalLmSuffixCeTrack {
     }
 }
 impl NativeCausalLmBoundRoleArtifact {
+    /// Rust-side compatibility for callers of the original WASM wrapper.
+    pub fn with_suffix_key_value_readout(
+        &self,
+        keys: &Uint32Array,
+        values: &Uint32Array,
+        assignment: Option<JsString>,
+    ) -> Result<Self, JsValue> {
+        self.with_suffix_key_value_readout_init(keys, values, assignment, None)
+    }
     fn key_swap_dispatch(
         &self,
         guarded: Option<CausalLmSuffixMassSearch>,
@@ -1298,11 +1312,12 @@ impl NativeCausalLmBoundRoleArtifact {
             .map_err(js_error)
     }
     #[wasm_bindgen(js_name=withSuffixKeyValueReadout)]
-    pub fn with_suffix_key_value_readout(
+    pub fn with_suffix_key_value_readout_init(
         &self,
         keys: &Uint32Array,
         values: &Uint32Array,
         assignment: Option<JsString>,
+        initialization: Option<JsString>,
     ) -> Result<Self, JsValue> {
         id_count_between(keys, 2, 2)?;
         id_count_between(values, 2, 2)?;
@@ -1315,8 +1330,21 @@ impl NativeCausalLmBoundRoleArtifact {
             assignment.as_deref().unwrap_or("aligned"),
         )
         .map_err(js_error)?;
+        let init = initialization
+            .as_ref()
+            .map(|s| bounded_json_string_from_js(s, 32, "key/value initialization"))
+            .transpose()?;
+        let init = st_nn::causal_lm::CausalLmSuffixKeyValueInit::from_name(
+            init.as_deref().unwrap_or("keep"),
+        )
+        .map_err(js_error)?;
         self.0
-            .with_suffix_key_value_readout([words[0], words[1]], [words[2], words[3]], mode)
+            .with_suffix_key_value_readout_init(
+                [words[0], words[1]],
+                [words[2], words[3]],
+                mode,
+                init,
+            )
             .map(Self)
             .map_err(js_error)
     }
@@ -1380,6 +1408,41 @@ impl NativeCausalLmBoundRoleArtifact {
         let u = self
             .0
             .propose_suffix_position_pair_step(&rows, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=suffixPairingPreflightJson)]
+    pub fn suffix_pairing_preflight_json(
+        &self,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        right_order: Option<Uint32Array>,
+    ) -> Result<String, JsValue> {
+        let order = swap_order(pairs, right_order)?;
+        let rows = pairs.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let report = self
+            .0
+            .suffix_pairing_preflight(&rows, order.as_deref())
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
+    /// Training only: "worst_excess" replaces mean conditional NLL with worst
+    /// at unit strength, retaining the full-CE acceptance check.
+    #[wasm_bindgen(js_name=proposeSuffixPairMarginStep)]
+    pub fn propose_suffix_pair_margin_step(
+        &self,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        max_distance: &JsValue,
+        strength: &JsValue,
+        reduction: &str,
+        right_order: Option<Uint32Array>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let mode = st_nn::causal_lm::CausalLmSuffixPairReduction::from_name(reduction)
+            .map_err(js_error)?;
+        let (d, s, order) = swap_inputs(pairs, max_distance, strength, right_order)?;
+        let rows = pairs.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_suffix_pair_margin_step(&rows, d, s, mode, order.as_deref())
             .map_err(js_error)?;
         NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }

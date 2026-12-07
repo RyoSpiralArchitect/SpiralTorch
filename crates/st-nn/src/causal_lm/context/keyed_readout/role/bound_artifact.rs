@@ -50,9 +50,11 @@ pub use suffix_learning::{
     CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric,
     CausalLmSuffixMassProbe, CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport,
     CausalLmSuffixMassVisit, CausalLmSuffixModulationReport, CausalLmSuffixPairBiasReport,
-    CausalLmSuffixPairBiasScore, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport,
-    CausalLmSuffixReadoutUpdate, CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack,
-    NativeCausalLmSuffixKeySwapPair, NativeCausalLmSuffixPositionPair,
+    CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore,
+    CausalLmSuffixPairReduction, CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight,
+    CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
+    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    NativeCausalLmSuffixPositionPair,
 };
 #[path = "bound_crossed_first.rs"]
 mod crossed_first;

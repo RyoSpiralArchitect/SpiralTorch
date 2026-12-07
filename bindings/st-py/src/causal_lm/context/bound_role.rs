@@ -1088,12 +1088,8 @@ impl PyPreparedReleaseBank {
     }
 }
 
-type SwapInputs = (
-    f64,
-    f64,
-    Option<Vec<usize>>,
-    Vec<std::sync::Arc<st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair>>,
-);
+type SwapHandles = Vec<std::sync::Arc<st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair>>;
+type SwapInputs = (f64, f64, Option<Vec<usize>>, SwapHandles);
 fn key_swap_inputs(
     pairs: &Bound<'_, PyAny>,
     max_distance: &Bound<'_, PyAny>,
@@ -1103,6 +1099,13 @@ fn key_swap_inputs(
     reject_bool(max_distance)?;
     reject_bool(strength)?;
     let (d, s) = (max_distance.extract()?, strength.extract()?);
+    let (order, hs) = swap_bank(pairs, right_order)?;
+    Ok((d, s, order, hs))
+}
+fn swap_bank(
+    pairs: &Bound<'_, PyAny>,
+    right_order: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Option<Vec<usize>>, SwapHandles)> {
     let n = pairs.len()?;
     if !(1..=st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair::MAX_PAIRS).contains(&n) {
         return Err(error("invalid key swap pair count"));
@@ -1121,7 +1124,7 @@ fn key_swap_inputs(
             Ok(std::sync::Arc::clone(&p.get().0))
         })
         .collect::<PyResult<Vec<_>>>()?;
-    Ok((d, s, order, hs))
+    Ok((order, hs))
 }
 #[pyclass(name = "NativeCausalLmSuffixCeTrack", module = "spiraltorch")]
 struct PySuffixCeTrack(st_nn::causal_lm::NativeCausalLmSuffixCeTrack);
@@ -1643,21 +1646,27 @@ impl PyBoundRoleArtifact {
             .map(Self)
             .map_err(error)
     }
-    #[pyo3(signature=(key_offsets,value_slots,*,assignment="aligned"))]
+    #[pyo3(signature=(key_offsets,value_slots,*,assignment="aligned",initialization="keep"))]
     fn with_suffix_key_value_readout(
         &self,
         py: Python<'_>,
         key_offsets: &Bound<'_, PyAny>,
         value_slots: &Bound<'_, PyAny>,
         assignment: &str,
+        initialization: &str,
     ) -> PyResult<Self> {
         let keys = index_pair(key_offsets)?;
         let values = index_pair(value_slots)?;
         let mode = st_nn::causal_lm::CausalLmSuffixKeyValueAssignment::from_name(assignment)
             .map_err(error)?;
-        py.detach(|| self.0.with_suffix_key_value_readout(keys, values, mode))
-            .map(Self)
-            .map_err(error)
+        let init = st_nn::causal_lm::CausalLmSuffixKeyValueInit::from_name(initialization)
+            .map_err(error)?;
+        py.detach(|| {
+            self.0
+                .with_suffix_key_value_readout_init(keys, values, mode, init)
+        })
+        .map(Self)
+        .map_err(error)
     }
     fn without_suffix_key_value_readout(&self, py: Python<'_>) -> PyResult<Self> {
         py.detach(|| self.0.without_suffix_key_value_readout())
@@ -1704,6 +1713,48 @@ impl PyBoundRoleArtifact {
     #[getter]
     fn suffix_readout_weights(&self) -> Option<Vec<f32>> {
         self.0.suffix_readout_weights().map(Vec::from)
+    }
+    /// Diagnose physical-row selection at this parent without proposing a step.
+    #[pyo3(signature=(pairs, *, right_order=None))]
+    fn suffix_pairing_preflight(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (order, hs) = swap_bank(pairs, right_order)?;
+        let rows = hs.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>();
+        let report = py
+            .detach(|| self.0.suffix_pairing_preflight(&rows, order.as_deref()))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+    /// Propose a training-only update. With reduction="worst_excess" and strength=1,
+    /// optimize two-value set NLL plus the worst header's conditional NLL.
+    #[pyo3(signature=(pairs, *, max_distance, strength, reduction, right_order=None))]
+    fn propose_suffix_pair_margin_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        reduction: &str,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let mode =
+            st_nn::causal_lm::CausalLmSuffixPairReduction::from_name(reduction).map_err(error)?;
+        let (d, s, order, hs) = key_swap_inputs(pairs, max_distance, strength, right_order)?;
+        let rows = hs.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_suffix_pair_margin_step(&rows, d, s, mode, order.as_deref())
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
     }
     #[pyo3(signature=(pairs, *, max_distance, strength, right_order=None))]
     fn propose_suffix_key_swap_step(
