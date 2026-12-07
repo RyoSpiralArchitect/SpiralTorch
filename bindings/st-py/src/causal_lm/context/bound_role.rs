@@ -702,7 +702,7 @@ impl PyBoundRoleRecovery {
 /// Pair-local routes may use a different marker selector in each compatible pair.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature=(pairs, shared, role, gain, *, site, max_gradient_values=None, route_policy=pyo3::intern!(py, "bank_wide")), text_signature="(pairs, shared, role, gain, *, site, max_gradient_values=None, route_policy='bank_wide')")]
+#[pyo3(signature=(pairs, shared, role, gain, *, site, max_gradient_values=None, route_policy="bank_wide".to_owned()), text_signature="(pairs, shared, role, gain, *, site, max_gradient_values=None, route_policy='bank_wide')")]
 fn prepare_paired_bound_role_origin(
     py: Python<'_>,
     pairs: &Bound<'_, PyAny>,
@@ -711,10 +711,9 @@ fn prepare_paired_bound_role_origin(
     gain: &Bound<'_, PyAny>,
     site: &Bound<'_, PyString>,
     max_gradient_values: Option<&Bound<'_, PyAny>>,
-    route_policy: &Bound<'_, PyString>,
+    #[pyo3(from_py_with = super::extract_role_label)] route_policy: String,
 ) -> PyResult<PyBoundRoleOrigin> {
-    let policy =
-        CausalLmBoundRoleRoutePolicy::from_name(&role_label(route_policy)?).map_err(error)?;
+    let policy = CausalLmBoundRoleRoutePolicy::from_name(&route_policy).map_err(error)?;
     let cap = limit(
         max_gradient_values,
         NativeCausalLmBoundRoleOrigin::DEFAULT_MAX_GRADIENT_VALUES,

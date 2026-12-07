@@ -63,7 +63,7 @@ impl BankInputs {
 /// Propose a role update on one pair and guard both margins on every pair in the bank.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature=(pairs, primary_index, shared, role, gain, *, site, max_distance, direction=pyo3::intern!(py, "common")), text_signature="(pairs, primary_index, shared, role, gain, *, site, max_distance, direction='common')")]
+#[pyo3(signature=(pairs, primary_index, shared, role, gain, *, site, max_distance, direction="common".to_owned()), text_signature="(pairs, primary_index, shared, role, gain, *, site, max_distance, direction='common')")]
 pub(super) fn propose_paired_role_bank_step(
     py: Python<'_>,
     pairs: &Bound<'_, PyAny>,
@@ -73,14 +73,13 @@ pub(super) fn propose_paired_role_bank_step(
     gain: &Bound<'_, PyAny>,
     site: &Bound<'_, PyString>,
     max_distance: &Bound<'_, PyAny>,
-    direction: &Bound<'_, PyString>,
+    #[pyo3(from_py_with = super::extract_role_label)] direction: String,
 ) -> PyResult<Py<PyAny>> {
     let primary_index = dimension(primary_index)?;
     let max_distance = step_radius(max_distance)?;
     let options = CausalLmPairedRoleStepOptions {
         site: CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?,
-        direction: CausalLmPairedRoleDirection::from_name(&role_label(direction)?)
-            .map_err(error)?,
+        direction: CausalLmPairedRoleDirection::from_name(&direction).map_err(error)?,
         gain: gain_value(gain)?,
         max_distance,
     };

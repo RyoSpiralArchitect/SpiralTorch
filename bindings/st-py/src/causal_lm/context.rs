@@ -13,6 +13,10 @@ fn role_label(value: &Bound<'_, pyo3::types::PyString>) -> PyResult<String> {
         .to_owned())
 }
 
+fn extract_role_label(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    role_label(value.cast::<pyo3::types::PyString>()?)
+}
+
 fn step_radius(radius: &Bound<'_, PyAny>) -> PyResult<f64> {
     reject_bool(radius)?;
     let max_distance = radius.extract()?;
