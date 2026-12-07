@@ -15,8 +15,21 @@ use st_core::inference::token_decoding::{
 use std::path::Path;
 
 const SCHEMA: &str = "spiraltorch.native_causal_lm_generation.v1";
-const RNG: &str = "rand_chacha_0_3_chacha20_seed_u64_top53.v1";
-const MAX_NEW_TOKENS: usize = 1024;
+pub(super) const RNG: &str = "rand_chacha_0_3_chacha20_seed_u64_top53.v1";
+pub(super) const MAX_NEW_TOKENS: usize = 1024;
+pub(super) const MAX_EOS_IDS: usize = 256;
+
+pub(super) fn validate_eos_ids(ids: &[usize], vocabulary: usize) -> CausalLmResult<()> {
+    if ids.len() > MAX_EOS_IDS
+        || ids
+            .iter()
+            .enumerate()
+            .any(|(i, id)| *id >= vocabulary || ids[..i].contains(id))
+    {
+        return Err("EOS IDs must be unique, in vocabulary, and at most 256".into());
+    }
+    Ok(())
+}
 
 /// A staged generation interval. Dropping it leaves the cursor and filesystem unchanged.
 pub struct CausalLmPreparedGenerationInterval<'a>(
@@ -101,14 +114,7 @@ impl CausalLmGenerationConfig {
             }
         }
         self.decoding.validate(model.config.vocabulary, total - 1)?;
-        if self.eos_token_ids.len() > 256
-            || self.eos_token_ids.iter().enumerate().any(|(i, id)| {
-                *id >= model.config.vocabulary || self.eos_token_ids[..i].contains(id)
-            })
-        {
-            return Err("EOS IDs must be unique, in vocabulary, and at most 256".into());
-        }
-        Ok(())
+        validate_eos_ids(&self.eos_token_ids, model.config.vocabulary)
     }
 }
 
@@ -331,18 +337,14 @@ impl NativeCausalLmGenerator {
     }
 
     fn reported_decision(&self, logits: &[f32]) -> CausalLmResult<TokenDecision> {
-        let candidates = prepare_token_candidates_f32(logits, &self.tokens, &self.config.decoding)?;
-        Ok(match self.config.decoding.selection {
-            TokenSelection::Greedy => candidates.greedy(),
-            TokenSelection::Sample => {
-                // One u64 (two ChaCha words) per accepted sampled token. Reconstructing
-                // this position makes errors atomic and avoids serializing opaque RNG state.
-                let mut rng = ChaCha20Rng::seed_from_u64(self.config.seed);
-                rng.set_word_pos(self.generated_ids().len() as u128 * 2);
-                let uniform = (rng.next_u64() >> 11) as f64 / 9_007_199_254_740_992.0;
-                candidates.sample(uniform)?
-            }
-        })
+        Ok(token_decision_f32(
+            logits,
+            &self.tokens,
+            &self.config.decoding,
+            self.config.seed,
+            self.generated_ids().len(),
+        )?
+        .0)
     }
 
     pub fn to_json(&self) -> CausalLmResult<String> {
@@ -495,5 +497,25 @@ impl NativeCausalLmGenerator {
             tokens: saved.tokens,
             cache: None,
         })
+    }
+}
+
+pub(super) fn token_decision_f32(
+    logits: &[f32],
+    history: &[usize],
+    config: &TokenDecodingConfig,
+    seed: u64,
+    decision_index: usize,
+) -> CausalLmResult<(TokenDecision, Option<f64>)> {
+    let candidates = prepare_token_candidates_f32(logits, history, config)?;
+    match config.selection {
+        TokenSelection::Greedy => Ok((candidates.greedy(), None)),
+        TokenSelection::Sample => {
+            // One u64 (two ChaCha words) per accepted sampled token.
+            let mut rng = ChaCha20Rng::seed_from_u64(seed);
+            rng.set_word_pos(decision_index as u128 * 2);
+            let uniform = (rng.next_u64() >> 11) as f64 / 9_007_199_254_740_992.0;
+            Ok((candidates.sample(uniform)?, Some(uniform)))
+        }
     }
 }

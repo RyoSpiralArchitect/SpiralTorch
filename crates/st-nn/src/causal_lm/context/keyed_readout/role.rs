@@ -7,8 +7,25 @@ mod site;
 pub use contrast::CausalLmNormalizedRoleContrast;
 pub use margin::CausalLmRoleMarginProposal;
 pub use site::{
-    CausalLmPairedRoleDirection, CausalLmPairedRoleStep, CausalLmPairedRoleStepOptions,
-    CausalLmPairedRoleStepStatus, CausalLmRoleMarginGradient, CausalLmRoleSite,
+    admit_paired_role_bank, prepare_paired_bound_role_origin,
+    prepare_paired_bound_role_origin_with_route_policy, propose_paired_bound_role_backtracked_step,
+    propose_paired_bound_role_common_step, propose_paired_bound_role_controlled_step,
+    propose_paired_bound_role_refined_step, propose_paired_role_bank_step,
+    propose_paired_role_common_step, CausalLmBoundRoleGenerationConfig,
+    CausalLmBoundRoleGenerationStep, CausalLmBoundRolePair, CausalLmBoundRoleRoutePolicy,
+    CausalLmPairedRoleBacktrackedStep, CausalLmPairedRoleBankCheck, CausalLmPairedRoleBankStatus,
+    CausalLmPairedRoleBankStep, CausalLmPairedRoleCommonStatus, CausalLmPairedRoleCommonStep,
+    CausalLmPairedRoleControlledStep, CausalLmPairedRoleDirection, CausalLmPairedRoleRefinedStep,
+    CausalLmPairedRoleStep, CausalLmPairedRoleStepOptions, CausalLmPairedRoleStepStatus,
+    CausalLmPreparedBoundRoleGenerationInterval, CausalLmPreparedBoundRoleRestore,
+    CausalLmRoleBacktrackOptions, CausalLmRoleBankPair, CausalLmRoleBinding,
+    CausalLmRoleDirectionFallback, CausalLmRoleFirstSearch, CausalLmRoleHullRefinement,
+    CausalLmRoleMarginGradient, CausalLmRoleRadiusObjective, CausalLmRoleRadiusSelection,
+    CausalLmRoleRadiusTrial, CausalLmRoleRefinementStatus, CausalLmRoleSite,
+    NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleGenerator,
+    NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
+    NativeCausalLmBoundRoleRecovery, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
+    MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 
 #[derive(Debug, Serialize)]

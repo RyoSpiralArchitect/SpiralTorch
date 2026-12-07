@@ -71,12 +71,29 @@ pub use common_geometry::{
 };
 pub use competition_pair::{CausalLmGeometryCompetitionPair, CausalLmGeometryCompetitionStep};
 pub use context::{
+    admit_paired_role_bank, prepare_paired_bound_role_origin,
+    prepare_paired_bound_role_origin_with_route_policy, propose_paired_bound_role_backtracked_step,
+    propose_paired_bound_role_common_step, propose_paired_bound_role_controlled_step,
+    propose_paired_bound_role_refined_step, propose_paired_role_bank_step,
+    propose_paired_role_common_step, CausalLmBoundRoleGenerationConfig,
+    CausalLmBoundRoleGenerationStep, CausalLmBoundRolePair, CausalLmBoundRoleRoutePolicy,
     CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan, CausalLmCueAxisCandidate,
     CausalLmCueAxisFit, CausalLmCueAxisOptions, CausalLmCueResponse, CausalLmCueTokenGradient,
-    CausalLmNormalizedRoleContrast, CausalLmPairedRoleDirection, CausalLmPairedRoleStep,
-    CausalLmPairedRoleStepOptions, CausalLmPairedRoleStepStatus, CausalLmPreparedCueRoute,
-    CausalLmRoleCueGradient, CausalLmRoleMarginGradient, CausalLmRoleMarginProposal,
-    CausalLmRoleSite, CausalLmTokenCueRoute, NativeCausalLmContext, NativeCausalLmKeyedReadout,
+    CausalLmNormalizedRoleContrast, CausalLmPairedRoleBacktrackedStep, CausalLmPairedRoleBankCheck,
+    CausalLmPairedRoleBankStatus, CausalLmPairedRoleBankStep, CausalLmPairedRoleCommonStatus,
+    CausalLmPairedRoleCommonStep, CausalLmPairedRoleControlledStep, CausalLmPairedRoleDirection,
+    CausalLmPairedRoleRefinedStep, CausalLmPairedRoleStep, CausalLmPairedRoleStepOptions,
+    CausalLmPairedRoleStepStatus, CausalLmPreparedBoundRoleGenerationInterval,
+    CausalLmPreparedBoundRoleRestore, CausalLmPreparedCueRoute, CausalLmRoleBacktrackOptions,
+    CausalLmRoleBankPair, CausalLmRoleBinding, CausalLmRoleCueGradient,
+    CausalLmRoleDirectionFallback, CausalLmRoleFirstSearch, CausalLmRoleHullRefinement,
+    CausalLmRoleMarginGradient, CausalLmRoleMarginProposal, CausalLmRoleRadiusObjective,
+    CausalLmRoleRadiusSelection, CausalLmRoleRadiusTrial, CausalLmRoleRefinementStatus,
+    CausalLmRoleSite, CausalLmTokenCueRoute, NativeCausalLmBoundRoleArtifact,
+    NativeCausalLmBoundRoleGenerator, NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix,
+    NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleRecovery, NativeCausalLmContext,
+    NativeCausalLmKeyedReadout, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
+    MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{

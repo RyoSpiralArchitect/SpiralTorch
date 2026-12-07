@@ -1,15 +1,80 @@
 use super::*;
 
+#[path = "backtrack.rs"]
+mod backtrack;
+#[path = "bound_artifact.rs"]
+mod bound_artifact;
+#[path = "bound_generation.rs"]
+mod bound_generation;
+#[path = "bound_prefix.rs"]
+mod bound_prefix;
+#[path = "bound_role.rs"]
+mod bound_role;
+#[path = "common_bank.rs"]
+mod common_bank;
+#[path = "common_direction.rs"]
+mod common_direction;
+#[path = "direction_control.rs"]
+mod direction_control;
+#[path = "direction_refinement.rs"]
+mod direction_refinement;
+#[path = "paired_bank.rs"]
+mod paired_bank;
 #[path = "paired_step.rs"]
 mod paired_step;
+#[path = "prepared_origin.rs"]
+mod prepared_origin;
+#[path = "prepared_recovery.rs"]
+mod prepared_recovery;
+#[path = "prompt_history.rs"]
+mod prompt_history;
+#[path = "radius_selection.rs"]
+mod radius_selection;
+#[path = "route_bank.rs"]
+mod route_bank;
+pub use backtrack::{
+    CausalLmPairedRoleBacktrackedStep, CausalLmRoleBacktrackOptions, CausalLmRoleRadiusTrial,
+    MAX_ROLE_RADIUS_TRIALS,
+};
+pub use bound_artifact::NativeCausalLmBoundRoleArtifact;
+pub use bound_generation::{
+    CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
+    CausalLmPreparedBoundRoleGenerationInterval, CausalLmPreparedBoundRoleRestore,
+    NativeCausalLmBoundRoleGenerator,
+};
+pub use bound_prefix::NativeCausalLmBoundRolePrefix;
+pub use bound_role::{
+    propose_paired_bound_role_backtracked_step, propose_paired_bound_role_common_step,
+    propose_paired_bound_role_controlled_step, propose_paired_bound_role_refined_step,
+    CausalLmBoundRolePair, CausalLmPairedRoleControlledStep, CausalLmPairedRoleRefinedStep,
+    CausalLmRoleBinding, NativeCausalLmBoundRoleReadout, MAX_BOUND_ROLE_AXES,
+    MAX_BOUND_ROLE_VALUES,
+};
+pub use common_bank::{
+    propose_paired_role_common_step, CausalLmPairedRoleCommonStatus, CausalLmPairedRoleCommonStep,
+};
+pub use direction_control::{CausalLmRoleDirectionFallback, CausalLmRoleFirstSearch};
+pub use direction_refinement::{CausalLmRoleHullRefinement, CausalLmRoleRefinementStatus};
+pub use paired_bank::{
+    admit_paired_role_bank, propose_paired_role_bank_step, CausalLmPairedRoleBankCheck,
+    CausalLmPairedRoleBankStatus, CausalLmPairedRoleBankStep, CausalLmRoleBankPair,
+    MAX_PAIRED_ROLE_BANK_PAIRS,
+};
 pub use paired_step::{
     CausalLmPairedRoleDirection, CausalLmPairedRoleStep, CausalLmPairedRoleStepOptions,
     CausalLmPairedRoleStepStatus,
 };
+pub use prepared_origin::{
+    prepare_paired_bound_role_origin, prepare_paired_bound_role_origin_with_route_policy,
+    NativeCausalLmBoundRoleOrigin,
+};
+pub use prepared_recovery::NativeCausalLmBoundRoleRecovery;
+pub use radius_selection::{CausalLmRoleRadiusObjective, CausalLmRoleRadiusSelection};
+pub use route_bank::CausalLmBoundRoleRoutePolicy;
 
 /// Where the prefix-derived displacement `s * role` enters the frozen readout.
 /// Only the shared cue always goes through the keyed history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CausalLmRoleSite {
     History,
@@ -118,6 +183,37 @@ impl NativeCausalLmKeyedReadout {
             .to_vec())
     }
 
+    fn role_margin_logits(
+        &self,
+        shared: &[f32],
+        role: &[f32],
+        tokens: [usize; 2],
+        gain: f32,
+        site: CausalLmRoleSite,
+    ) -> CausalLmResult<[f64; 2]> {
+        let (_, z) = self.role_project_at(shared, role, gain, site)?;
+        Ok(tokens.map(|i| f64::from(z.data()[i])))
+    }
+
+    fn paired_margin_lane(
+        &self,
+        shared: &[f32],
+        role: &[f32],
+        tokens: [usize; 2],
+        gain: f32,
+        site: CausalLmRoleSite,
+    ) -> CausalLmResult<([f64; 2], Vec<f64>)> {
+        let (ctx, z) = self.role_project_at(shared, role, gain, site)?;
+        let logits = tokens.map(|i| f64::from(z.data()[i]));
+        drop(z);
+        let scale = f64::from(self.role_route()?.scale);
+        let grad = self.role_only_pullback(&ctx, tokens, gain, scale, site)?;
+        if !grad.iter().all(|g| g.is_finite()) {
+            return Err("nonfinite paired role gradient".into());
+        }
+        Ok((logits, grad))
+    }
+
     /// Differentiate a supervised contrast at the chosen forward operating point.
     /// Neither parameters nor the prepared prefix change; reuse the learned vectors in inference.
     pub fn role_cue_margin_gradient_at(
@@ -155,19 +251,21 @@ impl NativeCausalLmKeyedReadout {
         })
     }
 
-    fn matched_role_scales(&self, other: &Self) -> CausalLmResult<[f64; 2]> {
+    fn has_same_role_runtime(&self, other: &Self) -> bool {
         let (a, b) = (&self.model, &other.model);
+        self.slot == other.slot
+            && a.base_model_identity() == b.base_model_identity()
+            && a.lora_artifact_id() == b.lora_artifact_id()
+            && a.geometry_artifact_id() == b.geometry_artifact_id()
+            && a.readout_accumulator == b.readout_accumulator
+            && a.forward_storage == b.forward_storage
+            && bound_artifact::CachedRolePack::of(a, self.use_existing_pack)
+                == bound_artifact::CachedRolePack::of(b, other.use_existing_pack)
+    }
+
+    fn matched_role_scales(&self, other: &Self) -> CausalLmResult<[f64; 2]> {
         let (s, t) = (self.role_route()?, other.role_route()?);
-        if self.slot != other.slot
-            || s.selector != t.selector
-            || a.base_model_identity() != b.base_model_identity()
-            || a.lora_artifact_id() != b.lora_artifact_id()
-            || a.geometry_artifact_id() != b.geometry_artifact_id()
-            || a.readout_accumulator != b.readout_accumulator
-            || a.forward_storage != b.forward_storage
-            || (a.forward_storage != CausalLmForwardStorage::OriginalPacked
-                && self.use_existing_pack != other.use_existing_pack)
-        {
+        if s.selector != t.selector || !self.has_same_role_runtime(other) {
             return Err(
                 "paired role cues need the same model, site, route and readout arithmetic".into(),
             );

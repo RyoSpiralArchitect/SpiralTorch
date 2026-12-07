@@ -1,0 +1,503 @@
+//! Make the role displacement depend on two observed prefix positions.
+use super::super::margin::{norm, rounded_step};
+use super::backtrack::{backtrack_with_direction, backtracked_common_step};
+use super::common_bank::{guarded_common_step, CommonStepOptions};
+use super::common_direction::PreparedSearch;
+use super::direction_control::{control, ControlledDirection};
+use super::direction_refinement::MAX_CORRECTIONS;
+use super::paired_step::validate_role_step_radius;
+use super::prompt_history::BoundRolePromptHistory;
+use super::*;
+use crate::causal_lm::sum::Sum;
+use std::sync::Arc;
+
+pub const MAX_BOUND_ROLE_AXES: usize = 8;
+pub const MAX_BOUND_ROLE_VALUES: usize = 32_768;
+
+/// A fixed, label-free embedding feature: selected coordinates of
+/// `embedding[position[0]] - embedding[position[1]]`, in the stored unit ball.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalLmRoleBinding {
+    pub positions: [usize; 2],
+    pub axes: Vec<usize>,
+}
+
+impl CausalLmRoleBinding {
+    pub(super) fn admit(
+        &self,
+        steps: usize,
+        width: usize,
+        cache_values: usize,
+    ) -> CausalLmResult<usize> {
+        self.validate(steps, width)?;
+        cache_values
+            .checked_sub(self.axes.len())
+            .ok_or_else(|| "bound role features exceed the cache budget".into())
+    }
+
+    pub(super) fn validate(&self, steps: usize, width: usize) -> CausalLmResult<()> {
+        let [a, b] = self.positions;
+        if a == b || a >= steps || b >= steps {
+            return Err("bound role needs two distinct positions in the prompt".into());
+        }
+        if !(1..=MAX_BOUND_ROLE_AXES).contains(&self.axes.len())
+            || self
+                .axes
+                .iter()
+                .enumerate()
+                .any(|(i, &axis)| axis >= width || self.axes[..i].contains(&axis))
+        {
+            return Err("bound role needs at most eight distinct in-range embedding axes".into());
+        }
+        if width
+            .checked_mul(self.axes.len())
+            .is_none_or(|n| n > MAX_BOUND_ROLE_VALUES)
+        {
+            return Err("bound role exceeds its parameter budget".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn features(
+        &self,
+        model: &NativeCausalLm,
+        ids: &[usize],
+    ) -> CausalLmResult<Vec<f32>> {
+        let tokens = self.positions.map(|i| ids[i]);
+        if tokens.iter().any(|&id| id >= model.config.vocabulary) {
+            return Err("bound role observed token is outside the vocabulary".into());
+        }
+        let rows = model.token.gather_rows(&tokens)?;
+        let (a, b) = rows.data().split_at(model.config.width);
+        let delta: Vec<_> = self
+            .axes
+            .iter()
+            .map(|&i| f64::from(a[i]) - f64::from(b[i]))
+            .collect();
+        if delta.iter().any(|v| !v.is_finite()) {
+            return Err("nonfinite bound role feature".into());
+        }
+        let zero = [0.; MAX_BOUND_ROLE_AXES];
+        let length = norm(delta.iter().copied());
+        Ok(rounded_step(&zero[..delta.len()], &delta, length, 1., 1.))
+    }
+}
+
+/// A routed readout with an additional frozen content observation. The matrix
+/// is caller-owned and row-major: one hidden-width role row per feature axis.
+#[derive(Clone)]
+pub struct NativeCausalLmBoundRoleReadout {
+    inner: Arc<NativeCausalLmKeyedReadout>,
+    binding: CausalLmRoleBinding,
+    features: Vec<f32>,
+    history: BoundRolePromptHistory,
+}
+
+impl NativeCausalLm {
+    /// Admit all persistent values before reading caller-owned prompt IDs.
+    pub fn bound_role_readout_input_count(
+        &self,
+        path: &str,
+        steps: usize,
+        cache_values: usize,
+        route: CausalLmTokenCueRoute,
+        binding: &CausalLmRoleBinding,
+    ) -> CausalLmResult<usize> {
+        let cap = binding.admit(steps, self.config.width, cache_values)?;
+        self.token_routed_readout_input_count(path, steps, cap, route)
+    }
+
+    pub fn prepare_bound_role_readout(
+        &self,
+        path: &str,
+        ids: &[usize],
+        cache_values: usize,
+        route: CausalLmTokenCueRoute,
+        binding: CausalLmRoleBinding,
+    ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
+        let cap = binding.admit(ids.len(), self.config.width, cache_values)?;
+        self.token_routed_readout_input_count(path, ids.len(), cap, route)?;
+        let features = binding.features(self, ids)?;
+        let inner = self.prepare_token_routed_readout(path, ids, cap, route)?;
+        Ok(NativeCausalLmBoundRoleReadout::from_readout(
+            inner,
+            binding,
+            features,
+            BoundRolePromptHistory::new(ids),
+        ))
+    }
+}
+
+impl NativeCausalLmBoundRoleReadout {
+    pub(super) fn layout(&self) -> (&NativeCausalLmKeyedReadout, &CausalLmRoleBinding) {
+        (&self.inner, &self.binding)
+    }
+
+    pub(super) fn from_readout(
+        inner: NativeCausalLmKeyedReadout,
+        binding: CausalLmRoleBinding,
+        features: Vec<f32>,
+        history: BoundRolePromptHistory,
+    ) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            binding,
+            features,
+            history,
+        }
+    }
+
+    pub fn features(&self) -> &[f32] {
+        &self.features
+    }
+
+    pub(super) fn matches_history(&self, ids: &[usize]) -> bool {
+        ids.len() == self.inner.token_count() && self.history.matches(ids)
+    }
+
+    pub(super) fn preparation_digests(&self) -> ([u8; 32], [u8; 32]) {
+        self.history.preparation_digests()
+    }
+
+    pub fn width(&self) -> usize {
+        self.inner.width()
+    }
+
+    pub fn token_count(&self) -> usize {
+        self.inner.token_count()
+    }
+
+    pub fn role_values(&self) -> usize {
+        self.features.len() * self.width()
+    }
+
+    pub fn cache_values(&self) -> usize {
+        self.inner.cache_values() + self.features.len()
+    }
+
+    pub fn suffix_input_count(&self, added: usize) -> CausalLmResult<usize> {
+        self.inner.suffix_input_count(added)
+    }
+
+    /// The bound positions are absolute; appending never rebinds the prefix.
+    pub fn with_suffix(&self, ids: &[usize]) -> CausalLmResult<Self> {
+        Ok(Self::from_readout(
+            self.inner.with_suffix(ids)?,
+            self.binding.clone(),
+            self.features.clone(),
+            self.history.with_suffix(ids),
+        ))
+    }
+
+    pub(super) fn mix(&self, role: &[f32]) -> CausalLmResult<Vec<f32>> {
+        if role.len() != self.role_values() || role.iter().any(|v| !v.is_finite()) {
+            return Err("bound role needs a finite matrix of features by hidden width".into());
+        }
+        let width = self.width();
+        let rows = role.chunks_exact(width);
+        (0..width)
+            .map(|j| {
+                let mut value = Sum::default();
+                for (&f, row) in self.features.iter().zip(rows.clone()) {
+                    value.add(f64::from(f) * f64::from(row[j]));
+                }
+                let out = value.value() as f32;
+                if !out.is_finite() {
+                    return Err("bound role displacement exceeds finite f32".into());
+                }
+                Ok(out)
+            })
+            .collect()
+    }
+
+    /// Infer from observed content and learned rows; never takes supervision IDs.
+    pub fn role_logits(
+        &self,
+        shared: &[f32],
+        role: &[f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+    ) -> CausalLmResult<Vec<f32>> {
+        self.inner
+            .role_cue_logits_at(shared, &self.mix(role)?, gain, site)
+    }
+
+    fn lane(
+        &self,
+        shared: &[f32],
+        role: &[f32],
+        tokens: [usize; 2],
+        gain: f32,
+        site: CausalLmRoleSite,
+    ) -> CausalLmResult<([f64; 2], Vec<f64>)> {
+        let (logits, grad) =
+            self.inner
+                .paired_margin_lane(shared, &self.mix(role)?, tokens, gain, site)?;
+        let lifted = self
+            .features
+            .iter()
+            .flat_map(|&f| grad.iter().map(move |&g| g * f64::from(f)))
+            .collect();
+        Ok((logits, lifted))
+    }
+
+    fn margin(
+        &self,
+        shared: &[f32],
+        role: &[f32],
+        tokens: [usize; 2],
+        gain: f32,
+        site: CausalLmRoleSite,
+    ) -> CausalLmResult<[f64; 2]> {
+        self.inner
+            .role_margin_logits(shared, &self.mix(role)?, tokens, gain, site)
+    }
+}
+
+/// Label orientation is the same as for an ordinary bank pair. The tokens
+/// influence training margins only, never the input features or routing.
+#[derive(Clone, Copy)]
+pub struct CausalLmBoundRolePair<'a> {
+    pub first: &'a NativeCausalLmBoundRoleReadout,
+    pub second: &'a NativeCausalLmBoundRoleReadout,
+    pub tokens: [usize; 2],
+}
+
+impl CausalLmBoundRolePair<'_> {
+    pub(super) fn margin_logits(
+        self,
+        shared: &[f32],
+        role: &[f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+    ) -> CausalLmResult<[[f64; 2]; 2]> {
+        Ok([
+            self.first.margin(shared, role, self.tokens, gain, site)?,
+            self.second
+                .margin(shared, role, [self.tokens[1], self.tokens[0]], gain, site)?,
+        ])
+    }
+}
+
+pub(super) struct BoundLanes {
+    pub(super) gradients: Vec<Vec<f64>>,
+    pub(super) checks: Vec<CausalLmPairedRoleBankCheck>,
+}
+
+pub(super) fn bound_lanes(
+    pairs: &[CausalLmBoundRolePair<'_>],
+    shared: &[f32],
+    role: &[f32],
+    gain: f32,
+    site: CausalLmRoleSite,
+) -> CausalLmResult<BoundLanes> {
+    bound_lanes_with_route_policy(
+        pairs,
+        shared,
+        role,
+        gain,
+        site,
+        CausalLmBoundRoleRoutePolicy::BankWide,
+    )
+}
+
+pub(super) fn bound_lanes_with_route_policy(
+    pairs: &[CausalLmBoundRolePair<'_>],
+    shared: &[f32],
+    role: &[f32],
+    gain: f32,
+    site: CausalLmRoleSite,
+    route_policy: CausalLmBoundRoleRoutePolicy,
+) -> CausalLmResult<BoundLanes> {
+    admit_paired_role_bank(pairs.len(), 0)?;
+    let binding = &pairs[0].first.binding;
+    if pairs
+        .iter()
+        .any(|p| &p.first.binding != binding || &p.second.binding != binding)
+    {
+        return Err("paired bound roles require the same positions and ordered axes".into());
+    }
+    let layout: Vec<_> = pairs
+        .iter()
+        .map(|p| CausalLmRoleBankPair {
+            first: &p.first.inner,
+            second: &p.second.inner,
+            tokens: p.tokens,
+        })
+        .collect();
+    super::route_bank::validate_role_routes(&layout, 0, route_policy)?;
+    let mut gradients = Vec::with_capacity(2 * pairs.len());
+    let mut checks = Vec::with_capacity(pairs.len());
+    for (pair_index, p) in pairs.iter().enumerate() {
+        let reversed = [p.tokens[1], p.tokens[0]];
+        let (x, g) = p.first.lane(shared, role, p.tokens, gain, site)?;
+        let (y, h) = p.second.lane(shared, role, reversed, gain, site)?;
+        gradients.extend([g, h]);
+        checks.push(CausalLmPairedRoleBankCheck {
+            pair_index,
+            tokens: p.tokens,
+            before_logits: [x, y],
+            trial_logits: None,
+            margin_gains: None,
+        });
+    }
+    Ok(BoundLanes { gradients, checks })
+}
+
+/// Solve in the flattened matrix coordinates, then guard the real rounded
+/// role on every pair. The radius is a Frobenius bound on the parameter step.
+pub fn propose_paired_bound_role_common_step(
+    pairs: &[CausalLmBoundRolePair<'_>],
+    shared: &[f32],
+    role: &[f32],
+    gain: f32,
+    site: CausalLmRoleSite,
+    max_distance: f64,
+) -> CausalLmResult<CausalLmPairedRoleCommonStep> {
+    validate_role_step_radius(max_distance)?;
+    let BoundLanes { gradients, checks } = bound_lanes(pairs, shared, role, gain, site)?;
+    guarded_common_step(
+        role,
+        CommonStepOptions {
+            schema: "spiraltorch.paired_bound_role_common_step.v1",
+            gain,
+            site,
+            max_distance,
+        },
+        gradients,
+        checks,
+        |i, v| pairs[i].margin_logits(shared, v, gain, site),
+    )
+}
+
+/// Try a bounded sequence of halvings from the same origin and common ray.
+/// Keep the first stored matrix that improves a margin without harming any
+/// supplied lane. An evaluation error propagates without trying a new radius.
+pub fn propose_paired_bound_role_backtracked_step(
+    pairs: &[CausalLmBoundRolePair<'_>],
+    shared: &[f32],
+    role: &[f32],
+    gain: f32,
+    site: CausalLmRoleSite,
+    options: CausalLmRoleBacktrackOptions,
+) -> CausalLmResult<CausalLmPairedRoleBacktrackedStep> {
+    options.validate()?;
+    let BoundLanes { gradients, checks } = bound_lanes(pairs, shared, role, gain, site)?;
+    backtracked_common_step(
+        role,
+        CommonStepOptions {
+            schema: "spiraltorch.paired_bound_role_backtracked_step.v1",
+            gain,
+            site,
+            max_distance: options.max_distance,
+        },
+        options.max_trials,
+        gradients,
+        checks,
+        |i, v| pairs[i].margin_logits(shared, v, gain, site),
+    )
+}
+
+#[derive(Debug, Serialize)]
+pub struct CausalLmPairedRoleRefinedStep {
+    pub schema: &'static str,
+    pub first_search: CausalLmRoleFirstSearch,
+    pub refinement: Option<CausalLmRoleHullRefinement>,
+    pub step: CausalLmPairedRoleBacktrackedStep,
+}
+
+/// Opt-in refinement on a direction refusal. The actual stored role is still
+/// accepted only by the original all-lane measured-logit guard.
+pub fn propose_paired_bound_role_refined_step(
+    pairs: &[CausalLmBoundRolePair<'_>],
+    shared: &[f32],
+    role: &[f32],
+    gain: f32,
+    site: CausalLmRoleSite,
+    options: CausalLmRoleBacktrackOptions,
+    capture_vectors: bool,
+) -> CausalLmResult<CausalLmPairedRoleRefinedStep> {
+    let report = propose_paired_bound_role_controlled_step(
+        pairs,
+        shared,
+        role,
+        gain,
+        site,
+        options,
+        CausalLmRoleDirectionFallback::RefineFace {
+            max_corrections: MAX_CORRECTIONS,
+            capture_vectors,
+        },
+    )?;
+    Ok(CausalLmPairedRoleRefinedStep {
+        schema: "spiraltorch.paired_bound_role_refined_step.v1",
+        first_search: report.first_search,
+        refinement: report.refinement,
+        step: report.step,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct CausalLmPairedRoleControlledStep {
+    pub schema: &'static str,
+    pub fallback: CausalLmRoleDirectionFallback,
+    pub first_search: CausalLmRoleFirstSearch,
+    /// Additional original-search updates. The step includes both phases.
+    pub extension_steps: usize,
+    pub refinement: Option<CausalLmRoleHullRefinement>,
+    pub step: CausalLmPairedRoleBacktrackedStep,
+}
+
+/// Select a bounded direction fallback before the original rounded,
+/// all-lane guard. At a fixed origin both policies see one gradient bank
+/// and use the same radius ladder. Nothing is committed by a proposal.
+pub fn propose_paired_bound_role_controlled_step(
+    pairs: &[CausalLmBoundRolePair<'_>],
+    shared: &[f32],
+    role: &[f32],
+    gain: f32,
+    site: CausalLmRoleSite,
+    options: CausalLmRoleBacktrackOptions,
+    fallback: CausalLmRoleDirectionFallback,
+) -> CausalLmResult<CausalLmPairedRoleControlledStep> {
+    options.validate()?;
+    fallback.validate()?;
+    admit_paired_role_bank(pairs.len(), 0)?;
+    let width = pairs[0].first.role_values();
+    fallback.admit_capture(2 * pairs.len() * width, width)?;
+    let BoundLanes { gradients, checks } = bound_lanes(pairs, shared, role, gain, site)?;
+    guarded_controlled_step(
+        role,
+        CommonStepOptions {
+            schema: "spiraltorch.paired_bound_role_backtracked_step.v1",
+            gain,
+            site,
+            max_distance: options.max_distance,
+        },
+        options.max_trials,
+        &control(&PreparedSearch::new(gradients)?, fallback),
+        checks,
+        |i, v| pairs[i].margin_logits(shared, v, gain, site),
+    )
+}
+
+pub(super) fn guarded_controlled_step(
+    role: &[f32],
+    options: CommonStepOptions,
+    max_trials: usize,
+    direction: &ControlledDirection,
+    checks: Vec<CausalLmPairedRoleBankCheck>,
+    score: impl FnMut(usize, &[f32]) -> CausalLmResult<[[f64; 2]; 2]>,
+) -> CausalLmResult<CausalLmPairedRoleControlledStep> {
+    let step =
+        backtrack_with_direction(role, options, max_trials, &direction.outcome, checks, score)?;
+    Ok(CausalLmPairedRoleControlledStep {
+        schema: "spiraltorch.paired_bound_role_controlled_step.v1",
+        fallback: direction.fallback,
+        first_search: direction.first_search,
+        extension_steps: direction.extension_steps,
+        refinement: direction.refinement.clone(),
+        step,
+    })
+}
