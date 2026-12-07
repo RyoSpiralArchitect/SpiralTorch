@@ -16,16 +16,17 @@ pub use role::{
     CausalLmBoundRoleContinuationStep, CausalLmBoundRoleContinuationTarget,
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
     CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore, CausalLmBoundRoleMatchUpdate,
-    CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan,
-    CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate, CausalLmBoundRolePair,
-    CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
+    CausalLmBoundRoleNllAlternatives, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRolePair, CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
     CausalLmBoundRoleReleaseBankCaseReport, CausalLmBoundRoleReleaseBankObservation,
     CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleaseBankReport,
     CausalLmBoundRoleReleaseBankUpdate, CausalLmBoundRoleReleaseCalibrationReport,
     CausalLmBoundRoleReleaseCalibrationStatus, CausalLmBoundRoleReleaseObservation,
     CausalLmBoundRoleReleasePlan, CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
     CausalLmBoundRoleRoutePolicy, CausalLmCenteredDecisionPolicy, CausalLmCenteredPairReport,
-    CausalLmCenteredPairScore, CausalLmCenteredPairUpdate, CausalLmDecisionBasis,
+    CausalLmCenteredPairScore, CausalLmCenteredPairUpdate, CausalLmCrossedFirstReport,
+    CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate, CausalLmDecisionBasis,
     CausalLmDecisionLandmarkPlan, CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore,
     CausalLmDecisionLandmarkUpdate, CausalLmDecisionScope, CausalLmNormalizedRoleContrast,
     CausalLmPairedRoleBacktrackedStep, CausalLmPairedRoleBankCheck, CausalLmPairedRoleBankStatus,
@@ -45,6 +46,16 @@ pub use role::{
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
     NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
     MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+};
+pub use role::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
+};
+pub use role::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
 };
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};

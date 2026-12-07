@@ -30,6 +30,225 @@ fn gain(
     let id = format!("sha256:{:x}", Sha256::digest(s.as_bytes()));
     NativeCausalLmBoundRoleArtifact::from_json(s.as_bytes(), &id)
 }
+
+#[test]
+fn scored_generation_advances_once_and_returns_the_decoding_input() {
+    let ids = [2, 1, 7, 0, 3, 4];
+    let v = view(&ids);
+    let base = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&v],
+        &[0.125; 4],
+        &[0.0625; 16],
+        2.,
+        CausalLmRoleSite::Normalized,
+    )
+    .unwrap();
+    let a = gain(&base.with_source_plane().unwrap(), [0.25, -0.5]).unwrap();
+    let cfg = CausalLmBoundRoleGenerationConfig::from_json(
+        br#"{
+        "max_new_tokens":3,"seed":71,"decoding":{"selection":"sample","top_k":3,
+        "top_p":0.9,"distribution":{"kind":"softmax","temperature":0.7}},
+        "role_release":{"hold_steps":1,"fade_steps":2,"final_scale":0}}"#,
+    )
+    .unwrap();
+    let mut legacy = a.generator(&v, ids.to_vec(), cfg.clone()).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decoder::work_counts::take();
+        decoder::work_counts::take_suffixes();
+    }
+    let first_scores = a.role_logits(&v).unwrap();
+    let expected = (0..3)
+        .map(|_| legacy.step().unwrap().unwrap())
+        .collect::<Vec<_>>();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(decoder::work_counts::take(), [0, 0, 4]);
+        assert_eq!(decoder::work_counts::take_suffixes(), (2, 2));
+    }
+    let teacher = v
+        .prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+            targets: expected
+                .iter()
+                .map(|e| CausalLmBoundRoleContinuationTarget {
+                    token_id: e.token_id,
+                    foil_id: None,
+                })
+                .collect(),
+        })
+        .unwrap();
+    let expected_rows = (1..=3)
+        .map(|n| teacher.decision_logits(&a, n, cfg.role_release).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(expected_rows[0], first_scores);
+    assert_ne!(first_scores, base.role_logits(&v).unwrap());
+    let want_pin = legacy.checkpoint_with_id().unwrap();
+    let mut cursor = a.generator(&v, ids.to_vec(), cfg).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decoder::work_counts::take();
+        decoder::work_counts::take_suffixes();
+    }
+    let mut returned = Vec::new();
+    for (step, want) in expected.iter().zip(&expected_rows) {
+        let (seen, scores) = cursor.step_with_logits().unwrap().unwrap();
+        assert_eq!(&seen, step);
+        assert_eq!(scores.shape(), (1, want.len()));
+        assert_eq!(seen.logit, f64::from(scores.data()[seen.token_id]));
+        returned.push(scores);
+    }
+    assert!(cursor.step_with_logits().unwrap().is_none());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(decoder::work_counts::take(), [0, 0, 3]);
+        assert_eq!(decoder::work_counts::take_suffixes(), (2, 2));
+    }
+    assert_eq!(cursor.checkpoint_with_id().unwrap(), want_pin);
+    for (row, target) in returned.iter().zip(&expected_rows) {
+        assert!(row
+            .data()
+            .iter()
+            .zip(target)
+            .all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+    let first = a
+        .greedy_generator(&v, 2, &[])
+        .unwrap()
+        .step_token_id()
+        .unwrap()
+        .unwrap();
+    let mut eos = a.greedy_generator(&v, 2, &[first]).unwrap();
+    let (event, _) = eos.step_with_logits().unwrap().unwrap();
+    assert_eq!(event.finish_reason, Some("eos"));
+    let stopped = eos.checkpoint_with_id().unwrap();
+    assert!(eos.step_with_logits().unwrap().is_none());
+    assert_eq!(eos.checkpoint_with_id().unwrap(), stopped);
+}
+#[test]
+fn alternatives_share_only_the_origin_and_match_independent_training_steps() {
+    let objectives = CausalLmSourcePlaneObjective::ALL;
+    let v = view(&[2, 1, 7, 0, 3, 4]);
+    let case = sample(&v, 6);
+    let prior = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&v],
+        &[0.125; 4],
+        &[0.0625; 16],
+        2.,
+        CausalLmRoleSite::Normalized,
+    )
+    .unwrap();
+    let a = gain(&prior.with_source_plane().unwrap(), [0.25, -0.125]).unwrap();
+    let forms = [7, 6, 1, 3];
+    let off = Some(CausalLmBoundRoleRelease {
+        hold_steps: 0,
+        fade_steps: 1,
+        final_scale: 0.,
+    });
+    let faded = Some(CausalLmBoundRoleRelease {
+        hold_steps: 0,
+        fade_steps: 2,
+        final_scale: 0.25,
+    });
+    let muted = a
+        .with_source_plane_policy(CausalLmSourcePlanePolicy::Muted)
+        .unwrap();
+    for (plane, release, d) in [
+        (&a, None, 0.125),
+        (&a, faded, 0.125),
+        (&a, None, 0.),
+        (&a, off, 0.125),
+        (&muted, None, 0.125),
+    ] {
+        let saved = plane.to_json().unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        decoder::work_counts::take();
+        let all = case
+            .propose_source_plane_alternatives(plane, &forms, release, d)
+            .unwrap();
+        let trials = all.iter().filter(|u| u.report.trial.is_some()).count();
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(decoder::work_counts::take(), [0, 0, 1 + trials]);
+        for (o, u) in objectives.into_iter().zip(all) {
+            let one = case
+                .propose_source_plane_step(plane, &forms, o, release, d)
+                .unwrap();
+            assert_eq!(u.report.before.objective, o);
+            assert_eq!(
+                serde_json::to_vec(&u.report).unwrap(),
+                serde_json::to_vec(&one.report).unwrap()
+            );
+            assert_eq!(
+                u.artifact.as_ref().map(|a| a.artifact_id()),
+                one.artifact.as_ref().map(|a| a.artifact_id())
+            );
+            if let Some(candidate) = u.artifact {
+                assert_eq!(
+                    candidate.without_source_plane().unwrap().to_json().unwrap(),
+                    prior.to_json().unwrap()
+                );
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(decoder::work_counts::take(), [0, 0, 3 + trials]);
+        assert_eq!(plane.to_json().unwrap(), saved);
+    }
+    for bad in [&[7, 7, 3, 6][..], &[7, 3, 6, 120], &[7, 3], &[1]] {
+        assert!(case
+            .propose_source_plane_alternatives(&a, bad, None, 0.1)
+            .is_err());
+    }
+    assert!(case
+        .propose_source_plane_alternatives(&prior, &forms, None, 0.1)
+        .is_err());
+    assert!(case
+        .propose_source_plane_alternatives(&a, &forms, None, f64::NAN)
+        .is_err());
+}
+
+#[test]
+fn conditional_training_reads_only_declared_head_columns_but_keeps_full_trial_guards() {
+    let v = view(&[2, 1, 7, 0, 3, 4]);
+    let sample = sample(&v, 6);
+    let role = original(&v).with_source_plane().unwrap();
+    let forms = [7, 6, 1, 3];
+    use CausalLmSourcePlaneObjective::*;
+    let vocab = role.role_logits(&v).unwrap().len() as u64;
+    for (objective, count) in [(Full, 0), (Membership, 0), (Conditional, 1)] {
+        assert_eq!(
+            indexed_head_calls(|| {
+                sample
+                    .propose_source_plane_step(&role, &forms, objective, None, 0.125)
+                    .unwrap();
+            }),
+            vec![(4, vocab); count]
+        );
+    }
+    assert_eq!(
+        indexed_head_calls(|| {
+            let rows = sample
+                .propose_source_plane_alternatives(&role, &forms, None, 0.125)
+                .unwrap();
+            for u in rows {
+                if let Some(a) = u.artifact {
+                    let s = sample.score_source_plane(&a, &forms, Full, None).unwrap();
+                    assert!(s.full_nll <= u.report.before.full_nll);
+                    assert_eq!(s.full_nll, u.report.trial.unwrap().full_nll);
+                }
+            }
+        }),
+        vec![(4, vocab)]
+    );
+    let muted = role
+        .with_source_plane_policy(CausalLmSourcePlanePolicy::Muted)
+        .unwrap();
+    assert!(indexed_head_calls(|| {
+        sample
+            .propose_source_plane_alternatives(&muted, &forms, None, 1.)
+            .unwrap();
+    })
+    .is_empty());
+}
+
 #[test]
 fn teacher_ids_distinguish_untied_heads_even_when_the_prompt_features_match() {
     let mut cfg = config();

@@ -337,6 +337,45 @@ impl AutogradTensor {
             .map_err(js_error)
     }
 
+    /// Four rows in AB/left, AB/right, BA/left, BA/right order. No model call.
+    #[wasm_bindgen(js_name = crossedRoleContrast)]
+    pub fn crossed_role_contrast(
+        &self,
+        first_id: &JsValue,
+        second_id: &JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let ids = [
+            js_u32(first_id, "first token ID")? as usize,
+            js_u32(second_id, "second token ID")? as usize,
+        ];
+        self.transport
+            .inner
+            .value()
+            .crossed_role_contrast(ids)
+            .map_err(js_error)?
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_error)
+    }
+
+    /// Differentiable interaction loss. Compose with full CE for vocabulary supervision.
+    #[wasm_bindgen(js_name = crossedRoleLoss)]
+    pub fn crossed_role_loss(
+        &self,
+        first_id: &JsValue,
+        second_id: &JsValue,
+    ) -> Result<AutogradTensor, JsValue> {
+        let ids = [
+            js_u32(first_id, "first token ID")? as usize,
+            js_u32(second_id, "second token ID")? as usize,
+        ];
+        self.transport
+            .inner
+            .crossed_role_loss(ids)
+            .map(AutogradTransport::from_inner)
+            .map(|transport| Self { transport })
+            .map_err(js_error)
+    }
+
     /// Integer-label logits loss. Optional arguments default to mean, -100 and zero smoothing.
     #[wasm_bindgen(js_name = crossEntropyWithLogits)]
     pub fn cross_entropy_with_logits(

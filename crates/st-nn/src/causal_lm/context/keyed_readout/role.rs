@@ -18,16 +18,17 @@ pub use site::{
     CausalLmBoundRoleContinuationStep, CausalLmBoundRoleContinuationTarget,
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
     CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore, CausalLmBoundRoleMatchUpdate,
-    CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan,
-    CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate, CausalLmBoundRolePair,
-    CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
+    CausalLmBoundRoleNllAlternatives, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRolePair, CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
     CausalLmBoundRoleReleaseBankCaseReport, CausalLmBoundRoleReleaseBankObservation,
     CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleaseBankReport,
     CausalLmBoundRoleReleaseBankUpdate, CausalLmBoundRoleReleaseCalibrationReport,
     CausalLmBoundRoleReleaseCalibrationStatus, CausalLmBoundRoleReleaseObservation,
     CausalLmBoundRoleReleasePlan, CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
     CausalLmBoundRoleRoutePolicy, CausalLmCenteredDecisionPolicy, CausalLmCenteredPairReport,
-    CausalLmCenteredPairScore, CausalLmCenteredPairUpdate, CausalLmDecisionBasis,
+    CausalLmCenteredPairScore, CausalLmCenteredPairUpdate, CausalLmCrossedFirstReport,
+    CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate, CausalLmDecisionBasis,
     CausalLmDecisionLandmarkPlan, CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore,
     CausalLmDecisionLandmarkUpdate, CausalLmDecisionScope, CausalLmPairedRoleBacktrackedStep,
     CausalLmPairedRoleBankCheck, CausalLmPairedRoleBankStatus, CausalLmPairedRoleBankStep,
@@ -46,6 +47,16 @@ pub use site::{
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
     NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
     MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+};
+pub use site::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
+};
+pub use site::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
 };
 
 #[derive(Debug, Serialize)]
@@ -166,16 +177,18 @@ impl NativeCausalLmKeyedReadout {
         if seed == 0. || gain == 0. {
             return Ok(vec![0.; self.width()]);
         }
-        self.role_lane_vjp(q, h, gain, &self.gap_seed(tokens, seed)?)
+        let head = self.gap_head_pullback(tokens, seed)?;
+        self.history_pullback(q, &self.norm_pullback(h, &head)?, gain)
     }
 
     // Ordered IDs have already been validated by the public objective.
-    fn gap_seed(&self, tokens: [usize; 2], seed: f32) -> CausalLmResult<Tensor> {
-        let v = self.model.config.vocabulary;
-        let mut row = vec![0.; v];
-        row[tokens[0]] = seed;
-        row[tokens[1]] = -seed;
-        Ok(Tensor::from_vec(1, v, row)?)
+    fn gap_head_pullback(&self, [a, b]: [usize; 2], seed: f32) -> CausalLmResult<Tensor> {
+        let entries = if a < b {
+            [(a, seed), (b, -seed)]
+        } else {
+            [(b, -seed), (a, seed)]
+        };
+        self.model.vocabulary_head_pullback_indexed(&entries)
     }
 
     /// Train one shared and one role vector against opposite token choices without decoding again.

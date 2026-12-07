@@ -24,6 +24,18 @@ pub struct CrossedRoleContrast {
     pub pair_ties: [bool; 4],
 }
 
+fn loss_from_binding(binding: f64) -> f64 {
+    let d = -binding;
+    d.max(0.) + (-d.abs()).exp().ln_1p()
+}
+
+impl CrossedRoleContrast {
+    /// Quartet loss before conversion to a scalar f32 tensor.
+    pub fn loss_f64(&self) -> f64 {
+        loss_from_binding(self.binding)
+    }
+}
+
 fn prepare(x: &Tensor, ids: [usize; 2]) -> PureResult<(Tensor, [[f64; 2]; 4])> {
     let (rows, cols) = x.shape();
     if rows != 4 || ids[0] == ids[1] || ids.iter().any(|&id| id >= cols) {
@@ -95,8 +107,7 @@ impl Tensor {
     /// token likelihood; add ordinary full-vocabulary CE when training a decoder.
     pub fn crossed_role_loss(&self, ids: [usize; 2]) -> PureResult<Tensor> {
         let (_, z) = prepare(self, ids)?;
-        let d = -component(z, SOURCE);
-        let value = checked_f32(d.max(0.) + (-d.abs()).exp().ln_1p(), "crossed role loss")?;
+        let value = checked_f32(loss_from_binding(component(z, SOURCE)), "crossed role loss")?;
         let out = Tensor::from_vec(1, 1, vec![value])?;
         emit_classification_op("crossed_role_loss", self, &out, None);
         Ok(out)

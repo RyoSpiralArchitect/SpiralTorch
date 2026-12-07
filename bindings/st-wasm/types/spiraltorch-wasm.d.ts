@@ -180,8 +180,14 @@ declare module "spiraltorch-wasm" {
     }
     export class NativeCausalLmPreparedBoundRoleContinuation {
         readonly trainingExampleId: string;
+        decisionGradientComponentsJson(artifact: NativeCausalLmBoundRoleArtifact, competitionJson: string, releaseJson?: string | null): string;
+        proposeSuccessorCredit(artifact: NativeCausalLmBoundRoleArtifact, competitionJson: string, maxDistance: number, policy?: 'baseline_protected' | 'origin_guarded' | null, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeWitnessedSuccessorCredit(artifact: NativeCausalLmBoundRoleArtifact, left: NativeCausalLmPreparedBoundRoleContinuation, right: NativeCausalLmPreparedBoundRoleContinuation, competitionJson: string, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        decisionGradientTrials(artifact: NativeCausalLmBoundRoleArtifact, decision: number, competitionJson: string, maxDistance: number, releaseJson?: string | null): Record<'baseline' | 'norm_only' | 'direction_only' | 'both', NativeCausalLmBoundRoleArtifact> | undefined;
+        compareDecisionRivalsJson(origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): string;
         scoreSourcePlaneJson(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', releaseJson?: string | null): string;
         proposeSourcePlaneStep(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSourcePlaneAlternatives(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, maxDistance: number, releaseJson?: string | null): Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>;
         scoreCenteredDecisionPairJson(other: NativeCausalLmPreparedBoundRoleContinuation, role: NativeCausalLmBoundRoleArtifact, decision: number, mix: number, releaseJson?: string | null): string;
         proposeCenteredDecisionPair(other: NativeCausalLmPreparedBoundRoleContinuation, role: NativeCausalLmBoundRoleArtifact, decision: number, mix: number, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         decisionLogits(role: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): Float32Array;
@@ -239,6 +245,7 @@ declare module "spiraltorch-wasm" {
         toJson(): string;
         roleLogits(readout: NativeCausalLmBoundRoleReadout): Float32Array;
         proposeContinuationNllStep(cases: NativeCausalLmBoundRoleNllCases, planJson: string, competitionJson?: string | null, objectiveJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeContinuationNllAlternatives(cases: NativeCausalLmBoundRoleNllCases, planJson: string): Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>;
         greedyGenerator(readout: NativeCausalLmBoundRoleReadout, maxNewTokens: number, eosIds?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
         generator(readout: NativeCausalLmBoundRoleReadout, prompt: Uint32Array, configJson: string): NativeCausalLmBoundRoleGenerator;
         /** Keep the payload and its independent pin verbatim. Configured decoding needs the original IDs. */
@@ -254,6 +261,8 @@ declare module "spiraltorch-wasm" {
         readonly finishReason: "length" | "eos" | undefined;
         readonly finished: boolean;
         stepJson(): string | undefined;
+        /** Post-role, pre-decoding scores from this decision; no second projection. */
+        stepWithLogits(): [stepJson: string, logits: Float32Array] | undefined;
         stepTokenId(): number | undefined;
         advanceIds(count: number): Uint32Array;
         /** Share the frozen cache while keeping independent cursor state. */

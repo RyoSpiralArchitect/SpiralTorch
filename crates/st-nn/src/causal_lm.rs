@@ -5,6 +5,7 @@ use crate::geometry_artifact::GeometryAdapterArtifact;
 use crate::geometry_runtime::NativeGeometryRuntime;
 use crate::weights::SafeTensorArchive;
 use serde::{Deserialize, Serialize};
+pub use st_tensor::classification::OpenOutsidePressure;
 use st_tensor::{
     CrossEntropyConfig, LayerNormBackend, MatmulBackend, NdTensor, PackedB, Tensor,
     TensorUtilBackend,
@@ -43,6 +44,12 @@ mod prefix_signal;
 mod value_read;
 pub use value_read::CausalLmValueReadSignal;
 mod bound_role_objective;
+mod role_doublet;
+pub use role_doublet::{
+    CausalLmDoubletAssignment, CausalLmDoubletPolicy, CausalLmMatchedOutsideAssignment,
+    CausalLmRoleDoubletPlan, CausalLmRoleDoubletReport, CausalLmRoleDoubletStatus,
+    CausalLmRoleDoubletUpdate,
+};
 mod projection_probe;
 mod qkv_training;
 mod quartet_projection;
@@ -84,9 +91,9 @@ pub use context::{
     CausalLmBoundRoleContinuationStep, CausalLmBoundRoleContinuationTarget,
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
     CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore, CausalLmBoundRoleMatchUpdate,
-    CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan,
-    CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate, CausalLmBoundRolePair,
-    CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
+    CausalLmBoundRoleNllAlternatives, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRolePair, CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
     CausalLmBoundRoleReleaseBankCaseReport, CausalLmBoundRoleReleaseBankObservation,
     CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleaseBankReport,
     CausalLmBoundRoleReleaseBankUpdate, CausalLmBoundRoleReleaseCalibrationReport,
@@ -94,7 +101,8 @@ pub use context::{
     CausalLmBoundRoleReleasePlan, CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
     CausalLmBoundRoleRoutePolicy, CausalLmCenteredDecisionPolicy, CausalLmCenteredPairReport,
     CausalLmCenteredPairScore, CausalLmCenteredPairUpdate, CausalLmChunkedPrefillLimits,
-    CausalLmChunkedPrefillPlan, CausalLmCueAxisCandidate, CausalLmCueAxisFit,
+    CausalLmChunkedPrefillPlan, CausalLmCrossedFirstReport, CausalLmCrossedFirstScore,
+    CausalLmCrossedFirstUpdate, CausalLmCueAxisCandidate, CausalLmCueAxisFit,
     CausalLmCueAxisOptions, CausalLmCueResponse, CausalLmCueTokenGradient, CausalLmDecisionBasis,
     CausalLmDecisionLandmarkPlan, CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore,
     CausalLmDecisionLandmarkUpdate, CausalLmDecisionScope, CausalLmNormalizedRoleContrast,
@@ -116,6 +124,16 @@ pub use context::{
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
     NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
     MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+};
+pub use context::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
+};
+pub use context::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{
