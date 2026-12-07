@@ -1,5 +1,6 @@
 //! Inference adapter for a learned span head. Only actual question tokens can move a route.
 use super::super::bound_prefix::CachedRolePrefix;
+use super::super::prompt_history::DeclaredKeyHeader;
 use super::super::suffix_readout::ValueSpans;
 use super::*;
 #[path = "bound_span_inventory.rs"]
@@ -51,6 +52,35 @@ impl CausalLmSpanQueryPolicy {
         (end, out)
     }
 
+    /// Key resolution stops at the opener; the value parser owns the rest of the source.
+    fn declaration_header(
+        self,
+        ids: &[usize],
+        end: usize,
+        p: ValueSpans,
+    ) -> Result<&[usize], &'static str> {
+        if ids[..end]
+            .iter()
+            .any(|&id| id == p.start || id == p.delimiter)
+        {
+            return Err("source_marker_before_boundary");
+        }
+        let source = &ids[end + 1..];
+        let n = source
+            .iter()
+            .take(DeclaredKeyHeader::CAPACITY + 1)
+            .position(|&id| id == p.start)
+            .ok_or("unbounded_source_header")?;
+        let header = &source[..n];
+        if header
+            .iter()
+            .any(|&id| id == self.boundary_id || id == p.delimiter)
+        {
+            return Err("invalid_source_header");
+        }
+        Ok(header)
+    }
+
     fn locate(
         self,
         start: usize,
@@ -60,38 +90,38 @@ impl CausalLmSpanQueryPolicy {
     ) -> CausalLmSpanQueryObservation {
         let (end, mut out) = self.question(start, ids);
         let Some(end) = end else { return out };
-        let clause = &ids[..end];
         if keys[0] == keys[1]
             || keys
                 .iter()
                 .any(|id| [self.boundary_id, p.start, p.delimiter].contains(id))
         {
             out.reason = "indistinct_or_reserved_keys";
-        } else if clause.iter().any(|&id| id == p.start || id == p.delimiter) {
-            out.reason = "source_marker_before_boundary";
-        } else {
-            let mut hits = clause
-                .iter()
-                .enumerate()
-                .filter(|(_, id)| keys.contains(id));
-            match (hits.next(), hits.next()) {
-                (None, _) => out.reason = "missing_query_key",
-                (Some(_), Some(_)) => out.reason = "ambiguous_query_key",
-                (Some((i, _)), None) => {
-                    let source = &ids[end + 1..];
-                    let header = p.column(source, 0).map(|(_, n)| n);
-                    if header.is_some_and(|n| {
-                        CausalLmSuffixBoundKeys::resolve_before(source, n, keys)
-                            .located()
-                            .is_some()
-                    }) {
-                        out.reason = "located";
-                        out.cue_position = Some(start + i);
-                    } else {
-                        out.reason = "invalid_declarations_or_values";
-                    }
-                }
+            return out;
+        }
+        let header = match self.declaration_header(ids, end, p) {
+            Ok(header) => header,
+            Err(why) => {
+                out.reason = why;
+                return out;
             }
+        };
+        let mut hits = ids[..end]
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| keys.contains(id));
+        match (hits.next(), hits.next()) {
+            (None, _) => out.reason = "missing_query_key",
+            (Some(_), Some(_)) => out.reason = "ambiguous_query_key",
+            (Some((i, _)), None)
+                if CausalLmSuffixBoundKeys::resolve_before(header, header.len(), keys)
+                    .located()
+                    .is_some()
+                    && p.column(&ids[end + 1..], 0).is_some() =>
+            {
+                out.reason = "located";
+                out.cue_position = Some(start + i);
+            }
+            (Some(_), None) => out.reason = "invalid_declarations_or_values",
         }
         out
     }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::causal_lm::{
     CausalLmBoundRoleContinuationPlan, CausalLmBoundRoleContinuationTarget, CausalLmSpanFit,
+    CausalLmSpanInventoryPolicy, NativeCausalLmBoundRolePrefix,
 };
 
 fn answers(
@@ -287,6 +288,217 @@ fn located_query_does_not_widen_its_parent_and_abstention_uses_the_original_deco
         }
     }
     assert_eq!(pin, h.to_json().unwrap());
+}
+
+const REGISTERED: [usize; 4] = [0, 2, 5, 3];
+const INVENTORY_POLICY: CausalLmSpanInventoryPolicy = CausalLmSpanInventoryPolicy {
+    boundary_id: 3,
+    max_query_tokens: 4,
+    max_prefix_tokens: 16,
+};
+
+fn registered_head(
+    m: &NativeCausalLm,
+) -> (
+    NativeCausalLmBoundRolePrefix,
+    NativeCausalLmBoundRoleArtifact,
+) {
+    let prefix = m
+        .prepare_bound_role_prefix(
+            SITE,
+            &REGISTERED,
+            CAP,
+            CausalLmRoleBinding {
+                positions: [1, 2],
+                axes: vec![0, 1, 2, 3],
+            },
+        )
+        .unwrap();
+    let view = prefix
+        .bind_suffix_from_prefix_keys(&[2, 3, 5, 2, 0, 4, 6, 1, 6], REGISTERED.len())
+        .unwrap();
+    let head = residual(&view)
+        .with_suffix_readout(Position, Scope)
+        .unwrap()
+        .with_suffix_value_spans(0, 6, 2, true)
+        .unwrap()
+        .with_span_prefix_keys(true)
+        .unwrap();
+    (prefix, head)
+}
+
+#[test]
+fn fixed_and_inventory_queries_never_complete_a_key_across_a_second_boundary() {
+    use crate::causal_lm::{CausalLmSpanQueryPolicy, NativeCausalLmContext};
+    let m = model();
+    let (prefix, head) = registered_head(&m);
+    let policy = CausalLmSpanQueryPolicy {
+        boundary_id: INVENTORY_POLICY.boundary_id,
+        max_query_tokens: INVENTORY_POLICY.max_query_tokens,
+    };
+    let inv = head
+        .prepare_span_inventory(&m, SITE, &REGISTERED, CAP, INVENTORY_POLICY)
+        .unwrap();
+    let run = |suffix: &[usize]| {
+        [
+            head.span_query_generator(&prefix, suffix, policy, 2)
+                .unwrap(),
+            head.inventory_query_generator(&inv, suffix, 2).unwrap(),
+        ]
+    };
+    // A key repeated in a value and a boundary *in* a value do not spoil a valid header.
+    let positive = [2, 3, 5, 2, 0, 2, 6, 3, 6];
+    let [fixed, inferred] = run(&positive);
+    assert_eq!(inferred.inventory().unwrap().token_ids, Some([2, 5]));
+    for cursor in [fixed, inferred] {
+        let q = cursor.observation();
+        assert_eq!(
+            (q.reason, q.cue_position, q.boundary_position),
+            ("located", Some(4), Some(5))
+        );
+    }
+    for (suffix, reasons) in [
+        (
+            &[2, 3, 5, 3, 2, 0, 2, 6, 3, 6][..],
+            ["invalid_source_header"; 2],
+        ),
+        (
+            &[2, 3, 5, 6, 2, 0, 2, 6, 3, 6],
+            ["invalid_source_header"; 2],
+        ),
+        (
+            &[2, 3, 5, 0, 2, 6, 3, 6],
+            ["invalid_declarations_or_values", "missing_shared_keys"],
+        ),
+    ] {
+        for (mut cursor, reason) in run(suffix).into_iter().zip(reasons) {
+            let q = cursor.observation();
+            assert_eq!(
+                (q.reason, q.cue_position, q.boundary_position),
+                (reason, None, Some(5))
+            );
+            if let Some(report) = cursor.inventory() {
+                assert_eq!(
+                    (report.status, report.positions, report.token_ids),
+                    (reason, None, None)
+                );
+            }
+            let mut ordinary = NativeCausalLmContext::new(m.clone(), REGISTERED.to_vec(), CAP)
+                .unwrap()
+                .with_suffix(suffix)
+                .unwrap();
+            while let Some((step, row)) = cursor.step_with_logits().unwrap() {
+                assert_eq!(row.data(), ordinary.logit_values());
+                if cursor.finish_reason().is_none() {
+                    ordinary.append(step.token_id).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rank_admission_distinguishes_an_absent_predecessor_from_an_observed_zero_embedding() {
+    use crate::causal_lm::{CausalLmSpanKeyFitPlan, NativeCausalLmContext};
+    let mut config = config();
+    config["n_positions"] = 32.into();
+    let mut weights = parameters();
+    let (shape, positions) = weights.get_mut("wpe.weight").unwrap();
+    shape[0] = 32;
+    positions.resize(shape.iter().product(), 0.);
+    let (shape, embeddings) = weights.get_mut("wte.weight").unwrap();
+    for id in [8, 9] {
+        embeddings[id * shape[1]..(id + 1) * shape[1]].fill(0.);
+    }
+    let m = attach(
+        NativeCausalLm::from_gpt2_json(
+            &serde_json::to_vec(&config).unwrap(),
+            &archive(&weights),
+            Default::default(),
+        )
+        .unwrap(),
+        SITE,
+    );
+    let (_, head) = registered_head(&m);
+    let mut plan = CausalLmSpanKeyFitPlan::new("both", 1, 4., 0.125).unwrap();
+    for [a, b, c] in [
+        [2, 5, 7],
+        [2, 7, 5],
+        [5, 2, 7],
+        [5, 7, 2],
+        [7, 2, 5],
+        [7, 5, 2],
+    ] {
+        plan.add_case(
+            vec![0, 8, a, 1, b, 1, c, 3],
+            vec![9, a, 4, b, 4, c],
+            Some(a),
+        )
+        .unwrap();
+    }
+    plan.add_case(vec![0, 1, 2, 1, 5, 1, 7, 3], vec![4, 2, 4, 5, 4, 7], None)
+        .unwrap();
+    let raw = head
+        .fit_span_key_selector(&m, SITE, INVENTORY_POLICY, &plan)
+        .unwrap();
+    let gated = raw
+        .fit_rank_admission(&head, &m, SITE, &plan, "offset")
+        .unwrap();
+    for selector in [&raw, &gated] {
+        assert!(!selector.to_json().unwrap().contains("\"complete_markers\""));
+    }
+    let mut reference = None;
+    for (prefix_marker, header_marker) in
+        [(true, true), (false, true), (true, false), (false, false)]
+    {
+        let mut pre = vec![0];
+        pre.extend(prefix_marker.then_some(8));
+        pre.extend([2, 1, 5, 1, 7, 3]);
+        let mut suffix = vec![5, 3];
+        suffix.extend(header_marker.then_some(9));
+        suffix.extend([2, 4, 5, 4, 7, 0, 8, 6, 9, 6]);
+        let inv = head
+            .prepare_span_inventory(&m, SITE, &pre, CAP, INVENTORY_POLICY)
+            .unwrap();
+        let plain = raw.query_generator(&head, &inv, &suffix, 1).unwrap();
+        let mut strict = gated.query_generator(&head, &inv, &suffix, 1).unwrap();
+        let r = plain.selection().unwrap();
+        let g = strict.selection().unwrap();
+        assert_eq!(g.candidate_ids, [2, 5, 7]);
+        assert!(r.admission.is_none());
+        assert_eq!(r.dropped_id, Some(2));
+        assert_eq!(plain.observation().reason, "located");
+        assert_eq!(r.scores, g.scores);
+        assert!(g.best_gap >= g.required_gap);
+        let gate = g.admission.as_ref().unwrap();
+        let numeric = (g.scores, g.best_gap, gate.null_score);
+        assert_eq!(numeric, *reference.get_or_insert(numeric));
+        let complete = prefix_marker && header_marker;
+        for decision in [r, g] {
+            assert_eq!(decision.complete_markers, complete);
+            let value = serde_json::to_value(decision).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&serde_json::to_string(decision).unwrap()).unwrap();
+            assert_eq!(value["complete_markers"].as_bool(), Some(complete));
+            assert_eq!(json["complete_markers"].as_bool(), Some(complete));
+        }
+        assert_eq!(gate.complete_markers, complete);
+        assert_eq!(g.dropped_id, complete.then_some(2));
+        if complete {
+            assert_eq!(strict.observation().reason, "located");
+            assert_eq!(strict.inventory().unwrap().token_ids, Some([5, 7]));
+        } else {
+            assert_eq!(strict.observation().reason, "selector_abstained");
+            assert_eq!(strict.observation().cue_position, None);
+            assert_eq!(strict.inventory().unwrap().token_ids, None);
+            let base = NativeCausalLmContext::new(m.clone(), pre, CAP)
+                .unwrap()
+                .with_suffix(&suffix)
+                .unwrap();
+            let (_, row) = strict.step_with_logits().unwrap().unwrap();
+            assert_eq!(row.data(), base.logit_values());
+        }
+    }
 }
 
 #[test]
@@ -713,10 +925,15 @@ fn check_selector_runtime(coincident: bool) {
             );
         }
     }
-    let duplicate = [5, 3, 2, 5, 5, 7, 0, 4, 6, 1, 6];
-    let bad = s.query_generator(&head, &inv, &duplicate, 1).unwrap();
-    assert!(bad.selection().is_none());
-    assert_eq!(bad.observation().reason, "ambiguous_shared_keys");
+    for (duplicate, reason) in [
+        ([5, 3, 2, 5, 5, 7, 0, 4, 6, 1, 6], "ambiguous_shared_keys"),
+        ([5, 3, 2, 5, 3, 7, 0, 4, 6, 1, 6], "invalid_source_header"),
+    ] {
+        let bad = s.query_generator(&head, &inv, &duplicate, 1).unwrap();
+        assert!(bad.selection().is_none());
+        assert_eq!(bad.observation().reason, reason);
+        assert_eq!(bad.observation().cue_position, None);
+    }
     let other = head.without_suffix_readout().unwrap();
     assert!(s.query_generator(&other, &inv, &ids, 1).is_err());
     assert_eq!(root, head.to_json().unwrap());

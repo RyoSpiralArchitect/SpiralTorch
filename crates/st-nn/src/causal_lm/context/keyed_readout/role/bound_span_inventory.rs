@@ -1,6 +1,5 @@
 //! Bind observed prefix coordinates by cross-referencing two declaration windows.
 //! Neither the question mention nor the value tokens participate in discovering the keys.
-use super::super::super::prompt_history::DeclaredKeyHeader;
 use super::*;
 use std::sync::Arc;
 #[path = "span_marker_cache.rs"]
@@ -136,26 +135,9 @@ impl InventoryWindow {
             };
             report.prefix_window = Some([start, start + field.len()]);
             let end = end.ok_or("no_boundary_in_window")?;
-            if ids[..end]
-                .iter()
-                .any(|&id| id == span.start || id == span.delimiter)
-            {
-                return Err("source_marker_before_boundary");
-            }
-            let source = &ids[end + 1..];
-            let n = source
-                .iter()
-                .take(DeclaredKeyHeader::CAPACITY + 1)
-                .position(|&v| v == span.start)
-                .ok_or("unbounded_source_header")?;
-            let header = &source[..n];
-            if header
-                .iter()
-                .any(|&v| v == policy.boundary_id || v == span.delimiter)
-            {
-                return Err("invalid_source_header");
-            }
-            report.header_window = Some([pre + end + 1, pre + end + 1 + n]);
+            let header = policy.query().declaration_header(ids, end, span)?;
+            let lo = pre + end + 1;
+            report.header_window = Some([lo, lo + header.len()]);
             let candidates = shared(field, start, header)?;
             let [left, right] = candidates.as_slice() else {
                 return Err(if candidates.len() < 2 {

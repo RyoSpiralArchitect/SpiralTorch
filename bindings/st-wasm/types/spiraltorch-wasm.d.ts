@@ -291,6 +291,7 @@ declare module "spiraltorch-wasm" {
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
+        bindSpanTapUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
         fitSpanKeySelector(model: NativeCausalLm, path: string, policyJson: string, planJson: string): NativeCausalLmSpanKeySelector;
         /** Minimum persistent cache in f32-sized words; no token data or decoding. */
         spanInventoryCacheRequirement(model: NativeCausalLm, path: string, prefixTokens: number, suffixTokens: number, maxNewTokens: number, policyJson: string): number;
@@ -366,6 +367,21 @@ declare module "spiraltorch-wasm" {
         restoreGenerator(readout: NativeCausalLmBoundRoleReadout, payload: string, expectedId: string, prompt?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
         free(): void;
     }
+    export class NativeCausalLmSpanTapDeployment {
+        private constructor();
+        readonly sourceHeadId: string;
+        readonly readoutHeadId: string;
+        queryGenerator(selector: NativeCausalLmSpanKeySelector, inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        queryPrepared(prepared: NativeCausalLmPreparedPolarityQuery, selector: NativeCausalLmSpanKeySelector): NativeCausalLmSpanQueryGenerator;
+        free(): void;
+    }
+    export class NativeCausalLmPreparedPolarityQuery {
+        private constructor();
+        readonly sourceSelectorId: string;
+        readonly hasCandidateProjection: boolean;
+        queryGenerator(selector: NativeCausalLmSpanKeySelector): NativeCausalLmSpanQueryGenerator;
+        free(): void;
+    }
     export class NativeCausalLmSpanInventory {
         /** A new view sharing the fixed prefill, with a private, empty 1..64-row LRU. */
         withMarkerCache(maxRows: number): NativeCausalLmSpanInventory;
@@ -376,6 +392,7 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmSpanKeySelector {
+        preparePolarityQuery(head: NativeCausalLmBoundRoleArtifact, inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmPreparedPolarityQuery;
         rankAdmissionReportJson(): string | undefined;
         fitRankAdmission(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string, evidence: "offset" | "scores" | "lanes"): NativeCausalLmSpanKeySelector;
         /** One contrast per field/governor, or two with paired_margin. With field_signed_carrier, link two examples per governor across at least two governors per field. */

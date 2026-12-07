@@ -151,6 +151,9 @@ pub struct CausalLmSpanKeyDecision {
     pub scores: [f64; 3],
     pub best_gap: f64,
     pub required_gap: f64,
+    /// All three candidates have a non-candidate predecessor in both declaration fields,
+    /// regardless of which lanes are scored. An observed zero embedding still counts.
+    pub complete_markers: bool,
     pub dropped_id: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_work: Option<CausalLmSpanMarkerWork>,
@@ -628,9 +631,11 @@ impl NativeCausalLmSpanKeySelector {
             .set
             .as_ref()
             .map(|s| s.decision(scores, scoped, proposed.is_some()));
+        // The ungated classifier scores missing predecessors as zero rows. A fitted rank gate
+        // requires all lexical markers it was trained on, independently of the numeric margin.
         let drop = proposed.filter(|_| {
-            !eligibility.as_ref().is_some_and(|e| e.vetoed)
-                && admission.as_ref().is_none_or(|a| a.complete_markers)
+            (self.wire.admission.is_none() || complete)
+                && !eligibility.as_ref().is_some_and(|e| e.vetoed)
         });
         Ok((
             CausalLmSpanKeyDecision {
@@ -639,6 +644,7 @@ impl NativeCausalLmSpanKeySelector {
                 scores,
                 best_gap,
                 required_gap,
+                complete_markers: complete,
                 dropped_id: drop.map(|i| candidate_ids[i]),
                 feature_work,
                 residual,
