@@ -22,16 +22,17 @@ pub use keyed_readout::{
     CausalLmBoundRoleContinuationStep, CausalLmBoundRoleContinuationTarget,
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
     CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore, CausalLmBoundRoleMatchUpdate,
-    CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan,
-    CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate, CausalLmBoundRolePair,
-    CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
+    CausalLmBoundRoleNllAlternatives, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRolePair, CausalLmBoundRoleRelease, CausalLmBoundRoleReleaseBankCase,
     CausalLmBoundRoleReleaseBankCaseReport, CausalLmBoundRoleReleaseBankObservation,
     CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleaseBankReport,
     CausalLmBoundRoleReleaseBankUpdate, CausalLmBoundRoleReleaseCalibrationReport,
     CausalLmBoundRoleReleaseCalibrationStatus, CausalLmBoundRoleReleaseObservation,
     CausalLmBoundRoleReleasePlan, CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
     CausalLmBoundRoleRoutePolicy, CausalLmCenteredDecisionPolicy, CausalLmCenteredPairReport,
-    CausalLmCenteredPairScore, CausalLmCenteredPairUpdate, CausalLmCueAxisCandidate,
+    CausalLmCenteredPairScore, CausalLmCenteredPairUpdate, CausalLmCrossedFirstReport,
+    CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate, CausalLmCueAxisCandidate,
     CausalLmCueAxisFit, CausalLmCueAxisOptions, CausalLmCueResponse, CausalLmCueTokenGradient,
     CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan, CausalLmDecisionLandmarkReport,
     CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate, CausalLmDecisionScope,
@@ -54,6 +55,16 @@ pub use keyed_readout::{
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
     NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
     MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+};
+pub use keyed_readout::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
+};
+pub use keyed_readout::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

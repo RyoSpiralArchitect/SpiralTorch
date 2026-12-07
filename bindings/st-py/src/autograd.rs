@@ -196,6 +196,31 @@ impl PyAutogradTensor {
             .map_err(tensor_err_to_py)
     }
 
+    fn crossed_role_contrast(
+        &self,
+        first_id: &Bound<'_, PyAny>,
+        second_id: &Bound<'_, PyAny>,
+        py: Python<'_>,
+    ) -> PyResult<Py<PyAny>> {
+        crate::tensor::crossed_role_report(
+            py,
+            self.inner.value(),
+            crate::tensor::crossed_token_ids(first_id, second_id)?,
+        )
+    }
+
+    fn crossed_role_loss(
+        &self,
+        first_id: &Bound<'_, PyAny>,
+        second_id: &Bound<'_, PyAny>,
+        py: Python<'_>,
+    ) -> PyResult<Self> {
+        let ids = crate::tensor::crossed_token_ids(first_id, second_id)?;
+        py.detach(|| self.inner.crossed_role_loss(ids))
+            .map(Self::from_inner)
+            .map_err(tensor_err_to_py)
+    }
+
     #[pyo3(signature = (labels, *, reduction="mean", ignore_index=-100, label_smoothing=0.0))]
     fn cross_entropy_with_logits(
         &self,
