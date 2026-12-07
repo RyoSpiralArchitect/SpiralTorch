@@ -2,7 +2,7 @@
 //! Raw-logit top-k precedes control; nucleus filtering follows control. Ties use token ID.
 
 use super::generation_control::{
-    decoding_probabilities, zspace_entropy, CandidateRepression,
+    decoding_probabilities, zspace_entropy, CandidateRepression, CandidateScope,
     ResolvedZSpaceGenerationControlConfig, ZSpaceGenerationControlConfig,
     ZSPACE_GENERATION_CONTROL_CONTRACT_VERSION,
 };
@@ -199,7 +199,9 @@ fn controlled_greedy(
 ) -> Option<usize> {
     let scale = config.softmax_config().greedy_scale_ceiling(k)?;
     let history = control_history(history, config);
-    let transform = CandidateRepression::new(&history, config, true);
+    let only = (k == 1).then(|| best_id(logits));
+    let scope = only.map_or(CandidateScope::Many, |id| CandidateScope::One(id as u64));
+    let transform = CandidateRepression::new(&history, config, scope);
     let mut best = None;
     let mut largest_abs = 0.0_f64;
     let mut consider = |id: usize| {
@@ -210,7 +212,9 @@ fn controlled_greedy(
         largest_abs = largest_abs.max(adjusted.abs());
         Some(())
     };
-    if k == logits.len() {
+    if let Some(id) = only {
+        consider(id)?;
+    } else if k == logits.len() {
         for id in 0..logits.len() {
             consider(id)?;
         }
@@ -341,7 +345,8 @@ fn prepare_filtered<T: Into<f64> + Copy + PartialOrd, O>(
             TokenDistribution::ZSpace { config } => {
                 let resolved = config.resolve()?;
                 let history = control_history(history, &resolved);
-                let transform = CandidateRepression::new(&history, &resolved, true);
+                let scope = CandidateScope::from_ids(ids.iter().map(|&id| id as u64));
+                let transform = CandidateRepression::new(&history, &resolved, scope);
                 let adjusted = ids
                     .iter()
                     .map(|&id| transform.adjust(id as u64, logits[id].into()).map(|x| x.0))

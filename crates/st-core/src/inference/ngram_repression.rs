@@ -3,6 +3,31 @@
 use super::{checked_mul, ResolvedZSpaceGenerationControlConfig, ZSpaceGenerationControlError};
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
+pub(in crate::inference) enum CandidateScope {
+    Empty,
+    One(u64),
+    Many,
+}
+
+impl CandidateScope {
+    pub(in crate::inference) fn from_ids(mut ids: impl ExactSizeIterator<Item = u64>) -> Self {
+        match ids.len() {
+            0 => Self::Empty,
+            1 => Self::One(ids.next().unwrap()),
+            _ => Self::Many,
+        }
+    }
+
+    pub(super) fn includes(self, token: u64) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(only) => only == token,
+            Self::Many => true,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FollowerIndex(HashMap<u64, f64>);
 
@@ -10,18 +35,23 @@ impl FollowerIndex {
     pub(super) fn build(
         history: &[u64],
         config: &ResolvedZSpaceGenerationControlConfig,
-        have_candidates: bool,
+        candidates: CandidateScope,
     ) -> Self {
         let n = config.ngram_size;
         let mut index = Self::default();
-        if !have_candidates || config.ngram_repression_strength <= 0. || n < 2 || history.len() < n
+        if matches!(candidates, CandidateScope::Empty)
+            || config.ngram_repression_strength <= 0.
+            || n < 2
+            || history.len() < n
         {
             return index;
         }
         // Resolved decay is in [0,1]; each per-token sum is bounded by the history length.
         // Chronological addition preserves the exact old rounding, including overlapping matches.
         visit_followers(history, n, |token, distance| {
-            *index.0.entry(token).or_default() += config.ngram_decay.powf(distance as f64);
+            if candidates.includes(token) {
+                *index.0.entry(token).or_default() += config.ngram_decay.powf(distance as f64);
+            }
         });
         index
     }

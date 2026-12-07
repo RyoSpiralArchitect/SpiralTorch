@@ -184,6 +184,13 @@ impl RestrictedRow {
         )
     }
 
+    pub(super) fn logp_member_seed(&self, row: &[f32], gold: usize, id: usize) -> PureResult<f32> {
+        checked_f32(
+            0.0 - self.member_direction(row, gold, id),
+            "rival_logp_seed",
+        )
+    }
+
     fn ce_direction<'a>(
         &'a self,
         row: &'a [f32],

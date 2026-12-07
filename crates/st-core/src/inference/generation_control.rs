@@ -15,6 +15,7 @@ mod candidate_repression;
 #[path = "ngram_repression.rs"]
 mod ngram_repression;
 pub(super) use candidate_repression::CandidateRepression;
+pub(super) use ngram_repression::CandidateScope;
 
 pub const ZSPACE_GENERATION_CONTROL_CONTRACT_VERSION: &str =
     "spiraltorch.zspace_generation_control.v1";
@@ -497,8 +498,11 @@ pub fn apply_zspace_generation_control(
     }
     let config = request.config.resolve()?;
 
-    let history =
-        CandidateRepression::new(&request.recent_tokens, &config, !request.logits.is_empty());
+    let history = CandidateRepression::new(
+        &request.recent_tokens,
+        &config,
+        CandidateScope::from_ids(request.token_ids.iter().copied()),
+    );
 
     let mut adjusted_logits = Vec::with_capacity(request.logits.len());
     let mut repression_penalties = Vec::with_capacity(request.logits.len());

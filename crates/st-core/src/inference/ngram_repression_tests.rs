@@ -58,7 +58,7 @@ fn indexed_weights_are_bitwise_equal_to_per_candidate_scans() {
                     }
                     .resolve()
                     .unwrap();
-                    let index = FollowerIndex::build(&history, &c, true);
+                    let index = FollowerIndex::build(&history, &c, CandidateScope::Many);
                     for id in [u64::MAX, 0, 7, 7] {
                         assert_eq!(
                             index
@@ -71,6 +71,30 @@ fn indexed_weights_are_bitwise_equal_to_per_candidate_scans() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn singleton_shortlist_skips_unrequested_followers_before_weighting() {
+    let history: Vec<u64> = (1..8192).flat_map(|id| [0, id]).chain([0, 1, 0]).collect();
+    let c = Config {
+        ngram_size: 2,
+        ngram_decay: 0.99997,
+        ngram_repression_strength: 1.75,
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    for id in [1, 8192] {
+        let index = FollowerIndex::build(&history, &c, CandidateScope::One(id));
+        assert_eq!(index.0.len(), usize::from(id == 1));
+        assert_eq!(
+            index
+                .penalty(id, c.ngram_repression_strength)
+                .unwrap()
+                .to_bits(),
+            scan_candidate(&history, id, &c).unwrap().to_bits()
+        );
     }
 }
 

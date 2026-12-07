@@ -163,7 +163,7 @@ impl BoundOutsideRival {
             cols.sort_unstable();
             let entries = cols
                 .into_iter()
-                .map(|i| Ok((i, 0.0 - part.unit_member_seed(row, target, i)?)))
+                .map(|i| Ok((i, part.logp_member_seed(row, target, i)?)))
                 .collect::<PureResult<_>>()?;
             Some(LogpRowSeed::Indexed(entries))
         } else {
@@ -256,6 +256,31 @@ mod tests {
         assert!(tiny.nll > 0. && tiny.nll < 1e-38);
         assert!(matches!(tiny.seed,Some(LogpRowSeed::Indexed(ref v)) if v[0].0==2 && v[0].1>0.));
     }
+    #[test]
+    fn sparse_ascent_matches_dense_signed_zero_at_underflow() {
+        use crate::classification::RivalCrossEntropy;
+
+        let row = [0., 0., -200., -300.];
+        let pair = BoundPairLogpRow::new(&row, 0, [0, 1]).unwrap();
+        let outside = BoundOutsideRival {
+            selection: BoundOutsideSelection::Hardest,
+            pool: BoundOutsidePool::new(&[0, 1, 2]).unwrap(),
+        };
+        let Some(LogpRowSeed::Indexed(entries)) = outside.evaluate(&pair, true).unwrap().seed
+        else {
+            panic!("expected sparse seed");
+        };
+        let mut dense = [0.; 4];
+        RivalCrossEntropy { rivals: 2, mix: 1. }
+            .logp_row(&row, 0, Some(&mut dense))
+            .unwrap();
+        assert_eq!(dense[2].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(entries.len(), 3);
+        for (id, value) in entries {
+            assert_eq!(value.to_bits(), dense[id].to_bits());
+        }
+    }
+
     #[test]
     fn outside_target_keeps_the_exact_complement_loss_and_seed() {
         let p = BoundPairLogpRow::new(&[1., 4., 2., 3., 5., 0.], 4, [2, 3]).unwrap();

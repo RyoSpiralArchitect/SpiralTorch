@@ -2,7 +2,7 @@
 //! One candidate transform shared by full reports, sampling, and greedy ID-only decoding.
 use super::{
     checked_add, checked_mul, ngram_repression::FollowerIndex, require_derived_finite,
-    ResolvedZSpaceGenerationControlConfig, ZSpaceGenerationControlError,
+    CandidateScope, ResolvedZSpaceGenerationControlConfig, ZSpaceGenerationControlError,
 };
 use std::collections::HashMap;
 
@@ -19,7 +19,7 @@ impl<'c> CandidateRepression<'c> {
     pub(in crate::inference) fn new(
         history: &[u64],
         config: &'c ResolvedZSpaceGenerationControlConfig,
-        have_candidates: bool,
+        candidates: CandidateScope,
     ) -> Self {
         let tokens = &history[history.len().saturating_sub(config.repression_window)..];
         let window = if config.ngram_window == 0 {
@@ -29,14 +29,14 @@ impl<'c> CandidateRepression<'c> {
         };
         let prefix = &history[history.len().saturating_sub(window)..];
         let mut counts = HashMap::<u64, usize>::new();
-        for &id in tokens {
+        for &id in tokens.iter().filter(|&&id| candidates.includes(id)) {
             *counts.entry(id).or_default() += 1;
         }
         Self {
             config,
             counts,
             last: tokens.last().copied(),
-            followers: FollowerIndex::build(prefix, config, have_candidates),
+            followers: FollowerIndex::build(prefix, config, candidates),
             token_window_len: tokens.len(),
             ngram_window_len: prefix.len(),
         }
