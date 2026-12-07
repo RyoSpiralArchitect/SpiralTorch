@@ -11,7 +11,7 @@
 declare module "spiraltorch-wasm" {
     export type PairedGapKind = "binary" | "rank" | "weakest_lane" | "anchored_rank";
     export type CausalLmRoleSite = "history" | "residual" | "normalized";
-    export type PairedRoleDirection = "common" | "weakest";
+    export type PairedRoleDirection = "common" | "weakest" | "raw_maximin";
     export interface PairedRoleStep {
         schema: "spiraltorch.paired_role_step.v1";
         site: CausalLmRoleSite;

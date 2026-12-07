@@ -30,8 +30,13 @@ logits = left.role_cue_logits_at(shared, step["next_role"], 16.0, site="normaliz
 ```
 
 `common` bisects normalized ascent directions; `weakest` follows the smaller
-current margin. Either can be refused. `next_role` is the original role on
-refusal; a nonzero `trial_distance` describes the **trial**, not a committed
+current margin. Use `raw_maximin` to maximize the **smaller predicted change**
+in raw logit-margin units per unit of role travel. For example, for gradients
+`(16, 0)` and `(0, 1)`, its ray is proportional to `(1, 16)` instead of the
+equal-angle `(1, 1)`. A zero gradient, exact opposition or an unresolved
+numerical certificate produces no trial. All policies still check the two
+actual margins after rounding. `next_role` is the original role on refusal;
+a nonzero `trial_distance` describes the **trial**, not a committed
 change. The guards apply to these two prefixes only, not to unseen text.
 
 Rust exposes `NativeCausalLmKeyedReadout::propose_paired_role_step`. WASM

@@ -34,7 +34,7 @@ class _TokenCueRoute(TypedDict):
     negative_id: int
 
 _RoleSite = Literal["history", "residual", "normalized"]
-_PairedRoleDirection = Literal["common", "weakest"]
+_PairedRoleDirection = Literal["common", "weakest", "raw_maximin"]
 
 class _PairedRoleStep(TypedDict):
     schema: Literal["spiraltorch.paired_role_step.v1"]

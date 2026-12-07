@@ -51,7 +51,7 @@ try {
   };
   for (const site of ['history', 'residual', 'normalized']) {
     const before = logits(role, site), reports = {};
-    for (const direction of ['common', 'weakest']) {
+    for (const direction of ['common', 'weakest', 'raw_maximin']) {
       const p = JSON.parse(a.proposePairedRoleStepJson(b, shared, role, first, second, gain, site, cap, direction));
       assert.deepEqual(p.before_logits, before);
       assert(p.trial_distance >= 0 && p.trial_distance <= cap);

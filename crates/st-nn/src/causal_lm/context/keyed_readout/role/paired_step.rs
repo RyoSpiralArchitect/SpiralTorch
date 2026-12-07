@@ -1,6 +1,9 @@
 use super::super::margin::{exact_sum, norm, rounded_step, stored_distance};
 use super::*;
 
+#[path = "raw_maximin.rs"]
+mod raw_maximin;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CausalLmPairedRoleDirection {
@@ -8,6 +11,8 @@ pub enum CausalLmPairedRoleDirection {
     Common,
     /// Follow the smaller origin margin (equal raw weights at a tie).
     Weakest,
+    /// Maximize the smaller first-order change in the two raw logit margins.
+    RawMaximin,
 }
 
 impl CausalLmPairedRoleDirection {
@@ -15,7 +20,8 @@ impl CausalLmPairedRoleDirection {
         match name {
             "common" => Ok(Self::Common),
             "weakest" => Ok(Self::Weakest),
-            _ => Err("paired role direction must be common or weakest".into()),
+            "raw_maximin" => Ok(Self::RawMaximin),
+            _ => Err("paired role direction must be common, weakest or raw_maximin".into()),
         }
     }
 }
@@ -78,6 +84,7 @@ fn choose_direction(
     direction: CausalLmPairedRoleDirection,
 ) -> (Vec<f64>, f64) {
     let (v, floor) = match direction {
+        CausalLmPairedRoleDirection::RawMaximin => return raw_maximin::ray(a, b, norms),
         CausalLmPairedRoleDirection::Common => {
             let unit = |x, n| if n == 0. { 0. } else { x / n };
             // For two nonzero gradients this is the equal-angle ascent ray.
