@@ -152,6 +152,40 @@ mod tests {
     }
 
     #[test]
+    fn packed_wide_projection_preserves_lane_order_and_every_tail_length() {
+        const ROWS: usize = 3;
+        const COLS: usize = 9;
+        let stress = [1e25, 1., 2., -3., 1., -2., 4., 0., -1e25, 2., -1., -0.];
+        for inner in 1..=17 {
+            let lhs: Vec<f32> = (0..ROWS * inner)
+                .map(|i| [1., -1., 0.5, f32::from_bits(1)][(i / inner + i % inner) % 4])
+                .collect();
+            let rhs: Vec<f32> = (0..inner * COLS)
+                .map(|i| stress[(i / COLS + i % COLS) % stress.len()])
+                .collect();
+            let result = Tensor::from_vec(ROWS, inner, lhs.clone())
+                .unwrap()
+                .matmul_prepacked_wide(&packed(inner, COLS, rhs.clone()))
+                .unwrap();
+            for row in 0..ROWS {
+                for col in 0..COLS {
+                    let term = |k| f64::from(lhs[row * inner + k]) * f64::from(rhs[k * COLS + col]);
+                    let full = inner / 4 * 4;
+                    let [a, b, c, d] = std::array::from_fn(|lane| {
+                        (lane..full).step_by(4).fold(0.0, |sum, k| sum + term(k))
+                    });
+                    let expected = (full..inner).fold((a + b) + (c + d), |sum, k| sum + term(k));
+                    assert_eq!(
+                        result.data()[row * COLS + col].to_bits(),
+                        (expected as f32).to_bits(),
+                        "inner={inner} row={row} col={col}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wide_projection_rejects_bad_shapes_layouts_and_nonfinite_results() {
         let lhs = Tensor::from_vec(1, 2, vec![2., 2.]).unwrap();
         assert!(lhs.matmul_prepacked_wide(&packed(1, 1, vec![1.])).is_err());

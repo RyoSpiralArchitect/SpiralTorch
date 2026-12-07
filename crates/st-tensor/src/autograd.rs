@@ -188,6 +188,10 @@ enum AutogradOperation {
         labels: Arc<[i64]>,
         config: CrossEntropyConfig,
     },
+    CrossedRoleLoss {
+        input: AutogradTensor,
+        tokens: [usize; 2],
+    },
     Sum {
         input: AutogradTensor,
     },
@@ -234,6 +238,7 @@ impl AutogradOperation {
             Self::RowSoftmax { .. } => "row_softmax",
             Self::RowLogSoftmax { .. } => "row_log_softmax",
             Self::CrossEntropyWithLogits { .. } => "cross_entropy_with_logits",
+            Self::CrossedRoleLoss { .. } => "crossed_role_loss",
             Self::Sum { .. } => "sum",
             Self::Mean { .. } => "mean",
         }
@@ -259,6 +264,7 @@ impl AutogradOperation {
             | Self::RowSoftmax { input, .. }
             | Self::RowLogSoftmax { input }
             | Self::CrossEntropyWithLogits { input, .. }
+            | Self::CrossedRoleLoss { input, .. }
             | Self::Sum { input }
             | Self::Mean { input } => vec![input.clone()],
         }
@@ -391,6 +397,12 @@ impl AutogradOperation {
                 input
                     .value()
                     .cross_entropy_with_logits_backward(labels, *config, upstream)?,
+            )]),
+            Self::CrossedRoleLoss { input, tokens } => Ok(vec![(
+                input.clone(),
+                input
+                    .value()
+                    .crossed_role_loss_backward(*tokens, upstream)?,
             )]),
             Self::Sum { input } => {
                 let seed = scalar_value(upstream, "autograd_sum_seed")?;
@@ -649,6 +661,18 @@ impl AutogradTensor {
                 input: self.clone(),
                 labels: labels.into(),
                 config,
+            },
+        )
+    }
+
+    /// One crossed cue-by-layout training quartet; compose with ordinary CE
+    /// to also supervise the full vocabulary in the same backward pass.
+    pub fn crossed_role_loss(&self, tokens: [usize; 2]) -> PureResult<Self> {
+        Self::from_operation(
+            self.value().crossed_role_loss(tokens)?,
+            AutogradOperation::CrossedRoleLoss {
+                input: self.clone(),
+                tokens,
             },
         )
     }

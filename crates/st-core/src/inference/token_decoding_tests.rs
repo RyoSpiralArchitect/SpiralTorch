@@ -1,4 +1,7 @@
 use super::*;
+use crate::inference::generation_control::{
+    apply_zspace_generation_control, ZSpaceGenerationControlRequest,
+};
 
 fn candidates(scores: &[f64], config: TokenDecodingConfig) -> TokenCandidates {
     prepare_token_candidates(scores, &[], &config).unwrap()
@@ -117,7 +120,7 @@ fn zspace_uses_existing_probabilities_and_raw_top_k_before_repression() {
 }
 
 #[test]
-fn invalid_inputs_and_excessive_ngram_work_fail_closed() {
+fn indexed_phrases_admit_full_vocabulary_but_keep_input_limits() {
     for scores in [vec![], vec![f64::NAN], vec![f64::INFINITY]] {
         assert!(prepare_token_candidates(&scores, &[], &Default::default()).is_err());
     }
@@ -157,9 +160,43 @@ fn invalid_inputs_and_excessive_ngram_work_fail_closed() {
         },
         ..Default::default()
     };
-    assert!(config.validate(MAX_VOCABULARY, 1000).is_err());
+    assert!(config.validate(MAX_VOCABULARY, 1000).is_ok());
+    assert!(config.validate(MAX_VOCABULARY + 1, 1000).is_err());
     assert!(config.validate(10, 1000).is_ok());
     assert!(config.validate(10, MAX_HISTORY + 1).is_err());
+}
+
+#[test]
+fn full_vocabulary_long_history_repression_changes_the_winner_without_top_k() {
+    let mut logits = vec![-20.; 50_257];
+    logits[0] = 4.;
+    logits[1] = 3.5;
+    let history = vec![0; 256];
+    let cfg = TokenDecodingConfig {
+        top_p: 0.75,
+        distribution: TokenDistribution::ZSpace {
+            config: ZSpaceGenerationControlConfig {
+                ngram_size: 4,
+                ngram_window: 256,
+                ngram_decay: 1.,
+                ngram_repression_strength: 2.,
+                repression_strength: 0.,
+                last_token_repression: 0.,
+                ..Default::default()
+            },
+        },
+        ..Default::default()
+    };
+    let c = prepare_token_candidates_f32(&logits, &history, &cfg).unwrap();
+    assert_eq!(
+        (
+            c.greedy().raw_top_token,
+            c.greedy().token_id,
+            c.greedy().pre_nucleus_candidates
+        ),
+        (0, 1, 50_257)
+    );
+    assert_eq!(greedy_token_id_f32(&logits, &history, &cfg).unwrap(), 1);
 }
 
 // Independent full-sort oracle with the original summation chronology. No partial selector,
@@ -387,4 +424,122 @@ fn id_only_greedy_validates_and_respects_real_control_and_lowest_id_ties() {
         ..Default::default()
     };
     assert_eq!(greedy_token_id_f32(&[3., 2., 1.], &[0], &c).unwrap(), 1);
+}
+
+#[test]
+fn id_only_sample_matches_full_reference_at_each_cumulative_boundary() {
+    let scores = [-0.0f32, 1., 1., -3000., 3.5, 0., 4., -1., 2.];
+    let wide: Vec<_> = scores.iter().copied().map(f64::from).collect();
+    let h = [2, 1, 6, 2, 1, 6, 2, 1];
+    for distribution in [
+        TokenDistribution::Softmax { temperature: 0.01 },
+        TokenDistribution::Softmax { temperature: 1. },
+        TokenDistribution::ZSpace {
+            config: ZSpaceGenerationControlConfig {
+                ngram_size: 3,
+                ngram_repression_strength: 4.,
+                ngram_decay: 0.875,
+                ..Default::default()
+            },
+        },
+        TokenDistribution::ZSpace {
+            config: ZSpaceGenerationControlConfig {
+                entropy_target: Some(1.7),
+                ngram_size: 3,
+                ngram_repression_strength: 4.,
+                ..Default::default()
+            },
+        },
+    ] {
+        for top_k in [None, Some(1), Some(4), Some(8)] {
+            for top_p in [f64::MIN_POSITIVE, 0.5, 0.91, 1.] {
+                let cfg = TokenDecodingConfig {
+                    selection: TokenSelection::Sample,
+                    distribution: distribution.clone(),
+                    top_k,
+                    top_p,
+                };
+                let oracle = full_sort_reference(&wide, &h, &cfg);
+                let reported = prepare_token_candidates_f32(&scores, &h, &cfg).unwrap();
+                same_reports(&reported, &oracle);
+                let mut u = vec![0., f64::from_bits(1), f64::from_bits(1f64.to_bits() - 1)];
+                let mut c = 0.0;
+                for p in oracle.probabilities() {
+                    c += p;
+                    if c > 0. && c < 1. {
+                        u.push(f64::from_bits(c.to_bits() - 1));
+                        u.push(c);
+                        let next = f64::from_bits(c.to_bits() + 1);
+                        if next < 1. {
+                            u.push(next);
+                        }
+                    }
+                }
+                for draw in u {
+                    assert_eq!(
+                        sample_token_id_f32(&scores, &h, &cfg, draw).unwrap(),
+                        oracle.sample(draw).unwrap().token_id
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_selection_checks_nonfinite_logits_outside_both_seed_blocks() {
+    let mut row = vec![1.0_f32; 4097];
+    let cfg = TokenDecodingConfig {
+        selection: TokenSelection::Sample,
+        top_k: Some(8),
+        ..Default::default()
+    };
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        row[2009] = bad;
+        assert!(sample_token_id_f32(&row, &[], &cfg, 0.5)
+            .unwrap_err()
+            .to_string()
+            .contains("finite logits"));
+        assert!(prepare_token_candidates_f32(&row, &[], &cfg).is_err());
+    }
+}
+
+#[test]
+fn sampled_id_rejects_bad_draws_and_preserves_projection_error_priority() {
+    let sample = TokenDecodingConfig {
+        selection: TokenSelection::Sample,
+        ..Default::default()
+    };
+    for draw in [f64::NAN, f64::INFINITY, -0.01, 1.] {
+        let err = sample_token_id_f32(&[0., 1.], &[], &sample, draw).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            prepare_token_candidates_f32(&[0., 1.], &[], &sample)
+                .unwrap()
+                .sample(draw)
+                .unwrap_err()
+                .to_string()
+        );
+    }
+    let exploding = TokenDecodingConfig {
+        distribution: TokenDistribution::ZSpace {
+            config: ZSpaceGenerationControlConfig {
+                repression_strength: f64::MAX,
+                last_token_repression: f64::MAX,
+                ..Default::default()
+            },
+        },
+        ..sample
+    };
+    let e = sample_token_id_f32(&[2., 3., 1.], &[1, 1, 0], &exploding, f64::NAN)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("token_repression_penalty"));
+    assert_eq!(
+        e,
+        prepare_token_candidates_f32(&[2., 3., 1.], &[1, 1, 0], &exploding)
+            .unwrap_err()
+            .to_string()
+    );
+    assert!(sample_token_id_f32(&[0.], &[], &TokenDecodingConfig::default(), 0.).is_err());
 }

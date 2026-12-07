@@ -2,16 +2,21 @@
 //! Raw-logit top-k precedes control; nucleus filtering follows control. Ties use token ID.
 
 use super::generation_control::{
-    apply_zspace_generation_control, zspace_entropy, ZSpaceGenerationControlConfig,
-    ZSpaceGenerationControlRequest, ZSPACE_GENERATION_CONTROL_CONTRACT_VERSION,
+    decoding_probabilities, zspace_entropy, CandidateRepression,
+    ResolvedZSpaceGenerationControlConfig, ZSpaceGenerationControlConfig,
+    ZSPACE_GENERATION_CONTROL_CONTRACT_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+#[path = "token_shortlist.rs"]
+mod shortlist;
+use shortlist::{best_id, raw_shortlist, raw_top_k};
 
 pub type DecodingResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const MAX_VOCABULARY: usize = 1_048_576;
 pub const MAX_HISTORY: usize = 16_384;
-const MAX_NGRAM_COMPARISONS: usize = 16_777_216;
+// One prefix-table pass, one history pass (at most two comparisons per token each),
+// then one indexed lookup per candidate. Keep the existing work ceiling as a static guard.
+const _: () = assert!(4 * MAX_HISTORY + MAX_VOCABULARY <= 16_777_216);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -80,22 +85,6 @@ impl TokenDecodingConfig {
             }
             TokenDistribution::ZSpace { config } => {
                 config.resolve()?;
-                let history = history_length.min(if config.ngram_window == 0 {
-                    config.repression_window
-                } else {
-                    config.ngram_window
-                });
-                if config.ngram_size > 1
-                    && config.ngram_repression_strength > 0.0
-                    && history >= config.ngram_size
-                {
-                    let comparisons = candidates
-                        .checked_mul(history - config.ngram_size + 1)
-                        .and_then(|n| n.checked_mul(config.ngram_size - 1));
-                    if comparisons.is_none_or(|n| n > MAX_NGRAM_COMPARISONS) {
-                        return Err("token decoding ngram comparisons exceed budget".into());
-                    }
-                }
             }
         }
         Ok(())
@@ -137,17 +126,7 @@ impl TokenCandidates {
     }
     /// Uniform belongs to the caller's sealed RNG policy. Zero-mass tokens are never selected.
     pub fn sample(&self, uniform: f64) -> DecodingResult<TokenDecision> {
-        if !uniform.is_finite() || !(0.0..1.0).contains(&uniform) {
-            return Err("sampling uniform must be finite in [0, 1)".into());
-        }
-        let mut cumulative = 0.0;
-        for (i, &probability) in self.probabilities.iter().enumerate() {
-            cumulative += probability;
-            if uniform < cumulative {
-                return Ok(self.decision(i));
-            }
-        }
-        Ok(self.decision(self.ids.len() - 1))
+        Ok(self.decision(sample_index(&self.probabilities, uniform)?))
     }
     fn decision(&self, index: usize) -> TokenDecision {
         let mut report = self.report.clone();
@@ -157,33 +136,18 @@ impl TokenCandidates {
     }
 }
 
-fn rank<T: PartialOrd>(a: usize, b: usize, scores: &[T]) -> Ordering {
-    // Numeric comparison intentionally treats -0 and +0 as equal.
-    scores[b].partial_cmp(&scores[a]).unwrap().then(a.cmp(&b))
-}
-
-fn best_id<T: PartialOrd>(scores: &[T]) -> usize {
-    let mut best = 0;
-    for id in 1..scores.len() {
-        if scores[id] > scores[best] {
-            best = id;
+fn sample_index(probabilities: &[f64], uniform: f64) -> DecodingResult<usize> {
+    if !uniform.is_finite() || !(0.0..1.0).contains(&uniform) {
+        return Err("sampling uniform must be finite in [0, 1)".into());
+    }
+    let mut cumulative = 0.0;
+    for (i, &probability) in probabilities.iter().enumerate() {
+        cumulative += probability;
+        if uniform < cumulative {
+            return Ok(i);
         }
     }
-    best
-}
-
-fn raw_top_k<T: PartialOrd>(scores: &[T], k: usize) -> Vec<usize> {
-    if k == 1 {
-        return vec![best_id(scores)];
-    }
-    let mut ids: Vec<_> = (0..scores.len()).collect();
-    if k < ids.len() {
-        // The token ID completes the total order, including at a tied cutoff.
-        ids.select_nth_unstable_by(k - 1, |&a, &b| rank(a, b, scores));
-        ids.truncate(k);
-    }
-    ids.sort_unstable_by(|&a, &b| rank(a, b, scores));
-    ids
+    Ok(probabilities.len() - 1)
 }
 
 fn validate_inputs<T: Into<f64> + Copy>(
@@ -200,7 +164,8 @@ fn validate_inputs<T: Into<f64> + Copy>(
 }
 
 /// Select only the ID. Ordinary greedy softmax keeps its raw maximum for every
-/// admitted temperature/top-k/top-p. Controlled logits must still run the real policy.
+/// admitted temperature/top-k/top-p. Controlled greedy uses the same candidate
+/// penalties as sampling. Ambiguous numeric cases retain the exact full-projection errors.
 pub fn greedy_token_id_f32(
     logits: &[f32],
     history: &[usize],
@@ -209,14 +174,82 @@ pub fn greedy_token_id_f32(
     if config.selection != TokenSelection::Greedy {
         return Err("greedy token ID requires greedy selection".into());
     }
-    if matches!(config.distribution, TokenDistribution::Softmax { .. }) {
-        validate_inputs(logits, history, config)?;
-        Ok(best_id(logits))
-    } else {
-        Ok(prepare_token_candidates_f32(logits, history, config)?
-            .greedy()
-            .token_id)
+    validate_inputs(logits, history, config)?;
+    let TokenDistribution::ZSpace { config: control } = &config.distribution else {
+        return Ok(best_id(logits));
+    };
+    if let Some(id) = controlled_greedy(
+        logits,
+        history,
+        &control.resolve()?,
+        config.top_k.unwrap_or(logits.len()),
+    ) {
+        return Ok(id);
     }
+    Ok(prepare_token_candidates_f32(logits, history, config)?
+        .greedy()
+        .token_id)
+}
+
+fn controlled_greedy(
+    logits: &[f32],
+    history: &[usize],
+    config: &ResolvedZSpaceGenerationControlConfig,
+    k: usize,
+) -> Option<usize> {
+    let scale = config.softmax_config().greedy_scale_ceiling(k)?;
+    let history = control_history(history, config);
+    let transform = CandidateRepression::new(&history, config, true);
+    let mut best = None;
+    let mut largest_abs = 0.0_f64;
+    let mut consider = |id: usize| {
+        let (adjusted, _, _) = transform.adjust(id as u64, f64::from(logits[id])).ok()?;
+        if best.is_none_or(|(v, i)| adjusted > v || (adjusted == v && id < i)) {
+            best = Some((adjusted, id));
+        }
+        largest_abs = largest_abs.max(adjusted.abs());
+        Some(())
+    };
+    if k == logits.len() {
+        for id in 0..logits.len() {
+            consider(id)?;
+        }
+    } else {
+        for id in raw_shortlist(logits, k) {
+            consider(id)?;
+        }
+    }
+    // At any certified scale the best adjusted score has maximal scaled score,
+    // hence weight exp(0)=1 and positive mass. Every valid nucleus retains it.
+    // With at most MAX_VOCABULARY weights in [0,1], neither sum can overflow.
+    if (largest_abs * scale).is_finite() {
+        best.map(|(_, id)| id)
+    } else {
+        None
+    }
+}
+
+fn control_history(history: &[usize], config: &ResolvedZSpaceGenerationControlConfig) -> Vec<u64> {
+    let tail = config.repression_window.max(config.ngram_window);
+    history[history.len().saturating_sub(tail)..]
+        .iter()
+        .map(|&id| id as u64)
+        .collect()
+}
+
+/// Sample the exact filtered distribution without constructing a diagnostic report.
+/// The caller owns the uniform: supplying it never advances a second RNG here.
+pub fn sample_token_id_f32(
+    logits: &[f32],
+    history: &[usize],
+    config: &TokenDecodingConfig,
+    uniform: f64,
+) -> DecodingResult<usize> {
+    if config.selection != TokenSelection::Sample {
+        return Err("sampled token ID requires sample selection".into());
+    }
+    let pool = prepare_filtered(logits, history, config, |_| Ok(()))?;
+    Ok(pool.ids[sample_index(&pool.probabilities, uniform)?])
 }
 
 /// Native model logits need not be copied into a vocabulary-sized f64 vector.
@@ -242,6 +275,43 @@ fn prepare<T: Into<f64> + Copy + PartialOrd>(
     history: &[usize],
     config: &TokenDecodingConfig,
 ) -> DecodingResult<TokenCandidates> {
+    let pool = prepare_filtered(logits, history, config, |p| Ok(zspace_entropy(p)?))?;
+    let report = TokenDecision {
+        token_id: pool.ids[0],
+        probability: pool.probabilities[0],
+        entropy: zspace_entropy(&pool.probabilities)?,
+        control_entropy: pool.observation,
+        effective_temperature: pool.effective_temperature,
+        raw_top_token: pool.raw_top_token,
+        controlled_top_token: pool.controlled_top_token,
+        pre_nucleus_candidates: pool.pre_nucleus_candidates,
+        candidates: pool.ids.len(),
+        zspace_contract: pool.zspace_contract,
+    };
+    Ok(TokenCandidates {
+        ids: pool.ids.into_boxed_slice(),
+        probabilities: pool.probabilities.into_boxed_slice(),
+        report,
+    })
+}
+
+struct Filtered<O> {
+    ids: Vec<usize>,
+    probabilities: Vec<f64>,
+    observation: O,
+    effective_temperature: f64,
+    raw_top_token: usize,
+    controlled_top_token: usize,
+    pre_nucleus_candidates: usize,
+    zspace_contract: Option<&'static str>,
+}
+
+fn prepare_filtered<T: Into<f64> + Copy + PartialOrd, O>(
+    logits: &[T],
+    history: &[usize],
+    config: &TokenDecodingConfig,
+    observe: impl FnOnce(&[f64]) -> DecodingResult<O>,
+) -> DecodingResult<Filtered<O>> {
     validate_inputs(logits, history, config)?;
     let mut ids = raw_top_k(logits, config.top_k.unwrap_or(logits.len()));
     let raw_top_token = ids[0];
@@ -269,16 +339,19 @@ fn prepare<T: Into<f64> + Copy + PartialOrd>(
                 (None, weights, *temperature, None)
             }
             TokenDistribution::ZSpace { config } => {
-                let controlled = apply_zspace_generation_control(ZSpaceGenerationControlRequest {
-                    logits: ids.iter().map(|&id| logits[id].into()).collect(),
-                    token_ids: ids.iter().map(|&id| id as u64).collect(),
-                    recent_tokens: history.iter().map(|&id| id as u64).collect(),
-                    config: config.clone(),
-                })?;
+                let resolved = config.resolve()?;
+                let history = control_history(history, &resolved);
+                let transform = CandidateRepression::new(&history, &resolved, true);
+                let adjusted = ids
+                    .iter()
+                    .map(|&id| transform.adjust(id as u64, logits[id].into()).map(|x| x.0))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (probabilities, temperature) =
+                    decoding_probabilities(&adjusted, resolved.softmax_config())?;
                 (
-                    Some(controlled.adjusted_logits),
-                    controlled.probabilities,
-                    controlled.effective_temperature,
+                    Some(adjusted),
+                    probabilities,
+                    temperature,
                     Some(ZSPACE_GENERATION_CONTROL_CONTRACT_VERSION),
                 )
             }
@@ -286,7 +359,8 @@ fn prepare<T: Into<f64> + Copy + PartialOrd>(
     if probabilities.iter().any(|p| !p.is_finite() || *p < 0.0) {
         return Err("token distribution produced invalid probabilities".into());
     }
-    let control_entropy = zspace_entropy(&probabilities)?;
+    // Reports measure this before adjusted ranking. ID-only selection does not observe it.
+    let observation = observe(&probabilities)?;
     let pre_nucleus_candidates = ids.len();
     if let Some(adjusted) = adjusted {
         let mut order: Vec<_> = (0..ids.len()).collect();
@@ -322,25 +396,22 @@ fn prepare<T: Into<f64> + Copy + PartialOrd>(
     for p in &mut probabilities {
         *p /= mass;
     }
-    let report = TokenDecision {
-        token_id: ids[0],
-        probability: probabilities[0],
-        entropy: zspace_entropy(&probabilities)?,
-        control_entropy,
+    Ok(Filtered {
+        ids,
+        probabilities,
+        observation,
         effective_temperature,
         raw_top_token,
         controlled_top_token,
         pre_nucleus_candidates,
-        candidates: kept,
         zspace_contract,
-    };
-    Ok(TokenCandidates {
-        ids: ids.into_boxed_slice(),
-        probabilities: probabilities.into_boxed_slice(),
-        report,
     })
 }
 
 #[cfg(test)]
 #[path = "token_decoding_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "controlled_greedy_tests.rs"]
+mod controlled_greedy_tests;

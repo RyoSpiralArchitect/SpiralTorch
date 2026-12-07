@@ -4,13 +4,46 @@ use super::*;
 
 pub const MAX_RIVAL_CLASSES: usize = 32;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RivalCrossEntropy {
     pub rivals: usize,
     pub mix: f64,
 }
 
+/// Restricted loss and the actual strongest incorrect ID, selected from all classes.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct RivalRowScore {
+    pub strongest_rival_id: usize,
+    pub target_minus_best_rival: f64,
+    pub rival_nll: f64,
+}
+
 impl RivalCrossEntropy {
+    /// Score the deployed row and (optionally) blend its log-probability ascent
+    /// seed. The caller supplies the full CE already measured on this same row.
+    /// At zero mix or full support the full CE and seed are preserved bitwise.
+    pub fn logp_row_with_nll(
+        self,
+        row: &[f32],
+        target: usize,
+        full_nll: f64,
+        full_logp_seed: Option<&mut [f32]>,
+    ) -> PureResult<(f64, RivalRowScore)> {
+        if !full_nll.is_finite() || full_nll < 0. {
+            return Err(TensorError::InvalidValue {
+                label: "rival blend requires finite nonnegative full CE",
+            });
+        }
+        let score = self.logp_row(row, target, full_logp_seed)?;
+        let nll = if self.mix == 0. || self.rivals == row.len() - 1 {
+            full_nll
+        } else {
+            (1. - self.mix) * full_nll + self.mix * score.rival_nll
+        };
+        Ok((nll, score))
+    }
+
     pub fn validate(self, classes: usize) -> PureResult<()> {
         if self.rivals == 0 || self.rivals > MAX_RIVAL_CLASSES || self.rivals >= classes {
             return Err(TensorError::InvalidValue {
@@ -23,6 +56,50 @@ impl RivalCrossEntropy {
             });
         }
         Ok(())
+    }
+
+    /// Score one row and, if supplied, blend its full log-probability ascent
+    /// seed in place. Unlike the batch CE VJP, this seed is not negated or
+    /// divided by a batch size. Zero mix and a full rival set preserve its bits.
+    pub fn logp_row(
+        self,
+        row: &[f32],
+        target: usize,
+        full_logp_seed: Option<&mut [f32]>,
+    ) -> PureResult<RivalRowScore> {
+        self.validate(row.len())?;
+        TargetClassScore::validate_domain(row.len(), target)?;
+        if row.iter().any(|x| !x.is_finite())
+            || full_logp_seed
+                .as_ref()
+                .is_some_and(|g| g.len() != row.len() || g.iter().any(|x| !x.is_finite()))
+        {
+            return Err(TensorError::InvalidValue {
+                label: "rival logp needs a finite row and matching finite seed",
+            });
+        }
+        let mut rivals = Vec::with_capacity(self.rivals);
+        strongest_rivals(row, target, self.rivals, &mut rivals);
+        let best = rivals[0];
+        let restricted = RestrictedRow::new(row, target, &rivals, f64::from(row[best]));
+        if let Some(seed) = full_logp_seed.filter(|_| self.mix != 0. && self.rivals < row.len() - 1)
+        {
+            rivals.sort_unstable();
+            for (v, ce) in seed
+                .iter_mut()
+                .zip(restricted.ce_direction(row, target, &rivals))
+            {
+                *v = checked_f32(
+                    (1. - self.mix) * f64::from(*v) - self.mix * ce,
+                    "rival_logp_seed",
+                )?;
+            }
+        }
+        Ok(RivalRowScore {
+            strongest_rival_id: best,
+            target_minus_best_rival: restricted.margin,
+            rival_nll: restricted.loss,
+        })
     }
 }
 
@@ -91,6 +168,41 @@ impl RestrictedRow {
         }
     }
 
+    fn member_direction(&self, row: &[f32], gold: usize, id: usize) -> f64 {
+        if id == gold {
+            -self.wrong_mass / self.partition
+        } else {
+            (f64::from(row[id]) - self.peak).exp() / self.partition
+        }
+    }
+
+    pub(super) fn unit_member_seed(&self, row: &[f32], gold: usize, id: usize) -> PureResult<f32> {
+        // Match blend into an initially +0 seed before the final cast, even for -0.
+        checked_f32(
+            0.0 + self.member_direction(row, gold, id),
+            "rival_ce_gradient",
+        )
+    }
+
+    fn ce_direction<'a>(
+        &'a self,
+        row: &'a [f32],
+        gold: usize,
+        sorted: &'a [usize],
+    ) -> impl Iterator<Item = f64> + 'a {
+        let mut cursor = 0;
+        (0..row.len()).map(move |i| {
+            if i == gold {
+                self.member_direction(row, gold, i)
+            } else if sorted.get(cursor) == Some(&i) {
+                cursor += 1;
+                self.member_direction(row, gold, i)
+            } else {
+                0.0
+            }
+        })
+    }
+
     pub fn blend(
         &self,
         row: &[f32],
@@ -100,16 +212,7 @@ impl RestrictedRow {
         n: usize,
         mix: f64,
     ) -> PureResult<()> {
-        let mut cursor = 0;
-        for (i, v) in grad.iter_mut().enumerate() {
-            let restricted = if i == gold {
-                -self.wrong_mass / self.partition
-            } else if sorted.get(cursor) == Some(&i) {
-                cursor += 1;
-                (f64::from(row[i]) - self.peak).exp() / self.partition
-            } else {
-                0.0
-            };
+        for (v, restricted) in grad.iter_mut().zip(self.ce_direction(row, gold, sorted)) {
             *v = checked_f32(
                 (1.0 - mix) * f64::from(*v) + mix * restricted / n as f64,
                 "rival_ce_gradient",

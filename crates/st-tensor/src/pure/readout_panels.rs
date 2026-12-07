@@ -1,5 +1,8 @@
 //! CPU vocabulary projection with one cached orientation and a zero-copy pullback source.
 use super::*;
+mod indexed;
+#[cfg(all(target_arch = "wasm32", feature = "wasm-readout-simd128"))]
+mod wasm_lanes;
 
 const LANES: usize = 8;
 
@@ -28,6 +31,16 @@ fn source_stripe_shape(rows: usize, features: usize, vocab: usize) -> bool {
 }
 
 impl CpuReadoutPanels {
+    /// Compiled implementation for full eight-output panels; the compact tail is scalar.
+    pub const FULL_PANEL_KERNEL: &'static str = if cfg!(all(
+        target_arch = "wasm32",
+        feature = "wasm-readout-simd128"
+    )) {
+        "wasm_simd128_x2"
+    } else {
+        "portable_rust"
+    };
+
     pub fn from_packed(source: &PackedB) -> PureResult<Self> {
         if source.layout() != PackedLayout::ColMajor {
             return Err(TensorError::UnsupportedLayout {
@@ -187,6 +200,12 @@ impl Product<'_> {
             data.insert("packed_layout".into(), layout.into());
             data.insert("rhs_transpose".into(), transpose.into());
             data.insert("kernel".into(), kernel.into());
+            if matches!(self, Self::Forward(_)) && rows != 0 && inner != 0 && cols >= LANES {
+                data.insert(
+                    "full_panel_kernel".into(),
+                    CpuReadoutPanels::FULL_PANEL_KERNEL.into(),
+                );
+            }
             data.insert("accumulator_dtype".into(), dtype.into());
         });
         Ok(output)
@@ -315,6 +334,12 @@ fn forward_panels(dst: &mut [f32], lhs: &[f32], panels: &[f32], inner: usize, co
     for (out, row) in dst.chunks_exact_mut(cols).zip(lhs.chunks_exact(inner)) {
         let (prefix, rest) = out.split_at_mut(full_cols);
         if !prefix.is_empty() {
+            #[cfg(all(target_arch = "wasm32", feature = "wasm-readout-simd128"))]
+            // This separately built module requires fixed-width WASM SIMD at validation time.
+            unsafe {
+                wasm_lanes::project(prefix.as_chunks_mut::<LANES>().0, row, full)
+            };
+            #[cfg(not(all(target_arch = "wasm32", feature = "wasm-readout-simd128")))]
             for (cells, weights) in prefix
                 .as_chunks_mut::<LANES>()
                 .0
