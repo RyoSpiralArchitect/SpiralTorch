@@ -35,7 +35,7 @@ report.bound_role = checkBoundRole(M, models, boundRole, process.env.ST_BOUND_RO
   ? JSON.parse(readFileSync(process.env.ST_BOUND_ROLE_BRIDGE)) : undefined,
   process.env.ST_BOUND_ROLE_HANDOFF
     ? value => writeFileSync(process.env.ST_BOUND_ROLE_HANDOFF, JSON.stringify(value), {flag:'wx'})
-    : undefined);
+    : undefined, wasm);
 report.role_sites = checkRoleSites(M, models, roleSiteCase, process.env.ST_ROLE_SITE_BRIDGE
   ? JSON.parse(readFileSync(process.env.ST_ROLE_SITE_BRIDGE)) : undefined, contrastWitness);
 report.role_margin = checkRoleMargin(M,models,process.env.ST_ROLE_MARGIN_BRIDGE

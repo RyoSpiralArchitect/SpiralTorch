@@ -1,5 +1,5 @@
 // Exercise the actual WASM binding; an optional native handoff adds cross-client checks.
-export function checkBoundRole(M, fixture, spec, native, handoff) {
+export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
   const need = (ok, why) => { if (!ok) throw Error('bound role: ' + why); };
   const reject = fn => {
     try { fn()?.free?.(); } catch { return; }
@@ -55,7 +55,29 @@ export function checkBoundRole(M, fixture, spec, native, handoff) {
     need(JSON.parse(maxCut.payload).decoding.config.distribution.config.repression_window === 0xffffffff,
       'portable maximum window was truncated');
     const maxResume = own(artifact.restoreGenerator(rebuilt,maxCut.payload,maxCut.id,ids));
-    need(identical(step(maxResume),step(maxWindow)), 'portable window restore changed a decision');
+    const firstMax = JSON.stringify(step(maxWindow));
+    need(JSON.stringify(step(maxResume)) === firstMax, 'portable window restore changed a decision');
+    if (wasm) {
+      const ptr = wasm.__wbindgen_malloc(ids.byteLength,4) >>> 0;
+      const aliased = () => new Uint32Array(wasm.memory.buffer,ptr,ids.length);
+      try {
+        aliased().set(ids);
+        const started = own(artifact.generator(view,aliased(),windowConfig(0xffffffff)));
+        const restored = own(artifact.restoreGenerator(rebuilt,maxCut.payload,maxCut.id,aliased()));
+        aliased().fill(0);
+        wasm.memory.grow(0);
+        need(JSON.stringify(step(started)) === firstMax && JSON.stringify(step(restored)) === firstMax,
+          'module-backed input changed a decision');
+      } finally { wasm.__wbindgen_free(ptr,ids.byteLength,4); }
+    }
+    if (typeof ArrayBuffer.prototype.resize === 'function') {
+      const buffer = new ArrayBuffer(ids.byteLength,{maxByteLength:ids.byteLength * 2});
+      const input = new Uint32Array(buffer);
+      input.set(ids);
+      const restored = own(artifact.restoreGenerator(rebuilt,maxCut.payload,maxCut.id,input));
+      buffer.resize(0);
+      need(JSON.stringify(step(restored)) === firstMax, 'resizable input changed a decision');
+    }
     reject(() => artifact.generator(view,ids,windowConfig(0x100000000)));
     const cursor = own(artifact.generator(view,ids,spec.config_json));
     const reports = Array.from({length:spec.cut},()=>step(cursor));
