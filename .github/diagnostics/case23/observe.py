@@ -19,6 +19,8 @@ WHEEL_SHA = "1e680afc419b2fa8acd16d55855eccfa0ed14af76cbe863d522e2c68a33dd1b8"
 BOUND = 2 * 1024 * 1024
 EXPECTED = dict(image_os="macos26", image_version="20261130.0538.1", os="26.7.2", build="25G332",
                 machine="arm64", release="25.6.0", runner_os="macOS", runner_arch="ARM64", hosted="github-hosted",
+                kernel="Darwin Kernel Version 25.6.0: Mon Oct 12 00:39:04 PDT 2026; root:xnu-12377.161.15.701.48~2/RELEASE_ARM64_VMAPPLE",
+                python_location="/Users/runner/hostedtoolcache/Python/3.12.10/arm64",
                 python="3.12.10 (v3.12.10:0cc81280367, Apr  8 2025, 08:46:59) [Clang 13.0.0 (clang-1300.0.29.30)]")
 PACKETS = {
     "wheel.zip": (14682870, "4c4474e7240ae7b81197d7481f2fb231d966080c8324b58cc2c4355761bd0ba8"),
@@ -50,17 +52,20 @@ def current():
                 os=subprocess.check_output(["/usr/bin/sw_vers","-productVersion"],text=True).strip(),
                 build=subprocess.check_output(["/usr/bin/sw_vers","-buildVersion"],text=True).strip(),
                 release=platform.release(), machine=platform.machine(), runner_os=os.environ.get("RUNNER_OS"),
-                runner_arch=os.environ.get("RUNNER_ARCH"), hosted=os.environ.get("HOSTED_KIND"), python=sys.version)
+                runner_arch=os.environ.get("RUNNER_ARCH"), hosted=os.environ.get("HOSTED_KIND"), python=sys.version,
+                kernel=platform.version(), python_location=os.environ.get("pythonLocation"))
 
 
 def admit():
     actual = current()
-    save("environment.json", dict(expected=EXPECTED, actual=actual, match=actual==EXPECTED))
+    save("environment.json", dict(expected=EXPECTED, actual=actual, match=actual==EXPECTED,
+         observed_interpreter_sha256=sha(Path(sys.executable).resolve().read_bytes()),
+         historical_interpreter_sha256=None))
     require(actual == EXPECTED, "original runner image, OS build or Python does not match; no model execution")
 
 
 def roster(data, run):
-    require(data == {"count": 1, "ids": [int(run)]}, "not the sole dispatch at this ref and source")
+    require(data == {"count": 1, "ids": [int(run)]}, "not the sole dispatch for this branch")
 
 
 def case_names(raw):
@@ -144,9 +149,16 @@ def supervise():
     require(not timed_out and rc==0,"first diagnostic did not complete; preserve evidence without retry")
 
 
+def run_mode(mode):
+    try:
+        if mode=="roster":
+            roster(json.loads((E/"roster.json").read_bytes()),os.environ["GITHUB_RUN_ID"])
+        else:
+            {"admit":admit,"prepare":prepare,"execute":execute,"supervise":supervise}[mode]()
+    except Exception as error:
+        save(mode+"-failure.json", dict(stage=mode, error=type(error).__name__, reason=str(error)))
+        raise
+
+
 if __name__=="__main__":
-    mode=sys.argv[1]
-    if mode=="roster":
-        roster(json.loads((ROOT/"roster.json").read_bytes()),os.environ["GITHUB_RUN_ID"])
-    else:
-        {"admit":admit,"prepare":prepare,"execute":execute,"supervise":supervise}[mode]()
+    run_mode(sys.argv[1])

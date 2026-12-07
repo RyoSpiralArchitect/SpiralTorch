@@ -38,6 +38,21 @@ class Gates(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.roster(bad,"9")
 
+    def test_wrong_archive_reason_survives_without_an_attempt(self):
+        (self.root/"wheel.zip").write_bytes(b"bad")
+        with self.assertRaisesRegex(ValueError, "wrong artifact: wheel.zip"):
+            m.run_mode("prepare")
+        self.assertEqual(json.loads((self.root/"prepare-failure.json").read_text()),
+                         {"stage":"prepare","error":"ValueError","reason":"wrong artifact: wheel.zip"})
+        self.assertFalse((self.root/"attempt.json").exists())
+
+    def test_earlier_branch_dispatch_blocks_before_model(self):
+        (self.root/"roster.json").write_text('{"count":2,"ids":[5,9]}')
+        with patch.dict(os.environ, GITHUB_RUN_ID="9"), self.assertRaises(ValueError):
+            m.run_mode("roster")
+        self.assertTrue((self.root/"roster-failure.json").is_file())
+        self.assertFalse((self.root/"attempt.json").exists())
+
     def mock_study(self, adapter="Metal", status="completed"):
         native=(self.root/"native.so").resolve()
         study=MagicMock(request_sha256=m.REQ)

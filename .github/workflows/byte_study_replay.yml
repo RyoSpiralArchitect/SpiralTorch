@@ -31,6 +31,7 @@ jobs:
       SPIRALTORCH_STRICT_GPU: '1'
     steps:
       - name: Pin this dispatch and prepare private evidence
+        id: pin
         env:
           HOSTED_KIND: ${{ runner.environment }}
         run: |
@@ -49,6 +50,7 @@ jobs:
           printf '%s  %s\n' e2020b073c44f692685a24d6abc378817eb81ffaaf49fd0531ef8565f767f2f5 "$root/age.tgz" | shasum -a 256 --check
           tar -xzf "$root/age.tgz" -C "$root" age/age
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        id: checkout
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -56,42 +58,58 @@ jobs:
           sparse-checkout: |
             /.github/diagnostics/case23/
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        id: python
         with:
           python-version: '3.12.10'
       - name: Match original runner before training and verify first dispatch
+        id: admit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           umask 077
           python -I -S -B "$CODE" admit
-          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/byte_study_replay.yml/runs" -f head_sha="$GITHUB_SHA" -f branch="${GITHUB_REF#refs/heads/}" -f event=workflow_dispatch -F per_page=2 --jq '{count:.total_count,ids:[.workflow_runs[].id]}' > "$CASE_ROOT/roster.json"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/byte_study_replay.yml/runs" -f branch="${GITHUB_REF#refs/heads/}" -f event=workflow_dispatch -F per_page=2 --jq '{count:.total_count,ids:[.workflow_runs[].id]}' > "$CASE_ROOT/evidence/roster.json" 2>"$CASE_ROOT/evidence/roster-fetch.stderr"
           python -I -S -B "$CODE" roster
       - name: Fetch only the original two public CI archives
+        id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           umask 077
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16107024417/zip" > "$CASE_ROOT/wheel.zip"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16113930358/zip" > "$CASE_ROOT/failure.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16107024417/zip" > "$CASE_ROOT/wheel.zip" 2>"$CASE_ROOT/evidence/wheel-fetch.stderr"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16113930358/zip" > "$CASE_ROOT/failure.zip" 2>"$CASE_ROOT/evidence/input-fetch.stderr"
           python -I -S -B "$CODE" prepare
       - name: Install original wheel without dependencies or a build
+        id: install
         run: |
           set -euo pipefail
+          umask 077
+          exec 2>"$CASE_ROOT/evidence/install.stderr"
           python -m venv "$CASE_ROOT/venv"
           "$CASE_ROOT/venv/bin/python" -m pip --disable-pip-version-check install --no-index --no-deps --no-cache-dir --no-compile "$CASE_ROOT/"*.whl
       - name: Observe one uninterrupted synthetic study
+        id: observe
         run: |
           set -euo pipefail
           umask 077
           "$CASE_ROOT/venv/bin/python" -I -B "$CODE" supervise
       - name: Seal available evidence, including a preflight denial
         if: always()
+        env:
+          PIN: ${{ steps.pin.outcome }}
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          PYTHON_SETUP: ${{ steps.python.outcome }}
+          ADMIT: ${{ steps.admit.outcome }}
+          FETCH: ${{ steps.fetch.outcome }}
+          INSTALL: ${{ steps.install.outcome }}
+          OBSERVE: ${{ steps.observe.outcome }}
         run: |
           set -euo pipefail
           umask 077
           test -x "$CASE_ROOT/age/age"
+          printf 'pin=%s\ncheckout=%s\npython_setup=%s\nadmit=%s\nfetch=%s\ninstall=%s\nobserve=%s\n' "$PIN" "$CHECKOUT" "$PYTHON_SETUP" "$ADMIT" "$FETCH" "$INSTALL" "$OBSERVE" > "$CASE_ROOT/evidence/steps.txt"
           tar -czf "$CASE_ROOT/evidence.tgz" -C "$CASE_ROOT/evidence" .
           "$CASE_ROOT/age/age" -e -r age170kpd8tgc705mhu4hxzq2qr7uraf53v4nlevqsf7p4n52cjfx95sag20f3 -o "$CASE_ROOT/sealed/result.tgz.age" "$CASE_ROOT/evidence.tgz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
