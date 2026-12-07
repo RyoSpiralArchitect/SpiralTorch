@@ -57,6 +57,11 @@ export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
     const maxResume = own(artifact.restoreGenerator(rebuilt,maxCut.payload,maxCut.id,ids));
     const firstMax = JSON.stringify(step(maxWindow));
     need(JSON.stringify(step(maxResume)) === firstMax, 'portable window restore changed a decision');
+    const padded = Uint32Array.of(0,...ids,0);
+    const sub = padded.subarray(1,-1);
+    Object.defineProperty(sub,'length',{value:1});
+    const ranged = own(artifact.generator(view,sub,windowConfig(0xffffffff)));
+    need(JSON.stringify(step(ranged)) === firstMax, 'prompt did not use the intrinsic view range');
     if (wasm) {
       const ptr = wasm.__wbindgen_malloc(ids.byteLength,4) >>> 0;
       const aliased = () => new Uint32Array(wasm.memory.buffer,ptr,ids.length);

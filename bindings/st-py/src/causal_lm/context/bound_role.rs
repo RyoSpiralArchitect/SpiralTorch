@@ -201,10 +201,10 @@ impl PyBoundRoleReadout {
         gain: &Bound<'_, PyAny>,
         site: &Bound<'_, PyString>,
     ) -> PyResult<Vec<f32>> {
+        let site = CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?;
+        let gain = gain_value(gain)?;
         let b = hidden_row(shared, self.width(), "shared cue")?;
         let m = hidden_row(role, self.role_values(), "role matrix")?;
-        let gain = gain_value(gain)?;
-        let site = CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?;
         py.detach(|| self.0.role_logits(&b, &m, gain, site))
             .map_err(error)
     }

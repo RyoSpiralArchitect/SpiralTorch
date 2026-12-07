@@ -32,6 +32,7 @@ const GPT2_LIMITS: CausalLmLimits = CausalLmLimits {
 const proto = Object.getPrototypeOf(Uint8Array.prototype);
 const getter = (p, k) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(p, k).get);
 const brand = getter(proto, Symbol.toStringTag), length = getter(proto, 'length');
+const offset = getter(proto, 'byteOffset');
 const buffer = getter(proto, 'buffer'), ordinary = getter(ArrayBuffer.prototype, 'byteLength');
 const wasmBuffer = getter(WebAssembly.Memory.prototype, 'buffer');
 const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')
@@ -64,8 +65,9 @@ export function causalLmStableIds(value, admitted, memory) {
     const backing = buffer(value);
     // Model admission and hashing may grow linear memory. Fixed host arrays can
     // wait for successful admission; aliases and resizable views cannot.
+    // Expose only the intrinsic range, never caller-provided view properties.
     return backing === wasmBuffer(memory) || (resizable && resizable(backing))
-        ? causalLmIdSnapshot(value, admitted) : value;
+        ? causalLmIdSnapshot(value, admitted) : new Words(backing, offset(value), admitted);
 }
 export function causalLmMenuSnapshot(prompt, n, choices, k) {
     if (length(prompt) !== n || length(choices) !== k)

@@ -109,6 +109,8 @@ class BoundRoleTest(unittest.TestCase):
         v = Unreadable()
         a = self.readout([2, 9, 7, 1, 4])
         b = self.readout([5, 9, 7, 1, 4])
+        with self.assertRaises(ValueError):
+            a.role_logits(v, v, 1, site="x" * 33)
         with self.assertRaisesRegex(ValueError, "gradient values"):
             st.prepare_paired_bound_role_origin([(a, b, 7, 4)], v, v, 1, site="residual", max_gradient_values=0)
         for call in (st.propose_paired_bound_role_common_step, st.propose_paired_role_common_step):
@@ -295,13 +297,13 @@ class BoundRoleTest(unittest.TestCase):
                 raise AssertionError("IDs read before rejection")
 
         with self.assertRaises(ValueError):
-            prepare(SITE, NoRead(len(prefix)), **(args | dict(bind_positions=[3, 5])))
+            prepare(SITE, NoRead(len(prefix)), **dict(args, bind_positions=[3, 5]))
         with self.assertRaises(ValueError):
-            root.bind_suffix(NoRead(len(plus)), **(route | dict(position=4)))
+            root.bind_suffix(NoRead(len(plus)), **dict(route, position=4))
         with self.assertRaises(ValueError):
             root.bind_suffix(NoRead(len(plus) + 1), **route)
         with self.assertRaises((TypeError, ValueError)):
-            root.bind_suffix(NoRead(len(plus)), **(route | dict(position=True)))
+            root.bind_suffix(NoRead(len(plus)), **dict(route, position=True))
         first = root.bind_suffix(plus, **route)
         second = root.bind_suffix(minus, **route)
         self.assertEqual((first.cache_values, second.cache_values), (cap, cap))
