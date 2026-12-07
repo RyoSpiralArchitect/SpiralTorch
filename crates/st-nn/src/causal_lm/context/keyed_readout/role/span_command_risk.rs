@@ -1,11 +1,20 @@
 //! Learn a bounded hard routing threshold from counterfactual teacher-forced losses.
-use super::super::continuation::raw_score;
+use super::super::continuation::{raw_score, RawScore};
 use super::*;
 use crate::causal_lm::{span_command::TICK_SCALE, sum::Sum};
 
 use crate::causal_lm::span_delegate_response::NativeCausalLmSpanDelegateResponse as FrozenResponse;
+use crate::causal_lm::span_response_route::CausalLmSpanResponseRouteAnswer as RouteAnswer;
+#[path = "span_choice_teacher.rs"]
+mod choice_teacher;
 #[path = "span_command_direction_fit.rs"]
 mod direction;
+#[path = "span_instruction_candidate_inspect.rs"]
+mod instruction_candidate_inspect;
+#[path = "span_instruction_choice_fit.rs"]
+mod instruction_choice_fit;
+#[path = "span_instruction_pair_fit.rs"]
+mod instruction_pair_fit;
 #[path = "span_response_route_fit.rs"]
 mod response_route_fit;
 pub use direction::{CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate};
@@ -90,12 +99,15 @@ fn mean(xs: &[f64]) -> f64 {
     s.mean(xs.len() as u64)
 }
 
-fn loss(z: &Tensor, id: usize) -> CausalLmResult<f64> {
-    let row = z.data();
-    if id >= row.len() || row.iter().any(|x| !x.is_finite()) {
+fn checked_score<const N: usize>(row: &[f32], ids: [usize; N]) -> CausalLmResult<RawScore> {
+    if N == 0 || ids.iter().any(|&id| id >= row.len()) || row.iter().any(|x| !x.is_finite()) {
         return Err("invalid command-risk logit row".into());
     }
-    Ok(raw_score(row, id).nll)
+    Ok(raw_score(row, ids[0]))
+}
+
+fn loss(z: &Tensor, id: usize) -> CausalLmResult<f64> {
+    Ok(checked_score(z.data(), [id])?.nll)
 }
 
 fn risk(cases: &[Case], t: i16) -> f64 {
@@ -206,39 +218,99 @@ impl NativeCausalLmSpanCommandRiskFit {
     ) -> CausalLmResult<(CausalLmSpanCommandRiskAnswer, Option<Vec<f64>>)> {
         let k = targets.len();
         self.input_counts(prefix, suffix.len(), k)?;
-        learning::check_ids(&self.head, self.policy, suffix, targets)?;
         let prompt = prefix.physical_query_digest(suffix);
         let pos = match self.cases.binary_search_by_key(&prompt, |c| c.prompt) {
             Ok(_) => return Err("duplicate physical command-risk prompt".into()),
             Err(at) => at,
         };
-        let span = self.head.query_span(self.policy)?;
-        let (mut obs, slot) = self.policy.locate_with_declaration(
-            prefix.token_count(),
-            suffix,
-            prefix.query_keys(),
-            span,
-        );
-        let command = self.head.inspect_command(
+        let (answer, slot) = self.head.score_frozen_answer(
+            &self.gate,
+            self.policy,
+            response,
             prefix,
             suffix,
-            self.policy,
+            targets,
+            0,
+        )?;
+        let branches = &answer.branches;
+        // Sort by physical ID so input order cannot change a reduction or tie break.
+        self.cases.try_reserve(1)?;
+        self.cases.insert(
+            pos,
+            Case {
+                prompt,
+                score: branches.command.score,
+                command_id: branches.command.command_id,
+                slot: slot.map(|v| v.slot),
+                values: slot
+                    .filter(|_| self.capture_values && branches.command.score.is_some())
+                    .map(DeclaredValues::contrast),
+                closed_nll: mean(answer.response_nll.as_deref().unwrap_or(&branches.base_nll)),
+                role_nll: branches.role_nll.as_deref().map(mean),
+            },
+        );
+        self.decisions += k;
+        Ok((answer.branches, answer.response_nll))
+    }
+}
+
+impl NativeCausalLmBoundRoleArtifact {
+    fn frozen_command<'a>(
+        &self,
+        gate: &NativeCausalLmSpanCommandGate,
+        policy: CausalLmSpanQueryPolicy,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        suffix: &'a [usize],
+        span: ValueSpans,
+    ) -> CausalLmResult<(
+        CausalLmSpanQueryObservation,
+        Option<DeclaredValues<'a>>,
+        SpanCommandDecision,
+    )> {
+        let (mut obs, slot) =
+            policy.locate_with_declaration(prefix.token_count(), suffix, prefix.query_keys(), span);
+        let command = self.inspect_command(
+            prefix,
+            suffix,
+            policy,
             (&mut obs, slot),
-            &self.gate,
+            gate,
             (SpanCommandMode::Geometry, None),
         )?;
+        Ok((obs, slot, command))
+    }
+
+    // Neither a standalone teacher nor a paired candidate needs to clone the
+    // three experts, fingerprint the prompt, or allocate a one-use fit batch.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_frozen_answer<'a>(
+        &self,
+        gate: &NativeCausalLmSpanCommandGate,
+        policy: CausalLmSpanQueryPolicy,
+        response: Option<&FrozenResponse>,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        suffix: &'a [usize],
+        targets: &[usize],
+        field_start: usize,
+    ) -> CausalLmResult<(RouteAnswer, Option<DeclaredValues<'a>>)> {
+        let k = targets.len();
+        learning::admit_counts(self, prefix, policy, suffix.len(), k, 0, 0)?;
+        learning::check_ids(self, policy, suffix, targets)?;
+        let span = self.query_span(policy)?;
+        let (mut obs, slot, command) = self.frozen_command(gate, policy, prefix, suffix, span)?;
         let mut base_nll = Vec::with_capacity(k);
         let mut response_nll = response
             .filter(|_| command.score.is_some())
             .map(|_| Vec::with_capacity(k));
         let role_nll = if command.score.is_some() {
-            let Cursor::Located(mut g) = self.head.start_observed_query(
+            let Cursor::Located(mut g) = self.start_observed_query_from(
                 &prefix.cache,
                 Some(prefix),
                 &mut obs,
                 suffix,
                 k,
                 span,
+                field_start,
             )?
             else {
                 return Err("scored command lost its declared source location".into());
@@ -265,33 +337,21 @@ impl NativeCausalLmSpanCommandRiskFit {
             }
             None
         };
-        // Sort by physical ID so input order cannot change a reduction or tie break.
-        self.cases.try_reserve(1)?;
-        self.cases.insert(
-            pos,
-            Case {
-                prompt,
-                score: command.score,
-                command_id: command.command_id,
-                slot: slot.map(|v| v.slot),
-                values: slot
-                    .filter(|_| self.capture_values && command.score.is_some())
-                    .map(DeclaredValues::contrast),
-                closed_nll: mean(response_nll.as_deref().unwrap_or(&base_nll)),
-                role_nll: role_nll.as_deref().map(mean),
-            },
-        );
-        self.decisions += k;
         Ok((
-            CausalLmSpanCommandRiskAnswer {
-                command,
-                base_nll,
-                role_nll,
+            RouteAnswer {
+                branches: CausalLmSpanCommandRiskAnswer {
+                    command,
+                    base_nll,
+                    role_nll,
+                },
+                response_nll,
             },
-            response_nll,
+            slot,
         ))
     }
+}
 
+impl NativeCausalLmSpanCommandRiskFit {
     pub fn propose_step(&self) -> CausalLmResult<CausalLmSpanCommandRiskUpdate> {
         if self.cases.is_empty() {
             return Err("command risk fit is empty".into());
@@ -340,6 +400,25 @@ impl NativeCausalLmSpanCommandRiskFit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_partition_preserves_ties_and_tiny_winning_losses() {
+        for (z, ids) in [
+            (vec![100., 0., 0.], [1, 0]),
+            (vec![3., 3., 1.], [1, 0]),
+            (vec![-1e20, 1e20, 0.], [0, 2]),
+        ] {
+            let n = crate::causal_lm::span_response_route::ChoiceToken::from_row(&z, ids)
+                .unwrap()
+                .map(|t| t.nll());
+            assert_eq!(
+                n.map(f64::to_bits),
+                ids.map(|i| raw_score(&z, i).nll.to_bits())
+            );
+            if z[0] == 100. {
+                assert!(n[1] > 0. && n[1] < f64::EPSILON);
+            }
+        }
+    }
     fn c(s: Option<f64>, b: f64, r: f64) -> Case {
         Case {
             prompt: [0; 32],

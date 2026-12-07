@@ -22,6 +22,7 @@ mod context;
 mod context_preference;
 mod damped_geometry;
 mod declared_set_step;
+mod decode_profile;
 mod decoder;
 mod evaluation;
 mod generation;
@@ -161,9 +162,9 @@ pub use context::{
     CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
     CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
     CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanCommandFit,
-    NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
-    NativeCausalLmSpanQueryGenerator, NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack,
-    NativeCausalLmSuffixKeySwapPair,
+    NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanFieldReader, NativeCausalLmSpanInventory,
+    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 pub use context::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
@@ -176,6 +177,7 @@ pub use context::{
     CausalLmWitnessCreditUpdate,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
+pub use decode_profile::CausalLmBoundRoleDecodeProfile;
 pub use evaluation::{
     CausalLmAnswerComparison, CausalLmAnswerContrast, CausalLmAnswerScore, CausalLmEvaluation,
     CausalLmEvaluationComparison, CausalLmEvaluationConfig, CausalLmLabeledAnswerCorpus,
@@ -424,6 +426,7 @@ pub struct NativeCausalLm {
     blocks: Vec<DecoderBlock>,
     final_norm: Norm,
     head: PackedB,
+    forward_panels: Option<Arc<st_tensor::CpuReadoutPanels>>,
     backward_head: Arc<OnceLock<Result<readout_policy::TrainingHeadPack, String>>>,
     geometry: Option<Arc<NativeGeometryRuntime>>,
     lora: Option<Arc<lora::NativeLoraAdapter>>,

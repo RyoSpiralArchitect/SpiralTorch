@@ -43,6 +43,14 @@ export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
     const b = Float32Array.from(spec.shared), d = Float32Array.from(spec.role);
     const made = own(roleType.fromReadout(view,b,d,spec.gain,spec.site));
     const artifact = own(roleType.fromJson(made.toJson(),made.artifactId));
+    const timed = own(artifact.generator(view,ids,spec.config_json));
+    const plain = own(timed.fork());
+    reject(() => timed.advanceIdsProfiledJson(true));
+    const phases = JSON.parse(timed.advanceIdsProfiledJson(2));
+    need(phases.schema === 'spiraltorch.bound_role_decode_phases.v1'
+      && eq(phases.token_ids,plain.advanceIds(2)) && identical(checkpoint(timed),checkpoint(plain))
+      && [phases.kv_suffix_ms,phases.role_and_vocab_ms,phases.selection_ms].every(x=>Number.isFinite(x) && x >= 0),
+      'observing real decode phases changed the continuation');
     const zero = own(roleType.fromReadout(view,b,new Float32Array(d.length),spec.gain,spec.site));
     const logits = artifact.roleLogits(view);
     need(logits instanceof Float32Array && logits.every(Number.isFinite)

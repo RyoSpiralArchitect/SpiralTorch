@@ -1,6 +1,7 @@
 //! Map two delimited source values onto chronological readout taps at a causal decision.
 use super::super::prompt_history::{BoundRolePromptHistory, DeclaredKeyHeader};
 use super::*;
+use crate::causal_lm::span_command::value::readable_items;
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,11 +29,21 @@ impl ValueSpans {
         recent: &[usize],
         completed: usize,
     ) -> Option<([usize; 4], usize)> {
+        self.column_from(recent, completed, 0)
+    }
+
+    pub(in super::super) fn column_from(
+        self,
+        recent: &[usize],
+        completed: usize,
+        skip: usize,
+    ) -> Option<([usize; 4], usize)> {
         if completed > self.max_tokens || (!self.follow && completed != 0) {
             return None;
         }
         let (source, emitted) = recent.split_at(recent.len().checked_sub(completed)?);
-        let (before, [left, right]) = self.source_values(source)?;
+        let (before, values) = self.source_values(source)?;
+        let [left, right] = readable_items(values, skip)?;
         let next = |v: &[usize]| {
             v.starts_with(emitted)
                 .then(|| v.get(completed).copied().unwrap_or(self.delimiter))
@@ -75,6 +86,18 @@ mod tests {
         follow: true,
         prefix_keys: false,
     };
+    #[test]
+    fn projected_fields_follow_only_the_emitted_tail_of_a_complete_value() {
+        let raw = [8, 7, 90, 12, 21, 22, 91, 13, 23, 91];
+        let at = |seen: &[usize]| P.column_from(&[&raw[..], seen].concat(), seen.len(), 1);
+        assert_eq!(P.column(&raw, 0), Some(([12, 91, 13, 91], 2)));
+        assert_eq!(at(&[]), Some(([21, 91, 23, 91], 2)));
+        assert_eq!(at(&[21]), Some(([22, 91, 22, 91], 2)));
+        assert_eq!(at(&[21, 22]), Some(([91; 4], 2)));
+        assert_eq!(at(&[23]), Some(([91; 4], 2)));
+        assert!(at(&[12]).is_none() && at(&[23, 22]).is_none());
+        assert!(P.column_from(&raw, 0, 2).is_none());
+    }
     #[test]
     fn diverging_or_ended_values_are_not_reintroduced_by_a_generated_fork() {
         let src = [8, 7, 90, 11, 21, 91, 11, 21, 31, 91];

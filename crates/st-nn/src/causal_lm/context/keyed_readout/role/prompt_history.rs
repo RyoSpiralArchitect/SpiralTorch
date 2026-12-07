@@ -51,6 +51,78 @@ pub(super) struct BoundRolePromptHistory {
     recent: [usize; Self::RECENT],
 }
 
+#[cfg(test)]
+mod field_history_tests {
+    use super::*;
+
+    #[test]
+    fn marker_must_be_contiguous_and_wholly_inside_the_last_32_physical_ids() {
+        let history = BoundRolePromptHistory::new(&[8; 5])
+            .with_suffix(&[2, 3])
+            .with_suffix(&[7; 30]);
+        assert!(history.has_field_marker(37, &[2, 3]));
+        assert!(!history.has_field_marker(37, &[8, 2]));
+        assert!(!history.with_suffix(&[5]).has_field_marker(38, &[2, 3]));
+        assert!(!BoundRolePromptHistory::new(&[1, 2]).has_field_marker(2, &[0, 1]));
+    }
+
+    #[test]
+    fn ordered_pair_identity_seals_both_commands_and_the_prefix_boundary() {
+        let pre = [2, 1, 5];
+        let h = BoundRolePromptHistory::new(&pre);
+        let tail = [2, 3, 5, 2, 4, 7, 6, 1, 6];
+        let key = h.instruction_pair_digest(pre.len(), [8, 9], &tail);
+        let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        // Known encodings of the same public token fixture, not migrated training records.
+        assert_eq!(
+            hex(key),
+            "c1829fbed0e7d5b1d0a5a71c75604e119ab05cbfc50e00d76df0041c7d9303b5"
+        );
+        assert_eq!(
+            hex(h
+                .with_suffix(&[8])
+                .with_suffix(&tail)
+                .preparation_digests()
+                .0),
+            "4fd03aef8d69d90225b9aa28fe0c5a6e6185eceddcae3463b4e59f902483937d"
+        );
+        for ends in [[8, 10], [9, 8]] {
+            assert_ne!(key, h.instruction_pair_digest(pre.len(), ends, &tail));
+        }
+        let segmented = BoundRolePromptHistory::new(&pre[..1]).with_suffix(&pre[1..]);
+        assert_eq!(
+            key,
+            segmented.instruction_pair_digest(pre.len(), [8, 9], &tail)
+        );
+        assert_ne!(
+            key,
+            h.instruction_pair_digest(pre.len(), [8, 9], &tail[..8])
+        );
+        assert_ne!(
+            key,
+            BoundRolePromptHistory::new(&[2, 0, 5]).instruction_pair_digest(3, [8, 9], &tail)
+        );
+        // Identical endpoints and flat first prompt; only the prefix/command boundary moves.
+        let extra = [&[8][..], &tail].concat();
+        let longer = h.with_suffix(&[8]);
+        assert_eq!(
+            h.with_suffix(&[8])
+                .with_suffix(&extra)
+                .preparation_digests()
+                .0,
+            longer
+                .with_suffix(&[8])
+                .with_suffix(&tail)
+                .preparation_digests()
+                .0
+        );
+        assert_ne!(
+            h.instruction_pair_digest(pre.len(), [8, 9], &extra),
+            longer.instruction_pair_digest(pre.len() + 1, [8, 9], &tail)
+        );
+    }
+}
+
 impl BoundRolePromptHistory {
     pub(super) const MAX_VALUE_TOKENS: usize = 8;
     // Header + marker + two values and their delimiters + emitted prefix.
@@ -96,6 +168,14 @@ impl BoundRolePromptHistory {
         Some(&self.recent[Self::RECENT.checked_sub(count)?..])
     }
 
+    pub(super) fn has_field_marker(&self, steps: usize, marker: &[usize]) -> bool {
+        const { assert!(BoundRolePromptHistory::RECENT >= 32) };
+        !marker.is_empty()
+            && self
+                .recent(steps.min(32))
+                .is_some_and(|ids| ids.windows(marker.len()).any(|win| win == marker))
+    }
+
     pub(super) fn seal_suffix_positions(&mut self, start: usize, positions: &[usize]) {
         if positions.iter().copied().eq(start..start + positions.len()) {
             return;
@@ -123,5 +203,26 @@ impl BoundRolePromptHistory {
             self.ids.clone().finalize().into(),
             self.segments.clone().finalize().into(),
         )
+    }
+
+    /// Both wires are reconstructible from (physical prefix, ordered commands, shared tail).
+    /// Do not include answers, supervision, cache segmentation or collection order.
+    pub(super) fn instruction_pair_digest(
+        &self,
+        prefix_len: usize,
+        ends: [usize; 2],
+        tail: &[usize],
+    ) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"spiraltorch.physical_instruction_pair.u64le.v2\0");
+        h.update((prefix_len as u64).to_le_bytes());
+        h.update(self.ids.clone().finalize());
+        for n in [ends[0], ends[1], tail.len()] {
+            h.update((n as u64).to_le_bytes());
+        }
+        for &id in tail {
+            h.update((id as u64).to_le_bytes());
+        }
+        h.finalize().into()
     }
 }

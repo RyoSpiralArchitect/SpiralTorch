@@ -83,9 +83,9 @@ pub use keyed_readout::{
     CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
     CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
     CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanCommandFit,
-    NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
-    NativeCausalLmSpanQueryGenerator, NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack,
-    NativeCausalLmSuffixKeySwapPair,
+    NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanFieldReader, NativeCausalLmSpanInventory,
+    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 pub use keyed_readout::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,

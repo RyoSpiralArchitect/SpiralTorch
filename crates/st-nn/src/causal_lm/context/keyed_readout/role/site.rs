@@ -42,8 +42,8 @@ pub use bound_artifact::{
     CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
     CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport,
     CausalLmSuffixReadoutUpdate, CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery,
-    NativeCausalLmSpanCommandFit, NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanInventory,
-    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    NativeCausalLmSpanCommandFit, NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanFieldReader,
+    NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
     NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
     NativeCausalLmSuffixPositionPair,
 };

@@ -8,7 +8,7 @@ use super::bound_role_scoped_projection::{
 use super::source_plane::StoredSourcePlane;
 use super::suffix_readout::StoredSuffixReadout;
 use super::*;
-use crate::causal_lm::readout_policy::TrainingHeadPack;
+use crate::causal_lm::readout_policy::ForwardReadoutPack;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -60,8 +60,9 @@ pub use span_query::{
     CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
     CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
     CausalLmSpanRivalRow, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanCommandFit,
-    NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
-    NativeCausalLmSpanQueryGenerator, NativeCausalLmSpanTapDeployment,
+    NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanFieldReader, NativeCausalLmSpanInventory,
+    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    NativeCausalLmSpanTapDeployment,
 };
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;
@@ -118,8 +119,8 @@ pub(super) enum CachedRolePack {
 impl CachedRolePack {
     pub(super) fn of(m: &NativeCausalLm, captured: bool) -> Option<Self> {
         m.keyed_cached_pack(captured).map(|p| match p {
-            TrainingHeadPack::Panels(_) => Self::Panels,
-            TrainingHeadPack::Transpose(_) => Self::Transpose,
+            ForwardReadoutPack::Panels(_) => Self::Panels,
+            ForwardReadoutPack::Transpose(_) => Self::Transpose,
         })
     }
 }

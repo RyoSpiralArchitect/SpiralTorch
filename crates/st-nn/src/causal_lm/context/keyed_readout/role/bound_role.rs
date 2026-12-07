@@ -112,6 +112,7 @@ pub struct NativeCausalLmBoundRoleReadout {
     history: BoundRolePromptHistory,
     header: DeclaredKeyHeader,
     pub(super) span_boundary: Option<usize>,
+    pub(super) span_field_start: usize,
     pub(super) companion: Option<CompanionTrace>,
 }
 
@@ -170,6 +171,7 @@ impl NativeCausalLmBoundRoleReadout {
             history,
             header,
             span_boundary: None,
+            span_field_start: 0,
             companion: None,
         }
     }
@@ -298,6 +300,7 @@ impl NativeCausalLmBoundRoleReadout {
             history: self.history.clone(),
             header: self.header,
             span_boundary: self.span_boundary,
+            span_field_start: self.span_field_start,
             companion: self.companion.map(CompanionTrace::reversed),
         })
     }
@@ -313,6 +316,7 @@ impl NativeCausalLmBoundRoleReadout {
         );
         next.companion = self.companion.map(|s| s.advanced(self.token_count(), ids));
         next.span_boundary = self.span_boundary;
+        next.span_field_start = self.span_field_start;
         Ok(next)
     }
 

@@ -16,6 +16,7 @@ mod accumulation;
 mod conditional_projection;
 mod context;
 mod declared;
+mod decoding;
 mod documents;
 mod evaluation;
 mod generation;
@@ -2063,6 +2064,34 @@ impl PyNativeCausalLm {
     }
 
     #[getter]
+    fn readout_panel_bytes(&self) -> usize {
+        self.inner.readout_panel_bytes()
+    }
+
+    #[getter]
+    fn readout_panel_lane_kernel(&self) -> &'static str {
+        self.inner.readout_panel_lane_kernel()
+    }
+
+    #[getter]
+    fn prepared_readout_panel_bytes(&self) -> usize {
+        self.inner.prepared_readout_panel_bytes()
+    }
+
+    /// Prepare the optional f32 vocabulary layout without warming training or changing this model.
+    fn with_prepared_readout_panels(
+        &self,
+        py: Python<'_>,
+        max_panel_bytes: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        reject_bool(max_panel_bytes)?;
+        let limit = max_panel_bytes.extract::<usize>()?;
+        py.detach(|| self.inner.with_prepared_readout_panels(limit))
+            .map(|inner| Self { inner })
+            .map_err(error)
+    }
+
+    #[getter]
     fn host_attention_exp(&self) -> &'static str {
         self.inner.host_attention_exp()
     }
@@ -2492,6 +2521,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     qkv::register(module)?;
     qkv_session::register(module)?;
     module.add_function(wrap_pyfunction!(score_token_logits_f32le, module)?)?;
+    decoding::register(module)?;
     module.add_class::<supervision::PyCausalTargetAlignment>()?;
     module.add_class::<supervision::PyCausalCompletion>()?;
     module.add_class::<PyNativeCausalLm>()?;

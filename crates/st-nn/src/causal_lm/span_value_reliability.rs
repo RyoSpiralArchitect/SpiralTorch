@@ -59,7 +59,7 @@ impl SpanValueReliability {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SpanValueReliabilityDecision {
     #[serde(flatten)]
     pub bounds: SpanValueReliability,

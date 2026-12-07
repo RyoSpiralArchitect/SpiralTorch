@@ -3361,6 +3361,23 @@ impl PyBoundRoleGenerator {
         py.detach(|| self.0.advance_ids(count)).map_err(error)
     }
 
+    /// Time the real IDs-only stages without exporting logits or changing the checkpoint.
+    fn advance_ids_profiled(
+        &mut self,
+        py: Python<'_>,
+        count: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let count = dimension(count)?;
+        let profile = py
+            .detach(|| {
+                let origin = std::time::Instant::now();
+                self.0
+                    .advance_ids_profiled(count, || Ok(origin.elapsed().as_secs_f64() * 1000.))
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(profile).map_err(error)?)
+    }
+
     fn checkpoint_with_id(&self, py: Python<'_>) -> PyResult<(String, String)> {
         py.detach(|| self.0.checkpoint_with_id()).map_err(error)
     }
@@ -3703,6 +3720,9 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<command_gate::PySpanDelegateFit>()?;
     module.add_class::<command_gate::PySpanDelegateResponse>()?;
     module.add_class::<command_gate::PySpanResponseRoute>()?;
+    module.add_class::<command_gate::PyInstructionPairFit>()?;
+    module.add_class::<command_gate::PyInstructionCandidateScan>()?;
+    module.add_class::<command_gate::PySpanFieldReader>()?;
     module.add_class::<command_gate::PySpanResponseRouteFit>()?;
     module.add_class::<PyPreparedPolarityQuery>()?;
     module.add_class::<PySpanTapDeployment>()?;
