@@ -35,7 +35,7 @@ def check(t):
     for site in ("history", "residual", "normalized"):
         before = logits(role, site)
         policies = {}
-        for direction in ("common", "weakest"):
+        for direction in ("common", "weakest", "raw_maximin"):
             p = a.propose_paired_role_step(
                 b,
                 shared,

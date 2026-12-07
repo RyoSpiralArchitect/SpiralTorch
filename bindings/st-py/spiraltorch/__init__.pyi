@@ -173,7 +173,7 @@ class _CrossedOutsideReport(TypedDict):
 
 _RoleSite = Literal["history", "residual", "normalized"]
 _BoundRoleRoutePolicy = Literal["bank_wide", "pair_local"]
-_PairedRoleDirection = Literal["common", "weakest"]
+_PairedRoleDirection = Literal["common", "weakest", "raw_maximin"]
 _PairedRoleStatus = Literal["accepted", "no_direction", "rounded_to_origin", "would_regress", "no_measured_gain"]
 
 class _PairedRoleStep(TypedDict):
