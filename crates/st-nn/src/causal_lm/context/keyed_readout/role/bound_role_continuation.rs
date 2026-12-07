@@ -1,5 +1,5 @@
 //! Compare frozen roles on the same teacher-forced continuation, not on sampled histories.
-use super::super::{bound_readout_identity::readout_id, bound_role_release::scaled_role};
+use super::super::bound_readout_identity::readout_id;
 use super::release_learning::snapshot_bound;
 use super::*;
 use crate::causal_lm::sum::Sum;
@@ -267,12 +267,18 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         let mut steps = Vec::with_capacity(self.target_count());
         let mut sum = Sum::default();
         let (mut greedy_hits, mut foil_count, mut foil_wins) = (0, 0, 0);
-        let mut scratch = Vec::new();
+        let mut scratch = BoundRoleProjectionScratch::default();
         for (i, (view, target)) in self.snapshots.iter().zip(&self.targets).enumerate() {
             let scale = release.map(|r| r.scale(i));
-            let role = scaled_role(&cue.mixed, scale, &mut scratch)?;
             let readout = view.layout().0;
-            let (ctx, z) = readout.role_project_at(&cue.shared, role, cue.gain, cue.site)?;
+            let (ctx, z) = cue.mixed.at_decision(i).project_at(
+                readout,
+                &cue.shared,
+                cue.gain,
+                cue.site,
+                scale,
+                &mut scratch,
+            )?;
             let logits = z.data();
             let scored = raw_score(logits, target.token_id);
             let role_scale = f64::from(scale.unwrap_or(1.));

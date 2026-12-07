@@ -2,6 +2,7 @@
 use super::bound_artifact::BoundRoleGenerationCue;
 use super::bound_readout_identity::readout_id;
 use super::bound_role_release as release;
+use super::bound_role_scoped_projection::BoundRoleProjectionScratch;
 use super::{
     CausalLmBoundRoleRelease, NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleReadout,
 };
@@ -95,7 +96,7 @@ pub struct NativeCausalLmBoundRoleGenerator {
     tokens: Vec<usize>,
     prompt_length: usize,
     decoding: Option<Arc<BoundRoleDecoding>>,
-    release_scratch: Vec<f32>,
+    release_scratch: BoundRoleProjectionScratch,
 }
 
 fn admit(
@@ -217,7 +218,7 @@ impl NativeCausalLmBoundRoleArtifact {
             tokens,
             prompt_length,
             decoding,
-            release_scratch: Vec::new(),
+            release_scratch: BoundRoleProjectionScratch::default(),
         })
     }
 }
@@ -318,15 +319,19 @@ impl NativeCausalLmBoundRoleGenerator {
             None => self.readout.clone(),
         };
         let c = &self.cue;
-        let mixed = release::scaled_role(&c.mixed, role_scale, &mut self.release_scratch)?;
-        let logits = next
-            .layout()
-            .0
-            .role_cue_logits_at(&c.shared, mixed, c.gain, c.site)?;
+        let (_, logits) = c.mixed.at_decision(completed).project_at(
+            next.layout().0,
+            &c.shared,
+            c.gain,
+            c.site,
+            role_scale,
+            &mut self.release_scratch,
+        )?;
+        let logits = logits.data();
         let (id, decoding, uniform) = match &self.decoding {
             Some(p) if reported || p.config.selection == TokenSelection::Sample => {
                 let (decision, uniform) =
-                    token_decision_f32(&logits, &self.tokens, &p.config, p.seed, completed)?;
+                    token_decision_f32(logits, &self.tokens, &p.config, p.seed, completed)?;
                 (
                     decision.token_id,
                     reported.then_some(decision),
@@ -334,12 +339,12 @@ impl NativeCausalLmBoundRoleGenerator {
                 )
             }
             Some(p) => (
-                greedy_token_id_f32(&logits, &self.tokens, &p.config)?,
+                greedy_token_id_f32(logits, &self.tokens, &p.config)?,
                 None,
                 None,
             ),
             None => (
-                greedy_token_id_f32(&logits, &[], &TokenDecodingConfig::default())?,
+                greedy_token_id_f32(logits, &[], &TokenDecodingConfig::default())?,
                 None,
                 None,
             ),

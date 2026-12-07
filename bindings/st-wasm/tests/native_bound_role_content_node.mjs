@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {readFileSync, writeFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+const [gluePath, output, peerPath] = process.argv.slice(2);
+if (!gluePath || !output) throw Error('usage: node ...mjs GLUE OUT [PYTHON_WITNESS]');
+const glue = pathToFileURL(resolve(gluePath));
+const M = await import(glue);
+await M.default({module_or_path: readFileSync(new URL(glue.href.replace(/\.js$/, '_bg.wasm')))});
+const load = name => JSON.parse(readFileSync(new URL(name, import.meta.url)));
+const c = load('./native_bound_role_content_case.json');
+const spec = load('./native_bound_role_case.json');
+const weights = load('./native_causal_lm_cache_fixture.json');
+const {config} = weights.cases.find(row => row.name === 'ordinary/plain');
+
+const owned = [];
+const own = value => (owned.push(value), value);
+const pin = (payload, id) => {
+  assert.equal(id, 'sha256:' + createHash('sha256').update(payload).digest('hex'));
+  return {payload, id};
+};
+const checkpoint = cursor => {
+  const state = own(cursor.checkpoint());
+  return pin(state.payload, state.id);
+};
+const roleWire = role => pin(role.toJson(), role.artifactId);
+const step = cursor => {
+  const {token_id, logit, evaluated_tokens} = JSON.parse(cursor.stepJson());
+  return {token_id, logit, evaluated_tokens};
+};
+try {
+  const base = own(M.NativeCausalLm.fromGpt2(
+    config, Uint8Array.from(atob(weights.weights), b => b.charCodeAt(0)),
+  ));
+  const acc = own(base.withReadoutAccumulator(spec.accumulator));
+  const storage = own(acc.withForwardReadoutStorage(spec.storage));
+  const model = own(storage.withKeyedDampedPrefixTransport(spec.path, spec.geometry_json));
+  const root = own(model.prepareBoundRolePrefix(
+    spec.path, Uint32Array.from(spec.prefix), spec.cap, JSON.stringify(spec.binding),
+  ));
+  const view = own(root.bindSuffix(Uint32Array.from(spec.suffix), JSON.stringify(spec.route)));
+  const Type = M.NativeCausalLmBoundRoleArtifact;
+  const original = own(Type.fromReadout(
+    view, Float32Array.from(spec.shared), Float32Array.from(spec.role), spec.gain, 'normalized',
+  ));
+  const full = own(original.withContentContrast(c.full_json));
+  const axes = own(original.withContentContrast(c.axes_json));
+  const wires = {original: roleWire(original), full: roleWire(full), axes: roleWire(axes)};
+  assert.equal(JSON.parse(wires.original.payload).schema, 'spiraltorch.bound_role_artifact.v1');
+  for (const wire of [wires.full, wires.axes]) {
+    assert.equal(JSON.parse(wire.payload).schema, 'spiraltorch.bound_role_artifact.v2');
+    // The stored u64 need not fit Number; inspect the original numeric word.
+    const raw = wire.payload.match(/"radius_bits":(\d+)/)?.[1];
+    assert.equal(BigInt(raw).toString(16).padStart(16, '0'), c.radius_hex);
+  }
+  assert.notEqual(wires.full.id, wires.axes.id);
+  assert.notEqual(wires.full.id, wires.original.id);
+  assert.deepEqual(roleWire(own(full.withContentContrast())), wires.original);
+  assert.throws(() => original.withContentContrast('{"space":"full_width","radius":"0.5"}'));
+  const restored = own(Type.fromJson(wires.full.payload, wires.full.id));
+  assert.deepEqual(roleWire(restored), wires.full);
+
+  const swap = own(view.reversedBinding());
+  const twice = own(swap.reversedBinding());
+  const reverseBinding = {...spec.binding, positions: [...spec.binding.positions].reverse()};
+  const reverseRoot = own(model.prepareBoundRolePrefix(
+    spec.path, Uint32Array.from(spec.prefix), spec.cap, JSON.stringify(reverseBinding),
+  ));
+  const independent = own(reverseRoot.bindSuffix(Uint32Array.from(spec.suffix), JSON.stringify(spec.route)));
+  const freeze = readout => {
+    const baseRole = own(Type.fromReadout(
+      readout, Float32Array.from(spec.shared), Float32Array.from(spec.role), spec.gain, 'normalized',
+    ));
+    return own(baseRole.withContentContrast(c.full_json));
+  };
+  const reverse = freeze(swap);
+  const reversal = {artifact: roleWire(reverse), logits: Array.from(reverse.roleLogits(swap)),
+    precision_json: reverse.normalizedContentPrecisionJson(swap)};
+  assert.equal(swap.cacheValues, view.cacheValues);
+  assert.deepEqual(swap.features, independent.features);
+  assert.deepEqual(twice.features, view.features);
+  assert.deepEqual(roleWire(freeze(twice)), wires.full);
+  assert.deepEqual(roleWire(freeze(independent)), reversal.artifact);
+  assert.notEqual(reverse.artifactId, restored.artifactId);
+  assert.throws(() => restored.roleLogits(swap));
+  assert.deepEqual(Array.from(reverse.roleLogits(independent)), reversal.logits);
+  assert.equal(reverse.normalizedContentPrecisionJson(independent), reversal.precision_json);
+
+  const logits = Object.fromEntries(Object.entries({original, full: restored, axes})
+    .map(([key, value]) => [key, Array.from(value.roleLogits(view))]));
+  const [a, b] = spec.binding.positions.map(i => spec.prefix[i]);
+  const precisionJson = restored.normalizedContentPrecisionJson(view);
+  const precision = JSON.parse(precisionJson);
+  assert.equal(precision.artifact_id, wires.full.id);
+  assert.deepEqual(precision.tokens, [a, b]);
+  for (const [i, id] of [a, b].entries()) {
+    assert(Math.abs(precision.forward.reference_cast_logits[i] - logits.full[id]) < 2e-6);
+  }
+  const margin = z => z[a] - z[b];
+  const shifts = {full: margin(logits.full) - margin(logits.original),
+    axes: margin(logits.axes) - margin(logits.original)};
+  assert(shifts.full > shifts.axes && shifts.axes > 0);
+  const cur = own(restored.greedyGenerator(view, c.max_new_tokens));
+  const reports = [step(cur)];
+  const cut = checkpoint(cur);
+  const replay = own(restored.restoreGenerator(view, cut.payload, cut.id));
+  assert.deepEqual(checkpoint(replay), cut);
+  assert.equal(reports[0].logit, logits.full[reports[0].token_id]);
+  for (let i = 1; i < c.max_new_tokens; i++) {
+    const next = step(cur);
+    assert.deepEqual(step(replay), next);
+    reports.push(next);
+  }
+  assert(cur.finished && replay.finished && replay.finishReason === 'length');
+
+  const prepared = own(view.prepareContinuation(c.continuation_json));
+  const cases = own(new M.NativeCausalLmBoundRoleNllCases());
+  cases.add(prepared);
+  const fit = own(restored.proposeContinuationNllStep(cases, c.nll_plan_json));
+  const report = JSON.parse(fit.reportJson());
+  assert.equal(report.status, 'accepted');
+  assert.equal(report.active_training_cases, 1);
+  const next = fit.takeArtifact();
+  assert(next);
+  own(next);
+  const release = JSON.stringify(JSON.parse(c.nll_plan_json).cases[0].role_release);
+  const {before, trial, nll_gain} = report.checks[0];
+  assert(nll_gain > 0);
+  assert.equal(before.steps[0].target_logit, logits.full[before.steps[0].target_id]);
+  assert.deepEqual(before, JSON.parse(prepared.scoreJson(restored, release)));
+  assert.deepEqual(trial, JSON.parse(prepared.scoreJson(next, release)));
+  assert.deepEqual(before.steps.at(-1), trial.steps.at(-1));
+  const training = {candidate: roleWire(next), before_nll: before.mean_nll, after_nll: trial.mean_nll};
+  assert.equal(training.candidate.id, report.candidate_artifact_id);
+  assert.equal(training.candidate.payload.match(/"radius_bits":(\d+)/)?.[1],
+    wires.full.payload.match(/"radius_bits":(\d+)/)?.[1]);
+
+  assert.throws(() => original.withContentOutputScope('observed_tokens'));
+  assert.throws(() => restored.withContentOutputScope('unknown'));
+  const scoped = own(restored.withContentOutputScope('observed_tokens'));
+  const scopedWire = roleWire(scoped);
+  const scopedPayload = JSON.parse(scopedWire.payload);
+  assert.equal(scopedPayload.schema, 'spiraltorch.bound_role_artifact.v3');
+  assert.equal(scopedPayload.observed_content_only, true);
+  assert.deepEqual(roleWire(own(scoped.withContentOutputScope('vocabulary'))), wires.full);
+  const scopedLogits = Array.from(scoped.roleLogits(view));
+  assert.deepEqual(scopedLogits, logits.original.map((z, i) => i === a || i === b ? logits.full[i] : z));
+  const scopedCursor = own(scoped.greedyGenerator(view, c.max_new_tokens));
+  const scopedSteps = [step(scopedCursor)];
+  const scopedCut = checkpoint(scopedCursor);
+  assert.throws(() => restored.restoreGenerator(view, scopedCut.payload, scopedCut.id));
+  const scopedRestored = own(Type.fromJson(scopedWire.payload, scopedWire.id));
+  const scopedReplay = own(scopedRestored.restoreGenerator(view, scopedCut.payload, scopedCut.id));
+  assert.deepEqual(checkpoint(scopedReplay), scopedCut);
+  assert.equal(scopedSteps[0].logit, scopedLogits[scopedSteps[0].token_id]);
+  for (let i = 1; i < c.max_new_tokens; i++) {
+    const row = step(scopedCursor);
+    assert.deepEqual(step(scopedReplay), row);
+    scopedSteps.push(row);
+  }
+  const scopedScore = JSON.parse(prepared.scoreJson(scopedRestored, release));
+  assert.equal(scopedScore.steps[0].target_logit, scopedLogits[scopedScore.steps[0].target_id]);
+  assert.deepEqual(scopedScore.steps.at(-1), JSON.parse(prepared.scoreJson(original, release)).steps.at(-1));
+  const scope = {artifact: scopedWire, logits: scopedLogits, checkpoint: scopedCut, reports: scopedSteps};
+
+  for (const n of [0, -1, 1.5, 1025, true, '1']) assert.throws(() => restored.withObservedContentPrefix(n));
+  const scheduled = own(restored.withObservedContentPrefix(1));
+  assert.throws(() => scheduled.roleLogitsAfter(view, 1024));
+  const prefixWire = roleWire(scheduled);
+  assert.equal(JSON.parse(prefixWire.payload).observed_content_prefix_steps, 1);
+  assert.deepEqual(roleWire(own(scheduled.withContentOutputScope('observed_tokens'))), scopedWire);
+  const cursor = own(scheduled.greedyGenerator(view, c.max_new_tokens));
+  const prefixRows = [step(cursor)];
+  const prefixCut = checkpoint(cursor);
+  assert.throws(() => scoped.restoreGenerator(view, prefixCut.payload, prefixCut.id));
+  const prefixFit = own(scheduled.proposeContinuationNllStep(cases, c.nll_plan_json));
+  const prefixReport = JSON.parse(prefixFit.reportJson());
+  assert.equal(prefixReport.status, 'accepted');
+  const prefixNext = own(prefixFit.takeArtifact());
+  const prefixCandidate = roleWire(prefixNext);
+  assert.equal(JSON.parse(prefixCandidate.payload).observed_content_prefix_steps, 1);
+  const prefixScore = JSON.parse(prepared.scoreJson(scheduled, release));
+  assert.deepEqual(prefixScore.steps, [scopedScore.steps[0], ...before.steps.slice(1)]);
+  assert.deepEqual(prefixReport.checks[0].before, prefixScore);
+  assert.deepEqual(prefixReport.checks[0].trial, JSON.parse(prepared.scoreJson(prefixNext, release)));
+  let advanced = view;
+  const prefixLogits = [Array.from(scheduled.roleLogitsAfter(view, 0))];
+  assert.deepEqual(prefixLogits[0], scopedLogits);
+  for (let i = 1; i < c.max_new_tokens; i++) {
+    advanced = own(advanced.withSuffix(Uint32Array.of(prefixRows[i - 1].token_id)));
+    const z = Array.from(scheduled.roleLogitsAfter(advanced, i));
+    assert.deepEqual(z, Array.from(restored.roleLogits(advanced)));
+    const row = step(cursor);
+    assert.equal(row.logit, Math.max(...z));
+    assert.equal(row.logit, z[row.token_id]);
+    prefixRows.push(row);
+    prefixLogits.push(z);
+  }
+  const prefix = {artifact: prefixWire, checkpoint: prefixCut, candidate: prefixCandidate,
+    reports: prefixRows, logits: prefixLogits};
+
+  let peerReplay = false;
+  if (peerPath) {
+    const peer = JSON.parse(readFileSync(peerPath));
+    assert.equal(peer.schema, c.schema);
+    assert.deepEqual(peer.artifacts, wires);
+    assert.deepEqual(peer.logits, logits);
+    assert.deepEqual(peer.checkpoint, cut);
+    assert.deepEqual(peer.reports, reports);
+    if (peer.precision_json) assert.equal(peer.precision_json, precisionJson);
+    if (peer.reversal) assert.deepEqual(peer.reversal, reversal);
+    if (peer.scope) assert.deepEqual(peer.scope, scope);
+    assert.deepEqual(peer.prefix, prefix);
+    const peerPrefix = own(Type.fromJson(peer.prefix.artifact.payload, peer.prefix.artifact.id));
+    const prefixReplay = own(peerPrefix.restoreGenerator(view, peer.prefix.checkpoint.payload, peer.prefix.checkpoint.id));
+    assert.deepEqual(checkpoint(prefixReplay), prefixCut);
+    for (const row of prefixRows.slice(1)) assert.deepEqual(step(prefixReplay), row);
+    assert(prefixReplay.finished);
+    if (peer.training) {
+      assert.deepEqual(peer.training.candidate, training.candidate);
+      for (const k of ['before_nll', 'after_nll']) {
+        assert(Math.abs(peer.training[k] - training[k]) <= 2e-12);
+      }
+    }
+    const peerRole = own(Type.fromJson(peer.artifacts.full.payload, peer.artifacts.full.id));
+    const resumed = own(peerRole.restoreGenerator(view, peer.checkpoint.payload, peer.checkpoint.id));
+    assert.deepEqual(checkpoint(resumed), peer.checkpoint);
+    for (const want of reports.slice(1)) assert.deepEqual(step(resumed), want);
+    peerReplay = resumed.finished;
+    assert(peerReplay);
+  }
+  writeFileSync(output, JSON.stringify({
+    schema: c.schema, artifacts: wires, logits, shifts, checkpoint: cut, reports, training,
+    precision_json: precisionJson, reversal, scope, prefix, peer_replay: peerReplay,
+  }) + '\n', {flag: 'wx'});
+  console.log(JSON.stringify({artifact: wires.full.id, checkpoint: cut.id, shifts, peer_replay: peerReplay}));
+} finally {
+  for (const value of owned.reverse()) value.free();
+}

@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import runpy
+from struct import pack
 import tempfile
 import unittest
 
@@ -442,6 +443,69 @@ class BoundRoleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid bound role artifact values"):
             cls.from_json(json.dumps(bad), expected_id=identity)
 
+    def test_content_contrast_is_bound_to_observed_input_and_round_trips(self):
+        prefix = [0, 9, 7, 1, 4]
+        route = dict(position=5, positive_id=2, negative_id=5)
+
+        def view(left, right, marker, *, positions=(2, 4)):
+            ids = [*prefix[:2], left, prefix[3], right]
+            root = self.model.prepare_bound_role_prefix(
+                SITE, ids, bind_positions=positions, axes=[0],
+            )
+            result = root.bind_suffix([marker], **route)
+            direct = self.readout([*ids, marker], route=route,
+                                  bind_positions=positions, axes=[0])
+            return result, direct
+
+        def artifact(readout):
+            return st.NativeCausalLmBoundRoleArtifact.from_readouts(
+                [readout], [0.] * 3, [0.] * 3, 0, site="normalized",
+            )
+
+        plus, direct = view(7, 4, 2)
+        minus, _ = view(7, 4, 5)
+        other, _ = view(7, 4, 0)
+        equal, _ = view(7, 7, 2)
+        reverse, _ = view(7, 4, 2, positions=(4, 2))
+        base = artifact(plus)
+        spec = '{"space":"full_width","radius":0.5}'
+        full = base.with_content_contrast(spec)
+        axes = base.with_content_contrast('{"space":"binding_axes","radius":0.5}')
+        reversed_full = artifact(reverse).with_content_contrast(spec)
+
+        def margin(frozen, row):
+            z = frozen.role_logits(row)
+            return z[7] - z[4]
+
+        forward = margin(full, plus) - margin(base, plus)
+        self.assertGreater(forward, 0.)
+        self.assertGreater(forward, margin(axes, plus) - margin(base, plus))
+        self.assertAlmostEqual(margin(full, minus) - margin(base, minus),
+                               -forward, places=5)
+        self.assertAlmostEqual(margin(reversed_full, reverse) - margin(base, plus),
+                               -forward, places=5)
+        plain = self.model.prepare_token_routed_readout(SITE, [*prefix, 0], **route)
+        self.assertAlmostEqual(margin(full, other) - margin(base, other),
+                               plain.cue_route["scale"] * forward, places=5)
+        self.assertEqual(full.role_logits(equal), base.role_logits(equal))
+        self.assertEqual(full.role_logits(plus), full.role_logits(direct))
+
+        self.assertNotEqual(full.artifact_id, base.artifact_id)
+        self.assertNotEqual(axes.artifact_id, full.artifact_id)
+        cls = st.NativeCausalLmBoundRoleArtifact
+        restored = cls.from_json(full.to_json(), expected_id=full.artifact_id)
+        self.assertEqual(full.role_logits(plus), restored.role_logits(plus))
+        downgraded = restored.with_content_contrast()
+        self.assertEqual((downgraded.artifact_id, downgraded.to_json()),
+                         (base.artifact_id, base.to_json()))
+        for radius in (0, -0.5, 9, True):
+            with self.subTest(radius=radius), self.assertRaises(ValueError):
+                base.with_content_contrast(json.dumps(dict(space="full_width", radius=radius)))
+        broken = json.loads(full.to_json())
+        del broken["content_contrast"]
+        with self.assertRaises(ValueError):
+            cls.from_json(json.dumps(broken), expected_id=full.artifact_id)
+
     def test_shared_prefix_binds_two_late_routes_and_reserves_child_state(self):
         self.assertIn("NativeCausalLmBoundRolePrefix", st.__all__)
         prefix = [0, 9, 7, 1, 4]
@@ -490,6 +554,41 @@ class BoundRoleTest(unittest.TestCase):
                 self.assertEqual(len(actual), len(want))
                 self.assertTrue(all(math.isclose(a, b, abs_tol=2e-5, rel_tol=1e-5)
                                     for a, b in zip(actual, want)))
+
+    def test_reversed_binding_matches_an_independently_prepared_readout(self):
+        prefix = [0, 9, 7, 1, 4]
+        suffix = [9, 2]
+        route = dict(position=6, positive_id=2, negative_id=5)
+
+        def prepare(positions):
+            return self.model.prepare_bound_role_prefix(
+                SITE, prefix, bind_positions=positions, axes=[0, 1, 2],
+                max_cache_values=256,
+            ).bind_suffix(suffix, **route)
+
+        def freeze(view):
+            return st.NativeCausalLmBoundRoleArtifact.from_readouts(
+                [view], SHARED, [0.25] * 9, 1., site="normalized",
+            ).with_content_contrast('{"space":"full_width","radius":0.5}')
+
+        def bits(values):
+            return pack(f"<{len(values)}f", *values)
+
+        original, independent = prepare([2, 4]), prepare([4, 2])
+        reverse = original.reversed_binding()
+        self.assertEqual(reverse.cache_values, original.cache_values)
+        self.assertEqual(bits(reverse.features), bits(independent.features))
+        self.assertEqual(bits(reverse.reversed_binding().features), bits(original.features))
+        forward_role, reverse_role = freeze(original), freeze(reverse)
+        self.assertEqual(reverse_role.to_json(), freeze(independent).to_json())
+        self.assertEqual(forward_role.to_json(), freeze(reverse.reversed_binding()).to_json())
+        self.assertNotEqual(forward_role.artifact_id, reverse_role.artifact_id)
+        with self.assertRaises(ValueError):
+            forward_role.role_logits(reverse)
+        self.assertEqual(bits(reverse_role.role_logits(reverse)),
+                         bits(reverse_role.role_logits(independent)))
+        self.assertEqual(reverse_role.normalized_content_precision_json(reverse),
+                         reverse_role.normalized_content_precision_json(independent))
 
     def test_mixing_matches_plain_readout_and_the_binding_survives_a_suffix(self):
         ids = [2, 9, 7, 1, 4]

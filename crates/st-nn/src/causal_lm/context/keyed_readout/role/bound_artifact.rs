@@ -1,4 +1,8 @@
 //! Durable inference parameters for compatible prepared bound-role readouts.
+use super::bound_role_content::{add_content_to_mix, StoredContentContrast};
+use super::bound_role_scoped_projection::{
+    BoundRoleMix, BoundRoleProjectionScratch, ObservedContent,
+};
 use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -11,9 +15,17 @@ pub use release_learning::{
 };
 
 const SCHEMA: &str = "spiraltorch.bound_role_artifact.v1";
+const CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v2";
+const SCOPED_CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v3";
+const PREFIX_CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v4";
 
+#[path = "bound_role_content_precision.rs"]
+mod content_precision;
 #[path = "bound_role_continuation.rs"]
 mod continuation;
+pub use content_precision::{
+    CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
+};
 #[path = "bound_role_continuation_nll.rs"]
 mod continuation_nll;
 pub use continuation_nll::{
@@ -91,6 +103,25 @@ struct Payload {
     gain_bits: u32,
     shared_bits: Vec<u32>,
     role_bits: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_contrast: Option<StoredContentContrast>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observed_content_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_content_prefix_steps: Option<usize>,
+}
+
+impl Payload {
+    fn schema(&self) -> &'static str {
+        if self.observed_content_prefix_steps.is_some() {
+            return PREFIX_CONTENT_SCHEMA;
+        }
+        match (self.content_contrast.is_some(), self.observed_content_only) {
+            (_, true) => SCOPED_CONTENT_SCHEMA,
+            (true, false) => CONTENT_SCHEMA,
+            (false, false) => SCHEMA,
+        }
+    }
 }
 
 fn route_key(r: &CausalLmTokenCueRoute) -> (usize, usize, usize) {
@@ -116,7 +147,7 @@ pub struct NativeCausalLmBoundRoleArtifact {
 
 pub(super) struct BoundRoleGenerationCue {
     pub(super) shared: Vec<f32>,
-    pub(super) mixed: Vec<f32>,
+    pub(super) mixed: BoundRoleMix,
     pub(super) gain: f32,
     pub(super) site: CausalLmRoleSite,
 }
@@ -185,13 +216,31 @@ impl NativeCausalLmBoundRoleArtifact {
             gain_bits: gain.to_bits(),
             shared_bits: shared.iter().map(|v| v.to_bits()).collect(),
             role_bits: role.iter().map(|v| v.to_bits()).collect(),
+            content_contrast: None,
+            observed_content_only: false,
+            observed_content_prefix_steps: None,
         })
     }
 
     fn admit(payload: Payload) -> CausalLmResult<Self> {
         let r = &payload.runtime;
         let storage: CausalLmForwardStorage = r.forward_storage.parse()?;
-        if payload.schema != SCHEMA
+        if let Some(contrast) = payload.content_contrast {
+            contrast.decode()?;
+        }
+        if let Some(n) = payload.observed_content_prefix_steps {
+            if payload.observed_content_only
+                || !(1..=NativeCausalLmBoundRoleGenerator::MAX_NEW_TOKENS).contains(&n)
+            {
+                return Err("invalid or conflicting observed content prefix".into());
+            }
+        }
+        if (payload.observed_content_only || payload.observed_content_prefix_steps.is_some())
+            && (payload.content_contrast.is_none() || payload.site != CausalLmRoleSite::Normalized)
+        {
+            return Err("observed-token content requires a normalized content contrast".into());
+        }
+        if payload.schema != payload.schema()
             || r.width == 0
             || !valid_id(&r.base_model_identity)
             || !valid_id(&r.geometry_artifact_id)
@@ -275,6 +324,74 @@ impl NativeCausalLmBoundRoleArtifact {
         &self.role
     }
 
+    /// Return a new pinned artifact with an optional fixed content term.
+    /// Removing the term restores the v1 bytes for the same learned parameters.
+    pub fn with_content_contrast(
+        &self,
+        contrast: Option<CausalLmBoundRoleContentContrast>,
+    ) -> CausalLmResult<Self> {
+        let mut payload = self.payload.clone();
+        payload.content_contrast = contrast.map(StoredContentContrast::from);
+        if contrast.is_none() {
+            payload.observed_content_only = false;
+            payload.observed_content_prefix_steps = None;
+        }
+        payload.schema = payload.schema().to_owned();
+        Self::admit(payload)
+    }
+
+    /// Keep the learned displacement on the full vocabulary. In
+    /// `observed_tokens` mode a fixed normalized content contrast changes
+    /// only the scores of the two observed tokens, not their alternatives.
+    /// `vocabulary` restores the original dense behavior and artifact pin.
+    pub fn with_content_output_scope(&self, scope: &str) -> CausalLmResult<Self> {
+        let mut payload = self.payload.clone();
+        payload.observed_content_only = match scope {
+            "vocabulary" => false,
+            "observed_tokens" => true,
+            _ => return Err("content output scope must be vocabulary or observed_tokens".into()),
+        };
+        payload.observed_content_prefix_steps = None;
+        payload.schema = payload.schema().to_owned();
+        Self::admit(payload)
+    }
+
+    /// Limit the fixed normalized contrast to the two observed IDs on the first
+    /// `decisions` predictions, then apply it to the full vocabulary. The
+    /// learned displacement is always dense. The counter starts at the prepared
+    /// origin, not at token zero of the prompt; release scaling is independent.
+    pub fn with_observed_content_prefix(&self, decisions: usize) -> CausalLmResult<Self> {
+        let mut payload = self.payload.clone();
+        payload.observed_content_only = false;
+        payload.observed_content_prefix_steps = Some(decisions);
+        payload.schema = payload.schema().to_owned();
+        Self::admit(payload)
+    }
+
+    pub(super) fn mixed_role(
+        &self,
+        readout: &NativeCausalLmBoundRoleReadout,
+        role: &[f32],
+    ) -> CausalLmResult<BoundRoleMix> {
+        let mut mix = BoundRoleMix {
+            full: readout.mix(role)?,
+            observed: None,
+        };
+        if let Some(contrast) = self.payload.content_contrast {
+            if self.payload.observed_content_only
+                || self.payload.observed_content_prefix_steps.is_some()
+            {
+                mix.observed = Some(ObservedContent {
+                    learned: mix.full.clone(),
+                    tokens: readout.bound_token_ids(),
+                    prefix_steps: self.payload.observed_content_prefix_steps,
+                });
+            }
+            add_content_to_mix(&mut mix.full, &contrast.decode()?.displacement(readout)?)?;
+        }
+        Ok(mix)
+    }
+
     fn replace_role(&self, role: &[f32]) -> CausalLmResult<Self> {
         let mut candidate = self.payload.clone();
         candidate.role_bits = role.iter().map(|v| v.to_bits()).collect();
@@ -307,7 +424,7 @@ impl NativeCausalLmBoundRoleArtifact {
         self.validate_readout(readout)?;
         Ok(BoundRoleGenerationCue {
             shared: self.shared.clone(),
-            mixed: readout.mix(&self.role)?,
+            mixed: self.mixed_role(readout, &self.role)?,
             gain: f32::from_bits(self.payload.gain_bits),
             site: self.payload.site,
         })
@@ -319,12 +436,32 @@ impl NativeCausalLmBoundRoleArtifact {
         &self,
         readout: &NativeCausalLmBoundRoleReadout,
     ) -> CausalLmResult<Vec<f32>> {
+        self.role_logits_after(readout, 0)
+    }
+
+    /// Unscaled next-token scores on a caller-advanced readout. Pass the
+    /// number of decisions already taken since its generation origin. This
+    /// selects the output scope only; it does not append tokens or apply a fade.
+    pub fn role_logits_after(
+        &self,
+        readout: &NativeCausalLmBoundRoleReadout,
+        completed_decisions: usize,
+    ) -> CausalLmResult<Vec<f32>> {
+        if completed_decisions >= NativeCausalLmBoundRoleGenerator::MAX_NEW_TOKENS {
+            return Err("bound role decision exceeds generation limit".into());
+        }
         self.validate_readout(readout)?;
-        readout.role_logits(
-            &self.shared,
-            &self.role,
-            f32::from_bits(self.payload.gain_bits),
-            self.payload.site,
-        )
+        let (_, logits) = self
+            .mixed_role(readout, &self.role)?
+            .at_decision(completed_decisions)
+            .project_at(
+                readout.layout().0,
+                &self.shared,
+                f32::from_bits(self.payload.gain_bits),
+                self.payload.site,
+                None,
+                &mut BoundRoleProjectionScratch::default(),
+            )?;
+        Ok(logits.data().to_vec())
     }
 }

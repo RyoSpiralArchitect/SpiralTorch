@@ -1,6 +1,5 @@
 //! Train a role at the same release scales used during cached generation.
 use super::super::{
-    bound_role_release::scaled_role,
     common_bank::{guarded_common_direction, CommonStepOptions},
     common_direction::{search, MAX_SEARCH_STEPS},
     paired_step::validate_role_step_radius,
@@ -90,13 +89,13 @@ pub(super) struct Observation {
     views: [NativeCausalLmBoundRoleReadout; 2],
     targets: [usize; 2],
     scale: f32,
-    decision: usize,
+    completed: usize,
 }
 
 impl Observation {
     pub(super) fn summary(&self) -> CausalLmBoundRoleReleaseObservation {
         CausalLmBoundRoleReleaseObservation {
-            decision: self.decision,
+            decision: self.completed + 1,
             role_scale: f64::from(self.scale),
             evaluated_tokens: self.views.each_ref().map(|v| v.token_count()),
         }
@@ -105,21 +104,23 @@ impl Observation {
     fn logits(
         &self,
         shared: &[f32],
-        mixed: &[Vec<f32>; 2],
+        mixed: &[BoundRoleMix; 2],
         gain: f32,
         site: CausalLmRoleSite,
-        scratch: &mut Vec<f32>,
+        scratch: &mut BoundRoleProjectionScratch,
     ) -> CausalLmResult<[[f64; 2]; 2]> {
         let mut logits = [[0.; 2]; 2];
         for lane in 0..2 {
-            let d = scaled_role(&mixed[lane], Some(self.scale), scratch)?;
-            logits[lane] = self.views[lane].layout().0.role_margin_logits(
+            let (_, scores) = mixed[lane].at_decision(self.completed).project_at(
+                self.views[lane].layout().0,
                 shared,
-                d,
-                [self.targets[lane], self.targets[1 - lane]],
                 gain,
                 site,
+                Some(self.scale),
+                scratch,
             )?;
+            logits[lane] =
+                [self.targets[lane], self.targets[1 - lane]].map(|id| f64::from(scores.data()[id]));
         }
         Ok(logits)
     }
@@ -127,19 +128,26 @@ impl Observation {
     fn training_observation(
         &self,
         shared: &[f32],
-        mixed: &[Vec<f32>; 2],
+        mixed: &[BoundRoleMix; 2],
         gain: f32,
         site: CausalLmRoleSite,
-        scratch: &mut Vec<f32>,
+        scratch: &mut BoundRoleProjectionScratch,
         gradients: &mut Vec<Vec<f64>>,
     ) -> CausalLmResult<[[f64; 2]; 2]> {
         let mut logits = [[0.; 2]; 2];
         let scale = f64::from(self.scale);
         for lane in 0..2 {
-            let d = scaled_role(&mixed[lane], Some(self.scale), scratch)?;
-            let (scores, grad) = self.views[lane].layout().0.paired_margin_lane(
+            let readout = self.views[lane].layout().0;
+            let projected = mixed[lane].at_decision(self.completed).project_at(
+                readout,
                 shared,
-                d,
+                gain,
+                site,
+                Some(self.scale),
+                scratch,
+            )?;
+            let (scores, grad) = readout.paired_projected_margin_lane(
+                projected,
                 [self.targets[lane], self.targets[1 - lane]],
                 gain,
                 site,
@@ -229,7 +237,7 @@ impl ReleaseTrace<'_> {
                     views: views.clone(),
                     targets,
                     scale: self.role_release.scale(i),
-                    decision: i + 1,
+                    completed: i,
                 });
             }
             if i < cap.last {
@@ -249,9 +257,16 @@ impl ReleaseTrace<'_> {
 }
 
 impl PreparedReleaseCase {
-    fn mix(&self, matrix: &[f32]) -> CausalLmResult<[Vec<f32>; 2]> {
+    fn mix(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        matrix: &[f32],
+    ) -> CausalLmResult<[BoundRoleMix; 2]> {
         let [a, b] = &self.observed[0].views;
-        Ok([a.mix(matrix)?, b.mix(matrix)?])
+        Ok([
+            artifact.mixed_role(a, matrix)?,
+            artifact.mixed_role(b, matrix)?,
+        ])
     }
 }
 
@@ -288,9 +303,9 @@ pub(super) fn propose_prepared(
     let mut checks = Vec::with_capacity(total);
     let mut gradients = Vec::with_capacity(2 * total);
     let mut calibration_gradients = Vec::new();
-    let mut scratch = Vec::new();
+    let mut scratch = BoundRoleProjectionScratch::default();
     for (i, case) in cases.iter().enumerate() {
-        let mixed = case.mix(&artifact.role)?;
+        let mixed = case.mix(artifact, &artifact.role)?;
         for obs in &case.observed {
             let before = match (obs.scale == 0., case.mode) {
                 (true, _) | (_, ReleaseMode::Guard) => {
@@ -351,7 +366,7 @@ pub(super) fn propose_prepared(
             }
             let mixed = match &mut mixed_trials[case] {
                 Some(mixed) => mixed,
-                empty => empty.insert(cases[case].mix(matrix)?),
+                empty => empty.insert(cases[case].mix(artifact, matrix)?),
             };
             obs.logits(shared, mixed, gain, site, &mut scratch)
         },

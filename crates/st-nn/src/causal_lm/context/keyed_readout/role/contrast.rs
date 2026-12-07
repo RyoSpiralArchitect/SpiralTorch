@@ -26,6 +26,14 @@ impl NativeCausalLmKeyedReadout {
         tokens: [usize; 2],
     ) -> CausalLmResult<CausalLmNormalizedRoleContrast> {
         let scale = self.role_route()?.scale;
+        let rows = self.output_weight_rows(tokens)?;
+        if displacement.len() != rows[0].len() || !displacement.iter().all(|v| v.is_finite()) {
+            return Err("role displacement must be a finite hidden-width vector".into());
+        }
+        Ok(contrast(rows, displacement, scale, tokens))
+    }
+
+    pub(super) fn output_weight_rows(&self, tokens: [usize; 2]) -> CausalLmResult<[&[f32]; 2]> {
         let head = &self.model.head;
         paired_token_gap::validate(head.cols(), tokens, CausalLmPairedGapObjective::Rank)?;
         let width = head.inner();
@@ -35,11 +43,7 @@ impl NativeCausalLmKeyedReadout {
         {
             return Err("expected contiguous vocabulary weight rows".into());
         }
-        if displacement.len() != width || !displacement.iter().all(|v| v.is_finite()) {
-            return Err("role displacement must be a finite hidden-width vector".into());
-        }
-        let rows = tokens.map(|i| &head.as_slice()[i * width..(i + 1) * width]);
-        Ok(contrast(rows, displacement, scale, tokens))
+        Ok(tokens.map(|i| &head.as_slice()[i * width..(i + 1) * width]))
     }
 }
 

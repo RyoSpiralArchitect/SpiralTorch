@@ -166,11 +166,17 @@ declare module "spiraltorch-wasm" {
         readonly cacheValues: number;
         readonly roleValues: number;
         withSuffix(suffix: Uint32Array): NativeCausalLmBoundRoleReadout;
+        reversedBinding(): NativeCausalLmBoundRoleReadout;
         free(): void;
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
         private constructor();
+        withContentContrast(contrastJson?: string | null): NativeCausalLmBoundRoleArtifact;
+        withContentOutputScope(scope: "vocabulary" | "observed_tokens"): NativeCausalLmBoundRoleArtifact;
+        withObservedContentPrefix(decisions: number): NativeCausalLmBoundRoleArtifact;
+        roleLogitsAfter(readout: NativeCausalLmBoundRoleReadout, completedDecisions: number): Float32Array;
+        normalizedContentPrecisionJson(readout: NativeCausalLmBoundRoleReadout): string;
         static fromReadout(readout: NativeCausalLmBoundRoleReadout, shared: Float32Array, role: Float32Array, gain: number, site: CausalLmRoleSite): NativeCausalLmBoundRoleArtifact;
         static fromJson(payload: string, expectedId: string): NativeCausalLmBoundRoleArtifact;
         readonly artifactId: string;

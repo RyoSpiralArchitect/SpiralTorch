@@ -4,6 +4,7 @@ use super::{
 use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
+use st_nn::causal_lm::CausalLmBoundRoleContentContrast;
 use st_nn::causal_lm::{
     admit_paired_role_bank, prepare_paired_bound_role_origin_with_route_policy as prepare_origin,
     propose_paired_bound_role_backtracked_step as propose_backtracked,
@@ -208,6 +209,13 @@ impl PyBoundRoleReadout {
             .map_err(error)
     }
 
+    /// Share the prepared decoder state with the observed positions reversed.
+    fn reversed_binding(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.reversed_binding())
+            .map(Self)
+            .map_err(error)
+    }
+
     #[pyo3(signature=(shared, role, gain, *, site))]
     fn role_logits(
         &self,
@@ -408,6 +416,72 @@ impl PyPreparedReleaseBank {
 
 #[pymethods]
 impl PyBoundRoleArtifact {
+    /// Set or clear a bounded fixed contrast derived from two observed positions.
+    #[pyo3(signature=(contrast_json=None))]
+    fn with_content_contrast(
+        &self,
+        py: Python<'_>,
+        contrast_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let data = contrast_json
+            .map(|payload| {
+                session_input::payload_with_limit(
+                    payload,
+                    CausalLmBoundRoleContentContrast::MAX_JSON_BYTES,
+                )
+            })
+            .transpose()?;
+        let bytes = data.as_ref().map(|payload| payload.as_bytes());
+        py.detach(|| {
+            let contrast = bytes
+                .map(CausalLmBoundRoleContentContrast::from_json)
+                .transpose()?;
+            self.0.with_content_contrast(contrast)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+
+    /// Select the output scope of the fixed content term, not of the learned role.
+    fn with_content_output_scope(
+        &self,
+        py: Python<'_>,
+        scope: &Bound<'_, PyString>,
+    ) -> PyResult<Self> {
+        let bytes = session_input::text_bytes(scope, 32)?;
+        let scope = std::str::from_utf8(bytes.as_bytes()).map_err(error)?;
+        py.detach(|| self.0.with_content_output_scope(scope))
+            .map(Self)
+            .map_err(error)
+    }
+
+    /// Scope the fixed contrast to observed IDs for the first N predictions, then use all IDs.
+    fn with_observed_content_prefix(
+        &self,
+        py: Python<'_>,
+        decisions: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let n = dimension(decisions)?;
+        py.detach(|| self.0.with_observed_content_prefix(n))
+            .map(Self)
+            .map_err(error)
+    }
+
+    /// Read a two-column precision reference without running the vocabulary head.
+    fn normalized_content_precision_json(
+        &self,
+        py: Python<'_>,
+        readout: PyRef<'_, PyBoundRoleReadout>,
+    ) -> PyResult<String> {
+        let readout = &readout.0;
+        py.detach(|| {
+            self.0
+                .normalized_content_precision(readout)
+                .and_then(|report| serde_json::to_string(&report).map_err(Into::into))
+        })
+        .map_err(error)
+    }
+
     /// Freeze existing role parameters on prepared readouts without any labels or gradients.
     #[staticmethod]
     #[pyo3(signature=(readouts, shared, role, gain, *, site))]
@@ -476,6 +550,19 @@ impl PyBoundRoleArtifact {
     ) -> PyResult<Vec<f32>> {
         let readout = &readout.0;
         py.detach(|| self.0.role_logits(readout)).map_err(error)
+    }
+
+    /// Unscaled scores on an already advanced readout; zero denotes the first prediction.
+    fn role_logits_after(
+        &self,
+        py: Python<'_>,
+        readout: PyRef<'_, PyBoundRoleReadout>,
+        completed_decisions: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<f32>> {
+        let n = dimension(completed_decisions)?;
+        let readout = &readout.0;
+        py.detach(|| self.0.role_logits_after(readout, n))
+            .map_err(error)
     }
 
     /// Guard a role-only update on two teacher-forced continuations.

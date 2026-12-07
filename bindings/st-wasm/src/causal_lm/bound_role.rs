@@ -8,9 +8,10 @@ use js_sys::{Float32Array, JsString, Uint32Array};
 use serde::de::DeserializeOwned;
 use st_core::inference::token_decoding::MAX_HISTORY;
 use st_nn::causal_lm::{
-    CausalLmBoundRoleContinuationPlan, CausalLmBoundRoleGenerationConfig as GenerationConfig,
-    CausalLmBoundRoleNllPlan, CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleasePlan,
-    CausalLmRoleBinding, CausalLmTokenCueRoute, NativeCausalLmBoundRoleArtifact as Artifact,
+    CausalLmBoundRoleContentContrast as ContentContrast, CausalLmBoundRoleContinuationPlan,
+    CausalLmBoundRoleGenerationConfig as GenerationConfig, CausalLmBoundRoleNllPlan,
+    CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleasePlan, CausalLmRoleBinding,
+    CausalLmTokenCueRoute, NativeCausalLmBoundRoleArtifact as Artifact,
     NativeCausalLmBoundRoleGenerator as Generator, NativeCausalLmBoundRolePrefix as Prefix,
     NativeCausalLmBoundRoleReadout as Readout,
     NativeCausalLmPreparedBoundRoleContinuation as PreparedContinuation,
@@ -321,10 +322,72 @@ impl NativeCausalLmBoundRoleReadout {
             .map(Self)
             .map_err(js_error)
     }
+
+    /// Share the prepared decoder state with the observed positions reversed.
+    #[wasm_bindgen(js_name = reversedBinding)]
+    pub fn reversed_binding(&self) -> Result<Self, JsValue> {
+        self.0.reversed_binding().map(Self).map_err(js_error)
+    }
 }
 
 #[wasm_bindgen]
 impl NativeCausalLmBoundRoleArtifact {
+    /// Set or clear a bounded fixed contrast derived from two observed positions.
+    #[wasm_bindgen(js_name = withContentContrast)]
+    pub fn with_content_contrast(&self, contrast_json: Option<JsString>) -> Result<Self, JsValue> {
+        let contrast = contrast_json
+            .as_ref()
+            .map(|json| {
+                let text = bounded_json_string_from_js(
+                    json,
+                    ContentContrast::MAX_JSON_BYTES as u64,
+                    "bound role content contrast",
+                )?;
+                ContentContrast::from_json(text.as_bytes()).map_err(js_error)
+            })
+            .transpose()?;
+        self.0
+            .with_content_contrast(contrast)
+            .map(Self)
+            .map_err(js_error)
+    }
+
+    /// Select the output scope of the fixed content term, not of the learned role.
+    #[wasm_bindgen(js_name = withContentOutputScope)]
+    pub fn with_content_output_scope(&self, scope: &JsString) -> Result<Self, JsValue> {
+        let scope = bounded_json_string_from_js(scope, 32, "bound role content output scope")?;
+        self.0
+            .with_content_output_scope(&scope)
+            .map(Self)
+            .map_err(js_error)
+    }
+
+    /// Scope the fixed contrast to observed IDs for the first N predictions, then use all IDs.
+    #[wasm_bindgen(js_name = withObservedContentPrefix)]
+    pub fn with_observed_content_prefix(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] decisions: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let n = js_u32(decisions, "observed content prefix length")? as usize;
+        self.0
+            .with_observed_content_prefix(n)
+            .map(Self)
+            .map_err(js_error)
+    }
+
+    /// Read a two-column precision reference without running the vocabulary head.
+    #[wasm_bindgen(js_name = normalizedContentPrecisionJson)]
+    pub fn normalized_content_precision_json(
+        &self,
+        readout: &NativeCausalLmBoundRoleReadout,
+    ) -> Result<String, JsValue> {
+        let report = self
+            .0
+            .normalized_content_precision(&readout.0)
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
+
     /// Freeze one route locally. Pinned multi-route artifacts from Rust/Python
     /// can also be loaded unchanged with fromJson.
     #[wasm_bindgen(js_name = fromReadout)]
@@ -379,6 +442,17 @@ impl NativeCausalLmBoundRoleArtifact {
         readout: &NativeCausalLmBoundRoleReadout,
     ) -> Result<Vec<f32>, JsValue> {
         self.0.role_logits(&readout.0).map_err(js_error)
+    }
+
+    /// Unscaled scores on an already advanced readout; zero denotes the first prediction.
+    #[wasm_bindgen(js_name = roleLogitsAfter)]
+    pub fn role_logits_after(
+        &self,
+        readout: &NativeCausalLmBoundRoleReadout,
+        #[wasm_bindgen(unchecked_param_type = "number")] completed_decisions: &JsValue,
+    ) -> Result<Vec<f32>, JsValue> {
+        let n = js_u32(completed_decisions, "completed decisions")? as usize;
+        self.0.role_logits_after(&readout.0, n).map_err(js_error)
     }
 
     #[wasm_bindgen(js_name = proposeReleaseStep)]

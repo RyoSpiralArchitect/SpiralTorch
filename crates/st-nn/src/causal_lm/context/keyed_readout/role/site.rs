@@ -12,6 +12,10 @@ mod bound_prefix;
 mod bound_readout_identity;
 #[path = "bound_role.rs"]
 mod bound_role;
+#[path = "bound_role_content.rs"]
+mod bound_role_content;
+#[path = "bound_role_scoped_projection.rs"]
+mod bound_role_scoped_projection;
 #[path = "common_bank.rs"]
 mod common_bank;
 #[path = "common_direction.rs"]
@@ -40,6 +44,7 @@ pub use backtrack::{
 };
 pub use bound_artifact::NativeCausalLmBoundRoleArtifact;
 pub use bound_artifact::{
+    CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
     CausalLmBoundRoleContinuationFoil, CausalLmBoundRoleContinuationPlan,
     CausalLmBoundRoleContinuationReport, CausalLmBoundRoleContinuationStep,
     CausalLmBoundRoleContinuationTarget, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
@@ -67,6 +72,7 @@ pub use bound_role::{
     CausalLmRoleBinding, NativeCausalLmBoundRoleReadout, MAX_BOUND_ROLE_AXES,
     MAX_BOUND_ROLE_VALUES,
 };
+pub use bound_role_content::{CausalLmBoundRoleContentContrast, CausalLmBoundRoleContentSpace};
 pub use bound_role_release::CausalLmBoundRoleRelease;
 pub use common_bank::{
     propose_paired_role_common_step, CausalLmPairedRoleCommonStatus, CausalLmPairedRoleCommonStep,
@@ -143,6 +149,13 @@ struct RoleProjection<'a> {
 }
 
 impl NativeCausalLmKeyedReadout {
+    fn normalized_role_row(&self, residual: &Tensor) -> CausalLmResult<Tensor> {
+        Ok(self
+            .model
+            .final_norm
+            .forward(residual, self.model.config.norm_epsilon)?)
+    }
+
     fn role_project_at<'a>(
         &self,
         b: &'a [f32],
@@ -169,10 +182,7 @@ impl NativeCausalLmKeyedReadout {
         if site == CausalLmRoleSite::Residual {
             shift(&mut h, d, s)?;
         }
-        let mut norm = self
-            .model
-            .final_norm
-            .forward(&h, self.model.config.norm_epsilon)?;
+        let mut norm = self.normalized_role_row(&h)?;
         if site == CausalLmRoleSite::Normalized {
             shift(&mut norm, d, s)?;
         }
@@ -221,7 +231,21 @@ impl NativeCausalLmKeyedReadout {
         gain: f32,
         site: CausalLmRoleSite,
     ) -> CausalLmResult<([f64; 2], Vec<f64>)> {
-        let (ctx, z) = self.role_project_at(shared, role, gain, site)?;
+        self.paired_projected_margin_lane(
+            self.role_project_at(shared, role, gain, site)?,
+            tokens,
+            gain,
+            site,
+        )
+    }
+
+    fn paired_projected_margin_lane(
+        &self,
+        (ctx, z): (RoleProjection<'_>, Tensor),
+        tokens: [usize; 2],
+        gain: f32,
+        site: CausalLmRoleSite,
+    ) -> CausalLmResult<([f64; 2], Vec<f64>)> {
         let logits = tokens.map(|i| f64::from(z.data()[i]));
         drop(z);
         let scale = f64::from(self.role_route()?.scale);

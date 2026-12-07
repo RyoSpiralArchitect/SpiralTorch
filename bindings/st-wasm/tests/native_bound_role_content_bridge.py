@@ -1,0 +1,191 @@
+"""Replay and return content-role artifacts and checkpoints through Python."""
+
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+
+from native_bound_role_bridge import checkpoint, setup
+
+HERE = Path(__file__).resolve().parent
+
+
+def wire(role):
+    payload = role.to_json()
+    assert role.artifact_id == "sha256:" + sha256(payload.encode()).hexdigest()
+    return dict(payload=payload, id=role.artifact_id)
+
+
+def step(cursor):
+    report = cursor.step()
+    return {key: report[key] for key in ("token_id", "logit", "evaluated_tokens")}
+
+
+def f32_bytes(row):
+    return struct.pack(f"<{len(row)}f", *row)
+
+
+def run(st, spec, readout, case, peer):
+    role_type = st.NativeCausalLmBoundRoleArtifact
+    original = role_type.from_readouts(
+        [readout], spec["shared"], spec["role"], spec["gain"], site="normalized",
+    )
+    full = original.with_content_contrast(case["full_json"])
+    axes = original.with_content_contrast(case["axes_json"].encode())
+    roles = dict(original=original, full=full, axes=axes)
+    artifacts = {key: wire(role) for key, role in roles.items()}
+    assert wire(full.with_content_contrast(None)) == artifacts["original"]
+    assert artifacts["full"]["id"] != artifacts["axes"]["id"]
+    for key in ("full", "axes"):
+        payload = json.loads(artifacts[key]["payload"])
+        assert payload["schema"] == "spiraltorch.bound_role_artifact.v2"
+        assert f'{payload["content_contrast"]["radius_bits"]:016x}' == case["radius_hex"]
+    logits = {key: role.role_logits(readout) for key, role in roles.items()}
+    a, b = [spec["prefix"][i] for i in spec["binding"]["positions"]]
+    origin = logits["original"][a] - logits["original"][b]
+    shifts = {key: logits[key][a] - logits[key][b] - origin for key in ("full", "axes")}
+    assert shifts["full"] > shifts["axes"] > 0
+    cursor = full.greedy_generator(readout, case["max_new_tokens"])
+    reports = [step(cursor)]
+    cut = checkpoint(cursor)
+    reports.extend(step(cursor) for _ in range(case["max_new_tokens"] - 1))
+    assert reports[0]["logit"] == logits["full"][reports[0]["token_id"]]
+    assert cursor.finished and cursor.finish_reason == "length"
+
+    prepared = readout.prepare_continuation(case["continuation_json"])
+    report, candidate = full.propose_continuation_nll_step([prepared], case["nll_plan_json"])
+    assert report["status"] == "accepted" and report["active_training_cases"] == 1
+    release = json.dumps(json.loads(case["nll_plan_json"])["cases"][0]["role_release"])
+    check = report["checks"][0]
+    assert check["nll_gain"] > 0
+    before = prepared.score(full, role_release_json=release)
+    after = prepared.score(candidate, role_release_json=release)
+    assert (check["before"], check["trial"]) == (before, after)
+    assert before["steps"][-1] == after["steps"][-1]
+    first = before["steps"][0]
+    assert first["target_logit"] == logits["full"][first["target_id"]]
+    training = dict(candidate=wire(candidate), before_nll=before["mean_nll"],
+                    after_nll=after["mean_nll"])
+    assert training["candidate"]["id"] == report["candidate_artifact_id"]
+    assert json.loads(training["candidate"]["payload"])["content_contrast"] == json.loads(
+        artifacts["full"]["payload"])["content_contrast"]
+    assert peer["training"]["candidate"] == training["candidate"]
+    for field in ("before_nll", "after_nll"):
+        assert abs(peer["training"][field] - training[field]) <= 2e-12
+
+    assert peer["schema"] == case["schema"] and peer["artifacts"] == artifacts
+    assert peer["checkpoint"] == cut and peer["reports"] == reports
+    for key, row in logits.items():
+        assert f32_bytes(peer["logits"][key]) == f32_bytes(row)
+    precision = full.normalized_content_precision_json(readout)
+    assert precision == peer["precision_json"]
+    swap = readout.reversed_binding()
+    reverse = role_type.from_readouts(
+        [swap], spec["shared"], spec["role"], spec["gain"], site="normalized",
+    ).with_content_contrast(case["full_json"])
+    reversal = dict(artifact=wire(reverse), logits=reverse.role_logits(swap),
+                    precision_json=reverse.normalized_content_precision_json(swap))
+    if "reversal" in peer:
+        assert reversal["artifact"] == peer["reversal"]["artifact"]
+        assert f32_bytes(reversal["logits"]) == f32_bytes(peer["reversal"]["logits"])
+        assert reversal["precision_json"] == peer["reversal"]["precision_json"]
+    scoped = full.with_content_output_scope("observed_tokens")
+    scoped_logits = scoped.role_logits(readout)
+    assert f32_bytes(scoped_logits) == f32_bytes([
+        logits["full"][i] if i in (a, b) else z for i, z in enumerate(logits["original"])
+    ])
+    scoped_cursor = scoped.greedy_generator(readout, case["max_new_tokens"])
+    scoped_rows = [step(scoped_cursor)]
+    scoped_cut = checkpoint(scoped_cursor)
+    restored_scope = role_type.from_json(scoped.to_json(), expected_id=scoped.artifact_id)
+    scoped_replay = restored_scope.restore_generator(
+        readout, scoped_cut["payload"], expected_id=scoped_cut["id"],
+    )
+    assert checkpoint(scoped_replay) == scoped_cut
+    for _ in range(case["max_new_tokens"] - 1):
+        row = step(scoped_cursor)
+        assert step(scoped_replay) == row
+        scoped_rows.append(row)
+    scope = dict(artifact=wire(scoped), logits=scoped_logits,
+                 checkpoint=scoped_cut, reports=scoped_rows)
+    if "scope" in peer:
+        for key in ("artifact", "checkpoint", "reports"):
+            assert scope[key] == peer["scope"][key]
+        assert f32_bytes(scope["logits"]) == f32_bytes(peer["scope"]["logits"])
+    for invalid in (0, -1, 1.5, 1025, True, "1"):
+        try:
+            full.with_observed_content_prefix(invalid)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        else:
+            raise AssertionError(f"accepted invalid prefix: {invalid!r}")
+    prefix_role = full.with_observed_content_prefix(1)
+    prefix_cursor = prefix_role.greedy_generator(readout, case["max_new_tokens"])
+    prefix_rows = [step(prefix_cursor)]
+    prefix_cut = checkpoint(prefix_cursor)
+    prefix_logits = [prefix_role.role_logits_after(readout, 0)]
+    assert f32_bytes(prefix_logits[0]) == f32_bytes(scoped_logits)
+    prefix_score = prepared.score(prefix_role, role_release_json=release)
+    scoped_score = prepared.score(scoped, role_release_json=release)
+    assert prefix_score["steps"] == scoped_score["steps"][:1] + before["steps"][1:]
+    fit, learned = prefix_role.propose_continuation_nll_step([prepared], case["nll_plan_json"])
+    assert fit["status"] == "accepted" and fit["checks"][0]["before"] == prefix_score
+    assert fit["checks"][0]["trial"] == prepared.score(learned, role_release_json=release)
+    incoming = peer["prefix"]
+    imported = role_type.from_json(incoming["artifact"]["payload"], expected_id=incoming["artifact"]["id"])
+    resumed = imported.restore_generator(readout, incoming["checkpoint"]["payload"],
+                                         expected_id=incoming["checkpoint"]["id"])
+    assert checkpoint(resumed) == prefix_cut
+    advanced = readout
+    for i in range(1, case["max_new_tokens"]):
+        advanced = advanced.with_suffix([prefix_rows[-1]["token_id"]])
+        row = step(prefix_cursor)
+        z = prefix_role.role_logits_after(advanced, i)
+        assert f32_bytes(z) == f32_bytes(full.role_logits(advanced))
+        assert step(resumed) == row and row["logit"] == z[row["token_id"]] == max(z)
+        prefix_rows.append(row)
+        prefix_logits.append(z)
+    assert resumed.finished
+    prefix = dict(artifact=wire(prefix_role), checkpoint=prefix_cut, candidate=wire(learned),
+                  reports=prefix_rows, logits=prefix_logits)
+    assert prefix == incoming
+    assert [f32_bytes(z) for z in prefix_logits] == [f32_bytes(z) for z in incoming["logits"]]
+    artifact = peer["artifacts"]["full"]
+    transferred = role_type.from_json(artifact["payload"], expected_id=artifact["id"])
+    state = peer["checkpoint"]
+    replay = transferred.restore_generator(readout, state["payload"], expected_id=state["id"])
+    assert checkpoint(replay) == state
+    assert [step(replay) for _ in reports[1:]] == reports[1:]
+    assert replay.finished and replay.step() is None
+    return dict(schema=case["schema"], artifacts=artifacts, logits=logits, shifts=shifts,
+                checkpoint=cut, reports=reports, training=training, precision_json=precision,
+                reversal=reversal, scope=scope, prefix=prefix, peer_replay=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("wasm_witness", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--client", type=Path, required=True)
+    args = parser.parse_args()
+    sys.path.insert(0, str(args.client.resolve()))
+    import spiraltorch as st
+    native = Path(sys.modules["spiraltorch.spiraltorch"].__file__).resolve()
+    assert native == args.client.resolve() / "spiraltorch/spiraltorch.abi3.so"
+    case = json.loads((HERE / "native_bound_role_content_case.json").read_bytes())
+    with tempfile.TemporaryDirectory() as temp:
+        spec, _, readout, _ = setup(st, Path(temp))
+        report = run(st, spec, readout, case, json.loads(args.wasm_witness.read_bytes()))
+    assert not {"torch", "numpy", "transformers"} & sys.modules.keys()
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump(report, output, allow_nan=False)
+        output.write("\n")
+    print(json.dumps(dict(artifact=report["artifacts"]["full"]["id"],
+                          checkpoint=report["checkpoint"]["id"], peer_replay=True)))
+
+
+if __name__ == "__main__":
+    main()
