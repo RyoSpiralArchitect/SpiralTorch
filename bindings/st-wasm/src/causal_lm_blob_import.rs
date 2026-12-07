@@ -32,6 +32,11 @@ export function causalLmBlobSize(value, maximum) {
 export function causalLmReadBlob(value, start, end) {
     return apply(arrayBuffer, apply(slice, value, [start, end]), []);
 }
+export function causalLmObserveCancellation(result) {
+    // A progress-only consumer can cancel and free its handle without calling result().
+    // Keep the original rejected Promise intact for callers that do await it.
+    result.then(undefined, () => {});
+}
 "#)]
 extern "C" {
     #[wasm_bindgen(catch, js_name = causalLmBlobSize)]
@@ -39,6 +44,9 @@ extern "C" {
 
     #[wasm_bindgen(catch, js_name = causalLmReadBlob)]
     fn read_blob(value: &JsValue, start: usize, end: usize) -> Result<js_sys::Promise, JsValue>;
+
+    #[wasm_bindgen(js_name = causalLmObserveCancellation)]
+    fn observe_cancellation(result: &js_sys::Promise);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -106,6 +114,7 @@ impl CausalLmGpt2BlobImport {
     pub fn cancel(&self) -> bool {
         let mut state = self.state.borrow_mut();
         if matches!(state.status, ImportStatus::Queued | ImportStatus::Running) {
+            observe_cancellation(&self.result);
             state.status = ImportStatus::Cancelling;
             true
         } else {

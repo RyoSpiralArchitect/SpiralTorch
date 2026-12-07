@@ -184,6 +184,21 @@ class NativeCausalLmTests(unittest.TestCase):
             with self.assertRaisesRegex(InterruptedError, "import cancelled"):
                 st.NativeCausalLm.from_gpt2_file(config, path, expected_archive_id=pin, progress=stop)
             self.assertEqual(seen, ["header", "header", "header", "tensors"])
+            header_end = 8 + int.from_bytes(archive[:8], "little")
+            events = []
+
+            def cancel_after_window(event):
+                events.append(event)
+                return event.bytes_read <= header_end
+
+            with self.assertRaises(InterruptedError):
+                st.NativeCausalLm.from_gpt2_file(
+                    config, path, expected_archive_id=pin, progress=cancel_after_window,
+                )
+            self.assertEqual([e.phase for e in events[-2:]], ["tensors", "tensors"])
+            self.assertEqual(events[-2].bytes_read, header_end)
+            self.assertLess(header_end, events[-1].bytes_read)
+            self.assertLess(events[-1].bytes_read, len(archive))
             with self.assertRaises(RuntimeError) as caught:
                 st.NativeCausalLm.from_gpt2_file(config, path, expected_archive_id=pin, progress=fail)
             self.assertIs(caught.exception, original)

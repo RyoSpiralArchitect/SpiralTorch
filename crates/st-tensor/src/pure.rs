@@ -1560,7 +1560,10 @@ impl Tensor {
 
     /// Create a tensor filled with zeros.
     pub fn zeros(rows: usize, cols: usize) -> PureResult<Self> {
-        let data = aligned_zeroed(rows * cols);
+        let len = rows.checked_mul(cols).ok_or(TensorError::InvalidDimensions { rows, cols })?;
+        let data = AlignedVec::try_zeroed(len).ok_or(TensorError::InvalidValue {
+            label: "cannot allocate aligned tensor storage",
+        })?;
         Self::from_aligned(rows, cols, data, Layout::RowMajor)
     }
 

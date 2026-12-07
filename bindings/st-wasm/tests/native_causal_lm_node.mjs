@@ -44,7 +44,7 @@ report.keyed_next_token = checkKeyedReadout(M,models,process.env.ST_KEYED_READOU
   ? JSON.parse(readFileSync(process.env.ST_KEYED_READOUT_BRIDGE)) : undefined);
 report.cached = checkCachedSuffix(M, models);
 report.chunked_prefill = checkChunkedPrefill(M, models);
-if (typeof M.NativeCausalLm.fromGpt2Blob === 'function') {
+if (process.env.ST_REQUIRE_GPT2_BLOB === '1' || typeof M.NativeCausalLm.fromGpt2Blob === 'function') {
   report.gpt2_blob = await checkGpt2Blob(M,models);
 }
 report.prefix_transport = checkPrefixTransport(M, models, JSON.parse(readFileSync(new URL('./native_prefix_transport_fixture.json', import.meta.url))));

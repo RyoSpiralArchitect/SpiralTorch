@@ -311,6 +311,60 @@ fn staged_header_and_budgets_are_checked_before_first_payload_read() {
 }
 
 #[test]
+fn raw_causal_masks_do_not_consume_the_f32_materialization_budget() {
+    let mut cfg = config();
+    cfg["n_positions"] = json!(32);
+    let cfg = serde_json::to_vec(&cfg).unwrap();
+    let mut weights = entries(11);
+    weights.insert("wpe.weight".into(), (vec![32, 4], "F32", vec![0; 32 * 4 * 4]));
+    let limits = WeightLoadLimits { max_tensor_elements: 128, ..Default::default() };
+    for dtype in ["BOOL", "U8", "F32"] {
+        let mask = (0..1024).map(|i| u8::from(i % 32 <= i / 32));
+        let raw = if dtype == "F32" {
+            mask.flat_map(|v| f32::from(v).to_le_bytes()).collect()
+        } else { mask.collect() };
+        weights.insert("h.0.attn.bias".into(), (vec![1, 1, 32, 32], dtype, raw));
+        let bytes = file_bytes(&weights, false);
+        let owned = SafeTensorArchive::from_bytes(&bytes, limits).unwrap();
+        let eager = NativeCausalLm::from_gpt2_json(&cfg, &owned, Default::default());
+        let mut ranges = Vec::new();
+        let staged = stream(&cfg, &bytes, Default::default(), limits, &mut ranges);
+        if dtype == "F32" {
+            assert!(eager.is_err() && staged.is_err());
+            assert_eq!(ranges.len(), 2);
+        } else {
+            assert_eq!(eager.unwrap().base_model_identity(), staged.unwrap().base_model_identity());
+        }
+    }
+}
+
+#[test]
+fn cancelling_after_a_payload_window_does_not_read_the_next_range() {
+    let file = file_bytes(&entries(11), false);
+    let header_end = 8 + u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+    let mut ranges = Vec::new();
+    let mut events = Vec::new();
+    let result = pollster::block_on(NativeCausalLm::from_gpt2_tied_stream_observed(
+        &serde_json::to_vec(&config()).unwrap(), file.len(), Default::default(), Default::default(),
+        |range| {
+            ranges.push(range.clone());
+            std::future::ready(Ok(file[range].to_vec()))
+        },
+        |event| {
+            events.push(event);
+            if event.bytes_read > header_end { Err("cancelled after payload".into()) } else { Ok(()) }
+        },
+    ));
+    assert_eq!(result.unwrap_err().to_string(), "cancelled after payload");
+    assert_eq!(ranges.len(), 3);
+    assert_eq!(ranges[2].start, header_end);
+    let last = events.last().unwrap();
+    assert_eq!(last.phase, CausalLmGpt2ImportPhase::Tensors);
+    assert_eq!(last.bytes_read, ranges[2].end);
+    assert!(last.bytes_read < file.len());
+}
+
+#[test]
 fn staged_payload_rejects_short_reads_nonfinite_words_and_bad_duplicate_heads() {
     let cfg = serde_json::to_vec(&config()).unwrap();
     let mut weights = entries(11);

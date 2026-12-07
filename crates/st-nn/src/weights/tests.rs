@@ -93,6 +93,13 @@ fn duplicate_names_fields_and_metadata_are_rejected() {
 }
 
 #[test]
+fn excessive_rank_is_rejected_before_parsing_the_remaining_shape() {
+    let limits = WeightLoadLimits { max_rank: 2, ..Default::default() };
+    let header = br#"{"w":{"shape":[1,1,1,"never a dimension"]}}"#;
+    assert!(staged_index(header, 0, limits).unwrap_err().to_string().contains("rank exceeds"));
+}
+
+#[test]
 fn malformed_header_and_overflows_never_panic() {
     for bytes in [
         vec![],

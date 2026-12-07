@@ -60,13 +60,15 @@ pub(super) fn model_limits(
     })
 }
 
-fn notify(
-    callback: &Py<PyAny>,
-    report: CausalLmGpt2ImportProgress,
-) -> CausalLmResult<()> {
+fn notify(callback: Option<&Py<PyAny>>, report: CausalLmGpt2ImportProgress) -> CausalLmResult<()> {
     Python::attach(|py| {
         py.check_signals()?;
-        let value = callback.bind(py).call1((Py::new(py, PyGpt2ImportProgress(report))?,))?;
+        let Some(callback) = callback else {
+            return Ok(());
+        };
+        let value = callback
+            .bind(py)
+            .call1((Py::new(py, PyGpt2ImportProgress(report))?,))?;
         if value.is_none() {
             return Ok(());
         }
@@ -118,7 +120,9 @@ pub(super) fn load(
             if f.is_callable() {
                 Ok(f.clone().unbind())
             } else {
-                Err(PyTypeError::new_err("GPT-2 progress must be callable or None"))
+                Err(PyTypeError::new_err(
+                    "GPT-2 progress must be callable or None",
+                ))
             }
         })
         .transpose()?;
@@ -130,10 +134,7 @@ pub(super) fn load(
             &pin,
             limits,
             archive_limits,
-            |report| match &callback {
-                Some(f) => notify(f, report),
-                None => Ok(()),
-            },
+            |report| notify(callback.as_ref(), report),
         )
     })
     .map(|inner| PyNativeCausalLm { inner })

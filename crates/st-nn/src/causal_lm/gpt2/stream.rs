@@ -94,14 +94,45 @@ where
         Ok(())
     }
 
-    async fn tensor(&mut self, name: &str, info: &TensorInfo) -> CausalLmResult<Vec<f32>> {
+    async fn tensor(
+        &mut self,
+        name: &str,
+        info: &TensorInfo,
+        spec: &TensorSpec,
+    ) -> CausalLmResult<Prepared> {
         let word_bytes = f32_word_bytes(info.dtype)?;
-        let mut values = zeroed(info.shape.iter().product())?;
-        for (i, chunk) in values.chunks_mut(CHUNK_VALUES).enumerate() {
-            self.f32(name, info.dtype, word_bytes, i * CHUNK_VALUES, chunk)
-                .await?;
+        let (rows, cols) = match spec.shape.as_slice() {
+            &[n] => (1, n),
+            &[rows, cols] => (rows, cols),
+            _ => return Err("invalid admitted GPT-2 tensor rank".into()),
+        };
+        if !spec.prepack {
+            let mut tensor = Tensor::zeros(rows, cols)?;
+            for (i, chunk) in tensor.data_mut().chunks_mut(CHUNK_VALUES).enumerate() {
+                self.f32(name, info.dtype, word_bytes, i * CHUNK_VALUES, chunk)
+                    .await?;
+            }
+            return Ok(Prepared::Rows(tensor));
         }
-        Ok(values)
+        // Fill final column-major storage as windows arrive. Packing the transpose of
+        // this uniquely owned row-major tensor shares its buffer rather than copying it.
+        let mut transposed = Tensor::zeros(cols, rows)?;
+        let target = transposed.data_mut();
+        let count = target.len();
+        let mut window = zeroed(count.min(CHUNK_VALUES))?;
+        for first in (0..count).step_by(CHUNK_VALUES) {
+            let values = &mut window[..(count - first).min(CHUNK_VALUES)];
+            self.f32(name, info.dtype, word_bytes, first, values)
+                .await?;
+            for (i, &value) in values.iter().enumerate() {
+                let flat = first + i;
+                target[(flat % cols) * rows + flat / cols] = value;
+            }
+        }
+        Ok(Prepared::Packed(PackedB::from_tensor_transpose(
+            &transposed,
+            Tile::col_major(),
+        )?))
     }
 }
 
@@ -117,25 +148,6 @@ fn zeroed(count: usize) -> CausalLmResult<Vec<f32>> {
 enum Prepared {
     Rows(Tensor),
     Packed(PackedB),
-}
-
-impl Prepared {
-    fn new(spec: &TensorSpec, values: Vec<f32>) -> CausalLmResult<Self> {
-        let (rows, cols) = match spec.shape.as_slice() {
-            &[n] => (1, n),
-            &[rows, cols] => (rows, cols),
-            _ => return Err("invalid admitted GPT-2 tensor rank".into()),
-        };
-        let tensor = Tensor::from_vec(rows, cols, values)?;
-        if spec.prepack {
-            Ok(Self::Packed(PackedB::from_tensor(
-                &tensor,
-                Tile::col_major(),
-            )?))
-        } else {
-            Ok(Self::Rows(tensor))
-        }
-    }
 }
 
 #[derive(Default)]
@@ -202,7 +214,9 @@ where
     let names = index.offset_keys();
     for name in &names {
         let info = index.info(name).ok_or("missing staged tensor")?;
-        if info.shape.iter().product::<usize>() > archive_limits.max_tensor_elements {
+        let raw_mask =
+            admission.masks.contains(name) && matches!(info.dtype, Dtype::BOOL | Dtype::U8);
+        if !raw_mask && info.shape.iter().product::<usize>() > archive_limits.max_tensor_elements {
             return Err(WeightLoadError::Limit("tensor exceeds element budget").into());
         }
     }
@@ -222,8 +236,8 @@ where
                 .expected
                 .get(&name)
                 .ok_or("missing admitted tensor spec")?;
-            let values = reader.tensor(&name, info).await?;
-            prepared.0.insert(name, Prepared::new(spec, values)?);
+            let value = reader.tensor(&name, info, spec).await?;
+            prepared.0.insert(name, value);
         }
         reader.progress.tensors_prepared += 1;
         reader.report()?;
