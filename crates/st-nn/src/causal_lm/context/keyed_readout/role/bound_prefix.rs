@@ -111,8 +111,19 @@ impl CachedRolePrefix {
     }
 
     pub(super) fn admit_query(&self, n: usize, horizon: usize) -> CausalLmResult<usize> {
+        Self::admit_extent(&self.model, self.token_count(), n, horizon, self.kv_limit)?;
+        Ok(n)
+    }
+
+    pub(super) fn admit_extent(
+        model: &NativeCausalLm,
+        prefix: usize,
+        suffix: usize,
+        horizon: usize,
+        kv_limit: usize,
+    ) -> CausalLmResult<usize> {
         NativeCausalLmBoundRoleGenerator::validate_length(horizon)?;
-        let steps = checked_suffix_end(&self.model, self.token_count(), n, self.kv_limit)?;
+        let steps = checked_suffix_end(model, prefix, suffix, kv_limit)?;
         let last = steps
             .checked_add(horizon - 1)
             .ok_or("query length overflow")?;
@@ -120,9 +131,9 @@ impl CachedRolePrefix {
             return Err("query exceeds the generation history budget".into());
         }
         if horizon > 1 {
-            self.model.cached_query_count(last, 1, self.kv_limit)?;
+            model.cached_query_count(last, 1, kv_limit)?;
         }
-        Ok(n)
+        Ok(last)
     }
 
     pub(super) fn query_without_readout(

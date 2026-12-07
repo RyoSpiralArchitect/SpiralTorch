@@ -12,7 +12,8 @@ pub use inventory::{
     CausalLmSpanNullResidualReport, CausalLmSpanPolarFrameReport,
     CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
     CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
-    CausalLmSpanRivalRow, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    CausalLmSpanRivalRow, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
+    NativeCausalLmSpanKeySelector, NativeCausalLmSpanTapDeployment,
 };
 use st_core::inference::token_decoding::{greedy_token_id_f32, TokenDecodingConfig};
 

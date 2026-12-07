@@ -55,8 +55,9 @@ pub use span_query::{
     CausalLmSpanNullResidualReport, CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation,
     CausalLmSpanQueryPolicy, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
     CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
-    CausalLmSpanRivalRow, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
-    NativeCausalLmSpanQueryGenerator,
+    CausalLmSpanRivalRow, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
+    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    NativeCausalLmSpanTapDeployment,
 };
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;

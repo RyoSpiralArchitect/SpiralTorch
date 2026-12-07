@@ -88,9 +88,9 @@ pub use keyed_readout::{
     CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction,
     CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit,
     CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
-    CausalLmSuffixSignal, CausalLmSuffixViewCredit, NativeCausalLmSpanInventory,
-    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator, NativeCausalLmSuffixCeTrack,
-    NativeCausalLmSuffixKeySwapPair,
+    CausalLmSuffixSignal, CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery,
+    NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

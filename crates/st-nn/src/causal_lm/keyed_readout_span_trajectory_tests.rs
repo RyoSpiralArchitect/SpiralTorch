@@ -97,6 +97,60 @@ fn full_span_ce_fits_through_the_stop_and_does_not_overweight_a_long_answer() {
 }
 
 #[test]
+fn span_tap_deployment_allows_only_shared_and_modulated_output_weights() {
+    let m = model();
+    let prefix = m
+        .prepare_bound_role_prefix(
+            SITE,
+            &[2, 1, 5],
+            CAP,
+            CausalLmRoleBinding {
+                positions: [0, 2],
+                axes: vec![0, 1, 2, 3],
+            },
+        )
+        .unwrap();
+    let view = prefix
+        .bind_suffix_from_prefix_keys(&[2, 2, 5, 0, 4, 6, 1, 6], 3)
+        .unwrap();
+    let plain = residual(&view);
+    assert!(plain.bind_span_tap_update(&plain).is_err());
+    let root = plain
+        .with_suffix_readout(Position, Scope)
+        .unwrap()
+        .with_suffix_modulation(Cue)
+        .unwrap()
+        .with_suffix_value_spans(0, 6, 2, true)
+        .unwrap()
+        .with_span_prefix_keys(true)
+        .unwrap();
+    let changed = mod_weights(
+        &weighted(&root, [1., -2., 3., -4.]).unwrap(),
+        [2., 1., -1., 0.],
+    )
+    .unwrap();
+    let deploy = root.bind_span_tap_update(&changed).unwrap();
+    assert_eq!(deploy.source_head_id(), root.artifact_id());
+    assert_eq!(deploy.readout_head_id(), changed.artifact_id());
+    for (before, after) in [
+        ("\"signal\":\"cue\"", "\"signal\":\"bound_order\""),
+        ("\"gain_bits\":1065353216", "\"gain_bits\":1056964608"),
+        ("\"max_tokens\":2", "\"max_tokens\":3"),
+    ] {
+        let raw = changed.to_json().unwrap();
+        let altered = raw.replace(before, after);
+        assert_ne!(altered, raw);
+        assert!(root
+            .bind_span_tap_update(&rehydrate(&altered).unwrap())
+            .is_err());
+    }
+    assert!(root
+        .bind_span_tap_update(&changed.with_span_prefix_keys(false).unwrap())
+        .is_err());
+    assert!(root.bind_span_tap_update(&plain).is_err());
+}
+
+#[test]
 fn inferred_prefix_keys_do_not_unpin_cue_positions_or_accept_swapped_or_foreign_selectors() {
     let m = model();
     let prefix = |keys: [usize; 2]| {
@@ -278,6 +332,46 @@ fn inferred_prefix_coordinates_reproduce_explicit_rows_without_rewriting_the_sav
         .prepare_span_inventory(&m, SITE, &pre, CAP, policy)
         .unwrap();
     assert_eq!(inv.token_count(), pre.len());
+    {
+        use crate::causal_lm::decoder::work_counts;
+        let size = |h| {
+            parent.span_inventory_cache_requirement(&m, SITE, pre.len(), suffix.len(), h, policy)
+        };
+        work_counts::take();
+        let one = size(1).unwrap();
+        let two = size(2).unwrap();
+        assert!(two > one);
+        assert!(size(0).is_err());
+        assert!(parent
+            .span_inventory_cache_requirement(&m, SITE, pre.len(), usize::MAX, 1, policy)
+            .is_err());
+        assert!(parent
+            .span_inventory_cache_requirement(
+                &m,
+                "not-a-keyed-site",
+                pre.len(),
+                suffix.len(),
+                1,
+                policy
+            )
+            .is_err());
+        assert_eq!(work_counts::take(), [0, 0, 0]);
+        for (h, need) in [(1, one), (2, two)] {
+            let bounded = parent
+                .prepare_span_inventory(&m, SITE, &pre, need, policy)
+                .unwrap();
+            let mut cursor = parent
+                .inventory_query_generator(&bounded, &suffix, h)
+                .unwrap();
+            while cursor.step_with_logits().unwrap().is_some() {}
+            let short = parent
+                .prepare_span_inventory(&m, SITE, &pre, need - 1, policy)
+                .unwrap();
+            assert!(parent
+                .inventory_query_input_count(&short, suffix.len(), h)
+                .is_err());
+        }
+    }
     assert!(parent.span_query_generator(&o, &suffix, q, 2).is_err());
     assert!(oracle.inventory_query_generator(&inv, &suffix, 2).is_err());
     assert!(parent
@@ -526,6 +620,31 @@ fn check_selector_runtime(coincident: bool) {
     );
     assert_eq!(a.observation().cue_position.is_some(), !coincident);
     assert_eq!(a.selection(), b.selection());
+    let updated = weighted(&head, [3., -1., 2., 1.]).unwrap();
+    let deployment = head.bind_span_tap_update(&updated).unwrap();
+    assert!(s.query_generator(&updated, &inv, &ids, 2).is_err());
+    let independently_refit = updated
+        .fit_span_key_selector(&m, SITE, policy, &plan)
+        .unwrap();
+    let mut reference = independently_refit
+        .query_generator(&updated, &inv, &ids, 2)
+        .unwrap();
+    assert!(deployment
+        .query_generator(&independently_refit, &inv, &ids, 2)
+        .is_err());
+    let mut deployed = deployment.query_generator(&s, &inv, &ids, 2).unwrap();
+    assert_eq!(deployed.parent_id(), updated.artifact_id());
+    assert_ne!(deployed.policy_id(), reference.policy_id());
+    assert_ne!(deployed.policy_id(), a.policy_id());
+    assert_eq!(deployed.selection(), a.selection());
+    assert_eq!(deployed.observation(), reference.observation());
+    assert_eq!(deployed.inventory(), reference.inventory());
+    while let Some((step, row)) = reference.step_with_logits().unwrap() {
+        let (next, other) = deployed.step_with_logits().unwrap().unwrap();
+        assert_eq!(step, next);
+        assert_eq!(row.data(), other.data());
+    }
+    assert!(deployed.step_with_logits().unwrap().is_none());
     let mut plain =
         crate::causal_lm::NativeCausalLmContext::new(m.clone(), vec![0, 1, 2, 1, 5, 7, 3], CAP)
             .unwrap()

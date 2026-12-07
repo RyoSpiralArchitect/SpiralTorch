@@ -279,7 +279,7 @@ impl NativeCausalLmSpanKeySelector {
                 [&prefix, &case.header_ids],
                 span.start,
                 None,
-                |_, _| (),
+                (Coordinates::Served, |_, _| ()),
                 Some(evidence == Evidence::ScopeGeometry),
             )?;
             if let Some(o) = obs {

@@ -10,7 +10,13 @@ fn cmp(a: &Observation, b: &Observation) -> Ordering {
     a.0.iter()
         .chain(&a.1)
         .zip(b.0.iter().chain(&b.1))
-        .map(|(x, y)| x.total_cmp(y))
+        .map(|(x, y)| {
+            if x == y {
+                Ordering::Equal
+            } else {
+                x.total_cmp(y)
+            }
+        })
         .find(|o| *o != Ordering::Equal)
         .unwrap_or(Ordering::Equal)
 }
@@ -135,6 +141,7 @@ mod tests {
         let b = row(&[1., 0.], &[0., 1.]);
         assert!(fit(&a, &b).is_err());
         assert!(fit(&a, &a).is_err());
+        assert!(fit(&row(&[1., -0.], &[0., 2.]), &row(&[1., 0.], &[-0., 2.])).is_err());
         assert!(fit(&row(&[1.], &[0.]), &row(&[0.], &[-1.])).is_err());
     }
     #[test]

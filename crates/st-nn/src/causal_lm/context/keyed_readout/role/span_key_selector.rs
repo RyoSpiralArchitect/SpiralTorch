@@ -25,8 +25,12 @@ pub use rival_geometry::{CausalLmSpanRivalPlan, CausalLmSpanRivalReport, CausalL
 mod anchor;
 #[path = "span_governor_blocks.rs"]
 mod blocks;
+#[path = "span_polarity_projection.rs"]
+mod polarity_projection;
 #[path = "span_governor_support.rs"]
 mod support;
+pub(super) use polarity_projection::PolarityProjection;
+use polarity_projection::Projected;
 const SUPPORT_SCHEMA: &str = "spiraltorch.span_key_selector.local_governor_support.v1";
 #[path = "span_modifier_contrast.rs"]
 mod modifier;
@@ -68,6 +72,12 @@ const RESIDUAL_SCHEMA: &str = "spiraltorch.span_key_selector.lexical_scope_resid
 const CONTEXT_SCHEMA: &str = "spiraltorch.span_key_selector.causal_markers.v2";
 const SCHEMA: &str = "spiraltorch.span_key_selector.angular_markers.v1";
 const MAX_WIDTH: usize = 4096;
+
+#[derive(Clone, Copy)]
+enum Coordinates {
+    Carrier,
+    Served,
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -412,8 +422,16 @@ impl NativeCausalLmSpanKeySelector {
         cache: Option<&marker_cache::Local>,
         observe: impl FnOnce(&Table, [[usize; 2]; 3]),
     ) -> CausalLmResult<CausalLmSpanKeyDecision> {
-        self.decide_inner(model, c, fields, mask, cache, observe, None)
-            .map(|(d, _)| d)
+        self.decide_inner(
+            model,
+            c,
+            fields,
+            mask,
+            cache,
+            (Coordinates::Served, observe),
+            None,
+        )
+        .map(|(d, _)| d)
     }
     #[allow(clippy::too_many_arguments)]
     fn decide_inner(
@@ -423,14 +441,40 @@ impl NativeCausalLmSpanKeySelector {
         fields: [&[usize]; 2],
         mask: usize,
         cache: Option<&marker_cache::Local>,
-        observe: impl FnOnce(&Table, [[usize; 2]; 3]),
+        observation: (Coordinates, impl FnOnce(&Table, [[usize; 2]; 3])),
         collect_null: Option<bool>,
     ) -> CausalLmResult<(CausalLmSpanKeyDecision, Option<scope_null::Observation>)> {
+        let (projected, table, markers) =
+            self.project(model, c, fields, mask, cache, observation)?;
+        self.finish_projection(projected, Some((&table, markers)), collect_null)
+    }
+
+    fn project(
+        &self,
+        model: &NativeCausalLm,
+        c: &[Shared; 3],
+        fields: [&[usize]; 2],
+        mask: usize,
+        cache: Option<&marker_cache::Local>,
+        observation: (Coordinates, impl FnOnce(&Table, [[usize; 2]; 3])),
+    ) -> CausalLmResult<(Projected, Table, [[usize; 2]; 3])> {
         let w = self.wire.width;
         let mut table = Table::new(w, self.wire.features);
         let mut m = table.markers(c, fields, mask);
         let scoped = m.iter().flatten().any(|&i| i != 0);
         let feature_work = table.materialize_cached(model, mask, cache)?;
+        // The first raw block is independent of the governor. Polar orientation can erase it.
+        let served_observer = match observation {
+            (Coordinates::Carrier, visit) => {
+                visit(&table, m);
+                None
+            }
+            (Coordinates::Served, visit) => Some(visit),
+        };
+        let support = self.wire.support.as_ref();
+        let raw_support = support
+            .filter(|s| s.uses_carrier())
+            .map(|s| s.corrections(c, fields, &table, m));
         let lexical_probe = |base: &Self| -> CausalLmResult<_> {
             let mut lex = Table::new(w, base.wire.features);
             let keys = lex.markers(c, fields, mask);
@@ -468,7 +512,9 @@ impl NativeCausalLmSpanKeySelector {
         } else {
             None
         };
-        observe(&table, m);
+        if let Some(visit) = served_observer {
+            visit(&table, m);
+        }
         let (increments, root_lanes) = self.projections(&table, m);
         let (scores, residual, lanes, lex_keys) =
             if let Some((base, ((lexical_scores, lexical_lanes), keys, lexical_feature_work))) =
@@ -504,22 +550,48 @@ impl NativeCausalLmSpanKeySelector {
             } else {
                 (increments, None, root_lanes, m)
             };
-        let governor_support = self
-            .wire
-            .support
-            .as_ref()
-            .map(|a| a.corrections(c, fields, &table, m));
+        let governor_support =
+            raw_support.or_else(|| support.map(|s| s.corrections(c, fields, &table, m)));
+        Ok((
+            Projected {
+                candidate_ids: c.map(|x| x.id),
+                scores,
+                lanes,
+                residual,
+                feature_work,
+                scoped,
+                complete: lex_keys.iter().flatten().all(|&v| v != 0),
+                governor_support,
+            },
+            table,
+            m,
+        ))
+    }
+
+    fn finish_projection(
+        &self,
+        projected: Projected,
+        null_features: Option<(&Table, [[usize; 2]; 3])>,
+        collect_null: Option<bool>,
+    ) -> CausalLmResult<(CausalLmSpanKeyDecision, Option<scope_null::Observation>)> {
+        let Projected {
+            candidate_ids,
+            scores,
+            lanes,
+            residual,
+            feature_work,
+            scoped,
+            complete,
+            governor_support,
+        } = projected;
         let scores =
             governor_support.map_or(scores, |d| anchor::add(scores, d.map(|v| v[0] + v[1])));
         let required_gap = f64::from(f32::from_bits(self.wire.min_margin_bits));
-        let mut admission = self.wire.admission.as_ref().map(|g| {
-            g.decision(
-                scores,
-                lanes,
-                required_gap,
-                lex_keys.iter().flatten().all(|&v| v != 0),
-            )
-        });
+        let mut admission = self
+            .wire
+            .admission
+            .as_ref()
+            .map(|g| g.decision(scores, lanes, required_gap, complete));
         let trained = self
             .wire
             .admission
@@ -531,13 +603,14 @@ impl NativeCausalLmSpanKeySelector {
             admission.as_mut(),
             residual.as_ref(),
         ) {
+            let (table, m) = null_features.ok_or("missing contextual features for scope null")?;
             null_observation = scope_null::Observation::read(
                 scores,
                 required_gap,
                 scoped,
                 res,
                 gate,
-                &table,
+                table,
                 m,
                 geometry,
             );
@@ -562,11 +635,11 @@ impl NativeCausalLmSpanKeySelector {
         Ok((
             CausalLmSpanKeyDecision {
                 selector_id: self.id.clone(),
-                candidate_ids: c.map(|x| x.id),
+                candidate_ids,
                 scores,
                 best_gap,
                 required_gap,
-                dropped_id: drop.map(|i| c[i].id),
+                dropped_id: drop.map(|i| candidate_ids[i]),
                 feature_work,
                 residual,
                 eligibility,

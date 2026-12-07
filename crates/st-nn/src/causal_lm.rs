@@ -159,9 +159,9 @@ pub use context::{
     CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction,
     CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit,
     CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
-    CausalLmSuffixSignal, CausalLmSuffixViewCredit, NativeCausalLmSpanInventory,
-    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator, NativeCausalLmSuffixCeTrack,
-    NativeCausalLmSuffixKeySwapPair,
+    CausalLmSuffixSignal, CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery,
+    NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{

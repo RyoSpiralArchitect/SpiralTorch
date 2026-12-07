@@ -291,6 +291,8 @@ declare module "spiraltorch-wasm" {
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
         fitSpanKeySelector(model: NativeCausalLm, path: string, policyJson: string, planJson: string): NativeCausalLmSpanKeySelector;
+        /** Minimum persistent cache in f32-sized words; no token data or decoding. */
+        spanInventoryCacheRequirement(model: NativeCausalLm, path: string, prefixTokens: number, suffixTokens: number, maxNewTokens: number, policyJson: string): number;
         prepareSpanInventory(model: NativeCausalLm, path: string, prefix: Uint32Array, maxCacheValues: number, policyJson: string): NativeCausalLmSpanInventory;
         inventoryQueryGenerator(inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
         spanQueryGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, boundary: number, cap: number, horizon: number): NativeCausalLmSpanQueryGenerator;
@@ -375,8 +377,11 @@ declare module "spiraltorch-wasm" {
     export class NativeCausalLmSpanKeySelector {
         rankAdmissionReportJson(): string | undefined;
         fitRankAdmission(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string, evidence: "offset" | "scores" | "lanes"): NativeCausalLmSpanKeySelector;
-        /** One example per field/governor, or two sharing a separating direction with combine="paired_margin". */
+        /** One contrast per field/governor, or two with paired_margin. With field_signed_carrier, link two examples per governor across at least two governors per field. */
         fitGovernorSupport(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): NativeCausalLmSpanKeySelector;
+        /** Reverse only registered field/governor routes at their original fitted strengths. */
+        withGovernorPolarityControl(requestJson: string): NativeCausalLmSpanKeySelector;
+        readonly polaritySourceSelectorId: string | undefined;
         /** Fit the null channel only: offset, scores, scope_scores, or scope_geometry. */
         fitScopeNullResidual(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string, evidence: "offset" | "scores" | "scope_scores" | "scope_geometry"): NativeCausalLmSpanKeySelector;
         withRankAdmission(trained: NativeCausalLmSpanKeySelector): NativeCausalLmSpanKeySelector;

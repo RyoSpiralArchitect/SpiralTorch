@@ -5,7 +5,13 @@ use super::*;
 use std::sync::Arc;
 #[path = "span_marker_cache.rs"]
 mod marker_cache;
+#[path = "span_prepared_polarity_query.rs"]
+mod prepared;
 pub use marker_cache::CausalLmSpanMarkerCacheReport;
+pub use prepared::NativeCausalLmPreparedPolarityQuery;
+#[path = "span_tap_deployment.rs"]
+mod tap_deployment;
+pub use tap_deployment::NativeCausalLmSpanTapDeployment;
 #[path = "span_key_selector.rs"]
 mod selector;
 pub use selector::{
@@ -260,6 +266,32 @@ impl NativeCausalLmBoundRoleArtifact {
             .ids)
     }
 
+    /// Minimum `max_cache_values` for one inventory and a query of these lengths.
+    /// Counts persistent f32-sized words, not bytes, model weights, marker LRU or peak RSS.
+    /// Reuses the serving shape checks without allocating KV state or evaluating tokens.
+    pub fn span_inventory_cache_requirement(
+        &self,
+        model: &NativeCausalLm,
+        path: &str,
+        prefix_tokens: usize,
+        suffix_tokens: usize,
+        max_new_tokens: usize,
+        policy: CausalLmSpanInventoryPolicy,
+    ) -> CausalLmResult<usize> {
+        let ceiling = isize::MAX as usize / 4;
+        let (a, _) = self.inventory_admission(model, path, prefix_tokens, ceiling, policy)?;
+        let end = CachedRolePrefix::admit_extent(
+            model,
+            prefix_tokens,
+            suffix_tokens,
+            max_new_tokens,
+            a.kv_limit,
+        )?;
+        let kv = model.context_cache_values(end, a.kv_limit)?;
+        // Derive the reservation from the actual runtime rather than copying its formula.
+        Ok(kv + (ceiling - a.kv_limit))
+    }
+
     pub fn prepare_span_inventory(
         &self,
         model: &NativeCausalLm,
@@ -313,104 +345,44 @@ impl NativeCausalLmBoundRoleArtifact {
         horizon: usize,
         selector: Option<&NativeCausalLmSpanKeySelector>,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
+        self.inventory_query_with_readout(self, inv, ids, horizon, selector)
+    }
+
+    fn inventory_query_with_readout(
+        &self,
+        readout: &Self,
+        inv: &NativeCausalLmSpanInventory,
+        ids: &[usize],
+        horizon: usize,
+        selector: Option<&NativeCausalLmSpanKeySelector>,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         self.inventory_query_input_count(inv, ids.len(), horizon)?;
         if let Some(selector) = selector {
             selector.admit(self, inv.policy)?;
         }
         let p = self.query_span(inv.policy.query())?;
-        let [a, b] = inv.template.positions;
-        let (mut inventory, mut observation) =
-            inv.window
-                .observe(inv.token_count(), ids, inv.policy, p, a > b);
-        let mut selection = None;
-        if let (
-            Some(selector),
-            "ambiguous_shared_keys",
-            InventoryWindow::Observed { start, ids: field },
-            Some([lo, hi]),
-        ) = (
-            selector,
-            inventory.status,
-            &inv.window,
-            inventory.header_window,
-        ) {
-            let pre = inv.token_count();
-            if let Ok(candidates) = shared(field, *start, &ids[lo - pre..hi - pre]) {
-                if let [x, y, z] = candidates.as_slice() {
-                    let all = [*x, *y, *z];
-                    let decision = selector.decide(
-                        &inv.cache.model,
-                        &all,
-                        [field, &ids[lo - pre..hi - pre]],
-                        p.start,
-                        inv.marker_cache.as_ref(),
-                    )?;
-                    if let Some(drop) = decision.dropped_id {
-                        let mut kept = all.into_iter().filter(|c| c.id != drop);
-                        let (Some(x), Some(y)) = (kept.next(), kept.next()) else {
-                            return Err("invalid selected key pair".into());
-                        };
-                        let pair = if a > b { [y, x] } else { [x, y] };
-                        let keys = pair.map(|c| c.id);
-                        inventory.status = "selected";
-                        inventory.positions = Some(pair.map(|c| c.position));
-                        inventory.token_ids = Some(keys);
-                        observation = inv.policy.query().locate(pre, ids, keys, p);
-                    } else {
-                        inventory.status = "selector_abstained";
-                        observation.reason = "selector_abstained";
-                    }
-                    selection = Some(decision);
-                }
-            }
-        }
-        let bound = if observation.cue_position.is_some() {
-            let positions = inventory
-                .positions
-                .ok_or("missing observed span positions")?;
-            let keys = inventory.token_ids.ok_or("missing observed span keys")?;
-            Some(inv.cache.bind_observed(
-                CausalLmRoleBinding {
-                    positions,
-                    axes: inv.template.axes.clone(),
-                },
-                keys,
-            )?)
-        } else {
-            None
-        };
-        let cursor = self.start_observed_query(
+        let (layout, candidates) = prepared::Layout::inspect(inv, ids, p, selector.is_some());
+        let selection = selector
+            .zip(candidates)
+            .map(|(s, (all, fields))| {
+                s.decide(
+                    &inv.cache.model,
+                    &all,
+                    fields,
+                    p.start,
+                    inv.marker_cache.as_ref(),
+                )
+                .map(|d| (all, d))
+            })
+            .transpose()?;
+        layout.start(
+            readout,
             &inv.cache,
-            bound.as_ref(),
-            &mut observation,
             ids,
             horizon,
-            p,
-        )?;
-        let mut h = Sha256::new();
-        h.update(b"spiraltorch.span_inventory_policy.v1\0");
-        h.update(self.artifact_id().as_bytes());
-        for id in [
-            inv.policy.boundary_id,
-            inv.policy.max_query_tokens,
-            inv.policy.max_prefix_tokens,
-        ] {
-            h.update((id as u64).to_le_bytes());
-        }
-        if let Some(selector) = selector {
-            h.update(b"learned_selector.v1\0");
-            h.update(selector.selector_id().as_bytes());
-        }
-        Ok(NativeCausalLmSpanQueryGenerator {
+            selector.map(|s| s.selector_id()),
             selection,
-            observation,
-            inventory: Some(inventory),
-            parent_id: self.artifact_id().to_owned(),
-            policy_id: format!("sha256:{:x}", h.finalize()),
-            cursor,
-            horizon,
-            eos: p.delimiter,
-        })
+        )
     }
 }
 
