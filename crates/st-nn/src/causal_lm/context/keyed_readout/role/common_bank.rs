@@ -1,6 +1,6 @@
 //! Propose from every active margin, then score the actual stored displacement.
 use super::super::margin::{norm, rounded_step};
-use super::common_direction::{search, DirectionRefusal, MAX_SEARCH_STEPS};
+use super::common_direction::{search, DirectionRefusal, Search, MAX_SEARCH_STEPS};
 use super::paired_bank::validate_role_bank;
 use super::paired_step::validate_role_step_radius;
 use super::*;
@@ -127,6 +127,17 @@ pub(super) fn guarded_common_step(
     options: CommonStepOptions,
     gradients: Vec<Vec<f64>>,
     checks: Vec<CausalLmPairedRoleBankCheck>,
+    trial: impl FnMut(usize, &[f32]) -> CausalLmResult<[[f64; 2]; 2]>,
+) -> CausalLmResult<CausalLmPairedRoleCommonStep> {
+    let direction = search(gradients, MAX_SEARCH_STEPS)?;
+    guarded_common_direction(role, options, direction, checks, trial)
+}
+
+pub(super) fn guarded_common_direction(
+    role: &[f32],
+    options: CommonStepOptions,
+    direction: Search,
+    checks: Vec<CausalLmPairedRoleBankCheck>,
     mut trial: impl FnMut(usize, &[f32]) -> CausalLmResult<[[f64; 2]; 2]>,
 ) -> CausalLmResult<CausalLmPairedRoleCommonStep> {
     use CausalLmPairedRoleCommonStatus::*;
@@ -136,7 +147,6 @@ pub(super) fn guarded_common_step(
         site,
         max_distance,
     } = options;
-    let direction = search(gradients, MAX_SEARCH_STEPS)?;
     let mut report = CausalLmPairedRoleCommonStep {
         schema,
         site,

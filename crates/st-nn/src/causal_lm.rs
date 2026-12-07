@@ -64,7 +64,6 @@ pub use anchor_kl::{
     CausalLmSensitivityReport, CausalLmSensitivitySelect,
 };
 pub use checkpoint::{CausalLmPreparedCheckpointFile, CheckpointPublicationUncertain};
-pub use gpt2::{CausalLmGpt2ImportPhase, CausalLmGpt2ImportProgress};
 pub use common_geometry::hull::CommonDirectionRefusal;
 pub use common_geometry::{
     CausalLmCommonGeometryStep, CausalLmGeometrySteeringStep, CausalLmGeometryStepGuard,
@@ -76,8 +75,18 @@ pub use context::{
     prepare_paired_bound_role_origin_with_route_policy, propose_paired_bound_role_backtracked_step,
     propose_paired_bound_role_common_step, propose_paired_bound_role_controlled_step,
     propose_paired_bound_role_refined_step, propose_paired_role_bank_step,
-    propose_paired_role_common_step, CausalLmBoundRoleGenerationConfig,
-    CausalLmBoundRoleGenerationStep, CausalLmBoundRolePair, CausalLmBoundRoleRoutePolicy,
+    propose_paired_role_common_step, CausalLmBoundRoleContinuationFoil,
+    CausalLmBoundRoleContinuationPlan, CausalLmBoundRoleContinuationReport,
+    CausalLmBoundRoleContinuationStep, CausalLmBoundRoleContinuationTarget,
+    CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep, CausalLmBoundRoleNllCase,
+    CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport,
+    CausalLmBoundRoleNllUpdate, CausalLmBoundRolePair, CausalLmBoundRoleRelease,
+    CausalLmBoundRoleReleaseBankCase, CausalLmBoundRoleReleaseBankCaseReport,
+    CausalLmBoundRoleReleaseBankObservation, CausalLmBoundRoleReleaseBankPlan,
+    CausalLmBoundRoleReleaseBankReport, CausalLmBoundRoleReleaseBankUpdate,
+    CausalLmBoundRoleReleaseCalibrationReport, CausalLmBoundRoleReleaseCalibrationStatus,
+    CausalLmBoundRoleReleaseObservation, CausalLmBoundRoleReleasePlan,
+    CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate, CausalLmBoundRoleRoutePolicy,
     CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan, CausalLmCueAxisCandidate,
     CausalLmCueAxisFit, CausalLmCueAxisOptions, CausalLmCueResponse, CausalLmCueTokenGradient,
     CausalLmNormalizedRoleContrast, CausalLmPairedRoleBacktrackedStep, CausalLmPairedRoleBankCheck,
@@ -93,7 +102,8 @@ pub use context::{
     CausalLmRoleSite, CausalLmTokenCueRoute, NativeCausalLmBoundRoleArtifact,
     NativeCausalLmBoundRoleGenerator, NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix,
     NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleRecovery, NativeCausalLmContext,
-    NativeCausalLmKeyedReadout, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
+    NativeCausalLmKeyedReadout, NativeCausalLmPreparedBoundRoleContinuation,
+    NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
     MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
@@ -111,6 +121,7 @@ pub use geometry_cohort::{
     PrefixMetricRule, PrefixResidualStep, MAX_GEOMETRY_COHORT_ELEMENTS,
     MAX_GEOMETRY_COHORT_MEMBERS,
 };
+pub use gpt2::{CausalLmGpt2ImportPhase, CausalLmGpt2ImportProgress};
 pub use gradient_alignment::{CausalLmGradientAlignment, CausalLmGradientPairStats};
 pub use key_lag::CausalLmKeyLag;
 pub use learning::{NativeCausalLmAccumulator, NativeCausalLmGradients};
@@ -408,7 +419,16 @@ impl NativeCausalLm {
         Fut: std::future::Future<Output = CausalLmResult<Vec<u8>>>,
         Observe: FnMut(CausalLmGpt2ImportProgress) -> CausalLmResult<()>,
     {
-        gpt2::load_tied_stream(config, file_len, limits, archive_limits, read, observe, None).await
+        gpt2::load_tied_stream(
+            config,
+            file_len,
+            limits,
+            archive_limits,
+            read,
+            observe,
+            None,
+        )
+        .await
     }
 
     pub fn config(&self) -> &CausalLmConfig {

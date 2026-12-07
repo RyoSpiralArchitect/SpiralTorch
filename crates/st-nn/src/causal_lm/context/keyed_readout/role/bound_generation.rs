@@ -1,6 +1,10 @@
 //! Bounded, cached decoding under one frozen bound-role intervention.
 use super::bound_artifact::BoundRoleGenerationCue;
-use super::{NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleReadout};
+use super::bound_readout_identity::readout_id;
+use super::bound_role_release as release;
+use super::{
+    CausalLmBoundRoleRelease, NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleReadout,
+};
 use crate::causal_lm::{
     generation::{token_decision_f32, validate_eos_ids, MAX_EOS_IDS, MAX_NEW_TOKENS},
     CausalLmGenerationConfig, CausalLmResult,
@@ -28,6 +32,8 @@ pub struct CausalLmBoundRoleGenerationConfig {
     pub seed: u64,
     #[serde(default)]
     pub decoding: TokenDecodingConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_release: Option<CausalLmBoundRoleRelease>,
 }
 
 impl CausalLmBoundRoleGenerationConfig {
@@ -53,6 +59,9 @@ pub struct CausalLmBoundRoleGenerationStep {
     pub decoding: Option<TokenDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sampling_uniform: Option<f64>,
+    /// The applied binary32 role scale, widened exactly for JSON clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_scale: Option<f64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -60,6 +69,8 @@ pub struct CausalLmBoundRoleGenerationStep {
 struct BoundRoleDecoding {
     config: TokenDecodingConfig,
     seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_release: Option<release::StoredRelease>,
 }
 
 struct Decision {
@@ -67,6 +78,7 @@ struct Decision {
     raw_logit: f32,
     decoding: Option<TokenDecision>,
     uniform: Option<f64>,
+    role_scale: Option<f32>,
 }
 
 /// Holds KV for the last evaluated prefix. The most recently generated ID
@@ -83,6 +95,7 @@ pub struct NativeCausalLmBoundRoleGenerator {
     tokens: Vec<usize>,
     prompt_length: usize,
     decoding: Option<Arc<BoundRoleDecoding>>,
+    release_scratch: Vec<f32>,
 }
 
 fn admit(
@@ -90,8 +103,12 @@ fn admit(
     max_new_tokens: usize,
     eos_token_ids: &[usize],
     decoding: &TokenDecodingConfig,
+    role_release: Option<CausalLmBoundRoleRelease>,
 ) -> CausalLmResult<()> {
     NativeCausalLmBoundRoleGenerator::validate_length(max_new_tokens)?;
+    if let Some(release) = role_release {
+        release.validate(max_new_tokens)?;
+    }
     let (r, _) = readout.layout();
     let vocab = r.model.config.vocabulary;
     validate_eos_ids(eos_token_ids, vocab)?;
@@ -121,6 +138,7 @@ impl NativeCausalLmBoundRoleArtifact {
             max_new_tokens,
             eos_token_ids,
             &TokenDecodingConfig::default(),
+            None,
         )?;
         self.start_cursor(
             readout,
@@ -146,6 +164,7 @@ impl NativeCausalLmBoundRoleArtifact {
             config.max_new_tokens,
             &config.eos_token_ids,
             &config.decoding,
+            config.role_release,
         )?;
         self.validate_readout(readout)?;
         Ok(prompt_length)
@@ -172,6 +191,7 @@ impl NativeCausalLmBoundRoleArtifact {
             Some(Arc::new(BoundRoleDecoding {
                 config: config.decoding,
                 seed: config.seed,
+                role_release: config.role_release.map(Into::into),
             })),
         )
     }
@@ -189,7 +209,7 @@ impl NativeCausalLmBoundRoleArtifact {
         tokens.try_reserve(max_new_tokens)?;
         Ok(NativeCausalLmBoundRoleGenerator {
             artifact_id: self.artifact_id().to_owned(),
-            origin_id: checkpoint::readout_id(readout)?,
+            origin_id: readout_id(readout)?,
             cue: Arc::new(cue),
             readout: readout.clone(),
             max_new_tokens,
@@ -197,6 +217,7 @@ impl NativeCausalLmBoundRoleArtifact {
             tokens,
             prompt_length,
             decoding,
+            release_scratch: Vec::new(),
         })
     }
 }
@@ -254,6 +275,7 @@ impl NativeCausalLmBoundRoleGenerator {
                 finish_reason: self.finish_reason(),
                 decoding: d.decoding,
                 sampling_uniform: d.uniform,
+                role_scale: d.role_scale.map(f64::from),
             }))
     }
 
@@ -284,24 +306,27 @@ impl NativeCausalLmBoundRoleGenerator {
         if self.finished() {
             return Ok(None);
         }
+        let completed = self.generated_ids().len();
+        let role_scale = self
+            .decoding
+            .as_ref()
+            .and_then(|p| p.role_release)
+            .map(CausalLmBoundRoleRelease::from)
+            .map(|release| release.scale(completed));
         let next = match self.generated_ids().last() {
             Some(&id) => self.readout.with_suffix(&[id])?,
             None => self.readout.clone(),
         };
         let c = &self.cue;
+        let mixed = release::scaled_role(&c.mixed, role_scale, &mut self.release_scratch)?;
         let logits = next
             .layout()
             .0
-            .role_cue_logits_at(&c.shared, &c.mixed, c.gain, c.site)?;
+            .role_cue_logits_at(&c.shared, mixed, c.gain, c.site)?;
         let (id, decoding, uniform) = match &self.decoding {
             Some(p) if reported || p.config.selection == TokenSelection::Sample => {
-                let (decision, uniform) = token_decision_f32(
-                    &logits,
-                    &self.tokens,
-                    &p.config,
-                    p.seed,
-                    self.generated_ids().len(),
-                )?;
+                let (decision, uniform) =
+                    token_decision_f32(&logits, &self.tokens, &p.config, p.seed, completed)?;
                 (
                     decision.token_id,
                     reported.then_some(decision),
@@ -327,6 +352,7 @@ impl NativeCausalLmBoundRoleGenerator {
             raw_logit: logits[id],
             decoding,
             uniform,
+            role_scale,
         }))
     }
 }

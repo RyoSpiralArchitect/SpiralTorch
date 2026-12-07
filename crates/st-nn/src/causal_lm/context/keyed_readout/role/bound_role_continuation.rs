@@ -1,0 +1,368 @@
+//! Compare frozen roles on the same teacher-forced continuation, not on sampled histories.
+use super::super::{bound_readout_identity::readout_id, bound_role_release::scaled_role};
+use super::release_learning::snapshot_bound;
+use super::*;
+use crate::causal_lm::sum::Sum;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalLmBoundRoleContinuationTarget {
+    pub token_id: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foil_id: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalLmBoundRoleContinuationPlan {
+    pub targets: Vec<CausalLmBoundRoleContinuationTarget>,
+}
+
+impl CausalLmBoundRoleContinuationPlan {
+    pub const MAX_STEPS: usize = 32;
+    pub const MAX_JSON_BYTES: usize = 4096;
+    pub const MAX_RELEASE_JSON_BYTES: usize = 512;
+
+    pub fn from_json(json: &[u8]) -> CausalLmResult<Self> {
+        if json.len() > Self::MAX_JSON_BYTES {
+            return Err("bound role continuation plan exceeds byte budget".into());
+        }
+        Ok(serde_json::from_slice(json)?)
+    }
+
+    pub fn release_from_json(json: &[u8]) -> CausalLmResult<CausalLmBoundRoleRelease> {
+        if json.len() > Self::MAX_RELEASE_JSON_BYTES {
+            return Err("bound role continuation release exceeds byte budget".into());
+        }
+        Ok(serde_json::from_slice(json)?)
+    }
+}
+
+/// Prepared prefix snapshots and targets only, independent of role weights or schedule.
+pub struct NativeCausalLmPreparedBoundRoleContinuation {
+    snapshots: Vec<NativeCausalLmBoundRoleReadout>,
+    targets: Vec<CausalLmBoundRoleContinuationTarget>,
+    preparation_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CausalLmBoundRoleContinuationFoil {
+    pub token_id: usize,
+    pub logit: f64,
+    /// Target logit minus foil logit, positive only if the target strictly wins.
+    pub margin: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CausalLmBoundRoleContinuationStep {
+    pub decision: usize,
+    pub evaluated_tokens: usize,
+    pub role_scale: f64,
+    pub target_id: usize,
+    pub target_logit: f64,
+    pub greedy_token_id: usize,
+    /// Rank under raw logits, with ties broken by ascending token ID.
+    pub target_rank: usize,
+    /// Full-vocabulary negative log-probability in nats; no sampler filters.
+    pub nll: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foil: Option<CausalLmBoundRoleContinuationFoil>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CausalLmBoundRoleContinuationReport {
+    pub schema: &'static str,
+    pub preparation_id: String,
+    pub artifact_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_release: Option<CausalLmBoundRoleRelease>,
+    pub mean_nll: f64,
+    pub greedy_hits: usize,
+    pub foil_count: usize,
+    pub foil_wins: usize,
+    pub steps: Vec<CausalLmBoundRoleContinuationStep>,
+}
+
+impl NativeCausalLmBoundRoleReadout {
+    /// Prepare every prefix before its corresponding target is appended.
+    /// Labels affect later teacher-forced inputs, never earlier logits or routing.
+    pub fn prepare_continuation(
+        &self,
+        plan: &CausalLmBoundRoleContinuationPlan,
+    ) -> CausalLmResult<NativeCausalLmPreparedBoundRoleContinuation> {
+        let steps = plan.targets.len();
+        if !(1..=CausalLmBoundRoleContinuationPlan::MAX_STEPS).contains(&steps) {
+            return Err("bound role continuation needs 1..=32 target decisions".into());
+        }
+        let vocab = self.layout().0.model.config.vocabulary;
+        for t in &plan.targets {
+            if t.token_id >= vocab || t.foil_id.is_some_and(|id| id >= vocab || id == t.token_id) {
+                return Err("bound role continuation has an invalid target or foil".into());
+            }
+        }
+        snapshot_bound(self, steps - 1)?
+            .checked_mul(steps)
+            .filter(|&n| n <= CausalLmBoundRoleReleasePlan::MAX_SNAPSHOT_VALUES)
+            .ok_or("bound role continuation exceeds retained prefix budget")?;
+        let mut hash = Sha256::new();
+        hash.update(b"spiraltorch.bound_role.continuation.v1\0");
+        hash.update(readout_id(self)?.as_bytes());
+        hash.update((steps as u64).to_le_bytes());
+        for t in &plan.targets {
+            hash.update((t.token_id as u64).to_le_bytes());
+            hash.update([u8::from(t.foil_id.is_some())]);
+            if let Some(id) = t.foil_id {
+                hash.update((id as u64).to_le_bytes());
+            }
+        }
+        let mut snapshots = Vec::with_capacity(steps);
+        let mut view = self.clone();
+        for (i, t) in plan.targets.iter().enumerate() {
+            snapshots.push(view.clone());
+            if i + 1 < steps {
+                view = view.with_suffix(&[t.token_id])?;
+            }
+        }
+        Ok(NativeCausalLmPreparedBoundRoleContinuation {
+            snapshots,
+            targets: plan.targets.clone(),
+            preparation_id: format!("sha256:{:x}", hash.finalize()),
+        })
+    }
+}
+
+struct RawScore {
+    top: usize,
+    rank: usize,
+    nll: f64,
+    tail: f64,
+}
+
+fn raw_score(logits: &[f32], target: usize) -> RawScore {
+    let mut top = 0;
+    let mut rank = 1;
+    let target_value = logits[target];
+    for (i, &z) in logits.iter().enumerate() {
+        if z > logits[top] {
+            top = i;
+        }
+        if z > target_value || (z == target_value && i < target) {
+            rank += 1;
+        }
+    }
+    let max = f64::from(logits[top]);
+    let mut tail = Sum::default();
+    for (i, &z) in logits.iter().enumerate() {
+        if i != top {
+            tail.add(libm::exp(f64::from(z) - max));
+        }
+    }
+    let tail = tail.value();
+    // log1p retains the loss when the winning target is overwhelmingly likely.
+    RawScore {
+        top,
+        rank,
+        nll: (max - f64::from(target_value)) + libm::log1p(tail),
+        tail,
+    }
+}
+
+impl RawScore {
+    fn logp_seed(&self, logits: &[f32], target: usize) -> CausalLmResult<Tensor> {
+        let max = f64::from(logits[self.top]);
+        let inv = 1. / (1. + self.tail);
+        let mut complement = Sum::default();
+        let mut seed = vec![0.; logits.len()];
+        for (i, &z) in logits.iter().enumerate() {
+            if i != target {
+                let p = libm::exp(f64::from(z) - max) * inv;
+                complement.add(p);
+                seed[i] = -(p as f32);
+            }
+        }
+        // Don't subtract a probability rounded to one.
+        seed[target] = complement.value() as f32;
+        Ok(Tensor::from_vec(1, logits.len(), seed)?)
+    }
+}
+
+fn logp_role_pullback(
+    view: &NativeCausalLmKeyedReadout,
+    projection: &super::super::RoleProjection<'_>,
+    seed: &Tensor,
+    gain: f32,
+    site: CausalLmRoleSite,
+) -> CausalLmResult<Vec<f64>> {
+    let s = f64::from(view.role_route()?.scale);
+    if s == 0. || seed.data().iter().all(|&g| g == 0.) {
+        return Ok(vec![0.; view.width()]);
+    }
+    match site {
+        CausalLmRoleSite::History => {
+            let mut g = view.role_lane_vjp(&projection.query, &projection.residual, gain, seed)?;
+            g.iter_mut().for_each(|v| *v *= s);
+            Ok(g)
+        }
+        CausalLmRoleSite::Residual | CausalLmRoleSite::Normalized => {
+            let g = if site == CausalLmRoleSite::Residual {
+                view.residual_pullback(&projection.residual, seed)?
+            } else {
+                view.head_pullback(seed)?
+            };
+            Ok(g.data().iter().map(|&v| s * f64::from(v)).collect())
+        }
+    }
+}
+
+pub(super) struct ContinuationPass {
+    pub(super) report: CausalLmBoundRoleContinuationReport,
+    pub(super) mean_logp_gradient: Option<Vec<f64>>,
+}
+
+impl NativeCausalLmPreparedBoundRoleContinuation {
+    pub fn preparation_id(&self) -> &str {
+        &self.preparation_id
+    }
+
+    pub fn target_count(&self) -> usize {
+        self.targets.len()
+    }
+
+    /// No cache appends, gradients, sampling, or label-dependent weight changes.
+    pub fn score(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        release: Option<CausalLmBoundRoleRelease>,
+    ) -> CausalLmResult<CausalLmBoundRoleContinuationReport> {
+        Ok(self.score_pass(artifact, release, false)?.report)
+    }
+
+    pub(super) fn admit_score(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        release: Option<CausalLmBoundRoleRelease>,
+        protect_foils: bool,
+    ) -> CausalLmResult<()> {
+        if let Some(r) = release {
+            r.validate(self.target_count())?;
+        }
+        if protect_foils && !self.targets.iter().any(|t| t.foil_id.is_some()) {
+            return Err("bound role NLL foil protection requires an explicit foil".into());
+        }
+        artifact.validate_readout(&self.snapshots[0])
+    }
+
+    pub(super) fn score_pass(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        release: Option<CausalLmBoundRoleRelease>,
+        differentiate: bool,
+    ) -> CausalLmResult<ContinuationPass> {
+        if let Some(r) = release {
+            r.validate(self.target_count())?;
+        }
+        let cue = artifact.generation_cue(&self.snapshots[0])?;
+        let mut direction =
+            differentiate.then(|| vec![Sum::default(); artifact.role_parameters().len()]);
+        let mut steps = Vec::with_capacity(self.target_count());
+        let mut sum = Sum::default();
+        let (mut greedy_hits, mut foil_count, mut foil_wins) = (0, 0, 0);
+        let mut scratch = Vec::new();
+        for (i, (view, target)) in self.snapshots.iter().zip(&self.targets).enumerate() {
+            let scale = release.map(|r| r.scale(i));
+            let role = scaled_role(&cue.mixed, scale, &mut scratch)?;
+            let readout = view.layout().0;
+            let (ctx, z) = readout.role_project_at(&cue.shared, role, cue.gain, cue.site)?;
+            let logits = z.data();
+            let scored = raw_score(logits, target.token_id);
+            let role_scale = f64::from(scale.unwrap_or(1.));
+            if let Some(gradient) = direction.as_mut().filter(|_| role_scale != 0.) {
+                let seed = scored.logp_seed(logits, target.token_id)?;
+                let lane = logp_role_pullback(readout, &ctx, &seed, cue.gain, cue.site)?;
+                for (row, &f) in gradient.chunks_exact_mut(view.width()).zip(view.features()) {
+                    let scale = role_scale * f64::from(f);
+                    for (g, &v) in row.iter_mut().zip(&lane) {
+                        g.add(scale * v);
+                    }
+                }
+            }
+            let RawScore {
+                top: greedy_token_id,
+                rank: target_rank,
+                nll,
+                ..
+            } = scored;
+            let target_logit = f64::from(logits[target.token_id]);
+            let foil = target.foil_id.map(|token_id| {
+                let logit = f64::from(logits[token_id]);
+                let margin = target_logit - logit;
+                foil_count += 1;
+                foil_wins += usize::from(margin > 0.);
+                CausalLmBoundRoleContinuationFoil {
+                    token_id,
+                    logit,
+                    margin,
+                }
+            });
+            greedy_hits += usize::from(greedy_token_id == target.token_id);
+            sum.add(nll);
+            steps.push(CausalLmBoundRoleContinuationStep {
+                decision: i + 1,
+                evaluated_tokens: view.token_count(),
+                role_scale,
+                target_id: target.token_id,
+                target_logit,
+                target_rank,
+                greedy_token_id,
+                nll,
+                foil,
+            });
+        }
+        let report = CausalLmBoundRoleContinuationReport {
+            schema: "spiraltorch.bound_role_continuation_score.v1",
+            artifact_id: artifact.artifact_id().to_owned(),
+            preparation_id: self.preparation_id.clone(),
+            role_release: release,
+            steps,
+            mean_nll: sum.mean(self.target_count() as u64),
+            greedy_hits,
+            foil_count,
+            foil_wins,
+        };
+        let mean_logp_gradient = direction.map(|values| {
+            values
+                .into_iter()
+                .map(|g| g.mean(self.target_count() as u64))
+                .collect()
+        });
+        Ok(ContinuationPass {
+            report,
+            mean_logp_gradient,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{raw_score, RawScore};
+
+    #[test]
+    fn raw_rank_breaks_ties_by_id_and_keeps_small_nll() {
+        let RawScore {
+            top,
+            rank,
+            nll: loss,
+            ..
+        } = raw_score(&[-0., 0.], 1);
+        assert_eq!((top, rank, loss), (0, 2, libm::log(2.)));
+        let logits = [1000., 900.];
+        let score = raw_score(&logits, 0);
+        let sharp = score.nll;
+        assert!(sharp > 0. && sharp < 1e-40);
+        let seed = score.logp_seed(&logits, 0).unwrap();
+        assert!(seed.data()[0] > 0.);
+        assert_eq!(seed.data()[0], -seed.data()[1]);
+        let RawScore { top, rank, nll, .. } = raw_score(&logits, 1);
+        assert_eq!((top, rank, nll), (0, 2, 100.));
+    }
+}

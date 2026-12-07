@@ -3,9 +3,43 @@ use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+#[path = "bound_role_release_learning.rs"]
+mod release_learning;
+pub use release_learning::{
+    CausalLmBoundRoleReleaseObservation, CausalLmBoundRoleReleasePlan,
+    CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
+};
+
 const SCHEMA: &str = "spiraltorch.bound_role_artifact.v1";
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[path = "bound_role_continuation.rs"]
+mod continuation;
+#[path = "bound_role_continuation_nll.rs"]
+mod continuation_nll;
+pub use continuation_nll::{
+    CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck, CausalLmBoundRoleNllPlan,
+    CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+};
+#[path = "bound_role_release_bank.rs"]
+mod release_bank;
+pub use continuation::{
+    CausalLmBoundRoleContinuationFoil, CausalLmBoundRoleContinuationPlan,
+    CausalLmBoundRoleContinuationReport, CausalLmBoundRoleContinuationStep,
+    CausalLmBoundRoleContinuationTarget, NativeCausalLmPreparedBoundRoleContinuation,
+};
+#[path = "bound_role_release_calibration.rs"]
+mod release_calibration;
+pub use release_bank::{
+    CausalLmBoundRoleReleaseBankCase, CausalLmBoundRoleReleaseBankCaseReport,
+    CausalLmBoundRoleReleaseBankObservation, CausalLmBoundRoleReleaseBankPlan,
+    CausalLmBoundRoleReleaseBankReport, CausalLmBoundRoleReleaseBankUpdate,
+    NativeCausalLmPreparedBoundRoleReleaseBank,
+};
+pub use release_calibration::{
+    CausalLmBoundRoleReleaseCalibrationReport, CausalLmBoundRoleReleaseCalibrationStatus,
+};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Runtime {
     base_model_identity: String,
@@ -46,7 +80,7 @@ impl Runtime {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Payload {
     schema: String,
@@ -239,6 +273,12 @@ impl NativeCausalLmBoundRoleArtifact {
 
     pub fn role_parameters(&self) -> &[f32] {
         &self.role
+    }
+
+    fn replace_role(&self, role: &[f32]) -> CausalLmResult<Self> {
+        let mut candidate = self.payload.clone();
+        candidate.role_bits = role.iter().map(|v| v.to_bits()).collect();
+        Self::admit(candidate)
     }
 
     pub(super) fn validate_readout(

@@ -8,6 +8,8 @@ mod bound_artifact;
 mod bound_generation;
 #[path = "bound_prefix.rs"]
 mod bound_prefix;
+#[path = "bound_readout_identity.rs"]
+mod bound_readout_identity;
 #[path = "bound_role.rs"]
 mod bound_role;
 #[path = "common_bank.rs"]
@@ -37,11 +39,26 @@ pub use backtrack::{
     MAX_ROLE_RADIUS_TRIALS,
 };
 pub use bound_artifact::NativeCausalLmBoundRoleArtifact;
+pub use bound_artifact::{
+    CausalLmBoundRoleContinuationFoil, CausalLmBoundRoleContinuationPlan,
+    CausalLmBoundRoleContinuationReport, CausalLmBoundRoleContinuationStep,
+    CausalLmBoundRoleContinuationTarget, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRoleReleaseBankCase, CausalLmBoundRoleReleaseBankCaseReport,
+    CausalLmBoundRoleReleaseBankObservation, CausalLmBoundRoleReleaseBankPlan,
+    CausalLmBoundRoleReleaseBankReport, CausalLmBoundRoleReleaseBankUpdate,
+    CausalLmBoundRoleReleaseCalibrationReport, CausalLmBoundRoleReleaseCalibrationStatus,
+    CausalLmBoundRoleReleaseObservation, CausalLmBoundRoleReleasePlan,
+    CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
+    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleReleaseBank,
+};
 pub use bound_generation::{
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
     CausalLmPreparedBoundRoleGenerationInterval, CausalLmPreparedBoundRoleRestore,
     NativeCausalLmBoundRoleGenerator,
 };
+#[path = "bound_role_release.rs"]
+mod bound_role_release;
 pub use bound_prefix::NativeCausalLmBoundRolePrefix;
 pub use bound_role::{
     propose_paired_bound_role_backtracked_step, propose_paired_bound_role_common_step,
@@ -50,6 +67,7 @@ pub use bound_role::{
     CausalLmRoleBinding, NativeCausalLmBoundRoleReadout, MAX_BOUND_ROLE_AXES,
     MAX_BOUND_ROLE_VALUES,
 };
+pub use bound_role_release::CausalLmBoundRoleRelease;
 pub use common_bank::{
     propose_paired_role_common_step, CausalLmPairedRoleCommonStatus, CausalLmPairedRoleCommonStep,
 };

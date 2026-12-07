@@ -9,13 +9,15 @@ use st_nn::causal_lm::{
     propose_paired_bound_role_backtracked_step as propose_backtracked,
     propose_paired_bound_role_common_step as propose,
     propose_paired_bound_role_controlled_step as propose_controlled,
-    propose_paired_bound_role_refined_step as propose_refined, CausalLmBoundRoleGenerationConfig,
-    CausalLmBoundRolePair, CausalLmBoundRoleRoutePolicy, CausalLmRoleBacktrackOptions,
-    CausalLmRoleBinding, CausalLmRoleDirectionFallback, CausalLmRoleSite, CausalLmTokenCueRoute,
-    NativeCausalLm, NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleGenerator,
-    NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
-    NativeCausalLmBoundRoleRecovery, NativeCausalLmContext, MAX_BOUND_ROLE_AXES,
-    MAX_ROLE_RADIUS_TRIALS,
+    propose_paired_bound_role_refined_step as propose_refined, CausalLmBoundRoleContinuationPlan,
+    CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleNllPlan, CausalLmBoundRolePair,
+    CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleasePlan, CausalLmBoundRoleRoutePolicy,
+    CausalLmRoleBacktrackOptions, CausalLmRoleBinding, CausalLmRoleDirectionFallback,
+    CausalLmRoleSite, CausalLmTokenCueRoute, NativeCausalLm, NativeCausalLmBoundRoleArtifact,
+    NativeCausalLmBoundRoleGenerator, NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix,
+    NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleRecovery, NativeCausalLmContext,
+    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleReleaseBank,
+    MAX_BOUND_ROLE_AXES, MAX_ROLE_RADIUS_TRIALS,
 };
 use std::path::PathBuf;
 
@@ -160,6 +162,21 @@ impl PyBoundRolePrefix {
 
 #[pymethods]
 impl PyBoundRoleReadout {
+    fn prepare_continuation(
+        &self,
+        py: Python<'_>,
+        plan_json: &Bound<'_, PyAny>,
+    ) -> PyResult<PyPreparedBoundRoleContinuation> {
+        let bytes = session_input::payload_with_limit(
+            plan_json,
+            CausalLmBoundRoleContinuationPlan::MAX_JSON_BYTES,
+        )?;
+        let plan = CausalLmBoundRoleContinuationPlan::from_json(bytes.as_bytes()).map_err(error)?;
+        py.detach(|| self.0.prepare_continuation(&plan))
+            .map(PyPreparedBoundRoleContinuation)
+            .map_err(error)
+    }
+
     #[getter]
     fn width(&self) -> usize {
         self.0.width()
@@ -206,6 +223,50 @@ impl PyBoundRoleReadout {
         let site = CausalLmRoleSite::from_name(site).map_err(error)?;
         py.detach(|| self.0.role_logits(&b, &m, gain, site))
             .map_err(error)
+    }
+}
+
+#[pyclass(
+    name = "NativeCausalLmPreparedBoundRoleContinuation",
+    module = "spiraltorch",
+    frozen
+)]
+struct PyPreparedBoundRoleContinuation(NativeCausalLmPreparedBoundRoleContinuation);
+
+#[pymethods]
+impl PyPreparedBoundRoleContinuation {
+    #[getter]
+    fn preparation_id(&self) -> &str {
+        self.0.preparation_id()
+    }
+
+    #[getter]
+    fn target_count(&self) -> usize {
+        self.0.target_count()
+    }
+
+    #[pyo3(signature=(artifact, *, role_release_json=None))]
+    fn score(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let release = role_release_json
+            .map(|json| {
+                let bytes = session_input::payload_with_limit(
+                    json,
+                    CausalLmBoundRoleContinuationPlan::MAX_RELEASE_JSON_BYTES,
+                )?;
+                CausalLmBoundRoleContinuationPlan::release_from_json(bytes.as_bytes())
+                    .map_err(error)
+            })
+            .transpose()?;
+        let artifact = &artifact.0;
+        let report = py
+            .detach(|| self.0.score(artifact, release))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
     }
 }
 
@@ -312,6 +373,39 @@ fn fallback_policy(
 )]
 struct PyBoundRoleArtifact(NativeCausalLmBoundRoleArtifact);
 
+#[pyclass(
+    name = "NativeCausalLmPreparedBoundRoleReleaseBank",
+    module = "spiraltorch",
+    frozen
+)]
+struct PyPreparedReleaseBank(NativeCausalLmPreparedBoundRoleReleaseBank);
+
+#[pymethods]
+impl PyPreparedReleaseBank {
+    #[getter]
+    fn case_count(&self) -> usize {
+        self.0.case_count()
+    }
+
+    #[pyo3(signature=(artifact, *, max_distance))]
+    fn propose(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+        reject_bool(max_distance)?;
+        let distance = max_distance.extract()?;
+        let artifact = &artifact.0;
+        let update = py
+            .detach(|| self.0.propose(artifact, distance))
+            .map_err(error)?;
+        let report =
+            crate::json::json_to_py(py, &serde_json::to_value(update.report).map_err(error)?)?;
+        Ok((report, update.artifact.map(PyBoundRoleArtifact)))
+    }
+}
+
 #[pymethods]
 impl PyBoundRoleArtifact {
     /// Freeze existing role parameters on prepared readouts without any labels or gradients.
@@ -382,6 +476,83 @@ impl PyBoundRoleArtifact {
     ) -> PyResult<Vec<f32>> {
         let readout = &readout.0;
         py.detach(|| self.0.role_logits(readout)).map_err(error)
+    }
+
+    /// Guard a role-only update on two teacher-forced continuations.
+    fn propose_release_step(
+        &self,
+        py: Python<'_>,
+        first: PyRef<'_, PyBoundRoleReadout>,
+        second: PyRef<'_, PyBoundRoleReadout>,
+        plan_json: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let bytes = session_input::payload_with_limit(
+            plan_json,
+            CausalLmBoundRoleReleasePlan::MAX_JSON_BYTES,
+        )?;
+        let plan = CausalLmBoundRoleReleasePlan::from_json(bytes.as_bytes()).map_err(error)?;
+        let (first, second) = (&first.0, &second.0);
+        let update = py
+            .detach(|| self.0.propose_release_step(first, second, &plan))
+            .map_err(error)?;
+        let report =
+            crate::json::json_to_py(py, &serde_json::to_value(update.report).map_err(error)?)?;
+        Ok((report, update.artifact.map(Self)))
+    }
+
+    fn propose_continuation_nll_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        plan_json: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let bytes =
+            session_input::payload_with_limit(plan_json, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
+        let plan = CausalLmBoundRoleNllPlan::from_json(bytes.as_bytes()).map_err(error)?;
+        let n = continuations.len()?;
+        plan.admit_case_count(n).map_err(error)?;
+        let handles = (0..n)
+            .map(|i| -> PyResult<Py<PyPreparedBoundRoleContinuation>> {
+                Ok(continuations.get_item(i)?.extract()?)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let samples: Vec<_> = handles.iter().map(|h| &h.get().0).collect();
+        let update = py
+            .detach(|| self.0.propose_continuation_nll_step(&samples, &plan))
+            .map_err(error)?;
+        let report =
+            crate::json::json_to_py(py, &serde_json::to_value(update.report).map_err(error)?)?;
+        Ok((report, update.artifact.map(Self)))
+    }
+
+    fn prepare_release_bank(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        plan_json: &Bound<'_, PyAny>,
+    ) -> PyResult<PyPreparedReleaseBank> {
+        let bytes = session_input::payload_with_limit(
+            plan_json,
+            CausalLmBoundRoleReleaseBankPlan::MAX_JSON_BYTES,
+        )?;
+        let plan = CausalLmBoundRoleReleaseBankPlan::from_json(bytes.as_bytes()).map_err(error)?;
+        let n = pairs.len()?;
+        plan.admit_case_count(n).map_err(error)?;
+        let mut handles: Vec<[Py<PyBoundRoleReadout>; 2]> = Vec::with_capacity(n);
+        for i in 0..n {
+            let pair = pairs.get_item(i)?;
+            if pair.len()? != 2 {
+                return Err(error("release bank expects two readouts per pair"));
+            }
+            handles.push([pair.get_item(0)?.extract()?, pair.get_item(1)?.extract()?]);
+        }
+        let views: Vec<_> = handles
+            .iter()
+            .map(|[a, b]| [&a.get().0, &b.get().0])
+            .collect();
+        py.detach(|| self.0.prepare_release_bank(&views, &plan))
+            .map(PyPreparedReleaseBank)
+            .map_err(error)
     }
 
     /// Open a label-free cached greedy cursor under this artifact.
@@ -853,6 +1024,8 @@ fn propose_paired_bound_role_controlled_step(
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBoundRoleArtifact>()?;
+    module.add_class::<PyPreparedBoundRoleContinuation>()?;
+    module.add_class::<PyPreparedReleaseBank>()?;
     module.add_class::<PyBoundRoleGenerator>()?;
     module.add_class::<PyBoundRolePrefix>()?;
     module.add_class::<PyBoundRoleReadout>()?;
