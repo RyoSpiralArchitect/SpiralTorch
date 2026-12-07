@@ -101,7 +101,7 @@ pub struct NativeCausalLmSpanDelegateFit {
     pub(crate) decisions: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DelegateResponseApplication {
     pub id: String,
     pub applied: bool,

@@ -3,8 +3,9 @@ use st_nn::causal_lm::span_command::{NativeCausalLmSpanCommandGate as Gate, Span
 #[path = "span_delegate_response.rs"]
 mod delegate;
 pub use delegate::{
-    NativeCausalLmSpanDelegateFit, NativeCausalLmSpanDelegateResponse,
-    NativeCausalLmSpanDelegateUpdate, NativeCausalLmSpanResponseRoute,
+    NativeCausalLmInstructionPairFit, NativeCausalLmSpanDelegateFit,
+    NativeCausalLmSpanDelegateResponse, NativeCausalLmSpanDelegateUpdate,
+    NativeCausalLmSpanFieldReader, NativeCausalLmSpanResponseRoute,
     NativeCausalLmSpanResponseRouteFit, NativeCausalLmSpanResponseRouteUpdate,
 };
 

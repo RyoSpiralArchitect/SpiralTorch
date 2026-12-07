@@ -161,7 +161,7 @@ impl StoredSuffixReadout {
         let (mut ids, header_before, repeat) = if let Some(policy) = self.value_spans {
             let Some((ids, before)) = view
                 .post_cue_recent(cue)
-                .and_then(|r| policy.column(r, completed))
+                .and_then(|r| policy.column_from(r, completed, view.span_field_start))
             else {
                 return Ok(None);
             };

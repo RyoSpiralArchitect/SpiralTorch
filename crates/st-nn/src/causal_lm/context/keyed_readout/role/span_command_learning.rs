@@ -214,22 +214,35 @@ pub(super) fn admit_counts_with_budget(
     decisions: usize,
     max_vocab_scores: usize,
 ) -> CausalLmResult<()> {
-    if !(1..=NativeCausalLmSpanCommandFit::MAX_ANSWER).contains(&k)
-        || answers >= 128
-        || decisions.checked_add(k).is_none_or(|d| {
-            d > 512
-                || head
-                    .payload
-                    .runtime
-                    .vocabulary
-                    .checked_mul(d)
-                    .is_none_or(|v| v > max_vocab_scores)
-        })
-    {
-        return Err("command-fit answer or vocabulary work budget exceeded".into());
-    }
+    head.admit_command_work(k, answers, decisions, max_vocab_scores)?;
     head.span_query_input_count(prefix, n, policy, k)?;
     Ok(())
+}
+
+impl NativeCausalLmBoundRoleArtifact {
+    pub(in crate::causal_lm) fn admit_command_work(
+        &self,
+        k: usize,
+        answers: usize,
+        decisions: usize,
+        max_vocab_scores: usize,
+    ) -> CausalLmResult<()> {
+        if !(1..=NativeCausalLmSpanCommandFit::MAX_ANSWER).contains(&k)
+            || answers >= 128
+            || decisions.checked_add(k).is_none_or(|d| {
+                d > 512
+                    || self
+                        .payload
+                        .runtime
+                        .vocabulary
+                        .checked_mul(d)
+                        .is_none_or(|v| v > max_vocab_scores)
+            })
+        {
+            return Err("command-fit answer or vocabulary work budget exceeded".into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn check_ids(

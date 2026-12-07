@@ -1,7 +1,12 @@
 use super::*;
+#[path = "span_field_reader.rs"]
+mod field;
+pub(crate) use field::PySpanFieldReader;
 #[path = "span_response_route.rs"]
 mod route;
-pub(crate) use route::{PySpanResponseRoute, PySpanResponseRouteFit};
+pub(crate) use route::{
+    PyInstructionCandidateScan, PyInstructionPairFit, PySpanResponseRoute, PySpanResponseRouteFit,
+};
 use st_nn::causal_lm::span_delegate_response::{
     DelegateFeatures, NativeCausalLmSpanDelegateFit, NativeCausalLmSpanDelegateResponse as Response,
 };
@@ -14,6 +19,63 @@ use st_nn::causal_lm::span_delegate_response::{
 pub(crate) struct PySpanDelegateResponse(Response);
 #[pymethods]
 impl PySpanDelegateResponse {
+    #[pyo3(signature=(head,gate,marker,*,skip_tokens,boundary_id,max_query_tokens))]
+    fn field_reader(
+        &self,
+        head: &PyBoundRoleArtifact,
+        gate: &PySpanCommandGate,
+        marker: &Bound<'_, PyAny>,
+        skip_tokens: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanFieldReader> {
+        use st_nn::causal_lm::NativeCausalLmSpanFieldReader as Reader;
+        let n = marker.len()?;
+        if !(1..=Reader::MAX_MARKER_TOKENS).contains(&n) {
+            return Err(error("expected 1..=8 prefix marker tokens"));
+        }
+        let policy = st_nn::causal_lm::CausalLmSpanQueryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        Reader::bind(
+            &head.0,
+            &gate.0,
+            &self.0,
+            policy,
+            &tokens(marker, n)?,
+            dimension(skip_tokens)?,
+        )
+        .map(PySpanFieldReader)
+        .map_err(error)
+    }
+
+    #[pyo3(signature=(model,head,gate,*,boundary_id,max_query_tokens,first_command,second_command,max_ticks))]
+    fn instruction_pair_fit(
+        &self,
+        py: Python<'_>,
+        model: &PyNativeCausalLm,
+        head: &PyBoundRoleArtifact,
+        gate: &PySpanCommandGate,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+        first_command: &Bound<'_, PyAny>,
+        second_command: &Bound<'_, PyAny>,
+        max_ticks: &Bound<'_, PyAny>,
+    ) -> PyResult<PyInstructionPairFit> {
+        let p = st_nn::causal_lm::CausalLmSpanQueryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        let ends = [dimension(first_command)?, dimension(second_command)?];
+        let lim = dimension(max_ticks)?;
+        py.detach(|| {
+            self.0
+                .instruction_pair_fit(&model.inner, &head.0, &gate.0, p, ends, lim)
+        })
+        .map(PyInstructionPairFit)
+        .map_err(error)
+    }
     #[pyo3(signature=(head,gate,*,boundary_id,max_query_tokens,max_ticks))]
     fn route_fit(
         &self,

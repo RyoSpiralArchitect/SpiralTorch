@@ -242,6 +242,24 @@ class NativeCausalLmTests(unittest.TestCase):
         self.config, self.weights = fixture()
         self.model = st.NativeCausalLm.from_gpt2(self.config, self.weights)
 
+    def test_prepared_readout_panels_are_local_budgeted_and_bit_exact(self):
+        size = 4 * 11 * 4
+        self.assertEqual(self.model.readout_panel_bytes, size)
+        for invalid in (size-1, True, 1.5, -1):
+            with self.subTest(invalid=invalid), self.assertRaises((ValueError, TypeError, OverflowError)):
+                self.model.with_prepared_readout_panels(invalid)
+        prepared = self.model.with_prepared_readout_panels(size)
+        self.assertEqual((self.model.prepared_readout_panel_bytes, prepared.prepared_readout_panel_bytes), (0, size))
+        self.assertEqual(self.model.base_model_identity, prepared.base_model_identity)
+        ids = [1, 2, 4]
+        for last in (False, True):
+            actual = prepared.forward(ids, [1,3], last_only=last)
+            expected = self.model.forward(ids, [1,3], last_only=last)
+            lhs, rhs = actual.values(), expected.values()
+            self.assertEqual(struct.pack(f"<{len(lhs)}f", *lhs), struct.pack(f"<{len(rhs)}f", *rhs))
+        with self.assertRaisesRegex(ValueError, "f32 forward"):
+            self.model.with_readout_accumulator("f64").with_prepared_readout_panels(size)
+
     def test_forward_storage_hint_is_local_and_checkpoint_neutral(self):
         base = self.model.with_readout_accumulator("f32_wide_backward")
         model = base.with_lora(1, 2, 4.)

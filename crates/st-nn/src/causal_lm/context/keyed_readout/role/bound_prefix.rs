@@ -232,6 +232,13 @@ impl CachedRolePrefix {
     }
 }
 impl NativeCausalLmBoundRolePrefix {
+    pub(super) fn recent_field_marker(&self, marker: &[usize]) -> bool {
+        // The window ends at the physical prefix, before any query, source or target.
+        self.cache
+            .history
+            .has_field_marker(self.token_count(), marker)
+    }
+
     pub(super) fn query_words(&self, n: usize, horizon: usize) -> CausalLmResult<usize> {
         let m = &self.cache.model;
         let count = self.token_count();

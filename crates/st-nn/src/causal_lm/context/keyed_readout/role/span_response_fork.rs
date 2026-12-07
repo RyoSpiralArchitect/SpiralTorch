@@ -91,8 +91,26 @@ impl Pair {
         ids: &[usize],
         h: usize,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
+        let mut q = self.unsealed_response_query(pre, ids, h)?;
+        q.policy_id = self.stamp_policy(pre, q.policy_id);
+        Ok(q)
+    }
+    pub(super) fn unsealed_response_query(
+        &self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        ids: &[usize],
+        h: usize,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         let (head, gate, _, policy) = self.components();
-        head.command_query_generator(gate, SpanCommandMode::Geometry, pre, ids, policy, h)
+        head.configured_query(
+            pre,
+            ids,
+            policy,
+            h,
+            Some((gate, SpanCommandMode::Geometry, None)),
+            self.instruction_adjustment(),
+            self.field_start(pre),
+        )
     }
     /// Shape-only; no suffix IDs are inspected or cache rows evaluated.
     pub fn comparison_cache_budget(
@@ -145,11 +163,11 @@ impl Pair {
     ) -> CausalLmResult<Comparison> {
         let budget = self.admit_comparison(pre, ids.len(), h, cap, hashes)?;
         let (_, _, response, _) = self.components();
-        let mut q = self.query_without_response(pre, ids, h)?;
+        let mut q = self.unsealed_response_query(pre, ids, h)?;
         let command = q.command.take().ok_or("missing fixed response gate")?;
-        let applied = confirmed(&command);
-        let raw_policy_id = q.policy_id.clone();
-        let deployed_policy_id = response_policy_id(&raw_policy_id, response);
+        let applied = command.confirmed_delegate();
+        let deployed_policy_id = self.stamp_policy(pre, response_policy_id(&q.policy_id, response));
+        let raw_policy_id = self.stamp_policy(pre, q.policy_id.clone());
         let eos = q.eos;
         let mut raw = Trace::new(hashes);
         let (raw, deployed, shared, first) = if !applied {

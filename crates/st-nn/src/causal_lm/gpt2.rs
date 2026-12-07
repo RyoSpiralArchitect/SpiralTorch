@@ -411,6 +411,7 @@ fn assemble(
         blocks,
         final_norm,
         head,
+        forward_panels: None,
         backward_head: Arc::new(OnceLock::new()),
         geometry: None,
         lora: None,

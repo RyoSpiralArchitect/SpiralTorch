@@ -1,9 +1,12 @@
 use super::*;
+#[path = "span_field_reader.rs"]
+mod field;
+pub use field::NativeCausalLmSpanFieldReader;
 #[path = "span_response_route.rs"]
 mod route;
 pub use route::{
-    NativeCausalLmSpanResponseRoute, NativeCausalLmSpanResponseRouteFit,
-    NativeCausalLmSpanResponseRouteUpdate,
+    NativeCausalLmInstructionPairFit, NativeCausalLmSpanResponseRoute,
+    NativeCausalLmSpanResponseRouteFit, NativeCausalLmSpanResponseRouteUpdate,
 };
 use st_nn::causal_lm::span_delegate_response::{
     DelegateFeatures, NativeCausalLmSpanDelegateFit as Fit,
@@ -14,6 +17,60 @@ use st_nn::causal_lm::span_delegate_response::{
 pub struct NativeCausalLmSpanDelegateResponse(Response);
 #[wasm_bindgen]
 impl NativeCausalLmSpanDelegateResponse {
+    #[wasm_bindgen(js_name=fieldReader)]
+    pub fn field_reader(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        gate: &NativeCausalLmSpanCommandGate,
+        policy: &JsString,
+        marker: &Uint32Array,
+        skip_tokens: &JsValue,
+    ) -> Result<NativeCausalLmSpanFieldReader, JsValue> {
+        use st_nn::causal_lm::NativeCausalLmSpanFieldReader as Reader;
+        let policy =
+            small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy, "field query policy")?;
+        let n = id_count_between(marker, 1, Reader::MAX_MARKER_TOKENS)?;
+        let skip = js_u32(skip_tokens, "field start")? as usize;
+        Reader::bind(
+            &head.0,
+            &gate.0,
+            &self.0,
+            policy,
+            &snapshot_ids(id_snapshot(marker, n)?),
+            skip,
+        )
+        .map(NativeCausalLmSpanFieldReader)
+        .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=instructionPairFit)]
+    pub fn instruction_pair_fit(
+        &self,
+        m: &NativeCausalLm,
+        head: &NativeCausalLmBoundRoleArtifact,
+        gate: &NativeCausalLmSpanCommandGate,
+        policy: &JsString,
+        first: &JsValue,
+        second: &JsValue,
+        max_ticks: &JsValue,
+    ) -> Result<NativeCausalLmInstructionPairFit, JsValue> {
+        let p =
+            small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy, "paired query policy")?;
+        self.0
+            .instruction_pair_fit(
+                &m.model,
+                &head.0,
+                &gate.0,
+                p,
+                [
+                    js_u32(first, "first command")? as usize,
+                    js_u32(second, "second command")? as usize,
+                ],
+                js_u32(max_ticks, "instruction budget")? as usize,
+            )
+            .map(NativeCausalLmInstructionPairFit)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(js_name=routeFit)]
     pub fn route_fit(
         &self,

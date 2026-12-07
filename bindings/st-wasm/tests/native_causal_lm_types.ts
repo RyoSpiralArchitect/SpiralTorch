@@ -189,6 +189,21 @@ export function boundRoleCursor(model: NativeCausalLm, path: string, ids: Uint32
     } finally { artifact.free(); readout.free(); view.free(); }
 }
 
+export function withPanels(model: NativeCausalLm, budget: number): NativeCausalLm | undefined {
+    const kernel: "portable_rust" | "wasm_simd128_x2" = model.readoutPanelLaneKernel;
+    if (model.readoutPanelBytes > budget) return undefined;
+    const view = model.withPreparedReadoutPanels(budget);
+    if (view.preparedReadoutPanelBytes !== model.readoutPanelBytes || view.readoutPanelLaneKernel !== kernel) {
+        view.free();
+        throw Error("unexpected panel view");
+    }
+    return view;
+}
+
+export function profileCursor(cursor: NativeCausalLmBoundRoleGenerator, count: number): string {
+    return cursor.advanceIdsProfiledJson(count);
+}
+
 export function initDampedTransport(model: NativeCausalLm, path: string): number {
     const damped = model.withDampedPrefixTransport(path, '{"rotation":"quarter_turn","retention":0.75}');
     try { return damped.dampedPrefixTransportRetention(path); }
