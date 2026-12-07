@@ -255,6 +255,16 @@ impl PySuffixKeySwapPair {
         let [a, b] = self.0.preparation_ids();
         (a.to_owned(), b.to_owned())
     }
+
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        let a = &artifact.0;
+        let [left, right] = py.detach(|| self.0.role_logits(a)).map_err(error)?;
+        Ok((left, right))
+    }
 }
 
 /// Two next-token observations of one wire, in left/right order.
@@ -341,6 +351,21 @@ impl PyBoundRolePrefix {
         self.0.cache_values()
     }
 
+    #[pyo3(signature=(suffix_ids, *, position))]
+    fn bind_suffix_from_prefix_keys(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBoundRoleReadout> {
+        let pos = dimension(position)?;
+        let n = suffix_ids.len()?;
+        self.0.prefix_key_route(n, pos).map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.bind_suffix_from_prefix_keys(&ids, pos))
+            .map(PyBoundRoleReadout)
+            .map_err(error)
+    }
     /// The route position is absolute in the combined prefix and suffix.
     #[pyo3(signature=(suffix_ids, *, position, positive_id, negative_id))]
     fn bind_suffix(
@@ -427,6 +452,36 @@ impl PyBoundRolePrefix {
         .map(|p| PySuffixKeySwapPair(std::sync::Arc::new(p)))
         .map_err(error)
     }
+    #[pyo3(signature=(suffix_ids,value_slots,targets,*,position,positive_id,negative_id))]
+    fn prepare_observed_suffix_key_swap_pair(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        value_slots: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PySuffixKeySwapPair> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let slots = index_pair(value_slots)?;
+        let targets = index_pair(targets)?;
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_observed_suffix_key_swap_pair(&ids, route, slots, targets)
+        })
+        .map(|p| PySuffixKeySwapPair(std::sync::Arc::new(p)))
+        .map_err(error)
+    }
     #[pyo3(signature=(suffix_ids, left_positions, right_positions, target_id, *, position, positive_id, negative_id))]
     fn prepare_suffix_position_pair(
         &self,
@@ -466,6 +521,10 @@ impl PyBoundRolePrefix {
 
 #[pymethods]
 impl PyBoundRoleReadout {
+    fn observed_suffix_bound_keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let report = self.0.observed_suffix_bound_keys().map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
     fn prepare_continuation(
         &self,
         py: Python<'_>,
@@ -1668,10 +1727,89 @@ impl PyBoundRoleArtifact {
         .map(Self)
         .map_err(error)
     }
+    #[pyo3(signature=(start_id, delimiter_id, max_tokens, *, follow=true))]
+    fn with_suffix_value_spans(
+        &self,
+        py: Python<'_>,
+        start_id: &Bound<'_, PyAny>,
+        delimiter_id: &Bound<'_, PyAny>,
+        max_tokens: &Bound<'_, PyAny>,
+        follow: bool,
+    ) -> PyResult<Self> {
+        let (start_id, delimiter_id, max_tokens) = (
+            dimension(start_id)?,
+            dimension(delimiter_id)?,
+            dimension(max_tokens)?,
+        );
+        py.detach(|| {
+            self.0
+                .with_suffix_value_spans(start_id, delimiter_id, max_tokens, follow)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn without_suffix_value_spans(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_value_spans())
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(enabled=true))]
+    fn with_span_prefix_keys(&self, py: Python<'_>, enabled: bool) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_prefix_keys(enabled))
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(continuations, *, max_distance, fit="full_answer"))]
+    fn propose_span_trajectory_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        fit: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let fit = st_nn::causal_lm::CausalLmSpanFit::from_name(fit).map_err(error)?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_trajectory_step(&cases, d, fit))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    /// Change only declaration lookup. Keep learned weights and their original reference bits.
+    fn with_observed_suffix_key_source(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_observed_suffix_key_source())
+            .map(Self)
+            .map_err(error)
+    }
     fn without_suffix_key_value_readout(&self, py: Python<'_>) -> PyResult<Self> {
         py.detach(|| self.0.without_suffix_key_value_readout())
             .map(Self)
             .map_err(error)
+    }
+    #[pyo3(signature=(value_slots,*,assignment="aligned",initialization="keep"))]
+    fn with_observed_suffix_key_value_readout(
+        &self,
+        py: Python<'_>,
+        value_slots: &Bound<'_, PyAny>,
+        assignment: &str,
+        initialization: &str,
+    ) -> PyResult<Self> {
+        let slots = index_pair(value_slots)?;
+        let mode = st_nn::causal_lm::CausalLmSuffixKeyValueAssignment::from_name(assignment)
+            .map_err(error)?;
+        let init = st_nn::causal_lm::CausalLmSuffixKeyValueInit::from_name(initialization)
+            .map_err(error)?;
+        py.detach(|| {
+            self.0
+                .with_observed_suffix_key_value_readout(slots, mode, init)
+        })
+        .map(Self)
+        .map_err(error)
     }
     fn with_suffix_occurrence_order_control(&self, py: Python<'_>) -> PyResult<Self> {
         py.detach(|| self.0.with_suffix_occurrence_order_control())
@@ -1728,6 +1866,26 @@ impl PyBoundRoleArtifact {
             .detach(|| self.0.suffix_pairing_preflight(&rows, order.as_deref()))
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+    /// Use both cached physical rows exactly once for a plain CE step.
+    #[pyo3(signature=(pairs, *, max_distance))]
+    fn propose_suffix_pair_ce_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let (_, hs) = swap_bank(pairs, None)?;
+        let rows: Vec<_> = hs.iter().map(std::sync::Arc::as_ref).collect();
+        let u = py
+            .detach(|| self.0.propose_suffix_pair_ce_step(&rows, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
     }
     /// Propose a training-only update. With reduction="worst_excess" and strength=1,
     /// optimize two-value set NLL plus the worst header's conditional NLL.

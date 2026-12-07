@@ -141,17 +141,18 @@ pub use context::{
     CausalLmWitnessCreditUpdate,
 };
 pub use context::{
-    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
-    CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
-    CausalLmSuffixCompetitionScore, CausalLmSuffixKeyValueAssignment, CausalLmSuffixKeyValueInit,
-    CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric, CausalLmSuffixMassProbe,
-    CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit,
-    CausalLmSuffixModulationReport, CausalLmSuffixPairBiasReport, CausalLmSuffixPairBiasScore,
-    CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction,
-    CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit,
-    CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
-    CausalLmSuffixSignal, CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack,
-    NativeCausalLmSuffixKeySwapPair,
+    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
+    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixBoundKeys,
+    CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
+    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSuffixKeyValueAssignment, CausalLmSuffixKeyValueInit, CausalLmSuffixMassGuardReport,
+    CausalLmSuffixMassMetric, CausalLmSuffixMassProbe, CausalLmSuffixMassSearch,
+    CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit, CausalLmSuffixModulationReport,
+    CausalLmSuffixPairBiasReport, CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport,
+    CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
+    CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
+    CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{

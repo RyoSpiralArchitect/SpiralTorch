@@ -60,6 +60,17 @@ impl NativeCausalLmSuffixKeySwapPair {
     pub fn preparation_ids(&self) -> [&str; 2] {
         self.cases.each_ref().map(|c| c.preparation_id())
     }
+
+    /// Score the two retained physical inputs without re-decoding their prefixes
+    /// or conditioning the projection on their supervised labels.
+    pub fn role_logits(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> CausalLmResult<[Vec<f32>; 2]> {
+        let project =
+            |c: &NativeCausalLmPreparedBoundRoleContinuation| artifact.role_logits(c.point(1)?.0);
+        Ok([project(&self.cases[0])?, project(&self.cases[1])?])
+    }
 }
 
 pub(super) struct PairSpec {
@@ -70,6 +81,37 @@ pub(super) struct PairSpec {
 }
 
 impl NativeCausalLmBoundRoleArtifact {
+    /// Ordinary full-vocabulary CE over the same cached rows as the paired
+    /// objectives. No key correction is required; the report is ordinary CE.
+    pub fn propose_suffix_pair_ce_step(
+        &self,
+        pairs: &[&NativeCausalLmSuffixKeySwapPair],
+        max_distance: f64,
+    ) -> CausalLmResult<CausalLmSuffixReadoutUpdate> {
+        let rows = self.key_swap_cases(pairs)?;
+        self.propose_suffix_readout_step(&rows, max_distance)
+    }
+
+    fn key_swap_cases<'a>(
+        &self,
+        pairs: &[&'a NativeCausalLmSuffixKeySwapPair],
+    ) -> CausalLmResult<Vec<&'a NativeCausalLmPreparedBoundRoleContinuation>> {
+        if !(1..=NativeCausalLmSuffixKeySwapPair::MAX_PAIRS).contains(&pairs.len()) {
+            return Err("invalid key swap pair count".into());
+        }
+        self.admit_suffix_work(2 * pairs.len())?;
+        let mut seen = HashSet::new();
+        let mut rows = Vec::with_capacity(2 * pairs.len());
+        for p in pairs {
+            for c in &p.cases {
+                if !seen.insert(c.point(1)?.0.preparation_digests().0) {
+                    return Err("duplicate physical key swap row".into());
+                }
+                rows.push(c);
+            }
+        }
+        Ok(rows)
+    }
     /// Train against CE plus a smooth penalty on a two-value logit preference
     /// common to both key orders. A right-row permutation is an explicit control;
     /// all CE rows stay in their original order and are used exactly once.
@@ -142,7 +184,7 @@ impl NativeCausalLmBoundRoleArtifact {
         {
             return Err("invalid key swap pair count, strength or permutation length".into());
         }
-        self.admit_suffix_work(2 * pairs.len())?;
+        let cases = self.key_swap_cases(pairs)?;
         let slot = self
             .payload
             .suffix_readout
@@ -150,14 +192,14 @@ impl NativeCausalLmBoundRoleArtifact {
         let order =
             right_order.map_or_else(|| (0..pairs.len()).collect::<Vec<_>>(), |v| v.to_vec());
         let mut used = vec![false; pairs.len()];
-        let mut physical = HashSet::new();
-        let mut cases = Vec::with_capacity(2 * pairs.len());
         let mut signs = Vec::with_capacity(pairs.len());
         for (pair, &j) in pairs.iter().zip(&order) {
             if j >= pairs.len() || std::mem::replace(&mut used[j], true) {
                 return Err("right order must be a bijection".into());
             }
-            if !slot.has_key_layout(pair.keys, pair.slots) {
+            if !slot.matches_pair_layout(pair.cases[0].point(1)?.0, pair.keys, pair.slots)?
+                || !slot.matches_pair_layout(pair.cases[1].point(1)?.0, pair.keys, pair.slots)?
+            {
                 return Err("pair and readout key/value layouts differ".into());
             }
             let other = pairs[j].values;
@@ -168,13 +210,6 @@ impl NativeCausalLmBoundRoleArtifact {
             } else {
                 return Err("crossed rows must compare the same unordered value IDs".into());
             });
-            for c in &pair.cases {
-                let view = c.point(1)?.0;
-                if !physical.insert(view.preparation_digests().0) {
-                    return Err("duplicate physical key swap row".into());
-                }
-                cases.push(c);
-            }
         }
         let spec = PairSpec {
             strength,

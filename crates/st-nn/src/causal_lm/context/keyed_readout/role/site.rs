@@ -21,6 +21,7 @@ mod source_plane;
 #[path = "suffix_readout.rs"]
 mod suffix_readout;
 pub use bound_artifact::{
+    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
     CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
     CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
     CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric,
@@ -60,6 +61,8 @@ mod common_direction;
 mod direction_control;
 #[path = "direction_refinement.rs"]
 mod direction_refinement;
+#[path = "observed_header.rs"]
+mod observed_header;
 #[path = "paired_bank.rs"]
 mod paired_bank;
 #[path = "paired_step.rs"]
@@ -70,6 +73,7 @@ mod prepared_origin;
 mod prepared_recovery;
 #[path = "prompt_history.rs"]
 mod prompt_history;
+pub use observed_header::CausalLmSuffixBoundKeys;
 #[path = "radius_selection.rs"]
 mod radius_selection;
 #[path = "route_bank.rs"]

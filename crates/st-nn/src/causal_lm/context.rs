@@ -70,17 +70,18 @@ pub use keyed_readout::{
     CausalLmWitnessCreditUpdate,
 };
 pub use keyed_readout::{
-    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
-    CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
-    CausalLmSuffixCompetitionScore, CausalLmSuffixKeyValueAssignment, CausalLmSuffixKeyValueInit,
-    CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric, CausalLmSuffixMassProbe,
-    CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit,
-    CausalLmSuffixModulationReport, CausalLmSuffixPairBiasReport, CausalLmSuffixPairBiasScore,
-    CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction,
-    CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit,
-    CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
-    CausalLmSuffixSignal, CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack,
-    NativeCausalLmSuffixKeySwapPair,
+    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
+    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixBoundKeys,
+    CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
+    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSuffixKeyValueAssignment, CausalLmSuffixKeyValueInit, CausalLmSuffixMassGuardReport,
+    CausalLmSuffixMassMetric, CausalLmSuffixMassProbe, CausalLmSuffixMassSearch,
+    CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit, CausalLmSuffixModulationReport,
+    CausalLmSuffixPairBiasReport, CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport,
+    CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
+    CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
+    CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -12,6 +12,9 @@ pub use key_value::CausalLmSuffixKeyValueAssignment;
 mod key_init;
 pub use key_init::CausalLmSuffixKeyValueInit;
 use key_value::KeyValueLayout;
+#[path = "observed_value_spans.rs"]
+mod value_spans;
+pub(super) use value_spans::ValueSpans;
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,9 +32,10 @@ impl SuffixOccurrenceOrigin {
         view: &NativeCausalLmBoundRoleReadout,
         ids: [usize; 4],
         axes: &[Vec<f64>; 4],
+        header_before: Option<usize>,
     ) -> CausalLmResult<Vec<(usize, usize, Vec<f64>)>> {
         match self.key_value {
-            Some(layout) => layout.correction(view, ids, axes),
+            Some(layout) => layout.correction(view, ids, axes, header_before),
             None => contrasts(view, self.reverse_on_descending_binding, ids, axes),
         }
     }
@@ -64,9 +68,35 @@ pub(super) struct StoredSuffixReadout {
     pub(super) modulation: Option<StoredSuffixModulation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) occurrence_origin: Option<SuffixOccurrenceOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) value_spans: Option<ValueSpans>,
+}
+struct LexicalFrame {
+    ids: [usize; 4],
+    axes: [Vec<f64>; 4],
+    header_before: Option<usize>,
 }
 impl StoredSuffixReadout {
     pub(super) const LIMIT: f32 = 64.;
+    pub(super) fn span_layout_valid(self) -> bool {
+        self.mode == CausalLmSuffixReadoutMode::Position
+            && match self.occurrence_origin {
+                None => true,
+                Some(o) => matches!(
+                    o.key_value,
+                    Some(KeyValueLayout::Observed {
+                        value_slots: [0, 2],
+                        ..
+                    })
+                ),
+            }
+    }
+    pub(super) fn applies_at(self, completed: usize) -> bool {
+        completed == 0
+            || self
+                .value_spans
+                .is_some_and(|p| p.follow && completed <= p.max_tokens)
+    }
     pub(super) fn validate(self) -> CausalLmResult<()> {
         if let Some(o) = self.occurrence_origin {
             if let Some(layout) = o.key_value {
@@ -102,16 +132,27 @@ impl StoredSuffixReadout {
     fn lexical_axes(
         self,
         view: &NativeCausalLmBoundRoleReadout,
-    ) -> CausalLmResult<Option<([usize; 4], [Vec<f64>; 4])>> {
+        completed: usize,
+    ) -> CausalLmResult<Option<LexicalFrame>> {
         let keyed = view.layout().0;
         let route = keyed.role_route()?;
-        let Some(mut ids) = view.post_cue_window(route.selector.position) else {
-            return Ok(None);
+        let cue = route.selector.position;
+        let (mut ids, header_before, repeat) = if let Some(policy) = self.value_spans {
+            let Some((ids, before)) = view
+                .post_cue_recent(cue)
+                .and_then(|r| policy.column(r, completed))
+            else {
+                return Ok(None);
+            };
+            // A valid source ends in a nonempty value followed by its delimiter.
+            (ids, Some(before), Some(false))
+        } else {
+            let Some(ids) = view.post_cue_window(cue) else {
+                return Ok(None);
+            };
+            (ids, None, view.post_cue_tail_repeated(cue))
         };
-        if !self
-            .scope
-            .accepts(route, view.post_cue_tail_repeated(route.selector.position))
-        {
+        if !self.scope.accepts(route, repeat) {
             return Ok(None);
         }
         if self.mode == CausalLmSuffixReadoutMode::IdRank {
@@ -129,7 +170,11 @@ impl StoredSuffixReadout {
                     .map(|&x| if len == 0. { 0. } else { f64::from(x) / len }),
             );
         }
-        Ok(Some((ids, axes)))
+        Ok(Some(LexicalFrame {
+            ids,
+            axes,
+            header_before,
+        }))
     }
     pub(super) fn enable_occurrence(
         &mut self,
@@ -155,11 +200,28 @@ impl StoredSuffixReadout {
         assignment: CausalLmSuffixKeyValueAssignment,
         init: CausalLmSuffixKeyValueInit,
     ) -> CausalLmResult<()> {
-        let layout = KeyValueLayout {
-            key_offsets,
-            value_slots,
-            assignment,
-        };
+        self.enable_layout(
+            KeyValueLayout::Fixed {
+                key_offsets,
+                value_slots,
+                assignment,
+            },
+            init,
+        )
+    }
+    pub(super) fn enable_observed_keys(
+        &mut self,
+        value_slots: [usize; 2],
+        assignment: CausalLmSuffixKeyValueAssignment,
+        init: CausalLmSuffixKeyValueInit,
+    ) -> CausalLmResult<()> {
+        self.enable_layout(KeyValueLayout::observed(value_slots, assignment), init)
+    }
+    fn enable_layout(
+        &mut self,
+        layout: KeyValueLayout,
+        init: CausalLmSuffixKeyValueInit,
+    ) -> CausalLmResult<()> {
         layout.validate()?;
         let mut next = *self;
         init.select(&mut next)?;
@@ -172,7 +234,7 @@ impl StoredSuffixReadout {
         key_offsets: [usize; 2],
         value_slots: [usize; 2],
     ) -> CausalLmResult<[usize; 2]> {
-        let l = KeyValueLayout {
+        let l = KeyValueLayout::Fixed {
             key_offsets,
             value_slots,
             assignment: CausalLmSuffixKeyValueAssignment::Aligned,
@@ -180,10 +242,34 @@ impl StoredSuffixReadout {
         l.validate()?;
         Ok(l.witnesses())
     }
-    pub(super) fn has_key_layout(self, keys: [usize; 2], values: [usize; 2]) -> bool {
-        self.occurrence_origin
-            .and_then(|o| o.key_value)
-            .is_some_and(|l| l.key_offsets == keys && l.value_slots == values)
+    pub(super) fn uses_observed_keys(self) -> bool {
+        matches!(
+            self.occurrence_origin.and_then(|o| o.key_value),
+            Some(KeyValueLayout::Observed { .. })
+        )
+    }
+    pub(super) fn observe_existing_keys(&mut self) -> CausalLmResult<()> {
+        let layout = self
+            .occurrence_origin
+            .as_mut()
+            .and_then(|o| o.key_value.as_mut())
+            .ok_or("changing the key source requires an existing key/value readout")?;
+        *layout = KeyValueLayout::observed(layout.slots(), layout.assignment());
+        Ok(())
+    }
+    pub(super) fn matches_pair_layout(
+        self,
+        view: &NativeCausalLmBoundRoleReadout,
+        keys: [usize; 2],
+        values: [usize; 2],
+    ) -> CausalLmResult<bool> {
+        let Some(layout) = self.occurrence_origin.and_then(|o| o.key_value) else {
+            return Ok(false);
+        };
+        Ok(
+            layout.slots() == values
+                && layout.locate(view)?.is_some_and(|(found, _)| found == keys),
+        )
     }
 
     pub(super) fn address_witnesses(self) -> CausalLmResult<[usize; 2]> {
@@ -204,8 +290,7 @@ impl StoredSuffixReadout {
         let cue = route.selector.position;
         let [i, j] = layout.witnesses();
         if !self.scope.accepts(route, v.post_cue_tail_repeated(cue))
-            || !layout.keys_precede_tail(cue, v.token_count())
-            || v.declared_keys(layout.key_offsets).is_none()
+            || layout.locate(v)?.is_none()
             || !v.post_cue_window(cue).is_some_and(|ids| ids[i] == ids[j])
         {
             return Err(
@@ -216,15 +301,46 @@ impl StoredSuffixReadout {
         Ok(())
     }
 
-    pub(super) fn axes(
+    pub(super) fn check_span_target(
         self,
         view: &NativeCausalLmBoundRoleReadout,
+        completed: usize,
+        id: usize,
+        last: bool,
+    ) -> CausalLmResult<()> {
+        let policy = self.value_spans.ok_or("missing value spans")?;
+        let cue = view.layout().0.role_route()?;
+        let column = view
+            .post_cue_recent(cue.selector.position)
+            .and_then(|r| policy.column(r, completed));
+        if !policy.follow
+            || !self.scope.accepts(cue, Some(false))
+            || (id == policy.delimiter) != last
+            || !column.is_some_and(|(ids, before)| {
+                (id == ids[0] || id == ids[2])
+                    && (!self.uses_observed_keys() || view.bound_keys_before(before).is_some())
+            })
+        {
+            return Err("span training requires an entire observed value and its final delimiter with an active readout".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn axes_at(
+        self,
+        view: &NativeCausalLmBoundRoleReadout,
+        completed: usize,
     ) -> CausalLmResult<Option<[Vec<f64>; 4]>> {
-        let Some((ids, mut axes)) = self.lexical_axes(view)? else {
+        let Some(LexicalFrame {
+            ids,
+            mut axes,
+            header_before,
+        }) = self.lexical_axes(view, completed)?
+        else {
             return Ok(None);
         };
         if let Some(origin) = self.occurrence_origin {
-            for (i, j, q) in origin.corrections(view, ids, &axes)? {
+            for (i, j, q) in origin.corrections(view, ids, &axes, header_before)? {
                 for (k, x) in q.into_iter().enumerate() {
                     axes[i][k] += x;
                     axes[j][k] -= x;
@@ -233,9 +349,10 @@ impl StoredSuffixReadout {
         }
         Ok(Some(axes))
     }
-    pub(super) fn displacement(
+    pub(super) fn displacement_at(
         self,
         view: &NativeCausalLmBoundRoleReadout,
+        completed: usize,
     ) -> CausalLmResult<Option<Vec<f32>>> {
         let base = self.tap_bits.map(f32::from_bits);
         let modulation = self
@@ -248,7 +365,12 @@ impl StoredSuffixReadout {
         if base == [0.; 4] && modulation.is_none() && changed.is_none() {
             return Ok(None);
         }
-        let Some((ids, axes)) = self.lexical_axes(view)? else {
+        let Some(LexicalFrame {
+            ids,
+            axes,
+            header_before,
+        }) = self.lexical_axes(view, completed)?
+        else {
             return Ok(None);
         };
         let mut weights = base.map(f64::from);
@@ -279,7 +401,7 @@ impl StoredSuffixReadout {
                 }
             }
             if (0..4).any(|i| (i + 1..4).any(|j| ids[i] == ids[j] && dw[i] != dw[j])) {
-                for (i, j, q) in o.corrections(view, ids, &axes)? {
+                for (i, j, q) in o.corrections(view, ids, &axes, header_before)? {
                     let w = dw[i] - dw[j];
                     for (x, k) in row.iter_mut().zip(q) {
                         *x += w * k;

@@ -42,9 +42,13 @@ const MODULATED_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v15";
 const OCCURRENCE_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v16";
 const PERMUTED_OCCURRENCE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v17";
 const KEY_VALUE_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v18";
+const OBSERVED_KEY_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v19";
+const OBSERVED_SPAN_SCHEMA: &str = "spiraltorch.bound_role_artifact.v20";
+const PREFIX_KEY_SPAN_SCHEMA: &str = "spiraltorch.bound_role_artifact.v21";
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;
 pub use suffix_learning::{
+    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
     CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
     CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
     CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric,
@@ -210,6 +214,15 @@ struct Payload {
 impl Payload {
     fn schema(&self) -> &'static str {
         if let Some(slot) = self.suffix_readout {
+            if slot.value_spans.is_some_and(|p| p.prefix_keys) {
+                return PREFIX_KEY_SPAN_SCHEMA;
+            }
+            if slot.value_spans.is_some() {
+                return OBSERVED_SPAN_SCHEMA;
+            }
+            if slot.uses_observed_keys() {
+                return OBSERVED_KEY_SUFFIX_SCHEMA;
+            }
             if slot
                 .occurrence_origin
                 .is_some_and(|o| o.key_value.is_some())
@@ -428,6 +441,12 @@ impl NativeCausalLmBoundRoleArtifact {
                 return Err("suffix readout needs a normalized or residual role site".into());
             }
             taps.validate()?;
+            if taps
+                .value_spans
+                .is_some_and(|p| !p.valid(r.vocabulary) || !taps.span_layout_valid())
+            {
+                return Err("span readout needs distinct in-vocabulary markers, 1..=8 value tokens and chronological lexical or observed [0,2] addressing".into());
+            }
         }
         if let Some(plane) = payload.source_plane {
             if payload.site == CausalLmRoleSite::History {
@@ -753,7 +772,28 @@ impl NativeCausalLmBoundRoleArtifact {
         readout: &NativeCausalLmBoundRoleReadout,
     ) -> CausalLmResult<()> {
         let (r, binding) = readout.layout();
-        let key = route_key(&r.role_route()?.selector);
+        let cue = r.role_route()?;
+        let key = route_key(&cue.selector);
+        let route_allowed = if self
+            .payload
+            .suffix_readout
+            .and_then(|s| s.value_spans)
+            .is_some_and(|p| p.prefix_keys)
+        {
+            let bound = readout.bound_token_ids();
+            bound == [cue.selector.positive_id, cue.selector.negative_id]
+                && bound.contains(&cue.observed_id)
+                && self
+                    .payload
+                    .routes
+                    .iter()
+                    .any(|r| r.position == cue.selector.position)
+        } else {
+            self.payload
+                .routes
+                .binary_search_by_key(&key, route_key)
+                .is_ok()
+        };
         if let Some(link) = self.payload.companion_link {
             if readout.companion.map(|t| t.link) != Some(link) {
                 return Err("bound role companion mapping mismatch".into());
@@ -761,11 +801,7 @@ impl NativeCausalLmBoundRoleArtifact {
         }
         if Runtime::of(r)? != self.payload.runtime
             || binding != &self.payload.binding
-            || self
-                .payload
-                .routes
-                .binary_search_by_key(&key, route_key)
-                .is_err()
+            || !route_allowed
         {
             return Err("bound role artifact readout runtime, binding or route mismatch".into());
         }

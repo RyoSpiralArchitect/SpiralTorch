@@ -10,6 +10,9 @@ pub(super) struct DeclaredKeyHeader {
 }
 impl DeclaredKeyHeader {
     pub(super) const CAPACITY: usize = 8;
+    pub(super) fn observed(&self) -> &[usize] {
+        &self.ids[..self.len]
+    }
     pub(super) fn appended(mut self, suffix: &[usize]) -> Self {
         let n = suffix.len().min(Self::CAPACITY - self.len);
         self.ids[self.len..self.len + n].copy_from_slice(&suffix[..n]);
@@ -45,17 +48,20 @@ pub(super) struct BoundRolePromptHistory {
     segments: Sha256,
     last: Option<usize>,
     repeated: bool,
-    tail: [usize; 4],
+    recent: [usize; Self::RECENT],
 }
 
 impl BoundRolePromptHistory {
+    pub(super) const MAX_VALUE_TOKENS: usize = 8;
+    // Header + marker + two values and their delimiters + emitted prefix.
+    const RECENT: usize = DeclaredKeyHeader::CAPACITY + 3 + 3 * Self::MAX_VALUE_TOKENS;
     pub(super) fn new(ids: &[usize]) -> Self {
         let mut history = Self {
             ids: Sha256::new(),
             segments: Sha256::new(),
             last: None,
             repeated: false,
-            tail: [0; 4],
+            recent: [0; Self::RECENT],
         };
         history
             .ids
@@ -76,14 +82,18 @@ impl BoundRolePromptHistory {
             h.repeated = prior.last().copied().or(self.last) == Some(last);
             h.last = Some(last);
         }
-        let n = ids.len().min(4);
-        h.tail.copy_within(n.., 0);
-        h.tail[4 - n..].copy_from_slice(&ids[ids.len() - n..]);
+        let n = ids.len().min(Self::RECENT);
+        h.recent.copy_within(n.., 0);
+        h.recent[Self::RECENT - n..].copy_from_slice(&ids[ids.len() - n..]);
         h
     }
 
     pub(super) fn tail(&self) -> [usize; 4] {
-        self.tail
+        self.recent[Self::RECENT - 4..].try_into().unwrap()
+    }
+
+    pub(super) fn recent(&self, count: usize) -> Option<&[usize]> {
+        Some(&self.recent[Self::RECENT.checked_sub(count)?..])
     }
 
     pub(super) fn seal_suffix_positions(&mut self, start: usize, positions: &[usize]) {

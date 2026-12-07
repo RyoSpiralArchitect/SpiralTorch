@@ -35,33 +35,81 @@ impl CausalLmSuffixKeyValueAssignment {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in super::super) struct KeyValueLayout {
-    pub(in super::super) key_offsets: [usize; 2],
-    pub(in super::super) value_slots: [usize; 2],
-    pub(in super::super) assignment: CausalLmSuffixKeyValueAssignment,
+#[serde(rename_all = "snake_case")]
+pub(in super::super) enum BoundKeySource {
+    UniqueBoundHeader,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(in super::super) enum KeyValueLayout {
+    // Keep the exact field order and encoding of existing v18 artifacts.
+    Fixed {
+        key_offsets: [usize; 2],
+        value_slots: [usize; 2],
+        assignment: CausalLmSuffixKeyValueAssignment,
+    },
+    Observed {
+        key_source: BoundKeySource,
+        value_slots: [usize; 2],
+        assignment: CausalLmSuffixKeyValueAssignment,
+    },
 }
 impl KeyValueLayout {
+    pub(super) fn slots(self) -> [usize; 2] {
+        match self {
+            Self::Fixed { value_slots, .. } | Self::Observed { value_slots, .. } => value_slots,
+        }
+    }
+    pub(super) fn assignment(self) -> CausalLmSuffixKeyValueAssignment {
+        match self {
+            Self::Fixed { assignment, .. } | Self::Observed { assignment, .. } => assignment,
+        }
+    }
+    pub(super) fn observed(
+        value_slots: [usize; 2],
+        assignment: CausalLmSuffixKeyValueAssignment,
+    ) -> Self {
+        Self::Observed {
+            key_source: BoundKeySource::UniqueBoundHeader,
+            value_slots,
+            assignment,
+        }
+    }
     pub(super) fn validate(self) -> CausalLmResult<()> {
-        let [a, b] = self.key_offsets;
-        if a == 0
-            || b <= a
-            || b > super::super::prompt_history::DeclaredKeyHeader::CAPACITY
-            || self.value_slots[0] == self.value_slots[1]
-            || self.value_slots.iter().any(|v| *v >= 4)
-        {
+        let invalid_keys = matches!(self, Self::Fixed { key_offsets: [a,b],.. }
+            if a == 0 || b <= a || b > super::super::prompt_history::DeclaredKeyHeader::CAPACITY);
+        let [a, b] = self.slots();
+        if invalid_keys || a == b || a >= 4 || b >= 4 {
             return Err("expected two increasing cue-relative key offsets in 1..=8 and two distinct value slots in 0..4".into());
         }
         Ok(())
     }
     pub(super) fn witnesses(self) -> [usize; 2] {
-        let mut other = (0..4).filter(|i| !self.value_slots.contains(i));
+        let mut other = (0..4).filter(|i| !self.slots().contains(i));
         [other.next().unwrap(), other.next().unwrap()]
     }
 
-    pub(super) fn keys_precede_tail(self, cue: usize, end: usize) -> bool {
-        cue.checked_add(self.key_offsets[1])
-            .is_some_and(|p| p < end.saturating_sub(4))
+    pub(super) fn locate(
+        self,
+        view: &NativeCausalLmBoundRoleReadout,
+    ) -> CausalLmResult<Option<([usize; 2], [usize; 2])>> {
+        match self {
+            Self::Observed { .. } => Ok(view.observed_suffix_bound_keys()?.located()),
+            Self::Fixed { key_offsets, .. } => {
+                let cue = view.layout().0.role_route()?.selector.position;
+                if !cue
+                    .checked_add(key_offsets[1])
+                    .is_some_and(|p| p < view.token_count().saturating_sub(4))
+                {
+                    return Ok(None);
+                }
+                let ids = view
+                    .declared_keys(key_offsets)
+                    .ok_or("missing observed key declarations")?;
+                Ok(Some((key_offsets, ids)))
+            }
+        }
     }
 
     pub(super) fn correction(
@@ -69,21 +117,23 @@ impl KeyValueLayout {
         view: &NativeCausalLmBoundRoleReadout,
         ids: [usize; 4],
         axes: &[Vec<f64>; 4],
+        header_before: Option<usize>,
     ) -> CausalLmResult<Vec<(usize, usize, Vec<f64>)>> {
-        let [v0, v1] = self.value_slots;
+        let [v0, v1] = self.slots();
         let [g0, g1] = self.witnesses();
         if ids[g0] != ids[g1] {
             return Ok(Vec::new());
         }
         let keyed = view.layout().0;
         let route = keyed.role_route()?;
-        // Declarations must be observed strictly before the four physical value/witness slots.
-        if !self.keys_precede_tail(route.selector.position, view.token_count()) {
+        // In span mode a generated key-looking ID must never become a declaration.
+        let keys = match header_before {
+            Some(before) => view.bound_keys_before(before),
+            None => self.locate(view)?.map(|(_, ids)| ids),
+        };
+        let Some([k0, k1]) = keys else {
             return Ok(Vec::new());
-        }
-        let [k0, k1] = view
-            .declared_keys(self.key_offsets)
-            .ok_or("missing observed key declarations")?;
+        };
         let rows = keyed
             .model
             .token
@@ -94,7 +144,8 @@ impl KeyValueLayout {
         // Equal embeddings (even from different IDs) are an ambiguous, uniform address.
         let mut s = coordinate(q, a, b)?;
         let [left, right] = view.bound_token_ids();
-        if self.assignment == CausalLmSuffixKeyValueAssignment::BoundOrderControl && left > right {
+        if self.assignment() == CausalLmSuffixKeyValueAssignment::BoundOrderControl && left > right
+        {
             s = -s;
         }
         if s == 0. {

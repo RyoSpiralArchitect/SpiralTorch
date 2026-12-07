@@ -24,18 +24,19 @@ pub struct CausalLmSuffixPositionCredit {
     pub views: [CausalLmSuffixViewCredit; 2],
 }
 
-pub(super) fn pullback(
+pub(super) fn pullback_at(
     artifact: &NativeCausalLmBoundRoleArtifact,
     c: &NativeCausalLmPreparedBoundRoleContinuation,
     slot: StoredSuffixReadout,
+    decision: usize,
     competition: Option<&mut CompetitionTotals>,
     pairs: Option<&mut pair_rows::PairRows<'_>>,
     mass: Option<&mut mass_guard::MassRows<'_>>,
 ) -> CausalLmResult<CausalLmSuffixViewCredit> {
-    let (v, _, t) = c.point(1)?;
-    let z = c.decision_logit_tensor(artifact, 1, None)?;
+    let (_, v, t) = c.point(decision)?;
+    let z = c.decision_logit_tensor(artifact, decision, None)?;
     let raw = raw_score(z.data(), t.token_id);
-    let axes = slot.axes(v)?;
+    let axes = slot.axes_at(v, decision - 1)?;
     if let Some(lane) = pairs {
         lane.observe(
             v,
@@ -111,8 +112,8 @@ impl NativeCausalLmSuffixPositionPair {
             modulation_signal: slot.modulation.map(|m| m.signal),
             preparation_ids: [a.preparation_id().to_owned(), b.preparation_id().to_owned()],
             views: [
-                pullback(artifact, a, slot, None, None, None)?,
-                pullback(artifact, b, slot, None, None, None)?,
+                pullback_at(artifact, a, slot, 1, None, None, None)?,
+                pullback_at(artifact, b, slot, 1, None, None, None)?,
             ],
         })
     }

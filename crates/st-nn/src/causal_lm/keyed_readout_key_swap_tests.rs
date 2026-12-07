@@ -1,6 +1,241 @@
 use super::*;
 
 #[test]
+fn migrating_a_trained_address_never_reanchors_its_differential_gain() {
+    use CausalLmSuffixKeyValueInit::Keep;
+    let m = model();
+    let p = m
+        .prepare_bound_role_prefix(
+            SITE,
+            &[2, 1, 5],
+            CAP,
+            CausalLmRoleBinding {
+                positions: [0, 2],
+                axes: vec![0, 1, 2, 3],
+            },
+        )
+        .unwrap();
+    let v = p.bind_suffix(&[2, 2, 5, 4, 6, 1, 6], route()).unwrap();
+    let bare = residual(&v)
+        .with_suffix_readout(Position, Scope)
+        .unwrap()
+        .with_suffix_modulation(Cue)
+        .unwrap();
+    let warm = mod_weights(
+        &weighted(&bare, [1., 0.5, 2., -1.]).unwrap(),
+        [-1., 0.25, 1., 0.5],
+    )
+    .unwrap();
+    assert!(warm.with_observed_suffix_key_source().is_err());
+    assert!(warm
+        .with_suffix_occurrence_contrast()
+        .unwrap()
+        .with_observed_suffix_key_source()
+        .is_err());
+    for (mode, slots) in [(Aligned, [0, 2]), (BoundOrderControl, [2, 0])] {
+        let c = case(&v, 4);
+        let train = |a: &NativeCausalLmBoundRoleArtifact| {
+            a.propose_suffix_readout_step(&[&c], 0.125)
+                .unwrap()
+                .artifact
+                .unwrap()
+        };
+        let fixed = train(
+            &warm
+                .with_suffix_key_value_readout([1, 2], slots, mode)
+                .unwrap(),
+        );
+        let direct = train(
+            &warm
+                .with_observed_suffix_key_value_readout(slots, mode, Keep)
+                .unwrap(),
+        );
+        let before = fixed.to_json().unwrap();
+        let next = fixed.with_observed_suffix_key_source().unwrap();
+        assert_eq!(fixed.to_json().unwrap(), before);
+        assert_eq!(next.to_json().unwrap(), direct.to_json().unwrap());
+        assert_eq!(
+            next.with_observed_suffix_key_source()
+                .unwrap()
+                .artifact_id(),
+            next.artifact_id()
+        );
+        let reset = fixed
+            .without_suffix_key_value_readout()
+            .unwrap()
+            .with_observed_suffix_key_value_readout(slots, mode, Keep)
+            .unwrap();
+        assert_ne!(next.artifact_id(), reset.artifact_id());
+    }
+}
+
+#[test]
+fn observed_headers_shift_and_refuse_duplicates_without_changing_fixed_checkpoints() {
+    use CausalLmSuffixKeyValueInit::Keep;
+    let m = model();
+    let p = m
+        .prepare_bound_role_prefix(
+            SITE,
+            &[2, 1, 5],
+            CAP,
+            CausalLmRoleBinding {
+                positions: [0, 2],
+                axes: vec![0, 1, 2, 3],
+            },
+        )
+        .unwrap();
+    let old = [2, 2, 5, 0, 4, 6, 1, 6];
+    let shift = [2, 0, 2, 5, 4, 6, 1, 6];
+    let duplicates = [2, 2, 5, 2, 4, 6, 1, 6];
+    let v = p.bind_suffix(&old, route()).unwrap();
+    let a = residual(&v)
+        .with_suffix_readout(Position, Scope)
+        .unwrap()
+        .with_suffix_modulation(Cue)
+        .unwrap();
+    let auto = a
+        .with_observed_suffix_key_value_readout([0, 2], Aligned, Keep)
+        .unwrap();
+    let raw = auto.to_json().unwrap();
+    assert!(raw.contains("artifact.v19") && !raw.contains("key_offsets"));
+    assert_eq!(rehydrate(&raw).unwrap().artifact_id(), auto.artifact_id());
+    for bad in [
+        raw.replace("artifact.v19", "artifact.v18"),
+        raw.replace("unique_bound_header", "guess"),
+        raw.replace("\"key_source\":", "\"key_offsets\":[1,2],\"key_source\":"),
+    ] {
+        assert!(rehydrate(&bad).is_err());
+    }
+    let act = weighted(&auto, [0., 1., 0., -1.]).unwrap();
+    let off = act.without_suffix_key_value_readout().unwrap();
+    for (ids, keys) in [(&old, [1, 2]), (&shift, [2, 3])] {
+        let v = p.bind_suffix(ids, route()).unwrap();
+        let split = p
+            .bind_suffix(&ids[..2], route())
+            .unwrap()
+            .with_suffix(&ids[2..])
+            .unwrap();
+        assert_eq!(
+            v.observed_suffix_bound_keys().unwrap().located(),
+            Some((keys, [2, 5]))
+        );
+        assert_eq!(
+            split.observed_suffix_bound_keys().unwrap(),
+            v.observed_suffix_bound_keys().unwrap()
+        );
+        let manual = a
+            .with_suffix_key_value_readout(keys, [0, 2], Aligned)
+            .unwrap();
+        assert!(manual.to_json().unwrap().contains("artifact.v18"));
+        let fixed = weighted(&manual, [0., 1., 0., -1.]).unwrap();
+        assert_eq!(act.role_logits(&v).unwrap(), fixed.role_logits(&v).unwrap());
+        assert_eq!(
+            act.role_logits(&v).unwrap(),
+            act.role_logits(&split).unwrap()
+        );
+        assert_ne!(act.role_logits(&v).unwrap(), off.role_logits(&v).unwrap());
+        let pair = p
+            .prepare_observed_suffix_key_swap_pair(ids, route(), [0, 2], [4, 1])
+            .unwrap();
+        let control = p
+            .prepare_suffix_key_swap_pair(ids, route(), keys, [0, 2], [4, 1])
+            .unwrap();
+        assert_eq!(pair.preparation_ids(), control.preparation_ids());
+        let u = auto.propose_suffix_pair_ce_step(&[&pair], 0.25).unwrap();
+        let f = manual
+            .propose_suffix_pair_ce_step(&[&control], 0.25)
+            .unwrap();
+        assert_eq!(u.report.logp_gradient, f.report.logp_gradient);
+        assert_eq!(u.report.trial_weights, f.report.trial_weights);
+        assert_eq!(u.report.trial_nll, f.report.trial_nll);
+        assert!(auto
+            .propose_suffix_pair_margin_step(
+                &[&pair],
+                0.125,
+                1.,
+                CausalLmSuffixPairReduction::Worst,
+                None
+            )
+            .is_ok());
+    }
+    let amb = p.bind_suffix(&duplicates, route()).unwrap();
+    assert!(amb
+        .observed_suffix_bound_keys()
+        .unwrap()
+        .located()
+        .is_none());
+    assert_eq!(
+        act.role_logits(&amb).unwrap(),
+        off.role_logits(&amb).unwrap()
+    );
+    assert!(p
+        .prepare_observed_suffix_key_swap_pair(&duplicates, route(), [0, 2], [4, 1])
+        .is_err());
+    let bad = p
+        .prepare_suffix_key_swap_pair(&duplicates, route(), [1, 2], [0, 2], [4, 1])
+        .unwrap();
+    assert!(auto
+        .propose_suffix_pair_margin_step(
+            &[&bad],
+            0.125,
+            1.,
+            CausalLmSuffixPairReduction::Worst,
+            None
+        )
+        .is_err());
+}
+
+#[test]
+fn cached_key_pairs_are_exact_plain_ce_even_before_addressing() {
+    let m = model();
+    let p = prefix(&m);
+    let left = [2, 2, 5, 4, 6, 1, 6];
+    let right = [2, 5, 2, 4, 6, 1, 6];
+    let views = [left, right].map(|z| p.bind_suffix(&z, route()).unwrap());
+    let build = |labels| {
+        p.prepare_suffix_key_swap_pair(&left, route(), [1, 2], [0, 2], labels)
+            .unwrap()
+    };
+    let pair = build([4, 1]);
+    let relabeled = build([1, 4]);
+    let origin = residual(&views[0])
+        .with_suffix_readout(Position, Scope)
+        .unwrap();
+    let addressed = origin
+        .with_suffix_modulation(Cue)
+        .unwrap()
+        .with_suffix_key_value_readout([1, 2], [0, 2], Aligned)
+        .unwrap();
+    let cases = [case(&views[0], 4), case(&views[1], 1)];
+    for art in [&origin, &addressed] {
+        assert_eq!(
+            pair.role_logits(art).unwrap(),
+            views.each_ref().map(|v| art.role_logits(v).unwrap())
+        );
+        assert_eq!(
+            pair.role_logits(art).unwrap(),
+            relabeled.role_logits(art).unwrap()
+        );
+        let cached = art.propose_suffix_pair_ce_step(&[&pair], 0.125).unwrap();
+        let direct = art
+            .propose_suffix_readout_step(&cases.each_ref(), 0.125)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&cached.report).unwrap(),
+            serde_json::to_vec(&direct.report).unwrap()
+        );
+        assert_eq!(
+            cached.artifact.map(|x| x.to_json().unwrap()),
+            direct.artifact.map(|x| x.to_json().unwrap())
+        );
+        assert!(art
+            .propose_suffix_pair_ce_step(&[&pair, &relabeled], 0.125)
+            .is_err());
+        assert!(art.propose_suffix_pair_ce_step(&[], 0.125).is_err());
+    }
+}
+
+#[test]
 fn paired_loss_matches_direct_rows_and_all_gradients_in_both_pairings() {
     let m = model();
     let p = prefix(&m);

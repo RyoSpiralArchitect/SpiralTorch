@@ -181,7 +181,11 @@ fn admissible(
 }
 
 impl NativeCausalLmBoundRoleArtifact {
-    fn frontier_trial(&self, slot: StoredSuffixReadout, step: &[f32]) -> CausalLmResult<Self> {
+    pub(super) fn frontier_trial(
+        &self,
+        slot: StoredSuffixReadout,
+        step: &[f32],
+    ) -> CausalLmResult<Self> {
         let mut p = self.payload.clone();
         p.suffix_readout = Some(StoredSuffixReadout {
             tap_bits: std::array::from_fn(|i| step[i].to_bits()),

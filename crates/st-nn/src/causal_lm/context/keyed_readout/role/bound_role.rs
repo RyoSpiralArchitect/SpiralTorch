@@ -96,7 +96,7 @@ impl CausalLmRoleBinding {
 }
 
 pub(super) struct BoundRoleObservation {
-    token_ids: [usize; 2],
+    pub(super) token_ids: [usize; 2],
     pub(super) features: Vec<f32>,
 }
 
@@ -181,9 +181,35 @@ impl NativeCausalLmBoundRoleReadout {
         self.header.get(offsets)
     }
 
+    /// Locate unique occurrences of the two bound prefix IDs after the cue.
+    /// No labels, declaration offsets, vocabulary scan or additional decode.
+    pub fn observed_suffix_bound_keys(&self) -> CausalLmResult<CausalLmSuffixBoundKeys> {
+        let cue = self.inner.role_route()?.selector.position;
+        Ok(CausalLmSuffixBoundKeys::resolve(
+            self.header.observed(),
+            self.token_count() - cue - 1,
+            self.bound_token_ids(),
+        ))
+    }
+
     pub(super) fn post_cue_tail_repeated(&self, cue_position: usize) -> Option<bool> {
         (self.token_count().saturating_sub(cue_position) >= 3)
             .then(|| self.history.terminal_repeat())
+    }
+
+    pub(super) fn post_cue_recent(&self, cue: usize) -> Option<&[usize]> {
+        self.history
+            .recent(self.token_count().checked_sub(cue.checked_add(1)?)?)
+    }
+
+    pub(super) fn bound_keys_before(&self, before: usize) -> Option<[usize; 2]> {
+        CausalLmSuffixBoundKeys::resolve_before(
+            self.header.observed(),
+            before,
+            self.bound_token_ids(),
+        )
+        .located()
+        .map(|(_, ids)| ids)
     }
 
     pub(super) fn post_cue_window(&self, cue_position: usize) -> Option<[usize; 4]> {

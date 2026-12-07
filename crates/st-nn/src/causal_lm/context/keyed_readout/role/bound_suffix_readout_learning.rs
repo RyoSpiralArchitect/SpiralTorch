@@ -65,7 +65,10 @@ mod position_pair;
 use competition::CompetitionTotals;
 pub use competition::{CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore};
 pub use credit::{CausalLmSuffixPositionCredit, CausalLmSuffixViewCredit};
+#[path = "bound_suffix_span_learning.rs"]
+mod span_learning;
 pub use position_pair::NativeCausalLmSuffixPositionPair;
+pub use span_learning::{CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate};
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmSuffixModulationReport {
@@ -126,6 +129,7 @@ impl NativeCausalLmBoundRoleArtifact {
             tap_bits: [0; 4],
             modulation: None,
             occurrence_origin: None,
+            value_spans: None,
         });
         p.schema = p.schema().to_owned();
         Self::admit(p)
@@ -202,6 +206,82 @@ impl NativeCausalLmBoundRoleArtifact {
             .as_mut()
             .ok_or("missing suffix readout")?
             .enable_key_value(key_offsets, value_slots, assignment, init)?;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+    /// Use unique observed occurrences of the two bound prefix IDs, in header order.
+    /// Missing or ambiguous declarations contribute no addressed displacement.
+    pub fn with_observed_suffix_key_value_readout(
+        &self,
+        value_slots: [usize; 2],
+        assignment: CausalLmSuffixKeyValueAssignment,
+        init: CausalLmSuffixKeyValueInit,
+    ) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.suffix_readout
+            .as_mut()
+            .ok_or("missing suffix readout")?
+            .enable_observed_keys(value_slots, assignment, init)?;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+    /// Switch a trained positional address to observed bound keys without rebasing
+    /// its differential gain. Idempotent on v19; rejects an unaddressed readout.
+    pub fn with_observed_suffix_key_source(&self) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.suffix_readout
+            .as_mut()
+            .ok_or("missing suffix readout")?
+            .observe_existing_keys()?;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+    /// Transfer the learned taps to two delimited source values. Only the
+    /// generated prefix advances the cursor; the full output vocabulary stays open.
+    pub fn with_suffix_value_spans(
+        &self,
+        start: usize,
+        delimiter: usize,
+        max_tokens: usize,
+        follow: bool,
+    ) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        let prefix_keys = p
+            .suffix_readout
+            .and_then(|s| s.value_spans)
+            .is_some_and(|s| s.prefix_keys);
+        p.suffix_readout
+            .as_mut()
+            .ok_or("missing suffix readout")?
+            .value_spans = Some(super::super::suffix_readout::ValueSpans {
+            start,
+            delimiter,
+            max_tokens,
+            follow,
+            prefix_keys,
+        });
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+    pub fn without_suffix_value_spans(&self) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.suffix_readout
+            .as_mut()
+            .and_then(|s| s.value_spans.take())
+            .ok_or("missing suffix value spans")?;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+
+    /// Retain registered cue positions, binding, runtime and learned weights.
+    /// Opt in to cue anchors obtained strictly from the two actual prefix keys.
+    pub fn with_span_prefix_keys(&self, enabled: bool) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.suffix_readout
+            .as_mut()
+            .and_then(|s| s.value_spans.as_mut())
+            .ok_or("prefix-key routing requires a span readout")?
+            .prefix_keys = enabled;
         p.schema = p.schema().to_owned();
         Self::admit(p)
     }
@@ -365,6 +445,9 @@ impl NativeCausalLmBoundRoleArtifact {
             .suffix_readout
             .ok_or("missing suffix readout")?;
         self.admit_suffix_work(cases.len())?;
+        if slot.value_spans.is_some() {
+            return Err("single-target suffix fitting cannot optimize span trajectories; fit legacy taps before transfer".into());
+        }
         let slots = address_fit.map(|_| slot.address_witnesses()).transpose()?;
         let mut seen = HashSet::new();
         for c in cases {
@@ -391,10 +474,11 @@ impl NativeCausalLmBoundRoleArtifact {
             .map(mass_guard::MassRows::new);
         let mut active_cases = 0;
         for c in cases {
-            let view = credit::pullback(
+            let view = credit::pullback_at(
                 self,
                 c,
                 slot,
+                1,
                 pressures.as_mut(),
                 paired.as_mut(),
                 mass.as_mut(),

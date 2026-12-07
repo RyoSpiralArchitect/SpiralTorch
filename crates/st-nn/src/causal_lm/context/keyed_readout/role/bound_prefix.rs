@@ -88,6 +88,23 @@ impl NativeCausalLmBoundRolePrefix {
         block_cache_values(&self.branch.blocks) + self.features().len()
     }
 
+    /// Locate the actual swap first; labels only supervise the resulting pair.
+    pub fn prepare_observed_suffix_key_swap_pair(
+        &self,
+        ids: &[usize],
+        route: CausalLmTokenCueRoute,
+        slots: [usize; 2],
+        targets: [usize; 2],
+    ) -> CausalLmResult<NativeCausalLmSuffixKeySwapPair> {
+        self.suffix_input_count(ids.len(), route)?;
+        let post = &ids[route.position - self.token_count() + 1..];
+        let (keys, _) =
+            CausalLmSuffixBoundKeys::resolve(post, post.len(), self.observation.token_ids)
+                .located()
+                .ok_or("observed key swap requires one declaration of each bound prefix ID")?;
+        self.prepare_suffix_key_swap_pair(ids, route, keys, slots, targets)
+    }
+
     pub fn suffix_input_count(
         &self,
         added: usize,
@@ -111,6 +128,39 @@ impl NativeCausalLmBoundRolePrefix {
         route: CausalLmTokenCueRoute,
     ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
         self.read_suffix(ids, route, None)
+    }
+
+    /// Admit before a binding copies external IDs. Only the two actual bound
+    /// prefix IDs, in their observed order, may become cue anchors.
+    pub fn prefix_key_route(
+        &self,
+        added: usize,
+        position: usize,
+    ) -> CausalLmResult<CausalLmTokenCueRoute> {
+        let [positive_id, negative_id] = self.observation.token_ids;
+        let route = CausalLmTokenCueRoute {
+            position,
+            positive_id,
+            negative_id,
+        };
+        self.suffix_input_count(added, route)?;
+        Ok(route)
+    }
+
+    pub fn bind_suffix_from_prefix_keys(
+        &self,
+        ids: &[usize],
+        position: usize,
+    ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
+        let route = self.prefix_key_route(ids.len(), position)?;
+        if !self
+            .observation
+            .token_ids
+            .contains(&ids[position - self.token_count()])
+        {
+            return Err("cue must be one of the two observed prefix keys".into());
+        }
+        self.bind_suffix(ids, route)
     }
 
     /// Override only the learned absolute position of each actual suffix token.

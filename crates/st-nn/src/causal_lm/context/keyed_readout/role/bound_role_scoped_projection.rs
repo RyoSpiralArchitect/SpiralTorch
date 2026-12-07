@@ -69,7 +69,7 @@ impl BoundRoleMix {
     pub(super) fn at_decision(&self, completed: usize) -> DecisionMix<'_> {
         DecisionMix {
             source_plane: self.source_plane.filter(|_| completed == 0),
-            suffix_readout: self.suffix_readout.filter(|_| completed == 0),
+            suffix_readout: self.suffix_readout.filter(|s| s.applies_at(completed)),
             landmarks: self.landmarks.as_deref(),
             rotation: self.rotation.as_ref(),
             completed,
@@ -129,7 +129,7 @@ impl DecisionMix<'_> {
                 .flatten();
             let taps = self
                 .suffix_readout
-                .map(|x| x.displacement(view))
+                .map(|x| x.displacement_at(view, self.completed))
                 .transpose()?
                 .flatten();
             for shift in plane.into_iter().chain(taps) {
