@@ -974,6 +974,26 @@ class _DecisionRivalRank(TypedDict):
     strongest_rival_logit: float
     target_minus_best_rival: float
 
+class _BoundDecisionGradient(TypedDict):
+    decision: int
+    target_id: int
+    role_scale: float
+    full: list[float]
+    mixed: list[float]
+
+class _BoundGradientRelease(TypedDict, total=False):
+    role_release: dict[str, float | int]
+
+class _BoundGradientComponents(_BoundGradientRelease):
+    schema: Literal["spiraltorch.bound_role_decision_gradients.v1"]
+    preparation_id: str
+    artifact_id: str
+    competition: dict[str, float | int]
+    role_parameters: int
+    decisions: list[_BoundDecisionGradient]
+    mean_full: list[float]
+    mean_mixed: list[float]
+
 class _BoundDecisionRivalTransition(TypedDict):
     schema: Literal["spiraltorch.bound_role_decision_rival_transition.v1"]
     preparation_id: str
@@ -991,7 +1011,15 @@ class _BoundDecisionRivalTransition(TypedDict):
     takeover_cost: float
     realized_gain: float
 
+class _BoundGradientTrials(TypedDict):
+    baseline: NativeCausalLmBoundRoleArtifact
+    norm_only: NativeCausalLmBoundRoleArtifact
+    direction_only: NativeCausalLmBoundRoleArtifact
+    both: NativeCausalLmBoundRoleArtifact
+
 class NativeCausalLmPreparedBoundRoleContinuation:
+    def decision_gradient_trials(self, artifact: NativeCausalLmBoundRoleArtifact, decision: int, competition_json: str | bytes, *, max_distance: float, role_release_json: str | bytes | None = None) -> _BoundGradientTrials | None: ...
+    def decision_gradient_components(self, artifact: NativeCausalLmBoundRoleArtifact, competition_json: str | bytes, *, role_release_json: str | bytes | None = None) -> _BoundGradientComponents: ...
     def compare_decision_rivals(self, origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact, decision: int, *, role_release_json: str | bytes | None = None) -> _BoundDecisionRivalTransition: ...
     def score_source_plane(self, artifact: NativeCausalLmBoundRoleArtifact, forms: Sequence[int], *, objective: Literal["full", "membership", "conditional"] = "full", role_release_json: str | bytes | None = None) -> dict[str, Any]: ...
     def propose_source_plane_step(self, artifact: NativeCausalLmBoundRoleArtifact, forms: Sequence[int], *, objective: Literal["full", "membership", "conditional"] = "full", max_distance: float, role_release_json: str | bytes | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...

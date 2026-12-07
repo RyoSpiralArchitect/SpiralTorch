@@ -63,6 +63,40 @@ class BoundRoleTest(unittest.TestCase):
         values = [0., -0., 1.25, -2.5]
         self.assertEqual(st.Tensor(values, shape=(2, 2)).to_f32le_bytes(), pack("<4f", *values))
 
+    def test_finite_gradient_trials_are_independent_owned_artifacts(self):
+        v = self.readout([2, 1, 7, 0, 4])
+        a = st.NativeCausalLmBoundRoleArtifact.from_readouts([v], SHARED, [0.25] * 9, 1., site="residual")
+        before = a.to_json()
+        x = v.prepare_continuation('{"targets":[{"token_id":7},{"token_id":1}]}')
+        r = '{"rivals":1,"mix":0.5}'
+        t = x.decision_gradient_trials(a, 1, r, max_distance=1/64)
+        self.assertEqual(set(t), {"baseline","norm_only","direction_only","both"})
+        self.assertTrue(all(0.015 < a.role_distance_to(v) <= 1/64 for v in t.values()))
+        self.assertIsNone(x.decision_gradient_trials(a, 2, r, max_distance=1/64,
+                          role_release_json='{"hold_steps":1,"fade_steps":1,"final_scale":0}'))
+        with self.assertRaises((TypeError, ValueError)):
+            x.decision_gradient_trials(a, True, r, max_distance=1/64)
+        with self.assertRaises((TypeError, ValueError)):
+            x.decision_gradient_trials(a, 1, r, max_distance=True)
+        self.assertEqual(a.to_json(), before)
+
+    def test_raw_decision_components_keep_release_and_artifact_identity(self):
+        v = self.readout([2, 1, 7, 0, 4])
+        a = st.NativeCausalLmBoundRoleArtifact.from_readouts([v], SHARED, [0.25] * 9, 1., site="residual")
+        x = v.prepare_continuation('{"targets":[{"token_id":7},{"token_id":1}]}')
+        before = a.to_json()
+        r = x.decision_gradient_components(a, b'{"rivals":1,"mix":0}', role_release_json='{"hold_steps":1,"fade_steps":1,"final_scale":0}')
+        self.assertEqual((r["preparation_id"], r["artifact_id"], r["role_parameters"]), (x.preparation_id, a.artifact_id, 9))
+        self.assertEqual(r["mean_full"], r["mean_mixed"])
+        self.assertEqual([s["target_id"] for s in r["decisions"]], [7, 1])
+        self.assertEqual(r["decisions"][1]["full"], [0.] * 9)
+        self.assertTrue(any(r["mean_full"]))
+        self.assertEqual(r["mean_full"], [v/2 for v in r["decisions"][0]["full"]])
+        for bad in ('{}', ' ' * 5000, '{"rivals":0,"mix":0.5}'):
+            with self.assertRaises(ValueError):
+                x.decision_gradient_components(a, bad)
+        self.assertEqual(a.to_json(), before)
+
     def test_rival_transition_against_two_full_rows(self):
         v = self.readout([2, 1, 7, 0, 4])
         make = st.NativeCausalLmBoundRoleArtifact.from_readouts

@@ -6,7 +6,6 @@ mod margin;
 mod site;
 pub use contrast::CausalLmNormalizedRoleContrast;
 pub use margin::CausalLmRoleMarginProposal;
-pub use site::CausalLmDecisionRivalTransition;
 pub use site::{
     admit_paired_role_bank, prepare_paired_bound_role_origin,
     prepare_paired_bound_role_origin_with_route_policy, propose_paired_bound_role_backtracked_step,
@@ -47,6 +46,10 @@ pub use site::{
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
     NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
     MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+};
+pub use site::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
 };
 
 #[derive(Debug, Serialize)]

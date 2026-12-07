@@ -60,9 +60,12 @@ mod content_precision;
 mod continuation;
 #[path = "bound_role_endpoint.rs"]
 mod endpoint;
+#[path = "bound_role_gradient_trials.rs"]
+mod gradient_trials;
 pub use content_precision::{
     CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
 };
+pub use gradient_trials::CausalLmBoundRoleGradientTrials;
 #[path = "bound_role_continuation_nll.rs"]
 mod continuation_nll;
 pub use continuation_nll::{
@@ -74,7 +77,8 @@ mod release_bank;
 pub use continuation::{
     CausalLmBoundRoleContinuationFoil, CausalLmBoundRoleContinuationPlan,
     CausalLmBoundRoleContinuationReport, CausalLmBoundRoleContinuationStep,
-    CausalLmBoundRoleContinuationTarget, NativeCausalLmPreparedBoundRoleContinuation,
+    CausalLmBoundRoleContinuationTarget, CausalLmBoundRoleDecisionGradient,
+    CausalLmBoundRoleGradientComponents, NativeCausalLmPreparedBoundRoleContinuation,
 };
 #[path = "bound_role_release_calibration.rs"]
 mod release_calibration;

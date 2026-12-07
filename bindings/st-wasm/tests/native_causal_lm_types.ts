@@ -5,6 +5,15 @@ import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';
+export function finiteTrialIds(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string[] {
+    const trials = c.decisionGradientTrials(a, 1, '{"rivals":1,"mix":0.5}', 1/64);
+    if (!trials) return [];
+    try { return Object.values(trials).map(x => x.artifactId); }
+    finally { for (const t of Object.values(trials)) t.free(); }
+}
+export function gradientComponents(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string {
+    return c.decisionGradientComponentsJson(a, '{"rivals":1,"mix":0.5}');
+}
 import type {NativeCausalLmBoundRoleNllCases} from 'spiraltorch-wasm';
 
 export function rivalTransition(sample: NativeCausalLmPreparedBoundRoleContinuation, origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact): string {

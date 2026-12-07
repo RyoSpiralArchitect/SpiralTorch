@@ -135,6 +135,229 @@ fn decision_rival_loss_and_gradient_are_means_of_the_correct_single_decisions() 
 }
 
 #[test]
+fn decision_components_recover_production_means_and_single_token_pullbacks() {
+    let (v, role) = fixture();
+    let two = sample(&v, &[7, 4]);
+    let singles = [
+        sample(&v, &[7]),
+        sample(&v.with_suffix(&[7]).unwrap(), &[4]),
+    ];
+    let r = RivalCrossEntropy {
+        rivals: 1,
+        mix: 0.5,
+    };
+    let obj = Some(CausalLmBoundRoleObjective::Rival(r));
+    let report = two.decision_gradient_components(&role, r, None).unwrap();
+    assert_eq!(
+        report.mean_full,
+        two.score_pass(&role, None, true, None)
+            .unwrap()
+            .mean_logp_gradient
+            .unwrap()
+    );
+    assert_eq!(
+        report.mean_mixed,
+        two.score_pass(&role, None, true, obj)
+            .unwrap()
+            .mean_logp_gradient
+            .unwrap()
+    );
+    for (s, one) in report.decisions.iter().zip(singles) {
+        assert_eq!(
+            s.full,
+            one.score_pass(&role, None, true, None)
+                .unwrap()
+                .mean_logp_gradient
+                .unwrap()
+        );
+        assert_eq!(
+            s.mixed,
+            one.score_pass(&role, None, true, obj)
+                .unwrap()
+                .mean_logp_gradient
+                .unwrap()
+        );
+    }
+    let rel = Some(CausalLmBoundRoleRelease {
+        hold_steps: 0,
+        fade_steps: 2,
+        final_scale: 0.,
+    });
+    let zero_mix = RivalCrossEntropy { rivals: 1, mix: 0. };
+    let faded = two
+        .decision_gradient_components(&role, zero_mix, rel)
+        .unwrap();
+    assert_eq!(faded.mean_full, faded.mean_mixed);
+    assert_eq!(faded.decisions[0].role_scale, 0.5);
+    assert!(faded.decisions[0].full.iter().any(|g| *g != 0.));
+    assert_eq!(faded.decisions[1].full, vec![0.; 8]);
+    for s in &faded.decisions {
+        assert_eq!(s.full, s.mixed);
+    }
+    for (g, f) in faded.mean_full.iter().zip(&faded.decisions[0].full) {
+        assert_eq!(*g, f * 0.5);
+    }
+    assert!(two
+        .decision_gradient_components(
+            &role,
+            RivalCrossEntropy {
+                rivals: 0,
+                mix: 0.5
+            },
+            None
+        )
+        .is_err());
+}
+
+#[test]
+fn decision_components_predict_independent_finite_differences_with_release() {
+    let (v, role) = fixture();
+    let two = sample(&v, &[7, 4]);
+    let r = RivalCrossEntropy {
+        rivals: 1,
+        mix: 0.5,
+    };
+    let rel = Some(CausalLmBoundRoleRelease {
+        hold_steps: 0,
+        fade_steps: 2,
+        final_scale: 0.5,
+    });
+    let report = two.decision_gradient_components(&role, r, rel).unwrap();
+    for (i, s) in report.decisions.iter().enumerate() {
+        for (mixed, g) in [(false, &s.full), (true, &s.mixed)] {
+            let k = (0..g.len())
+                .max_by(|&a, &b| g[a].abs().total_cmp(&g[b].abs()))
+                .unwrap();
+            let h = 1. / 1024.;
+            let objective = |step| {
+                let mut params = role.role_parameters().to_vec();
+                params[k] += step;
+                let candidate = NativeCausalLmBoundRoleArtifact::from_readouts(
+                    &[&v],
+                    &[0.125; 4],
+                    &params,
+                    1.,
+                    CausalLmRoleSite::Residual,
+                )
+                .unwrap();
+                let score = two
+                    .score_with_competition(&candidate, rel, Some(r))
+                    .unwrap();
+                let row = &score.steps[i];
+                if mixed {
+                    -(row.nll + row.competition.as_ref().unwrap().rival_nll) * 0.5
+                } else {
+                    -row.nll
+                }
+            };
+            let observed = (objective(h) - objective(-h)) / (2. * f64::from(h));
+            assert!(
+                (g[k] - observed).abs() < 4e-4 * (1. + g[k].abs()),
+                "{i} {mixed} {} {observed}",
+                g[k]
+            );
+        }
+    }
+}
+
+#[test]
+fn finite_gradient_controls_recover_the_training_trials_for_either_decision() {
+    let (v, a) = fixture();
+    let s = sample(&v, &[7, 4]);
+    let r = RivalCrossEntropy {
+        rivals: 1,
+        mix: 0.5,
+    };
+    let plan =
+        CausalLmBoundRoleNllPlan::from_json(br#"{"cases":[{}],"max_distance":0.015625}"#).unwrap();
+    let trial_id = |recipe| {
+        let step = a
+            .propose_continuation_nll_with_objective(&[&s], &plan, Some(recipe))
+            .unwrap();
+        step.report.checks[0]
+            .trial
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .clone()
+    };
+    for k in [1, 2] {
+        let trials = s
+            .decision_gradient_trials(&a, k, r, None, plan.max_distance)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            trials.baseline.artifact_id(),
+            trial_id(selected(3 - k, 0.5))
+        );
+        assert_eq!(
+            trials.both.artifact_id(),
+            trial_id(CausalLmBoundRoleObjective::Rival(r))
+        );
+        let g = s.decision_gradient_components(&a, r, None).unwrap();
+        let cur = &g.decisions[k - 1];
+        let other = &g.decisions[2 - k].mixed;
+        let len = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let u = len(&cur.mixed) / len(&cur.full);
+        for (t, src, factor) in [
+            (&trials.norm_only, &cur.full, u),
+            (&trials.direction_only, &cur.mixed, 1. / u),
+        ] {
+            let expected: Vec<_> = src.iter().zip(other).map(|(x, y)| factor * x + y).collect();
+            let actual: Vec<_> = a
+                .role_parameters()
+                .iter()
+                .zip(t.role_parameters())
+                .map(|(o, n)| f64::from(*n) - f64::from(*o))
+                .collect();
+            assert!(a.role_distance_to(t).unwrap() <= plan.max_distance);
+            assert!(len(&actual) > 0.99 * plan.max_distance);
+            for (x, y) in actual.iter().zip(&expected) {
+                assert!((x / len(&actual) - y / len(&expected)).abs() < 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
+fn gradient_trials_distinguish_no_direction_zero_radius_and_invalid_requests() {
+    let (v, a) = fixture();
+    let s = sample(&v, &[7, 4]);
+    let r = RivalCrossEntropy { rivals: 1, mix: 0. };
+    let all = s
+        .decision_gradient_trials(&a, 1, r, None, 0.01)
+        .unwrap()
+        .unwrap();
+    let id = all.baseline.artifact_id().to_string();
+    assert!(all.into_named().iter().all(|(_, t)| t.artifact_id() == id));
+    let zero = s
+        .decision_gradient_trials(&a, 2, r, None, 0.)
+        .unwrap()
+        .unwrap();
+    assert!(zero
+        .into_named()
+        .iter()
+        .all(|(_, t)| t.artifact_id() == a.artifact_id()));
+    let fade = Some(CausalLmBoundRoleRelease {
+        hold_steps: 1,
+        fade_steps: 1,
+        final_scale: 0.,
+    });
+    assert!(s
+        .decision_gradient_trials(&a, 2, r, fade, 0.01)
+        .unwrap()
+        .is_none());
+    assert!(s.decision_gradient_trials(&a, 3, r, None, 0.01).is_err());
+    assert!(s.decision_gradient_trials(&a, 0, r, None, 0.01).is_err());
+    assert!(s
+        .decision_gradient_trials(&a, 1, r, None, f64::NAN)
+        .is_err());
+    assert!(sample(&v, &[7])
+        .decision_gradient_trials(&a, 1, r, None, 0.01)
+        .is_err());
+}
+
+#[test]
 fn decision_rival_rejects_missing_positions_and_invalid_banks_before_projection() {
     let parse = |s: &str| CausalLmBoundRoleObjective::from_json(s.as_bytes());
     for bad in [

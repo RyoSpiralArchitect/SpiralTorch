@@ -100,16 +100,15 @@ fn objective(
             .map_err(error);
     }
     rival
-        .map(|value| {
-            let bytes = session_input::payload_with_limit(
-                value,
-                CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES,
-            )?;
-            CausalLmBoundRoleNllPlan::competition_from_json(bytes.as_bytes())
-                .map(CausalLmBoundRoleObjective::Rival)
-                .map_err(error)
-        })
+        .map(competition)
         .transpose()
+        .map(|r| r.map(CausalLmBoundRoleObjective::Rival))
+}
+
+fn competition(value: &Bound<'_, PyAny>) -> PyResult<st_nn::causal_lm::RivalCrossEntropy> {
+    let bytes =
+        session_input::payload_with_limit(value, CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES)?;
+    CausalLmBoundRoleNllPlan::competition_from_json(bytes.as_bytes()).map_err(error)
 }
 
 #[pyclass(
@@ -381,6 +380,54 @@ impl PyPreparedBoundRoleContinuation {
             .detach(|| self.0.score_with_objective(artifact, release, recipe))
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    /// Raw per-decision ascent gradients at the supplied role, without an optimizer step.
+    #[pyo3(signature=(artifact, competition_json, *, role_release_json=None))]
+    fn decision_gradient_components(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        competition_json: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let r = competition(competition_json)?;
+        let release = continuation_release(role_release_json)?;
+        let a = &artifact.0;
+        let report = py
+            .detach(|| self.0.decision_gradient_components(a, r, release))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    /// Independent finite trials, not optimizer-admitted updates.
+    #[pyo3(signature=(artifact, decision, competition_json, *, max_distance, role_release_json=None))]
+    fn decision_gradient_trials<'py>(
+        &self,
+        py: Python<'py>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        decision: &Bound<'_, PyAny>,
+        competition_json: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let i = dimension(decision)?;
+        let r = competition(competition_json)?;
+        let release = continuation_release(role_release_json)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let a = &artifact.0;
+        let Some(trials) = py
+            .detach(|| self.0.decision_gradient_trials(a, i, r, release, d))
+            .map_err(error)?
+        else {
+            return Ok(None);
+        };
+        let out = PyDict::new(py);
+        for (name, trial) in trials.into_named() {
+            out.set_item(name, Py::new(py, PyBoundRoleArtifact(trial))?)?;
+        }
+        Ok(Some(out))
     }
 
     #[pyo3(signature=(origin, trial, decision, *, role_release_json=None))]

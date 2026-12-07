@@ -72,7 +72,6 @@ pub use common_geometry::{
     MAX_COMMON_GEOMETRY_GROUPS,
 };
 pub use competition_pair::{CausalLmGeometryCompetitionPair, CausalLmGeometryCompetitionStep};
-pub use context::CausalLmDecisionRivalTransition;
 pub use context::{
     admit_paired_role_bank, prepare_paired_bound_role_origin,
     prepare_paired_bound_role_origin_with_route_policy, propose_paired_bound_role_backtracked_step,
@@ -117,6 +116,10 @@ pub use context::{
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
     NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
     MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+};
+pub use context::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{

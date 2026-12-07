@@ -7,6 +7,11 @@ use crate::causal_lm::CausalLmBoundRoleObjective;
 #[path = "bound_continuation_lane.rs"]
 mod lane;
 use lane::ObjectiveLane;
+#[path = "bound_role_gradient_components.rs"]
+mod gradient_components;
+pub use gradient_components::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+};
 use st_tensor::classification::{
     BoundPairComponent, BoundPairLogpRow, BoundPairScore, LogpRowSeed, RivalCrossEntropy,
     RivalRowScore,
@@ -331,6 +336,17 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         differentiate: bool,
         recipes: [Option<CausalLmBoundRoleObjective>; N],
     ) -> CausalLmResult<[ContinuationPass; N]> {
+        self.visit_score_passes(artifact, release, differentiate, recipes, |_, _, _, _| {})
+    }
+
+    fn visit_score_passes<const N: usize>(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        release: Option<CausalLmBoundRoleRelease>,
+        differentiate: bool,
+        recipes: [Option<CausalLmBoundRoleObjective>; N],
+        mut visit: impl FnMut(usize, usize, usize, f64),
+    ) -> CausalLmResult<[ContinuationPass; N]> {
         for r in recipes.iter().flatten() {
             r.validate(artifact.payload.runtime.vocabulary)?;
             r.admit_target_count(self.target_count())?;
@@ -390,17 +406,20 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 bound_pair: None,
                 foil,
             };
-            for lane in &mut lanes {
+            for (lane_index, lane) in lanes.iter_mut().enumerate() {
                 let seed = lane.observe(&common, &raw, logits, pair.as_ref())?;
                 if let (Some(gradient), Some(seed)) = (&mut lane.direction, seed) {
                     let dx = logp_role_pullback(view.layout().0, &ctx, &seed, cue.gain, cue.site)?;
-                    for (row, &f) in gradient
+                    for (axis, (row, &f)) in gradient
                         .chunks_exact_mut(view.width())
                         .zip(scratch.features_for(view))
+                        .enumerate()
                     {
                         let scale = role_scale * f64::from(f);
-                        for (g, &v) in row.iter_mut().zip(&dx) {
-                            g.add(scale * v);
+                        for (k, (g, &v)) in row.iter_mut().zip(&dx).enumerate() {
+                            let contribution = scale * v;
+                            g.add(contribution);
+                            visit(lane_index, i, axis * view.width() + k, contribution);
                         }
                     }
                 }

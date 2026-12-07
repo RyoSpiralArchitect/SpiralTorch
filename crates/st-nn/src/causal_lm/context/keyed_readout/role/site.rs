@@ -58,7 +58,6 @@ pub use backtrack::{
     CausalLmPairedRoleBacktrackedStep, CausalLmRoleBacktrackOptions, CausalLmRoleRadiusTrial,
     MAX_ROLE_RADIUS_TRIALS,
 };
-pub use bound_artifact::CausalLmDecisionRivalTransition;
 pub use bound_artifact::NativeCausalLmBoundRoleArtifact;
 pub use bound_artifact::{
     CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
@@ -75,6 +74,10 @@ pub use bound_artifact::{
     CausalLmBoundRoleReleasePlan, CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
     NativeCausalLmPreparedBoundRoleReleaseBank,
+};
+pub use bound_artifact::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
 };
 pub use bound_artifact::{
     CausalLmCenteredPairReport, CausalLmCenteredPairScore, CausalLmCenteredPairUpdate,

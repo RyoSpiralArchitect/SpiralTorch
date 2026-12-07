@@ -63,17 +63,19 @@ fn objective(
             .map_err(js_error);
     }
     rival
-        .map(|value| {
-            let text = bounded_json_string_from_js(
-                &value,
-                CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES as u64,
-                "bound role competition",
-            )?;
-            CausalLmBoundRoleNllPlan::competition_from_json(text.as_bytes())
-                .map(CausalLmBoundRoleObjective::Rival)
-                .map_err(js_error)
-        })
+        .as_ref()
+        .map(competition)
         .transpose()
+        .map(|r| r.map(CausalLmBoundRoleObjective::Rival))
+}
+
+fn competition(value: &JsString) -> Result<st_nn::causal_lm::RivalCrossEntropy, JsValue> {
+    let text = bounded_json_string_from_js(
+        value,
+        CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES as u64,
+        "bound role competition",
+    )?;
+    CausalLmBoundRoleNllPlan::competition_from_json(text.as_bytes()).map_err(js_error)
 }
 
 fn small_json<T: DeserializeOwned>(value: &JsString, label: &str) -> Result<T, JsValue> {
@@ -178,6 +180,61 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             .map_err(js_error)?;
         Ok(Float32Array::from(row.as_slice()))
     }
+    #[wasm_bindgen(js_name=decisionGradientComponentsJson)]
+    pub fn decision_gradient_components_json(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        competition_json: JsString,
+        role_release_json: Option<JsString>,
+    ) -> Result<String, JsValue> {
+        let report = self
+            .0
+            .decision_gradient_components(
+                &artifact.0,
+                competition(&competition_json)?,
+                continuation_release(role_release_json)?,
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=decisionGradientTrials, unchecked_return_type="Record<'baseline' | 'norm_only' | 'direction_only' | 'both', NativeCausalLmBoundRoleArtifact> | undefined")]
+    pub fn decision_gradient_trials(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        #[wasm_bindgen(unchecked_param_type = "number")] decision: &JsValue,
+        competition_json: JsString,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<JsValue, JsValue> {
+        let i = js_u32(decision, "decision")? as usize;
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("role distance must be a number"))?;
+        let Some(trials) = self
+            .0
+            .decision_gradient_trials(
+                &artifact.0,
+                i,
+                competition(&competition_json)?,
+                continuation_release(role_release_json)?,
+                d,
+            )
+            .map_err(js_error)?
+        else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let out = js_sys::Object::new();
+        for (name, trial) in trials.into_named() {
+            js_sys::Reflect::set(
+                &out,
+                &JsValue::from_str(name),
+                &JsValue::from(NativeCausalLmBoundRoleArtifact(trial)),
+            )?;
+        }
+        Ok(out.into())
+    }
+
     #[wasm_bindgen(js_name=compareDecisionRivalsJson)]
     pub fn compare_decision_rivals_json(
         &self,
