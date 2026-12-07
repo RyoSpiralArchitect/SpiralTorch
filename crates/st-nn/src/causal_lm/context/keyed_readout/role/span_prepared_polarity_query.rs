@@ -118,6 +118,7 @@ impl Layout {
             h.update(id.as_bytes());
         }
         Ok(NativeCausalLmSpanQueryGenerator {
+            command: None,
             selection,
             observation,
             inventory: Some(inventory),

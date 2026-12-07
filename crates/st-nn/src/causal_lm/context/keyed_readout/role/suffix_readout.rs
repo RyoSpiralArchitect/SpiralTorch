@@ -15,6 +15,15 @@ use key_value::KeyValueLayout;
 #[path = "observed_value_spans.rs"]
 mod value_spans;
 pub(super) use value_spans::ValueSpans;
+#[path = "span_stop_phase.rs"]
+mod stop_phase;
+pub(super) use stop_phase::StopPhase;
+#[path = "span_successor.rs"]
+mod successor;
+pub(super) use successor::{Successor, SuccessorBasis};
+#[path = "span_source_trust.rs"]
+mod source_trust;
+pub(super) use source_trust::SourceTrust;
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +79,12 @@ pub(super) struct StoredSuffixReadout {
     pub(super) occurrence_origin: Option<SuffixOccurrenceOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) value_spans: Option<ValueSpans>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stop_phase: Option<StopPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) successor: Option<Successor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) successor_trust: Option<SourceTrust>,
 }
 struct LexicalFrame {
     ids: [usize; 4],
@@ -98,6 +113,12 @@ impl StoredSuffixReadout {
                 .is_some_and(|p| p.follow && completed <= p.max_tokens)
     }
     pub(super) fn validate(self) -> CausalLmResult<()> {
+        if let Some(s) = self.successor {
+            s.validate(self)?;
+        }
+        if let Some(phase) = self.stop_phase {
+            phase.validate(self)?;
+        }
         if let Some(o) = self.occurrence_origin {
             if let Some(layout) = o.key_value {
                 layout.validate()?;
@@ -129,11 +150,11 @@ impl StoredSuffixReadout {
             Err("suffix weights must be finite and within [-64,64]".into())
         }
     }
-    fn lexical_axes(
+    fn lexical_column(
         self,
         view: &NativeCausalLmBoundRoleReadout,
         completed: usize,
-    ) -> CausalLmResult<Option<LexicalFrame>> {
+    ) -> CausalLmResult<Option<([usize; 4], Option<usize>)>> {
         let keyed = view.layout().0;
         let route = keyed.role_route()?;
         let cue = route.selector.position;
@@ -158,17 +179,33 @@ impl StoredSuffixReadout {
         if self.mode == CausalLmSuffixReadoutMode::IdRank {
             ids.sort_unstable();
         }
+        Ok(Some((ids, header_before)))
+    }
+
+    fn unit_axis(view: &NativeCausalLmBoundRoleReadout, id: usize) -> CausalLmResult<Vec<f64>> {
+        let keyed = view.layout().0;
+        let row = keyed.output_weight_row(id)?;
+        if row.len() != keyed.width() || row.iter().any(|x| !x.is_finite()) {
+            return Err("invalid suffix vocabulary row".into());
+        }
+        let len = norm(row.iter().copied().map(f64::from));
+        Ok(row
+            .iter()
+            .map(|&x| if len == 0. { 0. } else { f64::from(x) / len })
+            .collect())
+    }
+
+    fn lexical_axes(
+        self,
+        view: &NativeCausalLmBoundRoleReadout,
+        completed: usize,
+    ) -> CausalLmResult<Option<LexicalFrame>> {
+        let Some((ids, header_before)) = self.lexical_column(view, completed)? else {
+            return Ok(None);
+        };
         let mut axes = std::array::from_fn(|_| Vec::new());
         for (axis, id) in axes.iter_mut().zip(ids) {
-            let row = keyed.output_weight_row(id)?;
-            if row.len() != keyed.width() || row.iter().any(|x| !x.is_finite()) {
-                return Err("invalid suffix vocabulary row".into());
-            }
-            let len = norm(row.iter().copied().map(f64::from));
-            axis.extend(
-                row.iter()
-                    .map(|&x| if len == 0. { 0. } else { f64::from(x) / len }),
-            );
+            *axis = Self::unit_axis(view, id)?;
         }
         Ok(Some(LexicalFrame {
             ids,
@@ -362,7 +399,8 @@ impl StoredSuffixReadout {
             o.shared_bits != self.tap_bits
                 || o.signal_bits != self.modulation.map(|m| m.weight_bits)
         });
-        if base == [0.; 4] && modulation.is_none() && changed.is_none() {
+        let phase = self.stop_phase.filter(|p| p.weights() != [0.; 2]);
+        if base == [0.; 4] && modulation.is_none() && changed.is_none() && phase.is_none() {
             return Ok(None);
         }
         let Some(LexicalFrame {
@@ -406,6 +444,15 @@ impl StoredSuffixReadout {
                     for (x, k) in row.iter_mut().zip(q) {
                         *x += w * k;
                     }
+                }
+            }
+        }
+        if let Some(phase) = phase {
+            if let Some(p) = phase.at(self, view, completed, ids, header_before)? {
+                let [open, end] = phase.weights().map(f64::from);
+                let w = (1. - p) * open + p * end;
+                for (x, a) in row.iter_mut().zip(&axes[1]) {
+                    *x += w * a;
                 }
             }
         }

@@ -132,10 +132,7 @@ impl NativeCausalLmBoundRoleReadout {
                 return Err("bound role continuation has an invalid target or foil".into());
             }
         }
-        snapshot_bound(self, steps - 1)?
-            .checked_mul(steps)
-            .filter(|&n| n <= CausalLmBoundRoleReleasePlan::MAX_SNAPSHOT_VALUES)
-            .ok_or("bound role continuation exceeds retained prefix budget")?;
+        admit_continuation_snapshots(self, steps)?;
         let (readout, binding) = self.layout();
         let runtime = serde_json::to_vec(&Runtime::of(readout)?)?;
         let mut teacher = Sha256::new();
@@ -181,6 +178,16 @@ impl NativeCausalLmBoundRoleReadout {
     }
 }
 
+pub(super) fn admit_continuation_snapshots(
+    view: &NativeCausalLmBoundRoleReadout,
+    steps: usize,
+) -> CausalLmResult<()> {
+    use crate::causal_lm::CausalLmBoundRoleContinuationBudget as Budget;
+    let offset = Budget::last_offset(steps)?;
+    Budget::retained_upper(snapshot_bound(view, offset)?, steps)?;
+    Ok(())
+}
+
 pub(super) struct RawScore {
     pub(super) top: usize,
     pub(super) rank: usize,
@@ -218,6 +225,15 @@ pub(super) fn raw_score(logits: &[f32], target: usize) -> RawScore {
 }
 
 impl RawScore {
+    /// One log-p derivative without allocating a dense vocabulary seed. Keep a
+    /// small winning target's complement rather than subtracting from one.
+    pub(super) fn logp_at(&self, logits: &[f32], target: usize, id: usize) -> f64 {
+        if id == target {
+            -libm::expm1(-self.nll)
+        } else {
+            -libm::exp(f64::from(logits[id]) - f64::from(logits[self.top])) / (1. + self.tail)
+        }
+    }
     pub(super) fn logp_seed(&self, logits: &[f32], target: usize) -> CausalLmResult<Tensor> {
         let max = f64::from(logits[self.top]);
         let inv = 1. / (1. + self.tail);
@@ -648,6 +664,15 @@ mod tests {
         let seed = score.logp_seed(&logits, 0).unwrap();
         assert!(seed.data()[0] > 0.);
         assert_eq!(seed.data()[0], -seed.data()[1]);
+        // Subtracting the rounded probability from one would erase this derivative.
+        assert!(score.logp_at(&logits, 0, 0) > 0.);
+        for target in [0, 1] {
+            let raw = raw_score(&logits, target);
+            let full = raw.logp_seed(&logits, target).unwrap();
+            for (i, &x) in full.data().iter().enumerate() {
+                assert_eq!(raw.logp_at(&logits, target, i) as f32, x);
+            }
+        }
         let RawScore { top, rank, nll, .. } = raw_score(&logits, 1);
         assert_eq!((top, rank, nll), (0, 2, 100.));
     }

@@ -1,0 +1,258 @@
+//! A portable, scoped pair of source threshold and frozen delegate vocabulary readout.
+use super::{
+    span_command::NativeCausalLmSpanCommandGate as Gate,
+    span_delegate_response::NativeCausalLmSpanDelegateResponse as Response, CausalLmResult,
+    CausalLmSpanCommandRiskAnswer, CausalLmSpanCommandRiskReport,
+    CausalLmSpanQueryPolicy as Policy, NativeCausalLmBoundRoleArtifact as Head,
+    NativeCausalLmBoundRolePrefix as Prefix, NativeCausalLmSpanCommandRiskFit as Risk,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+#[path = "span_response_compare.rs"]
+mod compare;
+pub use compare::{
+    CausalLmResponseCompareBudget, CausalLmResponseComparison, CausalLmResponseTrajectory,
+};
+
+const SCHEMA: &str = "spiraltorch.paired_span_response_route.v1";
+const VALUE_SCHEMA: &str = "spiraltorch.paired_span_value_response_route.v1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recipe {
+    schema: String,
+    head: String,
+    parent_gate: String,
+    response: String,
+    deployed_gate: String,
+    policy: Policy,
+    ticks: i16,
+    // Only present on value routes. Threshold recipes retain their original canonical bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value_terms: Option<Vec<(usize, i16)>>,
+}
+struct Bound {
+    recipe: Recipe,
+    id: String,
+    head: Head,
+    gate: Gate,
+    response: Response,
+}
+/// Restore this small artifact against all three pinned parents. It never mutates or
+/// makes the response generally portable to a different gate.
+#[derive(Clone)]
+pub struct NativeCausalLmSpanResponseRoute(Arc<Bound>);
+
+pub struct NativeCausalLmSpanResponseRouteFit {
+    pub(crate) risk: Risk,
+    pub(crate) response: Response,
+}
+#[derive(Debug, Serialize)]
+pub struct CausalLmSpanResponseRouteAnswer {
+    #[serde(flatten)]
+    pub branches: CausalLmSpanCommandRiskAnswer,
+    /// A scored command has both expert losses even if the original threshold selects the source.
+    /// An unscored clause always uses ordinary base logits; neither expert is evaluated.
+    pub response_nll: Option<Vec<f64>>,
+}
+#[derive(Debug, Serialize)]
+pub struct CausalLmSpanResponseRouteReport {
+    pub schema: &'static str,
+    pub parent_response_id: String,
+    pub route_id: String,
+    /// All closed-branch costs here are the deployed ones, not the unmodified base proxy.
+    pub threshold: CausalLmSpanCommandRiskReport,
+}
+#[derive(Debug, Serialize)]
+pub struct CausalLmSpanValueResponseReport {
+    pub schema: &'static str,
+    pub parent_response_id: String,
+    pub route_id: String,
+    pub axis: super::CausalLmSpanCommandAxisReport,
+}
+pub struct CausalLmSpanResponseRouteUpdate<R = CausalLmSpanResponseRouteReport> {
+    pub report: R,
+    pub route: NativeCausalLmSpanResponseRoute,
+}
+impl NativeCausalLmSpanResponseRoute {
+    pub const MAX_JSON_BYTES: usize = 2048;
+    pub(crate) fn bind(
+        head: &Head,
+        parent: &Gate,
+        response: &Response,
+        policy: Policy,
+        ticks: i16,
+    ) -> CausalLmResult<Self> {
+        head.check_delegate_response(parent, response, policy)?;
+        if parent.is_calibrated() {
+            return Err("paired threshold requires the original command contrast".into());
+        }
+        let gate = if ticks == 0 {
+            parent.clone()
+        } else {
+            parent.with_threshold(head.artifact_id(), policy, ticks)?
+        };
+        Self::seal(head, parent, response, policy, gate, ticks, None)
+    }
+    pub(crate) fn bind_value(
+        head: &Head,
+        parent: &Gate,
+        response: &Response,
+        policy: Policy,
+        deployed: Option<Gate>,
+    ) -> CausalLmResult<Self> {
+        let Some(gate) = deployed else {
+            return Self::bind(head, parent, response, policy, 0);
+        };
+        head.check_delegate_response(parent, response, policy)?;
+        gate.check_scope(head.artifact_id(), policy)?;
+        let (ticks, terms) = gate.value_axis_parameters(parent)?;
+        let terms = terms.to_vec();
+        Self::seal(
+            head,
+            parent,
+            response,
+            policy,
+            gate,
+            ticks as i16,
+            Some(terms),
+        )
+    }
+    fn seal(
+        head: &Head,
+        parent: &Gate,
+        response: &Response,
+        policy: Policy,
+        gate: Gate,
+        ticks: i16,
+        value_terms: Option<Vec<(usize, i16)>>,
+    ) -> CausalLmResult<Self> {
+        let recipe = Recipe {
+            schema: if value_terms.is_some() {
+                VALUE_SCHEMA
+            } else {
+                SCHEMA
+            }
+            .into(),
+            head: head.artifact_id().into(),
+            parent_gate: parent.gate_id().into(),
+            response: response.artifact_id().into(),
+            deployed_gate: gate.gate_id().into(),
+            policy,
+            ticks,
+            value_terms,
+        };
+        let raw = serde_json::to_vec(&recipe)?;
+        if raw.len() > Self::MAX_JSON_BYTES {
+            return Err("paired route exceeds recipe budget".into());
+        }
+        let id = format!("sha256:{:x}", Sha256::digest(&raw));
+        Ok(Self(Arc::new(Bound {
+            recipe,
+            id,
+            head: head.clone(),
+            gate,
+            response: response.clone(),
+        })))
+    }
+    pub fn from_json(
+        head: &Head,
+        parent: &Gate,
+        response: &Response,
+        raw: &[u8],
+        expected_id: &str,
+    ) -> CausalLmResult<Self> {
+        let recipe = Self::read_recipe(raw, expected_id)?;
+        if recipe.schema != SCHEMA || recipe.value_terms.is_some() {
+            return Err("source-value route requires its frozen model".into());
+        }
+        Self::verify(
+            Self::bind(head, parent, response, recipe.policy, recipe.ticks)?,
+            expected_id,
+        )
+    }
+    /// Restore either kind of route. For a value route the axis is rebuilt from its
+    /// pinned model embeddings and quantized coefficients, never from supplied floats.
+    pub fn from_model_json(
+        model: &super::NativeCausalLm,
+        head: &Head,
+        parent: &Gate,
+        response: &Response,
+        raw: &[u8],
+        expected_id: &str,
+    ) -> CausalLmResult<Self> {
+        if model.base_model_identity() != parent.base_id() || parent.is_calibrated() {
+            return Err("paired route needs its frozen model and original contrast".into());
+        }
+        let recipe = Self::read_recipe(raw, expected_id)?;
+        let route = match (recipe.schema.as_str(), recipe.value_terms) {
+            (SCHEMA, None) => Self::bind(head, parent, response, recipe.policy, recipe.ticks)?,
+            (VALUE_SCHEMA, Some(terms)) if recipe.ticks > 0 => {
+                head.check_delegate_response(parent, response, recipe.policy)?;
+                let gate = parent.restore_value_axis(
+                    model,
+                    head.artifact_id(),
+                    recipe.policy,
+                    recipe.ticks as u16,
+                    &terms,
+                )?;
+                Self::bind_value(head, parent, response, recipe.policy, Some(gate))?
+            }
+            _ => return Err("unknown or malformed paired route recipe".into()),
+        };
+        Self::verify(route, expected_id)
+    }
+    fn read_recipe(raw: &[u8], expected_id: &str) -> CausalLmResult<Recipe> {
+        if raw.len() > Self::MAX_JSON_BYTES
+            || expected_id.len() != 71
+            || format!("sha256:{:x}", Sha256::digest(raw)) != expected_id
+        {
+            return Err("paired route recipe size or identity mismatch".into());
+        }
+        Ok(serde_json::from_slice(raw)?)
+    }
+    fn verify(bound: Self, expected_id: &str) -> CausalLmResult<Self> {
+        if bound.artifact_id() != expected_id {
+            return Err("noncanonical paired route or incompatible parents".into());
+        }
+        Ok(bound)
+    }
+    pub fn artifact_id(&self) -> &str {
+        &self.0.id
+    }
+    pub fn to_json(&self) -> CausalLmResult<String> {
+        Ok(serde_json::to_string(&self.0.recipe)?)
+    }
+    pub fn input_count(&self, prefix: &Prefix, n: usize, horizon: usize) -> CausalLmResult<usize> {
+        self.0
+            .head
+            .span_query_input_count(prefix, n, self.0.recipe.policy, horizon)
+    }
+    pub(crate) fn components(&self) -> (&Head, &Gate, &Response, Policy) {
+        (
+            &self.0.head,
+            &self.0.gate,
+            &self.0.response,
+            self.0.recipe.policy,
+        )
+    }
+}
+impl Response {
+    /// Learn only the routing threshold. Both expert heads and all decoder weights stay frozen.
+    pub fn route_fit(
+        &self,
+        head: &Head,
+        gate: &Gate,
+        policy: Policy,
+        max_ticks: usize,
+    ) -> CausalLmResult<NativeCausalLmSpanResponseRouteFit> {
+        head.check_delegate_response(gate, self, policy)?;
+        let risk = head.command_risk_fit(gate, policy, max_ticks)?;
+        Ok(NativeCausalLmSpanResponseRouteFit {
+            risk,
+            response: self.clone(),
+        })
+    }
+}

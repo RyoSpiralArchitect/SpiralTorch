@@ -162,6 +162,33 @@ fn fit_stored_radius(
     }
 }
 
+/// Cap backtracking at the endpoint without excluding it when its norm rounds down.
+pub(super) fn segment_search_radius(
+    origin: &[f32],
+    endpoint: &[f32],
+    estimate: f64,
+    cap: f64,
+) -> f64 {
+    if cap <= estimate || inside(origin, endpoint, estimate) {
+        return cap.min(estimate);
+    }
+    let next = estimate.next_up().min(cap);
+    if inside(origin, endpoint, next) {
+        return next;
+    }
+    // First admissible radius up to cap, or cap itself if the endpoint is out of reach.
+    let (mut lo, mut hi) = (next.to_bits(), cap.to_bits());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if inside(origin, endpoint, f64::from_bits(mid)) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    f64::from_bits(lo)
+}
+
 /// Retract along a finite parameter segment, with the same exact stored-radius guard as training.
 pub(super) fn capped_segment(origin: &[f32], endpoint: &[f32], radius: f64) -> Vec<f32> {
     if radius == 0. {
