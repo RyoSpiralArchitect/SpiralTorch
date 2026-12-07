@@ -174,6 +174,11 @@ impl NativeCausalLmBoundRoleReadout {
         self.observation.token_ids
     }
 
+    pub(super) fn post_cue_tail_repeated(&self, cue_position: usize) -> Option<bool> {
+        (self.token_count().saturating_sub(cue_position) >= 3)
+            .then(|| self.history.terminal_repeat())
+    }
+
     pub(super) fn matches_history(&self, ids: &[usize]) -> bool {
         ids.len() == self.inner.token_count() && self.history.matches(ids)
     }

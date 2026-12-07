@@ -268,7 +268,8 @@ pub use bound_role::{
     NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
     NativeCausalLmBoundRoleReleasePairs, NativeCausalLmBoundRoleReleaseUpdate,
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleReleaseBank,
-    NativeCausalLmSourceRadiusCases,
+    NativeCausalLmSourceRadiusCases, NativeCausalLmSourceRadiusCohort,
+    NativeCausalLmSourceRadiusCohortUpdate,
 };
 
 #[wasm_bindgen]

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "keyed_readout_source_tail_tests.rs"]
+mod tail;
 use sha2::{Digest, Sha256};
 
 fn rehydrate(s: &str) -> CausalLmResult<NativeCausalLmBoundRoleArtifact> {
@@ -29,6 +31,79 @@ fn residual(v: &NativeCausalLmBoundRoleReadout) -> NativeCausalLmBoundRoleArtifa
         CausalLmRoleSite::Residual,
     )
     .unwrap()
+}
+#[test]
+fn shared_radius_vetoes_opposing_targets_and_matches_single_parent() {
+    let v = view(&WIRES[0]);
+    let warm = residual(&v);
+    let zero = warm.with_source_plane().unwrap();
+    let a = set_gains(&zero, [1.0, 0.75]);
+    let b = a.with_source_plane_scale(0.25).unwrap();
+    let z = zero.role_logits(&v).unwrap();
+    let y = a.role_logits(&v).unwrap();
+    let slopes = y
+        .iter()
+        .zip(z)
+        .map(|(&j, k)| f64::from(j) - f64::from(k))
+        .collect::<Vec<_>>();
+    let mut ids = (0..slopes.len()).collect::<Vec<_>>();
+    ids.sort_unstable_by(|&i, &j| slopes[i].total_cmp(&slopes[j]));
+    let up = case(&v, *ids.last().unwrap());
+    let down = case(&v, ids[0]);
+    let ua = [&up];
+    let db = [&down];
+    let u = a.fit_source_plane_radius(&ua, 3., 0.125).unwrap();
+    let single =
+        NativeCausalLmBoundRoleArtifact::fit_source_radius_cohort(&[(&a, &ua)], 3., 0.125).unwrap();
+    assert_eq!(single.report.proposed_scale, u.report.proposed_scale);
+    assert_eq!(single.report.members[0].deployed_id, u.report.deployed_id);
+    assert_eq!(single.artifacts.is_some(), u.artifact.is_some());
+    let opposed = NativeCausalLmBoundRoleArtifact::fit_source_radius_cohort(
+        &[(&a, &ua), (&b, &db)],
+        3.,
+        0.125,
+    )
+    .unwrap();
+    assert!(opposed.report.mean_nll_gain > opposed.report.trial_penalty);
+    assert!(opposed
+        .report
+        .members
+        .iter()
+        .any(|m| m.trial_nll > m.before_nll));
+    assert_eq!(
+        opposed.report.status,
+        CausalLmPairedRoleCommonStatus::WouldRegress
+    );
+    assert_eq!(opposed.report.deployed_scale, 1.);
+    let extra = case(&v, ids[1]);
+    let unequal = NativeCausalLmBoundRoleArtifact::fit_source_radius_cohort(
+        &[(&a, &ua), (&b, &[&down, &extra])],
+        3.,
+        0.125,
+    )
+    .unwrap()
+    .report;
+    let (g1, g2) = (
+        unequal.members[0].derivative_at_one,
+        unequal.members[1].derivative_at_one,
+    );
+    assert!((unequal.derivative_at_one - (g1 + g2) * 0.5).abs() < 1e-12);
+    assert!((unequal.derivative_at_one - (g1 + 2. * g2) / 3.).abs() > 1e-8);
+    assert!(
+        opposed.artifacts.is_none()
+            && opposed
+                .report
+                .members
+                .iter()
+                .all(|m| m.deployed_id == m.parent_id)
+    );
+    assert!(NativeCausalLmBoundRoleArtifact::fit_source_radius_cohort(
+        &[(&a, &ua), (&a, &db)],
+        3.,
+        0.
+    )
+    .is_err());
+    assert!(NativeCausalLmBoundRoleArtifact::fit_source_radius_cohort(&[], 3., 0.).is_err());
 }
 #[test]
 fn fit_radius_uses_real_rows_preserves_parent_and_rejects_ambiguous_examples() {

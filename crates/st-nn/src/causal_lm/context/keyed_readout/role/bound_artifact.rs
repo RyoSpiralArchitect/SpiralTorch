@@ -35,6 +35,7 @@ const CENTERED_DECISION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v9";
 const SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v10";
 const RESIDUAL_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v11";
 const CUE_SCOPED_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v12";
+const TAIL_SCOPED_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v13";
 #[path = "bound_crossed_first.rs"]
 mod crossed_first;
 #[path = "bound_source_plane_learning.rs"]
@@ -45,7 +46,8 @@ pub use crossed_first::{
 pub use source_learning::{
     CausalLmCrossedPlaneFit, CausalLmCrossedPlaneReport, CausalLmCrossedPlaneScore,
     CausalLmCrossedPlaneUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport,
-    CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate, CausalLmSourceRadiusReport,
+    CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate, CausalLmSourceRadiusCohortReport,
+    CausalLmSourceRadiusCohortUpdate, CausalLmSourceRadiusMember, CausalLmSourceRadiusReport,
     CausalLmSourceRadiusUpdate,
 };
 #[path = "bound_centered_decision.rs"]
@@ -186,6 +188,9 @@ struct Payload {
 impl Payload {
     fn schema(&self) -> &'static str {
         if let Some(plane) = self.source_plane {
+            if plane.scope.required_tail().is_some() {
+                return TAIL_SCOPED_SOURCE_PLANE_SCHEMA;
+            }
             if plane.scope == CausalLmSourcePlaneScope::CueAnchors {
                 return CUE_SCOPED_SOURCE_PLANE_SCHEMA;
             }

@@ -85,7 +85,8 @@ pub use bound_artifact::{
     CausalLmCrossedPlaneFit, CausalLmCrossedPlaneReport, CausalLmCrossedPlaneScore,
     CausalLmCrossedPlaneUpdate, CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore,
     CausalLmDecisionLandmarkUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport,
-    CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate, CausalLmSourceRadiusReport,
+    CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate, CausalLmSourceRadiusCohortReport,
+    CausalLmSourceRadiusCohortUpdate, CausalLmSourceRadiusMember, CausalLmSourceRadiusReport,
     CausalLmSourceRadiusUpdate,
 };
 pub use bound_artifact::{

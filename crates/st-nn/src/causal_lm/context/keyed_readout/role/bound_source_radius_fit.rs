@@ -2,6 +2,11 @@
 use super::*;
 use crate::causal_lm::sum::Sum;
 use std::collections::HashSet;
+#[path = "bound_source_radius_cohort.rs"]
+mod cohort;
+pub use cohort::{
+    CausalLmSourceRadiusCohortReport, CausalLmSourceRadiusCohortUpdate, CausalLmSourceRadiusMember,
+};
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmSourceRadiusReport {
@@ -59,14 +64,15 @@ impl Chord {
         pull.value() / mass.value()
     }
 }
-fn solve(rows: &[Chord], upper: f64, l2: f64) -> (f64, f64, f64) {
-    let derivative = |r: f64| {
-        let mut s = Sum::default();
-        for row in rows {
-            s.add(row.derivative(r));
-        }
-        s.mean(rows.len() as u64) + l2 * (r - 1.)
-    };
+fn mean_slope(rows: &[Chord], r: f64) -> f64 {
+    let mut s = Sum::default();
+    for row in rows {
+        s.add(row.derivative(r));
+    }
+    s.mean(rows.len() as u64)
+}
+fn solve_by(upper: f64, l2: f64, slope: impl Fn(f64) -> f64) -> (f64, f64, f64) {
+    let derivative = |r: f64| slope(r) + l2 * (r - 1.);
     let start = derivative(1.);
     if start == 0. {
         return (1., start, start);
@@ -107,104 +113,27 @@ impl NativeCausalLmBoundRoleArtifact {
         max_scale: f64,
         l2: f64,
     ) -> CausalLmResult<CausalLmSourceRadiusUpdate> {
-        use CausalLmPairedRoleCommonStatus::*;
-        if !(1..=Self::MAX_SOURCE_RADIUS_CASES).contains(&cases.len())
-            || !(1. ..=64.).contains(&max_scale)
-            || !l2.is_finite()
-            || l2 < 0.
-            || !(l2 * max_scale * max_scale).is_finite()
-        {
-            return Err(
-                "invalid source radius fit count, maximum scale [1,64] or L2 penalty".into(),
-            );
-        }
-        let gains = self.source_plane_gains().ok_or("missing source ray")?;
-        if gains == [0.; 2] {
-            return Err("cannot fit a radius without a nonzero source direction".into());
-        }
-        let zero = self.with_source_plane_scale(0.)?;
-        self.with_source_plane_scale(max_scale)?;
-        let mut seen = HashSet::new();
-        let mut cells = 0usize;
-        for c in cases {
-            let (view, _, t) = c.point(1)?;
-            if c.target_count() != 1 || t.foil_id.is_some() || !seen.insert(c.preparation_id()) {
-                return Err(
-                    "source radius fitting requires distinct single targets without foils".into(),
-                );
-            }
-            cells = cells
-                .checked_add(view.layout().0.model.config.vocabulary)
-                .filter(|&n| n <= Self::MAX_SOURCE_RADIUS_LOGITS)
-                .ok_or("source radius logit budget exceeded")?;
-        }
-        let mut rows = Vec::with_capacity(cases.len());
-        let mut losses = Sum::default();
-        for c in cases {
-            let t = c.point(1)?.2.token_id;
-            let z0 = c.decision_logit_tensor(&zero, 1, None)?;
-            let z1 = c.decision_logit_tensor(self, 1, None)?;
-            losses.add(raw_score(z1.data(), t).nll);
-            rows.push(Chord::new(z0.data(), z1.data(), t));
-        }
-        let before = losses.mean(cases.len() as u64);
-        let (r, d1, dr) = solve(&rows, max_scale, l2);
-        let trial = self.with_source_plane_scale(r)?;
-        let changed = trial.artifact_id() != self.artifact_id();
-        let after = if changed {
-            let mut loss = Sum::default();
-            for c in cases {
-                let z = c.decision_logit_tensor(&trial, 1, None)?;
-                loss.add(raw_score(z.data(), c.point(1)?.2.token_id).nll);
-            }
-            loss.mean(cases.len() as u64)
-        } else {
-            before
-        };
-        let penalty = (r - 1.) * (r - 1.) * 0.5 * l2;
-        // Compare the improvement against the penalty; don't round the penalty
-        // away by adding it to a much larger CE first.
-        let gain = before - after;
-        let status = if !changed {
-            if d1 == 0. {
-                NoActiveGradient
-            } else {
-                RoundedToOrigin
-            }
-        } else if gain > penalty {
-            Accepted
-        } else if gain < penalty {
-            WouldRegress
-        } else {
-            NoMeasuredGain
-        };
-        let accepted = status == Accepted;
+        let u = Self::fit_source_radius_cohort(&[(self, cases)], max_scale, l2)?;
+        let h = u.report;
+        let member = h.members.into_iter().next().expect("one radius group");
         Ok(CausalLmSourceRadiusUpdate {
             report: CausalLmSourceRadiusReport {
                 schema: "spiraltorch.first_source_radius_fit.v1",
-                parent_id: self.artifact_id().into(),
-                deployed_id: if accepted {
-                    trial.artifact_id()
-                } else {
-                    self.artifact_id()
-                }
-                .into(),
-                preparation_ids: cases
-                    .iter()
-                    .map(|c| c.preparation_id().to_owned())
-                    .collect(),
+                parent_id: member.parent_id,
+                deployed_id: member.deployed_id,
+                preparation_ids: member.preparation_ids,
                 max_scale,
                 l2,
-                proposed_scale: r,
-                deployed_scale: if accepted { r } else { 1. },
-                derivative_at_one: d1,
-                derivative_at_proposal: dr,
-                before_nll: before,
-                trial_nll: after,
-                trial_penalty: penalty,
-                status,
+                proposed_scale: h.proposed_scale,
+                deployed_scale: h.deployed_scale,
+                derivative_at_one: h.derivative_at_one,
+                derivative_at_proposal: h.derivative_at_proposal,
+                before_nll: member.before_nll,
+                trial_nll: member.trial_nll,
+                trial_penalty: h.trial_penalty,
+                status: h.status,
             },
-            artifact: accepted.then_some(trial),
+            artifact: u.artifacts.and_then(|mut a| a.pop()),
         })
     }
 }
@@ -212,6 +141,9 @@ impl NativeCausalLmBoundRoleArtifact {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn solve(rows: &[Chord], upper: f64, l2: f64) -> (f64, f64, f64) {
+        solve_by(upper, l2, |r| mean_slope(rows, r))
+    }
     fn row(gold: usize) -> Chord {
         Chord::new(&[8., 8.], &[15., 16.], gold)
     }

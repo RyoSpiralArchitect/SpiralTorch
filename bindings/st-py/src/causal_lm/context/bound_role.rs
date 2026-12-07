@@ -23,6 +23,18 @@ fn nll_cases(
     (0..n).map(|i| Ok(value.get_item(i)?.extract()?)).collect()
 }
 
+fn radius_cases(
+    continuations: &Bound<'_, PyAny>,
+) -> PyResult<Vec<Py<PyPreparedBoundRoleContinuation>>> {
+    let n = continuations.len()?;
+    if !(1..=NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES).contains(&n) {
+        return Err(error("invalid source radius case count"));
+    }
+    (0..n)
+        .map(|i| Ok(continuations.get_item(i)?.extract()?))
+        .collect()
+}
+
 fn crossed_cases(
     continuations: &Bound<'_, PyAny>,
     ab_positive: &Bound<'_, PyAny>,
@@ -1349,17 +1361,7 @@ impl PyBoundRoleArtifact {
         reject_bool(max_scale)?;
         reject_bool(l2)?;
         let (cap, penalty) = (max_scale.extract()?, l2.extract()?);
-        let n = continuations.len()?;
-        if !(1..=NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES).contains(&n) {
-            return Err(error("invalid source radius case count"));
-        }
-        let handles = (0..n)
-            .map(|i| {
-                Ok(continuations
-                    .get_item(i)?
-                    .extract::<Py<PyPreparedBoundRoleContinuation>>()?)
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let handles = radius_cases(continuations)?;
         let samples = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
         let u = py
             .detach(|| self.0.fit_source_plane_radius(&samples, cap, penalty))
@@ -1367,6 +1369,53 @@ impl PyBoundRoleArtifact {
         Ok((
             crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
             u.artifact.map(Self),
+        ))
+    }
+    #[staticmethod]
+    #[pyo3(signature=(groups, *, max_scale, l2))]
+    fn fit_source_radius_cohort(
+        py: Python<'_>,
+        groups: &Bound<'_, PyAny>,
+        max_scale: &Bound<'_, PyAny>,
+        l2: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Vec<Self>>)> {
+        reject_bool(max_scale)?;
+        reject_bool(l2)?;
+        let (cap, penalty) = (max_scale.extract()?, l2.extract()?);
+        let n = groups.len()?;
+        if !(1..=NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_GROUPS).contains(&n) {
+            return Err(error("invalid source radius cohort size"));
+        }
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let g = groups.get_item(i)?;
+            if g.len()? != 2 {
+                return Err(error(
+                    "expected (parent, continuations) per radius cohort member",
+                ));
+            }
+            handles.push((
+                g.get_item(0)?.extract::<Py<Self>>()?,
+                radius_cases(&g.get_item(1)?)?,
+            ));
+        }
+        let rows: Vec<Vec<_>> = handles
+            .iter()
+            .map(|(_, cs)| cs.iter().map(|c| &c.get().0).collect())
+            .collect();
+        let borrowed: Vec<_> = handles
+            .iter()
+            .zip(&rows)
+            .map(|((p, _), cs)| (&p.get().0, cs.as_slice()))
+            .collect();
+        let u = py
+            .detach(|| {
+                NativeCausalLmBoundRoleArtifact::fit_source_radius_cohort(&borrowed, cap, penalty)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifacts.map(|v| v.into_iter().map(Self).collect()),
         ))
     }
     #[pyo3(signature=(continuations, ab_positive, *, fit, max_distance))]

@@ -122,6 +122,71 @@ impl NativeCausalLmSourceRadiusCases {
     }
 }
 
+/// Each member retains independent snapshots, possibly from a different LM.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct NativeCausalLmSourceRadiusCohort(Vec<(Artifact, Vec<Arc<PreparedContinuation>>)>);
+#[wasm_bindgen]
+impl NativeCausalLmSourceRadiusCohort {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(
+        &mut self,
+        p: &NativeCausalLmBoundRoleArtifact,
+        c: &NativeCausalLmSourceRadiusCases,
+    ) -> Result<(), JsValue> {
+        if self.0.len() >= Artifact::MAX_SOURCE_RADIUS_GROUPS
+            || c.0.is_empty()
+            || self
+                .0
+                .iter()
+                .any(|(a, _)| a.artifact_id() == p.0.artifact_id())
+        {
+            return Err(js_error(
+                "radius cohort requires distinct parents with nonempty cases within its budget",
+            ));
+        }
+        self.0.push((
+            p.0.with_source_plane_scale(1.).map_err(js_error)?,
+            c.0.clone(),
+        ));
+        Ok(())
+    }
+}
+#[wasm_bindgen]
+pub struct NativeCausalLmSourceRadiusCohortUpdate {
+    report: String,
+    parents: Vec<String>,
+    artifacts: Option<Vec<Option<Artifact>>>,
+}
+#[wasm_bindgen]
+impl NativeCausalLmSourceRadiusCohortUpdate {
+    #[wasm_bindgen(js_name=reportJson)]
+    pub fn report_json(&self) -> String {
+        self.report.clone()
+    }
+    #[wasm_bindgen(js_name=takeArtifact)]
+    pub fn take_artifact(
+        &mut self,
+        parent: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Option<NativeCausalLmBoundRoleArtifact>, JsValue> {
+        let i = self
+            .parents
+            .iter()
+            .position(|id| id == parent.0.artifact_id())
+            .ok_or_else(|| js_error("not a parent in this radius cohort"))?;
+        match &mut self.artifacts {
+            None => Ok(None),
+            Some(v) => v[i]
+                .take()
+                .map(|a| Some(NativeCausalLmBoundRoleArtifact(a)))
+                .ok_or_else(|| js_error("radius candidate already taken")),
+        }
+    }
+}
+
 impl NativeCausalLmBoundRoleNllCases {
     fn crossed(
         &self,
@@ -1275,6 +1340,35 @@ impl NativeCausalLmBoundRoleArtifact {
         NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }
 
+    #[wasm_bindgen(js_name = fitSourceRadiusCohort)]
+    pub fn fit_source_radius_cohort(
+        cohort: &NativeCausalLmSourceRadiusCohort,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_scale: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] l2: &JsValue,
+    ) -> Result<NativeCausalLmSourceRadiusCohortUpdate, JsValue> {
+        let number = |v: &JsValue| {
+            v.as_f64()
+                .ok_or_else(|| js_error("source radius fit requires numeric parameters"))
+        };
+        let rows: Vec<Vec<_>> = cohort
+            .0
+            .iter()
+            .map(|(_, cs)| cs.iter().map(Arc::as_ref).collect())
+            .collect();
+        let groups: Vec<_> = cohort
+            .0
+            .iter()
+            .zip(&rows)
+            .map(|((p, _), cs)| (p, cs.as_slice()))
+            .collect();
+        let u = Artifact::fit_source_radius_cohort(&groups, number(max_scale)?, number(l2)?)
+            .map_err(js_error)?;
+        Ok(NativeCausalLmSourceRadiusCohortUpdate {
+            report: serde_json::to_string(&u.report).map_err(js_error)?,
+            parents: u.report.members.into_iter().map(|m| m.parent_id).collect(),
+            artifacts: u.artifacts.map(|v| v.into_iter().map(Some).collect()),
+        })
+    }
     #[wasm_bindgen(js_name = fitSourcePlaneRadius)]
     pub fn fit_source_plane_radius(
         &self,

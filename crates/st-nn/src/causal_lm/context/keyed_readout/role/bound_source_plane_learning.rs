@@ -12,7 +12,10 @@ mod crossed;
 mod radius_fit;
 #[path = "bound_source_plane_strength.rs"]
 mod strength;
-pub use radius_fit::{CausalLmSourceRadiusReport, CausalLmSourceRadiusUpdate};
+pub use radius_fit::{
+    CausalLmSourceRadiusCohortReport, CausalLmSourceRadiusCohortUpdate, CausalLmSourceRadiusMember,
+    CausalLmSourceRadiusReport, CausalLmSourceRadiusUpdate,
+};
 #[path = "bound_source_plane_turn.rs"]
 mod turn;
 pub use crossed::{
@@ -66,9 +69,15 @@ pub struct CausalLmSourcePlaneScore {
     pub artifact_id: String,
     pub source_ids: [usize; 2],
     pub route_scale: f64,
-    /// Only present for explicit cue-anchor scope; independent of gain or release.
+    /// Marker match alone; a tail scope additionally checks the observed ending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cue_anchor_matched: Option<bool>,
+    /// Only for a tail scope with two observed tokens strictly after the cue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_cue_tail_repeated: Option<bool>,
+    /// For a tail scope, including false when both post-cue tokens are not available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail_scope_applied: Option<bool>,
     pub form_ids: Vec<usize>,
     pub target: usize,
     pub greedy: usize,
@@ -207,7 +216,8 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         let scale = f64::from(release.map_or(1., |r| r.scale(0)));
         let mut grads = [[0.; 2]; 3];
         let route = site.role_route()?;
-        let in_scope = plane.scope.accepts(route);
+        let tail = v.post_cue_tail_repeated(route.selector.position);
+        let in_scope = plane.scope.accepts(route, tail);
         let active = !matches!(request, Gradients::None)
             && in_scope
             && scale != 0.
@@ -256,8 +266,10 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 artifact_id: a.id.clone(),
                 source_ids: ids,
                 route_scale: f64::from(route.scale),
-                cue_anchor_matched: (plane.scope == CausalLmSourcePlaneScope::CueAnchors)
-                    .then_some(in_scope),
+                cue_anchor_matched: (plane.scope != CausalLmSourcePlaneScope::Continuous)
+                    .then_some(CausalLmSourcePlaneScope::anchor(route)),
+                post_cue_tail_repeated: plane.scope.required_tail().and(tail),
+                tail_scope_applied: plane.scope.required_tail().map(|_| in_scope),
                 form_ids,
                 target,
                 greedy: raw.top,

@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 pub(super) struct BoundRolePromptHistory {
     ids: Sha256,
     segments: Sha256,
+    last: Option<usize>,
+    repeated: bool,
 }
 
 impl BoundRolePromptHistory {
@@ -12,6 +14,8 @@ impl BoundRolePromptHistory {
         let mut history = Self {
             ids: Sha256::new(),
             segments: Sha256::new(),
+            last: None,
+            repeated: false,
         };
         history
             .ids
@@ -28,7 +32,15 @@ impl BoundRolePromptHistory {
         for &id in ids {
             h.ids.update((id as u64).to_le_bytes());
         }
+        if let Some((&last, prior)) = ids.split_last() {
+            h.repeated = prior.last().copied().or(self.last) == Some(last);
+            h.last = Some(last);
+        }
         h
+    }
+
+    pub(super) fn terminal_repeat(&self) -> bool {
+        self.repeated
     }
 
     pub(super) fn matches(&self, ids: &[usize]) -> bool {

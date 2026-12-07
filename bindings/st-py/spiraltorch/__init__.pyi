@@ -66,6 +66,8 @@ class _TokenCueRoute(TypedDict):
 
 class _PlaneScopeFields(TypedDict, total=False):
     cue_anchor_matched: bool
+    post_cue_tail_repeated: bool
+    tail_scope_applied: bool
 
 class _PlaneLane(_PlaneScopeFields):
     preparation_id: str
@@ -99,6 +101,31 @@ class _SourceRadiusFitReport(TypedDict):
     trial_nll: float
     trial_penalty: float
     status: Literal["accepted","no_active_gradient","rounded_to_origin","would_regress","no_measured_gain"]
+
+class _SourceRadiusMember(TypedDict):
+    parent_id: str
+    trial_id: str
+    deployed_id: str
+    preparation_ids: list[str]
+    before_nll: float
+    trial_nll: float
+    derivative_at_one: float
+    derivative_at_proposal: float
+
+class _SourceRadiusCohortReport(TypedDict):
+    schema: Literal["spiraltorch.source_radius_cohort.v1"]
+    max_scale: float
+    l2: float
+    proposed_scale: float
+    deployed_scale: float
+    before_nll: float
+    trial_nll: float
+    mean_nll_gain: float
+    trial_penalty: float
+    derivative_at_one: float
+    derivative_at_proposal: float
+    status: Literal["accepted","no_active_gradient","rounded_to_origin","would_regress","no_measured_gain"]
+    members: list[_SourceRadiusMember]
 
 class _CrossedPlaneScore(TypedDict):
     artifact_id: str
@@ -1304,12 +1331,17 @@ class NativeCausalLmBoundRoleArtifact:
     @property
     def source_plane_gains(self) -> tuple[float, float] | None: ...
     @property
-    def source_plane_scope(self) -> Literal["continuous", "cue_anchors"] | None: ...
+    def source_plane_scope(self) -> Literal["continuous", "cue_anchors", "cue_anchors_repeat_tail", "cue_anchors_distinct_tail"] | None: ...
     def with_source_plane_scale(self, factor: float) -> NativeCausalLmBoundRoleArtifact: ...
+    @staticmethod
+    def fit_source_radius_cohort(
+        groups: Sequence[tuple[NativeCausalLmBoundRoleArtifact, Sequence[NativeCausalLmPreparedBoundRoleContinuation]]], *,
+        max_scale: float, l2: float,
+    ) -> tuple[_SourceRadiusCohortReport, list[NativeCausalLmBoundRoleArtifact] | None]: ...
     def fit_source_plane_radius(
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], *, max_scale: float, l2: float,
     ) -> tuple[_SourceRadiusFitReport, NativeCausalLmBoundRoleArtifact | None]: ...
-    def with_source_plane_scope(self, scope: Literal["continuous", "cue_anchors"]) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_source_plane_scope(self, scope: Literal["continuous", "cue_anchors", "cue_anchors_repeat_tail", "cue_anchors_distinct_tail"]) -> NativeCausalLmBoundRoleArtifact: ...
     def with_source_plane_turn(self, turns: float) -> NativeCausalLmBoundRoleArtifact: ...
     def with_source_plane(self) -> NativeCausalLmBoundRoleArtifact: ...
     def with_source_plane_policy(self, policy: Literal["joint", "common", "routed", "muted", "reversed"]) -> NativeCausalLmBoundRoleArtifact: ...

@@ -10,28 +10,44 @@ pub enum CausalLmSourcePlaneScope {
     #[default]
     Continuous,
     CueAnchors,
+    CueAnchorsRepeatTail,
+    CueAnchorsDistinctTail,
 }
 impl CausalLmSourcePlaneScope {
     pub fn from_name(name: &str) -> CausalLmResult<Self> {
         match name {
             "continuous" => Ok(Self::Continuous),
             "cue_anchors" => Ok(Self::CueAnchors),
-            _ => Err("source-plane scope must be continuous or cue_anchors".into()),
+            "cue_anchors_repeat_tail" => Ok(Self::CueAnchorsRepeatTail),
+            "cue_anchors_distinct_tail" => Ok(Self::CueAnchorsDistinctTail),
+            _ => Err("unknown source-plane scope (expected continuous, cue_anchors, cue_anchors_repeat_tail or cue_anchors_distinct_tail)".into()),
         }
     }
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Continuous => "continuous",
             Self::CueAnchors => "cue_anchors",
+            Self::CueAnchorsRepeatTail => "cue_anchors_repeat_tail",
+            Self::CueAnchorsDistinctTail => "cue_anchors_distinct_tail",
         }
     }
     fn is_continuous(&self) -> bool {
         *self == Self::Continuous
     }
-    pub(super) fn accepts(self, route: CausalLmPreparedCueRoute) -> bool {
-        self == Self::Continuous
-            || route.observed_id == route.selector.positive_id
+    pub(super) fn required_tail(self) -> Option<bool> {
+        match self {
+            Self::CueAnchorsRepeatTail => Some(true),
+            Self::CueAnchorsDistinctTail => Some(false),
+            _ => None,
+        }
+    }
+    pub(super) fn anchor(route: CausalLmPreparedCueRoute) -> bool {
+        route.observed_id == route.selector.positive_id
             || route.observed_id == route.selector.negative_id
+    }
+    pub(super) fn accepts(self, route: CausalLmPreparedCueRoute, tail: Option<bool>) -> bool {
+        self == Self::Continuous
+            || (Self::anchor(route) && self.required_tail().is_none_or(|r| tail == Some(r)))
     }
 }
 
@@ -124,8 +140,10 @@ impl StoredSourcePlane {
         if self.policy == CausalLmSourcePlanePolicy::Muted || gains == [0.; 2] {
             return Ok(None);
         }
-        if self.scope != CausalLmSourcePlaneScope::Continuous
-            && !self.scope.accepts(v.layout().0.role_route()?)
+        let route = v.layout().0.role_route()?;
+        if !self
+            .scope
+            .accepts(route, v.post_cue_tail_repeated(route.selector.position))
         {
             return Ok(None);
         }

@@ -198,6 +198,17 @@ declare module "spiraltorch-wasm" {
         scoreJson(role: NativeCausalLmBoundRoleArtifact, releaseJson?: string | null, competitionJson?: string | null, objectiveJson?: string | null): string;
         free(): void;
     }
+    export class NativeCausalLmSourceRadiusCohort {
+        constructor();
+        add(parent: NativeCausalLmBoundRoleArtifact, cases: NativeCausalLmSourceRadiusCases): void;
+        free(): void;
+    }
+    export class NativeCausalLmSourceRadiusCohortUpdate {
+        private constructor();
+        reportJson(): string;
+        takeArtifact(parent: NativeCausalLmBoundRoleArtifact): NativeCausalLmBoundRoleArtifact | undefined;
+        free(): void;
+    }
     export class NativeCausalLmSourceRadiusCases {
         constructor();
         add(sample: NativeCausalLmPreparedBoundRoleContinuation): void;
@@ -218,10 +229,11 @@ declare module "spiraltorch-wasm" {
     export class NativeCausalLmBoundRoleArtifact {
         withSourcePlane(): NativeCausalLmBoundRoleArtifact;
         readonly sourcePlaneGains: Float32Array | undefined;
-        readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | undefined;
+        readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail' | undefined;
         withSourcePlaneScale(factor: number): NativeCausalLmBoundRoleArtifact;
-        withSourcePlaneScope(scope: 'continuous' | 'cue_anchors'): NativeCausalLmBoundRoleArtifact;
+        withSourcePlaneScope(scope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail'): NativeCausalLmBoundRoleArtifact;
         fitSourcePlaneRadius(cases: NativeCausalLmSourceRadiusCases, maxScale: number, l2: number): NativeCausalLmBoundRoleReleaseUpdate;
+        static fitSourceRadiusCohort(cohort: NativeCausalLmSourceRadiusCohort, maxScale: number, l2: number): NativeCausalLmSourceRadiusCohortUpdate;
         withSourcePlanePolicy(policy: 'joint' | 'common' | 'routed' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;
         withoutSourcePlane(): NativeCausalLmBoundRoleArtifact;
         withCenteredDecisionResidual(): NativeCausalLmBoundRoleArtifact;

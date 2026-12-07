@@ -44,8 +44,8 @@ impl NativeCausalLmBoundRoleArtifact {
     pub fn source_plane_scope(&self) -> Option<CausalLmSourcePlaneScope> {
         self.payload.source_plane.map(|p| p.scope)
     }
-    /// Limit only the source plane to the two exact input cue IDs. The existing
-    /// continuous route still controls the warm model; no output ID is excluded.
+    /// Scope only the source plane by its input cue and optionally the last two
+    /// post-cue tokens. The warm model and output vocabulary stay unrestricted.
     pub fn with_source_plane_scope(&self, scope: CausalLmSourcePlaneScope) -> CausalLmResult<Self> {
         let mut p = self.payload.clone();
         p.source_plane.as_mut().ok_or("missing source plane")?.scope = scope;
