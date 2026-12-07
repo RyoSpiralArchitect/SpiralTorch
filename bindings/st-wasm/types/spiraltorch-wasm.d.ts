@@ -11,6 +11,8 @@
 declare module "spiraltorch-wasm" {
     export type PairedGapKind = "binary" | "rank" | "weakest_lane" | "anchored_rank";
     export type CausalLmRoleSite = "history" | "residual" | "normalized";
+    export type CausalLmReadoutAccumulator = "f32" | "f64" | "f32_wide_backward";
+    export type CausalLmForwardReadoutStorage = "auto" | "original_packed" | "prefer_cached_transpose";
     export type PairedRoleDirection = "common" | "weakest";
     export interface PairedRoleStep {
         schema: "spiraltorch.paired_role_step.v1";
@@ -61,11 +63,19 @@ declare module "spiraltorch-wasm" {
     export class NativeCausalLm {
         private constructor();
         static fromGpt2(config: string, weights: Uint8Array): NativeCausalLm;
+        /** Requires wasm-gpt2-blob-import. Reads a tied GPT-2 safetensors Blob or File in bounded slices. */
+        static fromGpt2Blob(config: string, weights: Blob): Promise<NativeCausalLm>;
+        /** Requires wasm-gpt2-blob-import. Observe or cancel the same staged loader. */
+        static startGpt2Blob(config: string, weights: Blob): CausalLmGpt2BlobImport;
         readonly baseModelIdentity: string;
         /** Build-level policy for the host attention reference and VJP. */
         readonly hostAttentionExp: "platform_f32_f64.v1" | "portable_libm_exp_f64.v1";
         /** Build-level policy for scalar tanh in host GELU and its derivative. */
         readonly hostGeluTanh: "platform_tanh_f32.v1" | "portable_libm_tanh_f32.v1";
+        readonly readoutAccumulator: CausalLmReadoutAccumulator;
+        readonly forwardReadoutStorage: CausalLmForwardReadoutStorage;
+        withReadoutAccumulator(policy: CausalLmReadoutAccumulator): NativeCausalLm;
+        withForwardReadoutStorage(storage: CausalLmForwardReadoutStorage): NativeCausalLm;
         withLora(layer: number, rank: number, alpha: number): NativeCausalLm;
         /** Promote the current LoRA to fixed base state without merging or rounding its weights. */
         freezeLora(): NativeCausalLm;
@@ -126,6 +136,15 @@ declare module "spiraltorch-wasm" {
         /** Role placement defaults to history, independently of the objective. */
         pairedRoleCueGradientJson(other: NativeCausalLmKeyedReadout, shared: Float32Array, role: Float32Array, firstId: number, secondId: number, gain: number, objective: PairedGapKind, referenceCenter?: number | null, stiffness?: number | null, site?: CausalLmRoleSite): string;
         withSuffix(suffix: Uint32Array): NativeCausalLmKeyedReadout;
+        free(): void;
+    }
+    /** Read-only progress and cooperative cancellation for one immutable File import. */
+    export class CausalLmGpt2BlobImport {
+        private constructor();
+        progressJson(): string;
+        cancel(): boolean;
+        /** Repeated calls return the same Promise and model handle. */
+        result(): Promise<NativeCausalLm>;
         free(): void;
     }
     /** Immutable single-sequence Rust KV cache; fork with already known continuation IDs. */

@@ -11,13 +11,13 @@ pub struct CausalLmLineGradients {
 
 #[wasm_bindgen]
 pub struct CausalLmLineRayStep {
-    model: Decoder,
+    model: NativeCausalLm,
     report: st_nn::causal_lm::CausalLmAdaptationRayStep,
 }
 
 #[wasm_bindgen]
 pub struct CausalLmUnitPairStep {
-    model: Decoder,
+    model: NativeCausalLm,
     report: st_nn::causal_lm::CausalLmGeometryUnitPairStep,
 }
 
@@ -29,7 +29,7 @@ impl CausalLmUnitPairStep {
     }
     #[wasm_bindgen(js_name=intoModel)]
     pub fn into_model(self) -> NativeCausalLm {
-        NativeCausalLm { model: self.model }
+        self.model
     }
 }
 
@@ -41,7 +41,7 @@ impl CausalLmLineRayStep {
     }
     #[wasm_bindgen(js_name=intoModel)]
     pub fn into_model(self) -> NativeCausalLm {
-        NativeCausalLm { model: self.model }
+        self.model
     }
 }
 
@@ -107,7 +107,10 @@ impl NativeCausalLm {
             .ok_or_else(|| js_error("member length must be numeric"))?;
         self.model
             .step_geometry_unit_pair(&left.gradients, &right.gradients, d)
-            .map(|(model, report)| CausalLmUnitPairStep { model, report })
+            .map(|(model, report)| CausalLmUnitPairStep {
+                model: self.with_model(model),
+                report,
+            })
             .map_err(js_error)
     }
 
@@ -233,7 +236,10 @@ impl NativeCausalLm {
             .ok_or_else(|| js_error("parameter distance must be numeric"))?;
         self.model
             .step_adaptation_gradient_at_distance(&gradient.gradients, gradient.mode, target)
-            .map(|(model, report)| CausalLmLineRayStep { model, report })
+            .map(|(model, report)| CausalLmLineRayStep {
+                model: self.with_model(model),
+                report,
+            })
             .map_err(js_error)
     }
 
@@ -248,7 +254,7 @@ impl NativeCausalLm {
             .ok_or_else(|| js_error("learning rate must be numeric"))? as f32;
         self.model
             .step_adaptation_sgd(&gradient.gradients, gradient.mode, rate)
-            .map(|model| NativeCausalLm { model })
+            .map(|model| self.with_model(model))
             .map_err(js_error)
     }
 }

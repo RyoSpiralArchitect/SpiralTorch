@@ -5,9 +5,9 @@ use js_sys::{Float32Array, JsString, Uint32Array, Uint8Array};
 use serde::Deserialize;
 use st_nn::causal_lm::{
     CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan, CausalLmDeclaredSetStep,
-    CausalLmLimits, DeclaredRivalRow, NativeCausalLm as Decoder,
-    NativeCausalLmContext as CoreContext, MAX_DECLARED_RIVAL_IDS, MAX_LINE_MENU_CANDIDATES,
-    MAX_LINE_MENU_TARGETS,
+    CausalLmForwardStorage, CausalLmLimits, CausalLmReadoutAccumulator, DeclaredRivalRow,
+    NativeCausalLm as Decoder, NativeCausalLmContext as CoreContext, MAX_DECLARED_RIVAL_IDS,
+    MAX_LINE_MENU_CANDIDATES, MAX_LINE_MENU_TARGETS,
 };
 use st_nn::weights::{SafeTensorArchive, WeightLoadLimits};
 use wasm_bindgen::prelude::*;
@@ -20,6 +20,13 @@ const MAX_CHUNK_STEPS: usize = 64;
 const TOTAL_CHUNK_ATTENTION_PAIRS: usize = 1 << 23;
 const TOTAL_CHUNK_GEOMETRY_WORK: usize = 1 << 23;
 const CHUNK_KV_PREFIX_COPY_VALUES: usize = 1 << 25;
+const GPT2_LIMITS: CausalLmLimits = CausalLmLimits {
+    max_parameter_elements: PARAMETERS,
+    max_activation_elements: 1 << 20,
+    max_attention_pairs: 1 << 20,
+    max_logit_elements: 1 << 20,
+    max_training_checkpoint_elements: 1 << 20,
+};
 
 #[wasm_bindgen(inline_js = r#"
 const proto = Object.getPrototypeOf(Uint8Array.prototype);
@@ -113,8 +120,12 @@ fn geometry_site(path: &JsString) -> Result<String, JsValue> {
 }
 
 fn cache_value_limit(value: &JsValue) -> Result<usize, JsValue> {
+    cache_value_limit_with_max(value, CACHE_VALUES)
+}
+
+fn cache_value_limit_with_max(value: &JsValue, maximum: usize) -> Result<usize, JsValue> {
     let budget = js_u32(value, "cache value limit")? as usize;
-    if !(1..=CACHE_VALUES).contains(&budget) {
+    if !(1..=maximum).contains(&budget) {
         return Err(js_error("invalid WASM cache value limit"));
     }
     Ok(budget)
@@ -143,6 +154,11 @@ pub use lines::{CausalLmLineGradients, CausalLmLineRayStep, CausalLmUnitPairStep
 #[path = "causal_lm_line_session.rs"]
 mod line_session;
 pub use line_session::{CausalLmLineCheckpoint, NativeCausalLmLineTrainingSession};
+#[cfg(feature = "wasm-gpt2-blob-import")]
+#[path = "causal_lm_blob_import.rs"]
+mod blob_import;
+#[cfg(feature = "wasm-gpt2-blob-import")]
+pub use blob_import::CausalLmGpt2BlobImport;
 
 fn tile_limit(value: &JsValue) -> Result<Option<usize>, JsValue> {
     if value.is_undefined() {
@@ -231,6 +247,7 @@ impl CausalLmDeclaredBatch {
 #[wasm_bindgen]
 pub struct NativeCausalLm {
     model: Decoder,
+    max_chunked_cache_values: usize,
 }
 
 #[path = "causal_lm/keyed_readout.rs"]
@@ -254,15 +271,11 @@ impl NativeCausalLm {
             },
         )
         .map_err(js_error)?;
-        let limits = CausalLmLimits {
-            max_parameter_elements: PARAMETERS,
-            max_activation_elements: 1 << 20,
-            max_attention_pairs: 1 << 20,
-            max_logit_elements: 1 << 20,
-            max_training_checkpoint_elements: 1 << 20,
-        };
-        Decoder::from_gpt2_json(config.as_bytes(), &archive, limits)
-            .map(|model| Self { model })
+        Decoder::from_gpt2_json(config.as_bytes(), &archive, GPT2_LIMITS)
+            .map(|model| Self {
+                model,
+                max_chunked_cache_values: CACHE_VALUES,
+            })
             .map_err(js_error)
     }
 
@@ -281,11 +294,37 @@ impl NativeCausalLm {
         self.model.host_gelu_tanh().to_owned()
     }
 
+    #[wasm_bindgen(getter, js_name = readoutAccumulator)]
+    pub fn readout_accumulator(&self) -> String {
+        self.model.readout_accumulator().as_str().to_owned()
+    }
+
+    #[wasm_bindgen(js_name = withReadoutAccumulator)]
+    pub fn with_readout_accumulator(&self, policy: &JsString) -> Result<Self, JsValue> {
+        let name = bounded_json_string_from_js(policy, 32, "readout accumulator")?;
+        let policy = name
+            .parse::<CausalLmReadoutAccumulator>()
+            .map_err(js_error)?;
+        Ok(self.with_model(self.model.with_readout_accumulator(policy)))
+    }
+
+    #[wasm_bindgen(getter, js_name = forwardReadoutStorage)]
+    pub fn forward_readout_storage(&self) -> String {
+        self.model.forward_readout_storage().as_str().to_owned()
+    }
+
+    #[wasm_bindgen(js_name = withForwardReadoutStorage)]
+    pub fn with_forward_readout_storage(&self, storage: &JsString) -> Result<Self, JsValue> {
+        let name = bounded_json_string_from_js(storage, 32, "forward readout storage")?;
+        let storage = name.parse::<CausalLmForwardStorage>().map_err(js_error)?;
+        Ok(self.with_model(self.model.with_forward_readout_storage(storage)))
+    }
+
     #[wasm_bindgen(js_name = withGeometry)]
     pub fn with_geometry(&self, artifact: &GeometryAdapterArtifact) -> Result<Self, JsValue> {
         self.model
             .with_geometry(artifact.inner.clone())
-            .map(|model| Self { model })
+            .map(|model| self.with_model(model))
             .map_err(js_error)
     }
 
@@ -305,7 +344,7 @@ impl NativeCausalLm {
                 js_u32(rank, "LoRA rank")? as usize,
                 alpha,
             )
-            .map(|model| Self { model })
+            .map(|model| self.with_model(model))
             .map_err(js_error)
     }
 
@@ -318,7 +357,7 @@ impl NativeCausalLm {
     pub fn freeze_lora(&self) -> Result<Self, JsValue> {
         self.model
             .freeze_lora()
-            .map(|model| Self { model })
+            .map(|model| self.with_model(model))
             .map_err(js_error)
     }
 
@@ -341,7 +380,7 @@ impl NativeCausalLm {
         )?;
         self.model
             .with_single_geometry_at(&path)
-            .map(|model| Self { model })
+            .map(|model| self.with_model(model))
             .map_err(js_error)
     }
 
@@ -394,7 +433,7 @@ impl NativeCausalLm {
         )?;
         self.model
             .with_lora_json_pinned(&raw, &id)
-            .map(|model| Self { model })
+            .map(|model| self.with_model(model))
             .map_err(js_error)
     }
 
@@ -447,7 +486,7 @@ impl NativeCausalLm {
         let count = js_u32(prompt_tokens, "prompt token count")? as usize;
         let plan = self.admit_chunked_plan(
             count,
-            cache_value_limit(max_cache_values)?,
+            cache_value_limit_with_max(max_cache_values, self.max_chunked_cache_values)?,
             chunked_limits(max_chunk_steps)?,
         )?;
         Ok(serde_json::json!({
@@ -512,11 +551,21 @@ impl NativeCausalLm {
                 distance,
             )
             .map_err(js_error)?;
-        Ok(CausalLmDeclaredStep { model, report })
+        Ok(CausalLmDeclaredStep {
+            model: self.with_model(model),
+            report,
+        })
     }
 }
 
 impl NativeCausalLm {
+    fn with_model(&self, model: Decoder) -> Self {
+        Self {
+            model,
+            max_chunked_cache_values: self.max_chunked_cache_values,
+        }
+    }
+
     fn attach_damped(
         &self,
         path: &JsString,
@@ -545,7 +594,7 @@ impl NativeCausalLm {
         } else {
             self.model.with_damped_prefix_transport_json(&path, json)
         };
-        model.map(|model| Self { model }).map_err(js_error)
+        model.map(|model| self.with_model(model)).map_err(js_error)
     }
 
     fn admit_chunked_plan(
@@ -569,7 +618,7 @@ impl NativeCausalLm {
         max_chunk_steps: &JsValue,
         last_output: bool,
     ) -> Result<NativeCausalLmContext, JsValue> {
-        let budget = cache_value_limit(max_cache_values)?;
+        let budget = cache_value_limit_with_max(max_cache_values, self.max_chunked_cache_values)?;
         let limits = chunked_limits(max_chunk_steps)?;
         let count = id_count(prompt, WINDOW_IDS)?;
         self.admit_chunked_plan(count, budget, limits)?;
@@ -690,7 +739,7 @@ impl NativeCausalLmContext {
 
 #[wasm_bindgen]
 pub struct CausalLmDeclaredStep {
-    model: Decoder,
+    model: NativeCausalLm,
     report: CausalLmDeclaredSetStep,
 }
 
@@ -704,6 +753,6 @@ impl CausalLmDeclaredStep {
     /// Consumes the step, not the origin. On a finite rejection this returns the unchanged model.
     #[wasm_bindgen(js_name = intoModel)]
     pub fn into_model(self) -> NativeCausalLm {
-        NativeCausalLm { model: self.model }
+        self.model
     }
 }

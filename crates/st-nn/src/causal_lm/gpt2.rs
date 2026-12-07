@@ -1,9 +1,18 @@
 //! Checkpoint naming/orientation belongs here, not in the generic decoder loop.
 use super::*;
+use crate::weights::WeightLoadError;
+use safetensors::{tensor::Metadata, Dtype};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use st_tensor::Tile;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod file;
+mod import_progress;
+mod stream;
+pub use import_progress::{CausalLmGpt2ImportPhase, CausalLmGpt2ImportProgress};
+pub(super) use stream::load as load_tied_stream;
 
 fn yes() -> bool {
     true
@@ -126,73 +135,112 @@ fn config(
     ))
 }
 
-fn matrix(
-    weights: &SafeTensorArchive,
-    name: &str,
-    rows: usize,
-    cols: usize,
-) -> CausalLmResult<Tensor> {
-    Ok(Tensor::from_vec(rows, cols, weights.f32_values(name)?)?)
+trait WeightSource {
+    fn matrix(&mut self, name: &str, rows: usize, cols: usize) -> CausalLmResult<Tensor>;
+
+    fn packed(&mut self, name: &str, input: usize, output: usize) -> CausalLmResult<PackedB> {
+        let weight = self.matrix(name, input, output)?;
+        Ok(PackedB::from_tensor(&weight, Tile::col_major())?)
+    }
 }
 
-fn norm(weights: &SafeTensorArchive, prefix: &str, width: usize) -> CausalLmResult<Norm> {
+impl WeightSource for &SafeTensorArchive {
+    fn matrix(&mut self, name: &str, rows: usize, cols: usize) -> CausalLmResult<Tensor> {
+        Ok(Tensor::from_vec(rows, cols, self.f32_values(name)?)?)
+    }
+}
+
+fn norm(weights: &mut impl WeightSource, prefix: &str, width: usize) -> CausalLmResult<Norm> {
     Ok(Norm {
-        gamma: matrix(weights, &format!("{prefix}.weight"), 1, width)?,
-        beta: matrix(weights, &format!("{prefix}.bias"), 1, width)?,
+        gamma: weights.matrix(&format!("{prefix}.weight"), 1, width)?,
+        beta: weights.matrix(&format!("{prefix}.bias"), 1, width)?,
     })
 }
 
 fn dense(
-    weights: &SafeTensorArchive,
+    weights: &mut impl WeightSource,
     prefix: &str,
     input: usize,
     output: usize,
 ) -> CausalLmResult<Dense> {
-    let weight = matrix(weights, &format!("{prefix}.weight"), input, output)?;
     Ok(Dense {
-        weight: PackedB::from_tensor(&weight, Tile::col_major())?,
+        weight: weights.packed(&format!("{prefix}.weight"), input, output)?,
         backward_weight: Arc::new(OnceLock::new()),
-        bias: matrix(weights, &format!("{prefix}.bias"), 1, output)?,
+        bias: weights.matrix(&format!("{prefix}.bias"), 1, output)?,
     })
+}
+
+fn mask_word(index: usize, positions: usize) -> u8 {
+    u8::from(index % positions <= index / positions)
+}
+
+fn bad_mask(name: &str) -> String {
+    format!("legacy attention mask is not the canonical causal triangle: {name}")
 }
 
 fn legacy_mask(weights: &SafeTensorArchive, name: &str, positions: usize) -> CausalLmResult<()> {
     let info = weights.info(name)?;
-    if info.shape != [1, 1, positions, positions] {
-        return Err(format!("legacy attention mask has wrong shape: {name}").into());
-    }
     let valid = if matches!(info.dtype.as_str(), "BOOL" | "U8") {
         weights
             .tensor_bytes(name)?
             .iter()
             .enumerate()
-            .all(|(i, &v)| v == u8::from(i % positions <= i / positions))
+            .all(|(i, &v)| v == mask_word(i, positions))
     } else if matches!(info.dtype.as_str(), "F32" | "F16" | "BF16") {
-        weights.f32_values(name)?.iter().enumerate().all(|(i, &v)| {
-            v == if i % positions <= i / positions {
-                1.
-            } else {
-                0.
-            }
-        })
+        weights
+            .f32_values(name)?
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == f32::from(mask_word(i, positions)))
     } else {
         false
     };
     if !valid {
-        return Err(
-            format!("legacy attention mask is not the canonical causal triangle: {name}").into(),
-        );
+        return Err(bad_mask(name).into());
     }
     Ok(())
 }
 
-pub(super) fn load(
-    bytes: &[u8],
-    weights: &SafeTensorArchive,
+struct TensorSpec {
+    shape: Vec<usize>,
+    prepack: bool,
+}
+
+impl TensorSpec {
+    fn plain(shape: Vec<usize>) -> Self {
+        Self {
+            shape,
+            prepack: false,
+        }
+    }
+
+    fn projection(input: usize, output: usize) -> Self {
+        Self {
+            shape: vec![input, output],
+            prepack: true,
+        }
+    }
+}
+
+struct Admission {
+    c: CausalLmConfig,
+    lag: Option<CausalLmKeyLag>,
+    prefix: &'static str,
+    expected: BTreeMap<String, TensorSpec>,
+    masks: BTreeSet<String>,
+}
+
+fn f32_storage(dtype: Dtype) -> bool {
+    matches!(dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16)
+}
+
+fn admit(
+    c: CausalLmConfig,
+    lag: Option<CausalLmKeyLag>,
+    index: &Metadata,
     limits: CausalLmLimits,
-) -> CausalLmResult<NativeCausalLm> {
-    let (c, lag) = config(bytes, limits)?;
-    let names: BTreeSet<_> = weights.names().into_iter().collect();
+) -> CausalLmResult<Admission> {
+    let names: BTreeSet<_> = index.offset_keys().into_iter().collect();
     let prefix = match (
         names.contains("wte.weight"),
         names.contains("transformer.wte.weight"),
@@ -202,16 +250,31 @@ pub(super) fn load(
         _ => return Err("expected exactly one GPT-2 checkpoint naming convention".into()),
     };
     let mut expected = BTreeMap::from([
-        (format!("{prefix}wte.weight"), vec![c.vocabulary, c.width]),
-        (format!("{prefix}wpe.weight"), vec![c.positions, c.width]),
-        (format!("{prefix}ln_f.weight"), vec![c.width]),
-        (format!("{prefix}ln_f.bias"), vec![c.width]),
+        (
+            format!("{prefix}wte.weight"),
+            TensorSpec::plain(vec![c.vocabulary, c.width]),
+        ),
+        (
+            format!("{prefix}wpe.weight"),
+            TensorSpec::plain(vec![c.positions, c.width]),
+        ),
+        (
+            format!("{prefix}ln_f.weight"),
+            TensorSpec::plain(vec![c.width]),
+        ),
+        (
+            format!("{prefix}ln_f.bias"),
+            TensorSpec::plain(vec![c.width]),
+        ),
     ]);
     for index in 0..c.layers {
         let p = format!("{prefix}h.{index}");
         for n in ["ln_1", "ln_2"] {
             for suffix in ["weight", "bias"] {
-                expected.insert(format!("{p}.{n}.{suffix}"), vec![c.width]);
+                expected.insert(
+                    format!("{p}.{n}.{suffix}"),
+                    TensorSpec::plain(vec![c.width]),
+                );
             }
         }
         for (n, input, output) in [
@@ -220,55 +283,87 @@ pub(super) fn load(
             ("mlp.c_fc", c.width, c.intermediate),
             ("mlp.c_proj", c.intermediate, c.width),
         ] {
-            expected.insert(format!("{p}.{n}.weight"), vec![input, output]);
-            expected.insert(format!("{p}.{n}.bias"), vec![output]);
+            expected.insert(
+                format!("{p}.{n}.weight"),
+                TensorSpec::projection(input, output),
+            );
+            expected.insert(format!("{p}.{n}.bias"), TensorSpec::plain(vec![output]));
         }
     }
     if !c.tied_head || names.contains("lm_head.weight") {
-        expected.insert("lm_head.weight".into(), vec![c.vocabulary, c.width]);
+        expected.insert(
+            "lm_head.weight".into(),
+            TensorSpec::plain(vec![c.vocabulary, c.width]),
+        );
     }
     let mut total = 0usize;
-    for (name, shape) in &expected {
-        let info = weights.info(name)?;
-        if info.shape != *shape || !matches!(info.dtype.as_str(), "F32" | "F16" | "BF16") {
+    for (name, spec) in &expected {
+        let info = index
+            .info(name)
+            .ok_or_else(|| WeightLoadError::Missing(name.clone()))?;
+        if info.shape != spec.shape || !f32_storage(info.dtype) {
             return Err(format!("invalid GPT-2 weight shape or dtype: {name}").into());
         }
         total = total
-            .checked_add(info.elements)
+            .checked_add(info.shape.iter().product())
             .filter(|&n| n <= limits.max_parameter_elements)
             .ok_or("native causal LM parameters exceed budget")?;
     }
     // Legacy persistent masks are redundant only after their values are checked.
     // Other extras (including unimported LoRA weights) are never silently dropped.
-    for name in names.iter().filter(|n| !expected.contains_key(*n)) {
-        let layer = (0..c.layers).find(|i| *name == format!("{prefix}h.{i}.attn.bias"));
-        if layer.is_some() {
-            legacy_mask(weights, name, c.positions)?;
-        } else {
+    let mut masks = BTreeSet::new();
+    for name in names.into_iter().filter(|n| !expected.contains_key(n)) {
+        if !(0..c.layers).any(|i| name == format!("{prefix}h.{i}.attn.bias")) {
             return Err(format!("unconsumed GPT-2 checkpoint tensor: {name}").into());
         }
+        let info = index
+            .info(&name)
+            .ok_or_else(|| WeightLoadError::Missing(name.clone()))?;
+        if info.shape != [1, 1, c.positions, c.positions] {
+            return Err(format!("legacy attention mask has wrong shape: {name}").into());
+        }
+        if !f32_storage(info.dtype) && !matches!(info.dtype, Dtype::BOOL | Dtype::U8) {
+            return Err(bad_mask(&name).into());
+        }
+        masks.insert(name);
     }
-    let token = matrix(
-        weights,
-        &format!("{prefix}wte.weight"),
-        c.vocabulary,
-        c.width,
-    )?;
-    let position = matrix(
-        weights,
-        &format!("{prefix}wpe.weight"),
-        c.positions,
-        c.width,
-    )?;
+    Ok(Admission {
+        c,
+        lag,
+        prefix,
+        expected,
+        masks,
+    })
+}
+
+fn assemble(
+    admission: Admission,
+    weights: &mut impl WeightSource,
+    limits: CausalLmLimits,
+    archive_id: String,
+) -> CausalLmResult<NativeCausalLm> {
+    let Admission {
+        c,
+        lag,
+        prefix,
+        expected,
+        ..
+    } = admission;
+    let token = weights.matrix(&format!("{prefix}wte.weight"), c.vocabulary, c.width)?;
+    let position = weights.matrix(&format!("{prefix}wpe.weight"), c.positions, c.width)?;
     let head = if c.tied_head {
-        if names.contains("lm_head.weight") && weights.f32_values("lm_head.weight")? != token.data()
+        if expected.contains_key("lm_head.weight")
+            && weights
+                .matrix("lm_head.weight", c.vocabulary, c.width)?
+                .data()
+                != token.data()
         {
             return Err("tied lm_head.weight differs from token embedding".into());
         }
         PackedB::from_tensor_transpose(&token, Tile::col_major())?
     } else {
         PackedB::from_tensor_transpose(
-            &matrix(weights, "lm_head.weight", c.vocabulary, c.width)?,
+            &weights.matrix("lm_head.weight", c.vocabulary, c.width)?,
             Tile::col_major(),
         )?
     };
@@ -288,7 +383,7 @@ pub(super) fn load(
     let mut identity = Sha256::new();
     identity.update(b"spiraltorch.native_causal_lm.gpt2.f32.v1\0");
     identity.update(serde_json::to_vec(&c)?);
-    identity.update(weights.content_id());
+    identity.update(archive_id);
     let model = NativeCausalLm {
         config: c,
         key_lag: None,
@@ -310,4 +405,18 @@ pub(super) fn load(
         Some(p) => model.with_key_lag(p),
         None => Ok(model),
     }
+}
+
+pub(super) fn load(
+    bytes: &[u8],
+    mut weights: &SafeTensorArchive,
+    limits: CausalLmLimits,
+) -> CausalLmResult<NativeCausalLm> {
+    let (c, lag) = config(bytes, limits)?;
+    let admission = admit(c, lag, weights.index(), limits)?;
+    for name in &admission.masks {
+        legacy_mask(weights, name, admission.c.positions)?;
+    }
+    let archive_id = weights.content_id();
+    assemble(admission, &mut weights, limits, archive_id)
 }

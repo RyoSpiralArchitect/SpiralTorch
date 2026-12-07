@@ -22,6 +22,8 @@ mod learning;
 mod lora;
 #[path = "prefix_transport_tests.rs"]
 mod prefix_transport;
+#[path = "streaming_import_tests.rs"]
+mod streaming_import;
 #[path = "value_read_tests.rs"]
 mod value_read_gate;
 

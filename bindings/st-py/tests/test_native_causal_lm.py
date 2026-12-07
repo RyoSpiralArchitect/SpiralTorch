@@ -138,6 +138,91 @@ def legacy_conditional_bytes(header, retained):
 
 
 class NativeCausalLmTests(unittest.TestCase):
+    def test_pinned_file_import_progress_and_logits(self):
+        config, archive = fixture(raw_weights=True)
+        events = []
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "weights.safetensors"
+            path.write_bytes(archive)
+            staged = st.NativeCausalLm.from_gpt2_file(
+                config, path, expected_archive_id="sha256:" + hashlib.sha256(archive).hexdigest(),
+                progress=events.append,
+            )
+        eager = st.NativeCausalLm.from_gpt2(config, st.SafeTensorArchive.from_bytes(archive))
+        self.assertEqual(staged.base_model_identity, eager.base_model_identity)
+        self.assertEqual(
+            staged.forward([1, 2, 3], [1, 3], last_only=True).values(),
+            eager.forward([1, 2, 3], [1, 3], last_only=True).values(),
+        )
+        self.assertIn("CausalLmGpt2ImportProgress", st.__all__)
+        self.assertTrue(all(isinstance(event, st.CausalLmGpt2ImportProgress) for event in events))
+        self.assertEqual((events[0].phase, events[0].bytes_read, events[0].total_tensors),
+                         ("header", 0, None))
+        self.assertEqual([event.phase for event in events[-2:]], ["assembly", "ready"])
+        self.assertEqual(events[-1].bytes_read, len(archive))
+        self.assertEqual(events[-1].tensors_prepared, events[-1].total_tensors)
+        self.assertTrue(all(a.bytes_read <= b.bytes_read and a.tensors_prepared <= b.tensors_prepared
+                            for a, b in zip(events, events[1:])))
+
+    def test_file_import_cancels_and_keeps_python_exception(self):
+        config, archive = fixture(raw_weights=True)
+        pin = "sha256:" + hashlib.sha256(archive).hexdigest()
+        seen = []
+
+        def stop(event):
+            seen.append(event.phase)
+            return event.phase != "tensors"
+
+        original = RuntimeError("from observer")
+
+        def fail(event):
+            raise original
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "weights.safetensors"
+            path.write_bytes(archive)
+            with self.assertRaisesRegex(InterruptedError, "import cancelled"):
+                st.NativeCausalLm.from_gpt2_file(config, path, expected_archive_id=pin, progress=stop)
+            self.assertEqual(seen, ["header", "header", "header", "tensors"])
+            with self.assertRaises(RuntimeError) as caught:
+                st.NativeCausalLm.from_gpt2_file(config, path, expected_archive_id=pin, progress=fail)
+            self.assertIs(caught.exception, original)
+            with self.assertRaisesRegex(TypeError, "bool or None"):
+                st.NativeCausalLm.from_gpt2_file(config, path, expected_archive_id=pin, progress=lambda _: 1)
+
+    def test_file_import_rejects_wrong_pin_growth_and_non_regular_files(self):
+        config, archive = fixture(raw_weights=True)
+        pin = "sha256:" + hashlib.sha256(archive).hexdigest()
+        events = []
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "weights.safetensors"
+            path.write_bytes(archive)
+            with self.assertRaisesRegex(ValueError, "pinned archive identity"):
+                st.NativeCausalLm.from_gpt2_file(
+                    config, path, expected_archive_id="sha256:" + "0" * 64, progress=events.append,
+                )
+            self.assertEqual(events[-1].phase, "tensors")
+            self.assertEqual(events[-1].bytes_read, len(archive))
+            with self.assertRaisesRegex(ValueError, "file exceeds byte budget"):
+                st.NativeCausalLm.from_gpt2_file(
+                    config, path, expected_archive_id=pin, max_file_bytes=len(archive) - 1,
+                )
+            with self.assertRaises(FileNotFoundError):
+                st.NativeCausalLm.from_gpt2_file(config, path.with_suffix(".absent"), expected_archive_id=pin)
+            if hasattr(os, "mkfifo"):
+                fifo = Path(root) / "not-a-file"
+                os.mkfifo(fifo)
+                with self.assertRaisesRegex(ValueError, "regular file"):
+                    st.NativeCausalLm.from_gpt2_file(config, fifo, expected_archive_id=pin)
+
+            def grow(event):
+                if event.bytes_read == 0:
+                    with path.open("ab") as f:
+                        f.write(b"x")
+
+            with self.assertRaisesRegex(ValueError, "file length changed"):
+                st.NativeCausalLm.from_gpt2_file(config, path, expected_archive_id=pin, progress=grow)
+
     def setUp(self):
         self.config, self.weights = fixture()
         self.model = st.NativeCausalLm.from_gpt2(self.config, self.weights)
