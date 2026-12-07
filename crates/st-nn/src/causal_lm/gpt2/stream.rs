@@ -119,7 +119,10 @@ where
             return if matches!(spec.storage, Storage::Rows) {
                 Ok(Prepared::Rows(tensor))
             } else {
-                Ok(Prepared::Packed(PackedB::from_tensor_transpose(&tensor, Tile::col_major())?))
+                Ok(Prepared::Packed(PackedB::from_tensor_transpose(
+                    &tensor,
+                    Tile::col_major(),
+                )?))
             };
         }
         // Fill final column-major storage as windows arrive. Packing the transpose of

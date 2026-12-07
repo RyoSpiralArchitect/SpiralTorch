@@ -3,10 +3,10 @@ use crate::causal_lm::{
     CausalLmBoundRoleContinuationPlan, CausalLmBoundRoleContinuationTarget, CausalLmSpanFit,
 };
 
-#[path = "keyed_readout_span_command_tests.rs"]
-mod command_tests;
 #[path = "keyed_readout_span_chunk_tests.rs"]
 mod chunk_tests;
+#[path = "keyed_readout_span_command_tests.rs"]
+mod command_tests;
 
 fn answers(
     view: &NativeCausalLmBoundRoleReadout,
