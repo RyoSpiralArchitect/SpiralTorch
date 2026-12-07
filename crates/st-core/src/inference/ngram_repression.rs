@@ -3,6 +3,15 @@
 use super::{checked_mul, ResolvedZSpaceGenerationControlConfig, ZSpaceGenerationControlError};
 use std::collections::HashMap;
 
+#[cfg(test)]
+thread_local! { static WEIGHT_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn decay_weight(decay: f64, distance: usize) -> f64 {
+    #[cfg(test)]
+    WEIGHT_EVALUATIONS.with(|n| n.set(n.get() + 1));
+    decay.powf(distance as f64)
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::inference) enum CandidateScope {
     Empty,
@@ -50,7 +59,7 @@ impl FollowerIndex {
         // Chronological addition preserves the exact old rounding, including overlapping matches.
         visit_followers(history, n, |token, distance| {
             if candidates.includes(token) {
-                *index.0.entry(token).or_default() += config.ngram_decay.powf(distance as f64);
+                *index.0.entry(token).or_default() += decay_weight(config.ngram_decay, distance);
             }
         });
         index
