@@ -63,6 +63,34 @@ class BoundRoleTest(unittest.TestCase):
         values = [0., -0., 1.25, -2.5]
         self.assertEqual(st.Tensor(values, shape=(2, 2)).to_f32le_bytes(), pack("<4f", *values))
 
+    def test_role_doublet_uses_one_anchor_and_returns_no_half_update(self):
+        v = self.readout([2, 1, 7, 0, 4])
+        a = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+            [v], SHARED, [0.25] * 9, 1.0, site="residual"
+        )
+        before = a.to_json()
+        def prepare(ids):
+            return v.prepare_continuation(json.dumps({"targets": [{"token_id": i} for i in ids]}))
+        x, y = prepare([7, 4]), prepare([4, 7])
+        rows = [case.decision_logits(a, 2) for case in (x, y)]
+        rivals = [0, 6]
+        gain = math.fsum([rows[0][6], -rows[0][0], rows[1][0], -rows[1][6]])
+        policy = dict(kind="matched_outside", rivals=rivals, at_decision=2, assignment="max_total_margin")
+        plan = dict(policy=policy, max_distance=1/64)
+        report, candidate = x.propose_role_doublet(y, a, json.dumps(plan))
+        self.assertEqual(report["assignment"]["swap_gain"], gain)
+        self.assertEqual(report["assignment"]["assigned"], rivals[::-1] if gain > 0 else rivals)
+        self.assertEqual(report["candidate_artifact_id"], candidate.artifact_id if candidate else None)
+        self.assertNotIn("intermediate_json", report)
+        held, none = x.propose_role_doublet(y, a, json.dumps(dict(plan, max_distance=0)))
+        self.assertEqual((held["status"], held["second"], none), ("first_refused", None, None))
+        for bad, payload in [(x, json.dumps(plan)), (prepare([4, 1]), json.dumps(plan)),
+                             (y, json.dumps(dict(plan, policy=dict(policy, rivals=[0, 0])))),
+                             (y, json.dumps(plan) + " " * 512)]:
+            with self.assertRaises(ValueError):
+                x.propose_role_doublet(bad, a, payload)
+        self.assertEqual(a.to_json(), before)
+
     def test_successor_credit_falls_back_and_holds_without_mutating_origin(self):
         v = self.readout([2, 1, 7, 0, 4])
         a = st.NativeCausalLmBoundRoleArtifact.from_readouts([v], SHARED, [0.25]*9, 1., site="residual")
@@ -171,6 +199,26 @@ class BoundRoleTest(unittest.TestCase):
         short = view.prepare_continuation('{"targets":[{"token_id":4}]}')
         with self.assertRaises((ValueError, RuntimeError)):
             short.score(role, objective_json=obj)
+
+    def test_third_competitor_uses_unmasked_row_and_never_mutates_inference(self):
+        v = self.readout([2, 1, 7, 0, 4])
+        a = st.NativeCausalLmBoundRoleArtifact.from_readouts([v], SHARED, [0.25] * 9, 1., site="residual")
+        pool = [6, 7, 4, 2, 0]
+        case = v.prepare_continuation('{"targets":[{"token_id":7},{"token_id":4}]}')
+        z = case.decision_logits(a, 2)
+        allowed = [i for i in pool if i not in (7, 4)]
+        hard = min(allowed, key=lambda i: (-z[i], i))
+        plain = case.score(a)
+        for mode, third in [("hardest", hard), ("first_eligible", allowed[0])]:
+            recipe = json.dumps(dict(at_decision=2, outside_rival=dict(pool=pool, selection=mode)))
+            score = case.score(a, objective_json=recipe)
+            self.assertEqual(score["mean_nll"], plain["mean_nll"])
+            self.assertNotIn("outside_rival", score["steps"][0])
+            exp = score["steps"][1]["outside_rival"]
+            self.assertEqual((exp["rival_id"], exp["hardest_id"], exp["pool_logits"]), (third, hard, [z[i] for i in pool]))
+            peak = max(z[i] for i in (4, 7, third))
+            self.assertAlmostEqual(exp["nll"], peak-z[4]+math.log(sum(math.exp(z[i]-peak) for i in (4, 7, third))), places=13)
+        self.assertEqual(case.decision_logits(a, 2), z)
 
     def test_first_source_plane_forms_are_training_only_and_bounded(self):
         view = self.readout([2, 1, 7, 0, 4])

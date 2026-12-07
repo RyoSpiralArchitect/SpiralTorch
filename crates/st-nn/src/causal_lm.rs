@@ -43,6 +43,12 @@ mod prefix_signal;
 mod value_read;
 pub use value_read::CausalLmValueReadSignal;
 mod bound_role_objective;
+mod role_doublet;
+pub use role_doublet::{
+    CausalLmDoubletAssignment, CausalLmDoubletPolicy, CausalLmMatchedOutsideAssignment,
+    CausalLmRoleDoubletPlan, CausalLmRoleDoubletReport, CausalLmRoleDoubletStatus,
+    CausalLmRoleDoubletUpdate,
+};
 mod projection_probe;
 mod qkv_training;
 mod quartet_projection;

@@ -58,6 +58,8 @@ pub use rival_transition::CausalLmDecisionRivalTransition;
 mod content_precision;
 #[path = "bound_role_continuation.rs"]
 mod continuation;
+#[path = "bound_doublet_step.rs"]
+mod doublet;
 #[path = "bound_role_endpoint.rs"]
 mod endpoint;
 #[path = "bound_role_gradient_trials.rs"]

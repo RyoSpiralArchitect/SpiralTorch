@@ -253,6 +253,12 @@ impl NativeCausalLmBoundRoleArtifact {
                     Some(CausalLmBoundRoleObjective::BoundPair { .. }) => {
                         "spiraltorch.bound_role_continuation_pair_step.v1"
                     }
+                    Some(CausalLmBoundRoleObjective::BoundPairAt { .. }) => {
+                        "spiraltorch.bound_role_continuation_decision_pair_step.v1"
+                    }
+                    Some(CausalLmBoundRoleObjective::OutsideRivalAt { .. }) => {
+                        "spiraltorch.bound_role_continuation_outside_rival_step.v1"
+                    }
                     Some(CausalLmBoundRoleObjective::RivalAt { .. }) => {
                         "spiraltorch.bound_role_continuation_decision_rival_step.v1"
                     }

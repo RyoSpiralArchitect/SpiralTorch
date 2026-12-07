@@ -290,6 +290,27 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }
 
+    #[wasm_bindgen(js_name=proposeRoleDoublet)]
+    pub fn propose_role_doublet(
+        &self,
+        other: &NativeCausalLmPreparedBoundRoleContinuation,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        plan_json: JsString,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        use st_nn::causal_lm::CausalLmRoleDoubletPlan as Plan;
+        let text = bounded_json_string_from_js(
+            &plan_json,
+            Plan::MAX_JSON_BYTES as u64,
+            "role doublet plan",
+        )?;
+        let plan = Plan::from_json(text.as_bytes()).map_err(js_error)?;
+        let u = self
+            .0
+            .propose_role_doublet(&other.0, &artifact.0, &plan)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+
     #[wasm_bindgen(js_name=compareDecisionRivalsJson)]
     pub fn compare_decision_rivals_json(
         &self,

@@ -24,5 +24,32 @@ try{
  const short=own(v.prepareContinuation(wire({targets:[{token_id:7}]})));
  assert.throws(()=>short.scoreJson(a,undefined,undefined,obj));
  assert.throws(()=>sample.scoreJson(a,undefined,wire({rivals:1,mix:0.5}),obj));
+ const inside=own(v.prepareContinuation(wire({targets:[{token_id:7},{token_id:s.prefix[0]}]})));
+ const z=Array.from(inside.decisionLogits(a,2)),pool=[6,3,9,4,2];
+ const eligible=pool.filter(i=>!s.binding.positions.map(p=>s.prefix[p]).includes(i));
+ const hard=[...eligible].sort((i,j)=>z[j]-z[i]||i-j)[0];
+ for(const [selection,third] of [['hardest',hard],['first_eligible',eligible[0]]]){
+   const recipe=wire({at_decision:2,outside_rival:{pool,selection}});
+   const r=JSON.parse(inside.scoreJson(a,undefined,undefined,recipe));
+   assert.equal(r.mean_nll,JSON.parse(inside.scoreJson(a)).mean_nll);
+   assert(!('outside_rival' in r.steps[0]));
+   const exp=r.steps[1].outside_rival;
+   assert.deepEqual([exp.rival_id,exp.hardest_id,exp.pool_logits],[third,hard,pool.map(i=>z[i])]);
+   assert(!('outside_rival' in JSON.parse(sample.scoreJson(a,undefined,undefined,recipe)).steps[1]));
+ }
+ assert.deepEqual(Array.from(inside.decisionLogits(a,2)),z);
+ const peer=own(v.prepareContinuation(wire({targets:[{token_id:s.prefix[0]},{token_id:s.prefix[2]}]})));
+ const rivals=[0,6], zz=peer.decisionLogits(a,2), gain=(z[6]-z[0])+(zz[0]-zz[6]);
+ const plan={max_distance:1/64,policy:{kind:'matched_outside',at_decision:2,rivals,assignment:'max_total_margin'}};
+ const saved=a.toJson(), d=own(inside.proposeRoleDoublet(peer,a,wire(plan))), dr=JSON.parse(d.reportJson());
+ assert.deepEqual(dr.assignment.assigned,gain>0?[6,0]:rivals);assert.equal(dr.assignment.swap_gain,gain);
+ assert(!('intermediate_json' in dr));
+ const final=d.takeArtifact();assert.equal(final?.artifactId??null,dr.candidate_artifact_id);
+ if(final)own(final);assert(d.takeArtifact()==null);
+ const held=own(inside.proposeRoleDoublet(peer,a,wire({...plan,max_distance:0})));
+ const hr=JSON.parse(held.reportJson());assert.deepEqual([hr.status,hr.second],['first_refused',null]);
+ assert(held.takeArtifact()==null);assert.throws(()=>inside.proposeRoleDoublet(inside,a,wire(plan)));
+ assert.throws(()=>inside.proposeRoleDoublet(peer,a,wire({...plan,policy:{...plan.policy,rivals:[0,0]}})));
+ assert.equal(a.toJson(),saved);
  console.log('decision-specific WASM score, update and invalid position: OK');
 }finally{for(const x of owned.reverse())x.free()}

@@ -13,8 +13,8 @@ pub use gradient_components::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
 };
 use st_tensor::classification::{
-    BoundPairComponent, BoundPairLogpRow, BoundPairScore, LogpRowSeed, RivalCrossEntropy,
-    RivalRowScore,
+    BoundOutsideRival, BoundOutsideScore, BoundPairComponent, BoundPairLogpRow, BoundPairScore,
+    LogpRowSeed, RivalCrossEntropy, RivalRowScore,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -83,6 +83,8 @@ pub struct CausalLmBoundRoleContinuationStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_pair: Option<BoundPairScore>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_rival: Option<BoundOutsideScore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub foil: Option<CausalLmBoundRoleContinuationFoil>,
 }
 
@@ -100,6 +102,10 @@ pub struct CausalLmBoundRoleContinuationReport {
     pub competition_decision: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_pair: Option<BoundPairComponent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_pair_decision: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_rival: Option<BoundOutsideRival>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mean_objective_nll: Option<f64>,
     pub greedy_hits: usize,
@@ -355,9 +361,6 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             r.validate(self.target_count())?;
         }
         let cue = artifact.generation_cue(&self.snapshots[0])?;
-        let with_pair = recipes
-            .iter()
-            .any(|r| matches!(r, Some(CausalLmBoundRoleObjective::BoundPair { .. })));
         let width = differentiate.then(|| artifact.role_parameters().len());
         let mut lanes = recipes.map(|r| ObjectiveLane::new(r, self.target_count(), width));
         let mut sum = Sum::default();
@@ -376,7 +379,10 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             )?;
             let logits = z.data();
             let raw = raw_score(logits, target.token_id);
-            let pair = with_pair
+            let pair = recipes
+                .iter()
+                .flatten()
+                .any(|r| r.bound_pair_for(i + 1).is_some())
                 .then(|| BoundPairLogpRow::new(logits, target.token_id, view.bound_token_ids()))
                 .transpose()?;
             let target_logit = f64::from(logits[target.token_id]);
@@ -404,6 +410,7 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 nll: raw.nll,
                 competition: None,
                 bound_pair: None,
+                outside_rival: None,
                 foil,
             };
             for (lane_index, lane) in lanes.iter_mut().enumerate() {
@@ -434,6 +441,18 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                     None,
                     None,
                     Some(bound_pair),
+                ),
+                Some(CausalLmBoundRoleObjective::BoundPairAt { bound_pair, .. }) => (
+                    "spiraltorch.bound_role_continuation_decision_pair_score.v1",
+                    None,
+                    None,
+                    Some(bound_pair),
+                ),
+                Some(CausalLmBoundRoleObjective::OutsideRivalAt { .. }) => (
+                    "spiraltorch.bound_role_continuation_outside_rival_score.v1",
+                    None,
+                    None,
+                    Some(BoundPairComponent::Conditional),
                 ),
                 Some(CausalLmBoundRoleObjective::Rival(r)) => (
                     "spiraltorch.bound_role_continuation_rival_score.v1",
@@ -467,6 +486,19 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                     competition,
                     competition_decision,
                     bound_pair,
+                    bound_pair_decision: match lane.recipe {
+                        Some(
+                            CausalLmBoundRoleObjective::BoundPairAt { at_decision, .. }
+                            | CausalLmBoundRoleObjective::OutsideRivalAt { at_decision, .. },
+                        ) => Some(at_decision),
+                        _ => None,
+                    },
+                    outside_rival: match lane.recipe {
+                        Some(CausalLmBoundRoleObjective::OutsideRivalAt {
+                            outside_rival, ..
+                        }) => Some(outside_rival),
+                        _ => None,
+                    },
                     mean_objective_nll: lane.recipe.map(|_| lane.loss.mean(n)),
                     greedy_hits,
                     foil_count,

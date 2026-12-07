@@ -62,6 +62,289 @@ fn fixture() -> (
 }
 
 #[test]
+fn matched_doublet_fixes_each_rival_and_matches_manual_sequential_proposals() {
+    use crate::causal_lm::{CausalLmRoleDoubletPlan, CausalLmRoleDoubletStatus::*};
+    let (v, a) = fixture();
+    let x = sample(&v, &[7, 3]);
+    let y = sample(&v, &[3, 7]);
+    let before = a.to_json().unwrap();
+    for mode in ["ordered", "max_total_margin"] {
+        let plan=CausalLmRoleDoubletPlan::from_json(format!(r#"{{"observe_intermediate":true,"max_distance":0.015625,"policy":{{"kind":"matched_outside","at_decision":2,"rivals":[0,4],"assignment":"{mode}"}}}}"#).as_bytes()).unwrap();
+        let u = x.propose_role_doublet(&y, &a, &plan).unwrap();
+        let assignment = u.report.assignment.as_ref().unwrap();
+        let rows = [
+            x.decision_logits(&a, 2, None).unwrap(),
+            y.decision_logits(&a, 2, None).unwrap(),
+        ];
+        let z = rows.map(|v| [f64::from(v[0]), f64::from(v[4])]);
+        assert_eq!(assignment.rival_logits, z);
+        let swap = (z[0][1] - z[0][0]) + (z[1][0] - z[1][1]);
+        let ids = if mode == "max_total_margin" && swap > 0. {
+            [4, 0]
+        } else {
+            [0, 4]
+        };
+        assert_eq!(assignment.assigned, ids);
+        let recipe = |id| {
+            Some(CausalLmBoundRoleObjective::from_json(format!(r#"{{"at_decision":2,"outside_rival":{{"pool":[{id},3,7],"selection":"first_eligible"}}}}"#).as_bytes()).unwrap())
+        };
+        let single = plan.single().unwrap();
+        let first = a
+            .propose_continuation_nll_with_objective(&[&x], &single, recipe(ids[0]))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&u.report.first).unwrap(),
+            serde_json::to_value(&first.report).unwrap()
+        );
+        if let Some(mid) = first.artifact {
+            assert_eq!(
+                u.report.intermediate_json.as_deref(),
+                Some(mid.to_json().unwrap().as_str())
+            );
+            let second = mid
+                .propose_continuation_nll_with_objective(&[&y], &single, recipe(ids[1]))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(u.report.second).unwrap(),
+                serde_json::to_value(second.report).unwrap()
+            );
+            assert_eq!(
+                u.artifact.as_ref().map(|r| r.artifact_id()),
+                second
+                    .artifact
+                    .as_ref()
+                    .filter(|r| r.artifact_id() != a.artifact_id())
+                    .map(|r| r.artifact_id())
+            );
+        } else {
+            assert_eq!(u.report.status, FirstRefused);
+            assert!(u.artifact.is_none() && u.report.second.is_none());
+        }
+        assert_eq!(a.to_json().unwrap(), before);
+    }
+    let plan = CausalLmRoleDoubletPlan::from_json(
+        br#"{"max_distance":0.015625,"policy":{"kind":"shared"}}"#,
+    )
+    .unwrap();
+    let u = x.propose_role_doublet(&y, &a, &plan).unwrap();
+    assert_eq!(u.report.status, Accepted);
+    assert!(u.report.intermediate_json.is_none());
+    assert_eq!(
+        u.report.first.candidate_artifact_id.as_deref(),
+        Some(u.report.second.unwrap().origin_artifact_id.as_str())
+    );
+}
+
+#[test]
+fn doublet_refusals_do_not_publish_a_half_update_and_malformed_pairs_project_nothing() {
+    use crate::causal_lm::{CausalLmRoleDoubletPlan, CausalLmRoleDoubletStatus::*};
+    let (v, a) = fixture();
+    let plan=CausalLmRoleDoubletPlan::from_json(br#"{"observe_intermediate":true,"max_distance":0.015625,"policy":{"kind":"shared","objective":{"bound_pair":"conditional"}}}"#).unwrap();
+    let path = "transformer.h.1.mlp";
+    let same = v
+        .layout()
+        .0
+        .model
+        .prepare_bound_role_readout(
+            path,
+            &[2, 1, 7, 0, 7],
+            1024,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: [2, 4],
+                axes: vec![0, 2],
+            },
+        )
+        .unwrap();
+    let frozen = sample(&same, &[7]);
+    let prior = a.to_json().unwrap();
+    let mut reached = false;
+    for gold in [7, 3] {
+        let active = sample(&v, &[gold]);
+        let stop = frozen.propose_role_doublet(&active, &a, &plan).unwrap();
+        assert_eq!(stop.report.status, FirstRefused);
+        assert!(stop.artifact.is_none() && stop.report.second.is_none());
+        let u = active.propose_role_doublet(&frozen, &a, &plan).unwrap();
+        if u.report.status == SecondRefused {
+            assert!(u.report.intermediate_json.is_some() && u.report.second.is_some());
+            reached = true;
+        }
+        assert!(u.artifact.is_none() && u.report.candidate_artifact_id.is_none());
+    }
+    assert!(reached);
+    assert_eq!(a.to_json().unwrap(), prior);
+    let q = sample(&v, &[7]);
+    let outside = sample(&v, &[4]);
+    let rule=CausalLmRoleDoubletPlan::from_json(br#"{"max_distance":0.01,"policy":{"kind":"matched_outside","at_decision":1,"rivals":[0,4],"assignment":"ordered"}}"#).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::causal_lm::decoder::work_counts::take();
+    assert!(q.propose_role_doublet(&q, &a, &rule).is_err());
+    assert!(q.propose_role_doublet(&outside, &a, &rule).is_err());
+    assert!(q.propose_role_doublet(&frozen, &a, &rule).is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(crate::causal_lm::decoder::work_counts::take(), [0; 3]);
+}
+
+#[test]
+fn outside_rival_changes_only_supervised_in_pair_rows_and_rejects_bad_pools() {
+    let (v, role) = fixture();
+    let parse = CausalLmBoundRoleObjective::from_json;
+    for s in [
+        r#"{"at_decision":2,"outside_rival":{"selection":"invalid","pool":[0,2,3]}}"#,
+        r#"{"at_decision":0,"outside_rival":{"selection":"hardest","pool":[0,2,3]}}"#,
+        r#"{"at_decision":2,"outside_rival":{"selection":"hardest","pool":[0,2,2]}}"#,
+        r#"{"at_decision":2,"outside_rival":{"selection":"hardest","pool":[0,2,3],"mask":true}}"#,
+    ] {
+        assert!(parse(s.as_bytes()).is_err());
+    }
+    let recipe =
+        parse(br#"{"at_decision":2,"outside_rival":{"selection":"hardest","pool":[2,3,4,5,7]}}"#)
+            .unwrap();
+    let conditional = parse(br#"{"at_decision":2,"bound_pair":"conditional"}"#).unwrap();
+    for y in [4, 7] {
+        let two = sample(&v, &[3, y]);
+        let alt = two.score_pass(&role, None, true, Some(recipe)).unwrap();
+        let base = two
+            .score_pass(&role, None, true, Some(conditional))
+            .unwrap();
+        assert_eq!(alt.report.mean_nll, base.report.mean_nll);
+        assert_eq!(alt.report.bound_pair_decision, Some(2));
+        assert!(
+            alt.report.steps[0].outside_rival.is_none() && alt.report.steps[0].bound_pair.is_none()
+        );
+        assert_eq!(alt.report.steps[1].outside_rival.is_some(), y == 7);
+        if y == 4 {
+            assert_eq!(
+                alt.report.mean_objective_nll,
+                base.report.mean_objective_nll
+            );
+            assert_eq!(alt.mean_logp_gradient, base.mean_logp_gradient);
+        } else {
+            let loss = alt.report.steps[1].outside_rival.as_ref().unwrap().nll;
+            assert_eq!(
+                alt.report.mean_objective_nll,
+                Some((alt.report.steps[0].nll + loss) / 2.)
+            );
+            assert_ne!(alt.mean_logp_gradient, base.mean_logp_gradient);
+        }
+    }
+    let invalid =
+        parse(br#"{"at_decision":2,"outside_rival":{"selection":"hardest","pool":[0,3,999]}}"#)
+            .unwrap();
+    let two = sample(&v, &[3, 4]);
+    let one = sample(&v, &[7]);
+    let plan = CausalLmBoundRoleNllPlan::from_json(br#"{"cases":[{},{}],"max_distance":0.015625}"#)
+        .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::causal_lm::decoder::work_counts::take();
+    assert!(two
+        .score_with_objective(&role, None, Some(invalid))
+        .is_err());
+    assert!(role
+        .propose_continuation_nll_with_objective(&[&two, &one], &plan, Some(recipe))
+        .is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(crate::causal_lm::decoder::work_counts::take(), [0; 3]);
+}
+
+#[test]
+fn selected_pair_keeps_other_decisions_on_full_ce_in_loss_and_pullback() {
+    let (v, role) = fixture();
+    let two = sample(&v, &[7, 4]); // The first gold is in the bound pair; the second is outside.
+    let first = sample(&v, &[7]);
+    let second = sample(&v.with_suffix(&[7]).unwrap(), &[4]);
+    let full = two.score(&role, None).unwrap();
+    for component in [
+        BoundPairComponent::Membership,
+        BoundPairComponent::Conditional,
+    ] {
+        let all = Some(CausalLmBoundRoleObjective::BoundPair {
+            bound_pair: component,
+        });
+        for k in [1, 2] {
+            let obj = Some(CausalLmBoundRoleObjective::BoundPairAt {
+                at_decision: k,
+                bound_pair: component,
+            });
+            let a = first
+                .score_pass(&role, None, true, if k == 1 { all } else { None })
+                .unwrap();
+            let b = second
+                .score_pass(&role, None, true, if k == 2 { all } else { None })
+                .unwrap();
+            let actual = two.score_pass(&role, None, true, obj).unwrap();
+            let report = actual.report;
+            assert_eq!(
+                report.schema,
+                "spiraltorch.bound_role_continuation_decision_pair_score.v1"
+            );
+            assert_eq!(report.bound_pair_decision, Some(k));
+            assert_eq!(report.mean_nll, full.mean_nll);
+            assert!(report.competition_decision.is_none());
+            let expected = (a.report.mean_objective_nll.unwrap_or(a.report.mean_nll)
+                + b.report.mean_objective_nll.unwrap_or(b.report.mean_nll))
+                / 2.;
+            assert!((report.mean_objective_nll.unwrap() - expected).abs() < 1e-14);
+            for (s, base) in report.steps.iter().zip(&full.steps) {
+                assert_eq!(
+                    (s.target_logit, s.target_rank, s.greedy_token_id, s.nll),
+                    (
+                        base.target_logit,
+                        base.target_rank,
+                        base.greedy_token_id,
+                        base.nll
+                    )
+                );
+                assert_eq!(s.bound_pair.is_some(), s.decision == k);
+                if let Some(pair) = &s.bound_pair {
+                    assert_eq!(pair.target_in_pair, k == 1);
+                    assert!((pair.membership_nll + pair.conditional_nll - s.nll).abs() < 1e-13);
+                }
+            }
+            for ((g, x), y) in actual
+                .mean_logp_gradient
+                .unwrap()
+                .into_iter()
+                .zip(a.mean_logp_gradient.unwrap())
+                .zip(b.mean_logp_gradient.unwrap())
+            {
+                assert!((g - (x + y) / 2.).abs() < 1e-12 * (1. + g.abs()));
+            }
+        }
+    }
+    assert!(serde_json::to_value(full)
+        .unwrap()
+        .get("bound_pair_decision")
+        .is_none());
+}
+
+#[test]
+fn decision_pair_rejects_invalid_and_missing_positions_before_training() {
+    let parse = CausalLmBoundRoleObjective::from_json;
+    for s in [
+        r#"{"at_decision":0,"bound_pair":"membership"}"#,
+        r#"{"at_decision":33,"bound_pair":"conditional"}"#,
+        r#"{"at_decision":1,"bound_pair":"conditional","competition":{"rivals":1,"mix":0.5}}"#,
+    ] {
+        assert!(parse(s.as_bytes()).is_err());
+    }
+    let (v, role) = fixture();
+    let a = sample(&v, &[7]);
+    let b = sample(&v, &[7, 4]);
+    let r = parse(br#"{"at_decision":2,"bound_pair":"membership"}"#).unwrap();
+    assert!(a.score_with_objective(&role, None, Some(r)).is_err());
+    let plan = CausalLmBoundRoleNllPlan::from_json(br#"{"cases":[{},{}],"max_distance":0.015625}"#)
+        .unwrap();
+    assert!(role
+        .propose_continuation_nll_with_objective(&[&b, &a], &plan, Some(r))
+        .is_err());
+}
+
+#[test]
 fn decision_rival_loss_and_gradient_are_means_of_the_correct_single_decisions() {
     let (v, role) = fixture();
     let two = sample(&v, &[7, 4]);
@@ -365,7 +648,7 @@ fn decision_rival_rejects_missing_positions_and_invalid_banks_before_projection(
         r#"{"at_decision":33,"competition":{"rivals":1,"mix":0.5}}"#,
         r#"{"at_decision":2,"competition":{"rivals":1,"mix":1.5}}"#,
         r#"{"at_decision":2,"rivals":1,"mix":0.5}"#,
-        r#"{"at_decision":2,"bound_pair":"conditional"}"#,
+        r#"{"at_decision":2,"bound_pair":"unknown"}"#,
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }

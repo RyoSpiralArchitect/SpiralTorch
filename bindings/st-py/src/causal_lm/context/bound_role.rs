@@ -483,6 +483,27 @@ impl PyPreparedBoundRoleContinuation {
         Ok((report, u.artifact.map(PyBoundRoleArtifact)))
     }
 
+    /// Propose two sequential, immutable steps. Only a completed doublet returns a final role.
+    fn propose_role_doublet(
+        &self,
+        py: Python<'_>,
+        other: PyRef<'_, PyPreparedBoundRoleContinuation>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        plan_json: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+        use st_nn::causal_lm::CausalLmRoleDoubletPlan as Plan;
+        let bytes = session_input::payload_with_limit(plan_json, Plan::MAX_JSON_BYTES)?;
+        let plan = Plan::from_json(bytes.as_bytes()).map_err(error)?;
+        let (b, a) = (&other.0, &artifact.0);
+        let u = py
+            .detach(|| self.0.propose_role_doublet(b, a, &plan))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(PyBoundRoleArtifact),
+        ))
+    }
+
     #[pyo3(signature=(origin, trial, decision, *, role_release_json=None))]
     fn compare_decision_rivals(
         &self,

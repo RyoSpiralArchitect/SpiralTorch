@@ -910,7 +910,18 @@ class _BoundPairRow(TypedDict):
     membership_nll: float
     conditional_nll: float
 
+class _BoundOutsideRecipe(TypedDict):
+    selection: Literal["hardest", "first_eligible"]
+    pool: list[int]
+
+class _BoundOutsideScore(TypedDict):
+    rival_id: int
+    hardest_id: int
+    pool_logits: list[float]
+    nll: float
+
 class _BoundRoleContinuationOptionalFoil(TypedDict, total=False):
+    outside_rival: _BoundOutsideScore
     bound_pair: _BoundPairRow
     competition: _BoundRoleRivalRow
     foil: _BoundRoleContinuationFoil
@@ -926,13 +937,16 @@ class _BoundRoleContinuationStep(_BoundRoleContinuationOptionalFoil):
     nll: float
 
 class _BoundRoleContinuationOptionalSchedule(TypedDict, total=False):
+    outside_rival: _BoundOutsideRecipe
     bound_pair: Literal["membership", "conditional"]
+    bound_pair_decision: int
     competition: _BoundRoleRivalRecipe
+    competition_decision: int
     mean_objective_nll: float
     role_release: _BoundRoleReleaseSettings
 
 class _BoundRoleContinuationScore(_BoundRoleContinuationOptionalSchedule):
-    schema: Literal["spiraltorch.bound_role_continuation_score.v1", "spiraltorch.bound_role_continuation_rival_score.v1", "spiraltorch.bound_role_continuation_pair_score.v1"]
+    schema: Literal["spiraltorch.bound_role_continuation_score.v1", "spiraltorch.bound_role_continuation_rival_score.v1", "spiraltorch.bound_role_continuation_pair_score.v1", "spiraltorch.bound_role_continuation_decision_rival_score.v1", "spiraltorch.bound_role_continuation_decision_pair_score.v1", "spiraltorch.bound_role_continuation_outside_rival_score.v1"]
     preparation_id: str
     artifact_id: str
     mean_nll: float
@@ -953,7 +967,7 @@ class _BoundRoleNllCheck(_BoundRoleOptionalObjectiveGain):
     min_foil_gain: float | None
 
 class _BoundRoleNllReport(TypedDict):
-    schema: Literal["spiraltorch.bound_role_continuation_nll_step.v1", "spiraltorch.bound_role_continuation_rival_step.v1", "spiraltorch.bound_role_continuation_pair_step.v1"]
+    schema: Literal["spiraltorch.bound_role_continuation_nll_step.v1", "spiraltorch.bound_role_continuation_rival_step.v1", "spiraltorch.bound_role_continuation_pair_step.v1", "spiraltorch.bound_role_continuation_decision_rival_step.v1", "spiraltorch.bound_role_continuation_decision_pair_step.v1", "spiraltorch.bound_role_continuation_outside_rival_step.v1"]
     site: _RoleSite
     origin_artifact_id: str
     candidate_artifact_id: str | None
@@ -1062,7 +1076,33 @@ class _WitnessCreditReport(TypedDict):
     witnesses: list[_CreditWitness]
     choice: Literal["hold", "baseline", "norm_only"]
 
+class _MatchedOutsideAssignment(TypedDict):
+    at_decision: int
+    assignment: Literal["ordered", "max_total_margin"]
+    bound_ids: list[int]
+    targets: list[int]
+    rivals: list[int]
+    target_logits: list[float]
+    rival_logits: list[list[float]]
+    swap_gain: float
+    assigned: list[int]
+
+class _RoleDoubletOptional(TypedDict, total=False):
+    assignment: _MatchedOutsideAssignment
+    intermediate_json: str
+
+class _RoleDoubletReport(_RoleDoubletOptional):
+    schema: Literal["spiraltorch.bound_role_doublet.v1"]
+    origin_artifact_id: str
+    candidate_artifact_id: str | None
+    preparations: list[str]
+    max_distance: float
+    status: Literal["first_refused", "second_refused", "returned_to_origin", "accepted"]
+    first: _BoundRoleNllReport
+    second: _BoundRoleNllReport | None
+
 class NativeCausalLmPreparedBoundRoleContinuation:
+    def propose_role_doublet(self, other: NativeCausalLmPreparedBoundRoleContinuation, artifact: NativeCausalLmBoundRoleArtifact, plan_json: str | bytes) -> tuple[_RoleDoubletReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def propose_witnessed_successor_credit(self, artifact: NativeCausalLmBoundRoleArtifact, left: NativeCausalLmPreparedBoundRoleContinuation, right: NativeCausalLmPreparedBoundRoleContinuation, competition_json: str | bytes, *, max_distance: float, role_release_json: str | bytes | None = None) -> tuple[_WitnessCreditReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def propose_successor_credit(self, artifact: NativeCausalLmBoundRoleArtifact, competition_json: str | bytes, *, max_distance: float, policy: Literal["baseline_protected", "origin_guarded"] = "baseline_protected", role_release_json: str | bytes | None = None) -> tuple[_SuccessorCreditReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def decision_gradient_trials(self, artifact: NativeCausalLmBoundRoleArtifact, decision: int, competition_json: str | bytes, *, max_distance: float, role_release_json: str | bytes | None = None) -> _BoundGradientTrials | None: ...

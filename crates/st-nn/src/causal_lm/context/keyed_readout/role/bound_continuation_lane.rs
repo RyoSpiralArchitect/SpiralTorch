@@ -31,19 +31,25 @@ impl ObjectiveLane {
     ) -> CausalLmResult<Option<LogpRowSeed>> {
         let active = self.direction.is_some() && common.role_scale != 0.;
         let mut step = common.clone();
-        let seed = match self.recipe {
-            Some(CausalLmBoundRoleObjective::BoundPair { bound_pair }) => {
+        let seed = match self.recipe.and_then(|r| r.bound_pair_for(step.decision)) {
+            Some(bound_pair) => {
                 let p = partition.ok_or("missing observed vocabulary partition")?;
                 let score = p.score();
-                self.loss.add(bound_pair.nll(score));
                 step.bound_pair = Some(score);
-                if active {
-                    Some(p.seed(bound_pair)?)
+                if let Some(CausalLmBoundRoleObjective::OutsideRivalAt { outside_rival, .. }) =
+                    self.recipe
+                {
+                    let row = outside_rival.evaluate(p, active)?;
+                    self.loss.add(row.nll);
+                    step.outside_rival = row.expansion;
+                    row.seed
                 } else {
-                    None
+                    self.loss.add(bound_pair.nll(score));
+                    active.then(|| p.seed(bound_pair)).transpose()?
                 }
             }
-            recipe => {
+            None => {
+                let recipe = self.recipe;
                 let mut dense = active
                     .then(|| raw.logp_seed(logits, step.target_id))
                     .transpose()?;
