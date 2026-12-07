@@ -19,10 +19,11 @@ impl Stored {
         {
             return Err("transfer requires pinned lexical and set-supervised sources".into());
         }
-        // Recover the exact scope artifact, including the original training prior and admission rule.
+        // The scope pin precedes transfer, rank admission and local support.
         let mut scope = w.clone();
         scope.transfer = None;
         scope.admission = None;
+        scope.support = None;
         scope.schema = scope.rank_schema().into();
         if format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&scope)?))
             != self.source_scope_selector_id
