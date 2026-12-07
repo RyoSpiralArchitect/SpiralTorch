@@ -30,7 +30,8 @@ impl Stored {
             return Err("transferred scope source pin mismatch".into());
         }
         let lex: Wire = serde_json::from_str(&self.lexical_json)?;
-        if lex.admission.is_some()
+        if lex.anchor.is_some()
+            || lex.admission.is_some()
             || lex.transfer.is_some()
             || lex.frozen.is_some()
             || lex.set.is_some()
@@ -61,7 +62,13 @@ impl NativeCausalLmSpanKeySelector {
     pub fn with_frozen_scope(&self, scope: &Self) -> CausalLmResult<Self> {
         if !matches!(
             scope.wire.schema.as_str(),
-            SET_SCHEMA | CONTRAST_SCHEMA | CROSSED_SCHEMA | POLAR_SCHEMA
+            SET_SCHEMA
+                | CONTRAST_SCHEMA
+                | CROSSED_SCHEMA
+                | POLAR_SCHEMA
+                | DECISION_MARGIN_SCHEMA
+                | BLOCK_SCHEMA
+                | ANCHOR_SCHEMA
         ) || scope.wire.set.is_none()
             || !matches!(self.wire.schema.as_str(), SCHEMA | CARRIER_SCHEMA)
             || self.wire.mode != Mode::Both

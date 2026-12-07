@@ -188,6 +188,8 @@ mod tests {
                 residual::Objective::Aligned,
                 None,
                 &[[0, 1, 2, 3]],
+                None,
+                None,
             )
         };
         let w = [0.2, 0.55, -0.42, 0.3];

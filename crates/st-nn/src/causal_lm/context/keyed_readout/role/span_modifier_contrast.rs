@@ -9,6 +9,7 @@ pub(super) enum Basis {
     FixedCarrier,
     GovernorInteraction,
     PolarizedCarrier,
+    PolarizedGoverned,
 }
 impl Basis {
     pub(super) fn legacy(&self) -> bool {
@@ -20,6 +21,7 @@ impl Basis {
             "fixed_carrier" => Ok(Self::FixedCarrier),
             "governor_interaction" => Ok(Self::GovernorInteraction),
             "polarized_carrier" => Ok(Self::PolarizedCarrier),
+            "polarized_governed" => Ok(Self::PolarizedGoverned),
             _ => Err("unknown scope modifier basis".into()),
         }
     }
@@ -29,6 +31,7 @@ impl Basis {
             Self::FixedCarrier => Feature::LocalModifierCarrier,
             Self::GovernorInteraction => Feature::LocalGovernorInteraction,
             Self::PolarizedCarrier => Feature::LocalPolarizedCarrier,
+            Self::PolarizedGoverned => Feature::LocalPolarizedGoverned,
         }
     }
 }

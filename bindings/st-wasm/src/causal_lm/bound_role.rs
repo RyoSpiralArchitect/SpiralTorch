@@ -898,6 +898,25 @@ impl NativeCausalLmSpanKeySelector {
     pub fn frozen_selector_id(&self) -> Option<String> {
         self.0.frozen_selector_id().map(str::to_owned)
     }
+    #[wasm_bindgen(js_name=scopeRivalGeometryJson)]
+    pub fn scope_rival_geometry_json(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        model: &NativeCausalLm,
+        path: &JsString,
+        plan_json: &JsString,
+    ) -> Result<String, JsValue> {
+        use st_nn::causal_lm::CausalLmSpanRivalPlan as Plan;
+        let site = geometry_site(path)?;
+        let raw =
+            bounded_json_string_from_js(plan_json, Plan::MAX_BYTES as u64, "span rival probe")?;
+        let plan = Plan::from_json(raw.as_bytes()).map_err(js_error)?;
+        let report = self
+            .0
+            .scope_rival_geometry(&head.0, &model.model, &site, &plan)
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
     #[wasm_bindgen(js_name=fitScopeResidual)]
     pub fn fit_scope_residual(
         &self,

@@ -204,6 +204,43 @@ impl Stored {
             final_balanced_bce: f64::from(f32::from_bits(self.bce_bits[1])),
         }
     }
+    fn null_score(&self, scores: [f64; 3], lanes: [[f64; 2]; 3], margin: f64) -> f64 {
+        let x = features(scores, lanes, margin);
+        let w = self.weight_bits.map(|v| f64::from(f32::from_bits(v)));
+        -shift(
+            &x,
+            &w,
+            f64::from(f32::from_bits(self.bias_bits)),
+            self.evidence,
+        )
+    }
+    /// Lanes and weights are fixed. Only the top score and its lead vary inside a winner region.
+    pub(super) fn null_vjp(
+        &self,
+        scores: [f64; 3],
+        lanes: [[f64; 2]; 3],
+        margin: f64,
+    ) -> (f64, [f64; 3]) {
+        let null = self.null_score(scores, lanes, margin);
+        if self.evidence == Evidence::Offset {
+            return (null, [0.; 3]);
+        }
+        let (j, runner) = leader(scores);
+        let (top, dt) = decision_margin::extrema(scores, None);
+        let slope = |idx: usize, x: f64| {
+            -f64::from(f32::from_bits(self.weight_bits[idx])) / ((1. + x.abs()) * (1. + x.abs()))
+        };
+        let a = slope(0, top);
+        if top == runner {
+            return (null, dt.map(|d| d * a));
+        }
+        let (_, dr) = decision_margin::extrema(scores, Some(j));
+        let b = slope(1, top - runner);
+        (
+            null,
+            std::array::from_fn(|i| a * dt[i] + b * (dt[i] - dr[i])),
+        )
+    }
     pub(super) fn decision(
         &self,
         scores: [f64; 3],
@@ -211,15 +248,8 @@ impl Stored {
         margin: f64,
         complete_markers: bool,
     ) -> CausalLmSpanRankAdmissionDecision {
-        let x = features(scores, lanes, margin);
         let (best, second) = leader(scores);
-        let w = self.weight_bits.map(|v| f64::from(f32::from_bits(v)));
-        let null_score = -shift(
-            &x,
-            &w,
-            f64::from(f32::from_bits(self.bias_bits)),
-            self.evidence,
-        );
+        let null_score = self.null_score(scores, lanes, margin);
         CausalLmSpanRankAdmissionDecision {
             source_selector_id: self.source_selector_id.clone(),
             lexical_selector_id: self.lexical_selector_id.clone(),
@@ -382,6 +412,96 @@ impl NativeCausalLmSpanKeySelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_margin_heads_match_dense_and_score_space_differences() {
+        let mut gate = Stored {
+            source_selector_id: String::new(),
+            lexical_selector_id: String::new(),
+            plan_id: String::new(),
+            evidence: Evidence::Lanes,
+            bias_bits: 0.2f32.to_bits(),
+            weight_bits: [0.4f32, -0.3, 0.27, -0.2, 0.1, 0.2, 0.1, -0.1].map(f32::to_bits),
+            cases: 4,
+            positives: 2,
+            null_cases: 2,
+            updates: 1,
+            bce_bits: [0; 2],
+        };
+        let lanes = [[0.5, -0.3], [0.2, 0.4], [-0.1, -0.8]];
+        for mode in [Evidence::Offset, Evidence::Scores, Evidence::Lanes] {
+            gate.evidence = mode;
+            for y in [0, 2, 3] {
+                let at = |z| {
+                    let (null, dn) = gate.null_vjp(z, lanes, 0.75);
+                    decision_margin::row(z, y, 0.75, null, dn)
+                };
+                let z = [0.8, 0.1, -0.3];
+                let (_, g) = at(z);
+                for (k, grad) in g.iter().enumerate() {
+                    for i in 0..3 {
+                        let measure = |d: f64| {
+                            let mut zz = z;
+                            zz[i] += d;
+                            at(zz).0[k]
+                        };
+                        assert!(((measure(1e-5) - measure(-1e-5)) / 2e-5 - grad[i]).abs() < 1e-8);
+                    }
+                }
+            }
+        }
+        let z = [1., 1., 0.];
+        let (_, dn) = gate.null_vjp(z, lanes, 0.75);
+        assert_eq!(dn[0], dn[1]);
+        let mut t = Table::new(2, Feature::LocalScopeEffect);
+        t.rows
+            .extend([vec![1., -0.2], vec![-0.3, 0.5], vec![0.1, 0.7]]);
+        let c = std::array::from_fn::<_, 4, _>(|i| fit::Example {
+            lexical: [0.25, -0.5, 0.7],
+            m: [[1, 2], [3, 2], [2, 1]],
+            y: [1, 3, 3, 3][i],
+        });
+        let lane_rows = [lanes; 4];
+        let aux = decision_margin::Batch {
+            gate: &gate,
+            lanes: &lane_rows,
+            required: 0.75,
+            positives: 1,
+        };
+        let pass = |w: &[f64], b| {
+            fit::grouped_gradient(
+                &t,
+                &c,
+                Mode::Both,
+                w,
+                b,
+                &[],
+                residual::Objective::None,
+                None,
+                &[],
+                Some(&aux),
+                None,
+            )
+        };
+        let w = [0.4, -0.1, 0.2, 0.3];
+        let b = 0.15;
+        let v = pass(&w, b);
+        assert!(v.margins.iter().all(|v| *v > 0.));
+        for j in 0..5 {
+            let measure = |d: f64| {
+                let mut w = w;
+                let mut b = b;
+                if j == 4 {
+                    b += d
+                } else {
+                    w[j] += d
+                }
+                let p = pass(&w, b);
+                p.ce + p.margins.iter().sum::<f64>()
+            };
+            let expected = if j == 4 { v.db } else { v.grad[j] };
+            assert!(((measure(1e-5) - measure(-1e-5)) / 2e-5 - expected).abs() < 1e-8);
+        }
+    }
     #[test]
     fn report_json_and_value_expose_the_same_stored_loss() {
         let init = 0.6184724_f32;

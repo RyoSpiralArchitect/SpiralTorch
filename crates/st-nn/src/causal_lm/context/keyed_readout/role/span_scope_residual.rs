@@ -71,6 +71,10 @@ pub struct CausalLmSpanKeyResidualPlan {
     modifier_basis: modifier::Basis,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     quartets: Vec<[usize; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_margin_gate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope_anchor: Option<anchor::Plan>,
 }
 impl CausalLmSpanKeyResidualPlan {
     pub const MAX_BYTES: usize = CausalLmSpanKeyFitPlan::MAX_BYTES;
@@ -92,6 +96,8 @@ impl CausalLmSpanKeyResidualPlan {
             set_supervision: None,
             modifier_basis: modifier::Basis::Governed,
             quartets: Vec::new(),
+            decision_margin_gate: None,
+            scope_anchor: None,
         };
         plan.admit()?;
         Ok(plan)
@@ -100,6 +106,30 @@ impl CausalLmSpanKeyResidualPlan {
     /// The default `governed` preserves the original plan and artifact bytes.
     pub fn with_modifier_basis(mut self, name: &str) -> CausalLmResult<Self> {
         self.modifier_basis = modifier::Basis::parse(name)?;
+        Ok(self)
+    }
+    /// Continue from a pinned polarized scope. Both alternatives start with zero additive deltas.
+    pub fn with_scope_anchor(mut self, selector_id: &str, shared: &str) -> CausalLmResult<Self> {
+        let shared = match shared {
+            "frozen" => anchor::SharedBlock::Frozen,
+            "trainable" => anchor::SharedBlock::Trainable,
+            _ => return Err("expected frozen or trainable shared scope".into()),
+        };
+        self.scope_anchor = Some(anchor::Plan {
+            selector_id: selector_id.into(),
+            shared,
+        });
+        self.admit()?;
+        Ok(self)
+    }
+    /// Add separate candidate and abstention losses at the unchanged serving margin.
+    /// Fit on the original lexical gate identified here; attach it explicitly for serving.
+    pub fn with_decision_margin_gate(mut self, gate_id: &str) -> CausalLmResult<Self> {
+        if !valid_id(gate_id) {
+            return Err("invalid training gate pin".into());
+        }
+        self.decision_margin_gate = Some(gate_id.into());
+        self.admit()?;
         Ok(self)
     }
     /// Couple two placement swaps across opposite governors. Each group is ordered
@@ -135,6 +165,21 @@ impl CausalLmSpanKeyResidualPlan {
     }
     fn admit(&self) -> CausalLmResult<()> {
         self.fit.controls()?;
+        if self.scope_anchor.as_ref().is_some_and(|a| {
+            !valid_id(&a.selector_id)
+                || self.modifier_basis.feature() != Feature::LocalPolarizedGoverned
+                || self.set_supervision.is_none()
+                || self.decision_margin_gate.is_some()
+        }) {
+            return Err("anchored continuation requires pinned, set-supervised governor blocks without a margin gate".into());
+        }
+        if self
+            .decision_margin_gate
+            .as_ref()
+            .is_some_and(|id| !valid_id(id) || self.set_supervision.is_none())
+        {
+            return Err("decision margins need a pinned gate and set supervision".into());
+        }
         let n = self.fit.cases.len();
         if self.fit.mode != Mode::Both
             || !self.fit.features.is_embedding()
@@ -177,6 +222,9 @@ pub(super) struct Frozen {
     pair_count: usize,
 }
 impl Frozen {
+    pub(super) fn lexical_id(&self) -> &str {
+        &self.lexical_selector_id
+    }
     pub(super) fn restore(
         &self,
         w: &Wire,
@@ -195,7 +243,8 @@ impl Frozen {
             return Err("invalid frozen scope controls".into());
         }
         let inner: Wire = serde_json::from_str(&self.lexical_json)?;
-        if inner.admission.is_some()
+        if inner.anchor.is_some()
+            || inner.admission.is_some()
             || inner.frozen.is_some()
             || inner.transfer.is_some()
             || inner.schema != SCHEMA
@@ -273,13 +322,52 @@ pub(super) fn swapped(a: &Observed<'_>, b: &Observed<'_>) -> bool {
 }
 
 impl NativeCausalLmSpanKeySelector {
-    /// Fit a bias-free decoder residual without modifying the supplied lexical artifact, bound head or LM.
+    /// Fit a bias-free decoder residual without modifying the receiver, bound head or LM.
+    /// Ordinarily the receiver is lexical. An anchored continuation instead takes its
+    /// pinned pretrained polarized selector and learns only additive deltas around it.
     pub fn fit_scope_residual(
         &self,
         head: &NativeCausalLmBoundRoleArtifact,
         model: &NativeCausalLm,
         site: &str,
         plan: &CausalLmSpanKeyResidualPlan,
+    ) -> CausalLmResult<Self> {
+        if let Some(anchor) = &plan.scope_anchor {
+            plan.admit()?;
+            anchor.check_source(self)?;
+            return self
+                .base
+                .as_deref()
+                .ok_or("missing polarized lexical prior")?
+                .fit_scope_inner(head, model, site, plan, None, Some(self));
+        }
+        if let Some(id) = &plan.decision_margin_gate {
+            if id != self.selector_id()
+                || !self.wire.features.is_embedding()
+                || self.wire.frozen.is_some()
+            {
+                return Err("fit decision margins on their original lexical admission gate".into());
+            }
+            let gate = self
+                .wire
+                .admission
+                .as_ref()
+                .ok_or("missing trained rank admission")?;
+            let mut wire = self.wire.clone();
+            wire.admission = None;
+            wire.schema = wire.rank_schema().into();
+            return Self::new(wire)?.fit_scope_inner(head, model, site, plan, Some(gate), None);
+        }
+        self.fit_scope_inner(head, model, site, plan, None, None)
+    }
+    fn fit_scope_inner(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        model: &NativeCausalLm,
+        site: &str,
+        plan: &CausalLmSpanKeyResidualPlan,
+        gate: Option<&admission::Stored>,
+        source: Option<&Self>,
     ) -> CausalLmResult<Self> {
         let policy = self.wire.policy;
         self.admit(head, policy)?;
@@ -302,7 +390,9 @@ impl NativeCausalLmSpanKeySelector {
             policy,
         )?;
         let width = self.wire.width;
-        if p.epochs * width * 6 * p.cases.len() > 128 * 1024 * 1024 {
+        let feature = plan.modifier_basis.feature();
+        let parameter_width = feature.parameter_width(width);
+        if p.epochs * parameter_width * 6 * p.cases.len() > 128 * 1024 * 1024 {
             return Err("scope fit exceeds parameter work budget".into());
         }
         let mut observations = Vec::with_capacity(p.cases.len());
@@ -341,7 +431,6 @@ impl NativeCausalLmSpanKeySelector {
             .map(|s| s.resolve(&observations))
             .transpose()?;
         let mut lex = Table::new(width, Feature::TokenEmbedding);
-        let feature = plan.modifier_basis.feature();
         let mut ctx = Table::new(width, feature);
         let indices: Vec<_> = observations
             .iter()
@@ -357,26 +446,65 @@ impl NativeCausalLmSpanKeySelector {
         lex.materialize(model, span.start)?;
         let mut cases = Vec::with_capacity(indices.len());
         let mut coordinates = Vec::new();
+        let mut margin_lanes = Vec::new();
         for (keys, m, y) in indices {
             let (lexical, lanes) = self.projections(&lex, keys);
-            if feature == Feature::LocalPolarizedCarrier {
+            if gate.is_some() {
+                if keys.iter().flatten().any(|&k| k == 0) {
+                    return Err("decision margin fitting needs complete governor evidence".into());
+                }
+                margin_lanes.push(lanes);
+            }
+            if feature.polar() {
                 coordinates.push((keys, lanes));
             }
             cases.push(fit::Example { lexical, m, y });
         }
+        let mut anchor_lanes = None;
         let polar_frame = if coordinates.is_empty() {
             None
         } else {
-            let frame = polar::Frame::fit(&coordinates)?;
+            let mut frame = match source {
+                Some(a) => a
+                    .wire
+                    .report
+                    .polar_frame
+                    .clone()
+                    .ok_or("missing polarized origin")?,
+                None => polar::Frame::fit(&coordinates)?,
+            };
             let mut lanes: Vec<_> = coordinates.into_iter().map(|(_, l)| l).collect();
             let mut markers: Vec<_> = cases.iter().map(|e| e.m).collect();
             frame.orient(&mut ctx, &mut markers, &mut lanes)?;
+            if let Some(a) = source {
+                anchor_lanes = Some(
+                    ctx.rows
+                        .iter()
+                        .map(|row| std::array::from_fn(|s| a.lane_projection(row, s)))
+                        .collect::<Vec<_>>(),
+                );
+            }
             for (e, m) in cases.iter_mut().zip(markers) {
                 e.m = m;
+                if let Some(origin) = &anchor_lanes {
+                    e.lexical = anchor::add(
+                        e.lexical,
+                        m.map(|[x, y]| (0. + origin[x][0]) + origin[y][1]),
+                    );
+                }
+            }
+            if feature == Feature::LocalPolarizedGoverned {
+                frame.calibrate_blocks(&mut ctx, &cases)?;
             }
             Some(frame)
         };
-        let mut w = vec![0.; 2 * width];
+        let mut w = vec![0.; 2 * parameter_width];
+        let decision = gate.map(|gate| decision_margin::Batch {
+            gate,
+            lanes: &margin_lanes,
+            required: f64::from(p.min_margin),
+            positives: cases.len() - nulls,
+        });
         let pass = |w: &[f64]| {
             fit::grouped_gradient(
                 &ctx,
@@ -388,19 +516,30 @@ impl NativeCausalLmSpanKeySelector {
                 plan.pair_objective,
                 targets.as_ref(),
                 &plan.quartets,
+                decision.as_ref(),
+                anchor_lanes.as_deref(),
             )
         };
         let mut initial = 0.;
         let mut initial_crossed = 0.;
+        let mut initial_margins = [0.; 2];
         let mut first = [0.; 2];
         for step in 0..p.epochs {
             let result = pass(&w);
             if step == 0 {
                 initial = result.ce;
                 initial_crossed = result.pair;
+                initial_margins = result.margins;
                 first = [result.bce, result.anchor_mse];
             }
-            for (v, d) in w.iter_mut().zip(result.grad) {
+            for (i, (v, d)) in w.iter_mut().zip(result.grad).enumerate() {
+                if plan
+                    .scope_anchor
+                    .as_ref()
+                    .is_some_and(|a| i % parameter_width < a.shared.start(width))
+                {
+                    continue;
+                }
                 *v -= p.learning_rate * (d + fit::DECAY * *v);
             }
         }
@@ -411,7 +550,13 @@ impl NativeCausalLmSpanKeySelector {
             .as_ref()
             .map(|s| eligibility::Stored::new(s, first, [last.bce, last.anchor_mse]));
         Self::new(Wire {
-            schema: if polar_frame.is_some() {
+            schema: if source.is_some() {
+                ANCHOR_SCHEMA
+            } else if feature == Feature::LocalPolarizedGoverned {
+                BLOCK_SCHEMA
+            } else if decision.is_some() {
+                DECISION_MARGIN_SCHEMA
+            } else if polar_frame.is_some() {
                 POLAR_SCHEMA
             } else if !plan.quartets.is_empty() {
                 CROSSED_SCHEMA
@@ -433,6 +578,12 @@ impl NativeCausalLmSpanKeySelector {
             bias_bits: 0,
             weight_bits: rounded.into_iter().map(|v| (v as f32).to_bits()).collect(),
             transfer: None,
+            anchor: plan
+                .scope_anchor
+                .as_ref()
+                .zip(source)
+                .map(|(p, s)| anchor::Stored::new(p, s))
+                .transpose()?,
             admission: None,
             frozen: Some(Frozen {
                 lexical_selector_id: self.id.clone(),
@@ -448,6 +599,10 @@ impl NativeCausalLmSpanKeySelector {
                 ce_bits: [initial, ce].map(|v| [v.to_bits() as u32, (v.to_bits() >> 32) as u32]),
                 feature_work,
                 polar_frame,
+                decision_margin: plan
+                    .decision_margin_gate
+                    .as_ref()
+                    .map(|pin| decision_margin::Stored::new(pin, initial_margins, last.margins)),
                 crossed: (!plan.quartets.is_empty()).then(|| {
                     crossed::Stored::new(plan.quartets.len(), [initial_crossed, last.pair])
                 }),

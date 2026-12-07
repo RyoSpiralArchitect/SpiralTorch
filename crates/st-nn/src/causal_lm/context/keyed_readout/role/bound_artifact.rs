@@ -48,13 +48,15 @@ const PREFIX_KEY_SPAN_SCHEMA: &str = "spiraltorch.bound_role_artifact.v21";
 #[path = "bound_span_query.rs"]
 mod span_query;
 pub use span_query::{
-    CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport,
-    CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision,
-    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
-    CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork, CausalLmSpanPolarFrameReport,
-    CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy, CausalLmSpanRankAdmissionDecision,
-    CausalLmSpanRankAdmissionReport, CausalLmSpanResidualDecision, NativeCausalLmSpanInventory,
-    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    CausalLmSpanDecisionMarginReport, CausalLmSpanEligibilityDecision,
+    CausalLmSpanEligibilityReport, CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy,
+    CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport,
+    CausalLmSpanKeyResidualPlan, CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork,
+    CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy,
+    CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
+    CausalLmSpanRivalRow, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    NativeCausalLmSpanQueryGenerator,
 };
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;

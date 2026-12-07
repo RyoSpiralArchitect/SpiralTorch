@@ -18,6 +18,20 @@ pub(super) struct Case {
 }
 
 impl Case {
+    pub(super) fn new(
+        prefix_ids: Vec<usize>,
+        header_ids: Vec<usize>,
+        exclude: Option<usize>,
+    ) -> CausalLmResult<Self> {
+        if prefix_ids.len() > 128 || header_ids.len() > DeclaredKeyHeader::CAPACITY {
+            return Err("selector case exceeds field bound".into());
+        }
+        Ok(Self {
+            prefix_ids,
+            header_ids,
+            target: exclude.map_or(Target::Abstain, |token_id| Target::Exclude { token_id }),
+        })
+    }
     pub(super) fn observe(
         &self,
         policy: CausalLmSpanInventoryPolicy,
@@ -121,11 +135,7 @@ impl CausalLmSpanKeyFitPlan {
         {
             return Err("span selector case exceeds budget".into());
         }
-        self.cases.push(Case {
-            prefix_ids,
-            header_ids,
-            target: exclude.map_or(Target::Abstain, |token_id| Target::Exclude { token_id }),
-        });
+        self.cases.push(Case::new(prefix_ids, header_ids, exclude)?);
         Ok(())
     }
     pub fn from_json(raw: &[u8]) -> CausalLmResult<Self> {
@@ -155,14 +165,30 @@ pub struct CausalLmSpanKeyFitReport {
     pub initial_final_crossed_loss: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polar_frame: Option<CausalLmSpanPolarFrameReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_margin: Option<CausalLmSpanDecisionMarginReport>,
 }
 impl CausalLmSpanKeyFitReport {
+    #[cfg(test)]
     pub(super) fn valid(&self) -> bool {
+        self.valid_for_origin(false)
+    }
+    pub(super) fn valid_for_origin(&self, inherited: bool) -> bool {
         valid_id(&self.plan_id)
             && self
-                .polar_frame
+                .decision_margin
                 .as_ref()
-                .is_none_or(CausalLmSpanPolarFrameReport::valid)
+                .is_none_or(CausalLmSpanDecisionMarginReport::valid)
+            && (2..=MAX_CASES).contains(&self.cases)
+            && self.polar_frame.as_ref().is_none_or(|frame| {
+                frame.valid()
+                    && (inherited || frame.governors.iter().all(|&n| n <= 3 * self.cases))
+                    && frame.block_traces.is_none_or(|t| {
+                        t.iter().all(|&v| {
+                            v <= 16.0001 * self.cases.saturating_sub(self.null_cases) as f64
+                        })
+                    })
+            })
             && match (self.crossed_quartets, self.initial_final_crossed_loss) {
                 (None, None) => true,
                 (Some(n), Some(loss)) => {
@@ -176,7 +202,6 @@ impl CausalLmSpanKeyFitReport {
                 .feature_work
                 .as_ref()
                 .is_none_or(CausalLmSpanMarkerWork::valid)
-            && (2..=MAX_CASES).contains(&self.cases)
             && (1..self.cases).contains(&self.null_cases)
             && (1..=128).contains(&self.updates)
             && [self.initial_mean_ce, self.final_mean_ce]
@@ -199,6 +224,8 @@ pub(super) struct StoredFit {
     pub(super) crossed: Option<crossed::Stored>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) polar_frame: Option<polar::Frame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) decision_margin: Option<decision_margin::Stored>,
 }
 impl StoredFit {
     pub(super) fn decode(&self) -> CausalLmSpanKeyFitReport {
@@ -216,6 +243,10 @@ impl StoredFit {
             crossed_quartets: self.crossed.as_ref().map(|g| g.count),
             initial_final_crossed_loss: self.crossed.as_ref().map(crossed::Stored::loss),
             polar_frame: self.polar_frame.as_ref().map(polar::Frame::report),
+            decision_margin: self
+                .decision_margin
+                .as_ref()
+                .map(decision_margin::Stored::report),
         }
     }
 }
@@ -246,6 +277,7 @@ pub(super) struct Pass {
     pub(super) pair: f64,
     pub(super) bce: f64,
     pub(super) anchor_mse: f64,
+    pub(super) margins: [f64; 2],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -259,7 +291,19 @@ pub(super) fn full_gradient(
     objective: residual::Objective,
     sets: Option<&eligibility::Targets>,
 ) -> Pass {
-    grouped_gradient(table, cases, mode, w, bias, pairs, objective, sets, &[])
+    grouped_gradient(
+        table,
+        cases,
+        mode,
+        w,
+        bias,
+        pairs,
+        objective,
+        sets,
+        &[],
+        None,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -273,6 +317,8 @@ pub(super) fn grouped_gradient(
     objective: residual::Objective,
     sets: Option<&eligibility::Targets>,
     quartets: &[[usize; 4]],
+    decision: Option<&decision_margin::Batch<'_>>,
+    anchor_lanes: Option<&[[f64; 2]]>,
 ) -> Pass {
     let d = w.len() / 2;
     let proj: Vec<[f64; 2]> = table
@@ -302,8 +348,29 @@ pub(super) fn grouped_gradient(
         })
     };
     let mut bce = 0.;
+    let mut margins = [0.; 2];
     for (row, e) in cases.iter().enumerate() {
         let z = scores(e);
+        if let Some(batch) = decision {
+            let (null, dn) = batch.gate.null_vjp(z, batch.lanes[row], batch.required);
+            let (ls, gs) = decision_margin::row(z, e.y, batch.required, null, dn);
+            let n = cases.len() as f64;
+            let pos = batch.positives as f64;
+            let mass = if e.y < 3 {
+                [n / pos, 0.5 * n / pos]
+            } else {
+                [0., 0.5 * n / (n - pos)]
+            };
+            for k in 0..2 {
+                margins[k] += mass[k] * ls[k];
+                for (i, [a, b]) in e.m.iter().copied().enumerate() {
+                    let dy = mass[k] * gs[k][i];
+                    adj[a][0] += dy;
+                    adj[b][1] += dy;
+                    db += dy;
+                }
+            }
+        }
         let peak = z.into_iter().fold(0_f64, f64::max);
         let exp = z.map(|s| libm::exp(s - peak));
         let sum = exp.iter().sum::<f64>() + libm::exp(-peak);
@@ -372,7 +439,7 @@ pub(super) fn grouped_gradient(
     if let Some(sets) = sets {
         for &[row, c, side] in &sets.anchors {
             let ix = cases[row].m[c][side];
-            let diff = proj[ix][side]; // The admitted bare twin has exactly zero feature in this lane.
+            let diff = anchor_lanes.map_or(proj[ix][side], |a| a[ix][side] + proj[ix][side]);
             anchor_mse += diff * diff;
             adj[ix][side] += diff * cases.len() as f64 / sets.anchors.len() as f64;
         }
@@ -397,6 +464,7 @@ pub(super) fn grouped_gradient(
         pair: pair_loss,
         bce: bce * inv,
         anchor_mse,
+        margins: margins.map(|v| v * inv),
     }
 }
 
@@ -487,11 +555,13 @@ impl NativeCausalLmBoundRoleArtifact {
             frozen: None,
             transfer: None,
             admission: None,
+            anchor: None,
             report: StoredFit {
                 plan_id,
                 feature_work,
                 crossed: None,
                 polar_frame: None,
+                decision_margin: None,
                 cases: cases.len(),
                 null_cases,
                 updates: plan.epochs,
@@ -504,6 +574,35 @@ impl NativeCausalLmBoundRoleArtifact {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fitted_frame_cannot_report_more_distinct_governors_than_observed_slots() {
+        let mut report = CausalLmSpanKeyFitReport {
+            plan_id: format!("sha256:{}", "a".repeat(64)),
+            cases: 2,
+            null_cases: 1,
+            updates: 1,
+            initial_mean_ce: 1.,
+            final_mean_ce: 1.,
+            feature_work: None,
+            crossed_quartets: None,
+            initial_final_crossed_loss: None,
+            polar_frame: Some(CausalLmSpanPolarFrameReport {
+                governors: [6, 6],
+                center: [0.; 2],
+                radius: [1.; 2],
+                block_traces: None,
+            }),
+            decision_margin: None,
+        };
+        assert!(report.valid());
+        for side in 0..2 {
+            report.polar_frame.as_mut().unwrap().governors[side] = 7;
+            assert!(!report.valid());
+            report.polar_frame.as_mut().unwrap().governors[side] = 6;
+        }
+        report.cases = usize::MAX;
+        assert!(!report.valid());
+    }
     #[test]
     fn null_class_bias_and_both_embedding_lanes_match_central_differences() {
         let mut t = Table::new(2, Feature::TokenEmbedding);

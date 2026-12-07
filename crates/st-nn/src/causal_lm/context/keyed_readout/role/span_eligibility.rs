@@ -306,6 +306,33 @@ mod tests {
             assert!(((at(1e-5) - at(-1e-5)) / 2e-5 - g[i]).abs() < 1e-8);
         }
         let s = Stored::new(&y, [0.4, 0.], [0.3, 0.2]);
+        // A continuation regularizes the whole modified-minus-bare lane, not just its new delta.
+        let offsets = [[0., 0.], [0.7, 0.3], [-0.4, 0.1]];
+        let anchored = |v: &[f64]| {
+            fit::grouped_gradient(
+                &t,
+                &c,
+                Mode::Both,
+                v,
+                0.,
+                &[],
+                residual::Objective::None,
+                Some(&y),
+                &[],
+                None,
+                Some(&offsets),
+            )
+        };
+        let g = anchored(&w).grad;
+        for i in 0..4 {
+            let loss = |dx| {
+                let mut v = w;
+                v[i] += dx;
+                let p = anchored(&v);
+                p.bce + p.anchor_mse * 0.5
+            };
+            assert!(((loss(1e-5) - loss(-1e-5)) / 2e-5 - g[i]).abs() < 1e-8);
+        }
         assert_eq!(s.report().initial_anchor_mse, Some(0.));
         assert_eq!(s.report().final_anchor_mse, Some(0.2));
         let mut no_pairs = y;

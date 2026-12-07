@@ -13,12 +13,25 @@ use context_features::{Feature, Table};
 
 #[path = "span_crossed_scope.rs"]
 mod crossed;
+#[path = "span_decision_margin.rs"]
+mod decision_margin;
+#[path = "span_rival_geometry.rs"]
+mod rival_geometry;
+pub use rival_geometry::{CausalLmSpanRivalPlan, CausalLmSpanRivalReport, CausalLmSpanRivalRow};
+#[path = "span_scope_anchor.rs"]
+mod anchor;
+#[path = "span_governor_blocks.rs"]
+mod blocks;
 #[path = "span_modifier_contrast.rs"]
 mod modifier;
 #[path = "span_polar_transport.rs"]
 mod polar;
+pub use decision_margin::CausalLmSpanDecisionMarginReport;
+const DECISION_MARGIN_SCHEMA: &str = "spiraltorch.span_key_selector.decision_margin.v1";
 pub use polar::CausalLmSpanPolarFrameReport;
 const POLAR_SCHEMA: &str = "spiraltorch.span_key_selector.polarized_carrier.v1";
+const BLOCK_SCHEMA: &str = "spiraltorch.span_key_selector.polarized_governed.v1";
+const ANCHOR_SCHEMA: &str = "spiraltorch.span_key_selector.anchored_governor.v1";
 const CROSSED_SCHEMA: &str = "spiraltorch.span_key_selector.crossed_scope.v1";
 const SINGLETON_GATE_SCHEMA: &str = "spiraltorch.span_key_selector.singleton_rank_admission.v1";
 const CONTRAST_SCHEMA: &str = "spiraltorch.span_key_selector.modifier_contrast.v1";
@@ -84,6 +97,8 @@ struct Wire {
     transfer: Option<transfer::Stored>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admission: Option<admission::Stored>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<anchor::Stored>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -91,6 +106,11 @@ pub struct CausalLmSpanResidualDecision {
     pub lexical_selector_id: String,
     pub lexical_scores: [f64; 3],
     pub corrections: [f64; 3],
+    /// On anchored paths, add this fixed correction to the lexical score before the learned delta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_corrections: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learned_corrections: Option<[f64; 3]>,
     /// Actual signed multipliers [candidate][field]; absent on legacy paths, zero on bare fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub polar_multipliers: Option<[[f64; 2]; 3]>,
@@ -127,6 +147,7 @@ pub struct NativeCausalLmSpanKeySelector {
     report: CausalLmSpanKeyFitReport,
     base: Option<Box<Self>>,
     transfer_base: Option<Box<Self>>,
+    anchor_base: Option<Box<Self>>,
 }
 
 fn leader(scores: [f64; 3]) -> (usize, f64) {
@@ -162,6 +183,12 @@ impl Wire {
     fn rank_schema(&self) -> &'static str {
         if self.transfer.is_some() {
             TRANSFER_SCHEMA
+        } else if self.anchor.is_some() {
+            ANCHOR_SCHEMA
+        } else if self.features == Feature::LocalPolarizedGoverned {
+            BLOCK_SCHEMA
+        } else if self.report.decision_margin.is_some() {
+            DECISION_MARGIN_SCHEMA
         } else if self.report.polar_frame.is_some() {
             POLAR_SCHEMA
         } else if self.report.crossed.is_some() {
@@ -200,8 +227,14 @@ impl NativeCausalLmSpanKeySelector {
                 .as_ref()
                 .is_some_and(|s| !wire.features.is_scope() || !s.valid(&report))
             || (wire.frozen.is_some() != wire.features.is_scope())
-            || (wire.report.polar_frame.is_some()
-                != (wire.features == Feature::LocalPolarizedCarrier))
+            || (wire.report.decision_margin.is_some()
+                && (wire.set.is_none() || wire.frozen.is_none()))
+            || (wire.report.polar_frame.is_some() != wire.features.polar())
+            || (report
+                .polar_frame
+                .as_ref()
+                .is_some_and(|f| f.block_traces.is_some())
+                != (wire.features == Feature::LocalPolarizedGoverned))
             || (wire.report.crossed.is_some() && (wire.frozen.is_none() || wire.set.is_none()))
             || (report.feature_work.is_some() == wire.features.is_embedding())
             || !valid_id(&wire.parent_id)
@@ -210,8 +243,8 @@ impl NativeCausalLmSpanKeySelector {
             || !(1..=64).contains(&wire.policy.max_query_tokens)
             || !(margin > 0. && margin <= 16.)
             || !(bias.abs() <= 1024.)
-            || wire.weight_bits.len() != 2 * w
-            || !report.valid()
+            || wire.weight_bits.len() != 2 * wire.features.parameter_width(w)
+            || !report.valid_for_origin(wire.anchor.is_some())
         {
             return Err("invalid span key selector contract".into());
         }
@@ -221,11 +254,10 @@ impl NativeCausalLmSpanKeySelector {
             .copied()
             .map(f32::from_bits)
             .collect();
-        if !weights
-            .iter()
-            .enumerate()
-            .all(|(i, v)| v.abs() <= 1024. && (wire.mode.active(i / w) || v.to_bits() == 0))
-        {
+        if !weights.iter().enumerate().all(|(i, v)| {
+            v.abs() <= 1024.
+                && (wire.mode.active(i / wire.features.parameter_width(w)) || v.to_bits() == 0)
+        }) {
             return Err("invalid or nonzero disabled span selector weights".into());
         }
         let raw = serde_json::to_vec(&wire)?;
@@ -243,6 +275,7 @@ impl NativeCausalLmSpanKeySelector {
             .map(|t| t.restore(&wire))
             .transpose()?;
         let s = Self {
+            anchor_base: wire.anchor.as_ref().map(|a| a.restore(&wire)).transpose()?,
             base,
             transfer_base,
             id: format!("sha256:{:x}", Sha256::digest(raw)),
@@ -299,19 +332,20 @@ impl NativeCausalLmSpanKeySelector {
         }
         Ok(())
     }
+    fn lane_projection(&self, row: &[f32], side: usize) -> f64 {
+        let w = self.wire.features.parameter_width(self.wire.width);
+        if !self.wire.mode.active(side) {
+            return 0.;
+        }
+        self.weights[side * w..(side + 1) * w]
+            .iter()
+            .zip(row)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum()
+    }
     fn projections(&self, table: &Table, m: [[usize; 2]; 3]) -> ([f64; 3], [[f64; 2]; 3]) {
-        let w = self.wire.width;
         let lanes = m.map(|row| {
-            std::array::from_fn(|side| {
-                if !self.wire.mode.active(side) {
-                    return 0.;
-                }
-                self.weights[side * w..(side + 1) * w]
-                    .iter()
-                    .zip(&table.rows[row[side]])
-                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                    .sum::<f64>()
-            })
+            std::array::from_fn(|side| self.lane_projection(&table.rows[row[side]], side))
         });
         let scores = lanes.map(|row| {
             let mut z = f64::from(f32::from_bits(self.wire.bias_bits));
@@ -332,6 +366,17 @@ impl NativeCausalLmSpanKeySelector {
         mask: usize,
         cache: Option<&marker_cache::Local>,
     ) -> CausalLmResult<CausalLmSpanKeyDecision> {
+        self.decide_observing(model, c, fields, mask, cache, |_, _| ())
+    }
+    fn decide_observing(
+        &self,
+        model: &NativeCausalLm,
+        c: &[Shared; 3],
+        fields: [&[usize]; 2],
+        mask: usize,
+        cache: Option<&marker_cache::Local>,
+        observe: impl FnOnce(&Table, [[usize; 2]; 3]),
+    ) -> CausalLmResult<CausalLmSpanKeyDecision> {
         let w = self.wire.width;
         let mut table = Table::new(w, self.wire.features);
         let mut m = table.markers(c, fields, mask);
@@ -345,6 +390,7 @@ impl NativeCausalLmSpanKeySelector {
         };
         let serving_base = self.transfer_base.as_deref().or(self.base.as_deref());
         let lexical = serving_base.map(lexical_probe).transpose()?;
+        let mut anchor_corrections = None;
         let polar_multipliers = if let Some(frame) = &self.wire.report.polar_frame {
             let fit_base = self
                 .base
@@ -365,20 +411,27 @@ impl NativeCausalLmSpanKeySelector {
                 std::slice::from_mut(&mut m),
                 std::slice::from_mut(&mut lanes),
             )?;
+            if let Some(a) = &self.anchor_base {
+                anchor_corrections = Some(a.projections(&table, m).0);
+            }
+            frame.scale_for_serving(&mut table)?;
             Some(lanes)
         } else {
             None
         };
+        observe(&table, m);
         let (increments, root_lanes) = self.projections(&table, m);
         let (scores, residual, lanes, lex_keys) =
             if let Some((base, ((lexical_scores, lexical_lanes), keys, lexical_feature_work))) =
                 serving_base.zip(lexical)
             {
+                let origin =
+                    anchor_corrections.map_or(lexical_scores, |c| anchor::add(lexical_scores, c));
                 let scores = std::array::from_fn(|i| {
                     if self.wire.set.is_some() && increments[i] == 0. {
-                        lexical_scores[i]
+                        origin[i]
                     } else {
-                        lexical_scores[i] + increments[i]
+                        origin[i] + increments[i]
                     }
                 });
                 (
@@ -386,7 +439,10 @@ impl NativeCausalLmSpanKeySelector {
                     Some(CausalLmSpanResidualDecision {
                         lexical_selector_id: base.id.clone(),
                         lexical_scores,
-                        corrections: increments,
+                        corrections: anchor_corrections
+                            .map_or(increments, |c| anchor::add(c, increments)),
+                        anchor_corrections,
+                        learned_corrections: anchor_corrections.map(|_| increments),
                         polar_multipliers,
                         source_scope_selector_id: self
                             .source_scope_selector_id()

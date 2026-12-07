@@ -2510,6 +2510,27 @@ impl PySpanKeySelector {
     fn frozen_selector_id(&self) -> Option<&str> {
         self.0.frozen_selector_id()
     }
+    fn scope_rival_geometry(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        use st_nn::causal_lm::CausalLmSpanRivalPlan as Plan;
+        let site = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(site.as_bytes()).map_err(error)?;
+        let data = session_input::payload_with_limit(plan, Plan::MAX_BYTES)?;
+        let raw = data.as_bytes();
+        let report = py
+            .detach(|| {
+                self.0
+                    .scope_rival_geometry(&head.0, &model.inner, site, &Plan::from_json(raw)?)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
     fn fit_scope_residual(
         &self,
         py: Python<'_>,

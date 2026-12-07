@@ -10,6 +10,8 @@ pub(super) struct Frame {
     governors: [usize; 2],
     center_bits: [[u32; 2]; 2],
     radius_bits: [[u32; 2]; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_trace_bits: Option<[[u32; 2]; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -18,6 +20,9 @@ pub struct CausalLmSpanPolarFrameReport {
     pub governors: [usize; 2],
     pub center: [f64; 2],
     pub radius: [f64; 2],
+    /// Unscaled positive training gap energy [shared polarized carrier, governor-conditioned].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_traces: Option<[f64; 2]>,
 }
 
 fn pack(x: f64) -> [u32; 2] {
@@ -29,13 +34,14 @@ fn unpack([lo, hi]: [u32; 2]) -> f64 {
 
 impl CausalLmSpanPolarFrameReport {
     pub(super) fn valid(&self) -> bool {
-        (0..2).all(|l| {
-            (1..=384).contains(&self.governors[l])
-                && self.center[l].abs() <= 131072.
-                && (0. ..=131072.).contains(&self.radius[l])
-                && !self.radius[l].is_sign_negative()
-                && (self.governors[l] != 1 || self.radius[l] == 0.)
-        })
+        self.block_traces.is_none_or(|t| blocks::factors(t).is_ok())
+            && (0..2).all(|l| {
+                (1..=384).contains(&self.governors[l])
+                    && self.center[l].abs() <= 131072.
+                    && (0. ..=131072.).contains(&self.radius[l])
+                    && !self.radius[l].is_sign_negative()
+                    && (self.governors[l] != 1 || self.radius[l] == 0.)
+            })
     }
     fn orientation(&self, side: usize, lane: f64) -> f64 {
         let r = self.radius[side];
@@ -48,6 +54,11 @@ impl CausalLmSpanPolarFrameReport {
 }
 
 impl Frame {
+    pub(super) fn same_orientation(&self, other: &Self) -> bool {
+        self.governors == other.governors
+            && self.center_bits == other.center_bits
+            && self.radius_bits == other.radius_bits
+    }
     /// Each distinct observed governor has one vote per field. No labels or held cohort statistics.
     pub(super) fn fit(rows: &[(Indices, Lanes)]) -> CausalLmResult<Self> {
         if rows.is_empty() || rows.len() > 128 {
@@ -89,6 +100,7 @@ impl Frame {
             governors,
             center_bits: center.map(pack),
             radius_bits: radius.map(pack),
+            block_trace_bits: None,
         };
         if !frame.report().valid() {
             return Err("invalid fitted lexical frame".into());
@@ -101,7 +113,19 @@ impl Frame {
             governors: self.governors,
             center: self.center_bits.map(unpack),
             radius: self.radius_bits.map(unpack),
+            block_traces: self.block_trace_bits.map(|t| t.map(unpack)),
         }
+    }
+
+    pub(super) fn calibrate_blocks(
+        &mut self,
+        table: &mut Table,
+        cases: &[fit::Example],
+    ) -> CausalLmResult<()> {
+        let traces = blocks::traces(table, cases);
+        blocks::scale(table, traces)?;
+        self.block_trace_bits = Some(traces.map(pack));
+        Ok(())
     }
 
     /// Intern the same f32 feature for fit and serve. Replace lexical lanes with the multipliers
@@ -117,7 +141,11 @@ impl Frame {
         }
         let report = self.report();
         let width = table.rows[0].len();
-        if !report.valid() || !(1..=MAX_WIDTH).contains(&width) {
+        let joint = table.source == Feature::LocalPolarizedGoverned;
+        if !report.valid()
+            || !(1..=table.source.parameter_width(MAX_WIDTH)).contains(&width)
+            || (joint && width % 2 != 0)
+        {
             return Err("invalid polar carrier coordinates".into());
         }
         let mut output = vec![vec![0.; width]];
@@ -134,7 +162,7 @@ impl Frame {
                     }
                     let g = report.orientation(side, by_side[side]);
                     by_side[side] = g;
-                    if g == 0. {
+                    if g == 0. && !joint {
                         *slot = 0;
                         continue;
                     }
@@ -144,7 +172,14 @@ impl Frame {
                         output.push(
                             table.rows[source]
                                 .iter()
-                                .map(|&v| (f64::from(v) * g) as f32)
+                                .enumerate()
+                                .map(|(j, &v)| {
+                                    if !joint || j < width / 2 {
+                                        (f64::from(v) * g) as f32
+                                    } else {
+                                        v
+                                    }
+                                })
                                 .collect(),
                         );
                         i
@@ -153,6 +188,13 @@ impl Frame {
             }
         }
         table.rows = output;
+        Ok(())
+    }
+
+    pub(super) fn scale_for_serving(&self, table: &mut Table) -> CausalLmResult<()> {
+        if let Some(traces) = self.report().block_traces {
+            blocks::scale(table, traces)?;
+        }
         Ok(())
     }
 }
@@ -201,6 +243,19 @@ mod tests {
         assert!(!bogus.valid());
     }
 
+    #[test]
+    fn zero_polarity_does_not_delete_the_observed_governor_block() {
+        let (ids, _) = data();
+        let f = Frame::fit(&[(ids, [[1., 1.]; 3])]).unwrap();
+        let mut t = Table::new(1, Feature::LocalPolarizedGoverned);
+        t.rows.push(vec![1., -0.75]);
+        let mut m = [[[1, 0]; 3]];
+        let mut lanes = [[[3., 2.]; 3]];
+        f.orient(&mut t, &mut m, &mut lanes).unwrap();
+        assert_eq!(t.rows[m[0][0][0]], [0., -0.75]);
+        assert_eq!(m[0][0][1], 0);
+        assert_eq!(t.rows[0], [0., 0.]);
+    }
     #[test]
     fn shared_carrier_gets_opposite_features_and_bare_lane_stays_zero() {
         let (ids, z) = data();

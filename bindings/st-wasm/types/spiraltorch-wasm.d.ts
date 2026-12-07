@@ -381,8 +381,13 @@ declare module "spiraltorch-wasm" {
         readonly sourceScopeSelectorId: string | undefined;
         withFrozenScope(scope: NativeCausalLmSpanKeySelector): NativeCausalLmSpanKeySelector;
         readonly frozenSelectorId: string | undefined;
-        /** JSON modifier_basis: governed (default), fixed_carrier, governor_interaction, or polarized_carrier.
+        /** Read-only target/rival gap Jacobian Gram, conditional norms and shared pivots on declared cases. */
+        scopeRivalGeometryJson(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): string;
+        /** JSON modifier_basis: governed (default), fixed_carrier, governor_interaction, polarized_carrier, or polarized_governed.
+         * polarized_governed fits separate weights for the two trace-matched blocks in each field.
          * The polarized carrier uses the training prior; fitReportJson includes its per-field polar_frame.
+         * With set supervision, pass decision_margin_gate=gate.selectorId on the original rank gate
+         * to optimize candidate and null margins. fitReportJson records the frozen gate and both losses.
          * Optional quartets group aligned, set-supervised pairs across opposite governors.
          * Configure singleton scope admission before attaching the rank gate for an additional veto. */
         fitScopeResidual(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): NativeCausalLmSpanKeySelector;

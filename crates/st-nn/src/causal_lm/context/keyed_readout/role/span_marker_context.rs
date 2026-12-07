@@ -19,14 +19,29 @@ pub(super) enum Feature {
     LocalModifierCarrier,
     LocalGovernorInteraction,
     LocalPolarizedCarrier,
+    LocalPolarizedGoverned,
 }
 impl Feature {
+    pub(super) fn polar(self) -> bool {
+        matches!(
+            self,
+            Self::LocalPolarizedCarrier | Self::LocalPolarizedGoverned
+        )
+    }
+    pub(super) fn parameter_width(self, width: usize) -> usize {
+        if self == Self::LocalPolarizedGoverned {
+            2 * width
+        } else {
+            width
+        }
+    }
     pub(super) fn is_scope_contrast(self) -> bool {
         matches!(
             self,
             Self::LocalModifierCarrier
                 | Self::LocalGovernorInteraction
                 | Self::LocalPolarizedCarrier
+                | Self::LocalPolarizedGoverned
         )
     }
     pub(super) fn is_scope(self) -> bool {
@@ -48,6 +63,7 @@ impl Feature {
                 | Self::LocalModifierCarrier
                 | Self::LocalGovernorInteraction
                 | Self::LocalPolarizedCarrier
+                | Self::LocalPolarizedGoverned
         )
     }
     pub(super) fn name(self) -> &'static str {
@@ -62,6 +78,7 @@ impl Feature {
             Self::LocalModifierCarrier => "local_modifier_carrier",
             Self::LocalGovernorInteraction => "local_governor_interaction",
             Self::LocalPolarizedCarrier => "local_polarized_carrier",
+            Self::LocalPolarizedGoverned => "local_polarized_governed",
         }
     }
     pub(super) fn parse(name: &str) -> CausalLmResult<Self> {
@@ -177,12 +194,12 @@ fn key(
 pub(super) struct Table {
     pub(super) rows: Vec<Vec<f32>>,
     ids: BTreeMap<Vec<usize>, usize>,
-    source: Feature,
+    pub(super) source: Feature,
 }
 impl Table {
     pub(super) fn new(width: usize, source: Feature) -> Self {
         Self {
-            rows: vec![vec![0.; width]],
+            rows: vec![vec![0.; source.parameter_width(width)]],
             ids: BTreeMap::new(),
             source,
         }
@@ -245,7 +262,10 @@ impl Table {
             if self.source.delta() {
                 states.entry(neutral(k)).or_default();
             }
-            if self.source == Feature::LocalGovernorInteraction {
+            if matches!(
+                self.source,
+                Feature::LocalGovernorInteraction | Feature::LocalPolarizedGoverned
+            ) {
                 let carrier = modifier::carrier(k, mask);
                 states.entry(neutral(&carrier)).or_default();
                 states.entry(carrier).or_default();
@@ -264,9 +284,8 @@ impl Table {
             || block_tokens
                 .checked_mul(width)
                 .is_none_or(|n| n > 32 * 1024 * 1024)
-            || (states.len() + self.ids.len() + 1)
-                .checked_mul(width)
-                .is_none_or(|v| v > MAX_DENSE_VALUES)
+            || states.len() * width + (self.ids.len() + 1) * self.source.parameter_width(width)
+                > MAX_DENSE_VALUES
         {
             return Err("contextual marker fit or query exceeds its decoder work budget".into());
         }
@@ -291,7 +310,12 @@ impl Table {
         }
         self.rows.resize_with(self.ids.len() + 1, Vec::new);
         for (k, &i) in &self.ids {
-            self.rows[i] = if self.source == Feature::LocalGovernorInteraction {
+            self.rows[i] = if self.source == Feature::LocalPolarizedGoverned {
+                let carrier = modifier::carrier(k, mask);
+                let mut row = unit(&states[&carrier], Some(&states[&neutral(&carrier)]))?;
+                row.extend(unit(&states[k], Some(&states[&neutral(k)]))?);
+                row
+            } else if self.source == Feature::LocalGovernorInteraction {
                 let carrier = modifier::carrier(k, mask);
                 modifier::interaction(
                     &states[k],

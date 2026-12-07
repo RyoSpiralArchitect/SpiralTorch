@@ -1581,9 +1581,17 @@ class NativeCausalLmSpanKeySelector:
     def with_scope_admission(self, policy: str) -> NativeCausalLmSpanKeySelector: ...
     @property
     def frozen_selector_id(self) -> str | None: ...
+    def scope_rival_geometry(self, head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: str, plan: str) -> dict[str, Any]:
+        """Measure target/rival gap derivatives against shared residual weights on declared cases, without fitting."""
+        ...
     def fit_scope_residual(self, head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: str, plan: str) -> NativeCausalLmSpanKeySelector:
-        """Rust scope fit. modifier_basis: governed (default), fixed_carrier, governor_interaction, or polarized_carrier.
+        """Rust scope fit. modifier_basis: governed (default), fixed_carrier, governor_interaction, polarized_carrier, or polarized_governed.
+        polarized_governed jointly fits independent shared-carrier and governed blocks in each field.
+        fit_report["polar_frame"]["block_traces"] records both unscaled training gap energies.
         polarized_carrier uses fixed training-prior coordinates; fit_report["polar_frame"] reports them for both fields.
+        To train against both candidate and null margins, call on the original rank gate with
+        set supervision and decision_margin_gate=gate.selector_id. The gate stays frozen;
+        fit_report["decision_margin"] records its ID and both initial/final losses.
         Optional quartets partition the aligned, set-supervised pairs across two governor polarities.
         with_scope_admission("singleton") before with_rank_admission adds only a scoped veto.
         """
