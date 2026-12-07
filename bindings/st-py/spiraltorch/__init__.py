@@ -9725,7 +9725,7 @@ for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAd
               "NativeCausalLmSpanKeySelector",
               "NativeCausalLmPreparedBoundRoleReleaseBank",
               "NativeCausalLmPreparedBoundRoleMatch",
-              "NativeCausalLmPreparedBoundRoleContinuation",
+              "NativeCausalLmPreparedBoundRoleContinuation", "NativeCausalLmSpanBypassReference",
               "propose_paired_bound_role_common_step",
               "NativeCausalLmBoundRoleOrigin", "prepare_paired_bound_role_origin",
               "NativeCausalLmBoundRoleRecovery",

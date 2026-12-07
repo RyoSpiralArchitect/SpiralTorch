@@ -1,5 +1,5 @@
 //! A full-batch likelihood step on shared and optional signal-dependent suffix taps.
-use super::super::super::margin::{norm, rounded_step};
+use super::super::super::margin::{capped_segment, norm, rounded_step, segment_search_radius};
 use super::super::common_bank::role_step_distance;
 use super::super::paired_step::validate_role_step_radius;
 use super::super::source_plane::dot;
@@ -69,7 +69,8 @@ pub use credit::{CausalLmSuffixPositionCredit, CausalLmSuffixViewCredit};
 mod span_learning;
 pub use position_pair::NativeCausalLmSuffixPositionPair;
 pub use span_learning::{
-    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanTrustObservation,
+    delegation, CausalLmSpanBacktrackReport, CausalLmSpanBacktrackUpdate, CausalLmSpanFit,
+    CausalLmSpanLoss, CausalLmSpanRadiusTrial, CausalLmSpanStep, CausalLmSpanTrustObservation,
     CausalLmSpanUpdate,
 };
 

@@ -16,6 +16,9 @@ fn source_forms(ids: &Uint32Array) -> Result<Vec<usize>, JsValue> {
     admitted_ids(ids, n)
 }
 use st_core::inference::token_decoding::MAX_HISTORY;
+use st_nn::causal_lm::delegation::{
+    DelegationDirection, DelegationFit, NativeCausalLmSpanBypassReference as BypassReference,
+};
 use st_nn::causal_lm::{
     CausalLmBoundRoleContentContrast as ContentContrast, CausalLmBoundRoleContinuationPlan,
     CausalLmBoundRoleGenerationConfig as GenerationConfig, CausalLmBoundRoleNllPlan,
@@ -278,6 +281,33 @@ pub struct NativeCausalLmBoundRoleReadout(Readout);
 
 #[wasm_bindgen]
 pub struct NativeCausalLmPreparedBoundRoleContinuation(Arc<PreparedContinuation>);
+
+#[wasm_bindgen]
+pub struct NativeCausalLmSpanBypassReference(Arc<BypassReference>);
+#[wasm_bindgen]
+impl NativeCausalLmSpanBypassReference {
+    #[wasm_bindgen(js_name=reportJson)]
+    pub fn report_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(self.0.report()).map_err(js_error)
+    }
+}
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct NativeCausalLmSpanBypassReferences(Vec<Arc<BypassReference>>);
+#[wasm_bindgen]
+impl NativeCausalLmSpanBypassReferences {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(&mut self, r: &NativeCausalLmSpanBypassReference) -> Result<(), JsValue> {
+        if self.0.len() >= Artifact::MAX_SOURCE_RADIUS_CASES {
+            return Err(js_error("too many delegate references"));
+        }
+        self.0.push(r.0.clone());
+        Ok(())
+    }
+}
 
 #[wasm_bindgen]
 #[derive(Default)]
@@ -2128,6 +2158,84 @@ impl NativeCausalLmBoundRoleArtifact {
         let u = self
             .0
             .propose_partitioned_span_successor_trust_step(&rows, at, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=proposeBacktrackedSpanSuccessorTrustStep)]
+    pub fn propose_backtracked_span_successor_trust_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+        max_trials: &JsValue,
+        split_at: Option<JsValue>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("trust step requires a numeric distance"))?;
+        let limit = js_u32(max_trials, "max_trials")? as usize;
+        let at = split_at
+            .as_ref()
+            .filter(|x| !x.is_null() && !x.is_undefined())
+            .map(|x| js_u32(x, "split_at").map(|v| v as usize))
+            .transpose()?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_backtracked_span_successor_trust_step(&rows, d, limit, at)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=prepareSpanBypassReference)]
+    pub fn prepare_span_bypass_reference(
+        &self,
+        prompt: &NativeCausalLmBoundRoleReadout,
+        horizon: &JsValue,
+    ) -> Result<NativeCausalLmSpanBypassReference, JsValue> {
+        let n = js_u32(horizon, "horizon")? as usize;
+        self.0
+            .prepare_span_bypass_reference(&prompt.0, n)
+            .map(|r| NativeCausalLmSpanBypassReference(Arc::new(r)))
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSpanDelegationStep)]
+    pub fn propose_span_delegation_step(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        fit: &str,
+        max_distance: &JsValue,
+        max_trials: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        self.propose_span_delegation_step_with_direction(
+            copies,
+            references,
+            fit,
+            max_distance,
+            max_trials,
+            "loss_gradient",
+        )
+    }
+    #[wasm_bindgen(js_name=proposeSpanDelegationStepWithDirection)]
+    pub fn propose_span_delegation_step_with_direction(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        fit: &str,
+        max_distance: &JsValue,
+        max_trials: &JsValue,
+        direction: &str,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let direction = DelegationDirection::from_name(direction).map_err(js_error)?;
+        let fit = DelegationFit::from_name(fit).map_err(js_error)?;
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("expected numeric delegation distance"))?;
+        let n = js_u32(max_trials, "max_trials")? as usize;
+        let cs = copies.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let rs = references.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_span_delegation_step_with_direction(&cs, &rs, fit, d, n, direction)
             .map_err(js_error)?;
         NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }

@@ -79,6 +79,240 @@ fn mixed_answer_trust_is_fitted_only_from_physical_tags_and_keeps_legacy_admissi
     assert!(source
         .with_span_successor_trust_transfer("tag_contrast", 3, [1, 7], "unknown")
         .is_err());
+    {
+        use crate::causal_lm::delegation::DelegationFit::{BypassGreedyCe, BypassMargin};
+        let reference = ordinary.prepare_span_bypass_reference(&b, 3).unwrap();
+        let report = reference.report();
+        assert_eq!(report.bypass_id, root.artifact_id());
+        let mut generator = root.greedy_generator(&b, 3, &[6]).unwrap();
+        for d in &report.decisions {
+            let (s, z) = generator.step_with_logits().unwrap().unwrap();
+            let mut ranked = (0..z.data().len()).collect::<Vec<_>>();
+            ranked.sort_by(|&i, &j| {
+                z.data()[j]
+                    .partial_cmp(&z.data()[i])
+                    .unwrap()
+                    .then(i.cmp(&j))
+            });
+            assert_eq!(
+                (s.token_id, d.token_id, d.runner_up),
+                (ranked[0], ranked[0], ranked[1])
+            );
+            assert_eq!(
+                d.margin,
+                f64::from(z.data()[ranked[0]]) - f64::from(z.data()[ranked[1]])
+            );
+        }
+        assert_eq!(generator.finish_reason(), Some(report.finish));
+        assert!(generator.step_token_id().unwrap().is_none());
+        let refs = [&reference];
+        let copies = [&copy];
+        let raw = ordinary.to_json().unwrap();
+        for fit in [BypassGreedyCe, BypassMargin] {
+            let r = ordinary
+                .propose_span_delegation_step(&copies, &refs, fit, 0., 4)
+                .unwrap();
+            assert!(r.artifact.is_none());
+            assert_eq!(r.report.candidate_score_passes, 0);
+            assert_eq!(
+                r.report.before.loss,
+                (r.report.before.copy_ce + r.report.before.delegate_loss) * 0.5
+            );
+            assert_eq!(r.report.decisions, [3, report.decisions.len()]);
+            assert_eq!(r.report.delegate_references, [report.reference_id.clone()]);
+            let pattern = r#""anchors":[1,7],"weight_bits":[0,0]"#;
+            for i in 0..2 {
+                let eval = |v: f32| {
+                    let mut bits = [0; 2];
+                    bits[i] = v.to_bits();
+                    let h = rehydrate(&raw.replace(
+                        pattern,
+                        &format!(r#""anchors":[1,7],"weight_bits":[{},{}]"#, bits[0], bits[1]),
+                    ))
+                    .unwrap();
+                    h.propose_span_delegation_step(&copies, &refs, fit, 0., 1)
+                        .unwrap()
+                        .report
+                        .before
+                        .loss
+                };
+                let dx = 1_f32 / 64.;
+                let g = (eval(-dx) - eval(dx)) / (2. * f64::from(dx));
+                assert!((g - r.report.ascent_gradient[i]).abs() < 0.002);
+            }
+            let u = ordinary
+                .propose_span_delegation_step(&copies, &refs, fit, 0.25, 4)
+                .unwrap();
+            if let Some(child) = u.artifact {
+                assert!(
+                    u.report
+                        .attempts
+                        .last()
+                        .unwrap()
+                        .trial
+                        .as_ref()
+                        .unwrap()
+                        .loss
+                        < u.report.before.loss
+                );
+                assert_eq!(child.artifact_id(), u.report.deployed_id);
+            }
+            assert_eq!(ordinary.to_json().unwrap(), raw);
+        }
+        assert!(ordinary.prepare_span_bypass_reference(&none, 2).is_err());
+        assert!(ordinary.prepare_span_bypass_reference(&b, 4).is_err());
+        assert!(ordinary.prepare_span_bypass_reference(&b, 0).is_err());
+        assert!(ordinary
+            .propose_span_delegation_step(&[], &refs, BypassMargin, 1., 4)
+            .is_err());
+        assert!(ordinary
+            .propose_span_delegation_step(&copies, &[], BypassMargin, 1., 4)
+            .is_err());
+        assert!(ordinary
+            .propose_span_delegation_step(&copies, &[&reference, &reference], BypassMargin, 1., 4)
+            .is_err());
+        assert!(ordinary
+            .propose_span_delegation_step(&[&outside], &refs, BypassMargin, 1., 4)
+            .is_err());
+        let duplicate = ordinary.prepare_span_bypass_reference(&a, 2).unwrap();
+        assert!(ordinary
+            .propose_span_delegation_step(&copies, &[&duplicate], BypassMargin, 1., 4)
+            .is_err());
+        let other = source
+            .with_span_successor_trust("constant", 3, [1, 7])
+            .unwrap();
+        assert!(other
+            .propose_span_delegation_step(&copies, &refs, BypassMargin, 1., 4)
+            .is_err());
+    }
+    {
+        use crate::causal_lm::delegation::{DelegationDirection::*, DelegationFit::BypassMargin};
+        let head = source
+            .with_span_successor_trust_transfer("tag_contrast", 3, [1, 7], "simplex_projection")
+            .unwrap();
+        let reference = head.prepare_span_bypass_reference(&b, 3).unwrap();
+        let cs = [&copy];
+        let rs = [&reference];
+        let step = |h: &NativeCausalLmBoundRoleArtifact, r, path| {
+            h.propose_span_delegation_step_with_direction(&cs, &rs, BypassMargin, r, 4, path)
+                .unwrap()
+        };
+        let raw = head.to_json().unwrap();
+        let legacy = head
+            .propose_span_delegation_step(&cs, &rs, BypassMargin, 0.25, 4)
+            .unwrap();
+        let explicit = step(&head, 0.25, LossGradient);
+        let json = serde_json::to_value(legacy.report).unwrap();
+        assert_eq!(json, serde_json::to_value(explicit.report).unwrap());
+        assert!(json.get("training_bipolar").is_none());
+        let update = step(&head, 16., TrainingBipolar);
+        assert_eq!(
+            update.report.ascent_gradient,
+            serde_json::from_value::<[f64; 2]>(json["ascent_gradient"].clone()).unwrap()
+        );
+        assert_eq!(update.report.schema, "spiraltorch.span_delegation_step.v2");
+        let cert = update.report.training_bipolar.as_ref().unwrap();
+        assert!(cert.support[0] > 0. && cert.support[1] < 0.);
+        assert!(cert.search_radius < update.report.initial_radius);
+        let oriented = step(&head, 16., TrainingOriented);
+        assert_eq!(
+            oriented.report.schema,
+            "spiraltorch.span_delegation_step.v3"
+        );
+        assert!(
+            oriented
+                .report
+                .training_bipolar
+                .as_ref()
+                .unwrap()
+                .inferred_order
+                .as_ref()
+                .unwrap()
+                .increasing
+        );
+        assert_eq!(oriented.report.deployed_id, update.report.deployed_id);
+        let rev_copy = answers(&b, &[4, 7, 6]);
+        let rev_ref = head.prepare_span_bypass_reference(&a, 3).unwrap();
+        let reverse = head
+            .propose_span_delegation_step_with_direction(
+                &[&rev_copy],
+                &[&rev_ref],
+                BypassMargin,
+                16.,
+                4,
+                TrainingOriented,
+            )
+            .unwrap();
+        let rev = reverse.artifact.unwrap();
+        let plan = reverse.report.training_bipolar.unwrap();
+        assert!(!plan.inferred_order.unwrap().increasing && plan.target_weights[1] < 0.);
+        assert_eq!(rev.observe_span_successor_trust(&copy, 2).unwrap().gain, 0.);
+        assert_eq!(
+            rev.observe_span_successor_trust(&outside, 2).unwrap().gain,
+            1.
+        );
+        let child = update.artifact.unwrap();
+        let trial = update.report.attempts.last().unwrap();
+        assert_eq!(
+            trial.trial_weights.as_deref(),
+            Some(&cert.target_weights[..])
+        );
+        assert!(trial.trial.as_ref().unwrap().loss < update.report.before.loss);
+        assert_eq!(head.to_json().unwrap(), raw);
+        assert_eq!(
+            child.observe_span_successor_trust(&copy, 2).unwrap().gain,
+            1.
+        );
+        assert_eq!(
+            child
+                .observe_span_successor_trust(&outside, 2)
+                .unwrap()
+                .gain,
+            0.
+        );
+        let at = step(&child, 16., TrainingBipolar);
+        assert!(at.artifact.is_none() && at.report.training_bipolar.unwrap().already_at_target);
+        assert_eq!(at.report.candidate_score_passes, 0);
+        let dead = rehydrate(&raw.replace(
+            r#""anchors":[1,7],"weight_bits":[0,0]"#,
+            &format!(
+                r#""anchors":[1,7],"weight_bits":[0,{}]"#,
+                (-8_f32).to_bits()
+            ),
+        ))
+        .unwrap();
+        let flat = step(&dead, 0.25, TrainingBipolar);
+        assert_eq!(flat.report.ascent_gradient, [0.; 2]);
+        assert!(flat.artifact.is_none());
+        assert_eq!(flat.report.candidate_score_passes, 4);
+        assert!(flat
+            .report
+            .attempts
+            .iter()
+            .all(|t| t.trial.as_ref().unwrap().loss == flat.report.before.loss));
+        assert!(step(&dead, 16., TrainingBipolar).artifact.is_some());
+        assert!(step(&dead, 16., LossGradient).artifact.is_none());
+        for (feat, link, anchors) in [
+            ("tag_contrast", "sigmoid", [1, 7]),
+            ("tag_identity", "simplex_projection", [1, 7]),
+            ("tag_contrast", "simplex_projection", [7, 1]),
+        ] {
+            let wrong = source
+                .with_span_successor_trust_transfer(feat, 3, anchors, link)
+                .unwrap();
+            let wrong_ref = wrong.prepare_span_bypass_reference(&b, 3).unwrap();
+            assert!(wrong
+                .propose_span_delegation_step_with_direction(
+                    &cs,
+                    &[&wrong_ref],
+                    BypassMargin,
+                    1.,
+                    4,
+                    TrainingBipolar
+                )
+                .is_err());
+        }
+    }
     let third = answers(&view(&[3, 4]), &[4, 3, 6]);
     for feat in ["tag_identity", "tag_contrast"] {
         let h = source
@@ -132,6 +366,16 @@ fn mixed_answer_trust_is_fitted_only_from_physical_tags_and_keeps_legacy_admissi
         let stationary = sat.propose_span_successor_trust_step(&cases, 1.).unwrap();
         assert_eq!(stationary.report.logp_gradient, [0., 0.]);
         assert!(stationary.artifact.is_none());
+        let flat = sat
+            .propose_backtracked_span_successor_trust_step(&cases, 1., 4, None)
+            .unwrap();
+        assert!(flat.artifact.is_none());
+        assert_eq!(flat.report.attempts.len(), 1);
+        assert_eq!(flat.report.candidate_score_passes, 0);
+        assert_eq!(
+            serde_json::to_value(&stationary.report).unwrap(),
+            serde_json::to_value(&flat.report.step).unwrap()
+        );
         assert!(deployment
             .with_span_successor_trust_update(&ordinary)
             .unwrap()
@@ -215,6 +459,35 @@ fn mixed_answer_trust_is_fitted_only_from_physical_tags_and_keeps_legacy_admissi
             .unwrap();
         assert_eq!(grouped.report.decision_partitions, Some([3, 3]));
         assert_eq!(up.report.logp_gradient, grouped.report.logp_gradient);
+        for (legacy, split) in [(&up, None), (&grouped, Some(1))] {
+            let searched = head
+                .propose_backtracked_span_successor_trust_step(&cases, 0.25, 1, split)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&legacy.report).unwrap(),
+                serde_json::to_value(&searched.report.step).unwrap()
+            );
+            assert_eq!(searched.report.parent_gradient_passes, 1);
+            assert_eq!(searched.report.candidate_score_passes, 1);
+            assert_eq!(searched.report.attempts.len(), 1);
+            assert_eq!(
+                searched.artifact.unwrap().to_json().unwrap(),
+                legacy.artifact.as_ref().unwrap().to_json().unwrap()
+            );
+        }
+        for (radius, limit, split) in [
+            (1., 0, None),
+            (1., 5, None),
+            (f64::NAN, 4, None),
+            (-1., 2, None),
+            (0.25, 2, Some(0)),
+            (0.25, 2, Some(2)),
+        ] {
+            assert!(head
+                .propose_backtracked_span_successor_trust_step(&cases, radius, limit, split)
+                .is_err());
+        }
+        assert_eq!(head.span_successor_trust_weights(), Some([0., 0.]));
         assert_eq!(up.report.deployed_id, grouped.report.deployed_id);
         assert_eq!(
             up.report.before.mean_answer_nll.to_bits(),

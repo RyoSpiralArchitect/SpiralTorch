@@ -21,13 +21,14 @@ mod source_plane;
 #[path = "suffix_readout.rs"]
 mod suffix_readout;
 pub use bound_artifact::{
+    delegation, CausalLmSpanBacktrackReport, CausalLmSpanBacktrackUpdate,
     CausalLmSpanDecisionMarginReport, CausalLmSpanEligibilityDecision,
     CausalLmSpanEligibilityReport, CausalLmSpanFit, CausalLmSpanInventoryObservation,
     CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan,
     CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan, CausalLmSpanLoss,
     CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork, CausalLmSpanNullResidualReport,
     CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy,
-    CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanRadiusTrial, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
     CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
     CausalLmSpanRivalRow, CausalLmSpanStep, CausalLmSpanTrustObservation, CausalLmSpanUpdate,
     CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,

@@ -53,23 +53,14 @@ pub use site::{
     MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use site::{
-    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
-    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
-};
-pub use site::{
-    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
-    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
-    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
-    CausalLmWitnessCreditUpdate,
-};
-pub use site::{
+    delegation, CausalLmSpanBacktrackReport, CausalLmSpanBacktrackUpdate,
     CausalLmSpanDecisionMarginReport, CausalLmSpanEligibilityDecision,
     CausalLmSpanEligibilityReport, CausalLmSpanFit, CausalLmSpanInventoryObservation,
     CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan,
     CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan, CausalLmSpanLoss,
     CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork, CausalLmSpanNullResidualReport,
     CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy,
-    CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanRadiusTrial, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
     CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
     CausalLmSpanRivalRow, CausalLmSpanStep, CausalLmSpanTrustObservation, CausalLmSpanUpdate,
     CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixBoundKeys,
@@ -85,6 +76,16 @@ pub use site::{
     CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
     NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
     NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+};
+pub use site::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
+};
+pub use site::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
 };
 
 #[derive(Debug, Serialize)]

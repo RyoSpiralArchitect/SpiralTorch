@@ -60,23 +60,14 @@ pub use keyed_readout::{
     MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use keyed_readout::{
-    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
-    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
-};
-pub use keyed_readout::{
-    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
-    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
-    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
-    CausalLmWitnessCreditUpdate,
-};
-pub use keyed_readout::{
+    delegation, CausalLmSpanBacktrackReport, CausalLmSpanBacktrackUpdate,
     CausalLmSpanDecisionMarginReport, CausalLmSpanEligibilityDecision,
     CausalLmSpanEligibilityReport, CausalLmSpanFit, CausalLmSpanInventoryObservation,
     CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan,
     CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan, CausalLmSpanLoss,
     CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork, CausalLmSpanNullResidualReport,
     CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy,
-    CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanRadiusTrial, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
     CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
     CausalLmSpanRivalRow, CausalLmSpanStep, CausalLmSpanTrustObservation, CausalLmSpanUpdate,
     CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixBoundKeys,
@@ -92,6 +83,16 @@ pub use keyed_readout::{
     CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
     NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
     NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+};
+pub use keyed_readout::{
+    CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
+    CausalLmBoundRoleGradientTrials, CausalLmDecisionRivalTransition,
+};
+pub use keyed_readout::{
+    CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
+    CausalLmSuccessorCreditChoice, CausalLmSuccessorCreditPolicy, CausalLmSuccessorCreditReport,
+    CausalLmSuccessorCreditScore, CausalLmSuccessorCreditUpdate, CausalLmWitnessCreditReport,
+    CausalLmWitnessCreditUpdate,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

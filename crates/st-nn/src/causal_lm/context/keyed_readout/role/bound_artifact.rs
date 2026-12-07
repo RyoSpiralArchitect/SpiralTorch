@@ -62,7 +62,8 @@ pub use span_query::{
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;
 pub use suffix_learning::{
-    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanTrustObservation,
+    delegation, CausalLmSpanBacktrackReport, CausalLmSpanBacktrackUpdate, CausalLmSpanFit,
+    CausalLmSpanLoss, CausalLmSpanRadiusTrial, CausalLmSpanStep, CausalLmSpanTrustObservation,
     CausalLmSpanUpdate, CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport,
     CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport,

@@ -131,10 +131,7 @@ impl NativeCausalLmBoundRoleReadout {
                 return Err("bound role continuation has an invalid target or foil".into());
             }
         }
-        snapshot_bound(self, steps - 1)?
-            .checked_mul(steps)
-            .filter(|&n| n <= CausalLmBoundRoleReleasePlan::MAX_SNAPSHOT_VALUES)
-            .ok_or("bound role continuation exceeds retained prefix budget")?;
+        admit_continuation_snapshots(self, steps)?;
         let mut hash = Sha256::new();
         hash.update(b"spiraltorch.bound_role.continuation.v1\0");
         hash.update(readout_id(self)?.as_bytes());
@@ -160,6 +157,20 @@ impl NativeCausalLmBoundRoleReadout {
             preparation_id: format!("sha256:{:x}", hash.finalize()),
         })
     }
+}
+
+pub(super) fn admit_continuation_snapshots(
+    view: &NativeCausalLmBoundRoleReadout,
+    steps: usize,
+) -> CausalLmResult<()> {
+    if !(1..=CausalLmBoundRoleContinuationPlan::MAX_STEPS).contains(&steps) {
+        return Err("invalid continuation snapshot count".into());
+    }
+    snapshot_bound(view, steps - 1)?
+        .checked_mul(steps)
+        .filter(|&n| n <= CausalLmBoundRoleReleasePlan::MAX_SNAPSHOT_VALUES)
+        .ok_or("bound role continuation exceeds retained prefix budget")?;
+    Ok(())
 }
 
 pub(super) struct RawScore {

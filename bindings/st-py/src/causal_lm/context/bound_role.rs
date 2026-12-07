@@ -4,6 +4,9 @@ use super::{
 use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use st_nn::causal_lm::delegation::{
+    DelegationDirection, DelegationFit, NativeCausalLmSpanBypassReference,
+};
 use st_nn::causal_lm::{
     CausalLmBoundRoleNllUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy,
     CausalLmSourcePlaneScope, CausalLmSourcePlaneUpdate, CausalLmSuffixMassSearch,
@@ -624,6 +627,21 @@ impl PyBoundRoleReadout {
     frozen
 )]
 struct PyPreparedBoundRoleContinuation(NativeCausalLmPreparedBoundRoleContinuation);
+
+#[pyclass(
+    name = "NativeCausalLmSpanBypassReference",
+    module = "spiraltorch",
+    frozen
+)]
+struct PySpanBypassReference(NativeCausalLmSpanBypassReference);
+
+#[pymethods]
+impl PySpanBypassReference {
+    #[getter]
+    fn report(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(py, &serde_json::to_value(self.0.report()).map_err(error)?)
+    }
+}
 
 #[pymethods]
 impl PyPreparedBoundRoleContinuation {
@@ -2049,6 +2067,89 @@ impl PyBoundRoleArtifact {
             u.artifact.map(Self),
         ))
     }
+    #[pyo3(signature=(continuations, *, max_distance, max_trials, split_at=None))]
+    fn propose_backtracked_span_successor_trust_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        max_trials: &Bound<'_, PyAny>,
+        split_at: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let limit = dimension(max_trials)?;
+        let at = split_at.map(dimension).transpose()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_backtracked_span_successor_trust_step(&cases, d, limit, at)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(prompt, *, horizon))]
+    fn prepare_span_bypass_reference(
+        &self,
+        py: Python<'_>,
+        prompt: &PyBoundRoleReadout,
+        horizon: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanBypassReference> {
+        let n = dimension(horizon)?;
+        py.detach(|| self.0.prepare_span_bypass_reference(&prompt.0, n))
+            .map(PySpanBypassReference)
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(copies,references,*,fit,max_distance,max_trials,direction="loss_gradient"))]
+    fn propose_span_delegation_step(
+        &self,
+        py: Python<'_>,
+        copies: &Bound<'_, PyAny>,
+        references: &Bound<'_, PyAny>,
+        fit: &str,
+        max_distance: &Bound<'_, PyAny>,
+        max_trials: &Bound<'_, PyAny>,
+        direction: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let direction = DelegationDirection::from_name(direction).map_err(error)?;
+        let fit = DelegationFit::from_name(fit).map_err(error)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let n = dimension(max_trials)?;
+        let count = references.len()?;
+        let total = count
+            .checked_add(copies.len()?)
+            .ok_or_else(|| error("too many delegation cases"))?;
+        if count == 0 || total > NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES {
+            return Err(error("invalid delegation case count"));
+        }
+        let c = radius_cases(copies)?;
+        let r = (0..count)
+            .map(|i| {
+                Ok(references
+                    .get_item(i)?
+                    .extract::<Py<PySpanBypassReference>>()?)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let cs = c.iter().map(|c| &c.get().0).collect::<Vec<_>>();
+        let rs = r.iter().map(|v| &v.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_span_delegation_step_with_direction(&cs, &rs, fit, d, n, direction)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
     fn with_span_successor(&self, py: Python<'_>, mode: &str) -> PyResult<Self> {
         py.detach(|| self.0.with_span_successor(mode))
             .map(Self)
@@ -3463,6 +3564,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBoundRoleArtifact>()?;
     module.add_class::<PyPreparedBoundRoleMatch>()?;
     module.add_class::<PyPreparedBoundRoleContinuation>()?;
+    module.add_class::<PySpanBypassReference>()?;
     module.add_class::<PyPreparedReleaseBank>()?;
     module.add_class::<PyBoundRoleGenerator>()?;
     module.add_class::<PySpanQueryGenerator>()?;
