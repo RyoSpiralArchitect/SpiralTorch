@@ -1,0 +1,11 @@
+{
+  "site": "transformer.h.1.mlp",
+  "prompts": [[2, 9, 7, 1, 4], [5, 9, 7, 1, 4]],
+  "tokens": [7, 4],
+  "selector": {"position": 0, "positive_id": 2, "negative_id": 5},
+  "shared": [0.25, -0.375, 0.125],
+  "role": [-0.125, 0.625, 0.375],
+  "gain": 16,
+  "max_distance": 0.0009765625,
+  "distance_match_relative": 0.0002
+}

@@ -1,4 +1,4 @@
-export function checkRoleCue(M, fixture, python) {
+export function checkRoleCue(M, fixture, python, pythonSites) {
   const site = 'transformer.h.1.mlp',
     held = [];
   const keep = (x) => (held.push(x), x);
@@ -54,11 +54,26 @@ export function checkRoleCue(M, fixture, python) {
       ce.role_gradient,
       ce.shared_gradient.map((x) => -x),
     );
+    const weakest = ([x, y]) => Math.min(x[7] - x[4], y[4] - y[7]);
+    const paired_sites = {};
+    for (const where of ['history', 'residual', 'normalized']) {
+      const g = JSON.parse(a.pairedRoleCueGradientJson(c, b, d, 7, 4, 16, 'weakest_lane', undefined, undefined, where));
+      const score = v => [a, c].map(p => p.roleCueLogitsAt(b, v, 16, where));
+      const before = score(d);
+      compare(g.score.logits, before.map(z => [z[7], z[4]]));
+      if (where === 'history') compare(g, pairs.weakest_lane);
+      const moved = Float32Array.from(d, (x, i) => x - g.role_gradient[i] / 32);
+      const after = score(moved);
+      if (!(weakest(after) > weakest(before))) throw Error('paired role step did not reach ' + where);
+      paired_sites[where] = {step: g, before: before.map(z => Array.from(z)), after: after.map(z => Array.from(z))};
+    }
     for (const bad of [
       () => a.roleCueLogits(b.subarray(1), d, 16),
       () => a.roleCueLogits(b, Array.from(d), 16),
       () => a.pairedRoleCueGradientJson(c, b, d, 4, 4, 16, 'rank'),
       () => a.pairedRoleCueGradientJson(c, b, d, 7, 4, 16, 'rank', 0, 1),
+      () => a.pairedRoleCueGradientJson(c, b, d, 7, 4, 16, 'rank', undefined, undefined, 'output'),
+      () => a.pairedRoleCueGradientJson(c, b, d, 7, 4, 16, 'rank', undefined, undefined, true),
     ]) {
       let threw = false;
       try {
@@ -70,7 +85,8 @@ export function checkRoleCue(M, fixture, python) {
     }
     const result = { logits, ce, pairs };
     if (python !== undefined) compare(result, python);
-    return { python_bridge: python !== undefined, ...result };
+    if (pythonSites !== undefined) compare(paired_sites, pythonSites);
+    return { python_bridge: python !== undefined, ...result, paired_sites };
   } finally {
     for (const p of held.reverse()) p.free();
   }

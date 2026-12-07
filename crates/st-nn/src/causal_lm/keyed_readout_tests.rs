@@ -555,6 +555,7 @@ fn nll(row: &[f32], target: usize) -> f64 {
 #[test]
 fn shared_and_role_cues_differentiate_the_actual_two_prefix_objectives() {
     use CausalLmPairedGapObjective::*;
+    use CausalLmRoleSite::*;
     let m =
         attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
     let selector = CausalLmTokenCueRoute {
@@ -615,25 +616,55 @@ fn shared_and_role_cues_differentiate_the_actual_two_prefix_objectives() {
     );
     let common = r.role_cue_nll_gradient(&b, &d, 7, 16.).unwrap();
     assert_eq!(common.shared_gradient, common.role_gradient); // anchor s=1
+    let previous = r
+        .paired_role_cue_gradient(&t, &b, &d, [7, 3], 16., Rank)
+        .unwrap();
+    let explicit = r
+        .paired_role_cue_gradient_at(&t, &b, &d, [7, 3], 16., Rank, History)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&previous).unwrap(),
+        serde_json::to_vec(&explicit).unwrap()
+    );
+    for site in [Residual, Normalized] {
+        let quiet_shared = r
+            .paired_role_cue_gradient_at(&t, &b, &d, [7, 3], 0., Rank, site)
+            .unwrap();
+        assert_eq!(quiet_shared.shared_gradient, zero);
+        assert!(quiet_shared.role_gradient.iter().any(|g| *g != 0.));
+        assert!(r
+            .paired_role_cue_gradient_at(&other, &b, &d, [7, 3], 16., Rank, site)
+            .is_err());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         decoder::work_counts::take();
         decoder::work_counts::take_cache_rows();
     }
-    for obj in [
-        Binary,
-        Rank,
-        WeakestLane,
-        AnchoredRank {
-            reference_center: -0.375,
-            stiffness: 0.5,
-        },
-    ] {
+    for (site, obj) in [History, Residual, Normalized]
+        .into_iter()
+        .flat_map(|site| {
+            [
+                Binary,
+                Rank,
+                WeakestLane,
+                AnchoredRank {
+                    reference_center: -0.375,
+                    stiffness: 0.5,
+                },
+            ]
+            .map(|obj| (site, obj))
+        })
+    {
+        let logits = |b: &[f32], d: &[f32]| {
+            [&r, &t].map(|r| {
+                let z = r.role_cue_logits_at(b, d, 16., site).unwrap();
+                [z[7], z[3]]
+            })
+        };
         let pred = |b: &[f32], d: &[f32]| {
-            let gaps = [&r, &t].map(|r| {
-                let z = r.role_cue_logits(b, d, 16.).unwrap();
-                f64::from(z[7]) - f64::from(z[3])
-            });
+            let gaps = logits(b, d)
+                .map(|[preferred, alternative]| f64::from(preferred) - f64::from(alternative));
             let [x, y] = gaps;
             let sp = |x: f64| x.exp().ln_1p();
             match obj {
@@ -649,8 +680,9 @@ fn shared_and_role_cues_differentiate_the_actual_two_prefix_objectives() {
             }
         };
         let g = r
-            .paired_role_cue_gradient(&t, &b, &d, [7, 3], 16., obj)
+            .paired_role_cue_gradient_at(&t, &b, &d, [7, 3], 16., obj, site)
             .unwrap();
+        assert_eq!(g.score.logits, logits(&b, &d));
         assert!((pred(&b, &d) - g.score.loss).abs() < 1e-12);
         for (role, grad) in [(false, g.shared_gradient), (true, g.role_gradient)] {
             assert!(grad.iter().any(|x| x.abs() > 1e-6));
@@ -664,7 +696,7 @@ fn shared_and_role_cues_differentiate_the_actual_two_prefix_objectives() {
                 let observed = (loss(h) - loss(-h)) / f64::from(2. * h);
                 assert!(
                     (f64::from(grad[j]) - observed).abs() < 8e-6 + 0.008 * observed.abs(),
-                    "{obj:?} role={role} [{j}] {} vs {observed}",
+                    "{site:?} {obj:?} role={role} [{j}] {} vs {observed}",
                     grad[j]
                 );
             }
@@ -672,13 +704,128 @@ fn shared_and_role_cues_differentiate_the_actual_two_prefix_objectives() {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // Four objectives, each projecting two lanes for one gradient, one baseline
-        // and both sides of eight finite differences. No decoder or cache replay.
+        // Three sites and four objectives, each projecting two lanes for one
+        // gradient, two baselines and eight finite differences. No prefix replay.
         assert_eq!(
             decoder::work_counts::take(),
-            [0, 0, 4 * 2 * (1 + 1 + 2 * 8)]
+            [0, 0, 3 * 4 * 2 * (1 + 2 + 2 * 8)]
         );
         assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
+    }
+}
+
+#[test]
+fn paired_role_step_keeps_origin_on_conflict_and_rescores_on_acceptance() {
+    use CausalLmPairedRoleDirection::{Common, Weakest};
+    use CausalLmPairedRoleStepStatus::*;
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let selector = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let a = model
+        .prepare_token_routed_readout(SITE, &IDS, CAP, selector)
+        .unwrap();
+    let mut opposite = IDS;
+    opposite[0] = 5;
+    let b = model
+        .prepare_token_routed_readout(SITE, &opposite, CAP, selector)
+        .unwrap();
+    let shared = [0.25, -0.375, 0.125, 0.5];
+    let role = [-0.125, 0.0625, 0.375, 0.25];
+    let ids = [7, 3];
+    let opts = CausalLmPairedRoleStepOptions {
+        gain: 16.,
+        site: CausalLmRoleSite::Normalized,
+        max_distance: 1. / 1024.,
+        direction: Common,
+    };
+    let propose = |other, options| {
+        a.propose_paired_role_step(other, &shared, &role, ids, options)
+            .unwrap()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decoder::work_counts::take();
+        decoder::work_counts::take_cache_rows();
+    }
+    let yes = propose(&b, opts);
+    assert_eq!(yes.status, Accepted);
+    assert!(yes.margin_gains.unwrap().iter().all(|g| *g > 0.));
+    assert!(yes.trial_distance > 0. && yes.trial_distance <= opts.max_distance);
+    assert_ne!(yes.next_role, role);
+
+    let no = propose(
+        &a,
+        CausalLmPairedRoleStepOptions {
+            direction: Weakest,
+            ..opts
+        },
+    );
+    assert_eq!(no.status, WouldRegress);
+    assert_eq!(no.next_role, role);
+    let [g0, g1] = no.margin_gains.unwrap();
+    assert!(g0 * g1 < 0.);
+    assert_eq!(g0, -g1);
+    let opposing = propose(&a, opts);
+    assert_eq!(opposing.status, NoDirection);
+    assert_eq!(opposing.trial_logits, None);
+    assert_eq!(opposing.next_role, role);
+    let tiny = propose(
+        &b,
+        CausalLmPairedRoleStepOptions {
+            max_distance: f64::from(f32::from_bits(1)) * 0.5,
+            ..opts
+        },
+    );
+    assert_eq!(tiny.status, RoundedToOrigin);
+    assert_eq!(tiny.next_role, role);
+    assert_eq!(tiny.trial_logits, None);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(decoder::work_counts::take(), [0, 0, 12]);
+        assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
+    }
+    let fresh = [&a, &b].map(|r| {
+        r.role_cue_logits_at(&shared, &yes.next_role, opts.gain, opts.site)
+            .unwrap()
+    });
+    assert_eq!(
+        yes.trial_logits,
+        Some([
+            ids.map(|i| f64::from(fresh[0][i])),
+            [ids[1], ids[0]].map(|i| f64::from(fresh[1][i])),
+        ])
+    );
+    let other = model
+        .prepare_token_routed_readout(
+            SITE,
+            &opposite,
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 1,
+                ..selector
+            },
+        )
+        .unwrap();
+    assert!(a
+        .propose_paired_role_step(&other, &shared, &role, ids, opts)
+        .is_err());
+    for max_distance in [-1., f64::NAN, f64::INFINITY] {
+        assert!(a
+            .propose_paired_role_step(
+                &b,
+                &shared,
+                &role,
+                ids,
+                CausalLmPairedRoleStepOptions {
+                    max_distance,
+                    ..opts
+                }
+            )
+            .is_err());
     }
 }
 

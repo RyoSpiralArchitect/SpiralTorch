@@ -61,7 +61,13 @@ fn inside(origin: &[f32], candidate: &[f32], radius: f64) -> bool {
     excess.leading() <= 0.
 }
 
-fn rounded_step(origin: &[f32], gradient: &[f64], slope: f64, step: f64, radius: f64) -> Vec<f32> {
+pub(super) fn rounded_step(
+    origin: &[f32],
+    gradient: &[f64],
+    slope: f64,
+    step: f64,
+    radius: f64,
+) -> Vec<f32> {
     let mut v = origin.to_vec();
     if slope == 0. || step == 0. {
         return v;
@@ -91,7 +97,7 @@ fn rounded_step(origin: &[f32], gradient: &[f64], slope: f64, step: f64, radius:
     v
 }
 
-fn exact_sum<const N: usize>(xs: [f64; N]) -> f64 {
+pub(super) fn exact_sum<const N: usize>(xs: [f64; N]) -> f64 {
     let mut s = Partials::default();
     for x in xs {
         s.add(x);

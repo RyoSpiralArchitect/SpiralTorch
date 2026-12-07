@@ -10,6 +10,21 @@
  */
 declare module "spiraltorch-wasm" {
     export type PairedGapKind = "binary" | "rank" | "weakest_lane" | "anchored_rank";
+    export type CausalLmRoleSite = "history" | "residual" | "normalized";
+    export type PairedRoleDirection = "common" | "weakest";
+    export interface PairedRoleStep {
+        schema: "spiraltorch.paired_role_step.v1";
+        site: CausalLmRoleSite;
+        direction: PairedRoleDirection;
+        tokens: [number, number];
+        max_distance: number;
+        status: "accepted" | "no_direction" | "rounded_to_origin" | "would_regress" | "no_measured_gain";
+        before_logits: [[number, number], [number, number]];
+        trial_logits: [[number, number], [number, number]] | null;
+        margin_gains: [number, number] | null;
+        trial_distance: number;
+        next_role: number[];
+    }
     /** Contents of pairedRoleCueGradientJson after parsing, not a second scorer. */
     export interface PairedRoleCueGradient {
         shared_gradient: number[];
@@ -101,12 +116,15 @@ declare module "spiraltorch-wasm" {
         logits(cue: Float32Array, gain: number, polarityRadius?: number | null): Float32Array;
         tokenNllGradientJson(cue: Float32Array, targetId: number, gain: number, polarityRadius?: number | null): string;
         roleCueLogits(shared: Float32Array, role: Float32Array, gain: number): Float32Array;
-        roleCueLogitsAt(shared: Float32Array, role: Float32Array, gain: number, site: "history" | "residual" | "normalized"): Float32Array;
-        roleCueMarginGradientAtJson(shared: Float32Array, role: Float32Array, preferredId: number, alternativeId: number, gain: number, site: "history" | "residual" | "normalized"): string;
+        roleCueLogitsAt(shared: Float32Array, role: Float32Array, gain: number, site: CausalLmRoleSite): Float32Array;
+        /** Test one candidate; a rejected step returns the original role. */
+        proposePairedRoleStepJson(other: NativeCausalLmKeyedReadout, shared: Float32Array, role: Float32Array, firstId: number, secondId: number, gain: number, site: CausalLmRoleSite, maxDistance: number, direction: PairedRoleDirection): string;
+        roleCueMarginGradientAtJson(shared: Float32Array, role: Float32Array, preferredId: number, alternativeId: number, gain: number, site: CausalLmRoleSite): string;
         normalizedRoleContrastJson(displacement: Float32Array, preferredId: number, alternativeId: number): string;
         proposeRoleCueMarginJson(shared: Float32Array, role: Float32Array, preferredId: number, alternativeId: number, gain: number, targetMargin: number, maxDistance: number): string;
         roleCueNllGradientJson(shared: Float32Array, role: Float32Array, targetId: number, gain: number): string;
-        pairedRoleCueGradientJson(other: NativeCausalLmKeyedReadout, shared: Float32Array, role: Float32Array, firstId: number, secondId: number, gain: number, objective: PairedGapKind, referenceCenter?: number | null, stiffness?: number | null): string;
+        /** Role placement defaults to history, independently of the objective. */
+        pairedRoleCueGradientJson(other: NativeCausalLmKeyedReadout, shared: Float32Array, role: Float32Array, firstId: number, secondId: number, gain: number, objective: PairedGapKind, referenceCenter?: number | null, stiffness?: number | null, site?: CausalLmRoleSite): string;
         withSuffix(suffix: Uint32Array): NativeCausalLmKeyedReadout;
         free(): void;
     }

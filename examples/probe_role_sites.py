@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent / "benchmarks/damped-prefix-retention/keyed-read"
 FIXTURE = HERE.parent / "bindings/st-wasm/tests/native_causal_lm_cache_fixture.json"
 SITES = ("history", "residual", "normalized")
+REFERENCE_ARITHMETIC = ("portable_libm_exp_f64.v1", "portable_libm_tanh_f32.v1")
 
 
 def sha(raw):
@@ -137,6 +138,15 @@ def disk_check(where):
         raise OSError("below 4 GiB free; no further model calls")
 
 
+def require_reference_arithmetic(model):
+    # The recorded gradients are an exact replay target from the portable host build.
+    actual = (model.host_attention_exp, model.host_gelu_tanh)
+    require(
+        actual == REFERENCE_ARITHMETIC,
+        f"saved history requires arithmetic {REFERENCE_ARITHMETIC}; got {actual}",
+    )
+
+
 def native(plan, folds, output_dir, record):
     disk_check(output_dir)
     import spiraltorch as st
@@ -163,6 +173,7 @@ def native(plan, folds, output_dir, record):
     for fold_no, (src, fold) in enumerate(folds):
         disk_check(output_dir)
         m = api["public_model"]().with_forward_readout_storage("original_packed")
+        require_reference_arithmetic(m)
         require(
             (m.base_model_identity, m.geometry_artifact_id)
             == (src["base_id"], src["geometry_id"]),

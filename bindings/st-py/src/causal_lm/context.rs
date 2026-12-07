@@ -351,8 +351,46 @@ impl PyKeyedReadout {
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
     }
 
+    /// Test one role-only step and keep the old role if either margin falls.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(other, shared, role, first_id, second_id, gain, objective, *, reference_center=None, stiffness=None))]
+    #[pyo3(signature=(other, shared, role, first_id, second_id, gain, *, site, max_distance, direction="common"))]
+    fn propose_paired_role_step(
+        &self,
+        py: Python<'_>,
+        other: &Self,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        first_id: &Bound<'_, PyAny>,
+        second_id: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        site: &str,
+        max_distance: &Bound<'_, PyAny>,
+        direction: &str,
+    ) -> PyResult<Py<PyAny>> {
+        use st_nn::causal_lm::{
+            CausalLmPairedRoleDirection, CausalLmPairedRoleStepOptions, CausalLmRoleSite,
+        };
+        reject_bool(max_distance)?;
+        let options = CausalLmPairedRoleStepOptions {
+            gain: gain_value(gain)?,
+            site: CausalLmRoleSite::from_name(site).map_err(error)?,
+            max_distance: max_distance.extract::<f64>()?,
+            direction: CausalLmPairedRoleDirection::from_name(direction).map_err(error)?,
+        };
+        let ids = [dimension(first_id)?, dimension(second_id)?];
+        let (b, d) = self.role_vectors(shared, role)?;
+        let report = py
+            .detach(|| {
+                self.0
+                    .propose_paired_role_step(&other.0, &b, &d, ids, options)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    /// Use the chosen role placement for both prefixes in the paired objective.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(other, shared, role, first_id, second_id, gain, objective, *, reference_center=None, stiffness=None, site="history"))]
     fn paired_role_cue_gradient(
         &self,
         py: Python<'_>,
@@ -365,15 +403,17 @@ impl PyKeyedReadout {
         objective: &str,
         reference_center: Option<&Bound<'_, PyAny>>,
         stiffness: Option<&Bound<'_, PyAny>>,
+        site: &str,
     ) -> PyResult<Py<PyAny>> {
         let obj = super::paired_gap::objective(objective, reference_center, stiffness)?;
+        let site = st_nn::causal_lm::CausalLmRoleSite::from_name(site).map_err(error)?;
         let (b, d) = self.role_vectors(shared, role)?;
         let ids = [dimension(first_id)?, dimension(second_id)?];
         let g = gain_value(gain)?;
         let r = py
             .detach(|| {
                 self.0
-                    .paired_role_cue_gradient(&other.0, &b, &d, ids, g, obj)
+                    .paired_role_cue_gradient_at(&other.0, &b, &d, ids, g, obj, site)
             })
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
