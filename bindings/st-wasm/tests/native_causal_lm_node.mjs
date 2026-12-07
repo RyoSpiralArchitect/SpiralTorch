@@ -13,6 +13,7 @@ import {checkCueAxis} from './native_cue_axis.mjs';
 import {checkRoleCue} from './native_role_cue.mjs';
 import {checkRoleMargin} from './native_role_margin.mjs';
 import {checkRoleSites} from './native_role_sites.mjs';
+import {checkBoundRole} from './native_bound_role.mjs';
 import {checkCachedLines} from './native_cached_lines.mjs';
 import {checkLineGradients} from './native_line_gradients.mjs';
 import {checkLineOwners} from './native_line_owners.mjs';
@@ -29,6 +30,12 @@ const report = checkNativeCausalLm(M, fixture, item => selected.push(item));
 const models = JSON.parse(readFileSync(new URL('./native_causal_lm_cache_fixture.json', import.meta.url)));
 const roleSiteCase = JSON.parse(readFileSync(new URL('./native_role_site_case.json', import.meta.url)));
 const contrastWitness = JSON.parse(readFileSync(new URL('./native_normalized_role_witness.json', import.meta.url)));
+const boundRole = JSON.parse(readFileSync(new URL('./native_bound_role_case.json', import.meta.url)));
+report.bound_role = checkBoundRole(M, models, boundRole, process.env.ST_BOUND_ROLE_BRIDGE
+  ? JSON.parse(readFileSync(process.env.ST_BOUND_ROLE_BRIDGE)) : undefined,
+  process.env.ST_BOUND_ROLE_HANDOFF
+    ? value => writeFileSync(process.env.ST_BOUND_ROLE_HANDOFF, JSON.stringify(value), {flag:'wx'})
+    : undefined);
 report.role_sites = checkRoleSites(M, models, roleSiteCase, process.env.ST_ROLE_SITE_BRIDGE
   ? JSON.parse(readFileSync(process.env.ST_ROLE_SITE_BRIDGE)) : undefined, contrastWitness);
 report.role_margin = checkRoleMargin(M,models,process.env.ST_ROLE_MARGIN_BRIDGE
