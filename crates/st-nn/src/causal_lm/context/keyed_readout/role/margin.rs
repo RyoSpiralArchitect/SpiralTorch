@@ -68,7 +68,33 @@ fn add_squared_displacement(sum: &mut Partials, origin: &[f32], candidate: &[f32
 pub(super) fn stored_distance(origin: &[f32], candidate: &[f32]) -> f64 {
     let mut square = Partials::default();
     add_squared_displacement(&mut square, origin, candidate);
-    square.total().sqrt()
+    let y = square.total().sqrt();
+    if y == 0. {
+        return 0.;
+    }
+    let yy = y * y;
+    square.add(-yy);
+    square.add(-y.mul_add(y, -yy));
+    let side = square.leading();
+    if side == 0. {
+        return y;
+    }
+    // sqrt of the rounded square is at most one neighbour away. Compare the
+    // exact square with (y + half_ulp)^2 before deciding a half-even tie.
+    let other = f64::from_bits(if side > 0. {
+        y.to_bits() + 1
+    } else {
+        y.to_bits() - 1
+    });
+    let half_ulp = (other - y) * 0.5;
+    square.add(-2. * y * half_ulp);
+    square.add(-half_ulp * half_ulp);
+    let rem = square.leading();
+    if (rem == 0. && y.to_bits() & 1 != 0) || (rem != 0. && (rem > 0.) == (side > 0.)) {
+        other
+    } else {
+        y
+    }
 }
 
 pub(super) fn rounded_step(
@@ -212,6 +238,14 @@ mod tests {
     fn finite_radius_applies_to_stored_parameters_even_below_a_binary64_ulp() {
         assert!(inside(&[0., 0.], &[21., 220.], 221.));
         assert_eq!(stored_distance(&[0., 0.], &[21., 220.]), 221.);
+        let next = f64::from_bits(1f64.to_bits() + 1);
+        assert_eq!(stored_distance(&[-5. * 2f32.powi(-55)], &[1.]), next);
+        assert_eq!(stored_distance(&[-2f32.powi(-53)], &[1.]), 1.);
+        assert_eq!(stored_distance(&[2f32.powi(-54)], &[1.]), 1.);
+        assert_eq!(
+            stored_distance(&[3. * 2f32.powi(-55)], &[1.]),
+            f64::from_bits(1f64.to_bits() - 1)
+        );
         let tiny = 2f32.powi(-60);
         assert!(!inside(&[0., 0.], &[1., tiny], 1.));
         assert!(!inside(&[-tiny], &[1.], 1.));

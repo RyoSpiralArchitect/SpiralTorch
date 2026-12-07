@@ -59,7 +59,11 @@ pub struct CausalLmPairedRoleStep {
 }
 
 fn serialize_role<S: serde::Serializer>(role: &[f32], s: S) -> Result<S::Ok, S::Error> {
-    s.collect_seq(role.iter().copied().map(f64::from))
+    if s.is_human_readable() {
+        s.collect_seq(role.iter().copied().map(f64::from))
+    } else {
+        role.serialize(s)
+    }
 }
 
 fn margin_change([a, b]: [f64; 2], [c, d]: [f64; 2]) -> f64 {
@@ -201,6 +205,23 @@ impl NativeCausalLmKeyedReadout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_role_json_widens_exactly_but_binary_layout_stays_f32() {
+        #[derive(Serialize)]
+        struct Wire<'a>(#[serde(serialize_with = "serialize_role")] &'a [f32]);
+        let role = [0.1f32, -0., f32::from_bits(1)];
+        assert_eq!(
+            bincode::serialize(&Wire(&role)).unwrap(),
+            bincode::serialize(&role[..]).unwrap()
+        );
+        let json = serde_json::to_string(&Wire(&role)).unwrap();
+        let actual: [f64; 3] = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            actual.map(f64::to_bits),
+            role.map(|x| f64::from(x).to_bits())
+        );
+    }
 
     #[test]
     fn paired_role_verdict_detects_a_regression_below_a_margin_ulp() {
