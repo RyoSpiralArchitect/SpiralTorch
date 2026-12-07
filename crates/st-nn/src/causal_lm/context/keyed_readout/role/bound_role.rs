@@ -15,7 +15,7 @@ pub const MAX_BOUND_ROLE_AXES: usize = 8;
 pub const MAX_BOUND_ROLE_VALUES: usize = 32_768;
 
 /// A fixed, label-free embedding feature: selected coordinates of
-/// embedding[position[0]] - embedding[position[1]], in the stored unit ball.
+/// `embedding[position[0]] - embedding[position[1]]`, in the stored unit ball.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CausalLmRoleBinding {
