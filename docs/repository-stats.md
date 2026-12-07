@@ -7,13 +7,13 @@ Counts describe repository size, not runtime performance or learning quality.
 ## Code stats
 
 <!-- STATS:START -->
-> _auto-generated: 2026-11-30 19:09 UTC_
+> _auto-generated: 2026-12-07 06:38 UTC_
 
 | Metric | Value |
 |---|---:|
-| Rust code LOC | **586,971** |
-| Rust files | 1,426 |
-| Total code LOC (all langs) | 5,808,913 |
+| Rust code LOC | **608,651** |
+| Rust files | 1,500 |
+| Total code LOC (all langs) | 5,866,036 |
 | Workspace+deps crates | 430 |
 
 <p>
