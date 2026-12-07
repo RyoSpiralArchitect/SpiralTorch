@@ -3202,6 +3202,7 @@ fn f64_bound_artifact_and_cursor_restore_across_an_unused_warmed_pack() {
                 eos_token_ids: vec![],
                 seed: 17,
                 decoding: Default::default(),
+                role_release: None,
             },
         )
         .unwrap();
