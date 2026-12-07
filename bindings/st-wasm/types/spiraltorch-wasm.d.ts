@@ -290,6 +290,12 @@ declare module "spiraltorch-wasm" {
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
+        fitSpanKeySelector(model: NativeCausalLm, path: string, policyJson: string, planJson: string): NativeCausalLmSpanKeySelector;
+        /** Minimum persistent cache in f32-sized words; no token data or decoding. */
+        spanInventoryCacheRequirement(model: NativeCausalLm, path: string, prefixTokens: number, suffixTokens: number, maxNewTokens: number, policyJson: string): number;
+        prepareSpanInventory(model: NativeCausalLm, path: string, prefix: Uint32Array, maxCacheValues: number, policyJson: string): NativeCausalLmSpanInventory;
+        inventoryQueryGenerator(inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        spanQueryGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, boundary: number, cap: number, horizon: number): NativeCausalLmSpanQueryGenerator;
         withSourcePlane(): NativeCausalLmBoundRoleArtifact;
         readonly sourcePlaneGains: Float32Array | undefined;
         readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail' | undefined;
@@ -357,6 +363,66 @@ declare module "spiraltorch-wasm" {
         generator(readout: NativeCausalLmBoundRoleReadout, prompt: Uint32Array, configJson: string): NativeCausalLmBoundRoleGenerator;
         /** Keep the payload and its independent pin verbatim. Configured decoding needs the original IDs. */
         restoreGenerator(readout: NativeCausalLmBoundRoleReadout, payload: string, expectedId: string, prompt?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
+        free(): void;
+    }
+    export class NativeCausalLmSpanInventory {
+        /** A new view sharing the fixed prefill, with a private, empty 1..64-row LRU. */
+        withMarkerCache(maxRows: number): NativeCausalLmSpanInventory;
+        markerCacheReportJson(): string | undefined;
+        private constructor();
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        free(): void;
+    }
+    export class NativeCausalLmSpanKeySelector {
+        rankAdmissionReportJson(): string | undefined;
+        fitRankAdmission(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string, evidence: "offset" | "scores" | "lanes"): NativeCausalLmSpanKeySelector;
+        /** One contrast per field/governor, or two with paired_margin. With field_signed_carrier, link two examples per governor across at least two governors per field. */
+        fitGovernorSupport(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): NativeCausalLmSpanKeySelector;
+        /** Reverse only registered field/governor routes at their original fitted strengths. */
+        withGovernorPolarityControl(requestJson: string): NativeCausalLmSpanKeySelector;
+        readonly polaritySourceSelectorId: string | undefined;
+        /** Fit the null channel only: offset, scores, scope_scores, or scope_geometry. */
+        fitScopeNullResidual(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string, evidence: "offset" | "scores" | "scope_scores" | "scope_geometry"): NativeCausalLmSpanKeySelector;
+        withRankAdmission(trained: NativeCausalLmSpanKeySelector): NativeCausalLmSpanKeySelector;
+        eligibilityReportJson(): string | undefined;
+        withScopeAdmission(policy: "singleton" | "gap_only"): NativeCausalLmSpanKeySelector;
+        readonly sourceScopeSelectorId: string | undefined;
+        withFrozenScope(scope: NativeCausalLmSpanKeySelector): NativeCausalLmSpanKeySelector;
+        readonly frozenSelectorId: string | undefined;
+        /** Read-only target/rival gap Jacobian Gram, conditional norms and shared pivots on declared cases. */
+        scopeRivalGeometryJson(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): string;
+        /** JSON modifier_basis: governed (default), fixed_carrier, governor_interaction, polarized_carrier, or polarized_governed.
+         * polarized_governed fits separate weights for the two trace-matched blocks in each field.
+         * For a polarized_carrier receiver, a pinned scope_anchor (selector_id, shared: frozen or trainable)
+         * continues from its exact scores. With set labels, candidate_gap_objective can be hardest_rival,
+         * empty_guard, or both. Only training changes; fitReportJson records the active initial/final terms.
+         * The polarized carrier uses the training prior; fitReportJson includes its per-field polar_frame.
+         * With set supervision, pass decision_margin_gate=gate.selectorId on the original rank gate
+         * to optimize candidate and null margins. fitReportJson records the frozen gate and both losses.
+         * Optional quartets group aligned, set-supervised pairs across opposite governors.
+         * Configure singleton scope admission before attaching the rank gate for an additional veto. */
+        fitScopeResidual(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): NativeCausalLmSpanKeySelector;
+        readonly featureSource: string;
+        private constructor();
+        readonly selectorId: string;
+        readonly parentId: string;
+        fitReportJson(): string;
+        toJson(): string;
+        static fromJson(raw: string, pin: string): NativeCausalLmSpanKeySelector;
+        queryGenerator(head: NativeCausalLmBoundRoleArtifact, inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        free(): void;
+    }
+    export class NativeCausalLmSpanQueryGenerator {
+        selectionJson(): string | undefined;
+        inventoryJson(): string | undefined;
+        private constructor();
+        readonly parentId: string;
+        readonly policyId: string;
+        readonly finishReason: "length" | "eos" | undefined;
+        observationJson(): string;
+        stepWithLogits(): [string, Float32Array] | undefined;
+        stepTokenId(): number | undefined;
         free(): void;
     }
     export class NativeCausalLmBoundRoleGenerator {

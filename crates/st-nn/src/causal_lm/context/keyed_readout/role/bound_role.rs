@@ -68,7 +68,7 @@ impl CausalLmRoleBinding {
         self.observe_tokens(model, self.positions.map(|i| ids[i]))
     }
 
-    fn observe_tokens(
+    pub(super) fn observe_tokens(
         &self,
         model: &NativeCausalLm,
         tokens: [usize; 2],
@@ -90,6 +90,7 @@ impl CausalLmRoleBinding {
         let length = norm(delta.iter().copied());
         Ok(Arc::new(BoundRoleObservation {
             token_ids: tokens,
+            distinct_anchors: a != b,
             features: rounded_step(&zero[..delta.len()], &delta, length, 1., 1.),
         }))
     }
@@ -97,6 +98,7 @@ impl CausalLmRoleBinding {
 
 pub(super) struct BoundRoleObservation {
     pub(super) token_ids: [usize; 2],
+    pub(super) distinct_anchors: bool,
     pub(super) features: Vec<f32>,
 }
 
@@ -109,6 +111,7 @@ pub struct NativeCausalLmBoundRoleReadout {
     observation: Arc<BoundRoleObservation>,
     history: BoundRolePromptHistory,
     header: DeclaredKeyHeader,
+    pub(super) span_boundary: Option<usize>,
     pub(super) companion: Option<CompanionTrace>,
 }
 
@@ -166,6 +169,7 @@ impl NativeCausalLmBoundRoleReadout {
             observation,
             history,
             header,
+            span_boundary: None,
             companion: None,
         }
     }
@@ -198,6 +202,7 @@ impl NativeCausalLmBoundRoleReadout {
     }
 
     pub(super) fn post_cue_recent(&self, cue: usize) -> Option<&[usize]> {
+        let cue = self.span_boundary.unwrap_or(cue);
         self.history
             .recent(self.token_count().checked_sub(cue.checked_add(1)?)?)
     }
@@ -210,6 +215,12 @@ impl NativeCausalLmBoundRoleReadout {
         )
         .located()
         .map(|(_, ids)| ids)
+    }
+
+    pub(super) fn with_query_boundary(mut self, boundary: usize, declarations: &[usize]) -> Self {
+        self.span_boundary = Some(boundary);
+        self.header = DeclaredKeyHeader::default().appended(declarations);
+        self
     }
 
     pub(super) fn post_cue_window(&self, cue_position: usize) -> Option<[usize; 4]> {
@@ -286,6 +297,7 @@ impl NativeCausalLmBoundRoleReadout {
             observation,
             history: self.history.clone(),
             header: self.header,
+            span_boundary: self.span_boundary,
             companion: self.companion.map(CompanionTrace::reversed),
         })
     }
@@ -300,6 +312,7 @@ impl NativeCausalLmBoundRoleReadout {
             self.header.appended(ids),
         );
         next.companion = self.companion.map(|s| s.advanced(self.token_count(), ids));
+        next.span_boundary = self.span_boundary;
         Ok(next)
     }
 
