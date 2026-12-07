@@ -1011,6 +1011,31 @@ class NativeCausalLmBoundRolePrefix:
         self, suffix_ids: Sequence[int], position_ids: Sequence[int], *,
         position: int, positive_id: int, negative_id: int,
     ) -> NativeCausalLmPositionedRoleProbe: ...
+    def prepare_suffix_position_pair(
+        self, suffix_ids: Sequence[int], left_positions: Sequence[int], right_positions: Sequence[int],
+        target_id: int, *, position: int, positive_id: int, negative_id: int,
+    ) -> NativeCausalLmSuffixPositionPair: ...
+
+class _SuffixViewCredit(TypedDict):
+    active: bool
+    nll: float
+    logp_gradient: list[float]
+    modulation_logp_gradient: list[float] | None
+
+class _SuffixPositionCredit(TypedDict):
+    schema: Literal["spiraltorch.suffix_position_credit.v1"]
+    parent_id: str
+    prompt_id: str
+    target_id: int
+    modulation_signal: Literal["cue", "bound_order"] | None
+    preparation_ids: list[str]
+    views: list[_SuffixViewCredit]
+
+class NativeCausalLmSuffixPositionPair:
+    @property
+    def prompt_id(self) -> str: ...
+    def role_logits(self, artifact: NativeCausalLmBoundRoleArtifact) -> tuple[list[float], list[float]]: ...
+    def observe_credit(self, artifact: NativeCausalLmBoundRoleArtifact) -> _SuffixPositionCredit: ...
 
 class NativeCausalLmPositionedRoleProbe:
     @property
@@ -1349,6 +1374,9 @@ class NativeCausalLmBoundRoleArtifact:
         groups: Sequence[tuple[NativeCausalLmBoundRoleArtifact, Sequence[NativeCausalLmPreparedBoundRoleContinuation]]], *,
         max_scale: float, l2: float,
     ) -> tuple[_SourceRadiusCohortReport, list[NativeCausalLmBoundRoleArtifact] | None]: ...
+    def with_suffix_occurrence_contrast(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_suffix_occurrence_order_control(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_suffix_occurrence_contrast(self) -> NativeCausalLmBoundRoleArtifact: ...
     def with_suffix_modulation(self, signal: Literal["cue", "bound_order"]) -> NativeCausalLmBoundRoleArtifact: ...
     def without_suffix_modulation(self) -> NativeCausalLmBoundRoleArtifact: ...
     @property
@@ -1358,6 +1386,7 @@ class NativeCausalLmBoundRoleArtifact:
     @property
     def suffix_readout_weights(self) -> list[float] | None: ...
     def propose_suffix_readout_step(self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], *, max_distance: float, competition_json: str | bytes | None = None) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
+    def propose_suffix_position_pair_step(self, pairs: Sequence[NativeCausalLmSuffixPositionPair], *, max_distance: float) -> tuple[dict[str, Any], NativeCausalLmBoundRoleArtifact | None]: ...
     def fit_source_plane_radius(
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], *, max_scale: float, l2: float,
     ) -> tuple[_SourceRadiusFitReport, NativeCausalLmBoundRoleArtifact | None]: ...

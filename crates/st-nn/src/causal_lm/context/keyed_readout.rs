@@ -48,8 +48,8 @@ pub use role::{
     NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
     NativeCausalLmBoundRoleRecovery, NativeCausalLmPositionedRoleProbe,
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
-    NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
-    MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+    NativeCausalLmPreparedBoundRoleReleaseBank, NativeCausalLmSuffixPositionPair,
+    MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use role::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
@@ -63,8 +63,9 @@ pub use role::{
 };
 pub use role::{
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
-    CausalLmSuffixModulationReport, CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport,
-    CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixModulationReport, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
+    CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixViewCredit,
 };
 mod token_route;
 pub use token_route::{CausalLmPreparedCueRoute, CausalLmTokenCueRoute};

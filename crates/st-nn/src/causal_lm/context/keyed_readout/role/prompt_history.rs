@@ -48,6 +48,20 @@ impl BoundRolePromptHistory {
         self.tail
     }
 
+    pub(super) fn seal_suffix_positions(&mut self, start: usize, positions: &[usize]) {
+        if positions.iter().copied().eq(start..start + positions.len()) {
+            return;
+        }
+        // This sentinel cannot be an admitted physical segment length. Ordinary
+        // coordinates keep their old identity, even when explicitly supplied.
+        self.segments.update(u64::MAX.to_le_bytes());
+        self.segments.update(b"suffix_position_ids.u64le.v1\0");
+        self.segments.update((positions.len() as u64).to_le_bytes());
+        for &p in positions {
+            self.segments.update((p as u64).to_le_bytes());
+        }
+    }
+
     pub(super) fn terminal_repeat(&self) -> bool {
         self.repeated
     }

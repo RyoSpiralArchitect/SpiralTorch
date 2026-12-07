@@ -49,8 +49,8 @@ pub use site::{
     NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
     NativeCausalLmBoundRoleRecovery, NativeCausalLmPositionedRoleProbe,
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
-    NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
-    MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+    NativeCausalLmPreparedBoundRoleReleaseBank, NativeCausalLmSuffixPositionPair,
+    MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use site::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
@@ -64,8 +64,9 @@ pub use site::{
 };
 pub use site::{
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
-    CausalLmSuffixModulationReport, CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport,
-    CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixModulationReport, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
+    CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixViewCredit,
 };
 
 #[derive(Debug, Serialize)]

@@ -56,8 +56,8 @@ pub use keyed_readout::{
     NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
     NativeCausalLmBoundRoleRecovery, NativeCausalLmKeyedReadout, NativeCausalLmPositionedRoleProbe,
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
-    NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
-    MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+    NativeCausalLmPreparedBoundRoleReleaseBank, NativeCausalLmSuffixPositionPair,
+    MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use keyed_readout::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
@@ -71,8 +71,9 @@ pub use keyed_readout::{
 };
 pub use keyed_readout::{
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
-    CausalLmSuffixModulationReport, CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport,
-    CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixModulationReport, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
+    CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixViewCredit,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

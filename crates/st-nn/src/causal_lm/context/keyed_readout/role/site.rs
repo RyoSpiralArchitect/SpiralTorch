@@ -22,7 +22,8 @@ mod source_plane;
 mod suffix_readout;
 pub use bound_artifact::{
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
-    CausalLmSuffixModulationReport, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
+    CausalLmSuffixModulationReport, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport,
+    CausalLmSuffixReadoutUpdate, CausalLmSuffixViewCredit, NativeCausalLmSuffixPositionPair,
 };
 pub use bound_role_carrier::CausalLmPrefixCueCarrier;
 pub use decision_landmarks::{

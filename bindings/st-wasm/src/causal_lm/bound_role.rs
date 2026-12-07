@@ -97,6 +97,80 @@ pub struct NativeCausalLmBoundRolePrefix(Prefix);
 pub struct NativeCausalLmPositionedRoleProbe(st_nn::causal_lm::NativeCausalLmPositionedRoleProbe);
 
 #[wasm_bindgen]
+pub struct NativeCausalLmSuffixPositionPair(
+    Arc<st_nn::causal_lm::NativeCausalLmSuffixPositionPair>,
+);
+
+#[wasm_bindgen(typescript_custom_section)]
+const SUFFIX_POSITION_CREDIT_TYPES: &str = r#"
+export interface CausalLmSuffixViewCredit {
+    active: boolean;
+    nll: number;
+    logp_gradient: [number, number, number, number];
+    modulation_logp_gradient: [number, number, number, number] | null;
+}
+export interface CausalLmSuffixPositionCredit {
+    schema: "spiraltorch.suffix_position_credit.v1";
+    parent_id: string;
+    prompt_id: string;
+    target_id: number;
+    modulation_signal: "cue" | "bound_order" | null;
+    preparation_ids: [string, string];
+    views: [CausalLmSuffixViewCredit, CausalLmSuffixViewCredit];
+}
+"#;
+
+#[wasm_bindgen]
+impl NativeCausalLmSuffixPositionPair {
+    /// Inspect the two Rust VJPs without proposing or installing new weights.
+    #[wasm_bindgen(js_name=observeCredit, unchecked_return_type="CausalLmSuffixPositionCredit")]
+    pub fn observe_credit(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<JsValue, JsValue> {
+        let credit = self.0.observe_credit(&artifact.0).map_err(js_error)?;
+        serde::Serialize::serialize(&credit, &serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(getter, js_name = promptId)]
+    pub fn prompt_id(&self) -> String {
+        self.0.prompt_id().to_owned()
+    }
+
+    /// Two consecutive vocabulary rows: left layout, then right layout.
+    #[wasm_bindgen(js_name = roleLogits)]
+    pub fn role_logits(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Vec<f32>, JsValue> {
+        let [mut left, right] = self.0.role_logits(&artifact.0).map_err(js_error)?;
+        left.extend(right);
+        Ok(left)
+    }
+}
+
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct NativeCausalLmSuffixPositionPairs(
+    Vec<Arc<st_nn::causal_lm::NativeCausalLmSuffixPositionPair>>,
+);
+
+#[wasm_bindgen]
+impl NativeCausalLmSuffixPositionPairs {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(&mut self, pair: &NativeCausalLmSuffixPositionPair) -> Result<(), JsValue> {
+        if self.0.len() >= st_nn::causal_lm::NativeCausalLmSuffixPositionPair::MAX_PAIRS {
+            return Err(js_error("too many suffix position pairs"));
+        }
+        self.0.push(Arc::clone(&pair.0));
+        Ok(())
+    }
+}
+
+#[wasm_bindgen]
 impl NativeCausalLmPositionedRoleProbe {
     #[wasm_bindgen(getter, js_name = tokenCount)]
     pub fn token_count(&self) -> usize {
@@ -833,6 +907,30 @@ impl NativeCausalLmBoundRolePrefix {
             .map_err(js_error)
     }
 
+    #[wasm_bindgen(js_name = prepareSuffixPositionPair)]
+    pub fn prepare_suffix_position_pair(
+        &self,
+        suffix: &Uint32Array,
+        left: &Uint32Array,
+        right: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] target_id: &JsValue,
+        route_json: &JsString,
+    ) -> Result<NativeCausalLmSuffixPositionPair, JsValue> {
+        let n = id_count(suffix, WINDOW_IDS)?;
+        id_count_between(left, n, n)?;
+        id_count_between(right, n, n)?;
+        let route = small_json::<CausalLmTokenCueRoute>(route_json, "token cue route")?;
+        self.0.suffix_input_count(n, route).map_err(js_error)?;
+        let target = js_u32(target_id, "next token")? as usize;
+        let joined = snapshot_ids(super::position_pair_snapshot(suffix, left, right, n)?);
+        let (ids, rest) = joined.split_at(n);
+        let (left, right) = rest.split_at(n);
+        self.0
+            .prepare_suffix_position_pair(ids, left, right, route, target)
+            .map(|p| NativeCausalLmSuffixPositionPair(Arc::new(p)))
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = probeSuffixPositions)]
     pub fn probe_suffix_positions(
         &self,
@@ -1040,6 +1138,27 @@ impl NativeCausalLmBoundRoleArtifact {
             .map(Self)
             .map_err(js_error)
     }
+    #[wasm_bindgen(js_name=withSuffixOccurrenceContrast)]
+    pub fn with_suffix_occurrence_contrast(&self) -> Result<Self, JsValue> {
+        self.0
+            .with_suffix_occurrence_contrast()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSuffixOccurrenceContrast)]
+    pub fn without_suffix_occurrence_contrast(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_suffix_occurrence_contrast()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSuffixOccurrenceOrderControl)]
+    pub fn with_suffix_occurrence_order_control(&self) -> Result<Self, JsValue> {
+        self.0
+            .with_suffix_occurrence_order_control()
+            .map(Self)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(js_name=withSuffixModulation)]
     pub fn with_suffix_modulation(&self, signal: &str) -> Result<Self, JsValue> {
         let signal = st_nn::causal_lm::CausalLmSuffixSignal::from_name(signal).map_err(js_error)?;
@@ -1072,6 +1191,22 @@ impl NativeCausalLmBoundRoleArtifact {
     #[wasm_bindgen(js_name=suffixReadoutWeights)]
     pub fn suffix_readout_weights(&self) -> Option<Vec<f32>> {
         self.0.suffix_readout_weights().map(Vec::from)
+    }
+    #[wasm_bindgen(js_name=proposeSuffixPositionPairStep)]
+    pub fn propose_suffix_position_pair_step(
+        &self,
+        cases: &NativeCausalLmSuffixPositionPairs,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("suffix step requires a numeric distance"))?;
+        let rows: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
+        let u = self
+            .0
+            .propose_suffix_position_pair_step(&rows, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }
     #[wasm_bindgen(js_name=proposeSuffixReadoutStep)]
     pub fn propose_suffix_readout_step(

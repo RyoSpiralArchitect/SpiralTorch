@@ -39,11 +39,14 @@ const CUE_SCOPED_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v1
 const TAIL_SCOPED_SOURCE_PLANE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v13";
 const SUFFIX_READOUT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v14";
 const MODULATED_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v15";
+const OCCURRENCE_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v16";
+const PERMUTED_OCCURRENCE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v17";
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;
 pub use suffix_learning::{
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
-    CausalLmSuffixModulationReport, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
+    CausalLmSuffixModulationReport, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport,
+    CausalLmSuffixReadoutUpdate, CausalLmSuffixViewCredit, NativeCausalLmSuffixPositionPair,
 };
 #[path = "bound_crossed_first.rs"]
 mod crossed_first;
@@ -199,7 +202,14 @@ struct Payload {
 impl Payload {
     fn schema(&self) -> &'static str {
         if let Some(slot) = self.suffix_readout {
-            return if slot.modulation.is_some() {
+            return if slot
+                .occurrence_origin
+                .is_some_and(|o| o.reverse_on_descending_binding)
+            {
+                PERMUTED_OCCURRENCE_SCHEMA
+            } else if slot.occurrence_origin.is_some() {
+                OCCURRENCE_SUFFIX_SCHEMA
+            } else if slot.modulation.is_some() {
                 MODULATED_SUFFIX_SCHEMA
             } else {
                 SUFFIX_READOUT_SCHEMA

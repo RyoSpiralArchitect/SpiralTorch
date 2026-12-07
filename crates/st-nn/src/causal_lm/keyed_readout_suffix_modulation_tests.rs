@@ -1,4 +1,6 @@
 use super::*;
+#[path = "keyed_readout_position_pair_tests.rs"]
+mod position_pairs;
 #[path = "keyed_readout_position_probe_tests.rs"]
 mod positioned;
 #[path = "keyed_readout_suffix_rival_tests.rs"]

@@ -2,6 +2,18 @@
 use super::super::margin::norm;
 use super::suffix_modulation::StoredSuffixModulation;
 use super::*;
+#[path = "suffix_occurrence.rs"]
+mod occurrence;
+use occurrence::contrasts;
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SuffixOccurrenceOrigin {
+    pub(super) shared_bits: [u32; 4],
+    pub(super) signal_bits: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) reverse_on_descending_binding: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,10 +40,24 @@ pub(super) struct StoredSuffixReadout {
     pub(super) tap_bits: [u32; 4],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) modulation: Option<StoredSuffixModulation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) occurrence_origin: Option<SuffixOccurrenceOrigin>,
 }
 impl StoredSuffixReadout {
     pub(super) const LIMIT: f32 = 64.;
     pub(super) fn validate(self) -> CausalLmResult<()> {
+        if let Some(o) = self.occurrence_origin {
+            if self.mode != CausalLmSuffixReadoutMode::Position
+                || o.signal_bits.is_some() != self.modulation.is_some()
+                || !o
+                    .shared_bits
+                    .into_iter()
+                    .chain(o.signal_bits.into_iter().flatten())
+                    .all(|b| f32::from_bits(b).abs() <= Self::LIMIT)
+            {
+                return Err("invalid chronological suffix occurrence origin".into());
+            }
+        }
         if self
             .tap_bits
             .into_iter()
@@ -43,10 +69,10 @@ impl StoredSuffixReadout {
             Err("suffix weights must be finite and within [-64,64]".into())
         }
     }
-    pub(super) fn axes(
+    fn lexical_axes(
         self,
         view: &NativeCausalLmBoundRoleReadout,
-    ) -> CausalLmResult<Option<[Vec<f64>; 4]>> {
+    ) -> CausalLmResult<Option<([usize; 4], [Vec<f64>; 4])>> {
         let keyed = view.layout().0;
         let route = keyed.role_route()?;
         let Some(mut ids) = view.post_cue_window(route.selector.position) else {
@@ -73,6 +99,39 @@ impl StoredSuffixReadout {
                     .map(|&x| if len == 0. { 0. } else { f64::from(x) / len }),
             );
         }
+        Ok(Some((ids, axes)))
+    }
+    pub(super) fn enable_occurrence(
+        &mut self,
+        reverse_on_descending_binding: bool,
+    ) -> CausalLmResult<()> {
+        if self.mode != CausalLmSuffixReadoutMode::Position || self.occurrence_origin.is_some() {
+            return Err(
+                "occurrence contrast requires a chronological suffix without an origin".into(),
+            );
+        }
+        self.occurrence_origin = Some(SuffixOccurrenceOrigin {
+            shared_bits: self.tap_bits,
+            signal_bits: self.modulation.map(|m| m.weight_bits),
+            reverse_on_descending_binding,
+        });
+        Ok(())
+    }
+    pub(super) fn axes(
+        self,
+        view: &NativeCausalLmBoundRoleReadout,
+    ) -> CausalLmResult<Option<[Vec<f64>; 4]>> {
+        let Some((ids, mut axes)) = self.lexical_axes(view)? else {
+            return Ok(None);
+        };
+        if let Some(origin) = self.occurrence_origin {
+            for (i, j, q) in contrasts(view, origin.reverse_on_descending_binding, ids, &axes)? {
+                for (k, x) in q.into_iter().enumerate() {
+                    axes[i][k] += x;
+                    axes[j][k] -= x;
+                }
+            }
+        }
         Ok(Some(axes))
     }
     pub(super) fn displacement(
@@ -83,10 +142,14 @@ impl StoredSuffixReadout {
         let modulation = self
             .modulation
             .filter(|m| m.weight_bits.map(f32::from_bits) != [0.; 4]);
-        if base == [0.; 4] && modulation.is_none() {
+        let changed = self.occurrence_origin.filter(|o| {
+            o.shared_bits != self.tap_bits
+                || o.signal_bits != self.modulation.map(|m| m.weight_bits)
+        });
+        if base == [0.; 4] && modulation.is_none() && changed.is_none() {
             return Ok(None);
         }
-        let Some(axes) = self.axes(view)? else {
+        let Some((ids, axes)) = self.lexical_axes(view)? else {
             return Ok(None);
         };
         let mut weights = base.map(f64::from);
@@ -100,6 +163,29 @@ impl StoredSuffixReadout {
         for (axis, w) in axes.iter().zip(weights) {
             for (x, a) in row.iter_mut().zip(axis) {
                 *x += a * w;
+            }
+        }
+        if let Some(o) = changed {
+            let mut dw: [f64; 4] = std::array::from_fn(|i| {
+                f64::from(base[i]) - f64::from(f32::from_bits(o.shared_bits[i]))
+            });
+            if let Some((m, bits)) = self.modulation.zip(o.signal_bits) {
+                if m.weight_bits != bits {
+                    let s = m.signal.value(view)?;
+                    for i in 0..4 {
+                        dw[i] += s
+                            * (f64::from(f32::from_bits(m.weight_bits[i]))
+                                - f64::from(f32::from_bits(bits[i])));
+                    }
+                }
+            }
+            if (0..4).any(|i| (i + 1..4).any(|j| ids[i] == ids[j] && dw[i] != dw[j])) {
+                for (i, j, q) in contrasts(view, o.reverse_on_descending_binding, ids, &axes)? {
+                    let w = dw[i] - dw[j];
+                    for (x, k) in row.iter_mut().zip(q) {
+                        *x += w * k;
+                    }
+                }
             }
         }
         let row: Vec<f32> = row.into_iter().map(|x| x as f32).collect();

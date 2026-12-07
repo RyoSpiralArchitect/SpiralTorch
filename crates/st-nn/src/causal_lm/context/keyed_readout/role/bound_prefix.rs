@@ -154,12 +154,40 @@ impl NativeCausalLmBoundRolePrefix {
             self.use_existing_pack,
             Some(route),
         )?;
+        let mut history = self.history.with_suffix(ids);
+        if let Some(coords) = positions {
+            history.seal_suffix_positions(self.token_count(), coords);
+        }
         Ok(NativeCausalLmBoundRoleReadout::from_readout(
             readout,
             self.binding.clone(),
             self.observation.clone(),
-            self.history.with_suffix(ids),
+            history,
         ))
+    }
+
+    /// Two terminal CE observations of one physical suffix and one gold token.
+    /// Each arm is decoded independently, even for an identical-position control.
+    pub fn prepare_suffix_position_pair(
+        &self,
+        ids: &[usize],
+        left: &[usize],
+        right: &[usize],
+        route: CausalLmTokenCueRoute,
+        target: usize,
+    ) -> CausalLmResult<NativeCausalLmSuffixPositionPair> {
+        self.suffix_input_count(ids.len(), route)?;
+        if target >= self.model.config.vocabulary
+            || [left, right].iter().any(|p| {
+                p.len() != ids.len() || p.iter().any(|&x| x >= self.model.config.positions)
+            })
+        {
+            return Err("invalid suffix position pair coordinates or next token".into());
+        }
+        let a = self.read_suffix(ids, route, Some(left))?;
+        NativeCausalLmSuffixPositionPair::admit_views(&a)?;
+        let b = self.read_suffix(ids, route, Some(right))?;
+        NativeCausalLmSuffixPositionPair::from_matching_views(a, b, target)
     }
 }
 

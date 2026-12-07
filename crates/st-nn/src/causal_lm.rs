@@ -127,7 +127,8 @@ pub use context::{
     NativeCausalLmBoundRoleRecovery, NativeCausalLmContext, NativeCausalLmKeyedReadout,
     NativeCausalLmPositionedRoleProbe, NativeCausalLmPreparedBoundRoleContinuation,
     NativeCausalLmPreparedBoundRoleMatch, NativeCausalLmPreparedBoundRoleReleaseBank,
-    MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+    NativeCausalLmSuffixPositionPair, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
+    MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 pub use context::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
@@ -141,8 +142,9 @@ pub use context::{
 };
 pub use context::{
     CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
-    CausalLmSuffixModulationReport, CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport,
-    CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixModulationReport, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
+    CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixViewCredit,
 };
 pub use declared_set_step::CausalLmDeclaredSetStep;
 pub use evaluation::{

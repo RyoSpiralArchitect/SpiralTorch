@@ -236,6 +236,43 @@ impl PyPositionedRoleProbe {
     }
 }
 
+/// Two next-token observations of one wire, in left/right order.
+#[pyclass(
+    name = "NativeCausalLmSuffixPositionPair",
+    module = "spiraltorch",
+    frozen
+)]
+struct PySuffixPositionPair(st_nn::causal_lm::NativeCausalLmSuffixPositionPair);
+
+#[pymethods]
+impl PySuffixPositionPair {
+    #[getter]
+    fn prompt_id(&self) -> &str {
+        self.0.prompt_id()
+    }
+
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        let a = &artifact.0;
+        let [left, right] = py.detach(|| self.0.role_logits(a)).map_err(error)?;
+        Ok((left, right))
+    }
+
+    /// Inspect full-CE tap gradients (ascent sign) without training or changing the cursor.
+    fn observe_credit(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<Py<PyAny>> {
+        let a = &artifact.0;
+        let credit = py.detach(|| self.0.observe_credit(a)).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(credit).map_err(error)?)
+    }
+}
+
 pub(in crate::causal_lm) fn prepare_prefix(
     model: &PyNativeCausalLm,
     py: Python<'_>,
@@ -335,6 +372,42 @@ impl PyBoundRolePrefix {
         py.detach(|| self.0.probe_suffix_positions(&ids, &positions, route))
             .map(PyPositionedRoleProbe)
             .map_err(error)
+    }
+
+    #[pyo3(signature=(suffix_ids, left_positions, right_positions, target_id, *, position, positive_id, negative_id))]
+    fn prepare_suffix_position_pair(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        left_positions: &Bound<'_, PyAny>,
+        right_positions: &Bound<'_, PyAny>,
+        target_id: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PySuffixPositionPair> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let target = dimension(target_id)?;
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        if left_positions.len()? != n || right_positions.len()? != n {
+            return Err(error("both views require one position per token"));
+        }
+        let ids = tokens(suffix_ids, n)?;
+        let left = tokens(left_positions, n)?;
+        let right = tokens(right_positions, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_suffix_position_pair(&ids, &left, &right, route, target)
+        })
+        .map(PySuffixPositionPair)
+        .map_err(error)
     }
 }
 
@@ -1406,6 +1479,21 @@ impl PyBoundRoleArtifact {
         ))
     }
 
+    fn with_suffix_occurrence_contrast(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_suffix_occurrence_contrast())
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_suffix_occurrence_order_control(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_suffix_occurrence_order_control())
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_occurrence_contrast(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_occurrence_contrast())
+            .map(Self)
+            .map_err(error)
+    }
     fn with_suffix_modulation(&self, py: Python<'_>, signal: &str) -> PyResult<Self> {
         let signal = st_nn::causal_lm::CausalLmSuffixSignal::from_name(signal).map_err(error)?;
         py.detach(|| self.0.with_suffix_modulation(signal))
@@ -1436,6 +1524,31 @@ impl PyBoundRoleArtifact {
     #[getter]
     fn suffix_readout_weights(&self) -> Option<Vec<f32>> {
         self.0.suffix_readout_weights().map(Vec::from)
+    }
+    #[pyo3(signature=(pairs, *, max_distance))]
+    fn propose_suffix_position_pair_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let n = pairs.len()?;
+        if !(1..=st_nn::causal_lm::NativeCausalLmSuffixPositionPair::MAX_PAIRS).contains(&n) {
+            return Err(error("invalid suffix position pair count"));
+        }
+        let handles = (0..n)
+            .map(|i| Ok(pairs.get_item(i)?.extract::<Py<PySuffixPositionPair>>()?))
+            .collect::<PyResult<Vec<_>>>()?;
+        let rows = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_suffix_position_pair_step(&rows, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
     }
     #[pyo3(signature=(continuations, *, max_distance, competition_json=None))]
     fn propose_suffix_readout_step(
@@ -2119,6 +2232,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBoundRoleGenerator>()?;
     module.add_class::<PyBoundRolePrefix>()?;
     module.add_class::<PyPositionedRoleProbe>()?;
+    module.add_class::<PySuffixPositionPair>()?;
     module.add_class::<PyBoundRoleReadout>()?;
     module.add_class::<PyBoundRoleOrigin>()?;
     module.add_class::<PyBoundRoleRecovery>()?;

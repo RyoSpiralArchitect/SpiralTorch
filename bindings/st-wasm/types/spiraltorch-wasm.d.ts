@@ -157,6 +157,7 @@ declare module "spiraltorch-wasm" {
         readonly cacheValues: number;
         bindSuffix(suffix: Uint32Array, routeJson: string): NativeCausalLmBoundRoleReadout;
         probeSuffixPositions(suffix: Uint32Array, positionIds: Uint32Array, routeJson: string): NativeCausalLmPositionedRoleProbe;
+        prepareSuffixPositionPair(suffix: Uint32Array, left: Uint32Array, right: Uint32Array, targetId: number, routeJson: string): NativeCausalLmSuffixPositionPair;
         free(): void;
     }
     export class NativeCausalLmPositionedRoleProbe {
@@ -164,6 +165,34 @@ declare module "spiraltorch-wasm" {
         readonly tokenCount: number;
         readonly cacheValues: number;
         roleLogits(artifact: NativeCausalLmBoundRoleArtifact): Float32Array;
+        free(): void;
+    }
+    export interface CausalLmSuffixViewCredit {
+        active: boolean;
+        nll: number;
+        logp_gradient: [number, number, number, number];
+        modulation_logp_gradient: [number, number, number, number] | null;
+    }
+    export interface CausalLmSuffixPositionCredit {
+        schema: "spiraltorch.suffix_position_credit.v1";
+        parent_id: string;
+        prompt_id: string;
+        target_id: number;
+        modulation_signal: "cue" | "bound_order" | null;
+        preparation_ids: [string, string];
+        views: [CausalLmSuffixViewCredit, CausalLmSuffixViewCredit];
+    }
+    export class NativeCausalLmSuffixPositionPair {
+        private constructor();
+        readonly promptId: string;
+        observeCredit(artifact: NativeCausalLmBoundRoleArtifact): CausalLmSuffixPositionCredit;
+        /** Two consecutive vocabulary rows, left then right. */
+        roleLogits(artifact: NativeCausalLmBoundRoleArtifact): Float32Array;
+        free(): void;
+    }
+    export class NativeCausalLmSuffixPositionPairs {
+        constructor();
+        add(pair: NativeCausalLmSuffixPositionPair): void;
         free(): void;
     }
     export class NativeCausalLmBoundRoleReadout {
@@ -240,6 +269,9 @@ declare module "spiraltorch-wasm" {
         readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail' | undefined;
         withSourcePlaneScale(factor: number): NativeCausalLmBoundRoleArtifact;
         withSourcePlaneScope(scope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail'): NativeCausalLmBoundRoleArtifact;
+        withSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
+        withSuffixOccurrenceOrderControl(): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
         withSuffixModulation(signal: "cue" | "bound_order"): NativeCausalLmBoundRoleArtifact;
         withoutSuffixModulation(): NativeCausalLmBoundRoleArtifact;
         suffixModulationWeights(): Float32Array | undefined;
@@ -247,6 +279,7 @@ declare module "spiraltorch-wasm" {
         withoutSuffixReadout(): NativeCausalLmBoundRoleArtifact;
         suffixReadoutWeights(): Float32Array | undefined;
         proposeSuffixReadoutStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, competitionJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixPositionPairStep(cases: NativeCausalLmSuffixPositionPairs, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
         fitSourcePlaneRadius(cases: NativeCausalLmSourceRadiusCases, maxScale: number, l2: number): NativeCausalLmBoundRoleReleaseUpdate;
         static fitSourceRadiusCohort(cohort: NativeCausalLmSourceRadiusCohort, maxScale: number, l2: number): NativeCausalLmSourceRadiusCohortUpdate;
         withSourcePlanePolicy(policy: 'joint' | 'common' | 'routed' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;
