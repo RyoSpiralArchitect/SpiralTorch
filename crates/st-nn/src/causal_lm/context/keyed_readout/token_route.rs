@@ -1,7 +1,8 @@
 use super::*;
 
 /// Read a known prefix position relative to two fixed input-token embeddings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CausalLmTokenCueRoute {
     pub position: usize,
     pub positive_id: usize,
@@ -39,7 +40,14 @@ impl CausalLmTokenCueRoute {
         model: &NativeCausalLm,
         ids: &[usize],
     ) -> CausalLmResult<CausalLmPreparedCueRoute> {
-        let observed_id = ids[self.position];
+        self.prepare_observed(model, ids[self.position])
+    }
+
+    pub(super) fn prepare_observed(
+        self,
+        model: &NativeCausalLm,
+        observed_id: usize,
+    ) -> CausalLmResult<CausalLmPreparedCueRoute> {
         let rows = model
             .token
             .gather_rows(&[observed_id, self.positive_id, self.negative_id])?;

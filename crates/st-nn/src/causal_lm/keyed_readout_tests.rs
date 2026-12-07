@@ -890,6 +890,1309 @@ fn paired_role_step_keeps_origin_on_conflict_and_rescores_on_acceptance() {
 }
 
 #[test]
+fn paired_role_bank_checks_the_actual_rounded_candidate_and_can_veto_it() {
+    use CausalLmPairedRoleBankStatus::*;
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let selector = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let prepare = |ids| {
+        model
+            .prepare_token_routed_readout(SITE, ids, CAP, selector)
+            .unwrap()
+    };
+    let a = prepare(&IDS);
+    let b = prepare(&[5, 4, 6, 7, 3, 1]);
+    let c = prepare(&[2, 4, 6, 7, 1, 3]);
+    let d = prepare(&[5, 4, 6, 7, 1, 3]);
+    let primary = CausalLmRoleBankPair {
+        first: &a,
+        second: &b,
+        tokens: [7, 3],
+    };
+    let guard = CausalLmRoleBankPair {
+        first: &c,
+        second: &d,
+        ..primary
+    };
+    let shared = [0.25, -0.375, 0.125, 0.5];
+    let role = [-0., 0.0625, 0.375, 0.25];
+    let opts = CausalLmPairedRoleStepOptions {
+        gain: 16.,
+        site: CausalLmRoleSite::Normalized,
+        max_distance: 1. / 1024.,
+        direction: CausalLmPairedRoleDirection::Common,
+    };
+    let local = a
+        .propose_paired_role_step(&b, &shared, &role, primary.tokens, opts)
+        .unwrap();
+    let propose = |pairs: &[CausalLmRoleBankPair<'_>], anchor| {
+        propose_paired_role_bank_step(pairs, anchor, &shared, &role, opts).unwrap()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decoder::work_counts::take();
+        decoder::work_counts::take_cache_rows();
+    }
+    let accepted = propose(&[guard, primary], 1);
+    assert_eq!(accepted.status, Accepted);
+    assert_eq!(accepted.primary_status, local.status);
+    assert_eq!(accepted.next_role, local.next_role);
+    assert_eq!(accepted.trial_distance, local.trial_distance);
+    assert_eq!(accepted.checks[1].trial_logits, local.trial_logits);
+    assert_eq!(accepted.checks[1].margin_gains, local.margin_gains);
+    assert_eq!(accepted.checks[0].pair_index, 0);
+    let conflict = CausalLmRoleBankPair {
+        tokens: [3, 7],
+        ..primary
+    };
+    let refused = propose(&[conflict, primary, guard], 1);
+    assert_eq!(refused.status, BankWouldRegress);
+    assert_eq!(refused.primary_status, local.status);
+    assert_eq!(refused.checks.len(), 3);
+    assert_eq!(refused.trial_distance, local.trial_distance);
+    assert_eq!(
+        refused.checks[0].margin_gains,
+        local.margin_gains.map(|g| g.map(|x| -x))
+    );
+    assert_eq!(
+        refused
+            .next_role
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>(),
+        role.map(f32::to_bits)
+    );
+    let opposed = CausalLmRoleBankPair {
+        second: &a,
+        ..primary
+    };
+    let no_direction = propose(&[guard, opposed], 1);
+    assert_eq!(no_direction.status, PrimaryRefused);
+    assert_eq!(
+        no_direction.primary_status,
+        CausalLmPairedRoleStepStatus::NoDirection
+    );
+    assert_eq!(no_direction.checks.len(), 1);
+    assert_eq!(no_direction.checks[0].pair_index, 1);
+    assert!(no_direction.checks[0].margin_gains.is_none());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // One vocabulary projection per lane and state, none for untested guards.
+        assert_eq!(decoder::work_counts::take(), [0, 0, 8 + 12 + 2]);
+        assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
+    }
+    let [x, y] = [&c, &d].map(|prefix| {
+        prefix
+            .role_cue_logits_at(&shared, &accepted.next_role, opts.gain, opts.site)
+            .unwrap()
+    });
+    assert_eq!(
+        accepted.checks[0].trial_logits,
+        Some([
+            [f64::from(x[7]), f64::from(x[3])],
+            [f64::from(y[3]), f64::from(y[7])]
+        ])
+    );
+}
+
+#[test]
+fn paired_role_bank_rejects_unmatched_guards_even_when_primary_cannot_move() {
+    let model = attach(load(), SITE);
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let prepare = |m: &NativeCausalLm, route| {
+        m.prepare_token_routed_readout(SITE, &IDS, CAP, route)
+            .unwrap()
+    };
+    let a = prepare(&model, route);
+    let another_route = prepare(
+        &model,
+        CausalLmTokenCueRoute {
+            position: 1,
+            ..route
+        },
+    );
+    let wide = prepare(
+        &model.with_readout_accumulator(CausalLmReadoutAccumulator::F64),
+        route,
+    );
+    let pair = CausalLmRoleBankPair {
+        first: &a,
+        second: &a,
+        tokens: [7, 3],
+    };
+    let opts = CausalLmPairedRoleStepOptions {
+        gain: 16.,
+        site: CausalLmRoleSite::History,
+        max_distance: 0.,
+        direction: CausalLmPairedRoleDirection::Common,
+    };
+    let propose = |bank: &[CausalLmRoleBankPair<'_>], anchor| {
+        propose_paired_role_bank_step(bank, anchor, &[0.; 4], &[0.; 4], opts)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    for bad in [
+        CausalLmRoleBankPair {
+            first: &another_route,
+            ..pair
+        },
+        CausalLmRoleBankPair {
+            second: &wide,
+            ..pair
+        },
+        CausalLmRoleBankPair {
+            tokens: [7, 7],
+            ..pair
+        },
+        CausalLmRoleBankPair {
+            tokens: [7, 999],
+            ..pair
+        },
+    ] {
+        assert!(propose(&[pair, bad], 0).is_err());
+    }
+    assert!(propose(&[], 0).is_err());
+    assert!(propose(&[pair], 1).is_err());
+    assert!(propose(&[pair; MAX_PAIRED_ROLE_BANK_PAIRS + 1], 0).is_err());
+    assert!(
+        admit_paired_role_bank(MAX_PAIRED_ROLE_BANK_PAIRS, MAX_PAIRED_ROLE_BANK_PAIRS - 1).is_ok()
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+}
+
+#[test]
+fn paired_role_common_step_improves_the_whole_bank_when_the_primary_is_vetoed() {
+    use CausalLmPairedRoleCommonStatus::*;
+    let mut cfg = config();
+    cfg["tie_word_embeddings"] = json!(false);
+    let mut weights = parameters();
+    let mut head = vec![0.; 44];
+    head[4 * 7] = 1.;
+    head[4 * 4..4 * 5].copy_from_slice(&[-1., 2., 0., 0.]);
+    weights.insert("lm_head.weight".into(), (vec![11, 4], head));
+    let model = attach(
+        NativeCausalLm::from_gpt2_json(
+            &serde_json::to_vec(&cfg).unwrap(),
+            &archive(&weights),
+            Default::default(),
+        )
+        .unwrap(),
+        SITE,
+    )
+    .with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let selector = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let prepare = |ids: &[usize]| {
+        model
+            .prepare_token_routed_readout(SITE, ids, CAP, selector)
+            .unwrap()
+    };
+    let a = prepare(&IDS);
+    let b = prepare(&[5, 4, 6, 7, 3, 1]);
+    let c = prepare(&[2, 4, 6, 7, 1, 3]);
+    let d = prepare(&[5, 4, 6, 7, 1, 3]);
+    let primary = CausalLmRoleBankPair {
+        first: &a,
+        second: &b,
+        tokens: [7, 3],
+    };
+    let guard = CausalLmRoleBankPair {
+        first: &c,
+        second: &d,
+        tokens: [4, 6],
+    };
+    let shared = [0.25, -0.375, 0.125, 0.5];
+    let role = [-0., 0., 0., 0.];
+    let cap = 1. / 1024.;
+    let (site, gain) = (CausalLmRoleSite::Normalized, 16.);
+    let bank = [primary, guard];
+    let anchor = propose_paired_role_bank_step(
+        &bank,
+        0,
+        &shared,
+        &role,
+        CausalLmPairedRoleStepOptions {
+            gain,
+            site,
+            max_distance: cap,
+            direction: CausalLmPairedRoleDirection::Common,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        anchor.status,
+        CausalLmPairedRoleBankStatus::BankWouldRegress
+    );
+    assert!(anchor.checks[1]
+        .margin_gains
+        .unwrap()
+        .iter()
+        .all(|&g| g < 0.));
+
+    // Repeat one direction to force a negative centroid cosine without changing feasibility.
+    let mut bank = [primary; MAX_PAIRED_ROLE_BANK_PAIRS];
+    bank[MAX_PAIRED_ROLE_BANK_PAIRS - 1] = guard;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decoder::work_counts::take();
+        decoder::work_counts::take_cache_rows();
+    }
+    let joint = propose_paired_role_common_step(&bank, &shared, &role, gain, site, cap).unwrap();
+    assert_eq!(joint.status, Accepted);
+    assert_eq!(joint.active_lanes, 2 * bank.len());
+    assert!(joint.search_steps > 0);
+    let optimum = ((1. - 1. / 5f64.sqrt()) / 2.).sqrt();
+    assert!((joint.min_direction_cosine.unwrap() - optimum).abs() < 1e-9);
+    assert!(joint.trial_distance > 0. && joint.trial_distance <= cap);
+    assert!(joint
+        .checks
+        .iter()
+        .all(|p| p.margin_gains.unwrap().iter().all(|&g| g > 0.)));
+    assert_eq!(
+        joint.checks.last().unwrap().before_logits,
+        anchor.checks[1].before_logits
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(decoder::work_counts::take(), [0, 0, 4 * bank.len()]);
+        assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
+    }
+    let z = c
+        .role_cue_logits_at(&shared, &joint.next_role, gain, site)
+        .unwrap();
+    assert_eq!(
+        joint.checks.last().unwrap().trial_logits.unwrap()[0],
+        [f64::from(z[4]), f64::from(z[6])]
+    );
+
+    let reversed = CausalLmRoleBankPair {
+        tokens: [3, 7],
+        ..primary
+    };
+    let conflict =
+        propose_paired_role_common_step(&[primary, reversed], &shared, &role, gain, site, cap)
+            .unwrap();
+    assert_eq!(conflict.status, HullNearOrigin);
+    assert!(conflict.min_direction_cosine.is_none());
+    assert_eq!(
+        conflict
+            .next_role
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>(),
+        role.map(f32::to_bits)
+    );
+    assert!(conflict.checks.iter().all(|p| p.trial_logits.is_none()));
+    let tiny = propose_paired_role_common_step(
+        &[primary],
+        &shared,
+        &role,
+        gain,
+        site,
+        f64::from(f32::from_bits(1)) * 0.5,
+    )
+    .unwrap();
+    assert_eq!(tiny.status, RoundedToOrigin);
+    assert!(tiny.min_direction_cosine.unwrap() > 0.99);
+    assert_eq!(tiny.trial_distance, 0.);
+    assert!(tiny.checks[0].trial_logits.is_none());
+    let inactive =
+        propose_paired_role_common_step(&bank, &shared, &role, 0., CausalLmRoleSite::History, cap)
+            .unwrap();
+    assert_eq!(inactive.status, NoActiveGradient);
+    assert_eq!(inactive.active_lanes, 0);
+    assert_eq!(inactive.checks.len(), bank.len());
+}
+
+#[test]
+fn bound_role_features_are_antisymmetric_and_admitted_with_the_cache() {
+    let model = attach(load(), SITE);
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let policy = CausalLmRoleBinding {
+        positions: [2, 3],
+        axes: vec![0, 2, 3],
+    };
+    let read = |ids: &[usize], cap| {
+        model.prepare_bound_role_readout(SITE, ids, cap, route, policy.clone())
+    };
+    let a = read(&IDS, CAP).unwrap();
+    let mut swapped = IDS;
+    swapped.swap(2, 3);
+    let b = read(&swapped, CAP).unwrap();
+    assert!(a.features().iter().any(|&v| v != 0.));
+    assert!(a
+        .features()
+        .iter()
+        .zip(b.features())
+        .all(|(&x, &y)| x == -y));
+    assert!(
+        a.features()
+            .iter()
+            .map(|&x| f64::from(x).powi(2))
+            .sum::<f64>()
+            <= 1.
+    );
+    assert_eq!(a.role_values(), a.width() * policy.axes.len());
+    assert_eq!(a.with_suffix(&[0]).unwrap().features(), a.features());
+    let plain = model
+        .prepare_token_routed_readout(SITE, &IDS, CAP, route)
+        .unwrap();
+    assert_eq!(a.cache_values(), plain.cache_values() + 3);
+    assert!(read(&IDS, a.cache_values()).is_ok());
+    assert!(read(&IDS, a.cache_values() - 1).is_err());
+    let shared = [0.25; 4];
+    let flat = [
+        0.125, 0.25, -0.375, 0.0, -0.25, 0.125, 0.25, 0.25, -0.125, 0.25, 0.375, 0.0,
+    ];
+    let displacement: Vec<f32> = (0..4)
+        .map(|j| {
+            a.features()
+                .iter()
+                .zip(flat.chunks_exact(4))
+                .map(|(&f, row)| f64::from(f) * f64::from(row[j]))
+                .sum::<f64>() as f32
+        })
+        .collect();
+    for site in [
+        CausalLmRoleSite::History,
+        CausalLmRoleSite::Residual,
+        CausalLmRoleSite::Normalized,
+    ] {
+        assert_eq!(
+            a.role_logits(&shared, &flat, 16., site).unwrap(),
+            plain
+                .role_cue_logits_at(&shared, &displacement, 16., site)
+                .unwrap()
+        );
+    }
+    let mut equal = IDS;
+    equal[3] = equal[2];
+    let zero = read(&equal, CAP).unwrap();
+    assert_eq!(zero.features(), &[0.; 3]);
+    let site = CausalLmRoleSite::Normalized;
+    assert_eq!(
+        zero.role_logits(&shared, &flat, 16., site).unwrap(),
+        zero.role_logits(&shared, &[0.; 12], 16., site).unwrap()
+    );
+    assert!(a.role_logits(&shared, &[f32::NAN; 12], 16., site).is_err());
+    assert!(a.role_logits(&shared, &[0.; 4], 16., site).is_err());
+    let duplicate = CausalLmRoleBinding {
+        axes: vec![1, 1],
+        ..policy
+    };
+    assert!(model
+        .bound_role_readout_input_count(SITE, IDS.len(), CAP, route, &duplicate)
+        .is_err());
+}
+
+#[test]
+fn bound_role_lifts_opposite_token_orders_into_a_compatible_bank() {
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let p = |marker, left, right, bind| {
+        model
+            .prepare_bound_role_readout(
+                SITE,
+                &[marker, 1, left, 0, right, 9],
+                CAP,
+                route,
+                CausalLmRoleBinding {
+                    positions: bind,
+                    axes: vec![0, 1, 2, 3],
+                },
+            )
+            .unwrap()
+    };
+    let run = |positions| {
+        let (a, b, c, d) = (
+            p(2, 7, 3, positions),
+            p(5, 7, 3, positions),
+            p(2, 3, 7, positions),
+            p(5, 3, 7, positions),
+        );
+        let pairs = [
+            CausalLmBoundRolePair {
+                first: &a,
+                second: &b,
+                tokens: [7, 3],
+            },
+            CausalLmBoundRolePair {
+                first: &c,
+                second: &d,
+                tokens: [3, 7],
+            },
+        ];
+        propose_paired_bound_role_common_step(
+            &pairs,
+            &[0.25; 4],
+            &[0.; 16],
+            16.,
+            CausalLmRoleSite::Normalized,
+            1. / 16.,
+        )
+        .unwrap()
+    };
+    let fixed = run([1, 3]);
+    assert_eq!(fixed.status, CausalLmPairedRoleCommonStatus::HullNearOrigin);
+    assert_eq!(fixed.next_role, [0.; 16]);
+    let bound = run([2, 4]);
+    assert_eq!(bound.status, CausalLmPairedRoleCommonStatus::Accepted);
+    assert_eq!(bound.active_lanes, 4);
+    assert!(bound
+        .checks
+        .iter()
+        .all(|p| p.margin_gains.unwrap().iter().all(|&g| g > 0.)));
+    assert!(bound.trial_distance > 0. && bound.trial_distance <= 1. / 16.);
+    assert_eq!(fixed.checks[1].before_logits, bound.checks[1].before_logits);
+    let a = p(2, 7, 3, [2, 4]);
+    let b = p(5, 7, 3, [4, 2]);
+    let mixed = [CausalLmBoundRolePair {
+        first: &a,
+        second: &b,
+        tokens: [7, 3],
+    }];
+    assert!(propose_paired_bound_role_common_step(
+        &mixed,
+        &[0.; 4],
+        &[0.; 16],
+        16.,
+        CausalLmRoleSite::Normalized,
+        1. / 16.
+    )
+    .is_err());
+}
+
+#[test]
+fn bound_role_sampler_binds_history_and_matches_core_decoding_with_seeded_draws() {
+    use rand::{RngCore, SeedableRng};
+    use rand_chacha::ChaCha20Rng;
+    use st_core::inference::{
+        generation_control::ZSpaceGenerationControlConfig,
+        token_decoding::{
+            prepare_token_candidates_f32, TokenDecodingConfig, TokenDistribution, TokenSelection,
+        },
+    };
+    let m =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let binding = CausalLmRoleBinding {
+        positions: [1, 2],
+        axes: vec![0, 2],
+    };
+    let route = CausalLmTokenCueRoute {
+        position: 4,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let ids = [3, 1, 9, 5, 2, 3];
+    let prefix = m
+        .prepare_bound_role_prefix(SITE, &ids[..4], CAP, binding.clone())
+        .unwrap();
+    let start = prefix
+        .bind_suffix(&ids[4..5], route)
+        .unwrap()
+        .with_suffix(&ids[5..])
+        .unwrap();
+    let full = m
+        .prepare_bound_role_readout(SITE, &ids, CAP, route, binding)
+        .unwrap();
+    let artifact = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&start],
+        &[0.; 4],
+        &[0.125; 8],
+        0.,
+        CausalLmRoleSite::Residual,
+    )
+    .unwrap();
+    let cfg = CausalLmBoundRoleGenerationConfig {
+        max_new_tokens: 3,
+        eos_token_ids: Vec::new(),
+        seed: 73,
+        decoding: TokenDecodingConfig {
+            selection: TokenSelection::Sample,
+            distribution: TokenDistribution::ZSpace {
+                config: ZSpaceGenerationControlConfig {
+                    repression_strength: 2.,
+                    ngram_size: 2,
+                    ngram_window: 8,
+                    ngram_repression_strength: 2.,
+                    ..Default::default()
+                },
+            },
+            top_k: Some(8),
+            top_p: 0.95,
+        },
+    };
+    assert!(artifact
+        .generator_input_count(&start, ids.len() - 1, &cfg)
+        .is_err());
+    let mut wrong = ids.to_vec();
+    wrong.swap(0, 1);
+    assert!(artifact.generator(&start, wrong, cfg.clone()).is_err());
+    assert!(artifact.generator(&full, ids.to_vec(), cfg.clone()).is_ok());
+    let mut cursor = artifact
+        .generator(&start, ids.to_vec(), cfg.clone())
+        .unwrap();
+    let mut history = ids.to_vec();
+    let mut view = start.clone();
+    let mut rng = ChaCha20Rng::seed_from_u64(cfg.seed);
+    for i in 0..3 {
+        if i > 0 {
+            view = view.with_suffix(&history[history.len() - 1..]).unwrap();
+        }
+        let scores = artifact.role_logits(&view).unwrap();
+        let candidates = prepare_token_candidates_f32(&scores, &history, &cfg.decoding).unwrap();
+        let uniform = (rng.next_u64() >> 11) as f64 / 9_007_199_254_740_992.0;
+        let want = candidates.sample(uniform).unwrap();
+        let got = cursor.step().unwrap().unwrap();
+        assert_eq!(got.sampling_uniform, Some(uniform));
+        assert_eq!(got.token_id, want.token_id);
+        assert_eq!(got.logit, f64::from(scores[want.token_id]));
+        assert_eq!(got.evaluated_tokens, history.len());
+        assert!(want.zspace_contract.is_some());
+        history.push(want.token_id);
+        assert_eq!(got.decoding, Some(want));
+    }
+    assert_eq!(cursor.generated_ids(), &history[ids.len()..]);
+    let mut chunks = artifact.generator(&start, ids.to_vec(), cfg).unwrap();
+    assert_eq!(
+        chunks.advance_ids(2).unwrap(),
+        &history[ids.len()..ids.len() + 2]
+    );
+    assert_eq!(chunks.step_token_id().unwrap(), history.last().copied());
+    assert_eq!(chunks.generated_ids(), cursor.generated_ids());
+}
+
+#[test]
+fn bound_role_checkpoint_restores_the_reported_sampling_cursor_without_scoring() {
+    use st_core::inference::token_decoding::{
+        TokenDecodingConfig, TokenDistribution, TokenSelection,
+    };
+    let m = attach(load(), SITE);
+    let binding = CausalLmRoleBinding {
+        positions: [0, 2],
+        axes: vec![1, 3],
+    };
+    let route = CausalLmTokenCueRoute {
+        position: 4,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let prefix = m
+        .prepare_bound_role_prefix(SITE, &IDS[..4], CAP, binding.clone())
+        .unwrap();
+    let start = prefix.bind_suffix(&IDS[4..], route).unwrap();
+    let alternate = prefix
+        .bind_suffix(
+            &IDS[4..],
+            CausalLmTokenCueRoute {
+                position: 5,
+                ..route
+            },
+        )
+        .unwrap();
+    let full = m
+        .prepare_bound_role_readout(SITE, &IDS, CAP, route, binding)
+        .unwrap();
+    let art = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&start, &alternate],
+        &[0.25; 4],
+        &[0.125; 8],
+        1.,
+        CausalLmRoleSite::Residual,
+    )
+    .unwrap();
+    let cfg = CausalLmBoundRoleGenerationConfig {
+        max_new_tokens: 3,
+        eos_token_ids: vec![],
+        seed: u64::MAX - 17,
+        decoding: TokenDecodingConfig {
+            selection: TokenSelection::Sample,
+            distribution: TokenDistribution::Softmax {
+                temperature: f64::from_bits(0x3fec_cccc_cccc_cccd),
+            },
+            top_k: Some(8),
+            top_p: f64::from_bits(0x3fee_6666_6666_6667),
+        },
+    };
+    let mut control = art.generator(&start, IDS.to_vec(), cfg).unwrap();
+    control.advance_ids(2).unwrap();
+    let (bytes, id) = control.checkpoint_with_id().unwrap();
+    assert!(art
+        .prepare_generator_restore(&start, bytes.as_bytes(), "wrong")
+        .is_err());
+    for wrong in [&full, &alternate] {
+        assert!(art
+            .prepare_generator_restore(wrong, bytes.as_bytes(), &id)
+            .is_err());
+    }
+    let prepared = art
+        .prepare_generator_restore(&start, bytes.as_bytes(), &id)
+        .unwrap();
+    assert_eq!(prepared.prompt_input_count(), IDS.len());
+    let mut wrong = IDS;
+    wrong.swap(0, 1);
+    assert!(prepared.restore(wrong.to_vec()).is_err());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decoder::work_counts::take();
+        decoder::work_counts::take_suffixes();
+    }
+    let mut recovered = art
+        .restore_generator(&start, bytes.as_bytes(), &id, IDS.to_vec())
+        .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+        assert_eq!(decoder::work_counts::take_suffixes(), (1, 1));
+    }
+    assert_eq!(recovered.evaluated_token_count(), IDS.len() + 1);
+    assert_eq!(recovered.checkpoint_with_id().unwrap(), (bytes, id));
+    assert_eq!(recovered.step().unwrap(), control.step().unwrap());
+    assert_eq!(recovered.generated_ids(), control.generated_ids());
+    assert!(recovered.finished());
+    assert!(recovered.step().unwrap().is_none());
+}
+
+#[test]
+fn bound_role_checkpoint_admits_pending_eos_but_not_invalid_continuations() {
+    use sha2::{Digest, Sha256};
+    let m = attach(load(), SITE);
+    let view = m
+        .prepare_bound_role_readout(
+            SITE,
+            &IDS,
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: [0, 2],
+                axes: vec![1, 3],
+            },
+        )
+        .unwrap();
+    let make_artifact = |value| {
+        NativeCausalLmBoundRoleArtifact::from_readouts(
+            &[&view],
+            &[0.; 4],
+            &[value; 8],
+            0.,
+            CausalLmRoleSite::Residual,
+        )
+        .unwrap()
+    };
+    let art = make_artifact(0.);
+    let first = art
+        .greedy_generator(&view, 3, &[])
+        .unwrap()
+        .step_token_id()
+        .unwrap()
+        .unwrap();
+    let mut eos = art.greedy_generator(&view, 3, &[first]).unwrap();
+    let (empty, pin) = eos.checkpoint_with_id().unwrap();
+    assert_eq!(
+        art.restore_generator(&view, empty.as_bytes(), &pin, vec![])
+            .unwrap()
+            .finish_reason(),
+        None
+    );
+    eos.step().unwrap();
+    let (saved, pin) = eos.checkpoint_with_id().unwrap();
+    let mut from = art
+        .restore_generator(&view, saved.as_bytes(), &pin, vec![])
+        .unwrap();
+    assert_eq!(from.generated_ids(), [first]);
+    assert_eq!(from.evaluated_token_count(), IDS.len());
+    assert_eq!(from.finish_reason(), Some("eos"));
+    assert!(from.advance_ids(3).unwrap().is_empty());
+    assert!(art
+        .restore_generator(&view, saved.as_bytes(), &pin, IDS.to_vec())
+        .is_err());
+    assert!(make_artifact(0.125)
+        .restore_generator(&view, saved.as_bytes(), &pin, vec![])
+        .is_err());
+
+    for (field, value, error) in [
+        (
+            "rng",
+            serde_json::json!("other RNG"),
+            "schema, RNG or artifact",
+        ),
+        (
+            "generated_ids",
+            serde_json::json!([first, first]),
+            "continued after EOS",
+        ),
+        (
+            "generated_ids",
+            serde_json::json!([m.config.vocabulary]),
+            "token history",
+        ),
+        (
+            "frontier_id",
+            serde_json::json!("wrong frontier"),
+            "restored frontier",
+        ),
+    ] {
+        let mut wire: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        wire[field] = value;
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let pin = format!("sha256:{:x}", Sha256::digest(&bytes));
+        match art.restore_generator(&view, &bytes, &pin, vec![]) {
+            Err(e) => assert!(e.to_string().contains(error), "{field}: {e}"),
+            Ok(_) => panic!("accepted checkpoint with wrong {field}"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bound_role_checkpoint_file_publication_is_no_clobber_and_atomic_for_cursor() {
+    use std::fs;
+    let m = attach(load(), SITE);
+    let view = m
+        .prepare_bound_role_readout(
+            SITE,
+            &IDS,
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: [0, 2],
+                axes: vec![1, 3],
+            },
+        )
+        .unwrap();
+    let art = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&view],
+        &[0.; 4],
+        &[0.; 8],
+        0.,
+        CausalLmRoleSite::Residual,
+    )
+    .unwrap();
+    let mut live = art.greedy_generator(&view, 3, &[]).unwrap();
+    let before = live.checkpoint_with_id().unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("race.json");
+    let staged = live.prepare_checkpoint_interval(2, &path).unwrap();
+    assert_eq!(staged.reports().len(), 2);
+    assert!(!path.exists());
+    fs::write(&path, b"winner").unwrap();
+    assert!(staged.publish().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"winner");
+    assert_eq!(live.checkpoint_with_id().unwrap(), before);
+    let path = d.path().join("next.json");
+    let (reports, pin) = live.advance_to_checkpoint_new(2, &path).unwrap();
+    assert_eq!(reports.len(), 2);
+    let mut recovered = art
+        .restore_generator(&view, &fs::read(path).unwrap(), &pin, vec![])
+        .unwrap();
+    assert_eq!(recovered.generated_ids(), live.generated_ids());
+    assert_eq!(recovered.step().unwrap(), live.step().unwrap());
+}
+
+#[test]
+fn bound_role_generation_matches_single_token_cache_queries_and_stops_without_append() {
+    use st_core::inference::token_decoding::{greedy_token_id_f32, TokenDecodingConfig};
+    let m =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let binding = CausalLmRoleBinding {
+        positions: [2, 3],
+        axes: vec![0, 2],
+    };
+    let reserve = m.config.width + binding.axes.len() + 1;
+    let cap = m.context_cache_values(IDS.len() + 2, CAP).unwrap() + reserve;
+    let start = m
+        .prepare_bound_role_readout(SITE, &IDS, cap, route, binding.clone())
+        .unwrap();
+    let role = [0.125, -0.25, 0.375, 0.5, -0.125, 0., 0.25, 0.375];
+    for site in [
+        CausalLmRoleSite::History,
+        CausalLmRoleSite::Residual,
+        CausalLmRoleSite::Normalized,
+    ] {
+        let artifact =
+            NativeCausalLmBoundRoleArtifact::from_readouts(&[&start], &[0.125; 4], &role, 4., site)
+                .unwrap();
+        let mut reference = start.clone();
+        let mut want = Vec::new();
+        for _ in 0..3 {
+            if let Some((id, _, _)) = want.last() {
+                reference = reference.with_suffix(&[*id]).unwrap();
+            }
+            let scores = artifact.role_logits(&reference).unwrap();
+            let id = greedy_token_id_f32(&scores, &[], &TokenDecodingConfig::default()).unwrap();
+            want.push((id, f64::from(scores[id]), reference.cache_values()));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            decoder::work_counts::take();
+            decoder::work_counts::take_suffixes();
+        }
+        let mut cursor = artifact.greedy_generator(&start, 3, &[]).unwrap();
+        assert_eq!(cursor.artifact_id(), artifact.artifact_id());
+        for (i, &(id, logit, cache)) in want.iter().enumerate() {
+            let step = cursor.step().unwrap().unwrap();
+            assert_eq!(step.step, i + 1);
+            assert_eq!(step.token_id, id);
+            assert_eq!(step.logit.to_bits(), logit.to_bits());
+            assert_eq!(step.evaluated_tokens, IDS.len() + i);
+            assert_eq!(cursor.cache_values(), cache);
+        }
+        assert!(cursor.finished());
+        assert_eq!(cursor.finish_reason(), Some("length"));
+        assert!(cursor.step().unwrap().is_none());
+        assert!(cursor.advance_ids(1).unwrap().is_empty());
+        assert_eq!(cursor.evaluated_token_count(), IDS.len() + 2);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(decoder::work_counts::take_suffixes(), (2, 2));
+            assert_eq!(decoder::work_counts::take(), [0, 0, 3]);
+        }
+        let mut chunk = artifact.greedy_generator(&start, 3, &[]).unwrap();
+        assert!(chunk.advance_ids(0).is_err());
+        assert!(chunk.generated_ids().is_empty());
+        assert_eq!(chunk.step_token_id().unwrap(), Some(want[0].0));
+        assert_eq!(chunk.advance_ids(3).unwrap(), [want[1].0, want[2].0]);
+        assert_eq!(chunk.generated_ids(), cursor.generated_ids());
+        let mut eos = artifact.greedy_generator(&start, 3, &[want[0].0]).unwrap();
+        assert_eq!(eos.advance_ids(3).unwrap(), [want[0].0]);
+        assert_eq!(eos.finish_reason(), Some("eos"));
+        assert_eq!(eos.evaluated_token_count(), IDS.len());
+        assert_eq!(eos.cache_values(), start.cache_values());
+        assert!(artifact.greedy_generator(&start, 0, &[]).is_err());
+        assert!(artifact.greedy_generator(&start, 4, &[]).is_err());
+        assert!(artifact.greedy_generator(&start, 1, &[0, 0]).is_err());
+        assert!(artifact
+            .greedy_generator(&start, 1, &[m.config.vocabulary])
+            .is_err());
+        let no_room = m
+            .prepare_bound_role_readout(SITE, &IDS, start.cache_values(), route, binding.clone())
+            .unwrap();
+        assert!(artifact.greedy_generator(&no_room, 1, &[]).is_ok());
+        assert!(artifact.greedy_generator(&no_room, 2, &[]).is_err());
+    }
+}
+
+#[test]
+fn frozen_bound_role_uses_exact_values_and_only_the_admitted_readouts() {
+    let model = attach(load(), SITE)
+        .with_readout_accumulator(CausalLmReadoutAccumulator::F32)
+        .with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let binding = CausalLmRoleBinding {
+        positions: [2, 3],
+        axes: vec![0, 2, 1],
+    };
+    let ids = [2, 2, 7, 3, 9];
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let read = |m: &NativeCausalLm, ids, selector| {
+        m.prepare_bound_role_readout(SITE, ids, CAP, selector, binding.clone())
+            .unwrap()
+    };
+    let a = read(&model, &ids, route);
+    let b = read(&model, &[5, 5, 7, 3, 9], route);
+    let next_route = CausalLmTokenCueRoute {
+        position: 1,
+        ..route
+    };
+    let c = read(&model, &[2, 2, 3, 7, 9], next_route);
+    let d = read(&model, &[5, 5, 3, 7, 9], next_route);
+    let pairs = [
+        CausalLmBoundRolePair {
+            first: &a,
+            second: &b,
+            tokens: [7, 3],
+        },
+        CausalLmBoundRolePair {
+            first: &c,
+            second: &d,
+            tokens: [3, 7],
+        },
+    ];
+    let role = [
+        -0.,
+        f32::from_bits(1),
+        0.125,
+        -0.375,
+        0.,
+        0.25,
+        -0.5,
+        0.,
+        0.,
+        0.,
+        1.,
+        0.,
+    ];
+    let shared = [0.25; 4];
+    let site = CausalLmRoleSite::Residual;
+    let gain = 16.;
+    let make_origin = |pairs: &[CausalLmBoundRolePair<'_>]| {
+        prepare_paired_bound_role_origin_with_route_policy(
+            pairs,
+            &shared,
+            &role,
+            gain,
+            site,
+            48,
+            CausalLmBoundRoleRoutePolicy::PairLocal,
+        )
+        .unwrap()
+    };
+    let origin = make_origin(&pairs);
+    let reversed = make_origin(&[pairs[1], pairs[0]]);
+    let recovery = origin
+        .prepare_recovery(CausalLmRoleDirectionFallback::None)
+        .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    let artifact = origin.freeze_role(&role).unwrap();
+    let no_training = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&d, &c, &b, &a],
+        &shared,
+        &role,
+        gain,
+        site,
+    )
+    .unwrap();
+    assert_eq!(artifact.artifact_id(), no_training.artifact_id());
+    assert!(
+        NativeCausalLmBoundRoleArtifact::from_readouts(&[], &shared, &role, gain, site,).is_err()
+    );
+    assert!(NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&a; NativeCausalLmBoundRoleArtifact::MAX_READOUTS + 1],
+        &shared,
+        &role,
+        gain,
+        site,
+    )
+    .is_err());
+    assert_eq!(
+        artifact.artifact_id(),
+        reversed.freeze_role(&role).unwrap().artifact_id()
+    );
+    assert_eq!(
+        artifact.artifact_id(),
+        recovery.freeze_role(&role).unwrap().artifact_id()
+    );
+    assert!(origin.freeze_role(&role[..11]).is_err());
+    assert!(recovery.freeze_role(&[f32::NAN; 12]).is_err());
+    let wire = artifact.to_json().unwrap();
+    let id = artifact.artifact_id().to_owned();
+    drop((origin, recovery, artifact));
+    let restored = NativeCausalLmBoundRoleArtifact::from_json(wire.as_bytes(), &id).unwrap();
+    assert_eq!(
+        restored
+            .role_parameters()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        role.map(f32::to_bits)
+    );
+    assert_eq!(restored.to_json().unwrap(), wire);
+    assert!(NativeCausalLmBoundRoleArtifact::from_json(wire.as_bytes(), "untrusted").is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+    for readout in [&a, &b, &c, &d] {
+        assert_eq!(
+            restored.role_logits(readout).unwrap(),
+            readout.role_logits(&shared, &role, gain, site).unwrap()
+        );
+    }
+    let unknown = read(
+        &model,
+        &ids,
+        CausalLmTokenCueRoute {
+            position: 4,
+            ..route
+        },
+    );
+    let changed = read(
+        &model.with_readout_accumulator(CausalLmReadoutAccumulator::F64),
+        &ids,
+        route,
+    );
+    let axes = model
+        .prepare_bound_role_readout(
+            SITE,
+            &ids,
+            CAP,
+            route,
+            CausalLmRoleBinding {
+                axes: vec![0, 1, 2],
+                ..binding
+            },
+        )
+        .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    for off_contract in [&unknown, &changed, &axes] {
+        assert!(restored.role_logits(off_contract).is_err());
+        assert!(restored.greedy_generator(off_contract, 1, &[]).is_err());
+    }
+    for mixed in [&changed, &axes] {
+        assert!(NativeCausalLmBoundRoleArtifact::from_readouts(
+            &[&a, mixed],
+            &shared,
+            &role,
+            gain,
+            site,
+        )
+        .is_err());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+}
+
+#[test]
+fn bound_role_prefix_binds_late_queries_without_replaying_shared_content() {
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let prefix = [1, 0, 7, 3];
+    let binding = CausalLmRoleBinding {
+        positions: [2, 3],
+        axes: vec![1, 0, 3],
+    };
+    let route = CausalLmTokenCueRoute {
+        position: prefix.len() + 1,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let a_suffix = [4, route.positive_id, 9];
+    let b_suffix = [4, route.negative_id, 9];
+    let cap = model
+        .context_cache_values(prefix.len() + a_suffix.len(), CAP)
+        .unwrap()
+        + model.config.width
+        + binding.axes.len()
+        + 1;
+    let seed = model
+        .prepare_bound_role_prefix(SITE, &prefix, cap, binding.clone())
+        .unwrap();
+    assert_eq!(seed.token_count(), prefix.len());
+    let seed_values = seed.cache_values();
+    let exact_seed_limit = seed_values + model.config.width + 1;
+    assert!(model
+        .prepare_bound_role_prefix(SITE, &prefix, exact_seed_limit - 1, binding.clone())
+        .is_err());
+    assert!(model
+        .prepare_bound_role_prefix(SITE, &prefix, exact_seed_limit, binding.clone())
+        .is_ok());
+    let too_small = model
+        .prepare_bound_role_prefix(SITE, &prefix, cap - 1, binding.clone())
+        .unwrap();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take_suffixes();
+    assert!(seed.bind_suffix(&[], route).is_err());
+    assert!(seed
+        .bind_suffix(&[4, model.config.vocabulary, 9], route)
+        .is_err());
+    assert!(seed
+        .bind_suffix(&[model.config.vocabulary, 2, 9], route)
+        .is_err());
+    assert!(too_small.bind_suffix(&a_suffix, route).is_err());
+    for position in [0, prefix.len() - 1, prefix.len() + a_suffix.len()] {
+        assert!(seed
+            .bind_suffix(&a_suffix, CausalLmTokenCueRoute { position, ..route })
+            .is_err());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take_suffixes(), (0, 0));
+
+    let a = seed.bind_suffix(&a_suffix, route).unwrap();
+    let b = seed.bind_suffix(&b_suffix, route).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(
+        decoder::work_counts::take_suffixes(),
+        (2, a_suffix.len() + b_suffix.len())
+    );
+    let shared = [0.125, 0.5, -0.25, 0.625];
+    let role = [
+        0.25, -0.125, 0., 0.25, 0.125, 0., -0.25, 0.375, 0., 0.5, 0.125, -0.25,
+    ];
+    for (suffix, branch) in [(a_suffix, &a), (b_suffix, &b)] {
+        let plain = model
+            .prepare_bound_role_readout(
+                SITE,
+                &[prefix.as_slice(), &suffix].concat(),
+                cap,
+                route,
+                binding.clone(),
+            )
+            .unwrap();
+        assert_eq!(branch.features(), plain.features());
+        assert_eq!(branch.features(), seed.features());
+        assert_eq!(branch.cache_values(), cap);
+        assert!(branch.with_suffix(&[0]).is_err());
+        for site in [
+            CausalLmRoleSite::History,
+            CausalLmRoleSite::Residual,
+            CausalLmRoleSite::Normalized,
+        ] {
+            close(
+                &branch.role_logits(&shared, &role, 16., site).unwrap(),
+                &plain.role_logits(&shared, &role, 16., site).unwrap(),
+            );
+        }
+    }
+    assert_eq!(seed.cache_values(), seed_values);
+    assert_eq!(seed.token_count(), prefix.len());
+    let origin = prepare_paired_bound_role_origin(
+        &[CausalLmBoundRolePair {
+            first: &a,
+            second: &b,
+            tokens: [7, 3],
+        }],
+        &shared,
+        &role,
+        16.,
+        CausalLmRoleSite::Residual,
+        24,
+    )
+    .unwrap();
+    assert_eq!(origin.pair_count(), 1);
+}
+
+#[test]
+fn pair_local_routes_share_a_guard_without_relaxing_runtime_identity() {
+    use CausalLmBoundRoleRoutePolicy::{BankWide, PairLocal};
+    let model = attach(load(), SITE)
+        .with_readout_accumulator(CausalLmReadoutAccumulator::F32)
+        .with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let wide = model.with_readout_accumulator(CausalLmReadoutAccumulator::F64);
+    let prepare = |m: &NativeCausalLm, position, marker, tokens: [usize; 2], axes| {
+        m.prepare_bound_role_readout(
+            SITE,
+            &[marker, marker, tokens[0], 0, tokens[1], 9],
+            CAP,
+            CausalLmTokenCueRoute {
+                position,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: [2, 4],
+                axes,
+            },
+        )
+        .unwrap()
+    };
+    let a = prepare(&model, 0, 2, [7, 3], vec![0, 1, 2, 3]);
+    let b = prepare(&model, 0, 5, [7, 3], vec![0, 1, 2, 3]);
+    let c = prepare(&model, 1, 2, [3, 7], vec![0, 1, 2, 3]);
+    let d = prepare(&model, 1, 5, [3, 7], vec![0, 1, 2, 3]);
+    let pair = CausalLmBoundRolePair {
+        first: &a,
+        second: &b,
+        tokens: [7, 3],
+    };
+    let other = CausalLmBoundRolePair {
+        first: &c,
+        second: &d,
+        tokens: [3, 7],
+    };
+    let bank = [pair, other];
+    let shared = [0.25; 4];
+    let role = [0.; 16];
+    let site = CausalLmRoleSite::Normalized;
+    let origin = |pairs: &[CausalLmBoundRolePair<'_>], policy| {
+        prepare_paired_bound_role_origin_with_route_policy(
+            pairs, &shared, &role, 16., site, 64, policy,
+        )
+    };
+
+    let w = prepare(&wide, 1, 2, [3, 7], vec![0, 1, 2, 3]);
+    let x = prepare(&wide, 1, 5, [3, 7], vec![0, 1, 2, 3]);
+    let wrong_axes = prepare(&model, 1, 5, [3, 7], vec![3, 2, 1, 0]);
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    assert!(origin(&bank, BankWide).is_err());
+    for bad in [
+        CausalLmBoundRolePair {
+            second: &b,
+            ..other
+        },
+        CausalLmBoundRolePair {
+            first: &w,
+            second: &x,
+            ..other
+        },
+        CausalLmBoundRolePair {
+            second: &wrong_axes,
+            ..other
+        },
+        CausalLmBoundRolePair {
+            tokens: [3, 3],
+            ..other
+        },
+    ] {
+        assert!(origin(&[pair, bad], PairLocal).is_err());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+
+    let prepared = origin(&bank, PairLocal).unwrap();
+    assert_eq!(prepared.route_policy(), PairLocal);
+    assert_eq!(prepared.gradient_values(), 64);
+    let recovery = prepared
+        .prepare_recovery(CausalLmRoleDirectionFallback::None)
+        .unwrap();
+    drop(prepared);
+    assert_eq!(recovery.route_policy(), PairLocal);
+    let report = recovery.select_radius(&[1. / 16., 1. / 32.]).unwrap();
+    let trial = &report.trials[report.selected_trial.unwrap()];
+    for (p, check) in bank.iter().zip(&trial.checks) {
+        let [i, j] = p.tokens;
+        let [x, y] = [p.first, p.second].map(|r| {
+            r.role_logits(&shared, &report.next_role, 16., site)
+                .unwrap()
+        });
+        assert_eq!(
+            check.trial_logits,
+            Some([[x[i], x[j]], [y[j], y[i]]].map(|lane| lane.map(f64::from)))
+        );
+        assert!(check.margin_gains.unwrap().into_iter().all(|g| g > 0.));
+    }
+}
+
+#[test]
 fn external_cue_reaches_the_actual_tied_and_untied_heads() {
     let mut cfg = config();
     cfg["tie_word_embeddings"] = json!(false);

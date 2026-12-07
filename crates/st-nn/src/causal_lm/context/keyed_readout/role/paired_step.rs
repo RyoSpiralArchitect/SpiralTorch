@@ -66,9 +66,16 @@ fn serialize_role<S: serde::Serializer>(role: &[f32], s: S) -> Result<S::Ok, S::
     }
 }
 
-fn margin_change([a, b]: [f64; 2], [c, d]: [f64; 2]) -> f64 {
+pub(super) fn margin_change([a, b]: [f64; 2], [c, d]: [f64; 2]) -> f64 {
     // Compare the four stored logits without rounding two large margins first.
     exact_sum([c, -d, -a, b])
+}
+
+pub(super) fn validate_role_step_radius(max_distance: f64) -> CausalLmResult<()> {
+    if !(0.0..=f64::from(f32::MAX)).contains(&max_distance) {
+        return Err("paired role step needs a nonnegative radius within finite f32 range".into());
+    }
+    Ok(())
 }
 
 fn choose_direction(
@@ -134,30 +141,16 @@ impl NativeCausalLmKeyedReadout {
             max_distance,
             direction,
         } = options;
-        if !(0.0..=f64::from(f32::MAX)).contains(&max_distance) {
-            return Err(
-                "paired role step needs a nonnegative radius within finite f32 range".into(),
-            );
-        }
-        let [s, t] = self.matched_role_scales(other)?;
+        validate_role_step_radius(max_distance)?;
+        self.matched_role_scales(other)?;
         paired_token_gap::validate(
             self.model.config.vocabulary,
             tokens,
             CausalLmPairedGapObjective::Rank,
         )?;
         let reversed = [tokens[1], tokens[0]];
-        let lane = |p: &Self, ids: [usize; 2], scale: f64| -> CausalLmResult<_> {
-            let (ctx, z) = p.role_project_at(shared, role, gain, site)?;
-            let logits = ids.map(|i| f64::from(z.data()[i]));
-            drop(z);
-            let grad = p.role_only_pullback(&ctx, ids, gain, scale, site)?;
-            if !grad.iter().all(|g| g.is_finite()) {
-                return Err("nonfinite paired role gradient".into());
-            }
-            Ok((logits, grad))
-        };
-        let (a, ga) = lane(self, tokens, s)?;
-        let (b, gb) = lane(other, reversed, t)?;
+        let (a, ga) = self.paired_margin_lane(shared, role, tokens, gain, site)?;
+        let (b, gb) = other.paired_margin_lane(shared, role, reversed, gain, site)?;
         let before_logits = [a, b];
         let norms = [norm(ga.iter().copied()), norm(gb.iter().copied())];
         let (ray, length) = choose_direction([&ga, &gb], norms, before_logits, direction);
@@ -185,11 +178,10 @@ impl NativeCausalLmKeyedReadout {
             report.status = CausalLmPairedRoleStepStatus::RoundedToOrigin;
             return Ok(report);
         }
-        let trial = |p: &Self, ids: [usize; 2]| -> CausalLmResult<_> {
-            let (_, z) = p.role_project_at(shared, &candidate, gain, site)?;
-            Ok(ids.map(|i| f64::from(z.data()[i])))
-        };
-        let trials = [trial(self, tokens)?, trial(other, reversed)?];
+        let trials = [
+            self.role_margin_logits(shared, &candidate, tokens, gain, site)?,
+            other.role_margin_logits(shared, &candidate, reversed, gain, site)?,
+        ];
         let gains = std::array::from_fn(|i| margin_change(before_logits[i], trials[i]));
         report.status = verdict(gains);
         report.trial_logits = Some(trials);
