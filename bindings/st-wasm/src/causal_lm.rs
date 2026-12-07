@@ -85,6 +85,15 @@ export function causalLmCueSnapshot(value, width) {
     copy(result, value);
     return result;
 }
+export function causalLmPositionPairSnapshot(ids, left, right, n) {
+    if (length(ids) !== n || length(left) !== n || length(right) !== n)
+        throw new RangeError('suffix position count changed after admission');
+    const result = new Words(3 * n);
+    copy(result, ids);
+    copy(result, left, n);
+    copy(result, right, 2 * n);
+    return result;
+}
 "#)]
 extern "C" {
     #[wasm_bindgen(catch, js_name = causalLmArchiveSnapshot)]
@@ -112,6 +121,13 @@ extern "C" {
     ) -> Result<Uint32Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmCueSnapshot)]
     fn cue_snapshot(value: &Float32Array, width: usize) -> Result<Float32Array, JsValue>;
+    #[wasm_bindgen(catch, js_name = causalLmPositionPairSnapshot)]
+    fn position_pair_snapshot(
+        ids: &Uint32Array,
+        left: &Uint32Array,
+        right: &Uint32Array,
+        n: usize,
+    ) -> Result<Uint32Array, JsValue>;
 }
 
 fn id_count(value: &Uint32Array, maximum: usize) -> Result<usize, JsValue> {
@@ -285,7 +301,9 @@ pub use bound_role::{
     NativeCausalLmBoundRoleGenerator, NativeCausalLmBoundRoleNllCases,
     NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
     NativeCausalLmBoundRoleReleasePairs, NativeCausalLmBoundRoleReleaseUpdate,
-    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleReleaseBank,
+    NativeCausalLmPositionedRoleProbe, NativeCausalLmPreparedBoundRoleContinuation,
+    NativeCausalLmPreparedBoundRoleReleaseBank, NativeCausalLmSourceRadiusCases,
+    NativeCausalLmSourceRadiusCohort, NativeCausalLmSourceRadiusCohortUpdate,
 };
 
 #[wasm_bindgen]

@@ -72,12 +72,8 @@ impl<'a> Quartet<'a> {
         cases: [&'a NativeCausalLmPreparedBoundRoleContinuation; 4],
         prompt: &[usize],
     ) -> CausalLmResult<Self> {
-        if a.payload.site != CausalLmRoleSite::Residual
-            || cases.iter().any(|c| c.target_count() != 1)
-        {
-            return Err(
-                "crossed first step needs a residual role and four first-token-only cases".into(),
-            );
+        if cases.iter().any(|c| c.target_count() != 1) {
+            return Err("crossed first step needs four first-token-only cases".into());
         }
         let [w, x, y, z] = cases;
         let points = [w.point(1)?, x.point(1)?, y.point(1)?, z.point(1)?];
@@ -292,6 +288,13 @@ mod precision_tests {
 }
 
 impl NativeCausalLmBoundRoleArtifact {
+    pub(super) fn crossed_source_ids(
+        &self,
+        cases: [&NativeCausalLmPreparedBoundRoleContinuation; 4],
+        ab_positive: &[usize],
+    ) -> CausalLmResult<[usize; 2]> {
+        Ok(Quartet::admit(self, cases, ab_positive)?.ids)
+    }
     /// Propose one immutable first-decision residual-role update. Supply the complete
     /// AB/positive prompt; all four actual token histories and segmentations are checked.
     pub fn propose_crossed_first_step(
@@ -347,6 +350,9 @@ impl NativeCausalLmBoundRoleArtifact {
             return Err("crossed first mix must be finite and in [0,1]".into());
         }
         validate_role_step_radius(max_distance)?;
+        if self.payload.site != CausalLmRoleSite::Residual {
+            return Err("crossed role-matrix training needs a residual role".into());
+        }
         let q = Quartet::admit(self, cases, ab_positive)?;
         let (before, direction) = q.pass(self, mix, outside, true)?;
         let len = norm(direction.iter().copied());

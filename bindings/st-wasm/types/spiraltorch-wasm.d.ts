@@ -156,9 +156,72 @@ declare module "spiraltorch-wasm" {
         readonly features: Float32Array;
         readonly cacheValues: number;
         bindSuffix(suffix: Uint32Array, routeJson: string): NativeCausalLmBoundRoleReadout;
+        probeSuffixPositions(suffix: Uint32Array, positionIds: Uint32Array, routeJson: string): NativeCausalLmPositionedRoleProbe;
+        prepareSuffixPositionPair(suffix: Uint32Array, left: Uint32Array, right: Uint32Array, targetId: number, routeJson: string): NativeCausalLmSuffixPositionPair;
+        prepareSuffixKeySwapPair(suffix: Uint32Array, planJson: string): NativeCausalLmSuffixKeySwapPair;
+        prepareObservedSuffixKeySwapPair(suffix: Uint32Array, planJson: string): NativeCausalLmSuffixKeySwapPair;
+        free(): void;
+    }
+    export class NativeCausalLmPositionedRoleProbe {
+        private constructor();
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        roleLogits(artifact: NativeCausalLmBoundRoleArtifact): Float32Array;
+        free(): void;
+    }
+    export interface CausalLmSuffixViewCredit {
+        active: boolean;
+        nll: number;
+        logp_gradient: [number, number, number, number];
+        modulation_logp_gradient: [number, number, number, number] | null;
+    }
+    export interface CausalLmSuffixPositionCredit {
+        schema: "spiraltorch.suffix_position_credit.v1";
+        parent_id: string;
+        prompt_id: string;
+        target_id: number;
+        modulation_signal: "cue" | "bound_order" | null;
+        preparation_ids: [string, string];
+        views: [CausalLmSuffixViewCredit, CausalLmSuffixViewCredit];
+    }
+    export class NativeCausalLmSuffixPositionPair {
+        private constructor();
+        readonly promptId: string;
+        observeCredit(artifact: NativeCausalLmBoundRoleArtifact): CausalLmSuffixPositionCredit;
+        /** Two consecutive vocabulary rows, left then right. */
+        roleLogits(artifact: NativeCausalLmBoundRoleArtifact): Float32Array;
+        free(): void;
+    }
+    export class NativeCausalLmSuffixCeTrack {
+        private constructor();
+        readonly attempts: number;
+        readonly committedSteps: number;
+        readonly finished: boolean;
+        readonly checkpointId: string;
+        studentArtifact(): NativeCausalLmBoundRoleArtifact;
+        referenceArtifact(): NativeCausalLmBoundRoleArtifact;
+        advanceJson(): string;
+        replayToCheckpoint(attempts: number, expectedId: string): void;
+        free(): void;
+    }
+    export class NativeCausalLmSuffixKeySwapPair {
+        private constructor();
+        readonly preparationIds: string[];
+        roleLogits(artifact: NativeCausalLmBoundRoleArtifact): Float32Array;
+        free(): void;
+    }
+    export class NativeCausalLmSuffixKeySwapPairs {
+        constructor();
+        add(pair: NativeCausalLmSuffixKeySwapPair): void;
+        free(): void;
+    }
+    export class NativeCausalLmSuffixPositionPairs {
+        constructor();
+        add(pair: NativeCausalLmSuffixPositionPair): void;
         free(): void;
     }
     export class NativeCausalLmBoundRoleReadout {
+        observedSuffixBoundKeys(): {status:"unique";inspected:number;offsets:[number,number];ids:[number,number]} | {status:"missing"|"ambiguous"|"identical_bound_ids";inspected:number};
         observeCompanions(prompt: Uint32Array, positions: Uint32Array, keyDecision: number, applyDecision: number): NativeCausalLmBoundRoleReadout;
         private constructor();
         readonly width: number;
@@ -199,6 +262,22 @@ declare module "spiraltorch-wasm" {
         scoreJson(role: NativeCausalLmBoundRoleArtifact, releaseJson?: string | null, competitionJson?: string | null, objectiveJson?: string | null): string;
         free(): void;
     }
+    export class NativeCausalLmSourceRadiusCohort {
+        constructor();
+        add(parent: NativeCausalLmBoundRoleArtifact, cases: NativeCausalLmSourceRadiusCases): void;
+        free(): void;
+    }
+    export class NativeCausalLmSourceRadiusCohortUpdate {
+        private constructor();
+        reportJson(): string;
+        takeArtifact(parent: NativeCausalLmBoundRoleArtifact): NativeCausalLmBoundRoleArtifact | undefined;
+        free(): void;
+    }
+    export class NativeCausalLmSourceRadiusCases {
+        constructor();
+        add(sample: NativeCausalLmPreparedBoundRoleContinuation): void;
+        free(): void;
+    }
     export class NativeCausalLmBoundRoleNllCases {
         constructor();
         add(sample: NativeCausalLmPreparedBoundRoleContinuation): void;
@@ -213,6 +292,35 @@ declare module "spiraltorch-wasm" {
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
         withSourcePlane(): NativeCausalLmBoundRoleArtifact;
+        readonly sourcePlaneGains: Float32Array | undefined;
+        readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail' | undefined;
+        withSourcePlaneScale(factor: number): NativeCausalLmBoundRoleArtifact;
+        withSourcePlaneScope(scope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail'): NativeCausalLmBoundRoleArtifact;
+        withSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
+        withSuffixOccurrenceOrderControl(): NativeCausalLmBoundRoleArtifact;
+        withSuffixKeyValueReadout(keyOffsets: Uint32Array, valueSlots: Uint32Array, assignment?: "aligned" | "bound_order_control", initialization?: "keep" | "shared_only" | "signal_only" | "zero"): NativeCausalLmBoundRoleArtifact;
+        withObservedSuffixKeyValueReadout(valueSlots: Uint32Array, assignment?: "aligned" | "bound_order_control", initialization?: "keep" | "shared_only" | "signal_only" | "zero"): NativeCausalLmBoundRoleArtifact;
+        withObservedSuffixKeySource(): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixKeyValueReadout(): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
+        withSuffixModulation(signal: "cue" | "bound_order"): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixModulation(): NativeCausalLmBoundRoleArtifact;
+        suffixModulationWeights(): Float32Array | undefined;
+        withSuffixReadout(mode: "position" | "id_rank", scope: "continuous" | "cue_anchors" | "cue_anchors_repeat_tail" | "cue_anchors_distinct_tail"): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixReadout(): NativeCausalLmBoundRoleArtifact;
+        suffixReadoutWeights(): Float32Array | undefined;
+        proposeSuffixReadoutStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, competitionJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixPositionPairStep(cases: NativeCausalLmSuffixPositionPairs, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixAddressStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, fit: "joint" | "address_only" | "complement_only" | "equal_energy"): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixKeySwapStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
+        suffixPairingPreflightJson(pairs: NativeCausalLmSuffixKeySwapPairs, rightOrder?: Uint32Array | null): string;
+        proposeSuffixPairMarginStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, reduction: "mean" | "worst" | "worst_excess" | "fixed_left" | "fixed_right", rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixPairCeStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixMassGuardStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixMassSearchStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, search: "fixed" | "bracket" | "grid", rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
+        beginSuffixCeTrack(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, gate: "observe" | "mass" | "mass_and_ce", maxSteps: number, rightOrder?: Uint32Array | null): NativeCausalLmSuffixCeTrack;
+        fitSourcePlaneRadius(cases: NativeCausalLmSourceRadiusCases, maxScale: number, l2: number): NativeCausalLmBoundRoleReleaseUpdate;
+        static fitSourceRadiusCohort(cohort: NativeCausalLmSourceRadiusCohort, maxScale: number, l2: number): NativeCausalLmSourceRadiusCohortUpdate;
         withSourcePlanePolicy(policy: 'joint' | 'common' | 'routed' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;
         withoutSourcePlane(): NativeCausalLmBoundRoleArtifact;
         withCenteredDecisionResidual(): NativeCausalLmBoundRoleArtifact;

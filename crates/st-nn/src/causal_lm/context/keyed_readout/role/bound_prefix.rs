@@ -1,6 +1,7 @@
 //! Reuse content-bound prefix work before the query route has been observed.
 use super::bound_role::BoundRoleObservation;
 use super::prompt_history::BoundRolePromptHistory;
+use super::prompt_history::DeclaredKeyHeader;
 use super::*;
 use std::sync::Arc;
 
@@ -87,6 +88,23 @@ impl NativeCausalLmBoundRolePrefix {
         block_cache_values(&self.branch.blocks) + self.features().len()
     }
 
+    /// Locate the actual swap first; labels only supervise the resulting pair.
+    pub fn prepare_observed_suffix_key_swap_pair(
+        &self,
+        ids: &[usize],
+        route: CausalLmTokenCueRoute,
+        slots: [usize; 2],
+        targets: [usize; 2],
+    ) -> CausalLmResult<NativeCausalLmSuffixKeySwapPair> {
+        self.suffix_input_count(ids.len(), route)?;
+        let post = &ids[route.position - self.token_count() + 1..];
+        let (keys, _) =
+            CausalLmSuffixBoundKeys::resolve(post, post.len(), self.observation.token_ids)
+                .located()
+                .ok_or("observed key swap requires one declaration of each bound prefix ID")?;
+        self.prepare_suffix_key_swap_pair(ids, route, keys, slots, targets)
+    }
+
     pub fn suffix_input_count(
         &self,
         added: usize,
@@ -109,14 +127,74 @@ impl NativeCausalLmBoundRolePrefix {
         ids: &[usize],
         route: CausalLmTokenCueRoute,
     ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
+        self.read_suffix(ids, route, None)
+    }
+
+    /// Admit before a binding copies external IDs. Only the two actual bound
+    /// prefix IDs, in their observed order, may become cue anchors.
+    pub fn prefix_key_route(
+        &self,
+        added: usize,
+        position: usize,
+    ) -> CausalLmResult<CausalLmTokenCueRoute> {
+        let [positive_id, negative_id] = self.observation.token_ids;
+        let route = CausalLmTokenCueRoute {
+            position,
+            positive_id,
+            negative_id,
+        };
+        self.suffix_input_count(added, route)?;
+        Ok(route)
+    }
+
+    pub fn bind_suffix_from_prefix_keys(
+        &self,
+        ids: &[usize],
+        position: usize,
+    ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
+        let route = self.prefix_key_route(ids.len(), position)?;
+        if !self
+            .observation
+            .token_ids
+            .contains(&ids[position - self.token_count()])
+        {
+            return Err("cue must be one of the two observed prefix keys".into());
+        }
+        self.bind_suffix(ids, route)
+    }
+
+    /// Override only the learned absolute position of each actual suffix token.
+    /// Repeated or skipped coordinates do not insert, delete or mask KV entries.
+    pub fn probe_suffix_positions(
+        &self,
+        ids: &[usize],
+        positions: &[usize],
+        route: CausalLmTokenCueRoute,
+    ) -> CausalLmResult<NativeCausalLmPositionedRoleProbe> {
+        if ids.len() != positions.len() {
+            return Err("suffix requires one position per token".into());
+        }
+        self.read_suffix(ids, route, Some(positions))
+            .map(NativeCausalLmPositionedRoleProbe)
+    }
+
+    fn read_suffix(
+        &self,
+        ids: &[usize],
+        route: CausalLmTokenCueRoute,
+        positions: Option<&[usize]>,
+    ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
         self.suffix_input_count(ids.len(), route)?;
         let observed = ids[route.position - self.token_count()];
+        let header =
+            DeclaredKeyHeader::default().appended(&ids[route.position - self.token_count() + 1..]);
         let route = route.prepare_observed(&self.model, observed)?;
-        let (branch, hidden) = NativeCausalLmContext::suffix_hidden_for(
+        let (branch, hidden) = NativeCausalLmContext::suffix_hidden_with_positions(
             &self.model,
             self.kv_limit,
             self.branch.prefix(),
             ids,
+            positions,
             None,
             LastBlockWork::Full,
         )?;
@@ -129,11 +207,61 @@ impl NativeCausalLmBoundRolePrefix {
             self.use_existing_pack,
             Some(route),
         )?;
+        let mut history = self.history.with_suffix(ids);
+        if let Some(coords) = positions {
+            history.seal_suffix_positions(self.token_count(), coords);
+        }
         Ok(NativeCausalLmBoundRoleReadout::from_readout(
             readout,
             self.binding.clone(),
             self.observation.clone(),
-            self.history.with_suffix(ids),
+            history,
+            header,
         ))
+    }
+
+    /// Two terminal CE observations of one physical suffix and one gold token.
+    /// Each arm is decoded independently, even for an identical-position control.
+    pub fn prepare_suffix_position_pair(
+        &self,
+        ids: &[usize],
+        left: &[usize],
+        right: &[usize],
+        route: CausalLmTokenCueRoute,
+        target: usize,
+    ) -> CausalLmResult<NativeCausalLmSuffixPositionPair> {
+        self.suffix_input_count(ids.len(), route)?;
+        if target >= self.model.config.vocabulary
+            || [left, right].iter().any(|p| {
+                p.len() != ids.len() || p.iter().any(|&x| x >= self.model.config.positions)
+            })
+        {
+            return Err("invalid suffix position pair coordinates or next token".into());
+        }
+        let a = self.read_suffix(ids, route, Some(left))?;
+        NativeCausalLmSuffixPositionPair::admit_views(&a)?;
+        let b = self.read_suffix(ids, route, Some(right))?;
+        NativeCausalLmSuffixPositionPair::from_matching_views(a, b, target)
+    }
+}
+
+/// Terminal readout at explicit embedding coordinates. No resumable cursor is
+/// exposed: a future token's lookup coordinate is not implied by the KV length.
+pub struct NativeCausalLmPositionedRoleProbe(NativeCausalLmBoundRoleReadout);
+
+impl NativeCausalLmPositionedRoleProbe {
+    pub fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+
+    pub fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    pub fn role_logits(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> CausalLmResult<Vec<f32>> {
+        artifact.role_logits(&self.0)
     }
 }

@@ -5,11 +5,13 @@ use super::bound_role_release::scaled_role;
 use super::bound_role_rotation::Frame;
 use super::decision_landmarks::StoredLandmarks;
 use super::source_plane::StoredSourcePlane;
+use super::suffix_readout::StoredSuffixReadout;
 use super::*;
 
 #[derive(Clone)]
 pub(super) struct BoundRoleMix {
     pub(super) source_plane: Option<StoredSourcePlane>,
+    pub(super) suffix_readout: Option<StoredSuffixReadout>,
     pub(super) landmarks: Option<std::sync::Arc<StoredLandmarks>>,
     pub(super) rotation: Option<LiveRotation>,
     pub(super) full: Vec<f32>,
@@ -34,6 +36,7 @@ pub(super) struct ObservedContent {
 
 pub(super) struct DecisionMix<'m> {
     source_plane: Option<StoredSourcePlane>,
+    suffix_readout: Option<StoredSuffixReadout>,
     landmarks: Option<&'m StoredLandmarks>,
     rotation: Option<&'m LiveRotation>,
     full: &'m [f32],
@@ -66,6 +69,7 @@ impl BoundRoleMix {
     pub(super) fn at_decision(&self, completed: usize) -> DecisionMix<'_> {
         DecisionMix {
             source_plane: self.source_plane.filter(|_| completed == 0),
+            suffix_readout: self.suffix_readout.filter(|s| s.applies_at(completed)),
             landmarks: self.landmarks.as_deref(),
             rotation: self.rotation.as_ref(),
             completed,
@@ -90,8 +94,18 @@ impl DecisionMix<'_> {
             .map(|l| l.displacement(view.layout().0.last.data(), self.completed, strength))
             .transpose()?
             .flatten();
-        if let Some(plane) = self.source_plane.filter(|_| strength != 0.) {
-            if let Some(shift) = plane.displacement(view)? {
+        if strength != 0. {
+            let plane = self
+                .source_plane
+                .map(|x| x.displacement(view))
+                .transpose()?
+                .flatten();
+            let taps = self
+                .suffix_readout
+                .map(|x| x.displacement_at(view, self.completed))
+                .transpose()?
+                .flatten();
+            for shift in plane.into_iter().chain(taps) {
                 if let Some(ref mut row) = extra {
                     add_content_to_mix(row, &shift)?;
                     if row.iter().all(|&x| x == 0.) {
@@ -154,18 +168,14 @@ impl DecisionMix<'_> {
                 extra.as_deref(),
                 strength,
             )
-        } else if extra.is_some() {
-            readout.project_normalized_roles(
-                shared,
-                gain,
-                full,
-                full,
-                None,
-                extra.as_deref(),
-                strength,
-            )
         } else {
-            readout.role_project_at(shared, full, gain, site)
+            readout.role_project_with_post_norm(
+                shared,
+                full,
+                gain,
+                site,
+                extra.as_deref().map(|row| (row, strength)),
+            )
         }?;
         if let Some(linked) = self.linked {
             linked.apply(view, self.completed, scale, logits.data_mut())?;

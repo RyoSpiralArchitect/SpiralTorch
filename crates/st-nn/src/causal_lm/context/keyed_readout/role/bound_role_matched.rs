@@ -165,7 +165,7 @@ impl Direction {
     }
 }
 
-fn logistic(x: f64) -> (f64, f64) {
+pub(super) fn logistic(x: f64) -> (f64, f64) {
     let e = libm::exp(-x.abs());
     (
         (-x).max(0.) + libm::log1p(e),

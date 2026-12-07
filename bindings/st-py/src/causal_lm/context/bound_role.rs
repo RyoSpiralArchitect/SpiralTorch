@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use st_nn::causal_lm::{
     CausalLmBoundRoleNllUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy,
-    CausalLmSourcePlaneUpdate,
+    CausalLmSourcePlaneScope, CausalLmSourcePlaneUpdate, CausalLmSuffixMassSearch,
 };
 
 fn nll_plan(value: &Bound<'_, PyAny>) -> PyResult<CausalLmBoundRoleNllPlan> {
@@ -22,6 +22,18 @@ fn nll_cases(
     let n = value.len()?;
     plan.admit_case_count(n).map_err(error)?;
     (0..n).map(|i| Ok(value.get_item(i)?.extract()?)).collect()
+}
+
+fn radius_cases(
+    continuations: &Bound<'_, PyAny>,
+) -> PyResult<Vec<Py<PyPreparedBoundRoleContinuation>>> {
+    let n = continuations.len()?;
+    if !(1..=NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES).contains(&n) {
+        return Err(error("invalid source radius case count"));
+    }
+    (0..n)
+        .map(|i| Ok(continuations.get_item(i)?.extract()?))
+        .collect()
 }
 
 fn crossed_cases(
@@ -198,6 +210,101 @@ pub(in crate::causal_lm) fn prepare(
 #[pyclass(name = "NativeCausalLmBoundRolePrefix", module = "spiraltorch", frozen)]
 pub(in crate::causal_lm) struct PyBoundRolePrefix(NativeCausalLmBoundRolePrefix);
 
+#[pyclass(
+    name = "NativeCausalLmPositionedRoleProbe",
+    module = "spiraltorch",
+    frozen
+)]
+struct PyPositionedRoleProbe(st_nn::causal_lm::NativeCausalLmPositionedRoleProbe);
+
+#[pymethods]
+impl PyPositionedRoleProbe {
+    #[getter]
+    fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<Vec<f32>> {
+        let a = &artifact.0;
+        py.detach(|| self.0.role_logits(a)).map_err(error)
+    }
+}
+
+fn index_pair(v: &Bound<'_, PyAny>) -> PyResult<[usize; 2]> {
+    if v.len()? != 2 {
+        return Err(error("expected a pair of two indices"));
+    }
+    Ok([dimension(&v.get_item(0)?)?, dimension(&v.get_item(1)?)?])
+}
+#[pyclass(
+    name = "NativeCausalLmSuffixKeySwapPair",
+    module = "spiraltorch",
+    frozen
+)]
+struct PySuffixKeySwapPair(std::sync::Arc<st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair>);
+#[pymethods]
+impl PySuffixKeySwapPair {
+    #[getter]
+    fn preparation_ids(&self) -> (String, String) {
+        let [a, b] = self.0.preparation_ids();
+        (a.to_owned(), b.to_owned())
+    }
+
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        let a = &artifact.0;
+        let [left, right] = py.detach(|| self.0.role_logits(a)).map_err(error)?;
+        Ok((left, right))
+    }
+}
+
+/// Two next-token observations of one wire, in left/right order.
+#[pyclass(
+    name = "NativeCausalLmSuffixPositionPair",
+    module = "spiraltorch",
+    frozen
+)]
+struct PySuffixPositionPair(st_nn::causal_lm::NativeCausalLmSuffixPositionPair);
+
+#[pymethods]
+impl PySuffixPositionPair {
+    #[getter]
+    fn prompt_id(&self) -> &str {
+        self.0.prompt_id()
+    }
+
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        let a = &artifact.0;
+        let [left, right] = py.detach(|| self.0.role_logits(a)).map_err(error)?;
+        Ok((left, right))
+    }
+
+    /// Inspect full-CE tap gradients (ascent sign) without training or changing the cursor.
+    fn observe_credit(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<Py<PyAny>> {
+        let a = &artifact.0;
+        let credit = py.detach(|| self.0.observe_credit(a)).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(credit).map_err(error)?)
+    }
+}
+
 pub(in crate::causal_lm) fn prepare_prefix(
     model: &PyNativeCausalLm,
     py: Python<'_>,
@@ -245,6 +352,21 @@ impl PyBoundRolePrefix {
         self.0.cache_values()
     }
 
+    #[pyo3(signature=(suffix_ids, *, position))]
+    fn bind_suffix_from_prefix_keys(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBoundRoleReadout> {
+        let pos = dimension(position)?;
+        let n = suffix_ids.len()?;
+        self.0.prefix_key_route(n, pos).map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.bind_suffix_from_prefix_keys(&ids, pos))
+            .map(PyBoundRoleReadout)
+            .map_err(error)
+    }
     /// The route position is absolute in the combined prefix and suffix.
     #[pyo3(signature=(suffix_ids, *, position, positive_id, negative_id))]
     fn bind_suffix(
@@ -269,10 +391,141 @@ impl PyBoundRolePrefix {
             .map(PyBoundRoleReadout)
             .map_err(error)
     }
+
+    #[pyo3(signature=(suffix_ids, position_ids, *, position, positive_id, negative_id))]
+    fn probe_suffix_positions(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        position_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PyPositionedRoleProbe> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        if position_ids.len()? != n {
+            return Err(error("suffix requires one position per token"));
+        }
+        let ids = tokens(suffix_ids, n)?;
+        let positions = tokens(position_ids, n)?;
+        py.detach(|| self.0.probe_suffix_positions(&ids, &positions, route))
+            .map(PyPositionedRoleProbe)
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(suffix_ids,key_offsets,value_slots,targets,*,position,positive_id,negative_id))]
+    fn prepare_suffix_key_swap_pair(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        key_offsets: &Bound<'_, PyAny>,
+        value_slots: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PySuffixKeySwapPair> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let keys = index_pair(key_offsets)?;
+        let slots = index_pair(value_slots)?;
+        let targets = index_pair(targets)?;
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_suffix_key_swap_pair(&ids, route, keys, slots, targets)
+        })
+        .map(|p| PySuffixKeySwapPair(std::sync::Arc::new(p)))
+        .map_err(error)
+    }
+    #[pyo3(signature=(suffix_ids,value_slots,targets,*,position,positive_id,negative_id))]
+    fn prepare_observed_suffix_key_swap_pair(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        value_slots: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PySuffixKeySwapPair> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let slots = index_pair(value_slots)?;
+        let targets = index_pair(targets)?;
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_observed_suffix_key_swap_pair(&ids, route, slots, targets)
+        })
+        .map(|p| PySuffixKeySwapPair(std::sync::Arc::new(p)))
+        .map_err(error)
+    }
+    #[pyo3(signature=(suffix_ids, left_positions, right_positions, target_id, *, position, positive_id, negative_id))]
+    fn prepare_suffix_position_pair(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        left_positions: &Bound<'_, PyAny>,
+        right_positions: &Bound<'_, PyAny>,
+        target_id: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PySuffixPositionPair> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let target = dimension(target_id)?;
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        if left_positions.len()? != n || right_positions.len()? != n {
+            return Err(error("both views require one position per token"));
+        }
+        let ids = tokens(suffix_ids, n)?;
+        let left = tokens(left_positions, n)?;
+        let right = tokens(right_positions, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_suffix_position_pair(&ids, &left, &right, route, target)
+        })
+        .map(PySuffixPositionPair)
+        .map_err(error)
+    }
 }
 
 #[pymethods]
 impl PyBoundRoleReadout {
+    fn observed_suffix_bound_keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let report = self.0.observed_suffix_bound_keys().map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
     fn prepare_continuation(
         &self,
         py: Python<'_>,
@@ -905,6 +1158,115 @@ impl PyPreparedReleaseBank {
     }
 }
 
+type SwapHandles = Vec<std::sync::Arc<st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair>>;
+type SwapInputs = (f64, f64, Option<Vec<usize>>, SwapHandles);
+fn key_swap_inputs(
+    pairs: &Bound<'_, PyAny>,
+    max_distance: &Bound<'_, PyAny>,
+    strength: &Bound<'_, PyAny>,
+    right_order: Option<&Bound<'_, PyAny>>,
+) -> PyResult<SwapInputs> {
+    reject_bool(max_distance)?;
+    reject_bool(strength)?;
+    let (d, s) = (max_distance.extract()?, strength.extract()?);
+    let (order, hs) = swap_bank(pairs, right_order)?;
+    Ok((d, s, order, hs))
+}
+fn swap_bank(
+    pairs: &Bound<'_, PyAny>,
+    right_order: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Option<Vec<usize>>, SwapHandles)> {
+    let n = pairs.len()?;
+    if !(1..=st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair::MAX_PAIRS).contains(&n) {
+        return Err(error("invalid key swap pair count"));
+    }
+    let order = right_order
+        .map(|v| {
+            if v.len()? != n {
+                return Err(error("wrong right order length"));
+            }
+            tokens(v, n)
+        })
+        .transpose()?;
+    let hs = (0..n)
+        .map(|i| {
+            let p = pairs.get_item(i)?.extract::<Py<PySuffixKeySwapPair>>()?;
+            Ok(std::sync::Arc::clone(&p.get().0))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((order, hs))
+}
+#[pyclass(name = "NativeCausalLmSuffixCeTrack", module = "spiraltorch")]
+struct PySuffixCeTrack(st_nn::causal_lm::NativeCausalLmSuffixCeTrack);
+#[pymethods]
+impl PySuffixCeTrack {
+    #[getter]
+    fn attempts(&self) -> u32 {
+        self.0.attempts()
+    }
+    #[getter]
+    fn committed_steps(&self) -> u32 {
+        self.0.committed_steps()
+    }
+    #[getter]
+    fn finished(&self) -> bool {
+        self.0.finished()
+    }
+    #[getter]
+    fn checkpoint_id(&self) -> &str {
+        self.0.checkpoint_id()
+    }
+    fn student_artifact(&self) -> PyBoundRoleArtifact {
+        PyBoundRoleArtifact(self.0.student().clone())
+    }
+    fn reference_artifact(&self) -> PyBoundRoleArtifact {
+        PyBoundRoleArtifact(self.0.reference().clone())
+    }
+    fn advance(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let r = py.detach(|| self.0.advance()).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+    fn replay_to_checkpoint(
+        &mut self,
+        py: Python<'_>,
+        attempts: &Bound<'_, PyAny>,
+        expected_id: &str,
+    ) -> PyResult<()> {
+        let n = u32::try_from(dimension(attempts)?).map_err(error)?;
+        py.detach(|| self.0.replay_to_checkpoint(n, expected_id))
+            .map_err(error)
+    }
+}
+impl PyBoundRoleArtifact {
+    fn key_swap_dispatch(
+        &self,
+        guarded: Option<CausalLmSuffixMassSearch>,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let (d, s, order, hs) = key_swap_inputs(pairs, max_distance, strength, right_order)?;
+        let rows = hs.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                if let Some(policy) = guarded {
+                    self.0
+                        .propose_suffix_mass_search_step(&rows, d, s, policy, order.as_deref())
+                } else {
+                    self.0
+                        .propose_suffix_key_swap_step(&rows, d, s, order.as_deref())
+                }
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+}
+
 #[pymethods]
 impl PyBoundRoleArtifact {
     #[allow(clippy::too_many_arguments)]
@@ -985,6 +1347,34 @@ impl PyBoundRoleArtifact {
         let basis = CausalLmDecisionBasis::from_name(basis).map_err(error)?;
         let scope = CausalLmDecisionScope::from_name(scope).map_err(error)?;
         py.detach(|| self.0.with_decision_landmark_policy(basis, scope))
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn source_plane_gains(&self) -> Option<(f32, f32)> {
+        self.0.source_plane_gains().map(|[c, r]| (c, r))
+    }
+    #[getter]
+    fn source_plane_scope(&self) -> Option<&'static str> {
+        self.0
+            .source_plane_scope()
+            .map(CausalLmSourcePlaneScope::as_str)
+    }
+    fn with_source_plane_scale(&self, py: Python<'_>, factor: &Bound<'_, PyAny>) -> PyResult<Self> {
+        reject_bool(factor)?;
+        let v = factor.extract()?;
+        py.detach(|| self.0.with_source_plane_scale(v))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_source_plane_scope(&self, py: Python<'_>, scope: &str) -> PyResult<Self> {
+        let s = CausalLmSourcePlaneScope::from_name(scope).map_err(error)?;
+        py.detach(|| self.0.with_source_plane_scope(s))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_source_plane_turn(&self, py: Python<'_>, turns: f64) -> PyResult<Self> {
+        py.detach(|| self.0.with_source_plane_turn(turns))
             .map(Self)
             .map_err(error)
     }
@@ -1313,6 +1703,449 @@ impl PyBoundRoleArtifact {
             .detach(|| {
                 self.0
                     .propose_crossed_first_outside_step(samples, &prompt, m, policy, w, d)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+
+    fn with_suffix_occurrence_contrast(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_suffix_occurrence_contrast())
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(key_offsets,value_slots,*,assignment="aligned",initialization="keep"))]
+    fn with_suffix_key_value_readout(
+        &self,
+        py: Python<'_>,
+        key_offsets: &Bound<'_, PyAny>,
+        value_slots: &Bound<'_, PyAny>,
+        assignment: &str,
+        initialization: &str,
+    ) -> PyResult<Self> {
+        let keys = index_pair(key_offsets)?;
+        let values = index_pair(value_slots)?;
+        let mode = st_nn::causal_lm::CausalLmSuffixKeyValueAssignment::from_name(assignment)
+            .map_err(error)?;
+        let init = st_nn::causal_lm::CausalLmSuffixKeyValueInit::from_name(initialization)
+            .map_err(error)?;
+        py.detach(|| {
+            self.0
+                .with_suffix_key_value_readout_init(keys, values, mode, init)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    #[pyo3(signature=(start_id, delimiter_id, max_tokens, *, follow=true))]
+    fn with_suffix_value_spans(
+        &self,
+        py: Python<'_>,
+        start_id: &Bound<'_, PyAny>,
+        delimiter_id: &Bound<'_, PyAny>,
+        max_tokens: &Bound<'_, PyAny>,
+        follow: bool,
+    ) -> PyResult<Self> {
+        let (start_id, delimiter_id, max_tokens) = (
+            dimension(start_id)?,
+            dimension(delimiter_id)?,
+            dimension(max_tokens)?,
+        );
+        py.detach(|| {
+            self.0
+                .with_suffix_value_spans(start_id, delimiter_id, max_tokens, follow)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn without_suffix_value_spans(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_value_spans())
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(enabled=true))]
+    fn with_span_prefix_keys(&self, py: Python<'_>, enabled: bool) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_prefix_keys(enabled))
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(continuations, *, max_distance, fit="full_answer"))]
+    fn propose_span_trajectory_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        fit: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let fit = st_nn::causal_lm::CausalLmSpanFit::from_name(fit).map_err(error)?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_trajectory_step(&cases, d, fit))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    /// Change only declaration lookup. Keep learned weights and their original reference bits.
+    fn with_observed_suffix_key_source(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_observed_suffix_key_source())
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_key_value_readout(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_key_value_readout())
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(value_slots,*,assignment="aligned",initialization="keep"))]
+    fn with_observed_suffix_key_value_readout(
+        &self,
+        py: Python<'_>,
+        value_slots: &Bound<'_, PyAny>,
+        assignment: &str,
+        initialization: &str,
+    ) -> PyResult<Self> {
+        let slots = index_pair(value_slots)?;
+        let mode = st_nn::causal_lm::CausalLmSuffixKeyValueAssignment::from_name(assignment)
+            .map_err(error)?;
+        let init = st_nn::causal_lm::CausalLmSuffixKeyValueInit::from_name(initialization)
+            .map_err(error)?;
+        py.detach(|| {
+            self.0
+                .with_observed_suffix_key_value_readout(slots, mode, init)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn with_suffix_occurrence_order_control(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_suffix_occurrence_order_control())
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_occurrence_contrast(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_occurrence_contrast())
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_suffix_modulation(&self, py: Python<'_>, signal: &str) -> PyResult<Self> {
+        let signal = st_nn::causal_lm::CausalLmSuffixSignal::from_name(signal).map_err(error)?;
+        py.detach(|| self.0.with_suffix_modulation(signal))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_modulation(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_modulation())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn suffix_modulation_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_modulation_weights().map(Vec::from)
+    }
+    fn with_suffix_readout(&self, py: Python<'_>, mode: &str, scope: &str) -> PyResult<Self> {
+        let m = st_nn::causal_lm::CausalLmSuffixReadoutMode::from_name(mode).map_err(error)?;
+        let s = CausalLmSourcePlaneScope::from_name(scope).map_err(error)?;
+        py.detach(|| self.0.with_suffix_readout(m, s))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_readout(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_readout())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn suffix_readout_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_readout_weights().map(Vec::from)
+    }
+    /// Diagnose physical-row selection at this parent without proposing a step.
+    #[pyo3(signature=(pairs, *, right_order=None))]
+    fn suffix_pairing_preflight(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (order, hs) = swap_bank(pairs, right_order)?;
+        let rows = hs.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>();
+        let report = py
+            .detach(|| self.0.suffix_pairing_preflight(&rows, order.as_deref()))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+    /// Use both cached physical rows exactly once for a plain CE step.
+    #[pyo3(signature=(pairs, *, max_distance))]
+    fn propose_suffix_pair_ce_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let (_, hs) = swap_bank(pairs, None)?;
+        let rows: Vec<_> = hs.iter().map(std::sync::Arc::as_ref).collect();
+        let u = py
+            .detach(|| self.0.propose_suffix_pair_ce_step(&rows, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    /// Propose a training-only update. With reduction="worst_excess" and strength=1,
+    /// optimize two-value set NLL plus the worst header's conditional NLL.
+    #[pyo3(signature=(pairs, *, max_distance, strength, reduction, right_order=None))]
+    fn propose_suffix_pair_margin_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        reduction: &str,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let mode =
+            st_nn::causal_lm::CausalLmSuffixPairReduction::from_name(reduction).map_err(error)?;
+        let (d, s, order, hs) = key_swap_inputs(pairs, max_distance, strength, right_order)?;
+        let rows = hs.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_suffix_pair_margin_step(&rows, d, s, mode, order.as_deref())
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(pairs, *, max_distance, strength, right_order=None))]
+    fn propose_suffix_key_swap_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        self.key_swap_dispatch(None, py, pairs, max_distance, strength, right_order)
+    }
+    #[pyo3(signature=(pairs, *, max_distance, strength, right_order=None))]
+    fn propose_suffix_mass_guard_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        self.key_swap_dispatch(
+            Some(CausalLmSuffixMassSearch::Fixed),
+            py,
+            pairs,
+            max_distance,
+            strength,
+            right_order,
+        )
+    }
+    #[pyo3(signature=(pairs, *, max_distance, strength, search, right_order=None))]
+    fn propose_suffix_mass_search_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        search: &str,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let policy = CausalLmSuffixMassSearch::from_name(search).map_err(error)?;
+        self.key_swap_dispatch(Some(policy), py, pairs, max_distance, strength, right_order)
+    }
+    #[pyo3(signature=(pairs, *, max_distance))]
+    fn propose_suffix_position_pair_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let n = pairs.len()?;
+        if !(1..=st_nn::causal_lm::NativeCausalLmSuffixPositionPair::MAX_PAIRS).contains(&n) {
+            return Err(error("invalid suffix position pair count"));
+        }
+        let handles = (0..n)
+            .map(|i| Ok(pairs.get_item(i)?.extract::<Py<PySuffixPositionPair>>()?))
+            .collect::<PyResult<Vec<_>>>()?;
+        let rows = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_suffix_position_pair_step(&rows, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    /// Project full-CE credit, in Rust, between address and complementary taps.
+    #[pyo3(signature=(pairs, *, max_distance, strength, gate, max_steps, right_order=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn begin_suffix_ce_track(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        gate: &str,
+        max_steps: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySuffixCeTrack> {
+        let g = st_nn::causal_lm::CausalLmSuffixCeGate::from_name(gate).map_err(error)?;
+        let limit = u32::try_from(dimension(max_steps)?).map_err(error)?;
+        let (d, s, order, hs) = key_swap_inputs(pairs, max_distance, strength, right_order)?;
+        py.detach(|| {
+            self.0
+                .begin_suffix_ce_track(hs, d, s, g, limit, order.as_deref())
+        })
+        .map(PySuffixCeTrack)
+        .map_err(error)
+    }
+    #[pyo3(signature=(continuations, *, max_distance, fit))]
+    fn propose_suffix_address_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        fit: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let radius = max_distance.extract()?;
+        let fit = st_nn::causal_lm::CausalLmSuffixAddressFit::from_name(fit).map_err(error)?;
+        let handles = radius_cases(continuations)?;
+        let rows = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_suffix_address_step(&rows, radius, fit))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, max_distance, competition_json=None))]
+    fn propose_suffix_readout_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        competition_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let recipe = competition_json.map(competition).transpose()?;
+        let handles = radius_cases(continuations)?;
+        let samples = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_suffix_readout_step_with_competition(&samples, d, recipe)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, max_scale, l2))]
+    fn fit_source_plane_radius(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_scale: &Bound<'_, PyAny>,
+        l2: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_scale)?;
+        reject_bool(l2)?;
+        let (cap, penalty) = (max_scale.extract()?, l2.extract()?);
+        let handles = radius_cases(continuations)?;
+        let samples = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.fit_source_plane_radius(&samples, cap, penalty))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[staticmethod]
+    #[pyo3(signature=(groups, *, max_scale, l2))]
+    fn fit_source_radius_cohort(
+        py: Python<'_>,
+        groups: &Bound<'_, PyAny>,
+        max_scale: &Bound<'_, PyAny>,
+        l2: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Vec<Self>>)> {
+        reject_bool(max_scale)?;
+        reject_bool(l2)?;
+        let (cap, penalty) = (max_scale.extract()?, l2.extract()?);
+        let n = groups.len()?;
+        if !(1..=NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_GROUPS).contains(&n) {
+            return Err(error("invalid source radius cohort size"));
+        }
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let g = groups.get_item(i)?;
+            if g.len()? != 2 {
+                return Err(error(
+                    "expected (parent, continuations) per radius cohort member",
+                ));
+            }
+            handles.push((
+                g.get_item(0)?.extract::<Py<Self>>()?,
+                radius_cases(&g.get_item(1)?)?,
+            ));
+        }
+        let rows: Vec<Vec<_>> = handles
+            .iter()
+            .map(|(_, cs)| cs.iter().map(|c| &c.get().0).collect())
+            .collect();
+        let borrowed: Vec<_> = handles
+            .iter()
+            .zip(&rows)
+            .map(|((p, _), cs)| (&p.get().0, cs.as_slice()))
+            .collect();
+        let u = py
+            .detach(|| {
+                NativeCausalLmBoundRoleArtifact::fit_source_radius_cohort(&borrowed, cap, penalty)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifacts.map(|v| v.into_iter().map(Self).collect()),
+        ))
+    }
+    #[pyo3(signature=(continuations, ab_positive, *, fit, max_distance))]
+    fn propose_crossed_source_plane_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        ab_positive: &Bound<'_, PyAny>,
+        fit: &str,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let radius = max_distance.extract()?;
+        let fit = st_nn::causal_lm::CausalLmCrossedPlaneFit::from_name(fit).map_err(error)?;
+        let (handles, prompt) = crossed_cases(continuations, ab_positive)?;
+        let samples = handles.each_ref().map(|h| &h.get().0);
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_crossed_source_plane_step(samples, &prompt, fit, radius)
             })
             .map_err(error)?;
         Ok((
@@ -1883,6 +2716,10 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPreparedReleaseBank>()?;
     module.add_class::<PyBoundRoleGenerator>()?;
     module.add_class::<PyBoundRolePrefix>()?;
+    module.add_class::<PyPositionedRoleProbe>()?;
+    module.add_class::<PySuffixPositionPair>()?;
+    module.add_class::<PySuffixKeySwapPair>()?;
+    module.add_class::<PySuffixCeTrack>()?;
     module.add_class::<PyBoundRoleReadout>()?;
     module.add_class::<PyBoundRoleOrigin>()?;
     module.add_class::<PyBoundRoleRecovery>()?;

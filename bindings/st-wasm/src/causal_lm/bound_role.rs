@@ -1,12 +1,15 @@
 //! Bound-role inference transport. Rust owns the role, cache, policy, RNG, and checkpoint bytes.
 use super::{
     admitted_ids, cache_value_limit, cue_snapshot, geometry_site, id_count, id_count_between,
-    keyed_readout, snapshot_ids, stable_ids, NativeCausalLm, WINDOW_IDS,
+    id_snapshot, keyed_readout, snapshot_ids, stable_ids, NativeCausalLm, WINDOW_IDS,
 };
 use crate::utils::{bounded_json_string_from_js, js_error, js_u32};
 use js_sys::{Float32Array, JsString, Uint32Array};
 use serde::de::DeserializeOwned;
-use st_nn::causal_lm::{CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy};
+use st_nn::causal_lm::{
+    CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy, CausalLmSourcePlaneScope,
+    CausalLmSuffixMassSearch,
+};
 
 fn source_forms(ids: &Uint32Array) -> Result<Vec<usize>, JsValue> {
     let n = id_count_between(ids, 2, CausalLmSourcePlaneObjective::MAX_FORMS)?;
@@ -101,6 +104,185 @@ fn take_stable_ids(ids: Uint32Array, n: usize) -> Result<Vec<usize>, JsValue> {
 pub struct NativeCausalLmBoundRolePrefix(Prefix);
 
 #[wasm_bindgen]
+pub struct NativeCausalLmPositionedRoleProbe(st_nn::causal_lm::NativeCausalLmPositionedRoleProbe);
+
+#[wasm_bindgen]
+pub struct NativeCausalLmSuffixPositionPair(
+    Arc<st_nn::causal_lm::NativeCausalLmSuffixPositionPair>,
+);
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeySwapInputs {
+    route: CausalLmTokenCueRoute,
+    key_offsets: [usize; 2],
+    value_slots: [usize; 2],
+    targets: [usize; 2],
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedKeySwapInputs {
+    route: CausalLmTokenCueRoute,
+    value_slots: [usize; 2],
+    targets: [usize; 2],
+}
+fn key_options(
+    assignment: Option<JsString>,
+    initialization: Option<JsString>,
+) -> Result<
+    (
+        st_nn::causal_lm::CausalLmSuffixKeyValueAssignment,
+        st_nn::causal_lm::CausalLmSuffixKeyValueInit,
+    ),
+    JsValue,
+> {
+    let a = assignment
+        .as_ref()
+        .map(|s| bounded_json_string_from_js(s, 32, "key/value assignment"))
+        .transpose()?;
+    let i = initialization
+        .as_ref()
+        .map(|s| bounded_json_string_from_js(s, 32, "key/value initialization"))
+        .transpose()?;
+    Ok((
+        st_nn::causal_lm::CausalLmSuffixKeyValueAssignment::from_name(
+            a.as_deref().unwrap_or("aligned"),
+        )
+        .map_err(js_error)?,
+        st_nn::causal_lm::CausalLmSuffixKeyValueInit::from_name(i.as_deref().unwrap_or("keep"))
+            .map_err(js_error)?,
+    ))
+}
+#[wasm_bindgen]
+pub struct NativeCausalLmSuffixKeySwapPair(Arc<st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair>);
+#[wasm_bindgen]
+impl NativeCausalLmSuffixKeySwapPair {
+    #[wasm_bindgen(getter,js_name=preparationIds)]
+    pub fn preparation_ids(&self) -> Vec<String> {
+        self.0.preparation_ids().map(str::to_owned).to_vec()
+    }
+
+    /// Two consecutive vocabulary rows, in physical left/right order.
+    #[wasm_bindgen(js_name=roleLogits)]
+    pub fn role_logits(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Vec<f32>, JsValue> {
+        let [mut left, right] = self.0.role_logits(&artifact.0).map_err(js_error)?;
+        left.extend(right);
+        Ok(left)
+    }
+}
+#[derive(Default)]
+#[wasm_bindgen]
+pub struct NativeCausalLmSuffixKeySwapPairs(
+    Vec<Arc<st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair>>,
+);
+#[wasm_bindgen]
+impl NativeCausalLmSuffixKeySwapPairs {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(&mut self, pair: &NativeCausalLmSuffixKeySwapPair) -> Result<(), JsValue> {
+        if self.0.len() >= st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair::MAX_PAIRS {
+            return Err(js_error("too many key swap pairs"));
+        }
+        self.0.push(Arc::clone(&pair.0));
+        Ok(())
+    }
+}
+#[wasm_bindgen(typescript_custom_section)]
+const SUFFIX_POSITION_CREDIT_TYPES: &str = r#"
+export interface CausalLmSuffixViewCredit {
+    active: boolean;
+    nll: number;
+    logp_gradient: [number, number, number, number];
+    modulation_logp_gradient: [number, number, number, number] | null;
+}
+export interface CausalLmSuffixPositionCredit {
+    schema: "spiraltorch.suffix_position_credit.v1";
+    parent_id: string;
+    prompt_id: string;
+    target_id: number;
+    modulation_signal: "cue" | "bound_order" | null;
+    preparation_ids: [string, string];
+    views: [CausalLmSuffixViewCredit, CausalLmSuffixViewCredit];
+}
+"#;
+
+#[wasm_bindgen]
+impl NativeCausalLmSuffixPositionPair {
+    /// Inspect the two Rust VJPs without proposing or installing new weights.
+    #[wasm_bindgen(js_name=observeCredit, unchecked_return_type="CausalLmSuffixPositionCredit")]
+    pub fn observe_credit(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<JsValue, JsValue> {
+        let credit = self.0.observe_credit(&artifact.0).map_err(js_error)?;
+        serde::Serialize::serialize(&credit, &serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(getter, js_name = promptId)]
+    pub fn prompt_id(&self) -> String {
+        self.0.prompt_id().to_owned()
+    }
+
+    /// Two consecutive vocabulary rows: left layout, then right layout.
+    #[wasm_bindgen(js_name = roleLogits)]
+    pub fn role_logits(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Vec<f32>, JsValue> {
+        let [mut left, right] = self.0.role_logits(&artifact.0).map_err(js_error)?;
+        left.extend(right);
+        Ok(left)
+    }
+}
+
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct NativeCausalLmSuffixPositionPairs(
+    Vec<Arc<st_nn::causal_lm::NativeCausalLmSuffixPositionPair>>,
+);
+
+#[wasm_bindgen]
+impl NativeCausalLmSuffixPositionPairs {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(&mut self, pair: &NativeCausalLmSuffixPositionPair) -> Result<(), JsValue> {
+        if self.0.len() >= st_nn::causal_lm::NativeCausalLmSuffixPositionPair::MAX_PAIRS {
+            return Err(js_error("too many suffix position pairs"));
+        }
+        self.0.push(Arc::clone(&pair.0));
+        Ok(())
+    }
+}
+
+#[wasm_bindgen]
+impl NativeCausalLmPositionedRoleProbe {
+    #[wasm_bindgen(getter, js_name = tokenCount)]
+    pub fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+
+    #[wasm_bindgen(getter, js_name = cacheValues)]
+    pub fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    #[wasm_bindgen(js_name = roleLogits)]
+    pub fn role_logits(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Vec<f32>, JsValue> {
+        self.0.role_logits(&artifact.0).map_err(js_error)
+    }
+}
+
+#[wasm_bindgen]
 pub struct NativeCausalLmBoundRoleReadout(Readout);
 
 #[wasm_bindgen]
@@ -109,6 +291,90 @@ pub struct NativeCausalLmPreparedBoundRoleContinuation(Arc<PreparedContinuation>
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct NativeCausalLmBoundRoleNllCases(Vec<Arc<PreparedContinuation>>);
+
+/// Calibration bank. The existing eight-case NLL update has a separate budget.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct NativeCausalLmSourceRadiusCases(Vec<Arc<PreparedContinuation>>);
+#[wasm_bindgen]
+impl NativeCausalLmSourceRadiusCases {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(&mut self, c: &NativeCausalLmPreparedBoundRoleContinuation) -> Result<(), JsValue> {
+        if self.0.len() >= Artifact::MAX_SOURCE_RADIUS_CASES {
+            return Err(js_error("too many source radius cases"));
+        }
+        self.0.push(c.0.clone());
+        Ok(())
+    }
+}
+
+/// Each member retains independent snapshots, possibly from a different LM.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct NativeCausalLmSourceRadiusCohort(Vec<(Artifact, Vec<Arc<PreparedContinuation>>)>);
+#[wasm_bindgen]
+impl NativeCausalLmSourceRadiusCohort {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(
+        &mut self,
+        p: &NativeCausalLmBoundRoleArtifact,
+        c: &NativeCausalLmSourceRadiusCases,
+    ) -> Result<(), JsValue> {
+        if self.0.len() >= Artifact::MAX_SOURCE_RADIUS_GROUPS
+            || c.0.is_empty()
+            || self
+                .0
+                .iter()
+                .any(|(a, _)| a.artifact_id() == p.0.artifact_id())
+        {
+            return Err(js_error(
+                "radius cohort requires distinct parents with nonempty cases within its budget",
+            ));
+        }
+        self.0.push((
+            p.0.with_source_plane_scale(1.).map_err(js_error)?,
+            c.0.clone(),
+        ));
+        Ok(())
+    }
+}
+#[wasm_bindgen]
+pub struct NativeCausalLmSourceRadiusCohortUpdate {
+    report: String,
+    parents: Vec<String>,
+    artifacts: Option<Vec<Option<Artifact>>>,
+}
+#[wasm_bindgen]
+impl NativeCausalLmSourceRadiusCohortUpdate {
+    #[wasm_bindgen(js_name=reportJson)]
+    pub fn report_json(&self) -> String {
+        self.report.clone()
+    }
+    #[wasm_bindgen(js_name=takeArtifact)]
+    pub fn take_artifact(
+        &mut self,
+        parent: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Option<NativeCausalLmBoundRoleArtifact>, JsValue> {
+        let i = self
+            .parents
+            .iter()
+            .position(|id| id == parent.0.artifact_id())
+            .ok_or_else(|| js_error("not a parent in this radius cohort"))?;
+        match &mut self.artifacts {
+            None => Ok(None),
+            Some(v) => v[i]
+                .take()
+                .map(|a| Some(NativeCausalLmBoundRoleArtifact(a)))
+                .ok_or_else(|| js_error("radius candidate already taken")),
+        }
+    }
+}
 
 impl NativeCausalLmBoundRoleNllCases {
     fn crossed(
@@ -721,6 +987,20 @@ impl NativeCausalLmBoundRolePrefix {
         self.0.features().to_vec()
     }
 
+    #[wasm_bindgen(js_name=bindSuffixFromPrefixKeys)]
+    pub fn bind_suffix_from_prefix_keys(
+        &self,
+        suffix: &Uint32Array,
+        position: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReadout, JsValue> {
+        let pos = js_u32(position, "cue position")? as usize;
+        let n = id_count(suffix, WINDOW_IDS)?;
+        self.0.prefix_key_route(n, pos).map_err(js_error)?;
+        self.0
+            .bind_suffix_from_prefix_keys(&admitted_ids(suffix, n)?, pos)
+            .map(NativeCausalLmBoundRoleReadout)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(js_name = bindSuffix)]
     pub fn bind_suffix(
         &self,
@@ -735,10 +1015,96 @@ impl NativeCausalLmBoundRolePrefix {
             .map(NativeCausalLmBoundRoleReadout)
             .map_err(js_error)
     }
+
+    #[wasm_bindgen(js_name=prepareSuffixKeySwapPair)]
+    pub fn prepare_suffix_key_swap_pair(
+        &self,
+        suffix: &Uint32Array,
+        plan_json: &JsString,
+    ) -> Result<NativeCausalLmSuffixKeySwapPair, JsValue> {
+        let n = id_count(suffix, WINDOW_IDS)?;
+        let plan = small_json::<KeySwapInputs>(plan_json, "key swap plan")?;
+        self.0.suffix_input_count(n, plan.route).map_err(js_error)?;
+        let ids = snapshot_ids(id_snapshot(suffix, n)?);
+        self.0
+            .prepare_suffix_key_swap_pair(
+                &ids,
+                plan.route,
+                plan.key_offsets,
+                plan.value_slots,
+                plan.targets,
+            )
+            .map(|p| NativeCausalLmSuffixKeySwapPair(Arc::new(p)))
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=prepareObservedSuffixKeySwapPair)]
+    pub fn prepare_observed_suffix_key_swap_pair(
+        &self,
+        suffix: &Uint32Array,
+        plan_json: &JsString,
+    ) -> Result<NativeCausalLmSuffixKeySwapPair, JsValue> {
+        let n = id_count(suffix, WINDOW_IDS)?;
+        let plan = small_json::<ObservedKeySwapInputs>(plan_json, "observed key swap plan")?;
+        self.0.suffix_input_count(n, plan.route).map_err(js_error)?;
+        let ids = snapshot_ids(id_snapshot(suffix, n)?);
+        self.0
+            .prepare_observed_suffix_key_swap_pair(&ids, plan.route, plan.value_slots, plan.targets)
+            .map(|p| NativeCausalLmSuffixKeySwapPair(Arc::new(p)))
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name = prepareSuffixPositionPair)]
+    pub fn prepare_suffix_position_pair(
+        &self,
+        suffix: &Uint32Array,
+        left: &Uint32Array,
+        right: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] target_id: &JsValue,
+        route_json: &JsString,
+    ) -> Result<NativeCausalLmSuffixPositionPair, JsValue> {
+        let n = id_count(suffix, WINDOW_IDS)?;
+        id_count_between(left, n, n)?;
+        id_count_between(right, n, n)?;
+        let route = small_json::<CausalLmTokenCueRoute>(route_json, "token cue route")?;
+        self.0.suffix_input_count(n, route).map_err(js_error)?;
+        let target = js_u32(target_id, "next token")? as usize;
+        let joined = snapshot_ids(super::position_pair_snapshot(suffix, left, right, n)?);
+        let (ids, rest) = joined.split_at(n);
+        let (left, right) = rest.split_at(n);
+        self.0
+            .prepare_suffix_position_pair(ids, left, right, route, target)
+            .map(|p| NativeCausalLmSuffixPositionPair(Arc::new(p)))
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = probeSuffixPositions)]
+    pub fn probe_suffix_positions(
+        &self,
+        suffix: &Uint32Array,
+        positions: &Uint32Array,
+        route_json: &JsString,
+    ) -> Result<NativeCausalLmPositionedRoleProbe, JsValue> {
+        let n = id_count(suffix, WINDOW_IDS)?;
+        id_count_between(positions, n, n)?;
+        let pair = super::menu_snapshot(suffix, n, positions, n)?;
+        let route = small_json::<CausalLmTokenCueRoute>(route_json, "token cue route")?;
+        self.0.suffix_input_count(n, route).map_err(js_error)?;
+        let pair = snapshot_ids(pair);
+        let (ids, coords) = pair.split_at(n);
+        self.0
+            .probe_suffix_positions(ids, coords, route)
+            .map(NativeCausalLmPositionedRoleProbe)
+            .map_err(js_error)
+    }
 }
 
 #[wasm_bindgen]
 impl NativeCausalLmBoundRoleReadout {
+    #[wasm_bindgen(js_name=observedSuffixBoundKeys)]
+    pub fn observed_suffix_bound_keys(&self) -> Result<JsValue, JsValue> {
+        let report = self.0.observed_suffix_bound_keys().map_err(js_error)?;
+        serde::Serialize::serialize(&report, &serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_error)
+    }
     /// Seal two companion slots from this exact cached origin, not supplied target IDs.
     #[wasm_bindgen(js_name = observeCompanions)]
     pub fn observe_companions(
@@ -823,6 +1189,107 @@ impl NativeCausalLmBoundRoleReadout {
     }
 }
 
+fn swap_inputs(
+    pairs: &NativeCausalLmSuffixKeySwapPairs,
+    max_distance: &JsValue,
+    strength: &JsValue,
+    right_order: Option<Uint32Array>,
+) -> Result<(f64, f64, Option<Vec<usize>>), JsValue> {
+    let d = max_distance
+        .as_f64()
+        .ok_or_else(|| js_error("expected numeric distance"))?;
+    let s = strength
+        .as_f64()
+        .ok_or_else(|| js_error("expected numeric bias strength"))?;
+    Ok((d, s, swap_order(pairs, right_order)?))
+}
+fn swap_order(
+    pairs: &NativeCausalLmSuffixKeySwapPairs,
+    right_order: Option<Uint32Array>,
+) -> Result<Option<Vec<usize>>, JsValue> {
+    let n = pairs.0.len();
+    right_order
+        .map(|v| {
+            id_count_between(&v, n, n)?;
+            Ok(snapshot_ids(id_snapshot(&v, n)?))
+        })
+        .transpose()
+}
+#[wasm_bindgen]
+pub struct NativeCausalLmSuffixCeTrack(st_nn::causal_lm::NativeCausalLmSuffixCeTrack);
+#[wasm_bindgen]
+impl NativeCausalLmSuffixCeTrack {
+    #[wasm_bindgen(getter)]
+    pub fn attempts(&self) -> u32 {
+        self.0.attempts()
+    }
+    #[wasm_bindgen(getter,js_name=committedSteps)]
+    pub fn committed_steps(&self) -> u32 {
+        self.0.committed_steps()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn finished(&self) -> bool {
+        self.0.finished()
+    }
+    #[wasm_bindgen(getter,js_name=checkpointId)]
+    pub fn checkpoint_id(&self) -> String {
+        self.0.checkpoint_id().to_owned()
+    }
+    #[wasm_bindgen(js_name=studentArtifact)]
+    pub fn student_artifact(&self) -> NativeCausalLmBoundRoleArtifact {
+        NativeCausalLmBoundRoleArtifact(self.0.student().clone())
+    }
+    #[wasm_bindgen(js_name=referenceArtifact)]
+    pub fn reference_artifact(&self) -> NativeCausalLmBoundRoleArtifact {
+        NativeCausalLmBoundRoleArtifact(self.0.reference().clone())
+    }
+    #[wasm_bindgen(js_name=advanceJson)]
+    pub fn advance_json(&mut self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.advance().map_err(js_error)?).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=replayToCheckpoint)]
+    pub fn replay_to_checkpoint(
+        &mut self,
+        attempts: &JsValue,
+        expected_id: &str,
+    ) -> Result<(), JsValue> {
+        self.0
+            .replay_to_checkpoint(js_u32(attempts, "CE track attempts")?, expected_id)
+            .map_err(js_error)
+    }
+}
+impl NativeCausalLmBoundRoleArtifact {
+    /// Rust-side compatibility for callers of the original WASM wrapper.
+    pub fn with_suffix_key_value_readout(
+        &self,
+        keys: &Uint32Array,
+        values: &Uint32Array,
+        assignment: Option<JsString>,
+    ) -> Result<Self, JsValue> {
+        self.with_suffix_key_value_readout_init(keys, values, assignment, None)
+    }
+    fn key_swap_dispatch(
+        &self,
+        guarded: Option<CausalLmSuffixMassSearch>,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        max_distance: &JsValue,
+        strength: &JsValue,
+        right_order: Option<Uint32Array>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let (d, s, order) = swap_inputs(pairs, max_distance, strength, right_order)?;
+        let rows = pairs.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = if let Some(policy) = guarded {
+            self.0
+                .propose_suffix_mass_search_step(&rows, d, s, policy, order.as_deref())
+        } else {
+            self.0
+                .propose_suffix_key_swap_step(&rows, d, s, order.as_deref())
+        }
+        .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+}
+
 #[wasm_bindgen]
 impl NativeCausalLmBoundRoleArtifact {
     #[allow(clippy::too_many_arguments)]
@@ -899,6 +1366,369 @@ impl NativeCausalLmBoundRoleArtifact {
                 CausalLmDecisionBasis::from_name(basis).map_err(js_error)?,
                 CausalLmDecisionScope::from_name(scope).map_err(js_error)?,
             )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(getter, js_name=sourcePlaneGains)]
+    pub fn source_plane_gains(&self) -> Option<Vec<f32>> {
+        self.0.source_plane_gains().map(Vec::from)
+    }
+    #[wasm_bindgen(getter, js_name=sourcePlaneScope)]
+    pub fn source_plane_scope(&self) -> Option<String> {
+        self.0.source_plane_scope().map(|s| s.as_str().to_owned())
+    }
+    #[wasm_bindgen(js_name=withSourcePlaneScale)]
+    pub fn with_source_plane_scale(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] factor: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let v = factor
+            .as_f64()
+            .ok_or_else(|| js_error("source-plane scale must be a number"))?;
+        self.0
+            .with_source_plane_scale(v)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSuffixOccurrenceContrast)]
+    pub fn with_suffix_occurrence_contrast(&self) -> Result<Self, JsValue> {
+        self.0
+            .with_suffix_occurrence_contrast()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSuffixOccurrenceContrast)]
+    pub fn without_suffix_occurrence_contrast(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_suffix_occurrence_contrast()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSuffixKeyValueReadout)]
+    pub fn with_suffix_key_value_readout_init(
+        &self,
+        keys: &Uint32Array,
+        values: &Uint32Array,
+        assignment: Option<JsString>,
+        initialization: Option<JsString>,
+    ) -> Result<Self, JsValue> {
+        id_count_between(keys, 2, 2)?;
+        id_count_between(values, 2, 2)?;
+        let words = snapshot_ids(super::menu_snapshot(keys, 2, values, 2)?);
+        let (mode, init) = key_options(assignment, initialization)?;
+        self.0
+            .with_suffix_key_value_readout_init(
+                [words[0], words[1]],
+                [words[2], words[3]],
+                mode,
+                init,
+            )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSuffixKeyValueReadout)]
+    pub fn without_suffix_key_value_readout(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_suffix_key_value_readout()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSuffixValueSpans)]
+    pub fn with_suffix_value_spans(
+        &self,
+        start: &JsValue,
+        delimiter: &JsValue,
+        max_tokens: &JsValue,
+        follow: Option<JsValue>,
+    ) -> Result<Self, JsValue> {
+        let follow = follow
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| js_error("follow must be a boolean"))
+            })
+            .transpose()?
+            .unwrap_or(true);
+        self.0
+            .with_suffix_value_spans(
+                js_u32(start, "start id")? as usize,
+                js_u32(delimiter, "delimiter id")? as usize,
+                js_u32(max_tokens, "max value tokens")? as usize,
+                follow,
+            )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanPrefixKeys)]
+    pub fn with_span_prefix_keys(&self, enabled: Option<JsValue>) -> Result<Self, JsValue> {
+        let enabled = enabled
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| js_error("enabled must be boolean"))
+            })
+            .transpose()?
+            .unwrap_or(true);
+        self.0
+            .with_span_prefix_keys(enabled)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSpanTrajectoryStep)]
+    pub fn propose_span_trajectory_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+        fit: &str,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("span step requires a numeric distance"))?;
+        let fit = st_nn::causal_lm::CausalLmSpanFit::from_name(fit).map_err(js_error)?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_span_trajectory_step(&rows, d, fit)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=withoutSuffixValueSpans)]
+    pub fn without_suffix_value_spans(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_suffix_value_spans()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withObservedSuffixKeySource)]
+    pub fn with_observed_suffix_key_source(&self) -> Result<Self, JsValue> {
+        self.0
+            .with_observed_suffix_key_source()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withObservedSuffixKeyValueReadout)]
+    pub fn with_observed_suffix_key_value_readout(
+        &self,
+        values: &Uint32Array,
+        assignment: Option<JsString>,
+        initialization: Option<JsString>,
+    ) -> Result<Self, JsValue> {
+        id_count_between(values, 2, 2)?;
+        let slots = snapshot_ids(id_snapshot(values, 2)?);
+        let (mode, init) = key_options(assignment, initialization)?;
+        self.0
+            .with_observed_suffix_key_value_readout([slots[0], slots[1]], mode, init)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSuffixOccurrenceOrderControl)]
+    pub fn with_suffix_occurrence_order_control(&self) -> Result<Self, JsValue> {
+        self.0
+            .with_suffix_occurrence_order_control()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSuffixModulation)]
+    pub fn with_suffix_modulation(&self, signal: &str) -> Result<Self, JsValue> {
+        let signal = st_nn::causal_lm::CausalLmSuffixSignal::from_name(signal).map_err(js_error)?;
+        self.0
+            .with_suffix_modulation(signal)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSuffixModulation)]
+    pub fn without_suffix_modulation(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_suffix_modulation()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=suffixModulationWeights)]
+    pub fn suffix_modulation_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_modulation_weights().map(Vec::from)
+    }
+    #[wasm_bindgen(js_name=withSuffixReadout)]
+    pub fn with_suffix_readout(&self, mode: &str, scope: &str) -> Result<Self, JsValue> {
+        let m = st_nn::causal_lm::CausalLmSuffixReadoutMode::from_name(mode).map_err(js_error)?;
+        let s = CausalLmSourcePlaneScope::from_name(scope).map_err(js_error)?;
+        self.0.with_suffix_readout(m, s).map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSuffixReadout)]
+    pub fn without_suffix_readout(&self) -> Result<Self, JsValue> {
+        self.0.without_suffix_readout().map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=suffixReadoutWeights)]
+    pub fn suffix_readout_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_readout_weights().map(Vec::from)
+    }
+    #[wasm_bindgen(js_name=proposeSuffixPositionPairStep)]
+    pub fn propose_suffix_position_pair_step(
+        &self,
+        cases: &NativeCausalLmSuffixPositionPairs,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("suffix step requires a numeric distance"))?;
+        let rows: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
+        let u = self
+            .0
+            .propose_suffix_position_pair_step(&rows, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=suffixPairingPreflightJson)]
+    pub fn suffix_pairing_preflight_json(
+        &self,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        right_order: Option<Uint32Array>,
+    ) -> Result<String, JsValue> {
+        let order = swap_order(pairs, right_order)?;
+        let rows = pairs.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let report = self
+            .0
+            .suffix_pairing_preflight(&rows, order.as_deref())
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSuffixPairCeStep)]
+    pub fn propose_suffix_pair_ce_step(
+        &self,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("expected numeric distance"))?;
+        let rows = pairs.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_suffix_pair_ce_step(&rows, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    /// Training only: "worst_excess" replaces mean conditional NLL with worst
+    /// at unit strength, retaining the full-CE acceptance check.
+    #[wasm_bindgen(js_name=proposeSuffixPairMarginStep)]
+    pub fn propose_suffix_pair_margin_step(
+        &self,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        max_distance: &JsValue,
+        strength: &JsValue,
+        reduction: &str,
+        right_order: Option<Uint32Array>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let mode = st_nn::causal_lm::CausalLmSuffixPairReduction::from_name(reduction)
+            .map_err(js_error)?;
+        let (d, s, order) = swap_inputs(pairs, max_distance, strength, right_order)?;
+        let rows = pairs.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_suffix_pair_margin_step(&rows, d, s, mode, order.as_deref())
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=proposeSuffixKeySwapStep)]
+    pub fn propose_suffix_key_swap_step(
+        &self,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        max_distance: &JsValue,
+        strength: &JsValue,
+        right_order: Option<Uint32Array>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        self.key_swap_dispatch(None, pairs, max_distance, strength, right_order)
+    }
+    #[wasm_bindgen(js_name=proposeSuffixMassGuardStep)]
+    pub fn propose_suffix_mass_guard_step(
+        &self,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        max_distance: &JsValue,
+        strength: &JsValue,
+        right_order: Option<Uint32Array>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        self.key_swap_dispatch(
+            Some(CausalLmSuffixMassSearch::Fixed),
+            pairs,
+            max_distance,
+            strength,
+            right_order,
+        )
+    }
+    #[wasm_bindgen(js_name=proposeSuffixMassSearchStep)]
+    pub fn propose_suffix_mass_search_step(
+        &self,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        max_distance: &JsValue,
+        strength: &JsValue,
+        search: &str,
+        right_order: Option<Uint32Array>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let policy = CausalLmSuffixMassSearch::from_name(search).map_err(js_error)?;
+        self.key_swap_dispatch(Some(policy), pairs, max_distance, strength, right_order)
+    }
+    #[wasm_bindgen(js_name=beginSuffixCeTrack)]
+    pub fn begin_suffix_ce_track(
+        &self,
+        pairs: &NativeCausalLmSuffixKeySwapPairs,
+        max_distance: &JsValue,
+        strength: &JsValue,
+        gate: &str,
+        max_steps: &JsValue,
+        right_order: Option<Uint32Array>,
+    ) -> Result<NativeCausalLmSuffixCeTrack, JsValue> {
+        let gate = st_nn::causal_lm::CausalLmSuffixCeGate::from_name(gate).map_err(js_error)?;
+        let count = js_u32(max_steps, "CE track step budget")?;
+        let (d, s, order) = swap_inputs(pairs, max_distance, strength, right_order)?;
+        self.0
+            .begin_suffix_ce_track(pairs.0.clone(), d, s, gate, count, order.as_deref())
+            .map(NativeCausalLmSuffixCeTrack)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSuffixAddressStep)]
+    pub fn propose_suffix_address_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+        fit: &str,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let radius = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("suffix step requires a numeric distance"))?;
+        let fit = st_nn::causal_lm::CausalLmSuffixAddressFit::from_name(fit).map_err(js_error)?;
+        let rows: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
+        let u = self
+            .0
+            .propose_suffix_address_step(&rows, radius, fit)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=proposeSuffixReadoutStep)]
+    pub fn propose_suffix_readout_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+        competition_json: Option<JsString>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let recipe = competition_json.as_ref().map(competition).transpose()?;
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("suffix step requires a numeric distance"))?;
+        let rows: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
+        let u = self
+            .0
+            .propose_suffix_readout_step_with_competition(&rows, d, recipe)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=withSourcePlaneScope)]
+    pub fn with_source_plane_scope(&self, scope: &str) -> Result<Self, JsValue> {
+        self.0
+            .with_source_plane_scope(CausalLmSourcePlaneScope::from_name(scope).map_err(js_error)?)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSourcePlaneTurn)]
+    pub fn with_source_plane_turn(&self, turns: f64) -> Result<Self, JsValue> {
+        self.0
+            .with_source_plane_turn(turns)
             .map(Self)
             .map_err(js_error)
     }
@@ -1228,6 +2058,70 @@ impl NativeCausalLmBoundRoleArtifact {
                 outside_weight,
                 max_distance,
             )
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+
+    #[wasm_bindgen(js_name = fitSourceRadiusCohort)]
+    pub fn fit_source_radius_cohort(
+        cohort: &NativeCausalLmSourceRadiusCohort,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_scale: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] l2: &JsValue,
+    ) -> Result<NativeCausalLmSourceRadiusCohortUpdate, JsValue> {
+        let number = |v: &JsValue| {
+            v.as_f64()
+                .ok_or_else(|| js_error("source radius fit requires numeric parameters"))
+        };
+        let rows: Vec<Vec<_>> = cohort
+            .0
+            .iter()
+            .map(|(_, cs)| cs.iter().map(Arc::as_ref).collect())
+            .collect();
+        let groups: Vec<_> = cohort
+            .0
+            .iter()
+            .zip(&rows)
+            .map(|((p, _), cs)| (p, cs.as_slice()))
+            .collect();
+        let u = Artifact::fit_source_radius_cohort(&groups, number(max_scale)?, number(l2)?)
+            .map_err(js_error)?;
+        Ok(NativeCausalLmSourceRadiusCohortUpdate {
+            report: serde_json::to_string(&u.report).map_err(js_error)?,
+            parents: u.report.members.into_iter().map(|m| m.parent_id).collect(),
+            artifacts: u.artifacts.map(|v| v.into_iter().map(Some).collect()),
+        })
+    }
+    #[wasm_bindgen(js_name = fitSourcePlaneRadius)]
+    pub fn fit_source_plane_radius(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_scale: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] l2: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let number = |n: &JsValue| {
+            n.as_f64()
+                .ok_or_else(|| js_error("source radius fit requires numeric parameters"))
+        };
+        let rows: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
+        let u = self
+            .0
+            .fit_source_plane_radius(&rows, number(max_scale)?, number(l2)?)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name = proposeCrossedSourcePlaneStep)]
+    pub fn propose_crossed_source_plane_step(
+        &self,
+        cases: &NativeCausalLmBoundRoleNllCases,
+        ab_positive: &Uint32Array,
+        fit: &str,
+        max_distance: f64,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let fit = st_nn::causal_lm::CausalLmCrossedPlaneFit::from_name(fit).map_err(js_error)?;
+        let (samples, prompt) = cases.crossed(ab_positive)?;
+        let u = self
+            .0
+            .propose_crossed_source_plane_step(samples, &prompt, fit, max_distance)
             .map_err(js_error)?;
         NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }

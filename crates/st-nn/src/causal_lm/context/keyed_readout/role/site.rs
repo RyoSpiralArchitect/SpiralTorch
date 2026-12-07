@@ -18,12 +18,33 @@ mod bound_role_carrier;
 mod decision_landmarks;
 #[path = "source_plane.rs"]
 mod source_plane;
+#[path = "suffix_readout.rs"]
+mod suffix_readout;
+pub use bound_artifact::{
+    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
+    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
+    CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
+    CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric,
+    CausalLmSuffixMassProbe, CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport,
+    CausalLmSuffixMassVisit, CausalLmSuffixModulationReport, CausalLmSuffixPairBiasReport,
+    CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore,
+    CausalLmSuffixPairReduction, CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight,
+    CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
+    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    NativeCausalLmSuffixPositionPair,
+};
 pub use bound_role_carrier::CausalLmPrefixCueCarrier;
 pub use decision_landmarks::{
     CausalLmCenteredDecisionPolicy, CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan,
     CausalLmDecisionScope,
 };
-pub use source_plane::CausalLmSourcePlanePolicy;
+pub use source_plane::{CausalLmSourcePlanePolicy, CausalLmSourcePlaneScope};
+#[path = "suffix_modulation.rs"]
+mod suffix_modulation;
+pub use suffix_modulation::CausalLmSuffixSignal;
+pub use suffix_readout::{
+    CausalLmSuffixKeyValueAssignment, CausalLmSuffixKeyValueInit, CausalLmSuffixReadoutMode,
+};
 #[path = "bound_role_companion.rs"]
 mod bound_role_companion;
 #[path = "bound_role_content.rs"]
@@ -40,6 +61,8 @@ mod common_direction;
 mod direction_control;
 #[path = "direction_refinement.rs"]
 mod direction_refinement;
+#[path = "observed_header.rs"]
+mod observed_header;
 #[path = "paired_bank.rs"]
 mod paired_bank;
 #[path = "paired_step.rs"]
@@ -50,6 +73,7 @@ mod prepared_origin;
 mod prepared_recovery;
 #[path = "prompt_history.rs"]
 mod prompt_history;
+pub use observed_header::CausalLmSuffixBoundKeys;
 #[path = "radius_selection.rs"]
 mod radius_selection;
 #[path = "route_bank.rs"]
@@ -82,9 +106,12 @@ pub use bound_artifact::{
 pub use bound_artifact::{
     CausalLmCenteredPairReport, CausalLmCenteredPairScore, CausalLmCenteredPairUpdate,
     CausalLmCrossedFirstReport, CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate,
-    CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
-    CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
-    CausalLmSourcePlaneUpdate,
+    CausalLmCrossedPlaneFit, CausalLmCrossedPlaneReport, CausalLmCrossedPlaneScore,
+    CausalLmCrossedPlaneUpdate, CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore,
+    CausalLmDecisionLandmarkUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport,
+    CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate, CausalLmSourceRadiusCohortReport,
+    CausalLmSourceRadiusCohortUpdate, CausalLmSourceRadiusMember, CausalLmSourceRadiusReport,
+    CausalLmSourceRadiusUpdate,
 };
 pub use bound_artifact::{
     CausalLmCreditWitness, CausalLmCreditWitnessComparison, CausalLmCreditWitnessScore,
@@ -99,7 +126,7 @@ pub use bound_generation::{
 };
 #[path = "bound_role_release.rs"]
 mod bound_role_release;
-pub use bound_prefix::NativeCausalLmBoundRolePrefix;
+pub use bound_prefix::{NativeCausalLmBoundRolePrefix, NativeCausalLmPositionedRoleProbe};
 pub use bound_role::{
     propose_paired_bound_role_backtracked_step, propose_paired_bound_role_common_step,
     propose_paired_bound_role_controlled_step, propose_paired_bound_role_refined_step,
@@ -198,8 +225,22 @@ impl NativeCausalLmKeyedReadout {
         gain: f32,
         site: CausalLmRoleSite,
     ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
+        self.role_project_with_post_norm(b, d, gain, site, None)
+    }
+
+    fn role_project_with_post_norm<'a>(
+        &self,
+        b: &'a [f32],
+        d: &[f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+        post: Option<(&[f32], f32)>,
+    ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
         let s = self.role_route()?.scale;
         if site == CausalLmRoleSite::History {
+            if post.is_some() {
+                return Err("post-norm displacement is not admitted on history roles".into());
+            }
             let q = self.role_query(b, d)?;
             let (residual, logits) = self.project(&q, gain)?;
             return Ok((
@@ -220,6 +261,9 @@ impl NativeCausalLmKeyedReadout {
         let mut norm = self.normalized_role_row(&h)?;
         if site == CausalLmRoleSite::Normalized {
             shift(&mut norm, d, s)?;
+        }
+        if let Some((row, strength)) = post {
+            shift(&mut norm, row, strength)?;
         }
         Ok((
             RoleProjection {
