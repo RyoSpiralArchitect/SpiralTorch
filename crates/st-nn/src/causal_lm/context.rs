@@ -70,10 +70,15 @@ pub use keyed_readout::{
     CausalLmWitnessCreditUpdate,
 };
 pub use keyed_readout::{
-    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
-    CausalLmSuffixModulationReport, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
-    CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
-    CausalLmSuffixViewCredit,
+    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
+    CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
+    CausalLmSuffixCompetitionScore, CausalLmSuffixKeyValueAssignment,
+    CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric, CausalLmSuffixMassProbe,
+    CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit,
+    CausalLmSuffixModulationReport, CausalLmSuffixPairBiasReport, CausalLmSuffixPairBiasScore,
+    CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode, CausalLmSuffixReadoutReport,
+    CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal, CausalLmSuffixViewCredit,
+    NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

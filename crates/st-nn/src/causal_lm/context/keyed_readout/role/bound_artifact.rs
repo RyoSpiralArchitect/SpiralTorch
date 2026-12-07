@@ -41,12 +41,18 @@ const SUFFIX_READOUT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v14";
 const MODULATED_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v15";
 const OCCURRENCE_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v16";
 const PERMUTED_OCCURRENCE_SCHEMA: &str = "spiraltorch.bound_role_artifact.v17";
+const KEY_VALUE_SUFFIX_SCHEMA: &str = "spiraltorch.bound_role_artifact.v18";
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;
 pub use suffix_learning::{
-    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
-    CausalLmSuffixModulationReport, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport,
-    CausalLmSuffixReadoutUpdate, CausalLmSuffixViewCredit, NativeCausalLmSuffixPositionPair,
+    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
+    CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
+    CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric,
+    CausalLmSuffixMassProbe, CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport,
+    CausalLmSuffixMassVisit, CausalLmSuffixModulationReport, CausalLmSuffixPairBiasReport,
+    CausalLmSuffixPairBiasScore, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport,
+    CausalLmSuffixReadoutUpdate, CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack,
+    NativeCausalLmSuffixKeySwapPair, NativeCausalLmSuffixPositionPair,
 };
 #[path = "bound_crossed_first.rs"]
 mod crossed_first;
@@ -202,6 +208,12 @@ struct Payload {
 impl Payload {
     fn schema(&self) -> &'static str {
         if let Some(slot) = self.suffix_readout {
+            if slot
+                .occurrence_origin
+                .is_some_and(|o| o.key_value.is_some())
+            {
+                return KEY_VALUE_SUFFIX_SCHEMA;
+            }
             return if slot
                 .occurrence_origin
                 .is_some_and(|o| o.reverse_on_descending_binding)
@@ -283,6 +295,7 @@ fn valid_id(id: &str) -> bool {
 
 /// A bound matrix and its application contract, not a certificate of training
 /// or of a margin guarantee on new inputs. The caller pins the artifact ID.
+#[derive(Clone)]
 pub struct NativeCausalLmBoundRoleArtifact {
     payload: Payload,
     id: String,

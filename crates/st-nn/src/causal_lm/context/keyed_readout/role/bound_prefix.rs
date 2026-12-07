@@ -1,6 +1,7 @@
 //! Reuse content-bound prefix work before the query route has been observed.
 use super::bound_role::BoundRoleObservation;
 use super::prompt_history::BoundRolePromptHistory;
+use super::prompt_history::DeclaredKeyHeader;
 use super::*;
 use std::sync::Arc;
 
@@ -135,6 +136,8 @@ impl NativeCausalLmBoundRolePrefix {
     ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
         self.suffix_input_count(ids.len(), route)?;
         let observed = ids[route.position - self.token_count()];
+        let header =
+            DeclaredKeyHeader::default().appended(&ids[route.position - self.token_count() + 1..]);
         let route = route.prepare_observed(&self.model, observed)?;
         let (branch, hidden) = NativeCausalLmContext::suffix_hidden_with_positions(
             &self.model,
@@ -163,6 +166,7 @@ impl NativeCausalLmBoundRolePrefix {
             self.binding.clone(),
             self.observation.clone(),
             history,
+            header,
         ))
     }
 

@@ -7,7 +7,7 @@ use super::common_direction::PreparedSearch;
 use super::direction_control::{control, ControlledDirection};
 use super::direction_refinement::MAX_CORRECTIONS;
 use super::paired_step::validate_role_step_radius;
-use super::prompt_history::BoundRolePromptHistory;
+use super::prompt_history::{BoundRolePromptHistory, DeclaredKeyHeader};
 use super::*;
 use crate::causal_lm::sum::Sum;
 use std::sync::Arc;
@@ -108,6 +108,7 @@ pub struct NativeCausalLmBoundRoleReadout {
     binding: CausalLmRoleBinding,
     observation: Arc<BoundRoleObservation>,
     history: BoundRolePromptHistory,
+    header: DeclaredKeyHeader,
     pub(super) companion: Option<CompanionTrace>,
 }
 
@@ -142,6 +143,7 @@ impl NativeCausalLm {
             binding,
             observation,
             BoundRolePromptHistory::new(ids),
+            DeclaredKeyHeader::default().appended(&ids[route.position + 1..]),
         ))
     }
 }
@@ -156,12 +158,14 @@ impl NativeCausalLmBoundRoleReadout {
         binding: CausalLmRoleBinding,
         observation: Arc<BoundRoleObservation>,
         history: BoundRolePromptHistory,
+        header: DeclaredKeyHeader,
     ) -> Self {
         Self {
             inner: Arc::new(inner),
             binding,
             observation,
             history,
+            header,
             companion: None,
         }
     }
@@ -172,6 +176,9 @@ impl NativeCausalLmBoundRoleReadout {
 
     pub(super) fn bound_token_ids(&self) -> [usize; 2] {
         self.observation.token_ids
+    }
+    pub(super) fn declared_keys(&self, offsets: [usize; 2]) -> Option<[usize; 2]> {
+        self.header.get(offsets)
     }
 
     pub(super) fn post_cue_tail_repeated(&self, cue_position: usize) -> Option<bool> {
@@ -252,6 +259,7 @@ impl NativeCausalLmBoundRoleReadout {
             binding,
             observation,
             history: self.history.clone(),
+            header: self.header,
             companion: self.companion.map(CompanionTrace::reversed),
         })
     }
@@ -263,6 +271,7 @@ impl NativeCausalLmBoundRoleReadout {
             self.binding.clone(),
             self.observation.clone(),
             self.history.with_suffix(ids),
+            self.header.appended(ids),
         );
         next.companion = self.companion.map(|s| s.advanced(self.token_count(), ids));
         Ok(next)

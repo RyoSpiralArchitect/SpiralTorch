@@ -9,10 +9,46 @@ use super::*;
 use crate::causal_lm::sum::Sum;
 use st_tensor::classification::RivalCrossEntropy;
 use std::collections::HashSet;
+#[path = "bound_suffix_address_gradient.rs"]
+mod address_gradient;
+pub use address_gradient::{CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport};
+#[path = "bound_suffix_ce_track.rs"]
+mod ce_track;
 #[path = "bound_suffix_competition.rs"]
 mod competition;
 #[path = "bound_suffix_credit.rs"]
 mod credit;
+#[path = "bound_suffix_key_swap.rs"]
+mod key_swap;
+pub use ce_track::{
+    CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
+    NativeCausalLmSuffixCeTrack,
+};
+#[path = "bound_suffix_mass_guard.rs"]
+mod mass_guard;
+#[path = "bound_suffix_mass_search.rs"]
+mod mass_search;
+pub use mass_search::{
+    CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit,
+};
+#[path = "bound_suffix_pair_bias.rs"]
+mod pair_bias;
+pub use key_swap::NativeCausalLmSuffixKeySwapPair;
+pub use mass_guard::{
+    CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric, CausalLmSuffixMassProbe,
+};
+pub use pair_bias::{CausalLmSuffixPairBiasReport, CausalLmSuffixPairBiasScore};
+
+enum SuffixObjective {
+    Ce(Option<RivalCrossEntropy>),
+    Positions(Vec<String>),
+    Address(CausalLmSuffixAddressFit),
+    KeySwaps(
+        key_swap::PairSpec,
+        Option<CausalLmSuffixMassSearch>,
+        Option<CausalLmSuffixCeFloor>,
+    ),
+}
 #[path = "bound_suffix_position_pair.rs"]
 mod position_pair;
 use competition::CompetitionTotals;
@@ -50,6 +86,12 @@ pub struct CausalLmSuffixReadoutReport {
     pub modulation: Option<CausalLmSuffixModulationReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub competition: Option<CausalLmSuffixCompetitionReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_step: Option<CausalLmSuffixAddressStepReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_bias: Option<CausalLmSuffixPairBiasReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mass_guard: Option<CausalLmSuffixMassGuardReport>,
 }
 pub struct CausalLmSuffixReadoutUpdate {
     pub report: CausalLmSuffixReadoutReport,
@@ -115,11 +157,39 @@ impl NativeCausalLmBoundRoleArtifact {
     }
     /// Drop only the contextual correction; keep the current lexical weights.
     pub fn without_suffix_occurrence_contrast(&self) -> CausalLmResult<Self> {
+        self.detach_suffix_correction(false)
+    }
+    /// Route two observed suffix values by comparing the cue embedding with two
+    /// earlier declared key embeddings. The remaining two matching witness slots
+    /// supply the learned differential gain, initially zero relative to this origin.
+    pub fn with_suffix_key_value_readout(
+        &self,
+        key_offsets: [usize; 2],
+        value_slots: [usize; 2],
+        assignment: CausalLmSuffixKeyValueAssignment,
+    ) -> CausalLmResult<Self> {
         let mut p = self.payload.clone();
         p.suffix_readout
             .as_mut()
+            .ok_or("missing suffix readout")?
+            .enable_key_value(key_offsets, value_slots, assignment)?;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+    /// Disable addressing but keep the trained lexical and modulation weights.
+    pub fn without_suffix_key_value_readout(&self) -> CausalLmResult<Self> {
+        self.detach_suffix_correction(true)
+    }
+    fn detach_suffix_correction(&self, key_value: bool) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        let origin = p
+            .suffix_readout
+            .as_mut()
             .and_then(|s| s.occurrence_origin.take())
-            .ok_or("missing occurrence contrast")?;
+            .ok_or("missing suffix correction")?;
+        if origin.key_value.is_some() != key_value {
+            return Err("suffix correction kind mismatch".into());
+        }
         p.schema = p.schema().to_owned();
         Self::admit(p)
     }
@@ -182,7 +252,19 @@ impl NativeCausalLmBoundRoleArtifact {
         max_distance: f64,
         recipe: Option<RivalCrossEntropy>,
     ) -> CausalLmResult<CausalLmSuffixReadoutUpdate> {
-        self.suffix_step_inner(cases, max_distance, recipe, None)
+        self.suffix_step_inner(cases, max_distance, SuffixObjective::Ce(recipe))
+    }
+
+    /// Train the normal two-key readout with explicit control over the
+    /// witness-difference and complementary gradient channels. The unrestricted
+    /// CE gradient remains in the report; inference and artifact schema do not change.
+    pub fn propose_suffix_address_step(
+        &self,
+        cases: &[&NativeCausalLmPreparedBoundRoleContinuation],
+        max_distance: f64,
+        fit: CausalLmSuffixAddressFit,
+    ) -> CausalLmResult<CausalLmSuffixReadoutUpdate> {
+        self.suffix_step_inner(cases, max_distance, SuffixObjective::Address(fit))
     }
 
     /// Equal-weight CE over each physical example's two position layouts. An
@@ -205,7 +287,7 @@ impl NativeCausalLmBoundRoleArtifact {
             ids.push(pair.prompt_id().to_owned());
             cases.extend(pair.cases.iter());
         }
-        self.suffix_step_inner(&cases, max_distance, None, Some(ids))
+        self.suffix_step_inner(&cases, max_distance, SuffixObjective::Positions(ids))
     }
 
     fn admit_suffix_work(&self, count: usize) -> CausalLmResult<()> {
@@ -226,10 +308,21 @@ impl NativeCausalLmBoundRoleArtifact {
         &self,
         cases: &[&NativeCausalLmPreparedBoundRoleContinuation],
         max_distance: f64,
-        recipe: Option<RivalCrossEntropy>,
-        pair_ids: Option<Vec<String>>,
+        objective: SuffixObjective,
     ) -> CausalLmResult<CausalLmSuffixReadoutUpdate> {
         validate_role_step_radius(max_distance)?;
+        let policy = match &objective {
+            SuffixObjective::KeySwaps(_, policy, _) => *policy,
+            _ => None,
+        };
+        let guarded = policy.is_some();
+        let search = policy.filter(|p| *p != CausalLmSuffixMassSearch::Fixed);
+        let (recipe, pair_ids, address_fit, bias_spec, track) = match objective {
+            SuffixObjective::Ce(recipe) => (recipe, None, None, None, None),
+            SuffixObjective::Positions(ids) => (None, Some(ids), None, None, None),
+            SuffixObjective::Address(fit) => (None, None, Some(fit), None, None),
+            SuffixObjective::KeySwaps(spec, _, track) => (None, None, None, Some(spec), track),
+        };
         if let Some(r) = recipe {
             r.validate(self.payload.runtime.vocabulary)?;
         }
@@ -238,6 +331,7 @@ impl NativeCausalLmBoundRoleArtifact {
             .suffix_readout
             .ok_or("missing suffix readout")?;
         self.admit_suffix_work(cases.len())?;
+        let slots = address_fit.map(|_| slot.address_witnesses()).transpose()?;
         let mut seen = HashSet::new();
         for c in cases {
             let (v, _, t) = c.point(1)?;
@@ -248,14 +342,29 @@ impl NativeCausalLmBoundRoleArtifact {
                 return Err("suffix readout needs distinct single targets without foils".into());
             }
             self.validate_origin(v)?;
+            if slots.is_some() || bias_spec.is_some() {
+                slot.check_address_wire(v)?;
+            }
         }
         let mut loss = Sum::default();
         let mut pressures = recipe.map(CompetitionTotals::new);
         let mut grads: [Sum; 4] = std::array::from_fn(|_| Sum::default());
         let mut mod_grads: [Sum; 4] = std::array::from_fn(|_| Sum::default());
+        let mut biased = bias_spec.as_ref().map(pair_bias::BiasRows::new);
+        let mut mass = bias_spec
+            .as_ref()
+            .filter(|_| guarded)
+            .map(mass_guard::MassRows::new);
         let mut active_cases = 0;
         for c in cases {
-            let view = credit::pullback(self, c, slot, pressures.as_mut())?;
+            let view = credit::pullback(
+                self,
+                c,
+                slot,
+                pressures.as_mut(),
+                biased.as_mut(),
+                mass.as_mut(),
+            )?;
             loss.add(view.nll);
             if view.active {
                 active_cases += 1;
@@ -284,8 +393,34 @@ impl NativeCausalLmBoundRoleArtifact {
                 logp_gradient: mod_grad,
             }
         });
-        let slope = norm(direction.iter().copied());
+        let address_step = address_fit
+            .zip(slots)
+            .map(|(fit, slots)| CausalLmSuffixAddressStepReport::new(fit, slots, &direction))
+            .transpose()?;
+        if let Some(h) = &address_step {
+            direction.clone_from(&h.direction);
+        }
         let before_nll = loss.mean(n);
+        let pair_bias = biased
+            .map(|rows| -> CausalLmResult<_> {
+                let spec = bias_spec.as_ref().unwrap();
+                let (before, g) = rows.finish(before_nll)?;
+                let penalty_gradient = g[..direction.len()].to_vec();
+                for (d, &p) in direction.iter_mut().zip(&penalty_gradient) {
+                    *d -= spec.strength * p;
+                }
+                Ok(CausalLmSuffixPairBiasReport {
+                    strength: spec.strength,
+                    right_order: spec.order.clone(),
+                    value_ids: spec.values.clone(),
+                    penalty_gradient,
+                    direction: direction.clone(),
+                    before,
+                    trial: None,
+                })
+            })
+            .transpose()?;
+        let slope = norm(direction.iter().copied());
         if !before_nll.is_finite() || !slope.is_finite() || direction.iter().any(|x| !x.is_finite())
         {
             return Err("nonfinite suffix readout objective".into());
@@ -298,7 +433,18 @@ impl NativeCausalLmBoundRoleArtifact {
                     before,
                     trial: None,
                 }),
-            schema: if pair_ids.is_some() {
+            mass_guard: None,
+            schema: if track.is_some() {
+                "spiraltorch.suffix_readout_step.v9"
+            } else if search.is_some() {
+                "spiraltorch.suffix_readout_step.v8"
+            } else if guarded {
+                "spiraltorch.suffix_readout_step.v7"
+            } else if pair_bias.is_some() {
+                "spiraltorch.suffix_readout_step.v6"
+            } else if address_step.is_some() {
+                "spiraltorch.suffix_readout_step.v5"
+            } else if pair_ids.is_some() {
                 "spiraltorch.suffix_readout_step.v4"
             } else if recipe.is_some() {
                 "spiraltorch.suffix_readout_step.v3"
@@ -309,6 +455,8 @@ impl NativeCausalLmBoundRoleArtifact {
             },
             modulation,
             parent_id: self.id.clone(),
+            address_step,
+            pair_bias,
             position_pair_prompt_ids: pair_ids,
             preparation_ids: cases
                 .iter()
@@ -326,9 +474,27 @@ impl NativeCausalLmBoundRoleArtifact {
             deployed_id: self.id.clone(),
             status: CausalLmPairedRoleCommonStatus::NoActiveGradient,
         };
+        if let Some(mass) = mass {
+            return self.mass_frontier(
+                cases,
+                slot,
+                &point,
+                bias_spec.as_ref().ok_or("missing guard pairs")?,
+                mass,
+                search,
+                track,
+                report,
+            );
+        }
         let mut artifact = None;
         if slope > 0. {
-            let mut step = rounded_step(&point, &direction, slope, max_distance, max_distance);
+            let distance_cap = match address_fit {
+                Some(fit) if fit != CausalLmSuffixAddressFit::Joint => {
+                    address_gradient::box_distance(&point, &direction, slope, max_distance)
+                }
+                _ => max_distance,
+            };
+            let mut step = rounded_step(&point, &direction, slope, distance_cap, max_distance);
             for x in &mut step {
                 *x = x.clamp(-StoredSuffixReadout::LIMIT, StoredSuffixReadout::LIMIT);
             }
@@ -342,6 +508,9 @@ impl NativeCausalLmBoundRoleArtifact {
                 m
             });
             let distance = role_step_distance(&point, &step);
+            if let Some(h) = &mut report.address_step {
+                h.measure(&point, &step);
+            }
             report.trial_distance = distance;
             report.trial_weights = Some(after);
             if distance == 0. {
@@ -359,11 +528,15 @@ impl NativeCausalLmBoundRoleArtifact {
                 let trial = Self::admit(p)?;
                 let mut sum = Sum::default();
                 let mut trial_pressures = recipe.map(CompetitionTotals::new);
+                let mut trial_bias = bias_spec.as_ref().map(pair_bias::BiasRows::new);
                 for c in cases {
                     let z = c.decision_logit_tensor(&trial, 1, None)?;
                     let target = c.point(1)?.2.token_id;
                     let nll = raw_score(z.data(), target).nll;
                     sum.add(nll);
+                    if let Some(lane) = &mut trial_bias {
+                        lane.candidate(z.data())?;
+                    }
                     if let Some(lane) = &mut trial_pressures {
                         lane.observe(z.data(), target, nll, None)?;
                     }
@@ -378,6 +551,11 @@ impl NativeCausalLmBoundRoleArtifact {
                     if let Some((r, lane)) = report.competition.as_mut().zip(trial_pressures) {
                         let score = lane.finish()?;
                         let values = (r.before.mean_objective_nll, score.mean_objective_nll);
+                        r.trial = Some(score);
+                        values
+                    } else if let Some((r, lane)) = report.pair_bias.as_mut().zip(trial_bias) {
+                        let (score, _) = lane.finish(loss)?;
+                        let values = (r.before.objective, score.objective);
                         r.trial = Some(score);
                         values
                     } else {

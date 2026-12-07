@@ -5,6 +5,10 @@ use super::*;
 #[path = "suffix_occurrence.rs"]
 mod occurrence;
 use occurrence::contrasts;
+#[path = "suffix_key_value.rs"]
+mod key_value;
+pub use key_value::CausalLmSuffixKeyValueAssignment;
+use key_value::KeyValueLayout;
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +17,21 @@ pub(super) struct SuffixOccurrenceOrigin {
     pub(super) signal_bits: Option<[u32; 4]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) reverse_on_descending_binding: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) key_value: Option<KeyValueLayout>,
+}
+impl SuffixOccurrenceOrigin {
+    fn corrections(
+        self,
+        view: &NativeCausalLmBoundRoleReadout,
+        ids: [usize; 4],
+        axes: &[Vec<f64>; 4],
+    ) -> CausalLmResult<Vec<(usize, usize, Vec<f64>)>> {
+        match self.key_value {
+            Some(layout) => layout.correction(view, ids, axes),
+            None => contrasts(view, self.reverse_on_descending_binding, ids, axes),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +66,14 @@ impl StoredSuffixReadout {
     pub(super) const LIMIT: f32 = 64.;
     pub(super) fn validate(self) -> CausalLmResult<()> {
         if let Some(o) = self.occurrence_origin {
+            if let Some(layout) = o.key_value {
+                layout.validate()?;
+                if o.reverse_on_descending_binding {
+                    return Err(
+                        "key/value assignment cannot also reorder cached occurrences".into(),
+                    );
+                }
+            }
             if self.mode != CausalLmSuffixReadoutMode::Position
                 || o.signal_bits.is_some() != self.modulation.is_some()
                 || !o
@@ -114,9 +141,74 @@ impl StoredSuffixReadout {
             shared_bits: self.tap_bits,
             signal_bits: self.modulation.map(|m| m.weight_bits),
             reverse_on_descending_binding,
+            key_value: None,
         });
         Ok(())
     }
+    pub(super) fn enable_key_value(
+        &mut self,
+        key_offsets: [usize; 2],
+        value_slots: [usize; 2],
+        assignment: CausalLmSuffixKeyValueAssignment,
+    ) -> CausalLmResult<()> {
+        let layout = KeyValueLayout {
+            key_offsets,
+            value_slots,
+            assignment,
+        };
+        layout.validate()?;
+        self.enable_occurrence(false)?;
+        self.occurrence_origin.as_mut().unwrap().key_value = Some(layout);
+        Ok(())
+    }
+    pub(super) fn witnesses_for(
+        key_offsets: [usize; 2],
+        value_slots: [usize; 2],
+    ) -> CausalLmResult<[usize; 2]> {
+        let l = KeyValueLayout {
+            key_offsets,
+            value_slots,
+            assignment: CausalLmSuffixKeyValueAssignment::Aligned,
+        };
+        l.validate()?;
+        Ok(l.witnesses())
+    }
+    pub(super) fn has_key_layout(self, keys: [usize; 2], values: [usize; 2]) -> bool {
+        self.occurrence_origin
+            .and_then(|o| o.key_value)
+            .is_some_and(|l| l.key_offsets == keys && l.value_slots == values)
+    }
+
+    pub(super) fn address_witnesses(self) -> CausalLmResult<[usize; 2]> {
+        self.occurrence_origin
+            .and_then(|o| o.key_value)
+            .map(|l| l.witnesses())
+            .ok_or_else(|| "address-gradient fitting requires a two-key suffix readout".into())
+    }
+    pub(super) fn check_address_wire(
+        self,
+        v: &NativeCausalLmBoundRoleReadout,
+    ) -> CausalLmResult<()> {
+        let layout = self
+            .occurrence_origin
+            .and_then(|o| o.key_value)
+            .ok_or("address-gradient fitting requires a two-key suffix readout")?;
+        let route = v.layout().0.role_route()?;
+        let cue = route.selector.position;
+        let [i, j] = layout.witnesses();
+        if !self.scope.accepts(route, v.post_cue_tail_repeated(cue))
+            || !layout.keys_precede_tail(cue, v.token_count())
+            || v.declared_keys(layout.key_offsets).is_none()
+            || !v.post_cue_window(cue).is_some_and(|ids| ids[i] == ids[j])
+        {
+            return Err(
+                "address-gradient fitting needs active, observed keys and matching witness slots"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn axes(
         self,
         view: &NativeCausalLmBoundRoleReadout,
@@ -125,7 +217,7 @@ impl StoredSuffixReadout {
             return Ok(None);
         };
         if let Some(origin) = self.occurrence_origin {
-            for (i, j, q) in contrasts(view, origin.reverse_on_descending_binding, ids, &axes)? {
+            for (i, j, q) in origin.corrections(view, ids, &axes)? {
                 for (k, x) in q.into_iter().enumerate() {
                     axes[i][k] += x;
                     axes[j][k] -= x;
@@ -180,7 +272,7 @@ impl StoredSuffixReadout {
                 }
             }
             if (0..4).any(|i| (i + 1..4).any(|j| ids[i] == ids[j] && dw[i] != dw[j])) {
-                for (i, j, q) in contrasts(view, o.reverse_on_descending_binding, ids, &axes)? {
+                for (i, j, q) in o.corrections(view, ids, &axes)? {
                     let w = dw[i] - dw[j];
                     for (x, k) in row.iter_mut().zip(q) {
                         *x += w * k;

@@ -158,6 +158,7 @@ declare module "spiraltorch-wasm" {
         bindSuffix(suffix: Uint32Array, routeJson: string): NativeCausalLmBoundRoleReadout;
         probeSuffixPositions(suffix: Uint32Array, positionIds: Uint32Array, routeJson: string): NativeCausalLmPositionedRoleProbe;
         prepareSuffixPositionPair(suffix: Uint32Array, left: Uint32Array, right: Uint32Array, targetId: number, routeJson: string): NativeCausalLmSuffixPositionPair;
+        prepareSuffixKeySwapPair(suffix: Uint32Array, planJson: string): NativeCausalLmSuffixKeySwapPair;
         free(): void;
     }
     export class NativeCausalLmPositionedRoleProbe {
@@ -188,6 +189,28 @@ declare module "spiraltorch-wasm" {
         observeCredit(artifact: NativeCausalLmBoundRoleArtifact): CausalLmSuffixPositionCredit;
         /** Two consecutive vocabulary rows, left then right. */
         roleLogits(artifact: NativeCausalLmBoundRoleArtifact): Float32Array;
+        free(): void;
+    }
+    export class NativeCausalLmSuffixCeTrack {
+        private constructor();
+        readonly attempts: number;
+        readonly committedSteps: number;
+        readonly finished: boolean;
+        readonly checkpointId: string;
+        studentArtifact(): NativeCausalLmBoundRoleArtifact;
+        referenceArtifact(): NativeCausalLmBoundRoleArtifact;
+        advanceJson(): string;
+        replayToCheckpoint(attempts: number, expectedId: string): void;
+        free(): void;
+    }
+    export class NativeCausalLmSuffixKeySwapPair {
+        private constructor();
+        readonly preparationIds: string[];
+        free(): void;
+    }
+    export class NativeCausalLmSuffixKeySwapPairs {
+        constructor();
+        add(pair: NativeCausalLmSuffixKeySwapPair): void;
         free(): void;
     }
     export class NativeCausalLmSuffixPositionPairs {
@@ -271,6 +294,8 @@ declare module "spiraltorch-wasm" {
         withSourcePlaneScope(scope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail'): NativeCausalLmBoundRoleArtifact;
         withSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
         withSuffixOccurrenceOrderControl(): NativeCausalLmBoundRoleArtifact;
+        withSuffixKeyValueReadout(keyOffsets: Uint32Array, valueSlots: Uint32Array, assignment?: "aligned" | "bound_order_control"): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixKeyValueReadout(): NativeCausalLmBoundRoleArtifact;
         withoutSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
         withSuffixModulation(signal: "cue" | "bound_order"): NativeCausalLmBoundRoleArtifact;
         withoutSuffixModulation(): NativeCausalLmBoundRoleArtifact;
@@ -280,6 +305,11 @@ declare module "spiraltorch-wasm" {
         suffixReadoutWeights(): Float32Array | undefined;
         proposeSuffixReadoutStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, competitionJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSuffixPositionPairStep(cases: NativeCausalLmSuffixPositionPairs, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixAddressStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, fit: "joint" | "address_only" | "complement_only" | "equal_energy"): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixKeySwapStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixMassGuardStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSuffixMassSearchStep(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, search: "fixed" | "bracket" | "grid", rightOrder?: Uint32Array | null): NativeCausalLmBoundRoleReleaseUpdate;
+        beginSuffixCeTrack(pairs: NativeCausalLmSuffixKeySwapPairs, maxDistance: number, strength: number, gate: "observe" | "mass" | "mass_and_ce", maxSteps: number, rightOrder?: Uint32Array | null): NativeCausalLmSuffixCeTrack;
         fitSourcePlaneRadius(cases: NativeCausalLmSourceRadiusCases, maxScale: number, l2: number): NativeCausalLmBoundRoleReleaseUpdate;
         static fitSourceRadiusCohort(cohort: NativeCausalLmSourceRadiusCohort, maxScale: number, l2: number): NativeCausalLmSourceRadiusCohortUpdate;
         withSourcePlanePolicy(policy: 'joint' | 'common' | 'routed' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;

@@ -29,11 +29,28 @@ pub(super) fn pullback(
     c: &NativeCausalLmPreparedBoundRoleContinuation,
     slot: StoredSuffixReadout,
     competition: Option<&mut CompetitionTotals>,
+    bias: Option<&mut pair_bias::BiasRows<'_>>,
+    mass: Option<&mut mass_guard::MassRows<'_>>,
 ) -> CausalLmResult<CausalLmSuffixViewCredit> {
     let (v, _, t) = c.point(1)?;
     let z = c.decision_logit_tensor(artifact, 1, None)?;
     let raw = raw_score(z.data(), t.token_id);
     let axes = slot.axes(v)?;
+    if let Some(lane) = bias {
+        lane.observe(
+            v,
+            slot,
+            axes.as_ref().ok_or("inactive key swap credit")?,
+            z.data(),
+        )?;
+    }
+    if let Some(lane) = mass {
+        lane.observe(
+            &z,
+            t.token_id,
+            Some((v, slot, axes.as_ref().ok_or("inactive mass guard credit")?)),
+        )?;
+    }
     let mut seed = axes
         .as_ref()
         .map(|_| raw.logp_seed(z.data(), t.token_id))
@@ -94,8 +111,8 @@ impl NativeCausalLmSuffixPositionPair {
             modulation_signal: slot.modulation.map(|m| m.signal),
             preparation_ids: [a.preparation_id().to_owned(), b.preparation_id().to_owned()],
             views: [
-                pullback(artifact, a, slot, None)?,
-                pullback(artifact, b, slot, None)?,
+                pullback(artifact, a, slot, None, None, None)?,
+                pullback(artifact, b, slot, None, None, None)?,
             ],
         })
     }

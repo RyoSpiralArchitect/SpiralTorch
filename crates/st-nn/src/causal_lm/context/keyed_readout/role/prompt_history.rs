@@ -1,6 +1,44 @@
 //! Seal the actual token sequence without retaining an extra prompt or changing a fork.
 use sha2::{Digest, Sha256};
 
+/// Bounded token-ID metadata, not extra KV rows. The cue itself is already
+/// sealed in the route. Appending to a fork never overwrites its early keys.
+#[derive(Clone, Copy, Default)]
+pub(super) struct DeclaredKeyHeader {
+    ids: [usize; Self::CAPACITY],
+    len: usize,
+}
+impl DeclaredKeyHeader {
+    pub(super) const CAPACITY: usize = 8;
+    pub(super) fn appended(mut self, suffix: &[usize]) -> Self {
+        let n = suffix.len().min(Self::CAPACITY - self.len);
+        self.ids[self.len..self.len + n].copy_from_slice(&suffix[..n]);
+        self.len += n;
+        self
+    }
+    pub(super) fn get(self, offsets: [usize; 2]) -> Option<[usize; 2]> {
+        let at = |k: usize| self.ids[..self.len].get(k.checked_sub(1)?).copied();
+        Some([at(offsets[0])?, at(offsets[1])?])
+    }
+}
+
+#[cfg(test)]
+mod declared_key_tests {
+    use super::*;
+    #[test]
+    fn a_fork_only_captures_keys_once_and_never_reads_unseen_offsets() {
+        let seed = DeclaredKeyHeader::default().appended(&[10, 11]);
+        assert_eq!(seed.get([1, 3]), None);
+        let a = seed.appended(&[12, 13, 14, 15, 16, 17, 18]).appended(&[55]);
+        let b = seed.appended(&[33]);
+        assert_eq!(a.get([1, 8]), Some([10, 17]));
+        assert_eq!(b.get([2, 3]), Some([11, 33]));
+        assert_eq!(a.get([0, 1]), None);
+        assert_eq!(a.get([1, 9]), None);
+        assert_eq!(seed.get([1, 3]), None);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct BoundRolePromptHistory {
     ids: Sha256,

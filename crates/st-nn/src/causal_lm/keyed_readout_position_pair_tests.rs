@@ -1,4 +1,6 @@
 use super::*;
+#[path = "keyed_readout_address_tests.rs"]
+mod address;
 #[path = "keyed_readout_position_credit_tests.rs"]
 mod credit;
 #[path = "keyed_readout_occurrence_tests.rs"]
