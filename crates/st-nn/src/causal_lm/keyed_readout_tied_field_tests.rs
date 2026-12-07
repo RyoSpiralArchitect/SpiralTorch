@@ -5,6 +5,10 @@ use crate::causal_lm::{
 
 const SCHEMA: &[u8] = br#"{"tag_index":0,"classes":[[7],[8,10]]}"#;
 const TIE: [usize; 12] = [8, 2, 3, 5, 2, 4, 8, 9, 6, 8, 9, 6];
+#[path = "keyed_readout_instruction_candidate_tests.rs"]
+mod acquisition;
+#[path = "keyed_readout_instruction_checkpoint_tests.rs"]
+mod checkpoint;
 #[path = "keyed_readout_shared_teacher_tests.rs"]
 mod shared_teacher;
 

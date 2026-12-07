@@ -273,6 +273,10 @@ impl NativeCausalLmSpanCommandGate {
         self.recipe.calibration.is_some() || self.recipe.axis.is_some()
     }
 
+    pub(crate) fn threshold_ticks(&self) -> Option<i16> {
+        self.recipe.calibration.as_ref().map(|c| c.ticks)
+    }
+
     pub(crate) fn check_scope(
         &self,
         head: &str,
@@ -559,7 +563,7 @@ impl NativeCausalLmSpanCommandGate {
                     _ => return Err("incomplete command direction".into()),
                 };
                 d.score = Some(s);
-                d.threshold_ticks = self.recipe.calibration.as_ref().map(|c| c.ticks);
+                d.threshold_ticks = self.threshold_ticks();
                 d.allow_role = s > f64::from(d.threshold_ticks.unwrap_or(0)) / TICK_SCALE;
             }
         }

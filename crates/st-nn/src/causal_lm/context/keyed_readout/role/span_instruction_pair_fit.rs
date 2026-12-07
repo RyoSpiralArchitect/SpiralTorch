@@ -130,9 +130,7 @@ impl Fit {
             return Err("instruction pair changed its declared grade condition".into());
         }
         let alignments = [x.alignment, y.alignment];
-        self.cases.insert(digest, [x, y]);
-        self.tie_pairs += usize::from(self.field_tie.is_some() && e);
-        self.decisions += first.len() + second.len();
+        self.record_pair(digest, [x, y], [first.len(), second.len()], e, None)?;
         Ok(CausalLmInstructionPairAnswer {
             first: first_answer,
             second: second_answer,

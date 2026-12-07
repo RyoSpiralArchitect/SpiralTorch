@@ -28,8 +28,11 @@ mod instruction;
 #[path = "span_instruction_margin.rs"]
 mod margin;
 pub use instruction::{
-    CausalLmInstructionPairAnswer, CausalLmInstructionTiltReport, InstructionObjective,
-    InstructionShiftDecision, NativeCausalLmInstructionPairFit,
+    CausalLmInstructionCandidate, CausalLmInstructionCandidateRanking, CausalLmInstructionFold,
+    CausalLmInstructionHeldCost, CausalLmInstructionPairAnswer, CausalLmInstructionPairHoldout,
+    CausalLmInstructionRadiusBand, CausalLmInstructionRadiusFitReport,
+    CausalLmInstructionTiltReport, InstructionObjective, InstructionShiftDecision,
+    NativeCausalLmInstructionCandidateScan, NativeCausalLmInstructionPairFit,
 };
 pub(crate) use instruction::{
     InstructionAdjustment, InstructionAxis, Observation as InstructionObservation,

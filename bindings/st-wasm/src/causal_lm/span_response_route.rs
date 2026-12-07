@@ -1,14 +1,91 @@
 use super::*;
 use st_nn::causal_lm::span_response_route::{
-    NativeCausalLmSpanResponseRoute as Route, NativeCausalLmSpanResponseRouteFit as Fit,
+    NativeCausalLmInstructionCandidateScan as Scan, NativeCausalLmSpanResponseRoute as Route,
+    NativeCausalLmSpanResponseRouteFit as Fit,
 };
+
+#[wasm_bindgen]
+pub struct NativeCausalLmInstructionCandidateScan(Scan);
+#[wasm_bindgen]
+impl NativeCausalLmInstructionCandidateScan {
+    pub fn consider(
+        &mut self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        tail: &Uint32Array,
+    ) -> Result<usize, JsValue> {
+        let n = id_count(tail, WINDOW_IDS)?;
+        self.0.input_count(&pre.0, n).map_err(js_error)?;
+        self.0
+            .consider(&pre.0, &snapshot_ids(id_snapshot(tail, n)?))
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=rankingJson)]
+    pub fn ranking_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.ranking()).map_err(js_error)
+    }
+}
 
 #[wasm_bindgen]
 pub struct NativeCausalLmInstructionPairFit(
     pub(super) st_nn::causal_lm::span_response_route::NativeCausalLmInstructionPairFit,
 );
 #[wasm_bindgen]
+pub struct CausalLmInstructionFitCheckpoint {
+    payload: String,
+    id: String,
+}
+
+#[wasm_bindgen]
+impl CausalLmInstructionFitCheckpoint {
+    #[wasm_bindgen(getter)]
+    pub fn payload(&self) -> String {
+        self.payload.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn id(&self) -> String {
+        self.id.clone()
+    }
+}
+
+#[wasm_bindgen]
 impl NativeCausalLmInstructionPairFit {
+    #[wasm_bindgen(js_name=candidateScan)]
+    pub fn candidate_scan(
+        &self,
+        objective: &JsString,
+    ) -> Result<NativeCausalLmInstructionCandidateScan, JsValue> {
+        let text = bounded_json_string_from_js(objective, 8, "instruction fit objective")?;
+        let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(&text)
+            .map_err(js_error)?;
+        self.0
+            .candidate_scan(kind)
+            .map(NativeCausalLmInstructionCandidateScan)
+            .map_err(js_error)
+    }
+
+    pub fn checkpoint(&self) -> Result<CausalLmInstructionFitCheckpoint, JsValue> {
+        let (payload, id) = self.0.checkpoint_with_id().map_err(js_error)?;
+        Ok(CausalLmInstructionFitCheckpoint { payload, id })
+    }
+
+    #[wasm_bindgen(js_name=restoreCheckpoint)]
+    pub fn restore_checkpoint(
+        &mut self,
+        payload: &JsString,
+        expected_id: &JsString,
+    ) -> Result<(), JsValue> {
+        use st_nn::causal_lm::span_response_route::NativeCausalLmInstructionPairFit as PairFit;
+        let raw = bounded_json_string_from_js(
+            payload,
+            PairFit::MAX_CHECKPOINT_BYTES as u64,
+            "instruction pair checkpoint",
+        )?;
+        let pin = bounded_json_string_from_js(expected_id, 71, "instruction pair checkpoint ID")?;
+        self.0
+            .restore_checkpoint(raw.as_bytes(), &pin)
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name=choicePairCacheValues)]
     pub fn choice_pair_cache_values(
         &self,
@@ -101,6 +178,33 @@ impl NativeCausalLmInstructionPairFit {
             objective,
             Some(js_u32(radius_ticks, "instruction margin radius")? as usize),
         )
+    }
+    #[wasm_bindgen(js_name=pairHoldoutJson)]
+    pub fn pair_holdout_json(
+        &self,
+        objective: &JsString,
+        radius_ticks: &JsValue,
+    ) -> Result<String, JsValue> {
+        let text = bounded_json_string_from_js(objective, 8, "instruction fit objective")?;
+        let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(&text)
+            .map_err(js_error)?;
+        let radius = js_u32(radius_ticks, "instruction margin radius")? as usize;
+        serde_json::to_string(&self.0.pair_holdout(kind, radius).map_err(js_error)?)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeCrossFitStep)]
+    pub fn propose_cross_fit_step(
+        &self,
+        objective: &JsString,
+    ) -> Result<NativeCausalLmSpanResponseRouteUpdate, JsValue> {
+        let text = bounded_json_string_from_js(objective, 8, "instruction fit objective")?;
+        let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(&text)
+            .map_err(js_error)?;
+        let result = self.0.propose_cross_fit_step(kind).map_err(js_error)?;
+        Ok(NativeCausalLmSpanResponseRouteUpdate {
+            report: serde_json::to_string(&result.report).map_err(js_error)?,
+            route: Some(result.route),
+        })
     }
 }
 impl NativeCausalLmInstructionPairFit {

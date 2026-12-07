@@ -9,6 +9,8 @@ use crate::causal_lm::span_response_route::CausalLmSpanResponseRouteAnswer as Ro
 mod choice_teacher;
 #[path = "span_command_direction_fit.rs"]
 mod direction;
+#[path = "span_instruction_candidate_inspect.rs"]
+mod instruction_candidate_inspect;
 #[path = "span_instruction_choice_fit.rs"]
 mod instruction_choice_fit;
 #[path = "span_instruction_pair_fit.rs"]

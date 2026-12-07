@@ -1,7 +1,34 @@
 use super::*;
 use st_nn::causal_lm::span_response_route::{
-    NativeCausalLmSpanResponseRoute as Route, NativeCausalLmSpanResponseRouteFit as Fit,
+    NativeCausalLmInstructionCandidateScan as Scan, NativeCausalLmSpanResponseRoute as Route,
+    NativeCausalLmSpanResponseRouteFit as Fit,
 };
+
+#[pyclass(
+    name = "NativeCausalLmInstructionCandidateScan",
+    module = "spiraltorch"
+)]
+pub(crate) struct PyInstructionCandidateScan(Scan);
+#[pymethods]
+impl PyInstructionCandidateScan {
+    fn consider(
+        &mut self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        tail: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let n = tail.len()?;
+        self.0.input_count(&prefix.0, n).map_err(error)?;
+        let ids = tokens(tail, n)?;
+        py.detach(|| self.0.consider(&prefix.0, &ids))
+            .map_err(error)
+    }
+
+    fn ranking(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let r = py.detach(|| self.0.ranking());
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+}
 
 #[pyclass(name = "NativeCausalLmInstructionPairFit", module = "spiraltorch")]
 pub(crate) struct PyInstructionPairFit(
@@ -9,6 +36,38 @@ pub(crate) struct PyInstructionPairFit(
 );
 #[pymethods]
 impl PyInstructionPairFit {
+    fn candidate_scan(
+        &self,
+        py: Python<'_>,
+        objective: &str,
+    ) -> PyResult<PyInstructionCandidateScan> {
+        let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(objective)
+            .map_err(error)?;
+        py.detach(|| self.0.candidate_scan(kind))
+            .map(PyInstructionCandidateScan)
+            .map_err(error)
+    }
+
+    fn checkpoint(&self, py: Python<'_>) -> PyResult<(String, String)> {
+        py.detach(|| self.0.checkpoint_with_id()).map_err(error)
+    }
+
+    #[pyo3(signature=(payload, *, expected_id))]
+    fn restore_checkpoint(
+        &mut self,
+        py: Python<'_>,
+        payload: &Bound<'_, PyString>,
+        expected_id: &Bound<'_, PyString>,
+    ) -> PyResult<()> {
+        use st_nn::causal_lm::span_response_route::NativeCausalLmInstructionPairFit as PairFit;
+        let raw = session_input::text_bytes(payload, PairFit::MAX_CHECKPOINT_BYTES)?;
+        let pin = session_input::text_bytes(expected_id, 71)?;
+        let bytes = raw.as_bytes();
+        let id = std::str::from_utf8(pin.as_bytes()).map_err(error)?;
+        py.detach(|| self.0.restore_checkpoint(bytes, id))
+            .map_err(error)
+    }
+
     fn choice_pair_cache_values(
         &self,
         prefix: &PyBoundRolePrefix,
@@ -96,6 +155,37 @@ impl PyInstructionPairFit {
         objective: &str,
     ) -> PyResult<(Py<PyAny>, PySpanResponseRoute)> {
         self.select_step(py, objective, None)
+    }
+    fn propose_cross_fit_step(
+        &self,
+        py: Python<'_>,
+        objective: &str,
+    ) -> PyResult<(Py<PyAny>, PySpanResponseRoute)> {
+        let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(objective)
+            .map_err(error)?;
+        let result = py
+            .detach(|| self.0.propose_cross_fit_step(kind))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(result.report).map_err(error)?)?,
+            PySpanResponseRoute(result.route),
+        ))
+    }
+
+    #[pyo3(signature=(objective, *, radius_ticks))]
+    fn pair_holdout(
+        &self,
+        py: Python<'_>,
+        objective: &str,
+        radius_ticks: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(objective)
+            .map_err(error)?;
+        let radius = dimension(radius_ticks)?;
+        let r = py
+            .detach(|| self.0.pair_holdout(kind, radius))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
     }
     #[pyo3(signature=(objective, *, radius_ticks))]
     fn propose_stable_step(

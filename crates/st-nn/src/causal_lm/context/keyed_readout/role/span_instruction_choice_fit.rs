@@ -177,10 +177,13 @@ impl Fit {
             return Err("instruction pair changed its declared grade condition".into());
         }
         let alignments = [x.alignment, y.alignment];
-        self.cases.insert(digest, [x, y]);
-        self.tie_pairs += usize::from(self.field_tie.is_some() && e);
-        self.decisions += 2 * (a.len() + b.len());
-        *self.concordant_choices.get_or_insert(0) += usize::from(correct[0] == correct[1]);
+        self.record_pair(
+            digest,
+            [x, y],
+            [a.len(), b.len()],
+            e,
+            Some(correct[0] == correct[1]),
+        )?;
         Ok(Pair {
             first,
             second,

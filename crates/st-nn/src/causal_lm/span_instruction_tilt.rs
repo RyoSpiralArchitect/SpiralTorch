@@ -8,6 +8,26 @@ use crate::causal_lm::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "span_instruction_acquisition.rs"]
+mod acquisition;
+pub use acquisition::{
+    CausalLmInstructionCandidate, CausalLmInstructionCandidateRanking,
+    NativeCausalLmInstructionCandidateScan,
+};
+
+#[path = "span_instruction_fit_checkpoint.rs"]
+mod checkpoint;
+
+#[path = "span_instruction_radius_fit.rs"]
+mod radius_fit;
+pub use radius_fit::{CausalLmInstructionRadiusBand, CausalLmInstructionRadiusFitReport};
+
+#[path = "span_instruction_holdout.rs"]
+mod holdout;
+pub use holdout::{
+    CausalLmInstructionFold, CausalLmInstructionHeldCost, CausalLmInstructionPairHoldout,
+};
+
 const MAX_TICKS: i16 = 16 * 1024;
 pub(crate) struct InstructionAxis {
     pub(crate) ends: [usize; 2],
@@ -163,6 +183,13 @@ pub enum InstructionObjective {
     Ordinary,
     Response,
 }
+fn loss_kind(choice: bool) -> &'static str {
+    if choice {
+        "conditional_over_two_complete_sequences"
+    } else {
+        "per_answer_mean_full_vocab_nll"
+    }
+}
 impl InstructionObjective {
     pub fn parse(s: &str) -> CausalLmResult<Self> {
         match s {
@@ -215,7 +242,22 @@ impl Observation {
     fn open(&self, t: i16) -> bool {
         moved(self.score, self.alignment, t) > self.cut
     }
+
+    fn closed_cost(&self, objective: InstructionObjective) -> f64 {
+        match objective {
+            InstructionObjective::Ordinary => self.ordinary,
+            InstructionObjective::Response => self.response,
+        }
+    }
 }
+pub(crate) struct CollectedPair {
+    index: usize,
+    rows: [Observation; 2],
+    lengths: [u8; 2],
+    eligible: bool,
+    concordant: Option<bool>,
+}
+
 pub struct NativeCausalLmInstructionPairFit {
     pub(crate) field_tie: Option<FieldTieScope>,
     pub(crate) tie_pairs: usize,
@@ -224,7 +266,7 @@ pub struct NativeCausalLmInstructionPairFit {
     pub(crate) response: Response,
     pub(crate) policy: Policy,
     pub(crate) axis: Arc<InstructionAxis>,
-    pub(crate) cases: BTreeMap<[u8; 32], [Observation; 2]>,
+    pub(crate) cases: BTreeMap<[u8; 32], CollectedPair>,
     pub(crate) decisions: usize,
     pub(crate) concordant_choices: Option<usize>,
     limit: i16,
@@ -282,17 +324,95 @@ fn candidates<'a>(rows: impl Iterator<Item = &'a Observation>, limit: i16) -> Ve
     out.sort_by_key(|&t| (t.unsigned_abs(), t));
     out
 }
-impl NativeCausalLmInstructionPairFit {
-    fn risks(&self, t: i16) -> [f64; 2] {
+struct Optimum {
+    trial: Vec<i16>,
+    winner: i16,
+    base: [f64; 2],
+    best: [f64; 2],
+}
+
+fn optimum<'a>(
+    rows: impl Iterator<Item = &'a Observation> + Clone,
+    pairs: usize,
+    limit: i16,
+    objective: InstructionObjective,
+) -> Optimum {
+    let risks = |t| {
         let (mut a, mut b) = (Sum::default(), Sum::default());
-        for x in self.cases.values().flatten() {
+        for x in rows.clone() {
             let on = x.open(t);
             a.add(if on { x.source } else { x.ordinary });
             b.add(if on { x.source } else { x.response })
         }
-        let n = (2 * self.cases.len()) as u64;
+        let n = (2 * pairs) as u64;
         [a.mean(n), b.mean(n)]
+    };
+    let trial = candidates(rows.clone(), limit);
+    let base = risks(0);
+    let which = match objective {
+        InstructionObjective::Ordinary => 0,
+        InstructionObjective::Response => 1,
+    };
+    let (mut winner, mut best) = (0, base);
+    for &t in trial.iter().skip(1) {
+        let r = risks(t);
+        if r[which] < best[which] {
+            winner = t;
+            best = r;
+        }
     }
+    Optimum {
+        trial,
+        winner,
+        base,
+        best,
+    }
+}
+
+impl NativeCausalLmInstructionPairFit {
+    pub(crate) fn record_pair(
+        &mut self,
+        digest: [u8; 32],
+        rows: [Observation; 2],
+        lengths: [usize; 2],
+        eligible: bool,
+        concordant: Option<bool>,
+    ) -> CausalLmResult<()> {
+        if (!self.cases.is_empty() && self.concordant_choices.is_some() != concordant.is_some())
+            || (self.field_tie.is_none() && !eligible)
+        {
+            return Err("incompatible instruction pair supervision or eligibility".into());
+        }
+        let index = self.cases.len();
+        let repeats = if concordant.is_some() { 2 } else { 1 };
+        let mut decisions = self.decisions;
+        for (i, k) in lengths.into_iter().cycle().take(2 * repeats).enumerate() {
+            self.head.admit_command_work(
+                k,
+                index * 2 * repeats + i,
+                decisions,
+                crate::causal_lm::NativeCausalLmSpanCommandFit::DEFAULT_VOCAB_SCORES,
+            )?;
+            decisions += k;
+        }
+        let std::collections::btree_map::Entry::Vacant(slot) = self.cases.entry(digest) else {
+            return Err("duplicate physical instruction pair".into());
+        };
+        slot.insert(CollectedPair {
+            index,
+            rows,
+            lengths: lengths.map(|k| k as u8),
+            eligible,
+            concordant,
+        });
+        self.decisions = decisions;
+        self.tie_pairs += usize::from(self.field_tie.is_some() && eligible);
+        if let Some(same) = concordant {
+            *self.concordant_choices.get_or_insert(0) += usize::from(same);
+        }
+        Ok(())
+    }
+
     pub fn propose_step(
         &self,
         objective: InstructionObjective,
@@ -322,20 +442,17 @@ impl NativeCausalLmInstructionPairFit {
         if self.cases.is_empty() {
             return Err("instruction fit has no complete pairs".into());
         }
-        let trial = candidates(self.cases.values().flatten(), self.limit);
-        let base = self.risks(0);
-        let which = match objective {
-            InstructionObjective::Ordinary => 0,
-            InstructionObjective::Response => 1,
-        };
-        let (mut winner, mut best) = (0, base);
-        for &t in trial.iter().skip(1) {
-            let r = self.risks(t);
-            if r[which] < best[which] {
-                winner = t;
-                best = r
-            }
-        }
+        let Optimum {
+            trial,
+            mut winner,
+            base,
+            best,
+        } = optimum(
+            self.cases.values().flat_map(|p| &p.rows),
+            self.cases.len(),
+            self.limit,
+            objective,
+        );
         let training_margin = radius.map(|radius| {
             let (stable, certificate) = super::margin::select(&trial, winner, self.limit, radius);
             winner = stable;

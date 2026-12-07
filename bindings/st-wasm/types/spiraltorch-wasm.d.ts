@@ -449,7 +449,25 @@ declare module "spiraltorch-wasm" {
         takeResponse(): NativeCausalLmSpanDelegateResponse | undefined;
         free(): void;
     }
+    export class CausalLmInstructionFitCheckpoint {
+        private constructor();
+        readonly payload: string;
+        readonly id: string;
+        free(): void;
+    }
+    export class NativeCausalLmInstructionCandidateScan {
+        private constructor();
+        consider(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array): number;
+        rankingJson(): string;
+        free(): void;
+    }
     export class NativeCausalLmInstructionPairFit {
+        candidateScan(objective: "ordinary" | "response"): NativeCausalLmInstructionCandidateScan;
+        proposeCrossFitStep(objective: "ordinary" | "response"): NativeCausalLmSpanResponseRouteUpdate;
+        checkpoint(): CausalLmInstructionFitCheckpoint;
+        restoreCheckpoint(payload: string, expectedId: string): void;
+        /** Cross-fit on existing complete training pairs. Returns no deployable route. */
+        pairHoldoutJson(objective: "ordinary" | "response", radiusTicks: number): string;
         choicePairCacheValues(pre: NativeCausalLmBoundRolePrefix, tailTokens: number, firstTokens: number, secondTokens: number): number;
         addSharedChoicePairJson(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array, answerA: Uint32Array, answerB: Uint32Array, firstChoice: 0 | 1, secondChoice: 0 | 1, maxPairCacheValues: number): string;
         proposeStableStep(objective: "ordinary" | "response", radiusTicks: number): NativeCausalLmSpanResponseRouteUpdate;

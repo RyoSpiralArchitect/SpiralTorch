@@ -28,6 +28,15 @@ pub(super) fn select(
             hi = hi.min(start - 1);
         }
     }
+    within(nearest, [lo as i16, hi as i16], request)
+}
+
+pub(super) fn within(
+    nearest: i16,
+    interval: [i16; 2],
+    request: u16,
+) -> (i16, CausalLmInstructionMargin) {
+    let [lo, hi] = interval.map(i32::from);
     let radius = i32::from(request).min((hi - lo) / 2);
     // Without a strict cost improvement, stability is diagnostic only: keep the parent.
     let chosen = if nearest == 0 {
@@ -39,7 +48,7 @@ pub(super) fn select(
         chosen as i16,
         CausalLmInstructionMargin {
             nearest_ticks: nearest,
-            decision_interval: [lo as i16, hi as i16],
+            decision_interval: interval,
             requested_radius_ticks: request,
             certified_radius_ticks: (chosen - lo).min(hi - chosen) as u16,
         },
