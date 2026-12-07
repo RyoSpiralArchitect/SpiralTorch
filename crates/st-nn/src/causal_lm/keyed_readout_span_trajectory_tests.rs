@@ -571,6 +571,99 @@ fn fixed_and_inventory_queries_never_complete_a_key_across_a_second_boundary() {
 }
 
 #[test]
+fn transferred_rank_gate_accepts_local_support_without_weakening_its_source_pins() {
+    use crate::causal_lm::{CausalLmSpanKeyFitPlan, CausalLmSpanKeyResidualPlan};
+    use sha2::{Digest, Sha256};
+
+    let m = model();
+    let (_, head) = registered_head(&m);
+    let mut fit = CausalLmSpanKeyFitPlan::new("both", 32, 2., 0.125).unwrap();
+    let mut labels = Vec::new();
+    for [a, b, c] in [[2, 5, 7], [5, 7, 2], [7, 2, 5]] {
+        fit.add_case(
+            vec![0, 8, 1, a, 10, 1, b, 10, 8, c, 3],
+            vec![9, a, 4, b, 4, c],
+            Some(a),
+        )
+        .unwrap();
+        labels.push(vec![a]);
+    }
+    for eligible in [vec![2, 5], vec![]] {
+        fit.add_case(vec![0, 1, 2, 1, 5, 8, 7, 3], vec![4, 2, 4, 5, 4, 7], None)
+            .unwrap();
+        labels.push(eligible);
+    }
+    let prior = head
+        .fit_span_key_selector(&m, SITE, INVENTORY_POLICY, &fit)
+        .unwrap();
+    let gate = prior
+        .fit_rank_admission(&head, &m, SITE, &fit, "offset")
+        .unwrap();
+    let mut origin_fit = serde_json::to_value(&fit).unwrap();
+    let first = origin_fit["cases"][0].clone();
+    origin_fit["epochs"] = 16.into();
+    let origin_fit =
+        CausalLmSpanKeyFitPlan::from_json(&serde_json::to_vec(&origin_fit).unwrap()).unwrap();
+    let origin = head
+        .fit_span_key_selector(&m, SITE, INVENTORY_POLICY, &origin_fit)
+        .unwrap();
+    assert_ne!(origin.selector_id(), prior.selector_id());
+    let plan = CausalLmSpanKeyResidualPlan::new(fit, "none", vec![])
+        .unwrap()
+        .with_modifier_basis("polarized_governed")
+        .unwrap()
+        .with_eligibility(labels, vec![])
+        .unwrap();
+    let scope = origin
+        .fit_scope_residual(&head, &m, SITE, &plan)
+        .unwrap()
+        .with_scope_admission("gap_only")
+        .unwrap();
+    assert_eq!(scope.frozen_selector_id(), Some(origin.selector_id()));
+    let transferred = prior
+        .with_frozen_scope(&scope)
+        .unwrap()
+        .with_rank_admission(&gate)
+        .unwrap();
+    let support = serde_json::json!({"gap":1., "max_shift":0.5,
+        "examples":[{"field":"prefix","governor":1,"rival":5,"case":first}]});
+    let fitted = transferred
+        .fit_governor_support(&head, &m, SITE, &serde_json::to_vec(&support).unwrap())
+        .unwrap();
+    let raw = fitted.to_json().unwrap();
+    let restored =
+        NativeCausalLmSpanKeySelector::from_json(raw.as_bytes(), fitted.selector_id()).unwrap();
+    assert_eq!(
+        restored.source_scope_selector_id(),
+        Some(scope.selector_id())
+    );
+    assert_eq!(restored.frozen_selector_id(), Some(prior.selector_id()));
+    assert_eq!(restored.to_json().unwrap(), raw);
+
+    for (name, pin, error) in [
+        (
+            "source_scope_selector_id",
+            scope.selector_id(),
+            "transferred scope source pin mismatch",
+        ),
+        (
+            "base_id",
+            transferred.selector_id(),
+            "local governor support base selector mismatch",
+        ),
+    ] {
+        let needle = format!(r#""{name}":"{pin}""#);
+        let altered = raw.replace(&needle, &format!(r#""{name}":"{}""#, prior.selector_id()));
+        assert_ne!(altered, raw);
+        let rehashed = format!("sha256:{:x}", Sha256::digest(altered.as_bytes()));
+        let failure = NativeCausalLmSpanKeySelector::from_json(altered.as_bytes(), &rehashed)
+            .err()
+            .unwrap();
+        assert_eq!(failure.to_string(), error);
+    }
+}
+
+#[test]
 fn rank_admission_distinguishes_an_absent_predecessor_from_an_observed_zero_embedding() {
     use crate::causal_lm::{CausalLmSpanKeyFitPlan, NativeCausalLmContext};
     let mut config = config();
