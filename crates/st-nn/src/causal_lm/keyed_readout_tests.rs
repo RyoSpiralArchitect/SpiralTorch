@@ -1623,6 +1623,59 @@ fn bound_role_sampler_binds_history_and_matches_core_decoding_with_seeded_draws(
     let mut cursor = artifact
         .generator(&start, ids.to_vec(), cfg.clone())
         .unwrap();
+    let mut trace = cursor.clone();
+    let point = trace.checkpoint_with_id().unwrap();
+    for bad in [f64::NAN, f64::INFINITY, -1., 0.] {
+        let mut tick = 0;
+        assert!(trace
+            .advance_ids_profiled(2, || {
+                tick += 1;
+                Ok(if tick == 6 { bad } else { tick as f64 })
+            })
+            .is_err());
+        assert_eq!(trace.checkpoint_with_id().unwrap(), point);
+    }
+    let mut stamps = [0., 1., 3., 7., 8., 9., 11., 15.].into_iter();
+    let measured = trace
+        .advance_ids_profiled(2, || Ok(stamps.next().unwrap()))
+        .unwrap();
+    assert!(stamps.next().is_none());
+    assert_eq!(
+        (
+            measured.kv_suffix_ms,
+            measured.role_and_vocab_ms,
+            measured.selection_ms
+        ),
+        (2., 4., 8.)
+    );
+    let mut ordinary = cursor.clone();
+    assert_eq!(measured.token_ids, ordinary.advance_ids(2).unwrap());
+    assert_eq!(
+        trace.checkpoint_with_id().unwrap(),
+        ordinary.checkpoint_with_id().unwrap()
+    );
+    assert!(trace
+        .advance_ids_profiled(1, || Err("clock unavailable".into()))
+        .is_err());
+    assert_eq!(
+        trace.checkpoint_with_id().unwrap(),
+        ordinary.checkpoint_with_id().unwrap()
+    );
+    assert_eq!(
+        trace.advance_ids_profiled(3, || Ok(0.)).unwrap().token_ids,
+        ordinary.advance_ids(3).unwrap()
+    );
+    assert!(trace
+        .advance_ids_profiled(0, || panic!("invalid count read the clock"))
+        .is_err());
+    let done = trace
+        .advance_ids_profiled(1, || panic!("terminal cursor read the clock"))
+        .unwrap();
+    assert!(done.token_ids.is_empty());
+    assert_eq!(
+        (done.kv_suffix_ms, done.role_and_vocab_ms, done.selection_ms),
+        (0., 0., 0.)
+    );
     let mut history = ids.to_vec();
     let mut view = start.clone();
     let mut rng = ChaCha20Rng::seed_from_u64(cfg.seed);

@@ -337,6 +337,16 @@ class BoundRoleTest(unittest.TestCase):
         self.assertEqual(chunked.step(), rows[2])
         self.assertEqual(chunked.generated_ids, cur.generated_ids)
         self.assertIsNone(chunked.step())
+        timed = artifact.generator(view, ids, cfg)
+        with self.assertRaises((ValueError,TypeError)):
+            timed.advance_ids_profiled(True)
+        report = timed.advance_ids_profiled(3)
+        self.assertEqual(report["schema"], "spiraltorch.bound_role_decode_phases.v1")
+        self.assertEqual(report["token_ids"], cur.generated_ids)
+        self.assertTrue(all(math.isfinite(report[k]) and report[k]>=0
+                            for k in ("kv_suffix_ms","role_and_vocab_ms","selection_ms")))
+        self.assertEqual(timed.checkpoint_with_id(), cur.checkpoint_with_id())
+        self.assertEqual(timed.advance_ids_profiled(1)["token_ids"], [])
 
     def test_checkpointed_sampling_restores_byte_pin_and_same_policy_report(self):
         prefix = [0, 9, 7, 1, 4]

@@ -8,6 +8,104 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Instant};
 
 #[test]
+#[ignore = "requires a SHA-pinned synthetic width fixture, not a pretrained model"]
+fn split_the_explicit_panel_cursor() -> CausalLmResult<()> {
+    let dir = PathBuf::from(std::env::var("ST_PANEL_FIXTURE")?);
+    let bytes = fs::read(dir.join("spec.json"))?;
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        std::env::var("ST_PANEL_SPEC_SHA256")?
+    );
+    let s: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(s["schema"], "spiraltorch.manufactured_panel_width.v1");
+    let fr = &s["role"];
+    let path = fr["path"].as_str().unwrap();
+    let m = NativeCausalLm::from_gpt2_file_observed(
+        &serde_json::to_vec(&s["model"])?,
+        dir.join("weights.safetensors"),
+        &format!("sha256:{}", s["weight_sha256"].as_str().unwrap()),
+        Default::default(),
+        Default::default(),
+        |_| Ok(()),
+    )?
+    .with_keyed_damped_prefix_transport_json(path, s["geometry"].as_str().unwrap().as_bytes())?;
+    let p = m.with_prepared_readout_panels(m.readout_panel_bytes())?;
+    assert!(m.backward_head.get().is_none());
+    let ids: Vec<usize> = serde_json::from_value(s["case"]["prompt"].clone())?;
+    let cfg: CausalLmBoundRoleGenerationConfig =
+        serde_json::from_value(s["case"]["config"].clone())?;
+    assert_eq!(
+        (ids.len(), cfg.max_new_tokens, cfg.decoding.top_k),
+        (65, 4, Some(64))
+    );
+    let make = |model: &NativeCausalLm| -> CausalLmResult<_> {
+        let v = model.prepare_bound_role_readout(
+            path,
+            &ids,
+            serde_json::from_value(s["cap"].clone())?,
+            serde_json::from_value(fr["route"].clone())?,
+            serde_json::from_value(fr["binding"].clone())?,
+        )?;
+        let vec32 = |k: &str| serde_json::from_value::<Vec<f32>>(fr[k].clone());
+        let a = NativeCausalLmBoundRoleArtifact::from_readouts(
+            &[&v],
+            &vec32("shared")?,
+            &vec32("role")?,
+            serde_json::from_value(fr["gain"].clone())?,
+            CausalLmRoleSite::from_name(fr["site"].as_str().unwrap())?,
+        )?;
+        a.generator(&v, ids.clone(), cfg.clone())
+    };
+    let cursors = [make(&m)?, make(&p)?];
+    let mut reference = cursors[0].clone();
+    let wanted = reference.advance_ids(4)?;
+    let terminal = reference.checkpoint_with_id()?;
+    let mut rows = Vec::new();
+    for (n, &layout) in [0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0]
+        .iter()
+        .enumerate()
+    {
+        let mut g = cursors[layout].clone();
+        let mut ns = [0u128; 3];
+        for (step, want) in wanted.iter().enumerate() {
+            let t0 = Instant::now();
+            let v = g.next_readout()?;
+            let t1 = Instant::now();
+            let z = g.role_logits(&v, step, None)?;
+            let t2 = Instant::now();
+            let id = token_id_f32(z.data(), &g.tokens, &cfg.decoding, cfg.seed, step)?;
+            let t3 = Instant::now();
+            ns[0] += (t1 - t0).as_nanos();
+            ns[1] += (t2 - t1).as_nanos();
+            ns[2] += (t3 - t2).as_nanos();
+            assert_eq!(id, *want);
+            if n < 2 {
+                let mut h = Sha256::new();
+                for x in z.data() {
+                    h.update(x.to_le_bytes());
+                }
+                let pin = format!("{:x}", h.finalize());
+                if n == 0 {
+                    rows.push(pin);
+                } else {
+                    assert_eq!(pin, rows[step]);
+                }
+            }
+            g.tokens.push(id);
+            g.readout = v;
+        }
+        assert!(g.finished());
+        assert_eq!(g.checkpoint_with_id()?, terminal);
+        if n >= 2 {
+            println!("PANEL_PHASE {layout} {} {} {}", ns[0], ns[1], ns[2]);
+        }
+    }
+    println!("PANEL_ROWS {} {}", rows.join(" "), terminal.1);
+    assert!(m.backward_head.get().is_none());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the pinned manufactured rows; run with portable attention and GELU"]
 fn split_the_manufactured_top64_cursor() -> CausalLmResult<()> {
     let dir = PathBuf::from(std::env::var("ST_SYNTHETIC_SHORTLIST_FIXTURE")?);

@@ -74,6 +74,14 @@ declare module "spiraltorch-wasm" {
         readonly hostGeluTanh: "platform_tanh_f32.v1" | "portable_libm_tanh_f32.v1";
         readonly readoutAccumulator: CausalLmReadoutAccumulator;
         readonly forwardReadoutStorage: CausalLmForwardReadoutStorage;
+        /** Size of one interleaved vocabulary weight payload; not the model's total memory. */
+        readonly readoutPanelBytes: number;
+        /** Zero until this view has an explicit inference panel. */
+        readonly preparedReadoutPanelBytes: number;
+        /** Build capability, not a promise that this call used a prepared panel. */
+        readonly readoutPanelLaneKernel: "portable_rust" | "wasm_simd128_x2";
+        /** Return a new inference view; the caller owns it. Throws if the payload exceeds the cap. */
+        withPreparedReadoutPanels(maxPanelBytes: number): NativeCausalLm;
         withReadoutAccumulator(policy: CausalLmReadoutAccumulator): NativeCausalLm;
         withForwardReadoutStorage(storage: CausalLmForwardReadoutStorage): NativeCausalLm;
         withLora(layer: number, rank: number, alpha: number): NativeCausalLm;
@@ -556,6 +564,8 @@ declare module "spiraltorch-wasm" {
         stepWithLogits(): [stepJson: string, logits: Float32Array] | undefined;
         stepTokenId(): number | undefined;
         advanceIds(count: number): Uint32Array;
+        /** Advance once; return token IDs and KV, role/vocabulary and selection times in ms. */
+        advanceIdsProfiledJson(count: number): string;
         /** Share the frozen cache while keeping independent cursor state. */
         fork(): NativeCausalLmBoundRoleGenerator;
         checkpoint(): CausalLmBoundRoleGenerationCheckpoint;

@@ -7,8 +7,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyBytesMethods, PyString};
 use st_nn::causal_lm::{
-    CausalLmForwardStorage, CausalLmObjective, CausalLmReadoutAccumulator,
-    NativeCausalLm, NativeCausalLmGradients, NativeCausalLmLoraGradients, TargetClassScore,
+    CausalLmForwardStorage, CausalLmObjective, CausalLmReadoutAccumulator, NativeCausalLm,
+    NativeCausalLmGradients, NativeCausalLmLoraGradients, TargetClassScore,
 };
 use std::collections::BTreeMap;
 
@@ -2064,6 +2064,34 @@ impl PyNativeCausalLm {
     }
 
     #[getter]
+    fn readout_panel_bytes(&self) -> usize {
+        self.inner.readout_panel_bytes()
+    }
+
+    #[getter]
+    fn readout_panel_lane_kernel(&self) -> &'static str {
+        self.inner.readout_panel_lane_kernel()
+    }
+
+    #[getter]
+    fn prepared_readout_panel_bytes(&self) -> usize {
+        self.inner.prepared_readout_panel_bytes()
+    }
+
+    /// Prepare the optional f32 vocabulary layout without warming training or changing this model.
+    fn with_prepared_readout_panels(
+        &self,
+        py: Python<'_>,
+        max_panel_bytes: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        reject_bool(max_panel_bytes)?;
+        let limit = max_panel_bytes.extract::<usize>()?;
+        py.detach(|| self.inner.with_prepared_readout_panels(limit))
+            .map(|inner| Self { inner })
+            .map_err(error)
+    }
+
+    #[getter]
     fn host_attention_exp(&self) -> &'static str {
         self.inner.host_attention_exp()
     }
@@ -2197,7 +2225,15 @@ impl PyNativeCausalLm {
             max_logit_elements,
             max_training_checkpoint_elements,
         )?;
-        gpt2_import::load(py, config_json, weights, expected_archive_id, progress, max_file_bytes, limits)
+        gpt2_import::load(
+            py,
+            config_json,
+            weights,
+            expected_archive_id,
+            progress,
+            max_file_bytes,
+            limits,
+        )
     }
 
     #[getter]

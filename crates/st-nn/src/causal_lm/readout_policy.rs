@@ -3,7 +3,7 @@ use super::*;
 #[derive(Debug)]
 pub(super) enum TrainingHeadPack {
     Transpose(PackedB),
-    Panels(st_tensor::CpuReadoutPanels),
+    Panels(Arc<st_tensor::CpuReadoutPanels>),
 }
 
 /// Process-local traversal hint for the f32 vocabulary head. Never creates a cache.
@@ -56,6 +56,42 @@ impl std::str::FromStr for CausalLmForwardStorage {
 }
 
 impl NativeCausalLm {
+    /// Build capability for full f32 panels, not an indication they are allocated or selected.
+    pub fn readout_panel_lane_kernel(&self) -> &'static str {
+        st_tensor::CpuReadoutPanels::FULL_PANEL_KERNEL
+    }
+
+    /// Bytes in one interleaved f32 vocabulary weight payload (not total process memory).
+    pub fn readout_panel_bytes(&self) -> usize {
+        std::mem::size_of_val(self.head.as_slice())
+    }
+
+    /// Explicit inference storage attached to this view, excluding a training-only cache.
+    pub fn prepared_readout_panel_bytes(&self) -> usize {
+        self.forward_panels
+            .as_ref()
+            .map_or(0, |_| self.readout_panel_bytes())
+    }
+
+    /// Prepare a process-local view for one to three f32 readout rows. Neither
+    /// the original view, the first-backward policy nor checkpoint identity changes.
+    /// The budget bounds the payload even when reusing it. OriginalPacked bypasses it.
+    pub fn with_prepared_readout_panels(&self, max_panel_bytes: usize) -> CausalLmResult<Self> {
+        if self.readout_accumulator.forward_precision() != CausalLmHeadPrecision::F32 {
+            return Err("readout panels require f32 forward precision".into());
+        }
+        if self.readout_panel_bytes() > max_panel_bytes {
+            return Err("readout panels exceed byte budget".into());
+        }
+        let panels = match (&self.forward_panels, self.backward_head.get()) {
+            (Some(p), _) | (_, Some(Ok(TrainingHeadPack::Panels(p)))) => Arc::clone(p),
+            _ => Arc::new(st_tensor::CpuReadoutPanels::from_packed(&self.head)?),
+        };
+        let mut model = self.clone();
+        model.forward_panels = Some(panels);
+        Ok(model)
+    }
+
     pub fn forward_readout_storage(&self) -> CausalLmForwardStorage {
         self.forward_storage
     }
@@ -91,6 +127,13 @@ impl NativeCausalLm {
         if precision == CausalLmHeadPrecision::F32
             && self.forward_storage != CausalLmForwardStorage::OriginalPacked
         {
+            if let Some(p) = self
+                .forward_panels
+                .as_ref()
+                .filter(|_| (1..=3).contains(&rows))
+            {
+                return Ok(p.forward(lhs)?);
+            }
             match pack {
                 Some(TrainingHeadPack::Panels(p)) if (1..=3).contains(&rows) => {
                     return Ok(p.forward(lhs)?)
@@ -173,7 +216,11 @@ impl NativeCausalLm {
                     && self.head.cols() >= 8
                     && self.head.as_slice().len() >= 16 * 1024;
                 if precision == CausalLmHeadPrecision::F32 && few_rows && large_head {
+                    if let Some(p) = &self.forward_panels {
+                        return Ok(TrainingHeadPack::Panels(Arc::clone(p)));
+                    }
                     st_tensor::CpuReadoutPanels::from_packed(&self.head)
+                        .map(Arc::new)
                         .map(TrainingHeadPack::Panels)
                         .map_err(|e| e.to_string())
                 } else {
@@ -341,6 +388,70 @@ mod tests {
         let receipt = receipts.next().unwrap();
         assert!(receipts.next().is_none());
         (result.unwrap(), receipt["kernel"].clone())
+    }
+
+    #[test]
+    fn explicitly_prepared_panels_are_budgeted_local_and_do_not_pick_the_first_pullback() {
+        use CausalLmForwardStorage::OriginalPacked;
+        use CausalLmHeadPrecision::{F32, F64};
+        let m = head_fixture();
+        let bytes = 16 * 1031 * 4;
+        assert_eq!(m.readout_panel_bytes(), bytes);
+        assert!(m.with_prepared_readout_panels(bytes - 1).is_err());
+        let p = m.with_prepared_readout_panels(bytes).unwrap();
+        assert!(p.with_prepared_readout_panels(0).is_err());
+        assert_eq!(p.base_model_identity(), m.base_model_identity());
+        assert_eq!(m.prepared_readout_panel_bytes(), 0);
+        assert_eq!(p.prepared_readout_panel_bytes(), bytes);
+        let arc = p.forward_panels.as_ref().unwrap();
+        assert!(Arc::ptr_eq(
+            arc,
+            p.with_prepared_readout_panels(bytes)
+                .unwrap()
+                .forward_panels
+                .as_ref()
+                .unwrap()
+        ));
+        for rows in 1..=4 {
+            let x = matrix(rows, 16, 29);
+            let (expected, base) = observed(&m, &x);
+            assert!(base.is_null());
+            let (got, kernel) = observed(&p, &x);
+            same(got, &expected);
+            assert_eq!(kernel.as_str(), (rows <= 3).then_some("cpu_readout_panel8"));
+            let (got, bypass) = observed(&p.with_forward_readout_storage(OriginalPacked), &x);
+            same(got, &expected);
+            assert!(bypass.is_null());
+        }
+        let mixed = p.with_readout_accumulator(CausalLmReadoutAccumulator::F32WideBackward);
+        assert_eq!(observed(&mixed, &matrix(1, 16, 5)).1, "cpu_readout_panel8");
+        let wide = p.with_readout_accumulator(CausalLmReadoutAccumulator::F64);
+        assert!(wide.with_prepared_readout_panels(bytes).is_err());
+        assert_eq!(
+            observed(&wide, &matrix(1, 16, 5)).1,
+            "packed_column_dot_wide_v1"
+        );
+        assert!(m.backward_head.get().is_none());
+        assert!(matches!(
+            mixed.training_head_pack(F64, 1).unwrap(),
+            TrainingHeadPack::Transpose(_)
+        ));
+        assert_eq!(observed(&p, &matrix(1, 16, 7)).1, "cpu_readout_panel8");
+
+        for prepare_first in [true, false] {
+            let fresh = head_fixture();
+            let prepared = if prepare_first {
+                fresh.with_prepared_readout_panels(bytes).unwrap()
+            } else {
+                fresh.training_head_pack(F32, 1).unwrap();
+                fresh.with_prepared_readout_panels(bytes).unwrap()
+            };
+            let TrainingHeadPack::Panels(warm) = prepared.training_head_pack(F32, 1).unwrap()
+            else {
+                panic!("wrong training pack")
+            };
+            assert!(Arc::ptr_eq(warm, prepared.forward_panels.as_ref().unwrap()));
+        }
     }
 
     #[test]

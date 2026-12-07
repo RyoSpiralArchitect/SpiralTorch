@@ -7,8 +7,9 @@ use super::{
     CausalLmBoundRoleRelease, NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleReadout,
 };
 use crate::causal_lm::{
+    decode_profile::{unobserved, Mark, Timer},
     generation::{token_decision_f32, token_id_f32, validate_eos_ids, MAX_EOS_IDS, MAX_NEW_TOKENS},
-    CausalLmGenerationConfig, CausalLmResult,
+    CausalLmBoundRoleDecodeProfile, CausalLmGenerationConfig, CausalLmResult,
 };
 use serde::{Deserialize, Serialize};
 use st_core::inference::token_decoding::{
@@ -302,6 +303,26 @@ impl NativeCausalLmBoundRoleGenerator {
 
     /// Append up to count decisions, committing none if any query or score fails.
     pub fn advance_ids(&mut self, count: usize) -> CausalLmResult<Vec<usize>> {
+        self.advance_ids_marked(count, unobserved)
+    }
+
+    /// Advance the same transactional cursor with an explicit monotonic host clock
+    /// in milliseconds. Errors, including a failed clock, publish no token.
+    pub fn advance_ids_profiled(
+        &mut self,
+        count: usize,
+        mut now_ms: impl FnMut() -> CausalLmResult<f64>,
+    ) -> CausalLmResult<CausalLmBoundRoleDecodeProfile> {
+        let mut timer = Timer::new();
+        let ids = self.advance_ids_marked(count, |phase| timer.mark(phase, now_ms()?))?;
+        Ok(timer.finish(ids))
+    }
+
+    fn advance_ids_marked(
+        &mut self,
+        count: usize,
+        mut mark: impl FnMut(Mark) -> CausalLmResult<()>,
+    ) -> CausalLmResult<Vec<usize>> {
         Self::validate_length(count)?;
         if self.finished() {
             return Ok(Vec::new());
@@ -310,10 +331,10 @@ impl NativeCausalLmBoundRoleGenerator {
         let visits = count.min(self.max_new_tokens - self.generated_ids().len());
         let mut ids = Vec::with_capacity(visits);
         for _ in 0..visits {
-            let Some(id) = candidate.step_token_id()? else {
+            let Some((decision, _)) = candidate.advance_one_marked(false, &mut mark)? else {
                 break;
             };
-            ids.push(id);
+            ids.push(decision.token_id);
         }
         *self = candidate;
         Ok(ids)
@@ -452,6 +473,14 @@ impl NativeCausalLmBoundRoleGenerator {
     }
 
     fn advance_one(&mut self, reported: bool) -> CausalLmResult<Option<(Decision, Tensor)>> {
+        self.advance_one_marked(reported, &mut unobserved)
+    }
+
+    fn advance_one_marked(
+        &mut self,
+        reported: bool,
+        mark: &mut impl FnMut(Mark) -> CausalLmResult<()>,
+    ) -> CausalLmResult<Option<(Decision, Tensor)>> {
         if self.finished() {
             return Ok(None);
         }
@@ -462,8 +491,11 @@ impl NativeCausalLmBoundRoleGenerator {
             .and_then(|p| p.role_release)
             .map(CausalLmBoundRoleRelease::from)
             .map(|release| release.scale(completed));
+        mark(Mark::Begin)?;
         let next = self.next_readout()?;
+        mark(Mark::SuffixReady)?;
         let scores = self.role_logits(&next, completed, role_scale)?;
+        mark(Mark::ScoresReady)?;
         let logits = scores.data();
         let (id, decoding, uniform) = match &self.decoding {
             Some(p) if reported => {
@@ -482,6 +514,7 @@ impl NativeCausalLmBoundRoleGenerator {
                 None,
             ),
         };
+        mark(Mark::IdReady)?;
         self.tokens.try_reserve(1)?;
         self.tokens.push(id);
         self.readout = next;

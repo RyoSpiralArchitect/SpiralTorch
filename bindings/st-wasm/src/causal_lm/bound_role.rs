@@ -1,4 +1,10 @@
 //! Bound-role inference transport. Rust owns the role, cache, policy, RNG, and checkpoint bytes.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(catch, js_namespace = performance, js_name = now)]
+    fn decode_now_ms() -> Result<f64, JsValue>;
+}
+
 #[path = "span_command_gate.rs"]
 mod command_gate;
 use super::{
@@ -3299,6 +3305,22 @@ impl NativeCausalLmBoundRoleGenerator {
             .advance_ids(count)
             .map(|ids| word_ids(&ids))
             .map_err(js_error)
+    }
+
+    /// Measure Rust's actual IDs-only stages; no vocabulary row crosses into JavaScript.
+    #[wasm_bindgen(js_name = advanceIdsProfiledJson)]
+    pub fn advance_ids_profiled_json(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "number")] count: &JsValue,
+    ) -> Result<String, JsValue> {
+        let count = js_u32(count, "new token count")? as usize;
+        let profile = self
+            .0
+            .advance_ids_profiled(count, || {
+                decode_now_ms().map_err(|_| "performance.now is unavailable".into())
+            })
+            .map_err(js_error)?;
+        serde_json::to_string(&profile).map_err(js_error)
     }
 
     /// Share the frozen cache and start an independent cursor without replay.
