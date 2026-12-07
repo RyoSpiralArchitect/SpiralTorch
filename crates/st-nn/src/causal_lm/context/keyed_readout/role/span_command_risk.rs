@@ -3,8 +3,11 @@ use super::super::continuation::raw_score;
 use super::*;
 use crate::causal_lm::{span_command::TICK_SCALE, sum::Sum};
 
+use crate::causal_lm::span_delegate_response::NativeCausalLmSpanDelegateResponse as FrozenResponse;
 #[path = "span_command_direction_fit.rs"]
 mod direction;
+#[path = "span_response_route_fit.rs"]
+mod response_route_fit;
 pub use direction::{CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate};
 
 struct Case {
@@ -13,7 +16,7 @@ struct Case {
     slot: Option<DeclarationSlot>,
     values: Option<crate::causal_lm::span_command::value::ValueContrast>,
     score: Option<f64>,
-    base_nll: f64,
+    closed_nll: f64,
     role_nll: Option<f64>,
 }
 
@@ -26,7 +29,7 @@ impl Case {
         if self.opens(ticks) {
             self.role_nll.expect("scored command has a role loss")
         } else {
-            self.base_nll
+            self.closed_nll
         }
     }
 }
@@ -191,6 +194,16 @@ impl NativeCausalLmSpanCommandRiskFit {
         suffix: &[usize],
         targets: &[usize],
     ) -> CausalLmResult<CausalLmSpanCommandRiskAnswer> {
+        Ok(self.collect_answer(prefix, suffix, targets, None)?.0)
+    }
+
+    fn collect_answer(
+        &mut self,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        suffix: &[usize],
+        targets: &[usize],
+        response: Option<&FrozenResponse>,
+    ) -> CausalLmResult<(CausalLmSpanCommandRiskAnswer, Option<Vec<f64>>)> {
         let k = targets.len();
         self.input_counts(prefix, suffix.len(), k)?;
         learning::check_ids(&self.head, self.policy, suffix, targets)?;
@@ -215,6 +228,9 @@ impl NativeCausalLmSpanCommandRiskFit {
             (SpanCommandMode::Geometry, None),
         )?;
         let mut base_nll = Vec::with_capacity(k);
+        let mut response_nll = response
+            .filter(|_| command.score.is_some())
+            .map(|_| Vec::with_capacity(k));
         let role_nll = if command.score.is_some() {
             let Cursor::Located(mut g) = self.head.start_observed_query(
                 &prefix.cache,
@@ -229,9 +245,17 @@ impl NativeCausalLmSpanCommandRiskFit {
             };
             let mut role = Vec::with_capacity(k);
             for &id in targets {
-                let (base, z) = g.teacher_route_rows(id)?;
-                base_nll.push(loss(&base, id)?);
-                role.push(loss(&z, id)?);
+                let (b, r) = g.observe_route_teacher(id, |hidden, mut base, z| {
+                    let b = loss(&base, id)?;
+                    let r = loss(&z, id)?;
+                    if let Some((expert, record)) = response.zip(response_nll.as_mut()) {
+                        expert.apply(hidden.data(), base.data_mut())?;
+                        record.push(loss(&base, id)?);
+                    }
+                    Ok((b, r))
+                })?;
+                base_nll.push(b);
+                role.push(r);
             }
             Some(role)
         } else {
@@ -253,16 +277,19 @@ impl NativeCausalLmSpanCommandRiskFit {
                 values: slot
                     .filter(|_| self.capture_values && command.score.is_some())
                     .map(DeclaredValues::contrast),
-                base_nll: mean(&base_nll),
+                closed_nll: mean(response_nll.as_deref().unwrap_or(&base_nll)),
                 role_nll: role_nll.as_deref().map(mean),
             },
         );
         self.decisions += k;
-        Ok(CausalLmSpanCommandRiskAnswer {
-            command,
-            base_nll,
-            role_nll,
-        })
+        Ok((
+            CausalLmSpanCommandRiskAnswer {
+                command,
+                base_nll,
+                role_nll,
+            },
+            response_nll,
+        ))
     }
 
     pub fn propose_step(&self) -> CausalLmResult<CausalLmSpanCommandRiskUpdate> {
@@ -320,7 +347,7 @@ mod tests {
             slot: None,
             values: None,
             score: s,
-            base_nll: b,
+            closed_nll: b,
             role_nll: s.map(|_| r),
         }
     }

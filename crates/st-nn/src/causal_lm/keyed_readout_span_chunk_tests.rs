@@ -4,6 +4,8 @@ use crate::causal_lm::{
     CausalLmSpanQueryPolicy,
 };
 
+#[path = "keyed_readout_span_response_route_tests.rs"]
+mod paired_response;
 const PRE: [usize; 3] = [2, 1, 5];
 const WIRE: [usize; 10] = [1, 2, 3, 5, 2, 4, 7, 6, 1, 6];
 const POLICY: CausalLmSpanQueryPolicy = CausalLmSpanQueryPolicy {
@@ -17,6 +19,18 @@ fn parts(
     NativeCausalLmBoundRolePrefix,
     NativeCausalLmBoundRoleArtifact,
     Gate,
+) {
+    let (p, h, g, _) = parts_with_model(fail_on_append);
+    (p, h, g)
+}
+
+fn parts_with_model(
+    fail_on_append: bool,
+) -> (
+    NativeCausalLmBoundRolePrefix,
+    NativeCausalLmBoundRoleArtifact,
+    Gate,
+    NativeCausalLm,
 ) {
     let mut cfg = config();
     cfg["tie_word_embeddings"] = serde_json::json!(false);
@@ -60,7 +74,7 @@ fn parts(
         .with_span_prefix_keys(true)
         .unwrap();
     let gate = Gate::fit(&m, &[1], &[7]).unwrap();
-    (prefix, head, gate)
+    (prefix, head, gate, m)
 }
 
 #[test]

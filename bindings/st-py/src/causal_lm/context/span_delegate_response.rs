@@ -1,4 +1,7 @@
 use super::*;
+#[path = "span_response_route.rs"]
+mod route;
+pub(crate) use route::{PySpanResponseRoute, PySpanResponseRouteFit};
 use st_nn::causal_lm::span_delegate_response::{
     DelegateFeatures, NativeCausalLmSpanDelegateFit, NativeCausalLmSpanDelegateResponse as Response,
 };
@@ -11,6 +14,24 @@ use st_nn::causal_lm::span_delegate_response::{
 pub(crate) struct PySpanDelegateResponse(Response);
 #[pymethods]
 impl PySpanDelegateResponse {
+    #[pyo3(signature=(head,gate,*,boundary_id,max_query_tokens,max_ticks))]
+    fn route_fit(
+        &self,
+        head: &PyBoundRoleArtifact,
+        gate: &PySpanCommandGate,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+        max_ticks: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanResponseRouteFit> {
+        let p = st_nn::causal_lm::CausalLmSpanQueryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        self.0
+            .route_fit(&head.0, &gate.0, p, dimension(max_ticks)?)
+            .map(PySpanResponseRouteFit)
+            .map_err(error)
+    }
     #[staticmethod]
     #[pyo3(signature=(payload,*,expected_id))]
     fn from_json(

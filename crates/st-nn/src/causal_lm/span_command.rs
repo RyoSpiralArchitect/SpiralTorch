@@ -260,6 +260,49 @@ impl NativeCausalLmSpanCommandGate {
         Ok(())
     }
 
+    pub(crate) fn value_axis_parameters(
+        &self,
+        parent: &Self,
+    ) -> CausalLmResult<(u16, &[(usize, i16)])> {
+        if parent.is_calibrated()
+            || self.base_id() != parent.base_id()
+            || self.recipe.copy != parent.recipe.copy
+            || self.recipe.delegate != parent.recipe.delegate
+        {
+            return Err("source-value gate belongs to a different parent contrast".into());
+        }
+        self.require_value_axis()?;
+        let a = self
+            .recipe
+            .axis
+            .as_ref()
+            .ok_or("missing source-value axis")?;
+        Ok((a.ticks, &a.terms))
+    }
+
+    pub(crate) fn restore_value_axis(
+        &self,
+        model: &NativeCausalLm,
+        head: &str,
+        policy: CausalLmSpanQueryPolicy,
+        ticks: u16,
+        terms: &[(usize, i16)],
+    ) -> CausalLmResult<Self> {
+        if self.is_calibrated()
+            || self.base_id() != model.base_model_identity()
+            || policy.boundary_id >= model.config.vocabulary
+        {
+            return Err("value route requires its original contrast and frozen model".into());
+        }
+        self.with_axis(
+            head,
+            policy,
+            ticks,
+            axis::restore(self, model, terms)?,
+            Conditioning::ByValue,
+        )
+    }
+
     pub(crate) fn with_threshold(
         &self,
         head: &str,

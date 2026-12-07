@@ -19,6 +19,13 @@ impl BaseCursor {
         }
     }
 
+    pub(super) fn into_initial_row(self) -> CausalLmResult<NativeCausalLmKeyedReadout> {
+        if self.pending.is_some() || self.completed != 0 || self.response.is_some() {
+            return Err("paired comparison requires an untouched raw cursor".into());
+        }
+        Ok(self.row)
+    }
+
     pub(super) fn attach_response(
         &mut self,
         response: crate::causal_lm::span_delegate_response::NativeCausalLmSpanDelegateResponse,

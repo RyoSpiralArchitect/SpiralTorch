@@ -288,6 +288,8 @@ pub use bound_role::{
     NativeCausalLmSourceRadiusCohort, NativeCausalLmSourceRadiusCohortUpdate,
     NativeCausalLmSpanCommandGate, NativeCausalLmSpanDelegateFit,
     NativeCausalLmSpanDelegateResponse, NativeCausalLmSpanDelegateUpdate,
+    NativeCausalLmSpanResponseRoute, NativeCausalLmSpanResponseRouteFit,
+    NativeCausalLmSpanResponseRouteUpdate,
 };
 
 #[wasm_bindgen]

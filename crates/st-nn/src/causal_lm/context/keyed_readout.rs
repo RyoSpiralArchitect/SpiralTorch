@@ -53,18 +53,20 @@ pub use role::{
 };
 pub use role::{
     delegation, CausalLmSpanBacktrackReport, CausalLmSpanBacktrackUpdate,
-    CausalLmSpanDecisionMarginReport, CausalLmSpanEligibilityDecision,
-    CausalLmSpanEligibilityReport, CausalLmSpanFit, CausalLmSpanInventoryObservation,
-    CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan,
-    CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan, CausalLmSpanLoss,
-    CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork, CausalLmSpanNullResidualReport,
-    CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy,
-    CausalLmSpanRadiusTrial, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
-    CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
-    CausalLmSpanRivalRow, CausalLmSpanStep, CausalLmSpanTrustObservation, CausalLmSpanUpdate,
-    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixBoundKeys,
-    CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
-    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate, CausalLmSpanCommandFitAnswer,
+    CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate, CausalLmSpanCommandRiskAnswer,
+    CausalLmSpanCommandRiskReport, CausalLmSpanCommandRiskUpdate, CausalLmSpanDecisionMarginReport,
+    CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport, CausalLmSpanFit,
+    CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision,
+    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
+    CausalLmSpanLoss, CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork,
+    CausalLmSpanNullResidualReport, CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation,
+    CausalLmSpanQueryPolicy, CausalLmSpanRadiusTrial, CausalLmSpanRankAdmissionDecision,
+    CausalLmSpanRankAdmissionReport, CausalLmSpanResidualDecision, CausalLmSpanRivalPlan,
+    CausalLmSpanRivalReport, CausalLmSpanRivalRow, CausalLmSpanStep, CausalLmSpanTrustObservation,
+    CausalLmSpanUpdate, CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport,
+    CausalLmSuffixBoundKeys, CausalLmSuffixCeFloor, CausalLmSuffixCeGate,
+    CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
     CausalLmSuffixKeyValueAssignment, CausalLmSuffixKeyValueInit, CausalLmSuffixMassGuardReport,
     CausalLmSuffixMassMetric, CausalLmSuffixMassProbe, CausalLmSuffixMassSearch,
     CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit, CausalLmSuffixModulationReport,
@@ -72,12 +74,10 @@ pub use role::{
     CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
     CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
     CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
-    CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
-    CausalLmSpanCommandFitAnswer, CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate,
-    CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate,
-    CausalLmSpanCommandRiskAnswer, CausalLmSpanCommandRiskReport, CausalLmSpanCommandRiskUpdate, NativeCausalLmSpanCommandRiskFit,
-    NativeCausalLmSpanCommandFit, NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
-    NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanCommandFit,
+    NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    NativeCausalLmSpanQueryGenerator, NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack,
+    NativeCausalLmSuffixKeySwapPair,
 };
 pub use role::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
@@ -163,6 +163,15 @@ impl NativeCausalLm {
             .map(|a| a.ids)
     }
 
+    fn readout_kv_limit(&self, cap: usize, routed: bool) -> CausalLmResult<usize> {
+        if cap > isize::MAX as usize / 4 {
+            return Err("unaddressable keyed readout cache budget".into());
+        }
+        cap.checked_sub(self.config.width)
+            .and_then(|v| v.checked_sub(usize::from(routed)))
+            .ok_or_else(|| "keyed readout needs a terminal row and its routing state".into())
+    }
+
     fn readout_admission(
         &self,
         path: &str,
@@ -174,13 +183,7 @@ impl NativeCausalLm {
         if let Some(r) = route {
             r.admit(steps, self.config.vocabulary)?;
         }
-        if cap > isize::MAX as usize / 4 {
-            return Err("unaddressable keyed readout cache budget".into());
-        }
-        let ordinary = cap
-            .checked_sub(self.config.width)
-            .and_then(|v| v.checked_sub(usize::from(route.is_some())))
-            .ok_or("keyed readout needs a terminal row and its routing state")?;
+        let ordinary = self.readout_kv_limit(cap, route.is_some())?;
         Ok(ReadoutAdmission {
             slot,
             kv_limit: ordinary,

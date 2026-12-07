@@ -62,6 +62,7 @@ mod session;
 pub mod simplex_window;
 pub mod span_command;
 pub mod span_delegate_response;
+pub mod span_response_route;
 pub mod span_crossover;
 mod sum;
 pub use bound_role_budget::CausalLmBoundRoleContinuationBudget;

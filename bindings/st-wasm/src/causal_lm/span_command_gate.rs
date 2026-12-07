@@ -4,7 +4,8 @@ use st_nn::causal_lm::span_command::{NativeCausalLmSpanCommandGate as Gate, Span
 mod delegate;
 pub use delegate::{
     NativeCausalLmSpanDelegateFit, NativeCausalLmSpanDelegateResponse,
-    NativeCausalLmSpanDelegateUpdate,
+    NativeCausalLmSpanDelegateUpdate, NativeCausalLmSpanResponseRoute,
+    NativeCausalLmSpanResponseRouteFit, NativeCausalLmSpanResponseRouteUpdate,
 };
 
 #[wasm_bindgen]

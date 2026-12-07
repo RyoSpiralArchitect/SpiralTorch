@@ -6,6 +6,17 @@ use crate::causal_lm::span_delegate_response::{
 };
 use std::collections::BTreeSet;
 
+#[path = "span_response_fork.rs"]
+mod response_fork;
+
+fn response_policy_id(raw: &str, response: &NativeCausalLmSpanDelegateResponse) -> String {
+    let mut h = Sha256::new();
+    h.update(b"spiraltorch.span_delegate_response_policy.v1\0");
+    h.update(raw.as_bytes());
+    h.update(response.artifact_id().as_bytes());
+    format!("sha256:{:x}", h.finalize())
+}
+
 fn confirmed(d: &SpanCommandDecision) -> bool {
     d.mode == SpanCommandMode::Geometry
         && d.score.is_some()
@@ -36,6 +47,24 @@ impl NativeCausalLmBoundRoleArtifact {
         })
     }
 
+    pub(in crate::causal_lm) fn check_delegate_response(
+        &self,
+        gate: &NativeCausalLmSpanCommandGate,
+        response: &NativeCausalLmSpanDelegateResponse,
+        policy: CausalLmSpanQueryPolicy,
+    ) -> CausalLmResult<()> {
+        self.query_span(policy)?;
+        gate.check_scope(self.artifact_id(), policy)?;
+        let rt = &self.payload.runtime;
+        response.check(
+            &rt.base_model_identity,
+            self.artifact_id(),
+            gate.gate_id(),
+            policy,
+            rt.width,
+            rt.vocabulary,
+        )
+    }
     /// Opt in on a scored, closed command, not on a missing key or a parser abstention.
     pub fn delegate_response_query_generator(
         &self,
@@ -46,15 +75,20 @@ impl NativeCausalLmBoundRoleArtifact {
         policy: CausalLmSpanQueryPolicy,
         horizon: usize,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
-        let rt = &self.payload.runtime;
-        response.check(
-            &rt.base_model_identity,
-            self.artifact_id(),
-            gate.gate_id(),
-            policy,
-            rt.width,
-            rt.vocabulary,
-        )?;
+        self.check_delegate_response(gate, response, policy)?;
+        self.serving_response_cursor(gate, response, prefix, ids, policy, horizon)
+    }
+
+    // Only the pinned original or a validated derived gate reaches this helper.
+    fn serving_response_cursor(
+        &self,
+        gate: &NativeCausalLmSpanCommandGate,
+        response: &NativeCausalLmSpanDelegateResponse,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        ids: &[usize],
+        policy: CausalLmSpanQueryPolicy,
+        horizon: usize,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         let mut q = self.command_query_generator(
             gate,
             SpanCommandMode::Geometry,
@@ -75,12 +109,20 @@ impl NativeCausalLmBoundRoleArtifact {
             id: response.artifact_id().into(),
             applied,
         });
-        let mut h = Sha256::new();
-        h.update(b"spiraltorch.span_delegate_response_policy.v1\0");
-        h.update(q.policy_id.as_bytes());
-        h.update(response.artifact_id().as_bytes());
-        q.policy_id = format!("sha256:{:x}", h.finalize());
+        q.policy_id = response_policy_id(&q.policy_id, response);
         Ok(q)
+    }
+}
+
+impl crate::causal_lm::span_response_route::NativeCausalLmSpanResponseRoute {
+    pub fn query_generator(
+        &self,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        ids: &[usize],
+        horizon: usize,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
+        let (head, gate, response, policy) = self.components();
+        head.serving_response_cursor(gate, response, prefix, ids, policy, horizon)
     }
 }
 

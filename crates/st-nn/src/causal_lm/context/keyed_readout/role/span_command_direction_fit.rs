@@ -173,7 +173,7 @@ impl NativeCausalLmSpanCommandRiskFit {
         for (c, terms) in self.cases.iter().zip(&features) {
             if let (Some(s), Some(l)) = (c.score, c.role_nll) {
                 let e = libm::exp(-s.abs());
-                let benefit = (c.base_nll - l) * (e / ((1. + e) * (1. + e)));
+                let benefit = (c.closed_nll - l) * (e / ((1. + e) * (1. + e)));
                 for &(id, weight) in terms {
                     groups.entry(id).or_default().add(weight * benefit);
                 }
@@ -208,7 +208,7 @@ impl NativeCausalLmSpanCommandRiskFit {
             let after = if active {
                 c.role_nll.expect("scored command has a role loss")
             } else {
-                c.base_nll
+                c.closed_nll
             };
             helped += usize::from(after < c.nll(0));
             hurt += usize::from(after > c.nll(0));

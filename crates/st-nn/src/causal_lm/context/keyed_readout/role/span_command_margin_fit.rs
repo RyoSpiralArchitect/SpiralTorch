@@ -63,11 +63,11 @@ fn measure(cases: &[Case], slopes: &[f64], ticks: u16, window: Window) -> Loss {
     let mut ambiguous = 0;
     for (c, &slope) in cases.iter().zip(slopes) {
         let score = c.score.map(|s| axis::adjusted(s, slope, ticks));
-        let role = c.role_nll.unwrap_or(c.base_nll);
+        let role = c.role_nll.unwrap_or(c.closed_nll);
         let cost = if score.is_some_and(|s| s > 0.) {
             role
         } else {
-            c.base_nll
+            c.closed_nll
         };
         hard.add(cost);
         if window.active() {
@@ -78,7 +78,7 @@ fn measure(cases: &[Case], slopes: &[f64], ticks: u16, window: Window) -> Loss {
                 !low && high
             }) {
                 ambiguous += 1;
-                worst.add(role.max(c.base_nll));
+                worst.add(role.max(c.closed_nll));
             } else {
                 worst.add(cost);
             }
@@ -190,7 +190,7 @@ mod tests {
             score: s,
             slot: None,
             values: None,
-            base_nll: b,
+            closed_nll: b,
             role_nll: s.map(|_| r),
         }
     }
@@ -234,15 +234,15 @@ mod tests {
                     let mut ambiguous = 0;
                     for (c, d) in cases.iter().zip(slopes) {
                         let Some(s) = c.score else {
-                            hard += c.base_nll;
-                            worst += c.base_nll;
+                            hard += c.closed_nll;
+                            worst += c.closed_nll;
                             continue;
                         };
                         let cost = |open| {
                             if open {
                                 c.role_nll.unwrap()
                             } else {
-                                c.base_nll
+                                c.closed_nll
                             }
                         };
                         let k = f64::from(t) / 1024.;
@@ -314,7 +314,7 @@ mod tests {
                                 {
                                     c.role_nll.unwrap()
                                 } else {
-                                    c.base_nll
+                                    c.closed_nll
                                 }
                             };
                             a += cost(0.);

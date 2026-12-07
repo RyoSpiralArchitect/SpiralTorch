@@ -441,7 +441,35 @@ declare module "spiraltorch-wasm" {
         takeResponse(): NativeCausalLmSpanDelegateResponse | undefined;
         free(): void;
     }
+    export class NativeCausalLmSpanResponseRouteFit {
+        private constructor();
+        addAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
+        enableValueContrast(): void;
+        proposeValueStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanResponseRouteUpdate;
+        proposeValueReliabilityStep(model: NativeCausalLm, maxNorm: number, commandErrorTicks: number, evidenceErrorTicks: number): NativeCausalLmSpanResponseRouteUpdate;
+        proposeStep(): NativeCausalLmSpanResponseRouteUpdate;
+        free(): void;
+    }
+    export class NativeCausalLmSpanResponseRouteUpdate {
+        private constructor();
+        reportJson(): string;
+        takeRoute(): NativeCausalLmSpanResponseRoute | undefined;
+        free(): void;
+    }
+    export class NativeCausalLmSpanResponseRoute {
+        private constructor();
+        static fromJson(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, response: NativeCausalLmSpanDelegateResponse, recipe: string, pin: string): NativeCausalLmSpanResponseRoute;
+        static fromModelJson(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, response: NativeCausalLmSpanDelegateResponse, recipe: string, pin: string): NativeCausalLmSpanResponseRoute;
+        comparisonCacheBudgetJson(prefix: NativeCausalLmBoundRolePrefix, suffixTokens: number, horizon: number): string;
+        compareResponseJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number, maxPairCacheValues: number, hashLogits: boolean): string;
+        queryWithoutResponse(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        readonly artifactId: string;
+        toJson(): string;
+        queryGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        free(): void;
+    }
     export class NativeCausalLmSpanDelegateResponse {
+        routeFit(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, policy: string, maxTicks: number): NativeCausalLmSpanResponseRouteFit;
         private constructor();
         static fromJson(recipe: string, expectedId: string): NativeCausalLmSpanDelegateResponse;
         readonly artifactId: string;

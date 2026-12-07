@@ -1,4 +1,10 @@
 use super::*;
+#[path = "span_response_route.rs"]
+mod route;
+pub use route::{
+    NativeCausalLmSpanResponseRoute, NativeCausalLmSpanResponseRouteFit,
+    NativeCausalLmSpanResponseRouteUpdate,
+};
 use st_nn::causal_lm::span_delegate_response::{
     DelegateFeatures, NativeCausalLmSpanDelegateFit as Fit,
     NativeCausalLmSpanDelegateResponse as Response,
@@ -8,6 +14,26 @@ use st_nn::causal_lm::span_delegate_response::{
 pub struct NativeCausalLmSpanDelegateResponse(Response);
 #[wasm_bindgen]
 impl NativeCausalLmSpanDelegateResponse {
+    #[wasm_bindgen(js_name=routeFit)]
+    pub fn route_fit(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        gate: &NativeCausalLmSpanCommandGate,
+        policy: &JsString,
+        max_ticks: &JsValue,
+    ) -> Result<NativeCausalLmSpanResponseRouteFit, JsValue> {
+        let p =
+            small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy, "paired query policy")?;
+        self.0
+            .route_fit(
+                &head.0,
+                &gate.0,
+                p,
+                js_u32(max_ticks, "threshold budget")? as usize,
+            )
+            .map(NativeCausalLmSpanResponseRouteFit)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(js_name=fromJson)]
     pub fn from_json(raw: &JsString, pin: &JsString) -> Result<Self, JsValue> {
         let pin = bounded_json_string_from_js(pin, 71, "delegate response identity")?;

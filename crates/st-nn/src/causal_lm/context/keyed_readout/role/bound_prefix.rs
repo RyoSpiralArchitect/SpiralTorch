@@ -30,12 +30,25 @@ impl NativeCausalLm {
         cache_values: usize,
         binding: &CausalLmRoleBinding,
     ) -> CausalLmResult<ReadoutAdmission> {
-        let cap = binding.admit(steps, self.config.width, cache_values)?;
-        // Reserve the late route multiplier now, and a terminal row for each child.
-        let cap = cap
+        self.readout_admission(
+            path,
+            steps,
+            self.bound_role_readout_cap(steps, cache_values, binding)?,
+            None,
+        )
+    }
+
+    fn bound_role_readout_cap(
+        &self,
+        steps: usize,
+        cap: usize,
+        binding: &CausalLmRoleBinding,
+    ) -> CausalLmResult<usize> {
+        // Reserve the late route multiplier before the terminal row and decoder history.
+        binding
+            .admit(steps, self.config.width, cap)?
             .checked_sub(1)
-            .ok_or("bound role prefix needs room for the route multiplier")?;
-        self.readout_admission(path, steps, cap, None)
+            .ok_or_else(|| "bound role prefix needs room for the route multiplier".into())
     }
 
     /// Admit the seed and all reserved readout state before extracting IDs.
@@ -160,7 +173,15 @@ impl CachedRolePrefix {
         horizon: usize,
         admission_at_limit: &ReadoutAdmission,
     ) -> CausalLmResult<usize> {
-        let limit = admission_at_limit.kv_limit;
+        Self::query_words(model, prefix, suffix, horizon, admission_at_limit.kv_limit)
+    }
+    fn query_words(
+        model: &NativeCausalLm,
+        prefix: usize,
+        suffix: usize,
+        horizon: usize,
+        limit: usize,
+    ) -> CausalLmResult<usize> {
         let last = Self::admit_extent(model, prefix, suffix, horizon, limit)?;
         let kv = model.context_cache_values(last, limit)?;
         Ok(kv + (Self::QUOTE_LIMIT - limit))
@@ -211,6 +232,12 @@ impl CachedRolePrefix {
     }
 }
 impl NativeCausalLmBoundRolePrefix {
+    pub(super) fn query_words(&self, n: usize, horizon: usize) -> CausalLmResult<usize> {
+        let m = &self.cache.model;
+        let count = self.token_count();
+        let cap = m.bound_role_readout_cap(count, CachedRolePrefix::QUOTE_LIMIT, &self.binding)?;
+        CachedRolePrefix::query_words(m, count, n, horizon, m.readout_kv_limit(cap, false)?)
+    }
     pub(super) fn query_runtime(
         &self,
     ) -> (&NativeCausalLm, (usize, usize), bool, &CausalLmRoleBinding) {

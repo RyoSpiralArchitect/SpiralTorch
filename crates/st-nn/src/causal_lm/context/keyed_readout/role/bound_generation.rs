@@ -391,7 +391,11 @@ impl NativeCausalLmBoundRoleGenerator {
 
     // The ordinary role and bypass heads read the same final hidden state. Score both
     // before the target enters the single shared teacher cache.
-    pub(super) fn teacher_route_rows(&mut self, target: usize) -> CausalLmResult<(Tensor, Tensor)> {
+    pub(super) fn observe_route_teacher<T>(
+        &mut self,
+        target: usize,
+        observe: impl FnOnce(&Tensor, Tensor, Tensor) -> CausalLmResult<T>,
+    ) -> CausalLmResult<T> {
         if self.decoding.is_some() || self.finished() {
             return Err("expected an active unfiltered teacher cursor".into());
         }
@@ -399,10 +403,11 @@ impl NativeCausalLmBoundRoleGenerator {
         let r = view.layout().0;
         let base = r.model.context_readout(&r.last)?;
         let role = self.role_logits(&view, self.generated_ids().len(), None)?;
+        let result = observe(&r.last, base, role)?;
         self.tokens.try_reserve(1)?;
         self.tokens.push(target);
         self.readout = view;
-        Ok((base, role))
+        Ok(result)
     }
 
     fn role_logits(

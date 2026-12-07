@@ -9721,6 +9721,7 @@ for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAd
               "NativeCausalLmSpanQueryGenerator", "NativeCausalLmSpanCommandGate",
               "NativeCausalLmSpanCommandFit", "NativeCausalLmSpanCommandRiskFit",
               "NativeCausalLmSpanDelegateFit", "NativeCausalLmSpanDelegateResponse",
+              "NativeCausalLmSpanResponseRouteFit", "NativeCausalLmSpanResponseRoute",
               "NativeCausalLmPreparedPolarityQuery",
               "NativeCausalLmSpanTapDeployment",
               "NativeCausalLmSpanInventory",

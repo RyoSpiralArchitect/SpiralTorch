@@ -2,7 +2,9 @@ use super::*;
 use st_nn::causal_lm::span_command::{NativeCausalLmSpanCommandGate as Gate, SpanCommandMode};
 #[path = "span_delegate_response.rs"]
 mod delegate;
-pub(super) use delegate::{PySpanDelegateFit, PySpanDelegateResponse};
+pub(super) use delegate::{
+    PySpanDelegateFit, PySpanDelegateResponse, PySpanResponseRoute, PySpanResponseRouteFit,
+};
 
 #[pyclass(name = "NativeCausalLmSpanCommandGate", module = "spiraltorch", frozen)]
 pub(super) struct PySpanCommandGate(Gate);

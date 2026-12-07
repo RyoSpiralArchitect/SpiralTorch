@@ -4,6 +4,8 @@ mod command_gate;
 pub use command_gate::{
     NativeCausalLmSpanCommandGate, NativeCausalLmSpanDelegateFit,
     NativeCausalLmSpanDelegateResponse, NativeCausalLmSpanDelegateUpdate,
+    NativeCausalLmSpanResponseRoute, NativeCausalLmSpanResponseRouteFit,
+    NativeCausalLmSpanResponseRouteUpdate,
 };
 use super::{
     admitted_ids, cache_value_limit, cue_snapshot, geometry_site, id_count, id_count_between,
