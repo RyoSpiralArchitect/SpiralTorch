@@ -5,7 +5,7 @@ use super::bound_role_release::scaled_role;
 use super::bound_role_rotation::Frame;
 use super::decision_landmarks::StoredLandmarks;
 use super::source_plane::StoredSourcePlane;
-use super::suffix_readout::StoredSuffixReadout;
+use super::suffix_readout::{StoredSuffixReadout, SuccessorBasis};
 use super::*;
 
 #[derive(Clone)]
@@ -83,11 +83,126 @@ impl BoundRoleMix {
     }
 }
 
+pub(super) struct DirectGainRow {
+    pub(super) logits: Tensor,
+    pub(super) columns: [(usize, f64); 2],
+    pub(super) weight: f64,
+    pub(super) deployed: f64,
+}
+
 impl DecisionMix<'_> {
+    fn successor_terms(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        strength: f32,
+    ) -> CausalLmResult<Option<(SuccessorBasis, f64, f64)>> {
+        let Some((slot, w)) = self
+            .suffix_readout
+            .and_then(|s| s.successor.map(|p| (s, p.weight())))
+            .filter(|(_, w)| *w != 0. && strength != 0.)
+        else {
+            return Ok(None);
+        };
+        let Some(basis) = slot.successor_basis(view, self.completed)? else {
+            return Ok(None);
+        };
+        let trust = slot
+            .successor_trust
+            .map(|g| g.signal(slot, view, self.completed))
+            .transpose()?
+            .map_or(1., |s| s.gain);
+        Ok(Some((basis, f64::from(w), trust)))
+    }
+
+    // Suppress only the direct successor, keeping all other role operations.
+    // Unlike gain inspection, a zero coefficient still has a learnable basis.
+    pub(super) fn direct_fit_row(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        shared: &[f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+        scratch: &mut BoundRoleProjectionScratch,
+    ) -> CausalLmResult<(Tensor, [(usize, f64); 2])> {
+        let columns = match self
+            .suffix_readout
+            .map(|s| s.successor_basis(view, self.completed))
+            .transpose()?
+            .flatten()
+        {
+            Some(SuccessorBasis::Logit(columns)) => columns,
+            Some(SuccessorBasis::Embedding(_)) => {
+                return Err("expected a direct-logit successor".into())
+            }
+            None => [(0, 0.); 2],
+        };
+        let (_, logits) = self.project_with_term(view, shared, gain, site, None, scratch, None)?;
+        Ok((logits, columns))
+    }
+
+    pub(super) fn direct_gain_row(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        shared: &[f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+        forced: f64,
+    ) -> CausalLmResult<DirectGainRow> {
+        if !(0. ..=1.).contains(&forced) {
+            return Err("successor gain must be finite and in [0,1]".into());
+        }
+        let Some((SuccessorBasis::Logit(columns), weight, deployed)) =
+            self.successor_terms(view, 1.)?
+        else {
+            return Err("this decision has no active direct-logit successor".into());
+        };
+        if weight <= 0. {
+            return Err(
+                "successor competition requires a positive direct-logit coefficient".into(),
+            );
+        }
+        let term = (forced != 0.).then_some((SuccessorBasis::Logit(columns), weight * forced));
+        let (_, logits) = self.project_with_term(
+            view,
+            shared,
+            gain,
+            site,
+            None,
+            &mut BoundRoleProjectionScratch::default(),
+            term,
+        )?;
+        Ok(DirectGainRow {
+            logits,
+            columns,
+            weight,
+            deployed,
+        })
+    }
+
+    fn deployed_successor(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        strength: f32,
+    ) -> CausalLmResult<Option<(SuccessorBasis, f64)>> {
+        Ok(self
+            .successor_terms(view, strength)?
+            .and_then(|(basis, weight, gain)| (gain != 0.).then_some((basis, weight * gain))))
+    }
+
     pub(super) fn row_displacement(
         &self,
         view: &NativeCausalLmBoundRoleReadout,
         strength: f32,
+    ) -> CausalLmResult<Option<Vec<f32>>> {
+        let successor = self.deployed_successor(view, strength)?;
+        self.row_displacement_with_term(view, strength, successor.as_ref())
+    }
+
+    fn row_displacement_with_term(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        strength: f32,
+        successor: Option<&(SuccessorBasis, f64)>,
     ) -> CausalLmResult<Option<Vec<f32>>> {
         let mut extra = self
             .landmarks
@@ -105,7 +220,8 @@ impl DecisionMix<'_> {
                 .map(|x| x.displacement_at(view, self.completed))
                 .transpose()?
                 .flatten();
-            for shift in plane.into_iter().chain(taps) {
+            let content = successor.and_then(|(basis, w)| basis.hidden_shift(*w as f32));
+            for shift in plane.into_iter().chain(taps).chain(content) {
                 if let Some(ref mut row) = extra {
                     add_content_to_mix(row, &shift)?;
                     if row.iter().all(|&x| x == 0.) {
@@ -127,6 +243,21 @@ impl DecisionMix<'_> {
         site: CausalLmRoleSite,
         scale: Option<f32>,
         scratch: &mut BoundRoleProjectionScratch,
+    ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
+        let successor = self.deployed_successor(view, scale.unwrap_or(1.))?;
+        self.project_with_term(view, shared, gain, site, scale, scratch, successor)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_with_term<'a>(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        shared: &'a [f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+        scale: Option<f32>,
+        scratch: &mut BoundRoleProjectionScratch,
+        successor: Option<(SuccessorBasis, f64)>,
     ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
         let readout = view.layout().0;
         scratch.features.clear();
@@ -151,7 +282,8 @@ impl DecisionMix<'_> {
         };
         let full = scaled_role(full, scale, &mut scratch.full)?;
         let strength = scale.unwrap_or(1.);
-        let extra = self.row_displacement(view, strength)?;
+
+        let extra = self.row_displacement_with_term(view, strength, successor.as_ref())?;
         let (ctx, mut logits) = if let Some(observed) = self.observed {
             debug_assert_eq!(site, CausalLmRoleSite::Normalized);
             let learned = scaled_role(
@@ -179,6 +311,11 @@ impl DecisionMix<'_> {
         }?;
         if let Some(linked) = self.linked {
             linked.apply(view, self.completed, scale, logits.data_mut())?;
+        }
+        if let Some((basis, w)) = successor {
+            if w != 0. {
+                basis.shift_logits(logits.data_mut(), w * f64::from(strength))?;
+            }
         }
         Ok((ctx, logits))
     }

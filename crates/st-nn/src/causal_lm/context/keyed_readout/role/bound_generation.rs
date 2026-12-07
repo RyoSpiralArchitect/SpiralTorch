@@ -331,6 +331,120 @@ impl NativeCausalLmBoundRoleGenerator {
         Ok(ids)
     }
 
+    fn next_readout(&self) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
+        match self.generated_ids().last() {
+            Some(&id) => self.readout.with_suffix(&[id]),
+            None => Ok(self.readout.clone()),
+        }
+    }
+
+    // Only the private, unfiltered training cursor may append the observed target.
+    // Its own basis and row are computed before that target becomes history.
+    pub(super) fn teacher_direct_row(
+        &mut self,
+        target: usize,
+    ) -> CausalLmResult<(Tensor, [(usize, f64); 2])> {
+        if self.decoding.is_some() || self.finished() {
+            return Err("expected an active unfiltered teacher cursor".into());
+        }
+        let view = self.next_readout()?;
+        let c = &self.cue;
+        let row = c
+            .mixed
+            .at_decision(self.generated_ids().len())
+            .direct_fit_row(&view, &c.shared, c.gain, c.site, &mut self.release_scratch)?;
+        self.tokens.try_reserve(1)?;
+        self.tokens.push(target);
+        self.readout = view;
+        Ok(row)
+    }
+
+    pub(super) fn direct_gain_projection(
+        &self,
+        gain: f64,
+    ) -> CausalLmResult<(super::bound_role_scoped_projection::DirectGainRow, usize)> {
+        if self.decoding.is_some() {
+            return Err("direct gain inspection requires unfiltered greedy decoding".into());
+        }
+        if !(0. ..=1.).contains(&gain) {
+            return Err("successor gain must be finite and in [0,1]".into());
+        }
+        let view = self.next_readout()?;
+        let c = &self.cue;
+        Ok((
+            c.mixed
+                .at_decision(self.generated_ids().len())
+                .direct_gain_row(&view, &c.shared, c.gain, c.site, gain)?,
+            view.layout().0.token_count(),
+        ))
+    }
+
+    pub(super) fn inspect_successor_crossing(
+        &self,
+        parent: &str,
+        target: usize,
+    ) -> CausalLmResult<crate::causal_lm::span_crossover::SpanGainCrossover> {
+        use crate::causal_lm::span_crossover::{compare, GainContext};
+        if target >= self.readout.layout().0.model.config.vocabulary {
+            return Err("target outside vocabulary".into());
+        }
+        let (row, evaluated_tokens) = self.direct_gain_projection(0.)?;
+        compare(
+            row.logits.data(),
+            target,
+            row.weight,
+            row.columns,
+            row.deployed,
+            GainContext {
+                parent,
+                route: &self.artifact_id,
+                decision: self.generated_ids().len() + 1,
+                evaluated_tokens,
+            },
+        )
+    }
+
+    // The ordinary role and bypass heads read the same final hidden state. Score both
+    // before the target enters the single shared teacher cache.
+    pub(super) fn observe_route_teacher<T>(
+        &mut self,
+        target: usize,
+        observe: impl FnOnce(&Tensor, Tensor, Tensor) -> CausalLmResult<T>,
+    ) -> CausalLmResult<T> {
+        if self.decoding.is_some() || self.finished() {
+            return Err("expected an active unfiltered teacher cursor".into());
+        }
+        let view = self.next_readout()?;
+        let r = view.layout().0;
+        let base = r.model.context_readout(&r.last)?;
+        let role = self.role_logits(&view, self.generated_ids().len(), None)?;
+        let result = observe(&r.last, base, role)?;
+        self.tokens.try_reserve(1)?;
+        self.tokens.push(target);
+        self.readout = view;
+        Ok(result)
+    }
+
+    fn role_logits(
+        &mut self,
+        view: &NativeCausalLmBoundRoleReadout,
+        completed: usize,
+        scale: Option<f32>,
+    ) -> CausalLmResult<Tensor> {
+        let c = &self.cue;
+        Ok(c.mixed
+            .at_decision(completed)
+            .project_at(
+                view,
+                &c.shared,
+                c.gain,
+                c.site,
+                scale,
+                &mut self.release_scratch,
+            )?
+            .1)
+    }
+
     fn advance_one(&mut self, reported: bool) -> CausalLmResult<Option<(Decision, Tensor)>> {
         if self.finished() {
             return Ok(None);
@@ -342,19 +456,8 @@ impl NativeCausalLmBoundRoleGenerator {
             .and_then(|p| p.role_release)
             .map(CausalLmBoundRoleRelease::from)
             .map(|release| release.scale(completed));
-        let next = match self.generated_ids().last() {
-            Some(&id) => self.readout.with_suffix(&[id])?,
-            None => self.readout.clone(),
-        };
-        let c = &self.cue;
-        let (_, scores) = c.mixed.at_decision(completed).project_at(
-            &next,
-            &c.shared,
-            c.gain,
-            c.site,
-            role_scale,
-            &mut self.release_scratch,
-        )?;
+        let next = self.next_readout()?;
+        let scores = self.role_logits(&next, completed, role_scale)?;
         let logits = scores.data();
         let (id, decoding, uniform) = match &self.decoding {
             Some(p) if reported || p.config.selection == TokenSelection::Sample => {

@@ -32,6 +32,20 @@ impl ValueSpans {
             return None;
         }
         let (source, emitted) = recent.split_at(recent.len().checked_sub(completed)?);
+        let (before, [left, right]) = self.source_values(source)?;
+        let next = |v: &[usize]| {
+            v.starts_with(emitted)
+                .then(|| v.get(completed).copied().unwrap_or(self.delimiter))
+        };
+        let (l, r) = (next(left), next(right));
+        // A contradicted alternative cannot reappear after a generated fork.
+        Some(([l.or(r)?, self.delimiter, r.or(l)?, self.delimiter], before))
+    }
+
+    pub(in super::super) fn source_values(
+        self,
+        source: &[usize],
+    ) -> Option<(usize, [&[usize]; 2])> {
         let before = source.iter().position(|&x| x == self.start)?;
         if before > DeclaredKeyHeader::CAPACITY {
             return None;
@@ -47,14 +61,7 @@ impl ValueSpans {
         }) {
             return None;
         }
-        let next = |v: &[usize]| {
-            v.starts_with(emitted)
-                .then(|| v.get(completed).copied().unwrap_or(self.delimiter))
-        };
-        let (l, r) = (next(left), next(right));
-        // If just one source remains consistent, don't revive the contradicted
-        // alternative. With neither, relinquish the entire span displacement.
-        Some(([l.or(r)?, self.delimiter, r.or(l)?, self.delimiter], before))
+        Some((before, [left, right]))
     }
 }
 

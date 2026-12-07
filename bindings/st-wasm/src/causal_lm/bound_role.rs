@@ -1,4 +1,12 @@
 //! Bound-role inference transport. Rust owns the role, cache, policy, RNG, and checkpoint bytes.
+#[path = "span_command_gate.rs"]
+mod command_gate;
+pub use command_gate::{
+    NativeCausalLmSpanCommandGate, NativeCausalLmSpanDelegateFit,
+    NativeCausalLmSpanDelegateResponse, NativeCausalLmSpanDelegateUpdate,
+    NativeCausalLmSpanResponseRoute, NativeCausalLmSpanResponseRouteFit,
+    NativeCausalLmSpanResponseRouteUpdate,
+};
 use super::{
     admitted_ids, cache_value_limit, cue_snapshot, geometry_site, id_count, id_count_between,
     id_snapshot, keyed_readout, snapshot_ids, stable_ids, NativeCausalLm, WINDOW_IDS,
@@ -16,6 +24,10 @@ fn source_forms(ids: &Uint32Array) -> Result<Vec<usize>, JsValue> {
     admitted_ids(ids, n)
 }
 use st_core::inference::token_decoding::MAX_HISTORY;
+use st_nn::causal_lm::delegation::{
+    DelegateGainConstraint, DelegationDirection, DelegationFit, GainCalibrationObjective,
+    NativeCausalLmSpanBypassReference as BypassReference,
+};
 use st_nn::causal_lm::{
     CausalLmBoundRoleContentContrast as ContentContrast, CausalLmBoundRoleContinuationPlan,
     CausalLmBoundRoleGenerationConfig as GenerationConfig, CausalLmBoundRoleNllPlan,
@@ -287,6 +299,33 @@ pub struct NativeCausalLmBoundRoleReadout(Readout);
 
 #[wasm_bindgen]
 pub struct NativeCausalLmPreparedBoundRoleContinuation(Arc<PreparedContinuation>);
+
+#[wasm_bindgen]
+pub struct NativeCausalLmSpanBypassReference(Arc<BypassReference>);
+#[wasm_bindgen]
+impl NativeCausalLmSpanBypassReference {
+    #[wasm_bindgen(js_name=reportJson)]
+    pub fn report_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(self.0.report()).map_err(js_error)
+    }
+}
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct NativeCausalLmSpanBypassReferences(Vec<Arc<BypassReference>>);
+#[wasm_bindgen]
+impl NativeCausalLmSpanBypassReferences {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(&mut self, r: &NativeCausalLmSpanBypassReference) -> Result<(), JsValue> {
+        if self.0.len() >= Artifact::MAX_SOURCE_RADIUS_CASES {
+            return Err(js_error("too many delegate references"));
+        }
+        self.0.push(r.0.clone());
+        Ok(())
+    }
+}
 
 #[wasm_bindgen]
 #[derive(Default)]
@@ -1124,6 +1163,36 @@ pub struct NativeCausalLmPreparedPolarityQuery(
 pub struct NativeCausalLmSpanTapDeployment(st_nn::causal_lm::NativeCausalLmSpanTapDeployment);
 #[wasm_bindgen]
 impl NativeCausalLmSpanTapDeployment {
+    #[wasm_bindgen(js_name=withSpanSuccessorTrustUpdate)]
+    pub fn with_span_successor_trust_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Self, JsValue> {
+        self.0
+            .with_span_successor_trust_update(&updated.0)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessorUpdate)]
+    pub fn with_span_successor_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Self, JsValue> {
+        self.0
+            .with_span_successor_update(&updated.0)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanStopUpdate)]
+    pub fn with_span_stop_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Self, JsValue> {
+        self.0
+            .with_span_stop_update(&updated.0)
+            .map(Self)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(getter,js_name=sourceHeadId)]
     pub fn source_head_id(&self) -> String {
         self.0.source_head_id().to_owned()
@@ -1186,6 +1255,36 @@ impl NativeCausalLmPreparedPolarityQuery {
 
 #[wasm_bindgen]
 impl NativeCausalLmSpanQueryGenerator {
+    #[wasm_bindgen(js_name=commandDecisionJson)]
+    pub fn command_decision_json(&self) -> Result<Option<String>, JsValue> {
+        self.0
+            .command_decision()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=successorGainCrossoverJson)]
+    pub fn successor_gain_crossover_json(&self, target: &JsValue) -> Result<String, JsValue> {
+        let r = self
+            .0
+            .successor_gain_crossover(js_u32(target, "target token")? as usize)
+            .map_err(js_error)?;
+        serde_json::to_string(&r).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=successorLogitsAtGain)]
+    pub fn successor_logits_at_gain(
+        &self,
+        gain: &JsValue,
+    ) -> Result<Option<Float32Array>, JsValue> {
+        let g = gain
+            .as_f64()
+            .ok_or_else(|| js_error("expected a numeric gain"))?;
+        Ok(self
+            .0
+            .successor_logits_at_gain(g)
+            .map_err(js_error)?
+            .map(|t| Float32Array::from(t.data())))
+    }
     #[wasm_bindgen(js_name=selectionJson)]
     pub fn selection_json(&self) -> Result<Option<String>, JsValue> {
         self.0
@@ -1233,8 +1332,19 @@ impl NativeCausalLmSpanQueryGenerator {
     #[wasm_bindgen(js_name=stepTokenId)]
     pub fn step_token_id(&mut self) -> Result<Option<u32>, JsValue> {
         self.0
-            .step_with_logits()
-            .map(|r| r.map(|(s, _)| s.token_id as u32))
+            .step_token_id()
+            .map(|id| id.map(|v| v as u32))
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=advanceIds)]
+    pub fn advance_ids(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "number")] count: &JsValue,
+    ) -> Result<Vec<u32>, JsValue> {
+        let count = js_u32(count, "new token count")? as usize;
+        self.0
+            .advance_ids(count)
+            .map(|ids| word_ids(&ids))
             .map_err(js_error)
     }
 }
@@ -1325,6 +1435,33 @@ pub struct CausalLmBoundRoleGenerationCheckpoint {
 
 #[wasm_bindgen]
 impl NativeCausalLm {
+    /// Training-shape quote in f32-sized words. Takes no token IDs and performs no prefill.
+    #[wasm_bindgen(js_name = boundRoleContinuationBudgetJson)]
+    pub fn bound_role_continuation_budget_json(
+        &self,
+        path: &JsString,
+        prefix_tokens: &JsValue,
+        suffix_tokens: &JsValue,
+        decisions: &JsValue,
+        position: &JsValue,
+        binding_json: &JsString,
+    ) -> Result<String, JsValue> {
+        let site = geometry_site(path)?;
+        let binding = small_json::<CausalLmRoleBinding>(binding_json, "role binding")?;
+        let budget = self
+            .model
+            .bound_role_continuation_budget(
+                &site,
+                js_u32(prefix_tokens, "prefix length")? as usize,
+                js_u32(suffix_tokens, "suffix length")? as usize,
+                js_u32(position, "cue position")? as usize,
+                js_u32(decisions, "target decisions")? as usize,
+                &binding,
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&budget).map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = prepareBoundRolePrefix)]
     pub fn prepare_bound_role_prefix(
         &self,
@@ -1725,6 +1862,31 @@ impl NativeCausalLmBoundRoleArtifact {
             .map(NativeCausalLmSpanKeySelector)
             .map_err(js_error)
     }
+    #[wasm_bindgen(js_name=spanQueryCacheRequirement)]
+    pub fn span_query_cache_requirement(
+        &self,
+        model: &NativeCausalLm,
+        path: &JsString,
+        prefix_tokens: &JsValue,
+        suffix_tokens: &JsValue,
+        max_new_tokens: &JsValue,
+        policy_json: &JsString,
+    ) -> Result<usize, JsValue> {
+        let site = geometry_site(path)?;
+        let policy =
+            small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy_json, "span query policy")?;
+        self.0
+            .span_query_cache_requirement(
+                &model.model,
+                &site,
+                js_u32(prefix_tokens, "prefix length")? as usize,
+                js_u32(suffix_tokens, "suffix length")? as usize,
+                js_u32(max_new_tokens, "generation horizon")? as usize,
+                policy,
+            )
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name=spanInventoryCacheRequirement)]
     pub fn span_inventory_cache_requirement(
         &self,
@@ -1995,6 +2157,300 @@ impl NativeCausalLmBoundRoleArtifact {
             .with_span_prefix_keys(enabled)
             .map(Self)
             .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanStopPhase)]
+    pub fn with_span_stop_phase(&self, mode: &str) -> Result<Self, JsValue> {
+        self.0
+            .with_span_stop_phase(mode)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSpanStopPhase)]
+    pub fn without_span_stop_phase(&self) -> Result<Self, JsValue> {
+        self.0.without_span_stop_phase().map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(getter,js_name=spanStopPhaseJson)]
+    pub fn span_stop_phase_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_stop_phase()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSpanStopStep)]
+    pub fn propose_span_stop_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("span step requires a numeric distance"))?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self.0.propose_span_stop_step(&rows, d).map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessorTrust)]
+    pub fn with_span_successor_trust(
+        &self,
+        feature: &str,
+        marker: &JsValue,
+        anchors: &Uint32Array,
+    ) -> Result<Self, JsValue> {
+        self.with_span_successor_trust_transfer(feature, marker, anchors, "sigmoid")
+    }
+    #[wasm_bindgen(getter,js_name=spanSuccessorTrustWindowJson)]
+    pub fn span_successor_trust_window_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_successor_trust_window().map_err(js_error)?)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessorTrustMidpoint)]
+    pub fn with_span_successor_trust_midpoint(
+        &self,
+        coordinate: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let x = coordinate
+            .as_f64()
+            .ok_or_else(|| js_error("expected a numeric midpoint"))?;
+        self.0
+            .with_span_successor_trust_midpoint(x)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(getter,js_name=spanSuccessorTrustPolicyJson)]
+    pub fn span_successor_trust_policy_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_successor_trust_policy()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessorTrustTransfer)]
+    pub fn with_span_successor_trust_transfer(
+        &self,
+        feature: &str,
+        marker: &JsValue,
+        anchors: &Uint32Array,
+        transfer: &str,
+    ) -> Result<Self, JsValue> {
+        id_count_between(anchors, 2, 2)?;
+        let aa = snapshot_ids(id_snapshot(anchors, 2)?);
+        self.0
+            .with_span_successor_trust_transfer(
+                feature,
+                js_u32(marker, "trust marker")? as usize,
+                [aa[0], aa[1]],
+                transfer,
+            )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSpanSuccessorTrust)]
+    pub fn without_span_successor_trust(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_span_successor_trust()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(getter,js_name=spanSuccessorTrustWeightsJson)]
+    pub fn span_successor_trust_weights_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_successor_trust_weights()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=observeSpanSuccessorTrust)]
+    pub fn observe_span_successor_trust(
+        &self,
+        case: &NativeCausalLmPreparedBoundRoleContinuation,
+        decision: &JsValue,
+    ) -> Result<String, JsValue> {
+        let r = self
+            .0
+            .observe_span_successor_trust(&case.0, js_u32(decision, "decision")? as usize)
+            .map_err(js_error)?;
+        serde_json::to_string(&r).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSpanSuccessorTrustStep)]
+    pub fn propose_span_successor_trust_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("trust step requires a numeric distance"))?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_span_successor_trust_step(&rows, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=proposePartitionedSpanSuccessorTrustStep)]
+    pub fn propose_partitioned_span_successor_trust_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        split_at: &JsValue,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let at = js_u32(split_at, "split_at")? as usize;
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("trust step requires a numeric distance"))?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_partitioned_span_successor_trust_step(&rows, at, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=proposeBacktrackedSpanSuccessorTrustStep)]
+    pub fn propose_backtracked_span_successor_trust_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+        max_trials: &JsValue,
+        split_at: Option<JsValue>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("trust step requires a numeric distance"))?;
+        let limit = js_u32(max_trials, "max_trials")? as usize;
+        let at = split_at
+            .as_ref()
+            .filter(|x| !x.is_null() && !x.is_undefined())
+            .map(|x| js_u32(x, "split_at").map(|v| v as usize))
+            .transpose()?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_backtracked_span_successor_trust_step(&rows, d, limit, at)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=prepareSpanBypassReference)]
+    pub fn prepare_span_bypass_reference(
+        &self,
+        prompt: &NativeCausalLmBoundRoleReadout,
+        horizon: &JsValue,
+    ) -> Result<NativeCausalLmSpanBypassReference, JsValue> {
+        let n = js_u32(horizon, "horizon")? as usize;
+        self.0
+            .prepare_span_bypass_reference(&prompt.0, n)
+            .map(|r| NativeCausalLmSpanBypassReference(Arc::new(r)))
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=fitSpanGainCalibration)]
+    pub fn fit_span_gain_calibration(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        required_copy_margin: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        self.fit_span_gain_calibration_with_constraint(
+            copies,
+            references,
+            required_copy_margin,
+            "soft",
+        )
+    }
+    #[wasm_bindgen(js_name=fitSpanGainCalibrationWithConstraint)]
+    pub fn fit_span_gain_calibration_with_constraint(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        required_copy_margin: &JsValue,
+        delegate_constraint: &str,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        self.fit_span_gain_calibration_with_objective(
+            copies,
+            references,
+            required_copy_margin,
+            delegate_constraint,
+            "latent_mse",
+        )
+    }
+    #[wasm_bindgen(js_name=fitSpanGainCalibrationWithObjective)]
+    pub fn fit_span_gain_calibration_with_objective(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        required_copy_margin: &JsValue,
+        delegate_constraint: &str,
+        objective: &str,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let constraint = DelegateGainConstraint::parse(delegate_constraint).map_err(js_error)?;
+        let objective = GainCalibrationObjective::parse(objective).map_err(js_error)?;
+        let gap = required_copy_margin
+            .as_f64()
+            .ok_or_else(|| js_error("expected numeric copy clearance"))?;
+        let cs = copies.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let rs = references.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .fit_span_gain_calibration_with_objective(&cs, &rs, gap, constraint, objective)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=proposeSpanDelegationStep)]
+    pub fn propose_span_delegation_step(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        fit: &str,
+        max_distance: &JsValue,
+        max_trials: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        self.propose_span_delegation_step_with_direction(
+            copies,
+            references,
+            fit,
+            max_distance,
+            max_trials,
+            "loss_gradient",
+        )
+    }
+    #[wasm_bindgen(js_name=proposeSpanDelegationStepWithDirection)]
+    pub fn propose_span_delegation_step_with_direction(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        fit: &str,
+        max_distance: &JsValue,
+        max_trials: &JsValue,
+        direction: &str,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let direction = DelegationDirection::from_name(direction).map_err(js_error)?;
+        let fit = DelegationFit::from_name(fit).map_err(js_error)?;
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("expected numeric delegation distance"))?;
+        let n = js_u32(max_trials, "max_trials")? as usize;
+        let cs = copies.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let rs = references.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_span_delegation_step_with_direction(&cs, &rs, fit, d, n, direction)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessor)]
+    pub fn with_span_successor(&self, mode: &str) -> Result<Self, JsValue> {
+        self.0.with_span_successor(mode).map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSpanSuccessor)]
+    pub fn without_span_successor(&self) -> Result<Self, JsValue> {
+        self.0.without_span_successor().map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(getter,js_name=spanSuccessorJson)]
+    pub fn span_successor_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_successor()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSpanSuccessorStep)]
+    pub fn propose_span_successor_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("span step requires a numeric distance"))?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_span_successor_step(&rows, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }
     #[wasm_bindgen(js_name=proposeSpanTrajectoryStep)]
     pub fn propose_span_trajectory_step(

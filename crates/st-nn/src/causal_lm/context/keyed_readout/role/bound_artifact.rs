@@ -57,23 +57,27 @@ pub use span_query::{
     CausalLmSpanQueryPolicy, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
     CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
     CausalLmSpanRivalRow, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
-    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    CausalLmSpanCommandFitAnswer, CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate,
+    CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate,
+    CausalLmSpanCommandRiskAnswer, CausalLmSpanCommandRiskReport, CausalLmSpanCommandRiskUpdate, NativeCausalLmSpanCommandRiskFit,
+    NativeCausalLmSpanCommandFit, NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
     NativeCausalLmSpanTapDeployment,
 };
 #[path = "bound_suffix_readout_learning.rs"]
 mod suffix_learning;
 pub use suffix_learning::{
-    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate,
-    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixCeFloor,
-    CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport,
-    CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport, CausalLmSuffixMassMetric,
-    CausalLmSuffixMassProbe, CausalLmSuffixMassSearch, CausalLmSuffixMassSearchReport,
-    CausalLmSuffixMassVisit, CausalLmSuffixModulationReport, CausalLmSuffixPairBiasReport,
-    CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport, CausalLmSuffixPairMarginScore,
-    CausalLmSuffixPairReduction, CausalLmSuffixPairingControl, CausalLmSuffixPairingPreflight,
-    CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate,
-    CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
-    NativeCausalLmSuffixPositionPair,
+    delegation, CausalLmSpanBacktrackReport, CausalLmSpanBacktrackUpdate, CausalLmSpanFit,
+    CausalLmSpanLoss, CausalLmSpanRadiusTrial, CausalLmSpanStep, CausalLmSpanTrustObservation,
+    CausalLmSpanUpdate, CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport,
+    CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
+    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore, CausalLmSuffixMassGuardReport,
+    CausalLmSuffixMassMetric, CausalLmSuffixMassProbe, CausalLmSuffixMassSearch,
+    CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit, CausalLmSuffixModulationReport,
+    CausalLmSuffixPairBiasReport, CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport,
+    CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
+    CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutReport,
+    CausalLmSuffixReadoutUpdate, CausalLmSuffixViewCredit, NativeCausalLmSuffixCeTrack,
+    NativeCausalLmSuffixKeySwapPair, NativeCausalLmSuffixPositionPair,
 };
 #[path = "bound_crossed_first.rs"]
 mod crossed_first;
@@ -281,6 +285,19 @@ struct Payload {
 impl Payload {
     fn schema(&self) -> &'static str {
         if let Some(slot) = self.suffix_readout {
+            if let Some(g) = slot.successor_trust {
+                return if g.extended() {
+                    "spiraltorch.bound_role_artifact.v25"
+                } else {
+                    "spiraltorch.bound_role_artifact.v24"
+                };
+            }
+            if slot.successor.is_some() {
+                return "spiraltorch.bound_role_artifact.v23";
+            }
+            if slot.stop_phase.is_some() {
+                return "spiraltorch.bound_role_artifact.v22";
+            }
             if slot.value_spans.is_some_and(|p| p.prefix_keys) {
                 return PREFIX_KEY_SPAN_SCHEMA;
             }
@@ -508,6 +525,9 @@ impl NativeCausalLmBoundRoleArtifact {
                 return Err("suffix readout needs a normalized or residual role site".into());
             }
             taps.validate()?;
+            if let Some(g) = taps.successor_trust {
+                g.validate(taps, r.vocabulary)?;
+            }
             if taps
                 .value_spans
                 .is_some_and(|p| !p.valid(r.vocabulary) || !taps.span_layout_valid())

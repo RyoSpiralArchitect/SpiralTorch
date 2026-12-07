@@ -12,7 +12,7 @@ mod file;
 mod import_progress;
 mod stream;
 pub use import_progress::{CausalLmGpt2ImportPhase, CausalLmGpt2ImportProgress};
-pub(super) use stream::load as load_tied_stream;
+pub(super) use stream::load as load_stream;
 
 fn yes() -> bool {
     true
@@ -53,7 +53,7 @@ struct Gpt2Config {
     pruned_heads: BTreeMap<String, Vec<usize>>,
 }
 
-fn config(
+pub(super) fn config(
     bytes: &[u8],
     limits: CausalLmLimits,
 ) -> CausalLmResult<(CausalLmConfig, Option<CausalLmKeyLag>)> {
@@ -142,6 +142,11 @@ trait WeightSource {
         let weight = self.matrix(name, input, output)?;
         Ok(PackedB::from_tensor(&weight, Tile::col_major())?)
     }
+
+    fn separate_head(&mut self, vocab: usize, width: usize) -> CausalLmResult<PackedB> {
+        let weight = self.matrix("lm_head.weight", vocab, width)?;
+        Ok(PackedB::from_tensor_transpose(&weight, Tile::col_major())?)
+    }
 }
 
 impl WeightSource for &SafeTensorArchive {
@@ -201,23 +206,29 @@ fn legacy_mask(weights: &SafeTensorArchive, name: &str, positions: usize) -> Cau
     Ok(())
 }
 
+enum Storage {
+    Rows,
+    Packed,
+    PackedTranspose,
+}
+
 struct TensorSpec {
     shape: Vec<usize>,
-    prepack: bool,
+    storage: Storage,
 }
 
 impl TensorSpec {
     fn plain(shape: Vec<usize>) -> Self {
         Self {
             shape,
-            prepack: false,
+            storage: Storage::Rows,
         }
     }
 
     fn projection(input: usize, output: usize) -> Self {
         Self {
             shape: vec![input, output],
-            prepack: true,
+            storage: Storage::Packed,
         }
     }
 }
@@ -291,9 +302,18 @@ fn admit(
         }
     }
     if !c.tied_head || names.contains("lm_head.weight") {
+        // A tied duplicate must stay in row order for the equality check. An
+        // independent head can be packed and its decoded rows released immediately.
         expected.insert(
             "lm_head.weight".into(),
-            TensorSpec::plain(vec![c.vocabulary, c.width]),
+            TensorSpec {
+                shape: vec![c.vocabulary, c.width],
+                storage: if c.tied_head {
+                    Storage::Rows
+                } else {
+                    Storage::PackedTranspose
+                },
+            },
         );
     }
     let mut total = 0usize;
@@ -362,10 +382,7 @@ fn assemble(
         }
         PackedB::from_tensor_transpose(&token, Tile::col_major())?
     } else {
-        PackedB::from_tensor_transpose(
-            &weights.matrix("lm_head.weight", c.vocabulary, c.width)?,
-            Tile::col_major(),
-        )?
+        weights.separate_head(c.vocabulary, c.width)?
     };
     let mut blocks = Vec::with_capacity(c.layers);
     for index in 0..c.layers {

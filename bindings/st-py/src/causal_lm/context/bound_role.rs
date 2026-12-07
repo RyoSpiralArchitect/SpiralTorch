@@ -5,10 +5,17 @@ use super::{
 use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use st_nn::causal_lm::delegation::{
+    DelegateGainConstraint, DelegationDirection, DelegationFit, GainCalibrationObjective,
+    NativeCausalLmSpanBypassReference,
+};
 use st_nn::causal_lm::{
     CausalLmBoundRoleNllUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy,
     CausalLmSourcePlaneScope, CausalLmSourcePlaneUpdate, CausalLmSuffixMassSearch,
 };
+
+#[path = "span_command_gate.rs"]
+mod command_gate;
 
 fn nll_plan(value: &Bound<'_, PyAny>) -> PyResult<CausalLmBoundRoleNllPlan> {
     let bytes = session_input::payload_with_limit(value, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
@@ -22,6 +29,32 @@ fn nll_cases(
     let n = value.len()?;
     plan.admit_case_count(n).map_err(error)?;
     (0..n).map(|i| Ok(value.get_item(i)?.extract()?)).collect()
+}
+
+type DelegationCases = (
+    Vec<Py<PyPreparedBoundRoleContinuation>>,
+    Vec<Py<PySpanBypassReference>>,
+);
+fn delegation_cases(
+    copies: &Bound<'_, PyAny>,
+    references: &Bound<'_, PyAny>,
+) -> PyResult<DelegationCases> {
+    let count = references.len()?;
+    let total = count
+        .checked_add(copies.len()?)
+        .ok_or_else(|| error("too many delegation cases"))?;
+    if count == 0 || total > NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES {
+        return Err(error("invalid delegation case count"));
+    }
+    let c = radius_cases(copies)?;
+    let r = (0..count)
+        .map(|i| {
+            Ok(references
+                .get_item(i)?
+                .extract::<Py<PySpanBypassReference>>()?)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((c, r))
 }
 
 fn radius_cases(
@@ -151,7 +184,7 @@ fn competition(value: &Bound<'_, PyAny>) -> PyResult<st_nn::causal_lm::RivalCros
 )]
 pub(in crate::causal_lm) struct PyBoundRoleReadout(NativeCausalLmBoundRoleReadout);
 
-fn role_binding(
+pub(in crate::causal_lm) fn role_binding(
     bind_positions: &Bound<'_, PyAny>,
     axes: &Bound<'_, PyAny>,
 ) -> PyResult<CausalLmRoleBinding> {
@@ -625,6 +658,21 @@ impl PyBoundRoleReadout {
     frozen
 )]
 struct PyPreparedBoundRoleContinuation(NativeCausalLmPreparedBoundRoleContinuation);
+
+#[pyclass(
+    name = "NativeCausalLmSpanBypassReference",
+    module = "spiraltorch",
+    frozen
+)]
+struct PySpanBypassReference(NativeCausalLmSpanBypassReference);
+
+#[pymethods]
+impl PySpanBypassReference {
+    #[getter]
+    fn report(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(py, &serde_json::to_value(self.0.report()).map_err(error)?)
+    }
+}
 
 #[pymethods]
 impl PyPreparedBoundRoleContinuation {
@@ -1313,6 +1361,35 @@ impl PyBoundRoleArtifact {
         .map_err(error)
     }
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(model,path,prefix_tokens,suffix_tokens,*,max_new_tokens,boundary_id,max_query_tokens))]
+    fn span_query_cache_requirement(
+        &self,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        prefix_tokens: &Bound<'_, PyAny>,
+        suffix_tokens: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let label = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(label.as_bytes()).map_err(error)?;
+        self.0
+            .span_query_cache_requirement(
+                &model.inner,
+                site,
+                dimension(prefix_tokens)?,
+                dimension(suffix_tokens)?,
+                dimension(max_new_tokens)?,
+                st_nn::causal_lm::CausalLmSpanQueryPolicy {
+                    boundary_id: dimension(boundary_id)?,
+                    max_query_tokens: dimension(max_query_tokens)?,
+                },
+            )
+            .map_err(error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(model,path,prefix_tokens,suffix_tokens,*,max_new_tokens,boundary_id,max_prefix_tokens,max_query_tokens))]
     fn span_inventory_cache_requirement(
         &self,
@@ -1926,6 +2003,286 @@ impl PyBoundRoleArtifact {
             .map(Self)
             .map_err(error)
     }
+    fn with_span_stop_phase(&self, py: Python<'_>, mode: &str) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_stop_phase(mode))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_span_stop_phase(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_span_stop_phase())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn span_stop_phase(&self) -> Option<(&'static str, Vec<f32>)> {
+        self.0.span_stop_phase().map(|(mode, w)| (mode, w.to_vec()))
+    }
+    #[pyo3(signature=(continuations, *, max_distance))]
+    fn propose_span_stop_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_stop_step(&cases, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    fn with_span_successor_trust(
+        &self,
+        py: Python<'_>,
+        feature: &str,
+        marker: &Bound<'_, PyAny>,
+        anchors: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let marker = dimension(marker)?;
+        let anchors = index_pair(anchors)?;
+        py.detach(|| self.0.with_span_successor_trust(feature, marker, anchors))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_successor_trust_transfer(
+        &self,
+        py: Python<'_>,
+        feature: &str,
+        marker: &Bound<'_, PyAny>,
+        anchors: &Bound<'_, PyAny>,
+        transfer: &str,
+    ) -> PyResult<Self> {
+        let marker = dimension(marker)?;
+        let anchors = index_pair(anchors)?;
+        py.detach(|| {
+            self.0
+                .with_span_successor_trust_transfer(feature, marker, anchors, transfer)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    #[getter]
+    fn span_successor_trust_policy(
+        &self,
+    ) -> Option<(&'static str, &'static str, usize, Vec<usize>)> {
+        self.0
+            .span_successor_trust_policy()
+            .map(|(f, t, m, a)| (f, t, m, a.to_vec()))
+    }
+    fn without_span_successor_trust(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_span_successor_trust())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn span_successor_trust_weights(&self) -> Option<Vec<f32>> {
+        self.0.span_successor_trust_weights().map(|w| w.to_vec())
+    }
+    #[getter]
+    fn span_successor_trust_window(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let window = self.0.span_successor_trust_window().map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(window).map_err(error)?)
+    }
+    fn with_span_successor_trust_midpoint(
+        &self,
+        py: Python<'_>,
+        coordinate: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        reject_bool(coordinate)?;
+        let x = coordinate.extract::<f64>()?;
+        py.detach(|| self.0.with_span_successor_trust_midpoint(x))
+            .map(Self)
+            .map_err(error)
+    }
+    fn observe_span_successor_trust(
+        &self,
+        py: Python<'_>,
+        case: &PyPreparedBoundRoleContinuation,
+        decision: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let i = dimension(decision)?;
+        let r = py
+            .detach(|| self.0.observe_span_successor_trust(&case.0, i))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+    #[pyo3(signature=(continuations, *, max_distance))]
+    fn propose_span_successor_trust_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_successor_trust_step(&cases, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, split_at, max_distance))]
+    fn propose_partitioned_span_successor_trust_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        split_at: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let (at, d) = (dimension(split_at)?, max_distance.extract()?);
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_partitioned_span_successor_trust_step(&cases, at, d)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, max_distance, max_trials, split_at=None))]
+    fn propose_backtracked_span_successor_trust_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        max_trials: &Bound<'_, PyAny>,
+        split_at: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let limit = dimension(max_trials)?;
+        let at = split_at.map(dimension).transpose()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_backtracked_span_successor_trust_step(&cases, d, limit, at)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(prompt, *, horizon))]
+    fn prepare_span_bypass_reference(
+        &self,
+        py: Python<'_>,
+        prompt: &PyBoundRoleReadout,
+        horizon: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanBypassReference> {
+        let n = dimension(horizon)?;
+        py.detach(|| self.0.prepare_span_bypass_reference(&prompt.0, n))
+            .map(PySpanBypassReference)
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(copies,references,*,required_copy_margin,delegate_constraint="soft",objective="latent_mse"))]
+    fn fit_span_gain_calibration(
+        &self,
+        py: Python<'_>,
+        copies: &Bound<'_, PyAny>,
+        references: &Bound<'_, PyAny>,
+        required_copy_margin: &Bound<'_, PyAny>,
+        delegate_constraint: &str,
+        objective: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let constraint = DelegateGainConstraint::parse(delegate_constraint).map_err(error)?;
+        let objective = GainCalibrationObjective::parse(objective).map_err(error)?;
+        reject_bool(required_copy_margin)?;
+        let gap = required_copy_margin.extract::<f64>()?;
+        let (c, r) = delegation_cases(copies, references)?;
+        let cs = c.iter().map(|c| &c.get().0).collect::<Vec<_>>();
+        let rs = r.iter().map(|r| &r.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .fit_span_gain_calibration_with_objective(&cs, &rs, gap, constraint, objective)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(copies,references,*,fit,max_distance,max_trials,direction="loss_gradient"))]
+    fn propose_span_delegation_step(
+        &self,
+        py: Python<'_>,
+        copies: &Bound<'_, PyAny>,
+        references: &Bound<'_, PyAny>,
+        fit: &str,
+        max_distance: &Bound<'_, PyAny>,
+        max_trials: &Bound<'_, PyAny>,
+        direction: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let direction = DelegationDirection::from_name(direction).map_err(error)?;
+        let fit = DelegationFit::from_name(fit).map_err(error)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let n = dimension(max_trials)?;
+        let (c, r) = delegation_cases(copies, references)?;
+        let cs = c.iter().map(|c| &c.get().0).collect::<Vec<_>>();
+        let rs = r.iter().map(|v| &v.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_span_delegation_step_with_direction(&cs, &rs, fit, d, n, direction)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    fn with_span_successor(&self, py: Python<'_>, mode: &str) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_successor(mode))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_span_successor(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_span_successor())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn span_successor(&self) -> Option<(&'static str, f32)> {
+        self.0.span_successor()
+    }
+    #[pyo3(signature=(continuations, *, max_distance))]
+    fn propose_span_successor_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_successor_step(&cases, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
     #[pyo3(signature=(continuations, *, max_distance, fit="full_answer"))]
     fn propose_span_trajectory_step(
         &self,
@@ -2508,6 +2865,33 @@ struct PySpanKeySelector(st_nn::causal_lm::NativeCausalLmSpanKeySelector);
 struct PySpanTapDeployment(st_nn::causal_lm::NativeCausalLmSpanTapDeployment);
 #[pymethods]
 impl PySpanTapDeployment {
+    fn with_span_successor_trust_update(
+        &self,
+        py: Python<'_>,
+        updated: &PyBoundRoleArtifact,
+    ) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_successor_trust_update(&updated.0))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_successor_update(
+        &self,
+        py: Python<'_>,
+        updated: &PyBoundRoleArtifact,
+    ) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_successor_update(&updated.0))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_stop_update(
+        &self,
+        py: Python<'_>,
+        updated: &PyBoundRoleArtifact,
+    ) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_stop_update(&updated.0))
+            .map(Self)
+            .map_err(error)
+    }
     #[getter]
     fn source_head_id(&self) -> &str {
         self.0.source_head_id()
@@ -2828,6 +3212,34 @@ struct PySpanQueryGenerator(st_nn::causal_lm::NativeCausalLmSpanQueryGenerator);
 #[pymethods]
 impl PySpanQueryGenerator {
     #[getter]
+    fn command_decision(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let decision = serde_json::to_value(self.0.command_decision()).map_err(error)?;
+        crate::json::json_to_py(py, &decision)
+    }
+    fn successor_gain_crossover(
+        &self,
+        py: Python<'_>,
+        target: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let target = dimension(target)?;
+        let report = py
+            .detach(|| self.0.successor_gain_crossover(target))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+    fn successor_logits_at_gain(
+        &self,
+        py: Python<'_>,
+        gain: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<crate::tensor::PyTensor>> {
+        reject_bool(gain)?;
+        let g = gain.extract::<f64>()?;
+        Ok(py
+            .detach(|| self.0.successor_logits_at_gain(g))
+            .map_err(error)?
+            .map(crate::tensor::PyTensor::from_tensor))
+    }
+    #[getter]
     fn selection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         crate::json::json_to_py(
             py,
@@ -2875,9 +3287,11 @@ impl PySpanQueryGenerator {
             .transpose()
     }
     fn step_token_id(&mut self, py: Python<'_>) -> PyResult<Option<usize>> {
-        py.detach(|| self.0.step_with_logits())
-            .map(|r| r.map(|(s, _)| s.token_id))
-            .map_err(error)
+        py.detach(|| self.0.step_token_id()).map_err(error)
+    }
+    fn advance_ids(&mut self, py: Python<'_>, count: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let count = dimension(count)?;
+        py.detach(|| self.0.advance_ids(count)).map_err(error)
     }
 }
 
@@ -3279,9 +3693,17 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBoundRoleArtifact>()?;
     module.add_class::<PyPreparedBoundRoleMatch>()?;
     module.add_class::<PyPreparedBoundRoleContinuation>()?;
+    module.add_class::<PySpanBypassReference>()?;
     module.add_class::<PyPreparedReleaseBank>()?;
     module.add_class::<PyBoundRoleGenerator>()?;
     module.add_class::<PySpanQueryGenerator>()?;
+    module.add_class::<command_gate::PySpanCommandGate>()?;
+    module.add_class::<command_gate::PySpanCommandFit>()?;
+    module.add_class::<command_gate::PySpanCommandRiskFit>()?;
+    module.add_class::<command_gate::PySpanDelegateFit>()?;
+    module.add_class::<command_gate::PySpanDelegateResponse>()?;
+    module.add_class::<command_gate::PySpanResponseRoute>()?;
+    module.add_class::<command_gate::PySpanResponseRouteFit>()?;
     module.add_class::<PyPreparedPolarityQuery>()?;
     module.add_class::<PySpanTapDeployment>()?;
     module.add_class::<PySpanInventory>()?;
