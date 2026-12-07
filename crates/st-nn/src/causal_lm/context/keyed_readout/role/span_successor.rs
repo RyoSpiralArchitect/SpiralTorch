@@ -106,7 +106,7 @@ impl SuccessorBasis {
                     let z = logits
                         .get_mut(id)
                         .ok_or("source successor outside vocabulary")?;
-                    *z = (f64::from(*z) + scale * mass) as f32;
+                    *z = crate::causal_lm::span_crossover::shifted(*z, scale, mass);
                     if !z.is_finite() {
                         return Err("nonfinite source successor logit".into());
                     }

@@ -238,6 +238,32 @@ impl NativeCausalLmBoundRoleArtifact {
 }
 
 impl NativeCausalLmSpanQueryGenerator {
+    /// Inspect but do not consume the next eligible direct-logit decision. Finished
+    /// returns None; an unlocated or ineligible step has no such intervention.
+    pub fn successor_gain_crossover(
+        &self,
+        target: usize,
+    ) -> CausalLmResult<Option<crate::causal_lm::span_crossover::SpanGainCrossover>> {
+        if self.finish_reason().is_some() {
+            return Ok(None);
+        }
+        match &self.cursor {
+            Cursor::Located(g) => g
+                .inspect_successor_crossing(&self.parent_id, target)
+                .map(Some),
+            Cursor::Base { .. } => Err("unlocated span query has no direct successor".into()),
+        }
+    }
+    /// Counterfactual full vocabulary row. Does not advance the cursor or change its weights.
+    pub fn successor_logits_at_gain(&self, gain: f64) -> CausalLmResult<Option<Tensor>> {
+        if self.finish_reason().is_some() {
+            return Ok(None);
+        }
+        match &self.cursor {
+            Cursor::Located(g) => Ok(Some(g.direct_gain_projection(gain)?.0.logits)),
+            Cursor::Base { .. } => Err("unlocated span query has no direct successor".into()),
+        }
+    }
     pub fn selection(&self) -> Option<&CausalLmSpanKeyDecision> {
         self.selection.as_ref()
     }

@@ -1,8 +1,16 @@
 //! Train copying against the supplied answer and delegation against a frozen bypass rollout.
+use super::super::super::super::suffix_readout::SuccessorBasis;
 use super::*;
 #[path = "span_bipolar_direction.rs"]
 mod bipolar;
+#[path = "span_gain_calibration.rs"]
+mod calibration;
 pub use bipolar::{BipolarDirectionReport, DelegationDirection, TrainingCoordinateOrder};
+pub use calibration::{
+    DelegateGainConstraint, DelegateZeroInterval, GainCalibrationDecision,
+    GainCalibrationObjective, GainCalibrationReport, GainCalibrationScore, GainCalibrationUpdate,
+    ProjectedGainFit,
+};
 #[path = "span_delegate_reference.rs"]
 mod reference;
 use reference::{family, strongest_other};
@@ -89,7 +97,6 @@ fn admit<'a>(
     copies: &[&'a NativeCausalLmPreparedBoundRoleContinuation],
     refs: &[&'a NativeCausalLmSpanBypassReference],
 ) -> CausalLmResult<(Vec<Row<'a>>, [usize; 2])> {
-    use super::super::super::super::suffix_readout::SuccessorBasis;
     a.admit_suffix_work(
         copies
             .len()
@@ -240,6 +247,31 @@ fn measure(
 }
 
 impl NativeCausalLmBoundRoleArtifact {
+    /// Read the physical window of the stored contrast/simplex head without running a prompt.
+    pub fn span_successor_trust_window(
+        &self,
+    ) -> CausalLmResult<crate::causal_lm::simplex_window::CausalLmSpanTrustWindow> {
+        let slot = self.payload.suffix_readout.ok_or("missing span readout")?;
+        let trust = slot.successor_trust.ok_or("missing source trust")?;
+        if !matches!(trust.policy(), ("tag_contrast", "simplex_projection", _, _)) {
+            return Err("trust windows require tag_contrast with simplex_projection".into());
+        }
+        Ok(
+            crate::causal_lm::simplex_window::CausalLmSpanTrustWindow::new(
+                &self.id,
+                trust.weights(),
+            ),
+        )
+    }
+
+    /// Return a separate inference head with the same slope and the closest f32 bias
+    /// to -slope * midpoint. This edit is not a loss-accepted training update.
+    pub fn with_span_successor_trust_midpoint(&self, midpoint: f64) -> CausalLmResult<Self> {
+        let w = self.span_successor_trust_window()?.recentered(midpoint)?;
+        let slot = self.payload.suffix_readout.ok_or("missing span readout")?;
+        Parameters::Trust.trial(self, slot, &w)
+    }
+
     /// Half the answer-mean copy CE plus half the answer-mean delegate loss. Only
     /// the two trust weights change. Candidate scoring uses the real stored head.
     pub fn propose_span_delegation_step(

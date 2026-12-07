@@ -5,7 +5,8 @@ use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use st_nn::causal_lm::delegation::{
-    DelegationDirection, DelegationFit, NativeCausalLmSpanBypassReference,
+    DelegateGainConstraint, DelegationDirection, DelegationFit, GainCalibrationObjective,
+    NativeCausalLmSpanBypassReference,
 };
 use st_nn::causal_lm::{
     CausalLmBoundRoleNllUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy,
@@ -24,6 +25,32 @@ fn nll_cases(
     let n = value.len()?;
     plan.admit_case_count(n).map_err(error)?;
     (0..n).map(|i| Ok(value.get_item(i)?.extract()?)).collect()
+}
+
+type DelegationCases = (
+    Vec<Py<PyPreparedBoundRoleContinuation>>,
+    Vec<Py<PySpanBypassReference>>,
+);
+fn delegation_cases(
+    copies: &Bound<'_, PyAny>,
+    references: &Bound<'_, PyAny>,
+) -> PyResult<DelegationCases> {
+    let count = references.len()?;
+    let total = count
+        .checked_add(copies.len()?)
+        .ok_or_else(|| error("too many delegation cases"))?;
+    if count == 0 || total > NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES {
+        return Err(error("invalid delegation case count"));
+    }
+    let c = radius_cases(copies)?;
+    let r = (0..count)
+        .map(|i| {
+            Ok(references
+                .get_item(i)?
+                .extract::<Py<PySpanBypassReference>>()?)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((c, r))
 }
 
 fn radius_cases(
@@ -153,7 +180,7 @@ fn competition(value: &Bound<'_, PyAny>) -> PyResult<st_nn::causal_lm::RivalCros
 )]
 pub(in crate::causal_lm) struct PyBoundRoleReadout(NativeCausalLmBoundRoleReadout);
 
-fn role_binding(
+pub(in crate::causal_lm) fn role_binding(
     bind_positions: &Bound<'_, PyAny>,
     axes: &Bound<'_, PyAny>,
 ) -> PyResult<CausalLmRoleBinding> {
@@ -2013,6 +2040,22 @@ impl PyBoundRoleArtifact {
     fn span_successor_trust_weights(&self) -> Option<Vec<f32>> {
         self.0.span_successor_trust_weights().map(|w| w.to_vec())
     }
+    #[getter]
+    fn span_successor_trust_window(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let window = self.0.span_successor_trust_window().map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(window).map_err(error)?)
+    }
+    fn with_span_successor_trust_midpoint(
+        &self,
+        py: Python<'_>,
+        coordinate: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        reject_bool(coordinate)?;
+        let x = coordinate.extract::<f64>()?;
+        py.detach(|| self.0.with_span_successor_trust_midpoint(x))
+            .map(Self)
+            .map_err(error)
+    }
     fn observe_span_successor_trust(
         &self,
         py: Python<'_>,
@@ -2106,6 +2149,34 @@ impl PyBoundRoleArtifact {
             .map_err(error)
     }
 
+    #[pyo3(signature=(copies,references,*,required_copy_margin,delegate_constraint="soft",objective="latent_mse"))]
+    fn fit_span_gain_calibration(
+        &self,
+        py: Python<'_>,
+        copies: &Bound<'_, PyAny>,
+        references: &Bound<'_, PyAny>,
+        required_copy_margin: &Bound<'_, PyAny>,
+        delegate_constraint: &str,
+        objective: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let constraint = DelegateGainConstraint::parse(delegate_constraint).map_err(error)?;
+        let objective = GainCalibrationObjective::parse(objective).map_err(error)?;
+        reject_bool(required_copy_margin)?;
+        let gap = required_copy_margin.extract::<f64>()?;
+        let (c, r) = delegation_cases(copies, references)?;
+        let cs = c.iter().map(|c| &c.get().0).collect::<Vec<_>>();
+        let rs = r.iter().map(|r| &r.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .fit_span_gain_calibration_with_objective(&cs, &rs, gap, constraint, objective)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
     #[pyo3(signature=(copies,references,*,fit,max_distance,max_trials,direction="loss_gradient"))]
     fn propose_span_delegation_step(
         &self,
@@ -2122,21 +2193,7 @@ impl PyBoundRoleArtifact {
         reject_bool(max_distance)?;
         let d = max_distance.extract()?;
         let n = dimension(max_trials)?;
-        let count = references.len()?;
-        let total = count
-            .checked_add(copies.len()?)
-            .ok_or_else(|| error("too many delegation cases"))?;
-        if count == 0 || total > NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES {
-            return Err(error("invalid delegation case count"));
-        }
-        let c = radius_cases(copies)?;
-        let r = (0..count)
-            .map(|i| {
-                Ok(references
-                    .get_item(i)?
-                    .extract::<Py<PySpanBypassReference>>()?)
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (c, r) = delegation_cases(copies, references)?;
         let cs = c.iter().map(|c| &c.get().0).collect::<Vec<_>>();
         let rs = r.iter().map(|v| &v.get().0).collect::<Vec<_>>();
         let u = py
@@ -3111,6 +3168,29 @@ struct PySpanQueryGenerator(st_nn::causal_lm::NativeCausalLmSpanQueryGenerator);
 
 #[pymethods]
 impl PySpanQueryGenerator {
+    fn successor_gain_crossover(
+        &self,
+        py: Python<'_>,
+        target: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let target = dimension(target)?;
+        let report = py
+            .detach(|| self.0.successor_gain_crossover(target))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+    fn successor_logits_at_gain(
+        &self,
+        py: Python<'_>,
+        gain: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<crate::tensor::PyTensor>> {
+        reject_bool(gain)?;
+        let g = gain.extract::<f64>()?;
+        Ok(py
+            .detach(|| self.0.successor_logits_at_gain(g))
+            .map_err(error)?
+            .map(crate::tensor::PyTensor::from_tensor))
+    }
     #[getter]
     fn selection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         crate::json::json_to_py(

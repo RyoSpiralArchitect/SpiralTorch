@@ -43,6 +43,7 @@ mod paired_token_gap;
 mod prefix_signal;
 mod value_read;
 pub use value_read::CausalLmValueReadSignal;
+mod bound_role_budget;
 mod bound_role_objective;
 mod role_doublet;
 pub use role_doublet::{
@@ -58,7 +59,10 @@ mod repetition;
 pub mod route_calibration;
 mod scalar_output;
 mod session;
+pub mod simplex_window;
+pub mod span_crossover;
 mod sum;
+pub use bound_role_budget::CausalLmBoundRoleContinuationBudget;
 pub use bound_role_objective::CausalLmBoundRoleObjective;
 mod token_menu;
 mod training;

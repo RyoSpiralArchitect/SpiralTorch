@@ -33,17 +33,7 @@ impl Transfer {
                 let inv = 1. / (1. + r);
                 (if z >= 0. { inv } else { r * inv }, r * inv * inv)
             }
-            Self::SimplexProjection => {
-                // First component of proj_simplex([z/4, -z/4]). At either kink
-                // choose the inactive derivative; never use a straight-through gradient.
-                if z <= -2. {
-                    (0., 0.)
-                } else if z >= 2. {
-                    (1., 0.)
-                } else {
-                    (0.5 + 0.25 * z, 0.25)
-                }
-            }
+            Self::SimplexProjection => crate::causal_lm::simplex_window::value_and_derivative(z),
         }
     }
 }

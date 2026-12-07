@@ -437,6 +437,36 @@ impl PyNativeCausalLm {
         self.prepare_cue_readout(py, path, prompt_ids, max_cache_values, Some(route))
     }
 
+    /// Quote one training continuation without consuming token IDs or evaluating the model.
+    #[pyo3(signature=(path, prefix_tokens, suffix_tokens, decisions, *, position, bind_positions, axes))]
+    #[allow(clippy::too_many_arguments)]
+    fn bound_role_continuation_budget(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyString>,
+        prefix_tokens: &Bound<'_, PyAny>,
+        suffix_tokens: &Bound<'_, PyAny>,
+        decisions: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        bind_positions: &Bound<'_, PyAny>,
+        axes: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let site = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let binding = context::bound_role::role_binding(bind_positions, axes)?;
+        let budget = self
+            .inner
+            .bound_role_continuation_budget(
+                std::str::from_utf8(site.as_bytes()).map_err(error)?,
+                dimension(prefix_tokens)?,
+                dimension(suffix_tokens)?,
+                dimension(position)?,
+                dimension(decisions)?,
+                &binding,
+            )
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(budget).map_err(error)?)
+    }
+
     /// Keep one bound content prefix for independently routed query suffixes.
     #[pyo3(signature=(path, prompt_ids, *, bind_positions, axes, max_cache_values=None))]
     fn prepare_bound_role_prefix(

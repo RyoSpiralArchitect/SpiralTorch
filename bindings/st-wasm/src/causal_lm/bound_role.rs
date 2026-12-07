@@ -17,7 +17,8 @@ fn source_forms(ids: &Uint32Array) -> Result<Vec<usize>, JsValue> {
 }
 use st_core::inference::token_decoding::MAX_HISTORY;
 use st_nn::causal_lm::delegation::{
-    DelegationDirection, DelegationFit, NativeCausalLmSpanBypassReference as BypassReference,
+    DelegateGainConstraint, DelegationDirection, DelegationFit, GainCalibrationObjective,
+    NativeCausalLmSpanBypassReference as BypassReference,
 };
 use st_nn::causal_lm::{
     CausalLmBoundRoleContentContrast as ContentContrast, CausalLmBoundRoleContinuationPlan,
@@ -1232,6 +1233,28 @@ impl NativeCausalLmPreparedPolarityQuery {
 
 #[wasm_bindgen]
 impl NativeCausalLmSpanQueryGenerator {
+    #[wasm_bindgen(js_name=successorGainCrossoverJson)]
+    pub fn successor_gain_crossover_json(&self, target: &JsValue) -> Result<String, JsValue> {
+        let r = self
+            .0
+            .successor_gain_crossover(js_u32(target, "target token")? as usize)
+            .map_err(js_error)?;
+        serde_json::to_string(&r).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=successorLogitsAtGain)]
+    pub fn successor_logits_at_gain(
+        &self,
+        gain: &JsValue,
+    ) -> Result<Option<Float32Array>, JsValue> {
+        let g = gain
+            .as_f64()
+            .ok_or_else(|| js_error("expected a numeric gain"))?;
+        Ok(self
+            .0
+            .successor_logits_at_gain(g)
+            .map_err(js_error)?
+            .map(|t| Float32Array::from(t.data())))
+    }
     #[wasm_bindgen(js_name=selectionJson)]
     pub fn selection_json(&self) -> Result<Option<String>, JsValue> {
         self.0
@@ -1371,6 +1394,33 @@ pub struct CausalLmBoundRoleGenerationCheckpoint {
 
 #[wasm_bindgen]
 impl NativeCausalLm {
+    /// Training-shape quote in f32-sized words. Takes no token IDs and performs no prefill.
+    #[wasm_bindgen(js_name = boundRoleContinuationBudgetJson)]
+    pub fn bound_role_continuation_budget_json(
+        &self,
+        path: &JsString,
+        prefix_tokens: &JsValue,
+        suffix_tokens: &JsValue,
+        decisions: &JsValue,
+        position: &JsValue,
+        binding_json: &JsString,
+    ) -> Result<String, JsValue> {
+        let site = geometry_site(path)?;
+        let binding = small_json::<CausalLmRoleBinding>(binding_json, "role binding")?;
+        let budget = self
+            .model
+            .bound_role_continuation_budget(
+                &site,
+                js_u32(prefix_tokens, "prefix length")? as usize,
+                js_u32(suffix_tokens, "suffix length")? as usize,
+                js_u32(position, "cue position")? as usize,
+                js_u32(decisions, "target decisions")? as usize,
+                &binding,
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&budget).map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = prepareBoundRolePrefix)]
     pub fn prepare_bound_role_prefix(
         &self,
@@ -2080,6 +2130,24 @@ impl NativeCausalLmBoundRoleArtifact {
     ) -> Result<Self, JsValue> {
         self.with_span_successor_trust_transfer(feature, marker, anchors, "sigmoid")
     }
+    #[wasm_bindgen(getter,js_name=spanSuccessorTrustWindowJson)]
+    pub fn span_successor_trust_window_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_successor_trust_window().map_err(js_error)?)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessorTrustMidpoint)]
+    pub fn with_span_successor_trust_midpoint(
+        &self,
+        coordinate: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let x = coordinate
+            .as_f64()
+            .ok_or_else(|| js_error("expected a numeric midpoint"))?;
+        self.0
+            .with_span_successor_trust_midpoint(x)
+            .map(Self)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(getter,js_name=spanSuccessorTrustPolicyJson)]
     pub fn span_successor_trust_policy_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.0.span_successor_trust_policy()).map_err(js_error)
@@ -2196,6 +2264,58 @@ impl NativeCausalLmBoundRoleArtifact {
             .prepare_span_bypass_reference(&prompt.0, n)
             .map(|r| NativeCausalLmSpanBypassReference(Arc::new(r)))
             .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=fitSpanGainCalibration)]
+    pub fn fit_span_gain_calibration(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        required_copy_margin: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        self.fit_span_gain_calibration_with_constraint(
+            copies,
+            references,
+            required_copy_margin,
+            "soft",
+        )
+    }
+    #[wasm_bindgen(js_name=fitSpanGainCalibrationWithConstraint)]
+    pub fn fit_span_gain_calibration_with_constraint(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        required_copy_margin: &JsValue,
+        delegate_constraint: &str,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        self.fit_span_gain_calibration_with_objective(
+            copies,
+            references,
+            required_copy_margin,
+            delegate_constraint,
+            "latent_mse",
+        )
+    }
+    #[wasm_bindgen(js_name=fitSpanGainCalibrationWithObjective)]
+    pub fn fit_span_gain_calibration_with_objective(
+        &self,
+        copies: &NativeCausalLmSourceRadiusCases,
+        references: &NativeCausalLmSpanBypassReferences,
+        required_copy_margin: &JsValue,
+        delegate_constraint: &str,
+        objective: &str,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let constraint = DelegateGainConstraint::parse(delegate_constraint).map_err(js_error)?;
+        let objective = GainCalibrationObjective::parse(objective).map_err(js_error)?;
+        let gap = required_copy_margin
+            .as_f64()
+            .ok_or_else(|| js_error("expected numeric copy clearance"))?;
+        let cs = copies.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let rs = references.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .fit_span_gain_calibration_with_objective(&cs, &rs, gap, constraint, objective)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }
     #[wasm_bindgen(js_name=proposeSpanDelegationStep)]
     pub fn propose_span_delegation_step(

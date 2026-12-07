@@ -316,6 +316,58 @@ impl NativeCausalLmBoundRoleGenerator {
         Ok(ids)
     }
 
+    fn next_readout(&self) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
+        match self.generated_ids().last() {
+            Some(&id) => self.readout.with_suffix(&[id]),
+            None => Ok(self.readout.clone()),
+        }
+    }
+
+    pub(super) fn direct_gain_projection(
+        &self,
+        gain: f64,
+    ) -> CausalLmResult<(super::bound_role_scoped_projection::DirectGainRow, usize)> {
+        if self.decoding.is_some() {
+            return Err("direct gain inspection requires unfiltered greedy decoding".into());
+        }
+        if !(0. ..=1.).contains(&gain) {
+            return Err("successor gain must be finite and in [0,1]".into());
+        }
+        let view = self.next_readout()?;
+        let c = &self.cue;
+        Ok((
+            c.mixed
+                .at_decision(self.generated_ids().len())
+                .direct_gain_row(&view, &c.shared, c.gain, c.site, gain)?,
+            view.layout().0.token_count(),
+        ))
+    }
+
+    pub(super) fn inspect_successor_crossing(
+        &self,
+        parent: &str,
+        target: usize,
+    ) -> CausalLmResult<crate::causal_lm::span_crossover::SpanGainCrossover> {
+        use crate::causal_lm::span_crossover::{compare, GainContext};
+        if target >= self.readout.layout().0.model.config.vocabulary {
+            return Err("target outside vocabulary".into());
+        }
+        let (row, evaluated_tokens) = self.direct_gain_projection(0.)?;
+        compare(
+            row.logits.data(),
+            target,
+            row.weight,
+            row.columns,
+            row.deployed,
+            GainContext {
+                parent,
+                route: &self.artifact_id,
+                decision: self.generated_ids().len() + 1,
+                evaluated_tokens,
+            },
+        )
+    }
+
     fn advance_one(&mut self, reported: bool) -> CausalLmResult<Option<(Decision, Tensor)>> {
         if self.finished() {
             return Ok(None);
@@ -327,10 +379,7 @@ impl NativeCausalLmBoundRoleGenerator {
             .and_then(|p| p.role_release)
             .map(CausalLmBoundRoleRelease::from)
             .map(|release| release.scale(completed));
-        let next = match self.generated_ids().last() {
-            Some(&id) => self.readout.with_suffix(&[id])?,
-            None => self.readout.clone(),
-        };
+        let next = self.next_readout()?;
         let c = &self.cue;
         let (_, scores) = c.mixed.at_decision(completed).project_at(
             &next,

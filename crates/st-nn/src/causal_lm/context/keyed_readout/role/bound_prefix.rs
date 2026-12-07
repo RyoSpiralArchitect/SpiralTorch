@@ -51,6 +51,41 @@ impl NativeCausalLm {
             .ids)
     }
 
+    /// Quote the fixed-binding training path before inspecting a single token or label.
+    /// Matches prepare_bound_role_prefix, a cue inside its suffix, and prepare_continuation.
+    /// Token identity, membership of the cue in the two bound keys, and gold IDs still
+    /// require actual input admission. This does not reserve memory for a bank of answers.
+    pub fn bound_role_continuation_budget(
+        &self,
+        path: &str,
+        prefix_tokens: usize,
+        suffix_tokens: usize,
+        position: usize,
+        decisions: usize,
+        binding: &CausalLmRoleBinding,
+    ) -> CausalLmResult<crate::causal_lm::CausalLmBoundRoleContinuationBudget> {
+        use crate::causal_lm::CausalLmBoundRoleContinuationBudget as Budget;
+        let offset = Budget::last_offset(decisions)?;
+        let ceiling = isize::MAX as usize / 4;
+        let a = self.bound_role_prefix_admission(path, prefix_tokens, ceiling, binding)?;
+        let start = checked_suffix_end(self, prefix_tokens, suffix_tokens, a.kv_limit)?;
+        if !(prefix_tokens..start).contains(&position) {
+            return Err("bound role suffix must contain the route position".into());
+        }
+        let (last_snapshot_tokens, required_cache_values) =
+            Budget::snapshot_words(self, start, offset, a.kv_limit, binding.axes.len())?;
+        Ok(Budget {
+            required_cache_values,
+            retained_snapshot_upper_values: Budget::retained_upper(
+                required_cache_values,
+                decisions,
+            )?,
+            snapshot_limit_values: CausalLmBoundRoleReleasePlan::MAX_SNAPSHOT_VALUES,
+            last_snapshot_tokens,
+            decisions,
+        })
+    }
+
     /// Prefill once for several query suffixes. Both content binding positions
     /// must already exist in these IDs; no supervision or route ID is read here.
     pub fn prepare_bound_role_prefix(

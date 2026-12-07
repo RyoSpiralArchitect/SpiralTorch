@@ -163,13 +163,9 @@ pub(super) fn admit_continuation_snapshots(
     view: &NativeCausalLmBoundRoleReadout,
     steps: usize,
 ) -> CausalLmResult<()> {
-    if !(1..=CausalLmBoundRoleContinuationPlan::MAX_STEPS).contains(&steps) {
-        return Err("invalid continuation snapshot count".into());
-    }
-    snapshot_bound(view, steps - 1)?
-        .checked_mul(steps)
-        .filter(|&n| n <= CausalLmBoundRoleReleasePlan::MAX_SNAPSHOT_VALUES)
-        .ok_or("bound role continuation exceeds retained prefix budget")?;
+    use crate::causal_lm::CausalLmBoundRoleContinuationBudget as Budget;
+    let offset = Budget::last_offset(steps)?;
+    Budget::retained_upper(snapshot_bound(view, offset)?, steps)?;
     Ok(())
 }
 

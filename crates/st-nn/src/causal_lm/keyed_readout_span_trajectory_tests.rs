@@ -20,6 +20,61 @@ fn answers(
 }
 
 #[test]
+fn training_cache_quote_is_minimal_and_does_not_prefill_or_consume_the_last_target() {
+    use crate::causal_lm::decoder::work_counts;
+    let m = model();
+    let pre = [2, 1, 5];
+    let suffix = [2, 5];
+    let binding = CausalLmRoleBinding {
+        positions: [0, 2],
+        axes: vec![0, 2],
+    };
+    let quote =
+        |p, s, position, n| m.bound_role_continuation_budget(SITE, p, s, position, n, &binding);
+    work_counts::take();
+    let budgets = [1, 2, 3].map(|n| quote(pre.len(), suffix.len(), 3, n).unwrap());
+    assert!(quote(3, 2, 3, 0).is_err());
+    assert!(quote(3, 2, 3, 33).is_err());
+    assert!(quote(3, 2, 2, 1).is_err());
+    assert!(quote(3, 2, 5, 1).is_err());
+    assert!(quote(3, 0, 3, 1).is_err());
+    assert!(quote(3, usize::MAX, 3, 2).is_err());
+    assert!(quote(2, 2, 2, 1).is_err()); // second anchor outside prefix
+    assert!(m
+        .bound_role_continuation_budget("not-a-site", 3, 2, 3, 1, &binding)
+        .is_err());
+    assert_eq!(work_counts::take(), [0, 0, 0]);
+    for b in budgets {
+        let end = pre.len() + suffix.len() + b.decisions - 1;
+        assert_eq!(b.last_snapshot_tokens, end);
+        assert_eq!(
+            b.required_cache_values,
+            m.context_cache_values(end, CAP).unwrap() + m.config.width + 3
+        );
+        assert_eq!(
+            b.retained_snapshot_upper_values,
+            b.required_cache_values * b.decisions
+        );
+        assert!(b.retained_snapshot_upper_values <= b.snapshot_limit_values);
+        let prepare = |cap| -> crate::causal_lm::CausalLmResult<_> {
+            let prefix = m.prepare_bound_role_prefix(SITE, &pre, cap, binding.clone())?;
+            let v = prefix.bind_suffix_from_prefix_keys(&suffix, 3)?;
+            v.prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+                targets: vec![
+                    CausalLmBoundRoleContinuationTarget {
+                        token_id: 4,
+                        foil_id: None
+                    };
+                    b.decisions
+                ],
+            })
+        };
+        assert!(prepare(b.required_cache_values).is_ok());
+        assert!(prepare(b.required_cache_values - 1).is_err());
+    }
+}
+
+#[test]
 fn full_span_ce_fits_through_the_stop_and_does_not_overweight_a_long_answer() {
     let m = model();
     let p = m
@@ -348,6 +403,9 @@ fn located_query_does_not_widen_its_parent_and_abstention_uses_the_original_deco
         .is_err());
     let cursor = h.span_query_generator(&p, &ids, policy, 1).unwrap();
     assert_eq!(cursor.observation().cue_position, Some(4));
+    assert!(cursor.successor_gain_crossover(4).is_err());
+    assert!(cursor.successor_logits_at_gain(0.5).is_err());
+    assert_eq!(cursor.finish_reason(), None);
     assert_eq!(cursor.observation().boundary_position, Some(6));
     assert_eq!(cursor.parent_id(), h.artifact_id());
     assert_ne!(
@@ -382,6 +440,8 @@ fn located_query_does_not_widen_its_parent_and_abstention_uses_the_original_deco
     }
     let mut cursor = h.span_query_generator(&p, &bad, policy, 2).unwrap();
     assert_eq!(cursor.observation().reason, "ambiguous_query_key");
+    assert!(cursor.successor_gain_crossover(4).is_err());
+    assert!(cursor.successor_logits_at_gain(0.5).is_err());
     let mut ordinary = NativeCausalLmContext::new(m, pre.to_vec(), CAP)
         .unwrap()
         .with_suffix(&bad)
@@ -392,6 +452,8 @@ fn located_query_does_not_widen_its_parent_and_abstention_uses_the_original_deco
             ordinary.append(s.token_id).unwrap();
         }
     }
+    assert!(cursor.successor_gain_crossover(4).unwrap().is_none());
+    assert!(cursor.successor_logits_at_gain(0.5).unwrap().is_none());
     assert_eq!(pin, h.to_json().unwrap());
 }
 

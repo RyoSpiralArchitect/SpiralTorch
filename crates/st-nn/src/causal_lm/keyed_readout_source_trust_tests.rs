@@ -198,6 +198,15 @@ fn mixed_answer_trust_is_fitted_only_from_physical_tags_and_keeps_legacy_admissi
                 .unwrap()
         };
         let raw = head.to_json().unwrap();
+        assert!(head.fit_span_gain_calibration(&[], &rs, 0.).is_err());
+        assert!(head.fit_span_gain_calibration(&cs, &[], 0.).is_err());
+        for gap in [-1., f64::NAN, f64::INFINITY] {
+            assert!(head.fit_span_gain_calibration(&cs, &rs, gap).is_err());
+        }
+        assert!(head
+            .fit_span_gain_calibration(&cs, &[&reference, &reference], 0.)
+            .is_err());
+        assert_eq!(head.to_json().unwrap(), raw);
         let legacy = head
             .propose_span_delegation_step(&cs, &rs, BypassMargin, 0.25, 4)
             .unwrap();
@@ -252,6 +261,30 @@ fn mixed_answer_trust_is_fitted_only_from_physical_tags_and_keeps_legacy_admissi
             1.
         );
         let child = update.artifact.unwrap();
+        let saved = child.to_json().unwrap();
+        assert_eq!(head.span_successor_trust_window().unwrap().midpoint, None);
+        assert!(head.with_span_successor_trust_midpoint(0.).is_err());
+        assert!(ordinary.span_successor_trust_window().is_err());
+        assert!(root.span_successor_trust_window().is_err());
+        let shifted = child.with_span_successor_trust_midpoint(0.375).unwrap();
+        let window = shifted.span_successor_trust_window().unwrap();
+        assert_eq!(window.midpoint, Some(0.375));
+        assert_eq!(window.artifact_id, shifted.artifact_id());
+        assert_eq!(
+            shifted
+                .without_span_successor_trust()
+                .unwrap()
+                .artifact_id(),
+            source.artifact_id()
+        );
+        assert_eq!(
+            shifted
+                .with_span_successor_trust_midpoint(0.)
+                .unwrap()
+                .artifact_id(),
+            child.artifact_id()
+        );
+        assert_eq!(child.to_json().unwrap(), saved);
         let trial = update.report.attempts.last().unwrap();
         assert_eq!(
             trial.trial_weights.as_deref(),

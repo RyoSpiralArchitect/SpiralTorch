@@ -5,7 +5,7 @@ use super::bound_role_release::scaled_role;
 use super::bound_role_rotation::Frame;
 use super::decision_landmarks::StoredLandmarks;
 use super::source_plane::StoredSourcePlane;
-use super::suffix_readout::StoredSuffixReadout;
+use super::suffix_readout::{StoredSuffixReadout, SuccessorBasis};
 use super::*;
 
 #[derive(Clone)]
@@ -83,7 +83,74 @@ impl BoundRoleMix {
     }
 }
 
+pub(super) struct DirectGainRow {
+    pub(super) logits: Tensor,
+    pub(super) columns: [(usize, f64); 2],
+    pub(super) weight: f64,
+    pub(super) deployed: f64,
+}
+
 impl DecisionMix<'_> {
+    fn successor_terms(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        strength: f32,
+    ) -> CausalLmResult<Option<(SuccessorBasis, f64, f64)>> {
+        let Some((slot, w)) = self
+            .suffix_readout
+            .and_then(|s| s.successor.map(|p| (s, p.weight())))
+            .filter(|(_, w)| *w != 0. && strength != 0.)
+        else {
+            return Ok(None);
+        };
+        let Some(basis) = slot.successor_basis(view, self.completed)? else {
+            return Ok(None);
+        };
+        let trust = slot
+            .successor_trust
+            .map(|g| g.signal(slot, view, self.completed))
+            .transpose()?
+            .map_or(1., |s| s.gain);
+        Ok(Some((basis, f64::from(w), trust)))
+    }
+
+    pub(super) fn direct_gain_row(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        shared: &[f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+        forced: f64,
+    ) -> CausalLmResult<DirectGainRow> {
+        if !(0. ..=1.).contains(&forced) {
+            return Err("successor gain must be finite and in [0,1]".into());
+        }
+        let Some((SuccessorBasis::Logit(columns), weight, deployed)) =
+            self.successor_terms(view, 1.)?
+        else {
+            return Err("this decision has no active direct-logit successor".into());
+        };
+        if weight <= 0. {
+            return Err("successor competition requires a positive direct-logit coefficient".into());
+        }
+        let term = (forced != 0.).then_some((SuccessorBasis::Logit(columns), weight * forced));
+        let (_, logits) = self.project_with_term(
+            view,
+            shared,
+            gain,
+            site,
+            None,
+            &mut BoundRoleProjectionScratch::default(),
+            term,
+        )?;
+        Ok(DirectGainRow {
+            logits,
+            columns,
+            weight,
+            deployed,
+        })
+    }
+
     pub(super) fn project_at<'a>(
         &self,
         view: &NativeCausalLmBoundRoleReadout,
@@ -92,6 +159,23 @@ impl DecisionMix<'_> {
         site: CausalLmRoleSite,
         scale: Option<f32>,
         scratch: &mut BoundRoleProjectionScratch,
+    ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
+        let successor = self
+            .successor_terms(view, scale.unwrap_or(1.))?
+            .and_then(|(basis, w, g)| (g != 0.).then_some((basis, w * g)));
+        self.project_with_term(view, shared, gain, site, scale, scratch, successor)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_with_term<'a>(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        shared: &'a [f32],
+        gain: f32,
+        site: CausalLmRoleSite,
+        scale: Option<f32>,
+        scratch: &mut BoundRoleProjectionScratch,
+        successor: Option<(SuccessorBasis, f64)>,
     ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
         let readout = view.layout().0;
         scratch.features.clear();
@@ -116,24 +200,7 @@ impl DecisionMix<'_> {
         };
         let full = scaled_role(full, scale, &mut scratch.full)?;
         let strength = scale.unwrap_or(1.);
-        let successor = if let Some((slot, w)) = self
-            .suffix_readout
-            .and_then(|s| s.successor.map(|p| (s, p.weight())))
-            .filter(|(_, w)| *w != 0. && strength != 0.)
-        {
-            if let Some(basis) = slot.successor_basis(view, self.completed)? {
-                let trust = slot
-                    .successor_trust
-                    .map(|g| g.signal(slot, view, self.completed))
-                    .transpose()?
-                    .map_or(1., |s| s.gain);
-                (trust != 0.).then_some((basis, f64::from(w) * trust))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+
         let mut extra = self
             .landmarks
             .map(|l| l.displacement(readout.last.data(), self.completed, strength))
