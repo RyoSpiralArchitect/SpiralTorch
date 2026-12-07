@@ -39,3 +39,36 @@ exposes `proposePairedRoleStepJson` on the matching prepared readout. Both
 clients use the Rust implementation. The [Python test](../../bindings/st-py/tests/test_native_paired_role_step.py)
 and [WASM comparison](../../bindings/st-wasm/tests/run_paired_role_step.mjs)
 exercise the same fixture at the history, residual and normalized sites.
+
+## Rotate a learned source plane
+
+A different intervention uses two coordinates: a common gain and a cue-routed
+gain. With the same miniature `model` and `route` from above, fit those gains to
+one observed answer, then change their direction without retraining the decoder:
+
+```python
+from spiraltorch import NativeCausalLmBoundRoleArtifact
+
+view = model.prepare_bound_role_readout(
+    "transformer.h.1.mlp", [2, 1, 7, 0, 4], **route,
+    bind_positions=[2, 4], axes=[0, 1, 2], max_cache_values=256,
+)
+plane = NativeCausalLmBoundRoleArtifact.from_readouts(
+    [view], shared, [0.0] * 9, 0.0, site="normalized",
+).with_source_plane()
+teacher = view.prepare_continuation('{"targets":[{"token_id":5}]}')
+report, fitted = teacher.propose_source_plane_step(plane, [7, 4, 5, 1], max_distance=1/64)
+if fitted is not None:  # A refused trial has no new artifact.
+    turned = fitted.with_source_plane_turn(0.25)
+    cursor = turned.greedy_generator(view, 2)
+    payload, pin = cursor.checkpoint_with_id()
+    resumed = turned.restore_generator(view, payload, expected_id=pin)
+    a, row_a = cursor.step_with_logits()
+    b, row_b = resumed.step_with_logits()
+    assert a["token_id"] == b["token_id"] and row_a.to_f32le_bytes() == row_b.to_f32le_bytes()
+```
+
+Rust exposes `with_source_plane_turn`; WASM exposes `withSourcePlaneTurn`.
+A quarter turn sends `(common, routed)` to `(-routed, common)`. This rotates the
+stored gains, not the logits themselves. An unrepresentable turn is rejected;
+even an exact turn is not guaranteed to improve the answer.

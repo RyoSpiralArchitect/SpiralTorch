@@ -27,6 +27,15 @@ const checkpoint = cursor => {
   return pin(state.payload, state.id);
 };
 const roleWire = role => pin(role.toJson(), role.artifactId);
+const rowWords = row => Array.from(new Uint32Array(Float32Array.from(row).buffer));
+assert.deepEqual(rowWords([-0, 0]), [0x80000000, 0]);
+const scoredStep = cursor => {
+  const [text, row] = cursor.stepWithLogits();
+  const {token_id, evaluated_tokens, logit} = JSON.parse(text);
+  const words = rowWords(row);
+  assert.equal(words[token_id], rowWords([logit])[0]);
+  return {token_id, evaluated_tokens, row_words: words};
+};
 const step = cursor => {
   const {token_id, logit, evaluated_tokens} = JSON.parse(cursor.stepJson());
   return {token_id, logit, evaluated_tokens};
@@ -317,9 +326,19 @@ try {
     assert.notDeepEqual(raw(learned,1),raw(changed,1));
     assert.deepEqual(raw(own(learned.withSourcePlanePolicy('muted')),1),raw(changed,1));
     assert.deepEqual(raw(learned,2),raw(changed,2));
+    for (const invalid of [false, '0', NaN, 0.501]) {
+      assert.throws(() => own(learned.withSourcePlaneTurn(invalid)));
+    }
+    const quarter = own(learned.withSourcePlaneTurn(0.25));
+    const [common,routed] = learned.sourcePlaneGains;
+    assert.deepEqual([...quarter.sourcePlaneGains], [-routed,common]);
+    assert.equal(own(quarter.withSourcePlaneTurn(-0.25)).toJson(), learned.toJson());
+    const rotated = own(quarter.greedyGenerator(low,2));
+    const turn = {role:roleWire(quarter), cut:checkpoint(rotated), first:scoredStep(rotated), after:checkpoint(rotated)};
+    assert.deepEqual(turn.first.row_words, rowWords(raw(quarter,1)));
     const c=own(learned.greedyGenerator(low,2)),cut=checkpoint(c);
     const first=step(c),after=checkpoint(c);
-    return {role:roleWire(learned),prior:changed.artifactId,first_row:raw(learned,1),cut,first,after,next:step(c)};
+    return {role:roleWire(learned),prior:changed.artifactId,first_row:raw(learned,1),cut,first,after,next:step(c),turn};
   })();
   const centered = (() => {
     const sample=(k,t,f)=>own(low.prepareContinuation(JSON.stringify({targets:[{token_id:k},{token_id:t,foil_id:f}]})));
@@ -443,8 +462,17 @@ try {
   if (peerPath) {
     const peer = JSON.parse(readFileSync(peerPath));
     if ('source_plane' in peer || 'source_plane_contract' in peer) {
-      assert.equal(peer.source_plane_contract,'spiraltorch.first_source_plane_bridge.v1');
-      const x=peer.source_plane;assert.deepEqual(x,sourcePlane);
+      const v=peer.source_plane_contract;
+      const {turn,...legacy}=sourcePlane;
+      assert(['spiraltorch.first_source_plane_bridge.v1','spiraltorch.first_source_plane_bridge.v2'].includes(v));
+      const x=peer.source_plane;
+      assert.deepEqual(x,v.endsWith('.v1') ? legacy : sourcePlane);
+      if (x.turn) {
+        const art = own(Type.fromJson(x.turn.role.payload,x.turn.role.id));
+        const replay = own(art.restoreGenerator(low,x.turn.cut.payload,x.turn.cut.id));
+        assert.deepEqual(scoredStep(replay), turn.first);
+        assert.deepEqual(checkpoint(replay), x.turn.after);
+      }
       const role=own(Type.fromJson(x.role.payload,x.role.id));
       assert.deepEqual(step(own(role.restoreGenerator(low,x.cut.payload,x.cut.id))),x.first);
       assert.deepEqual(step(own(role.restoreGenerator(low,x.after.payload,x.after.id))),x.next);
@@ -535,7 +563,7 @@ try {
     cue_carrier_contract: 'spiraltorch.prefix_cue_carrier_bridge.v1', cue_carrier: carrier,
     decision_landmark_contract: 'spiraltorch.decision_landmark_bridge.v1', decision_landmarks: landmarks,
     centered_contract:'spiraltorch.centered_pair_bridge.v1',centered_decision:centered,
-    source_plane_contract:'spiraltorch.first_source_plane_bridge.v1',source_plane:sourcePlane,
+    source_plane_contract:'spiraltorch.first_source_plane_bridge.v2',source_plane:sourcePlane,
   }) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({artifact: wires.full.id, checkpoint: cut.id, shifts, peer_replay: peerReplay}));
 } finally {
