@@ -5,6 +5,21 @@ wasm-bindgen surface exposed by this crate. Copy the file next to the generated
 JavaScript glue (e.g. into the `pkg/` directory produced by `wasm-pack`) and reference it
 from your bundler's `types` field to enable editor completion and static checking.
 
+To check the native language-model declarations against an actual web build,
+run these commands from the repository root (tested with TypeScript 5.9):
+
+```sh
+wasm-pack build bindings/st-wasm --target web --dev -- \
+  --locked --no-default-features --features nn,wasm-gpt2-blob-import
+tsc --strict --noEmit --target es2022 --lib es2022,dom,esnext.disposable \
+  --module esnext --moduleResolution bundler bindings/st-wasm/types/spiraltorch-wasm.d.ts \
+  bindings/st-wasm/tests/native_causal_lm_surface_types.ts bindings/st-wasm/tests/native_causal_lm_types.ts
+```
+
+This checks class and member names against the generated declarations, not numerical
+equivalence. The Python/Node content bridge separately compares rotated artifact
+IDs and the actual next-token logit row after restoration.
+
 ## Building
 
 Prerequisite: install `wasm-pack` and make sure it is available on `PATH`.

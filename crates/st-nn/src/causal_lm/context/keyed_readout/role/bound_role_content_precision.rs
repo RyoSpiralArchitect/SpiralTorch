@@ -32,9 +32,10 @@ pub struct CausalLmBoundRoleContentPrecision {
 }
 
 impl NativeCausalLmBoundRoleArtifact {
-    /// Probe the primary fixed contrast, not a later companion shift. No target IDs,
+    /// At the first decision, probe the primary fixed contrast through the vocabulary
+    /// head, before any post-projection companion or direct-logit adjustment. No target IDs,
     /// vocabulary projection, decoder replay, gradient, or parameter update.
-    /// Compare the reference cast to a separately observed deployed logit.
+    /// Compare the reference cast to deployed logits only when those adjustments are inactive.
     pub fn normalized_content_precision(
         &self,
         readout: &NativeCausalLmBoundRoleReadout,

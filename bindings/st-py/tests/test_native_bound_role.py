@@ -1,5 +1,6 @@
 """Native preparation, matrix inference and guarded learning share one binding."""
 
+import ast
 import json
 import math
 from pathlib import Path
@@ -31,6 +32,31 @@ class BoundRoleTest(unittest.TestCase):
         return self.model.prepare_bound_role_readout(
             SITE, ids, **route, **{**config, **kwargs}
         )
+
+    def test_native_causal_lm_exports_are_public_and_declared_in_the_shipped_stub(self):
+        from spiraltorch import spiraltorch as native
+
+        stub = ast.parse(Path(st.__file__).with_name("__init__.pyi").read_bytes())
+        declared = {
+            node.name: {
+                member.name for member in node.body if isinstance(member, ast.FunctionDef)
+            } | {
+                member.target.id for member in node.body
+                if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+            }
+            for node in stub.body if isinstance(node, ast.ClassDef)
+        }
+        classes = {
+            name: cls for name, cls in vars(native).items()
+            if name.startswith("NativeCausalLm") and isinstance(cls, type)
+        }
+        self.assertIn("NativeCausalLmBoundRoleArtifact", classes)
+        for name, cls in classes.items():
+            with self.subTest(name=name):
+                self.assertIs(getattr(st, name, None), cls)
+                self.assertIn(name, declared)
+                members = {key for key in vars(cls) if not key.startswith("_")}
+                self.assertEqual(members - declared[name], set())
 
     def test_scored_step_returns_an_owned_spiraltorch_tensor(self):
         ids = [2, 1, 7, 0, 4]

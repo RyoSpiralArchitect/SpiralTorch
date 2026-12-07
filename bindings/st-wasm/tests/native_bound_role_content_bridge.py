@@ -31,6 +31,18 @@ def f32_bytes(row):
     return struct.pack(f"<{len(row)}f", *row)
 
 
+def row_words(data):
+    return [word for word, in struct.iter_unpack("<I", data)]
+
+
+def scored_step(cursor):
+    report, row = cursor.step_with_logits()
+    words = row_words(row.to_f32le_bytes())
+    token = report["token_id"]
+    assert words[token] == row_words(f32_bytes([report["logit"]]))[0]
+    return dict(token_id=token, evaluated_tokens=report["evaluated_tokens"], row_words=words)
+
+
 def companion_witness(role_type, primary, view, spec, case, peer):
     history = spec["prefix"] + spec["suffix"]
 
@@ -193,15 +205,40 @@ def matched_witness(role_type, scheduled, view, spec, peer):
     assert f32_bytes(raw(learned, 1)) != f32_bytes(raw(updated, 1))
     assert f32_bytes(raw(learned.with_source_plane_policy("muted"), 1)) == f32_bytes(raw(updated, 1))
     assert f32_bytes(raw(learned, 2)) == f32_bytes(raw(updated, 2))
+    for invalid in (False, "0", float("nan"), 0.501):
+        try:
+            learned.with_source_plane_turn(invalid)
+        except (TypeError, ValueError, RuntimeError):
+            pass
+        else:
+            raise AssertionError("source-plane turn accepted an invalid angle")
+    quarter = learned.with_source_plane_turn(0.25)
+    common, routed = learned.source_plane_gains
+    assert f32_bytes(quarter.source_plane_gains) == f32_bytes([-routed, common])
+    assert quarter.with_source_plane_turn(-0.25).to_json() == learned.to_json()
+    assert row_words(f32_bytes([-0.0, 0.0])) == [0x80000000, 0]
+    rotated = quarter.greedy_generator(low, 2)
+    turn = dict(role=wire(quarter), cut=checkpoint(rotated), first=scored_step(rotated),
+                after=checkpoint(rotated))
+    assert turn["first"]["row_words"] == row_words(f32_bytes(raw(quarter, 1)))
     c = learned.greedy_generator(low, 2)
     cut, first = checkpoint(c), step(c)
     after, following = checkpoint(c), step(c)
     plane = dict(role=wire(learned), prior=updated.artifact_id, first_row=raw(learned, 1),
-                 cut=cut, first=first, after=after, next=following)
+                 cut=cut, first=first, after=after, next=following,
+                 turn=turn)
     if "source_plane" in peer or "source_plane_contract" in peer:
-        assert peer["source_plane_contract"] == "spiraltorch.first_source_plane_bridge.v1"
+        version = peer["source_plane_contract"]
+        assert version in ("spiraltorch.first_source_plane_bridge.v1", "spiraltorch.first_source_plane_bridge.v2")
         x = peer["source_plane"]
-        assert x == plane
+        assert x == ({k: v for k, v in plane.items() if k != "turn"} if version.endswith(".v1") else plane)
+        if "turn" in x:
+            sent = x["turn"]["role"]
+            restored_turn = role_type.from_json(sent["payload"], expected_id=sent["id"])
+            state = x["turn"]["cut"]
+            replay = restored_turn.restore_generator(low, state["payload"], expected_id=state["id"])
+            assert scored_step(replay) == x["turn"]["first"]
+            assert checkpoint(replay) == x["turn"]["after"]
         rec = role_type.from_json(x["role"]["payload"], expected_id=x["role"]["id"])
         for key, expected in [("cut", "first"), ("after", "next")]:
             assert step(rec.restore_generator(low, x[key]["payload"], expected_id=x[key]["id"])) == x[expected]
@@ -423,7 +460,7 @@ def run(st, spec, readout, case, peer):
                 cue_carrier_contract="spiraltorch.prefix_cue_carrier_bridge.v1", cue_carrier=carrier,
                 decision_landmark_contract="spiraltorch.decision_landmark_bridge.v1", decision_landmarks=landmarks,
                 centered_contract="spiraltorch.centered_pair_bridge.v1", centered_decision=centered,
-                source_plane_contract="spiraltorch.first_source_plane_bridge.v1", source_plane=plane)
+                source_plane_contract="spiraltorch.first_source_plane_bridge.v2", source_plane=plane)
 
 
 def main():
