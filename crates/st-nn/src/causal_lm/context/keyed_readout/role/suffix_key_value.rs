@@ -55,6 +55,18 @@ pub(in super::super) enum KeyValueLayout {
         assignment: CausalLmSuffixKeyValueAssignment,
     },
 }
+pub(super) fn embedding_coordinate(
+    view: &NativeCausalLmBoundRoleReadout,
+    query: usize,
+    [a, b]: [usize; 2],
+) -> CausalLmResult<f64> {
+    let keyed = view.layout().0;
+    let rows = keyed.model.token.gather_rows(&[query, a, b])?;
+    let (q, keys) = rows.data().split_at(keyed.width());
+    let (a, b) = keys.split_at(keyed.width());
+    coordinate(q, a, b)
+}
+
 impl KeyValueLayout {
     pub(super) fn slots(self) -> [usize; 2] {
         match self {
@@ -112,6 +124,21 @@ impl KeyValueLayout {
         }
     }
 
+    pub(super) fn address(
+        self,
+        view: &NativeCausalLmBoundRoleReadout,
+        [k0, k1]: [usize; 2],
+    ) -> CausalLmResult<f64> {
+        let query = view.layout().0.role_route()?.observed_id;
+        let mut s = embedding_coordinate(view, query, [k0, k1])?;
+        let [left, right] = view.bound_token_ids();
+        if self.assignment() == CausalLmSuffixKeyValueAssignment::BoundOrderControl && left > right
+        {
+            s = -s;
+        }
+        Ok(s)
+    }
+
     pub(super) fn correction(
         self,
         view: &NativeCausalLmBoundRoleReadout,
@@ -124,8 +151,6 @@ impl KeyValueLayout {
         if ids[g0] != ids[g1] {
             return Ok(Vec::new());
         }
-        let keyed = view.layout().0;
-        let route = keyed.role_route()?;
         // In span mode a generated key-looking ID must never become a declaration.
         let keys = match header_before {
             Some(before) => view.bound_keys_before(before),
@@ -134,20 +159,7 @@ impl KeyValueLayout {
         let Some([k0, k1]) = keys else {
             return Ok(Vec::new());
         };
-        let rows = keyed
-            .model
-            .token
-            .gather_rows(&[route.observed_id, k0, k1])?;
-        let width = keyed.width();
-        let (q, keys) = rows.data().split_at(width);
-        let (a, b) = keys.split_at(width);
-        // Equal embeddings (even from different IDs) are an ambiguous, uniform address.
-        let mut s = coordinate(q, a, b)?;
-        let [left, right] = view.bound_token_ids();
-        if self.assignment() == CausalLmSuffixKeyValueAssignment::BoundOrderControl && left > right
-        {
-            s = -s;
-        }
+        let s = self.address(view, [k0, k1])?;
         if s == 0. {
             return Ok(Vec::new());
         }

@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-/// Stages of a bounded tied GPT-2 import. The ready event follows assembly.
+/// Stages of a bounded GPT-2 import. The ready event follows assembly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CausalLmGpt2ImportPhase {

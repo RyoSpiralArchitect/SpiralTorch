@@ -282,18 +282,14 @@ impl NativeCausalLmBoundRoleArtifact {
         max_new_tokens: usize,
         policy: CausalLmSpanInventoryPolicy,
     ) -> CausalLmResult<usize> {
-        let ceiling = isize::MAX as usize / 4;
-        let (a, _) = self.inventory_admission(model, path, prefix_tokens, ceiling, policy)?;
-        let end = CachedRolePrefix::admit_extent(
+        let (a, _) = self.inventory_admission(
             model,
+            path,
             prefix_tokens,
-            suffix_tokens,
-            max_new_tokens,
-            a.kv_limit,
+            CachedRolePrefix::QUOTE_LIMIT,
+            policy,
         )?;
-        let kv = model.context_cache_values(end, a.kv_limit)?;
-        // Derive the reservation from the actual runtime rather than copying its formula.
-        Ok(kv + (ceiling - a.kv_limit))
+        CachedRolePrefix::query_requirement(model, prefix_tokens, suffix_tokens, max_new_tokens, &a)
     }
 
     pub fn prepare_span_inventory(

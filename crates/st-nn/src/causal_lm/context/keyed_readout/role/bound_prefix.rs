@@ -23,19 +23,32 @@ pub(super) struct CachedRolePrefix {
 }
 
 impl NativeCausalLm {
-    fn bound_role_prefix_admission(
+    pub(super) fn bound_role_prefix_admission(
         &self,
         path: &str,
         steps: usize,
         cache_values: usize,
         binding: &CausalLmRoleBinding,
     ) -> CausalLmResult<ReadoutAdmission> {
-        let cap = binding.admit(steps, self.config.width, cache_values)?;
-        // Reserve the late route multiplier now, and a terminal row for each child.
-        let cap = cap
+        self.readout_admission(
+            path,
+            steps,
+            self.bound_role_readout_cap(steps, cache_values, binding)?,
+            None,
+        )
+    }
+
+    fn bound_role_readout_cap(
+        &self,
+        steps: usize,
+        cap: usize,
+        binding: &CausalLmRoleBinding,
+    ) -> CausalLmResult<usize> {
+        // Reserve the late route multiplier before the terminal row and decoder history.
+        binding
+            .admit(steps, self.config.width, cap)?
             .checked_sub(1)
-            .ok_or("bound role prefix needs room for the route multiplier")?;
-        self.readout_admission(path, steps, cap, None)
+            .ok_or_else(|| "bound role prefix needs room for the route multiplier".into())
     }
 
     /// Admit the seed and all reserved readout state before extracting IDs.
@@ -49,6 +62,41 @@ impl NativeCausalLm {
         Ok(self
             .bound_role_prefix_admission(path, steps, cache_values, binding)?
             .ids)
+    }
+
+    /// Quote the fixed-binding training path before inspecting a single token or label.
+    /// Matches prepare_bound_role_prefix, a cue inside its suffix, and prepare_continuation.
+    /// Token identity, membership of the cue in the two bound keys, and gold IDs still
+    /// require actual input admission. This does not reserve memory for a bank of answers.
+    pub fn bound_role_continuation_budget(
+        &self,
+        path: &str,
+        prefix_tokens: usize,
+        suffix_tokens: usize,
+        position: usize,
+        decisions: usize,
+        binding: &CausalLmRoleBinding,
+    ) -> CausalLmResult<crate::causal_lm::CausalLmBoundRoleContinuationBudget> {
+        use crate::causal_lm::CausalLmBoundRoleContinuationBudget as Budget;
+        let offset = Budget::last_offset(decisions)?;
+        let ceiling = isize::MAX as usize / 4;
+        let a = self.bound_role_prefix_admission(path, prefix_tokens, ceiling, binding)?;
+        let start = checked_suffix_end(self, prefix_tokens, suffix_tokens, a.kv_limit)?;
+        if !(prefix_tokens..start).contains(&position) {
+            return Err("bound role suffix must contain the route position".into());
+        }
+        let (last_snapshot_tokens, required_cache_values) =
+            Budget::snapshot_words(self, start, offset, a.kv_limit, binding.axes.len())?;
+        Ok(Budget {
+            required_cache_values,
+            retained_snapshot_upper_values: Budget::retained_upper(
+                required_cache_values,
+                decisions,
+            )?,
+            snapshot_limit_values: CausalLmBoundRoleReleasePlan::MAX_SNAPSHOT_VALUES,
+            last_snapshot_tokens,
+            decisions,
+        })
     }
 
     /// Prefill once for several query suffixes. Both content binding positions
@@ -115,6 +163,30 @@ impl CachedRolePrefix {
         Ok(n)
     }
 
+    pub(super) const QUOTE_LIMIT: usize = isize::MAX as usize / 4;
+
+    /// Convert the admitted KV extent back to the caller's total persistent-word budget.
+    pub(super) fn query_requirement(
+        model: &NativeCausalLm,
+        prefix: usize,
+        suffix: usize,
+        horizon: usize,
+        admission_at_limit: &ReadoutAdmission,
+    ) -> CausalLmResult<usize> {
+        Self::query_words(model, prefix, suffix, horizon, admission_at_limit.kv_limit)
+    }
+    fn query_words(
+        model: &NativeCausalLm,
+        prefix: usize,
+        suffix: usize,
+        horizon: usize,
+        limit: usize,
+    ) -> CausalLmResult<usize> {
+        let last = Self::admit_extent(model, prefix, suffix, horizon, limit)?;
+        let kv = model.context_cache_values(last, limit)?;
+        Ok(kv + (Self::QUOTE_LIMIT - limit))
+    }
+
     pub(super) fn admit_extent(
         model: &NativeCausalLm,
         prefix: usize,
@@ -160,6 +232,12 @@ impl CachedRolePrefix {
     }
 }
 impl NativeCausalLmBoundRolePrefix {
+    pub(super) fn query_words(&self, n: usize, horizon: usize) -> CausalLmResult<usize> {
+        let m = &self.cache.model;
+        let count = self.token_count();
+        let cap = m.bound_role_readout_cap(count, CachedRolePrefix::QUOTE_LIMIT, &self.binding)?;
+        CachedRolePrefix::query_words(m, count, n, horizon, m.readout_kv_limit(cap, false)?)
+    }
     pub(super) fn query_runtime(
         &self,
     ) -> (&NativeCausalLm, (usize, usize), bool, &CausalLmRoleBinding) {
@@ -172,6 +250,14 @@ impl NativeCausalLmBoundRolePrefix {
     }
     pub(super) fn has_distinct_query_anchors(&self) -> bool {
         self.observation.distinct_anchors
+    }
+
+    pub(super) fn physical_query_digest(&self, suffix: &[usize]) -> [u8; 32] {
+        self.cache
+            .history
+            .with_suffix(suffix)
+            .preparation_digests()
+            .0
     }
 
     pub(super) fn query_keys(&self) -> [usize; 2] {

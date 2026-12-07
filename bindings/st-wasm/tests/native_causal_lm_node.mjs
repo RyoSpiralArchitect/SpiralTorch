@@ -52,7 +52,7 @@ report.keyed_next_token = checkKeyedReadout(M,models,process.env.ST_KEYED_READOU
 report.cached = checkCachedSuffix(M, models);
 report.chunked_prefill = checkChunkedPrefill(M, models);
 if (process.env.ST_REQUIRE_GPT2_BLOB === '1' || typeof M.NativeCausalLm.fromGpt2Blob === 'function') {
-  report.gpt2_blob = await checkGpt2Blob(M,models);
+  report.gpt2_blob = await checkGpt2Blob(M,models,fixture);
 }
 report.prefix_transport = checkPrefixTransport(M, models, JSON.parse(readFileSync(new URL('./native_prefix_transport_fixture.json', import.meta.url))));
 report.damped_prefix_transport = checkDampedPrefixTransport(M, models, process.env.ST_DAMPED_TRANSPORT_BRIDGE

@@ -63,7 +63,7 @@ declare module "spiraltorch-wasm" {
     export class NativeCausalLm {
         private constructor();
         static fromGpt2(config: string, weights: Uint8Array): NativeCausalLm;
-        /** Requires wasm-gpt2-blob-import. Reads a tied GPT-2 safetensors Blob or File in bounded slices. */
+        /** Requires wasm-gpt2-blob-import. Reads a GPT-2 Blob in slices; an untied config requires lm_head.weight. */
         static fromGpt2Blob(config: string, weights: Blob): Promise<NativeCausalLm>;
         /** Requires wasm-gpt2-blob-import. Observe or cancel the same staged loader. */
         static startGpt2Blob(config: string, weights: Blob): CausalLmGpt2BlobImport;
@@ -413,7 +413,99 @@ declare module "spiraltorch-wasm" {
         queryGenerator(head: NativeCausalLmBoundRoleArtifact, inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
         free(): void;
     }
+    export type SpanCommandMode = "geometry" | "seen_copy" | "bypass";
+    export class NativeCausalLmSpanCommandGate {
+        private constructor();
+        static fit(model: NativeCausalLm, copy: Uint32Array, delegate: Uint32Array): NativeCausalLmSpanCommandGate;
+        static fromJson(model: NativeCausalLm, raw: string, pin: string): NativeCausalLmSpanCommandGate;
+        readonly gateId: string;
+        toJson(): string;
+        queryGenerator(head: NativeCausalLmBoundRoleArtifact, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, policy: string, horizon: number, mode: SpanCommandMode): NativeCausalLmSpanQueryGenerator;
+        valueConsensusGenerator(head: NativeCausalLmBoundRoleArtifact, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, policy: string, horizon: number, commandErrorTicks: number, evidenceErrorTicks: number): NativeCausalLmSpanQueryGenerator;
+        successorFit(head: NativeCausalLmBoundRoleArtifact, policy: string, maxDistance: number, mode: SpanCommandMode): NativeCausalLmSpanCommandFit;
+        riskFit(head: NativeCausalLmBoundRoleArtifact, policy: string, maxTicks: number): NativeCausalLmSpanCommandRiskFit;
+        delegateResponseFit(head: NativeCausalLmBoundRoleArtifact, policy: string): NativeCausalLmSpanDelegateFit;
+        free(): void;
+    }
+    export class NativeCausalLmSpanDelegateFit {
+        declareOutputSupport(ids: Uint32Array, maxVocabScores?: number): void;
+        storageReportJson(): string;
+        private constructor();
+        addAnswer(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): number;
+        proposeStep(maxGain: number, features: "bias" | "hidden_affine"): NativeCausalLmSpanDelegateUpdate;
+        free(): void;
+    }
+    export class NativeCausalLmSpanDelegateUpdate {
+        private constructor();
+        reportJson(): string;
+        takeResponse(): NativeCausalLmSpanDelegateResponse | undefined;
+        free(): void;
+    }
+    export class NativeCausalLmSpanResponseRouteFit {
+        private constructor();
+        addAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
+        enableValueContrast(): void;
+        proposeValueStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanResponseRouteUpdate;
+        proposeValueReliabilityStep(model: NativeCausalLm, maxNorm: number, commandErrorTicks: number, evidenceErrorTicks: number): NativeCausalLmSpanResponseRouteUpdate;
+        proposeStep(): NativeCausalLmSpanResponseRouteUpdate;
+        free(): void;
+    }
+    export class NativeCausalLmSpanResponseRouteUpdate {
+        private constructor();
+        reportJson(): string;
+        takeRoute(): NativeCausalLmSpanResponseRoute | undefined;
+        free(): void;
+    }
+    export class NativeCausalLmSpanResponseRoute {
+        private constructor();
+        static fromJson(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, response: NativeCausalLmSpanDelegateResponse, recipe: string, pin: string): NativeCausalLmSpanResponseRoute;
+        static fromModelJson(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, response: NativeCausalLmSpanDelegateResponse, recipe: string, pin: string): NativeCausalLmSpanResponseRoute;
+        comparisonCacheBudgetJson(prefix: NativeCausalLmBoundRolePrefix, suffixTokens: number, horizon: number): string;
+        compareResponseJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number, maxPairCacheValues: number, hashLogits: boolean): string;
+        queryWithoutResponse(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        readonly artifactId: string;
+        toJson(): string;
+        queryGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        free(): void;
+    }
+    export class NativeCausalLmSpanDelegateResponse {
+        routeFit(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, policy: string, maxTicks: number): NativeCausalLmSpanResponseRouteFit;
+        private constructor();
+        static fromJson(recipe: string, expectedId: string): NativeCausalLmSpanDelegateResponse;
+        readonly artifactId: string;
+        toJson(): string;
+        queryGenerator(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, policy: string, horizon: number): NativeCausalLmSpanQueryGenerator;
+        free(): void;
+    }
+    export class NativeCausalLmSpanCommandRiskFit {
+        private constructor();
+        addAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targetIds: Uint32Array): string;
+        proposeStep(): NativeCausalLmSpanCommandRiskUpdate;
+        proposeDirectionStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanCommandRiskUpdate;
+        proposeDeclarationStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanCommandRiskUpdate;
+        enableValueContrast(): void;
+        proposeValueStep(model: NativeCausalLm, maxNorm: number): NativeCausalLmSpanCommandRiskUpdate;
+        proposeValueMarginStep(model: NativeCausalLm, maxNorm: number, marginTicks: number): NativeCausalLmSpanCommandRiskUpdate;
+        proposeValueReliabilityStep(model: NativeCausalLm, maxNorm: number, commandErrorTicks: number, evidenceErrorTicks: number): NativeCausalLmSpanCommandRiskUpdate;
+        free(): void;
+    }
+    export class NativeCausalLmSpanCommandRiskUpdate {
+        private constructor();
+        reportJson(): string;
+        takeGate(): NativeCausalLmSpanCommandGate | undefined;
+        free(): void;
+    }
+    export class NativeCausalLmSpanCommandFit {
+        private constructor();
+        addAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
+        proposeStep(): NativeCausalLmBoundRoleReleaseUpdate;
+        free(): void;
+    }
     export class NativeCausalLmSpanQueryGenerator {
+        commandDecisionJson(): string | undefined;
+        advanceIds(count: number): Uint32Array;
+        successorGainCrossoverJson(target: number): string;
+        successorLogitsAtGain(gain: number): Float32Array | undefined;
         selectionJson(): string | undefined;
         inventoryJson(): string | undefined;
         private constructor();

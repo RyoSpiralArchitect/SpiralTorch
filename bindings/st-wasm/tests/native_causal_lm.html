@@ -79,7 +79,7 @@ try {
   report.cached = checkCachedSuffix(M, models);
   report.chunked_prefill = checkChunkedPrefill(M, models);
   if (new URLSearchParams(location.search).has('require-gpt2-blob') || typeof M.NativeCausalLm.fromGpt2Blob === 'function') {
-    report.gpt2_blob = await checkGpt2Blob(M, models);
+    report.gpt2_blob = await checkGpt2Blob(M, models, fixture);
   }
   report.prefix_transport = checkPrefixTransport(M, models, await (await fetch('./native_prefix_transport_fixture.json')).json());
   report.damped_prefix_transport = checkDampedPrefixTransport(M, models);
