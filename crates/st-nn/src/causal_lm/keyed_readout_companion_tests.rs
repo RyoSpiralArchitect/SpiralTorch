@@ -1023,6 +1023,79 @@ fn endpoint_caps_pin_the_full_contract_and_preserve_boundary_artifact_ids() {
     }
 }
 
+fn indexed_head_calls(op: impl FnOnce()) -> Vec<(u64, u64)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let previous = st_tensor::set_thread_meta_observer(Some(std::sync::Arc::new(move |e| {
+        if e.op_name == "matmul_prepacked"
+            && e.data
+                .get("kernel")
+                .is_some_and(|k| k == "cpu_readout_indexed_row")
+        {
+            tx.send((
+                e.data["active_columns"].as_u64().unwrap(),
+                e.data["inner"].as_u64().unwrap(),
+            ))
+            .unwrap();
+        }
+    })));
+    op();
+    st_tensor::set_thread_meta_observer(previous);
+    rx.try_iter().collect()
+}
+
+#[test]
+fn grouped_continuation_dispatch_respects_target_side_and_guard_only_cases() {
+    let v = view(&[2, 1, 7, 0, 3]);
+    let prior = original(&v);
+    let sample = |ids: &[usize]| {
+        v.prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+            targets: ids
+                .iter()
+                .map(|&token_id| CausalLmBoundRoleContinuationTarget {
+                    token_id,
+                    foil_id: Some(1),
+                })
+                .collect(),
+        })
+        .unwrap()
+    };
+    let mixed = sample(&[7, 4]);
+    let outside = sample(&[4, 0]);
+    let guard = sample(&[7, 3]);
+    let plan = CausalLmBoundRoleNllPlan::from_json(
+        br#"{"cases":[{},{"guard_only":true,"protect_foils":true}],"max_distance":0.015625}"#,
+    )
+    .unwrap();
+    let c = CausalLmBoundRoleObjective::from_json(br#"{"bound_pair":"conditional"}"#).unwrap();
+    let m = CausalLmBoundRoleObjective::from_json(br#"{"bound_pair":"membership"}"#).unwrap();
+    let vocab = prior.role_logits(&v).unwrap().len() as u64;
+    for (train, obj, n) in [
+        (&mixed, Some(c), 1),
+        (&mixed, Some(m), 0),
+        (&outside, Some(c), 0),
+        (&mixed, None, 0),
+    ] {
+        let calls = indexed_head_calls(|| {
+            let u = prior
+                .propose_continuation_nll_with_objective(&[train, &guard], &plan, obj)
+                .unwrap();
+            assert_eq!(u.report.active_training_cases, 1);
+            assert_eq!(u.report.checks[1].before.foil_count, 2);
+            train.score_with_objective(&prior, None, obj).unwrap();
+        });
+        assert_eq!(calls, vec![(2, vocab); n]);
+    }
+    // The second target is a member, but release reaches zero on that decision.
+    let muted = sample(&[4, 7]);
+    let hold=CausalLmBoundRoleNllPlan::from_json(br#"{"cases":[{"role_release":{"hold_steps":1,"fade_steps":1,"final_scale":0.0}}],"max_distance":0.015625}"#).unwrap();
+    assert!(indexed_head_calls(|| {
+        prior
+            .propose_continuation_nll_with_objective(&[&muted], &hold, Some(c))
+            .unwrap();
+    })
+    .is_empty());
+}
+
 #[test]
 fn group_steps_use_observed_ids_and_never_bypass_full_nll() {
     let v = view(&[2, 1, 7, 0, 3]);

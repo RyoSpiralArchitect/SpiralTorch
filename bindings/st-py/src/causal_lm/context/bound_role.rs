@@ -3,8 +3,20 @@ use super::{
 };
 use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString, PyTuple};
-use st_nn::causal_lm::{CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use st_nn::causal_lm::{
+    CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy, CausalLmSourcePlaneUpdate,
+};
+
+fn source_update(
+    py: Python<'_>,
+    step: CausalLmSourcePlaneUpdate,
+) -> PyResult<(Py<PyAny>, Option<PyBoundRoleArtifact>)> {
+    Ok((
+        crate::json::json_to_py(py, &serde_json::to_value(step.report).map_err(error)?)?,
+        step.artifact.map(PyBoundRoleArtifact),
+    ))
+}
 
 fn source_forms(value: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     let n = value.len()?;
@@ -438,10 +450,36 @@ impl PyPreparedBoundRoleContinuation {
         let step = py
             .detach(|| self.0.propose_source_plane_step(a, &ids, o, r, d))
             .map_err(error)?;
-        Ok((
-            crate::json::json_to_py(py, &serde_json::to_value(step.report).map_err(error)?)?,
-            step.artifact.map(PyBoundRoleArtifact),
-        ))
+        source_update(py, step)
+    }
+    #[pyo3(signature=(artifact, forms, *, max_distance, role_release_json=None))]
+    fn propose_source_plane_alternatives<'py>(
+        &self,
+        py: Python<'py>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+        forms: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        role_release_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let ids = source_forms(forms)?;
+        let release = continuation_release(role_release_json)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let a = &artifact.0;
+        let steps = py
+            .detach(|| {
+                self.0
+                    .propose_source_plane_alternatives(a, &ids, release, d)
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        for step in steps {
+            out.set_item(
+                step.report.before.objective.as_str(),
+                source_update(py, step)?,
+            )?;
+        }
+        Ok(out)
     }
     #[pyo3(signature=(other,artifact,decision,*,mix,role_release_json=None))]
     fn score_centered_decision_pair(
@@ -1225,6 +1263,21 @@ impl PyBoundRoleGenerator {
 
     fn step_token_id(&mut self, py: Python<'_>) -> PyResult<Option<usize>> {
         py.detach(|| self.0.step_token_id()).map_err(error)
+    }
+
+    /// Return (step, SpiralTorch Tensor[1, vocabulary]) from the same decision.
+    fn step_with_logits(
+        &mut self,
+        py: Python<'_>,
+    ) -> PyResult<Option<(Py<PyAny>, crate::tensor::PyTensor)>> {
+        py.detach(|| self.0.step_with_logits())
+            .map_err(error)?
+            .map(|(step, row)| {
+                let step =
+                    crate::json::json_to_py(py, &serde_json::to_value(step).map_err(error)?)?;
+                Ok((step, crate::tensor::PyTensor::from_tensor(row)))
+            })
+            .transpose()
     }
 
     fn advance_ids(&mut self, py: Python<'_>, count: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {

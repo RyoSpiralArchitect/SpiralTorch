@@ -5,7 +5,7 @@ use super::*;
 use crate::causal_lm::sum::Sum;
 use crate::causal_lm::CausalLmBoundRoleObjective;
 use st_tensor::classification::{
-    BoundPairComponent, BoundPairScore, RivalCrossEntropy, RivalRowScore,
+    BoundPairComponent, BoundPairScore, LogpRowSeed, RivalCrossEntropy, RivalRowScore,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -203,29 +203,32 @@ impl RawScore {
 fn logp_role_pullback(
     view: &NativeCausalLmKeyedReadout,
     projection: &super::super::RoleProjection<'_>,
-    seed: &Tensor,
+    seed: &LogpRowSeed,
     gain: f32,
     site: CausalLmRoleSite,
 ) -> CausalLmResult<Vec<f64>> {
     let s = f64::from(view.role_route()?.scale);
-    if s == 0. || seed.data().iter().all(|&g| g == 0.) {
+    if s == 0. || seed.is_zero() {
         return Ok(vec![0.; view.width()]);
     }
-    match site {
-        CausalLmRoleSite::History => {
-            let mut g = view.role_lane_vjp(&projection.query, &projection.residual, gain, seed)?;
-            g.iter_mut().for_each(|v| *v *= s);
-            Ok(g)
-        }
-        CausalLmRoleSite::Residual | CausalLmRoleSite::Normalized => {
-            let g = if site == CausalLmRoleSite::Residual {
-                view.residual_pullback(&projection.residual, seed)?
-            } else {
-                view.head_pullback(seed)?
-            };
-            Ok(g.data().iter().map(|&v| s * f64::from(v)).collect())
-        }
+    if site == CausalLmRoleSite::History && gain == 0. {
+        return Ok(vec![0.0 * s; view.width()]);
     }
+    let head = match seed {
+        LogpRowSeed::Dense(g) => view.head_pullback(g)?,
+        LogpRowSeed::Indexed(entries) => view.model.vocabulary_head_pullback_indexed(entries)?,
+    };
+    let routed = |g: &Tensor| g.data().iter().map(|&v| s * f64::from(v)).collect();
+    if site == CausalLmRoleSite::Normalized {
+        return Ok(routed(&head));
+    }
+    let residual = view.norm_pullback(&projection.residual, &head)?;
+    if site == CausalLmRoleSite::Residual {
+        return Ok(routed(&residual));
+    }
+    let mut g = view.history_pullback(&projection.query, &residual, gain)?;
+    g.iter_mut().for_each(|v| *v *= s);
+    Ok(g)
 }
 
 pub(super) struct ContinuationPass {
@@ -344,41 +347,48 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             let logits = z.data();
             let scored = raw_score(logits, target.token_id);
             let role_scale = f64::from(scale.unwrap_or(1.));
-            let mut seed = if !differentiate || role_scale == 0. {
-                None
-            } else if bound_pair.is_some() {
-                Some(Tensor::zeros(1, logits.len())?)
-            } else {
-                Some(scored.logp_seed(logits, target.token_id)?)
-            };
-            let pair_score = bound_pair
-                .map(|component| {
-                    let row = component.logp_row(
-                        logits,
-                        target.token_id,
-                        view.bound_token_ids(),
-                        seed.as_mut().map(|g| g.data_mut()),
-                    )?;
-                    objective.add(component.nll(row));
-                    Ok::<_, st_tensor::TensorError>(row)
-                })
-                .transpose()?;
-            let rival = competition
-                .map(|recipe| {
-                    let row = recipe.logp_row(
-                        logits,
-                        target.token_id,
-                        seed.as_mut().map(|g| g.data_mut()),
-                    )?;
-                    let nll = if recipe.mix == 0. || recipe.rivals == logits.len() - 1 {
-                        scored.nll
+            let need_seed = differentiate && role_scale != 0.;
+            let (seed, pair_score, rival) = match recipe {
+                Some(CausalLmBoundRoleObjective::BoundPair {
+                    bound_pair: component,
+                }) => {
+                    let ids = view.bound_token_ids();
+                    let (row, seed) = if need_seed {
+                        let (score, g) =
+                            component.logp_row_gradient(logits, target.token_id, ids)?;
+                        (score, Some(g))
                     } else {
-                        (1. - recipe.mix) * scored.nll + recipe.mix * row.rival_nll
+                        (
+                            component.logp_row(logits, target.token_id, ids, None)?,
+                            None,
+                        )
                     };
-                    objective.add(nll);
-                    Ok::<_, st_tensor::TensorError>(row)
-                })
-                .transpose()?;
+                    objective.add(component.nll(row));
+                    (seed, Some(row), None)
+                }
+                _ => {
+                    let mut dense = need_seed
+                        .then(|| scored.logp_seed(logits, target.token_id))
+                        .transpose()?;
+                    let rival = competition
+                        .map(|recipe| {
+                            let row = recipe.logp_row(
+                                logits,
+                                target.token_id,
+                                dense.as_mut().map(|g| g.data_mut()),
+                            )?;
+                            let nll = if recipe.mix == 0. || recipe.rivals == logits.len() - 1 {
+                                scored.nll
+                            } else {
+                                (1. - recipe.mix) * scored.nll + recipe.mix * row.rival_nll
+                            };
+                            objective.add(nll);
+                            Ok::<_, st_tensor::TensorError>(row)
+                        })
+                        .transpose()?;
+                    (dense.map(LogpRowSeed::Dense), None, rival)
+                }
+            };
             if let (Some(gradient), Some(seed)) = (&mut direction, seed) {
                 let lane = logp_role_pullback(readout, &ctx, &seed, cue.gain, cue.site)?;
                 for (row, &f) in gradient
@@ -461,6 +471,89 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
 #[cfg(test)]
 mod tests {
     use super::{raw_score, RawScore};
+
+    #[test]
+    fn compact_role_gradient_matches_original_dense_chain_for_every_site() {
+        use super::*;
+        use crate::causal_lm::{
+            CausalLmForwardStorage, CausalLmReadoutAccumulator, CausalLmTokenCueRoute,
+        };
+        let path = "transformer.h.1.mlp";
+        let bits = |g: Vec<f64>| g.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+        for precision in [
+            CausalLmReadoutAccumulator::F32,
+            CausalLmReadoutAccumulator::F32WideBackward,
+            CausalLmReadoutAccumulator::F64,
+        ] {
+            let model = crate::causal_lm::tests::load()
+                .with_readout_accumulator(precision)
+                .with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked)
+                .with_keyed_damped_prefix_transport_json(
+                    path,
+                    br#"{"rotation":"quarter_turn","retention":0.75}"#,
+                )
+                .unwrap();
+            for first in [2, 5] {
+                let view = model
+                    .prepare_token_routed_readout(
+                        path,
+                        &[first, 1, 7, 0, 3],
+                        1024,
+                        CausalLmTokenCueRoute {
+                            position: 0,
+                            positive_id: 2,
+                            negative_id: 5,
+                        },
+                    )
+                    .unwrap();
+                let route = f64::from(view.role_route().unwrap().scale);
+                for site in [
+                    CausalLmRoleSite::History,
+                    CausalLmRoleSite::Residual,
+                    CausalLmRoleSite::Normalized,
+                ] {
+                    for gain in [0., 2.] {
+                        let (ctx, z) = view
+                            .role_project_at(&[0.125; 4], &[-0.25; 4], gain, site)
+                            .unwrap();
+                        for (target, ids, c) in [
+                            (7, [7, 3], BoundPairComponent::Conditional),
+                            (3, [3, 7], BoundPairComponent::Conditional),
+                            (7, [7, 7], BoundPairComponent::Conditional),
+                            (1, [7, 3], BoundPairComponent::Conditional),
+                            (7, [7, 3], BoundPairComponent::Membership),
+                        ] {
+                            let mut dense = Tensor::zeros(1, z.data().len()).unwrap();
+                            c.logp_row(z.data(), target, ids, Some(dense.data_mut()))
+                                .unwrap();
+                            let (_, seed) = c.logp_row_gradient(z.data(), target, ids).unwrap();
+                            let expected = if route == 0. || dense.data().iter().all(|x| *x == 0.) {
+                                vec![0.; view.width()]
+                            } else if site == CausalLmRoleSite::History {
+                                let mut g = view
+                                    .role_lane_vjp(&ctx.query, &ctx.residual, gain, &dense)
+                                    .unwrap();
+                                g.iter_mut().for_each(|x| *x *= route);
+                                g
+                            } else {
+                                let g = if site == CausalLmRoleSite::Residual {
+                                    view.residual_pullback(&ctx.residual, &dense)
+                                } else {
+                                    view.head_pullback(&dense)
+                                }
+                                .unwrap();
+                                g.data().iter().map(|&x| route * f64::from(x)).collect()
+                            };
+                            assert_eq!(
+                                bits(logp_role_pullback(&view, &ctx, &seed, gain, site).unwrap()),
+                                bits(expected)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn raw_rank_breaks_ties_by_id_and_keeps_small_nll() {

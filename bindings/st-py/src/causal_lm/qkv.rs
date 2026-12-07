@@ -1,6 +1,7 @@
 //! Bounded transport only; the native QKV optimizer owns all learning semantics.
 use super::generation::PyNativeCausalLmGenerator;
 use super::*;
+use crate::tensor::f32le_bytes as bytes;
 use pyo3::types::PyDict;
 use st_nn::causal_lm::{
     NativeCausalLmContext, NativeCausalLmProjectionPrefix, NativeCausalLmQkvAdamW,
@@ -80,15 +81,6 @@ fn inputs(
             .map_err(error)
     })?;
     Ok((rows, labels))
-}
-
-fn bytes<'py>(py: Python<'py>, values: &[f32]) -> PyResult<Bound<'py, PyBytes>> {
-    PyBytes::new_with(py, values.len() * 4, |out| {
-        for (word, value) in out.chunks_exact_mut(4).zip(values) {
-            word.copy_from_slice(&value.to_le_bytes());
-        }
-        Ok(())
-    })
 }
 
 #[allow(clippy::type_complexity)]

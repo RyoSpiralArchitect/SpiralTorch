@@ -138,10 +138,35 @@ impl NativeCausalLm {
             }
             .into());
         }
-        // Reuse the old one-matrix transpose budget. The first pullback selects
-        // one layout for all clones; inference alone never allocates it.
-        let cache = self
-            .backward_head
+        match self.training_head_pack(precision, logical_rows)? {
+            TrainingHeadPack::Transpose(weight) => precision.multiply(seed, weight),
+            TrainingHeadPack::Panels(panels) => Ok(match precision {
+                CausalLmHeadPrecision::F32 => panels.pullback(seed)?,
+                CausalLmHeadPrecision::F64 => panels.pullback_wide(seed)?,
+            }),
+        }
+    }
+
+    pub(super) fn vocabulary_head_pullback_indexed(
+        &self,
+        seed: &[(usize, f32)],
+    ) -> CausalLmResult<Tensor> {
+        let precision = self.readout_accumulator.backward_precision();
+        // A first conditional step must warm exactly the pack the dense path would:
+        // newly prepared readouts (including those from clones) can observe it.
+        self.training_head_pack(precision, 1)?;
+        Ok(match precision {
+            CausalLmHeadPrecision::F32 => self.head.pullback_indexed_row_cpu(seed)?,
+            CausalLmHeadPrecision::F64 => self.head.pullback_indexed_row_wide(seed)?,
+        })
+    }
+
+    fn training_head_pack(
+        &self,
+        precision: CausalLmHeadPrecision,
+        logical_rows: usize,
+    ) -> CausalLmResult<&TrainingHeadPack> {
+        self.backward_head
             .get_or_init(|| {
                 let few_rows = (1..=3).contains(&logical_rows);
                 let large_head = self.head.inner() >= 8
@@ -159,14 +184,7 @@ impl NativeCausalLm {
                 }
             })
             .as_ref()
-            .map_err(|e| e.clone())?;
-        match cache {
-            TrainingHeadPack::Transpose(weight) => precision.multiply(seed, weight),
-            TrainingHeadPack::Panels(panels) => Ok(match precision {
-                CausalLmHeadPrecision::F32 => panels.pullback(seed)?,
-                CausalLmHeadPrecision::F64 => panels.pullback_wide(seed)?,
-            }),
-        }
+            .map_err(|e| e.clone().into())
     }
 }
 
@@ -488,6 +506,48 @@ mod tests {
                     .unwrap(),
                 &warm.gather_rows(&[3]).unwrap(),
             );
+        }
+    }
+
+    #[test]
+    fn indexed_vjp_matches_dense_and_warms_the_same_pack_for_all_clone_policies() {
+        use CausalLmReadoutAccumulator::{F32WideBackward, F32, F64};
+        let compact = [(1, -0.25), (4, 0.125), (25, 0.1875), (1030, -0.0625)];
+        let mut data = vec![0.; 1031];
+        for (id, c) in compact {
+            data[id] = c;
+        }
+        let dense = Tensor::from_vec(1, 1031, data).unwrap();
+        for initial in [F32, F32WideBackward, F64] {
+            let one = head_fixture().with_readout_accumulator(initial);
+            let reference = head_fixture().with_readout_accumulator(initial);
+            assert!(one.backward_head.get().is_none());
+            for policy in [initial, F32, F64, F32WideBackward] {
+                let a = one.with_readout_accumulator(policy);
+                let b = reference.with_readout_accumulator(policy);
+                let expected = b
+                    .vocabulary_head_pullback_as(&dense, policy.backward_precision())
+                    .unwrap();
+                same(
+                    a.vocabulary_head_pullback_indexed(&compact).unwrap(),
+                    &expected,
+                );
+                for model in [&a, &b] {
+                    assert_eq!(
+                        matches!(
+                            model.backward_head.get(),
+                            Some(Ok(TrainingHeadPack::Panels(_)))
+                        ),
+                        initial == F32
+                    );
+                    assert!(model.backward_head.get().unwrap().is_ok());
+                }
+                let x = matrix(1, 16, 13);
+                same(
+                    a.project_readout(&x).unwrap(),
+                    &b.project_readout(&x).unwrap(),
+                );
+            }
         }
     }
 

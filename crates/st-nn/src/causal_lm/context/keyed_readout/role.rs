@@ -166,16 +166,18 @@ impl NativeCausalLmKeyedReadout {
         if seed == 0. || gain == 0. {
             return Ok(vec![0.; self.width()]);
         }
-        self.role_lane_vjp(q, h, gain, &self.gap_seed(tokens, seed)?)
+        let head = self.gap_head_pullback(tokens, seed)?;
+        self.history_pullback(q, &self.norm_pullback(h, &head)?, gain)
     }
 
     // Ordered IDs have already been validated by the public objective.
-    fn gap_seed(&self, tokens: [usize; 2], seed: f32) -> CausalLmResult<Tensor> {
-        let v = self.model.config.vocabulary;
-        let mut row = vec![0.; v];
-        row[tokens[0]] = seed;
-        row[tokens[1]] = -seed;
-        Ok(Tensor::from_vec(1, v, row)?)
+    fn gap_head_pullback(&self, [a, b]: [usize; 2], seed: f32) -> CausalLmResult<Tensor> {
+        let entries = if a < b {
+            [(a, seed), (b, -seed)]
+        } else {
+            [(b, -seed), (a, seed)]
+        };
+        self.model.vocabulary_head_pullback_indexed(&entries)
     }
 
     /// Train one shared and one role vector against opposite token choices without decoding again.

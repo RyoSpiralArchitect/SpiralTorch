@@ -4,6 +4,13 @@ import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
 import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
+import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';
+
+export function compareSourceObjectives(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact, forms: Uint32Array): string[] {
+    const updates = c.proposeSourcePlaneAlternatives(a, forms, 1/8);
+    try { return [updates.full.reportJson(), updates.membership.reportJson(), updates.conditional.reportJson()]; }
+    finally { for (const update of Object.values(updates)) update.free(); }
+}
 
 export function pairedRoleScore(report: PairedRoleCueGradient): [number, boolean] {
     const {half_difference, gaps} = report.score;
@@ -90,7 +97,8 @@ export function boundRoleCursor(model: NativeCausalLm, path: string, ids: Uint32
     try {
         const cursor = artifact.generator(readout, ids, configJson);
         try {
-            const sample: string | undefined = cursor.stepJson();
+            const step: [string, Float32Array] | undefined = cursor.stepWithLogits();
+            const sample: string | undefined = step?.[0];
             const checkpoint: CausalLmBoundRoleGenerationCheckpoint = cursor.checkpoint();
             try {
                 const restored = artifact.restoreGenerator(readout, checkpoint.payload, checkpoint.id, ids);

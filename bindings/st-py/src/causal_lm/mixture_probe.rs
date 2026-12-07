@@ -1,15 +1,7 @@
 use super::*;
+use crate::tensor::f32le_bytes as f32le;
 use pyo3::types::{PyDict, PyDictMethods};
 use st_nn::causal_lm::CausalLmMixtureProbe;
-
-fn f32le<'py>(py: Python<'py>, values: &[f32]) -> PyResult<Bound<'py, PyBytes>> {
-    PyBytes::new_with(py, values.len() * 4, |raw| {
-        for (out, v) in raw.chunks_exact_mut(4).zip(values) {
-            out.copy_from_slice(&v.to_le_bytes());
-        }
-        Ok(())
-    })
-}
 
 pub(super) fn wave_margin(
     py: Python<'_>,

@@ -251,6 +251,39 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             .map_err(js_error)?;
         NativeCausalLmBoundRoleReleaseUpdate::new(&step.report, step.artifact)
     }
+    #[wasm_bindgen(js_name=proposeSourcePlaneAlternatives, unchecked_return_type="Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>")]
+    pub fn propose_source_plane_alternatives(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        forms: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<js_sys::Object, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("source-plane distance must be a number"))?;
+        let steps = self
+            .0
+            .propose_source_plane_alternatives(
+                &artifact.0,
+                &source_forms(forms)?,
+                continuation_release(role_release_json)?,
+                d,
+            )
+            .map_err(js_error)?;
+        let updates = steps
+            .into_iter()
+            .map(|s| {
+                let name = s.report.before.objective.as_str();
+                NativeCausalLmBoundRoleReleaseUpdate::new(&s.report, s.artifact).map(|u| (name, u))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let out = js_sys::Object::new();
+        for (name, update) in updates {
+            js_sys::Reflect::set(&out, &JsValue::from_str(name), &JsValue::from(update))?;
+        }
+        Ok(out)
+    }
     #[wasm_bindgen(js_name=scoreCenteredDecisionPairJson)]
     pub fn score_centered_decision_pair_json(
         &self,
@@ -1128,6 +1161,17 @@ impl NativeCausalLmBoundRoleGenerator {
             .step_token_id()
             .map(|id| id.map(|i| i as u32))
             .map_err(js_error)
+    }
+
+    /// Return the usual step JSON and an owned, unfiltered vocabulary row.
+    #[wasm_bindgen(js_name = stepWithLogits, unchecked_return_type = "[string, Float32Array] | undefined")]
+    pub fn step_with_logits(&mut self) -> Result<JsValue, JsValue> {
+        let Some((report, row)) = self.0.step_with_logits().map_err(js_error)? else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let json = serde_json::to_string(&report).map_err(js_error)?;
+        let scores = Float32Array::from(row.data());
+        Ok(js_sys::Array::of2(&JsValue::from_str(&json), scores.as_ref()).into())
     }
 
     #[wasm_bindgen(js_name = advanceIds)]

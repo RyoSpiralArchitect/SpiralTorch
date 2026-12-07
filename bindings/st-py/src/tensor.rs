@@ -53,6 +53,15 @@ fn parse_row_index_backend(value: &str) -> PyResult<st_tensor::TensorUtilBackend
     }
 }
 
+pub(crate) fn f32le_bytes<'py>(py: Python<'py>, values: &[f32]) -> PyResult<Bound<'py, PyBytes>> {
+    PyBytes::new_with(py, std::mem::size_of_val(values), |out| {
+        for (word, value) in out.chunks_exact_mut(4).zip(values) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn parse_cross_entropy_config(
     reduction: &str,
     ignore_index: i64,
@@ -951,6 +960,15 @@ impl PyTensor {
             out.push(data[start..start + cols].to_vec());
         }
         out
+    }
+
+    /// Owned, row-major IEEE binary32 little-endian values with no shape header.
+    fn to_f32le_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let row_major = self
+            .inner
+            .to_layout(st_tensor::Layout::RowMajor)
+            .map_err(tensor_err_to_py)?;
+        f32le_bytes(py, row_major.data())
     }
 
     #[pyo3(signature = (packed, *, out=None))]

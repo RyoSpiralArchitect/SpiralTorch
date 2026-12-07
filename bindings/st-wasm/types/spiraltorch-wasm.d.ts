@@ -181,6 +181,7 @@ declare module "spiraltorch-wasm" {
     export class NativeCausalLmPreparedBoundRoleContinuation {
         scoreSourcePlaneJson(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', releaseJson?: string | null): string;
         proposeSourcePlaneStep(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSourcePlaneAlternatives(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, maxDistance: number, releaseJson?: string | null): Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>;
         scoreCenteredDecisionPairJson(other: NativeCausalLmPreparedBoundRoleContinuation, role: NativeCausalLmBoundRoleArtifact, decision: number, mix: number, releaseJson?: string | null): string;
         proposeCenteredDecisionPair(other: NativeCausalLmPreparedBoundRoleContinuation, role: NativeCausalLmBoundRoleArtifact, decision: number, mix: number, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         decisionLogits(role: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): Float32Array;
@@ -253,6 +254,8 @@ declare module "spiraltorch-wasm" {
         readonly finishReason: "length" | "eos" | undefined;
         readonly finished: boolean;
         stepJson(): string | undefined;
+        /** Post-role, pre-decoding scores from this decision; no second projection. */
+        stepWithLogits(): [stepJson: string, logits: Float32Array] | undefined;
         stepTokenId(): number | undefined;
         advanceIds(count: number): Uint32Array;
         /** Share the frozen cache while keeping independent cursor state. */

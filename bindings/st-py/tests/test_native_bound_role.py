@@ -32,6 +32,37 @@ class BoundRoleTest(unittest.TestCase):
             SITE, ids, **route, **(config | kwargs)
         )
 
+    def test_scored_step_returns_an_owned_spiraltorch_tensor(self):
+        ids = [2, 1, 7, 0, 4]
+        view = self.readout(ids)
+        art = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+            [view], SHARED, [0.25] * 9, 1.0, site="residual"
+        )
+        release = {"hold_steps": 1, "fade_steps": 2, "final_scale": 0}
+        cfg = json.dumps(dict(max_new_tokens=3, seed=17, role_release=release, decoding=dict(
+            selection="sample", top_k=2, distribution=dict(kind="softmax", temperature=0.7)
+        )))
+        reference, cursor = (art.generator(view, ids, cfg) for _ in range(2))
+        expected = [reference.step() for _ in range(3)]
+        teacher = view.prepare_continuation(json.dumps(dict(
+            targets=[dict(token_id=r["token_id"]) for r in expected]
+        )))
+        seen = [cursor.step_with_logits() for _ in range(3)]
+        self.assertIsNone(cursor.step_with_logits())
+        self.assertEqual(cursor.checkpoint_with_id(), reference.checkpoint_with_id())
+        del cursor
+        for index, ((report, row), want) in enumerate(zip(seen, expected), 1):
+            self.assertEqual(report, want)
+            self.assertIsInstance(row, st.Tensor)
+            values = row.tolist()[0]
+            self.assertEqual(row.shape(), (1, len(values)))
+            reference_row = teacher.decision_logits(art, index, role_release_json=json.dumps(release))
+            self.assertEqual(pack(f"<{len(values)}f", *values), pack(f"<{len(reference_row)}f", *reference_row))
+            self.assertEqual(row.to_f32le_bytes(), pack(f"<{len(reference_row)}f", *reference_row))
+            self.assertEqual(report["logit"], values[report["token_id"]])
+        values = [0., -0., 1.25, -2.5]
+        self.assertEqual(st.Tensor(values, shape=(2, 2)).to_f32le_bytes(), pack("<4f", *values))
+
     def test_first_source_plane_forms_are_training_only_and_bounded(self):
         view = self.readout([2, 1, 7, 0, 4])
         prior = st.NativeCausalLmBoundRoleArtifact.from_readouts(
@@ -55,6 +86,30 @@ class BoundRoleTest(unittest.TestCase):
             sample.propose_source_plane_step(role, [7, 4, 5], max_distance=True)
         with self.assertRaises((TypeError, ValueError, RuntimeError)):
             role.with_source_plane_policy("unknown")
+
+    def test_source_plane_alternatives_are_independent_and_do_not_select_an_artifact(self):
+        view = self.readout([2, 1, 7, 0, 4])
+        prior = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+            [view], SHARED, [0.] * 9, 0., site="normalized",
+        )
+        role = prior.with_source_plane()
+        original = role.to_json()
+        case = view.prepare_continuation('{"targets":[{"token_id":5}]}')
+        forms = [7, 4, 5, 1]
+        for distance, release in [(0., None), (1/64, None),
+                                  (1/64, '{"hold_steps":0,"fade_steps":1,"final_scale":0}')]:
+            options = dict(max_distance=distance, role_release_json=release)
+            candidates = case.propose_source_plane_alternatives(role, forms, **options)
+            self.assertEqual(set(candidates), {"full", "membership", "conditional"})
+            for name, (report, artifact) in candidates.items():
+                old, expected = case.propose_source_plane_step(role, forms, objective=name, **options)
+                self.assertEqual(report, old)
+                self.assertEqual(artifact is not None, report["status"] == "accepted")
+                self.assertEqual(artifact.to_json() if artifact else None, expected.to_json() if expected else None)
+        self.assertEqual(role.to_json(), original)
+        for bad, distance in [(forms, True), (forms, float("nan")), ([7, 4], 0.1), ([7, 4, 5, 5], 0.1)]:
+            with self.assertRaises((TypeError, ValueError, RuntimeError)):
+                case.propose_source_plane_alternatives(role, bad, max_distance=distance)
 
     def test_history_aware_sampler_refuses_a_different_sequence_and_replays_chunks(self):
         prefix = [0, 9, 7, 1, 4]

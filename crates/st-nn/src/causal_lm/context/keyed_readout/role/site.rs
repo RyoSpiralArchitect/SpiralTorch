@@ -390,12 +390,12 @@ impl NativeCausalLmKeyedReadout {
                 self.gap_pullback(&p.query, &p.residual, gain, tokens, 1.)?
             }
             CausalLmRoleSite::Residual | CausalLmRoleSite::Normalized => {
-                let seed = self.gap_seed(tokens, 1.)?;
+                let head = self.gap_head_pullback(tokens, 1.)?;
                 // Stop at the parameter's injection site; the frozen shared cue has no VJP.
                 let local = if site == CausalLmRoleSite::Residual {
-                    self.residual_pullback(&p.residual, &seed)?
+                    self.norm_pullback(&p.residual, &head)?
                 } else {
-                    self.head_pullback(&seed)?
+                    head
                 };
                 local.data().iter().copied().map(f64::from).collect()
             }
@@ -422,7 +422,7 @@ impl NativeCausalLmKeyedReadout {
         if seed == 0. || (gain == 0. && s == 0.) {
             return Ok((zeros(), zeros()));
         }
-        let head = self.head_pullback(&self.gap_seed(tokens, seed)?)?;
+        let head = self.gap_head_pullback(tokens, seed)?;
         let routed = |t: &Tensor| t.data().iter().map(|&u| s * f64::from(u)).collect();
         if gain == 0. && site == CausalLmRoleSite::Normalized {
             return Ok((zeros(), routed(&head)));
