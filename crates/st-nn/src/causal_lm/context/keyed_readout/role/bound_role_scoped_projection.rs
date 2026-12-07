@@ -91,6 +91,41 @@ pub(super) struct DirectGainRow {
 }
 
 impl DecisionMix<'_> {
+    pub(super) fn projected_stop_mass(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+    ) -> CausalLmResult<Option<(usize, f64)>> {
+        if self.completed == 0 {
+            return Ok(None);
+        }
+        self.suffix_readout
+            .map(|s| s.projected_stop_mass(view, self.completed))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    pub(super) fn continuation_basis(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+    ) -> CausalLmResult<crate::causal_lm::span_response_route::ContinuationBasis> {
+        if self.completed == 0 {
+            return Ok(Default::default());
+        }
+        self.suffix_readout
+            .map(|s| s.projected_continuation_basis(view, self.completed))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub(super) fn active_projected_onset(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+    ) -> CausalLmResult<bool> {
+        Ok(
+            matches!(self.successor_terms(view, 1.)?, Some((SuccessorBasis::Logit(_), w, g)) if w > 0. && g > 0.),
+        )
+    }
+
     fn successor_terms(
         &self,
         view: &NativeCausalLmBoundRoleReadout,
@@ -111,7 +146,13 @@ impl DecisionMix<'_> {
             .map(|g| g.signal(slot, view, self.completed))
             .transpose()?
             .map_or(1., |s| s.gain);
-        Ok(Some((basis, f64::from(w), trust)))
+        // A projected onset is local to this first source row. Never amplify its trust gate.
+        let weight = if self.completed == 0 {
+            f64::from(w) + f64::from(view.projected_onset_ticks) / 1024.
+        } else {
+            f64::from(w)
+        };
+        Ok(Some((basis, weight, trust)))
     }
 
     // Suppress only the direct successor, keeping all other role operations.
@@ -291,6 +332,28 @@ impl DecisionMix<'_> {
             if w != 0. {
                 basis.shift_logits(logits.data_mut(), w * f64::from(strength))?;
             }
+        }
+        if view.projected_stop_ticks != 0 && strength != 0. {
+            if let Some((id, mass)) = self.projected_stop_mass(view)? {
+                if mass != 0. {
+                    let z = &mut logits.data_mut()[id];
+                    *z = crate::causal_lm::span_crossover::shifted(
+                        *z,
+                        f64::from(view.projected_stop_ticks) / 1024. * f64::from(strength),
+                        mass,
+                    );
+                    if !z.is_finite() {
+                        return Err("nonfinite projected endpoint score".into());
+                    }
+                }
+            }
+        }
+        if let Some(knob) = view
+            .projected_continuation
+            .filter(|_| strength != 0. && self.completed != 0)
+        {
+            self.continuation_basis(view)?
+                .apply(logits.data_mut(), knob, f64::from(strength))?;
         }
         Ok((ctx, logits))
     }

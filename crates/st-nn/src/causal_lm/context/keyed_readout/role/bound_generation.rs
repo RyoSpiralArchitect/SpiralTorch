@@ -347,6 +347,93 @@ impl NativeCausalLmBoundRoleGenerator {
         }
     }
 
+    pub(super) fn active_projected_onset(&self) -> CausalLmResult<bool> {
+        self.cue
+            .mixed
+            .at_decision(0)
+            .active_projected_onset(&self.readout)
+    }
+
+    pub(super) fn set_projected_stop_ticks(&mut self, ticks: u16) -> CausalLmResult<()> {
+        if self.readout.span_field_start == 0 || !self.generated_ids().is_empty() {
+            return Err("stop requires an unconsumed projected source".into());
+        }
+        self.readout.projected_stop_ticks = ticks;
+        Ok(())
+    }
+
+    // Consume a teacher ID only after computing the deployed full-vocabulary row and phase.
+    pub(super) fn endpoint_teacher_row(
+        &mut self,
+        target: usize,
+        observe: bool,
+    ) -> CausalLmResult<(Tensor, f64)> {
+        self.teacher_basis_row(target, |mix, view| {
+            if observe {
+                Ok(mix.projected_stop_mass(view)?.map_or(0., |(_, p)| p))
+            } else {
+                Ok(0.)
+            }
+        })
+    }
+
+    pub(super) fn continuation_teacher_row(
+        &mut self,
+        target: usize,
+        observe: bool,
+    ) -> CausalLmResult<(
+        Tensor,
+        crate::causal_lm::span_response_route::ContinuationBasis,
+    )> {
+        self.teacher_basis_row(target, |mix, view| {
+            if observe {
+                mix.continuation_basis(view)
+            } else {
+                Ok(Default::default())
+            }
+        })
+    }
+
+    pub(super) fn set_continuation(
+        &mut self,
+        knob: crate::causal_lm::span_response_route::ContinuationKnob,
+    ) -> CausalLmResult<()> {
+        if self.readout.span_field_start == 0 || !self.generated_ids().is_empty() {
+            return Err("continuation requires an unconsumed projected source".into());
+        }
+        self.readout.projected_continuation = Some(knob);
+        Ok(())
+    }
+
+    fn teacher_basis_row<T>(
+        &mut self,
+        target: usize,
+        observe: impl FnOnce(
+            super::bound_role_scoped_projection::DecisionMix<'_>,
+            &NativeCausalLmBoundRoleReadout,
+        ) -> CausalLmResult<T>,
+    ) -> CausalLmResult<(Tensor, T)> {
+        if self.decoding.is_some() || self.finished() {
+            return Err("expected active greedy teacher".into());
+        }
+        let view = self.next_readout()?;
+        let completed = self.generated_ids().len();
+        let basis = observe(self.cue.mixed.at_decision(completed), &view)?;
+        let row = self.role_logits(&view, completed, None)?;
+        self.tokens.try_reserve(1)?;
+        self.tokens.push(target);
+        self.readout = view;
+        Ok((row, basis))
+    }
+
+    pub(super) fn set_projected_onset_ticks(&mut self, ticks: u16) -> CausalLmResult<()> {
+        if self.readout.span_field_start == 0 || !self.generated_ids().is_empty() {
+            return Err("onset requires an unconsumed projected source".into());
+        }
+        self.readout.projected_onset_ticks = ticks;
+        Ok(())
+    }
+
     // Only the private, unfiltered training cursor may append the observed target.
     // Its own basis and row are computed before that target becomes history.
     pub(super) fn teacher_direct_row(

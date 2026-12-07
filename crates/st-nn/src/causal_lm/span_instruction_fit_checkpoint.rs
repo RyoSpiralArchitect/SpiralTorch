@@ -69,10 +69,19 @@ impl NativeCausalLmInstructionPairFit {
     /// Checkpoint the training observations in collection order. Treat them as private
     /// training data even though they contain neither prompt tokens nor vocabulary rows.
     pub fn checkpoint_with_id(&self) -> CausalLmResult<(String, String)> {
+        self.checkpoint_prefix(self.cases.len())
+    }
+
+    // Use the canonical training wire format to check append-only lineage, including
+    // the configuration, physical order, supervision kind and exact cost bits.
+    pub(super) fn checkpoint_prefix(&self, n: usize) -> CausalLmResult<(String, String)> {
+        if n > self.cases.len() {
+            return Err("instruction training history is shorter than its snapshot".into());
+        }
         let mut ordered: Vec<_> = self.cases.iter().collect();
         ordered.sort_unstable_by_key(|(_, p)| p.index);
-        let mut pairs = Vec::with_capacity(ordered.len());
-        for (digest, p) in ordered {
+        let mut pairs = Vec::with_capacity(n);
+        for (digest, p) in ordered.into_iter().take(n) {
             let rows = p
                 .rows
                 .each_ref()

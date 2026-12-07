@@ -1,13 +1,95 @@
 use super::*;
+use st_nn::causal_lm::span_response_route::NativeCausalLmProjectedOnsetFit as OnsetFit;
 use st_nn::causal_lm::span_response_route::{
     NativeCausalLmInstructionCandidateScan as Scan, NativeCausalLmSpanResponseRoute as Route,
     NativeCausalLmSpanResponseRouteFit as Fit,
 };
 
 #[wasm_bindgen]
+pub struct NativeCausalLmProjectedContinuationFit(
+    st_nn::causal_lm::span_response_route::NativeCausalLmProjectedContinuationFit,
+);
+#[wasm_bindgen]
+impl NativeCausalLmProjectedContinuationFit {
+    #[wasm_bindgen(js_name=addAnswer)]
+    pub fn add_answer(
+        &mut self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        targets: &Uint32Array,
+    ) -> Result<usize, JsValue> {
+        let (ids, n) = teacher_ids(suffix, targets, |n, k| {
+            self.0.input_counts(&pre.0, n, k).map_err(js_error)
+        })?;
+        let (s, t) = ids.split_at(n);
+        self.0.add_answer(&pre.0, s, t).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeJson)]
+    pub fn propose_json(&self, mode: &JsString) -> Result<String, JsValue> {
+        let name = bounded_json_string_from_js(mode, 32, "continuation mode")?;
+        let mode =
+            st_nn::causal_lm::span_response_route::CausalLmProjectedContinuationMode::parse(&name)
+                .map_err(js_error)?;
+        serde_json::to_string(&self.0.propose(mode).map_err(js_error)?).map_err(js_error)
+    }
+}
+
+#[wasm_bindgen]
+pub struct NativeCausalLmProjectedStopFit(
+    st_nn::causal_lm::span_response_route::NativeCausalLmProjectedStopFit,
+);
+#[wasm_bindgen]
+impl NativeCausalLmProjectedStopFit {
+    #[wasm_bindgen(js_name=addAnswer)]
+    pub fn add_answer(
+        &mut self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        targets: &Uint32Array,
+    ) -> Result<usize, JsValue> {
+        let (ids, n) = teacher_ids(suffix, targets, |n, k| {
+            self.0.input_counts(&pre.0, n, k).map_err(js_error)
+        })?;
+        let (s, t) = ids.split_at(n);
+        self.0.add_answer(&pre.0, s, t).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeJson)]
+    pub fn propose_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.propose().map_err(js_error)?).map_err(js_error)
+    }
+}
+#[wasm_bindgen]
+pub struct NativeCausalLmProjectedOnsetFit(OnsetFit);
+#[wasm_bindgen]
+impl NativeCausalLmProjectedOnsetFit {
+    #[wasm_bindgen(js_name=addFirst)]
+    pub fn add_first(
+        &mut self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        target: &JsValue,
+    ) -> Result<bool, JsValue> {
+        let n = id_count(suffix, WINDOW_IDS)?;
+        self.0.input_count(&pre.0, n).map_err(js_error)?;
+        let target = js_u32(target, "first target")? as usize;
+        self.0
+            .add_first(&pre.0, &snapshot_ids(id_snapshot(suffix, n)?), target)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeJson)]
+    pub fn propose_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.propose().map_err(js_error)?).map_err(js_error)
+    }
+}
+
+#[wasm_bindgen]
 pub struct NativeCausalLmInstructionCandidateScan(Scan);
 #[wasm_bindgen]
 impl NativeCausalLmInstructionCandidateScan {
+    pub fn refresh(&mut self, fit: &NativeCausalLmInstructionPairFit) -> Result<usize, JsValue> {
+        self.0.refresh(&fit.0).map_err(js_error)
+    }
+
     pub fn consider(
         &mut self,
         pre: &NativeCausalLmBoundRolePrefix,
@@ -49,6 +131,20 @@ impl CausalLmInstructionFitCheckpoint {
 
 #[wasm_bindgen]
 impl NativeCausalLmInstructionPairFit {
+    #[wasm_bindgen(js_name=optimalCandidateScan)]
+    pub fn optimal_candidate_scan(
+        &self,
+        objective: &JsString,
+    ) -> Result<NativeCausalLmInstructionCandidateScan, JsValue> {
+        let text = bounded_json_string_from_js(objective, 8, "instruction fit objective")?;
+        let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(&text)
+            .map_err(js_error)?;
+        self.0
+            .optimal_candidate_scan(kind)
+            .map(NativeCausalLmInstructionCandidateScan)
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name=candidateScan)]
     pub fn candidate_scan(
         &self,
@@ -356,6 +452,218 @@ impl NativeCausalLmSpanResponseRouteUpdate {
 pub struct NativeCausalLmSpanResponseRoute(pub(super) Route);
 #[wasm_bindgen]
 impl NativeCausalLmSpanResponseRoute {
+    #[wasm_bindgen(js_name=projectedContinuationFit)]
+    pub fn projected_continuation_fit(
+        &self,
+        stop: &JsString,
+        pin: &JsString,
+        ticks: &Uint32Array,
+    ) -> Result<NativeCausalLmProjectedContinuationFit, JsValue> {
+        let raw = bounded_json_string_from_js(stop, Route::MAX_STOP_BYTES as u64, "stop recipe")?;
+        let id = bounded_json_string_from_js(pin, 71, "stop identity")?;
+        let n = id_count(ticks, OnsetFit::MAX_GRID)?;
+        let grid = snapshot_ids(id_snapshot(ticks, n)?)
+            .into_iter()
+            .map(u16::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(js_error)?;
+        self.0
+            .projected_continuation_fit(raw.as_bytes(), &id, &grid)
+            .map(NativeCausalLmProjectedContinuationFit)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=projectedContinuationGenerator)]
+    pub fn projected_continuation_generator(
+        &self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        h: &JsValue,
+        recipe: &JsString,
+        pin: &JsString,
+    ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let h = js_u32(h, "continuation horizon")? as usize;
+        let raw = bounded_json_string_from_js(
+            recipe,
+            Route::MAX_CONTINUATION_BYTES as u64,
+            "continuation recipe",
+        )?;
+        let id = bounded_json_string_from_js(pin, 71, "continuation identity")?;
+        let n = id_count(suffix, WINDOW_IDS)?;
+        self.0.input_count(&pre.0, n, h).map_err(js_error)?;
+        self.0
+            .projected_continuation_generator(
+                &pre.0,
+                &snapshot_ids(id_snapshot(suffix, n)?),
+                h,
+                raw.as_bytes(),
+                &id,
+            )
+            .map(NativeCausalLmSpanQueryGenerator)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=projectedContinuationTeacherJson)]
+    pub fn projected_continuation_teacher(
+        &self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        targets: &Uint32Array,
+        recipe: &JsString,
+        pin: &JsString,
+    ) -> Result<String, JsValue> {
+        let raw = bounded_json_string_from_js(
+            recipe,
+            Route::MAX_CONTINUATION_BYTES as u64,
+            "continuation recipe",
+        )?;
+        let id = bounded_json_string_from_js(pin, 71, "continuation identity")?;
+        let (ids, n) = teacher_ids(suffix, targets, |n, k| {
+            self.0.teacher_counts(&pre.0, n, k).map_err(js_error)
+        })?;
+        let (s, t) = ids.split_at(n);
+        serde_json::to_string(
+            &self
+                .0
+                .projected_continuation_teacher(&pre.0, s, t, raw.as_bytes(), &id)
+                .map_err(js_error)?,
+        )
+        .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=projectedStopFit)]
+    pub fn projected_stop_fit(
+        &self,
+        onset: &JsString,
+        pin: &JsString,
+        ticks: &Uint32Array,
+    ) -> Result<NativeCausalLmProjectedStopFit, JsValue> {
+        let raw =
+            bounded_json_string_from_js(onset, Route::MAX_ONSET_BYTES as u64, "onset recipe")?;
+        let id = bounded_json_string_from_js(pin, 71, "onset identity")?;
+        let n = id_count(ticks, OnsetFit::MAX_GRID)?;
+        let grid = snapshot_ids(id_snapshot(ticks, n)?)
+            .into_iter()
+            .map(u16::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(js_error)?;
+        self.0
+            .projected_stop_fit(raw.as_bytes(), &id, &grid)
+            .map(NativeCausalLmProjectedStopFit)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=projectedStopGenerator)]
+    pub fn projected_stop_generator(
+        &self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        h: &JsValue,
+        recipe: &JsString,
+        pin: &JsString,
+    ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let h = js_u32(h, "stop horizon")? as usize;
+        let raw = bounded_json_string_from_js(recipe, Route::MAX_STOP_BYTES as u64, "stop recipe")?;
+        let id = bounded_json_string_from_js(pin, 71, "stop identity")?;
+        let n = id_count(suffix, WINDOW_IDS)?;
+        self.0.input_count(&pre.0, n, h).map_err(js_error)?;
+        self.0
+            .projected_stop_generator(
+                &pre.0,
+                &snapshot_ids(id_snapshot(suffix, n)?),
+                h,
+                raw.as_bytes(),
+                &id,
+            )
+            .map(NativeCausalLmSpanQueryGenerator)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=projectedStopTeacherJson)]
+    pub fn projected_stop_teacher(
+        &self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        targets: &Uint32Array,
+        recipe: &JsString,
+        pin: &JsString,
+    ) -> Result<String, JsValue> {
+        let raw = bounded_json_string_from_js(recipe, Route::MAX_STOP_BYTES as u64, "stop recipe")?;
+        let id = bounded_json_string_from_js(pin, 71, "stop identity")?;
+        let (ids, n) = teacher_ids(suffix, targets, |n, k| {
+            self.0.teacher_counts(&pre.0, n, k).map_err(js_error)
+        })?;
+        let (s, t) = ids.split_at(n);
+        serde_json::to_string(
+            &self
+                .0
+                .projected_stop_teacher(&pre.0, s, t, raw.as_bytes(), &id)
+                .map_err(js_error)?,
+        )
+        .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=projectedOnsetFit)]
+    pub fn projected_onset_fit(
+        &self,
+        ticks: &Uint32Array,
+    ) -> Result<NativeCausalLmProjectedOnsetFit, JsValue> {
+        let n = id_count(ticks, OnsetFit::MAX_GRID)?;
+        let grid = snapshot_ids(id_snapshot(ticks, n)?)
+            .into_iter()
+            .map(u16::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(js_error)?;
+        self.0
+            .projected_onset_fit(&grid)
+            .map(NativeCausalLmProjectedOnsetFit)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=projectedOnsetGenerator)]
+    pub fn projected_onset_generator(
+        &self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        h: &JsValue,
+        recipe: &JsString,
+        pin: &JsString,
+    ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let h = js_u32(h, "onset horizon")? as usize;
+        let raw =
+            bounded_json_string_from_js(recipe, Route::MAX_ONSET_BYTES as u64, "onset recipe")?;
+        let id = bounded_json_string_from_js(pin, 71, "onset identity")?;
+        let n = id_count(suffix, WINDOW_IDS)?;
+        self.0.input_count(&pre.0, n, h).map_err(js_error)?;
+        self.0
+            .projected_onset_generator(
+                &pre.0,
+                &snapshot_ids(id_snapshot(suffix, n)?),
+                h,
+                raw.as_bytes(),
+                &id,
+            )
+            .map(NativeCausalLmSpanQueryGenerator)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=projectedOnsetTeacherJson)]
+    pub fn projected_onset_teacher(
+        &self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        targets: &Uint32Array,
+        recipe: &JsString,
+        pin: &JsString,
+    ) -> Result<String, JsValue> {
+        let raw =
+            bounded_json_string_from_js(recipe, Route::MAX_ONSET_BYTES as u64, "onset recipe")?;
+        let id = bounded_json_string_from_js(pin, 71, "onset identity")?;
+        let (ids, n) = teacher_ids(suffix, targets, |n, k| {
+            self.0.teacher_counts(&pre.0, n, k).map_err(js_error)
+        })?;
+        let (s, t) = ids.split_at(n);
+        serde_json::to_string(
+            &self
+                .0
+                .projected_onset_teacher(&pre.0, s, t, raw.as_bytes(), &id)
+                .map_err(js_error)?,
+        )
+        .map_err(js_error)
+    }
     #[wasm_bindgen(js_name=sharedTeacherAnswerJson)]
     pub fn shared_teacher_answer(
         &self,
