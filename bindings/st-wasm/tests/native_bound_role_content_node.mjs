@@ -233,7 +233,73 @@ try {
   const linkedView = observe([1, 3]);
   const swappedView = observe([3, 1]);
   const linked = own(scheduled.withCompanionLink(linkedView));
+  const histories = [4,6].map(id=>Uint32Array.from([...history,id]));
+  const lanes = histories.map((ids,i)=>own(own(view.withSuffix(Uint32Array.of([4,6][i])))
+    .observeCompanions(ids,Uint32Array.of(1,3),1,3)));
+  const [low,high]=lanes, [x,y]=histories;
+  const pair=own(linked.prepareMatchedContrast(low,high,x,y,a,b));
+  assert.throws(()=>linked.prepareMatchedContrast(low,high,y,x,a,b));
+  const matchOrigin=own(linked.withPrefixRotation(low,high,'contextual'));
+  const staticOrigin=own(matchOrigin.withPrefixRotationMode('static'));
+  const zero=own(pair.propose(staticOrigin,1,1/64));
+  assert.equal(JSON.parse(zero.reportJson()).status,'no_active_gradient');
+  assert.equal(zero.takeArtifact(),undefined);
+  assert.throws(()=>pair.propose(matchOrigin,true,1/64));
+  const match={preparation:pair.preparationId,zero:JSON.parse(zero.reportJson()),trials:[]};
+  for (const alpha of [0,0.5]) {
+    const u=own(pair.propose(matchOrigin,alpha,1/64)),r=JSON.parse(u.reportJson()),next=u.takeArtifact();
+    assert.deepEqual(r.before,JSON.parse(pair.scoreJson(matchOrigin,alpha)));
+    assert.equal(r.before.interaction,0);assert(r.interaction_gradient_l2>0);
+    assert.equal(!!next,r.status==='accepted');
+    if (alpha===0) assert(next);
+    let result=null;
+    if(next){
+      own(next);assert.deepEqual(r.trial,JSON.parse(pair.scoreJson(next,alpha)));
+      assert.equal(own(next.withoutPrefixRotation()).artifactId,linked.artifactId);
+      const cur=own(next.greedyGenerator(low,2));step(cur);const cut=checkpoint(cur);
+      result={role:roleWire(next),cut,next:step(cur)};
+    }
+    match.trials.push({report:r,result});
+  }
+  const carrier = {};
+  for (const mode of ['muted', 'route_odd', 'route_even']) {
+    const wide = own(matchOrigin.withPrefixCueCarrier(mode));
+    assert.equal(own(wide.withoutPrefixCueCarrier()).artifactId, matchOrigin.artifactId);
+    const update = own(pair.propose(wide, 0.5, 1/64));
+    const candidate = own(update.takeArtifact());
+    assert.deepEqual(JSON.parse(update.reportJson()).trial, JSON.parse(pair.scoreJson(candidate, 0.5)));
+    const cursor = own(candidate.greedyGenerator(low, 2));
+    step(cursor);
+    const cut = checkpoint(cursor);
+    carrier[mode] = {role: roleWire(candidate), cut, next: step(cursor),
+      muted: own(candidate.withPrefixCueCarrier('muted')).artifactId,
+      features: JSON.parse(wide.prefixRotationObservationJson(low))[2].map(Math.fround)};
+  }
   const swapped = own(scheduled.withCompanionLink(swappedView));
+  const anchor = key => own(low.prepareContinuation(JSON.stringify({targets:[{token_id:key},{token_id:1}]})));
+  const trainAnchor = anchor(a), otherAnchor = anchor(b);
+  const anchors = own(new M.NativeCausalLmBoundRoleNllCases());
+  anchors.add(trainAnchor); anchors.add(otherAnchor);
+  const landmarkBase = own(matchOrigin.withPrefixCueCarrier('route_even'));
+  const landFit = own(landmarkBase.withDecisionLandmarks(anchors, JSON.stringify({
+    decision:2, sharpness:4, basis:'angular', scope:'selected',
+  })));
+  const decay = '{"hold_steps":1,"fade_steps":3,"final_scale":0}';
+  assert.throws(() => trainAnchor.decisionLogits(landFit, true));
+  const change = own(trainAnchor.proposeDecisionLandmarkStep(landFit, 2, 0.25, decay));
+  const changed = own(change.takeArtifact()), measured = JSON.parse(change.reportJson());
+  assert(measured.trial.nll < measured.before.nll);
+  assert.deepEqual(measured.trial, JSON.parse(trainAnchor.scoreDecisionJson(changed, 2, decay)));
+  const raw = (r, n) => Array.from(trainAnchor.decisionLogits(r, n, decay));
+  assert.deepEqual(raw(changed, 1), raw(landmarkBase, 1));
+  assert.notDeepEqual(raw(changed, 2), raw(landmarkBase, 2));
+  assert.equal(own(changed.withoutDecisionLandmarks()).artifactId, landmarkBase.artifactId);
+  assert.deepEqual(raw(own(changed.withDecisionLandmarkPolicy('angular', 'muted')), 2), raw(landmarkBase, 2));
+  const landCursor = own(changed.greedyGenerator(low, 2));
+  step(landCursor);
+  const landCut = checkpoint(landCursor);
+  const landmarks = {role:roleWire(changed), cut:landCut, next:step(landCursor),
+    first:raw(changed,1), second:raw(changed,2), weights:measured.trial.weights};
   assert.throws(() => linked.roleLogits(swappedView));
   assert.throws(() => observe([1, 2]));
   assert.deepEqual(roleWire(own(linked.withoutCompanionLink())), prefixWire);
@@ -338,6 +404,30 @@ try {
   let peerReplay = false;
   if (peerPath) {
     const peer = JSON.parse(readFileSync(peerPath));
+    if ('decision_landmarks' in peer || 'decision_landmark_contract' in peer) {
+      assert.equal(peer.decision_landmark_contract, 'spiraltorch.decision_landmark_bridge.v1');
+      const sent = peer.decision_landmarks;
+      assert.deepEqual(landmarks, sent);
+      const received = own(Type.fromJson(sent.role.payload, sent.role.id));
+      assert.deepEqual(step(own(received.restoreGenerator(low, sent.cut.payload, sent.cut.id))), sent.next);
+    }
+    if ('cue_carrier' in peer || 'cue_carrier_contract' in peer) {
+      assert.equal(peer.cue_carrier_contract, 'spiraltorch.prefix_cue_carrier_bridge.v1');
+      assert.deepEqual(peer.cue_carrier, carrier);
+      for (const item of Object.values(peer.cue_carrier)) {
+        const received = own(Type.fromJson(item.role.payload, item.role.id));
+        assert.deepEqual(step(own(received.restoreGenerator(low,item.cut.payload,item.cut.id))),item.next);
+      }
+    }
+    if('match_contract' in peer || 'match' in peer){
+      assert.equal(peer.match_contract,'spiraltorch.matched_prefix_bridge.v1');
+      assert.deepEqual(peer.match,match);
+      for (const trial of peer.match.trials) if(trial.result){
+        const {role,cut,next}=trial.result;
+        const received=own(Type.fromJson(role.payload,role.id));
+        assert.deepEqual(step(own(received.restoreGenerator(low,cut.payload,cut.id))),next);
+      }
+    }
     if (peer.rival) assert.deepEqual(peer.rival, rival);
     if (peer.factors) assert.deepEqual(peer.factors, factors);
     if (peer.endpoint) assert.deepEqual(peer.endpoint, endpoint);
@@ -389,7 +479,10 @@ try {
   writeFileSync(output, JSON.stringify({
     schema: c.schema, artifacts: wires, logits, shifts, checkpoint: cut, reports, training,
     precision_json: precisionJson, reversal, scope, prefix, companion, rival, factors, endpoint,
-    rotation_contract: 'spiraltorch.prefix_rotation_bridge.v1', rotation, peer_replay: peerReplay,
+    rotation_contract: 'spiraltorch.prefix_rotation_bridge.v1', rotation,
+    match_contract: 'spiraltorch.matched_prefix_bridge.v1', match, peer_replay: peerReplay,
+    cue_carrier_contract: 'spiraltorch.prefix_cue_carrier_bridge.v1', cue_carrier: carrier,
+    decision_landmark_contract: 'spiraltorch.decision_landmark_bridge.v1', decision_landmarks: landmarks,
   }) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({artifact: wires.full.id, checkpoint: cut.id, shifts, peer_replay: peerReplay}));
 } finally {

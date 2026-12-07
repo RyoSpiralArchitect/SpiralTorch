@@ -35,6 +35,8 @@ pub(super) struct Frame {
     axis_bits: Vec<u32>,
     center: [u32; 2],
     half_span: [u32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cue_carrier: Option<CausalLmPrefixCueCarrier>,
 }
 
 impl Frame {
@@ -79,6 +81,7 @@ impl Frame {
             axis_bits,
             center: words(center.value()),
             half_span: words(span.value()),
+            cue_carrier: None,
         };
         frame.validate(a.len())?;
         for (row, sign) in [(a, -1.), (b, 1.)] {
@@ -139,12 +142,18 @@ impl Frame {
         out.clear();
         if self.mode == Mode::Static {
             out.extend_from_slice(view.features());
+            if self.cue_carrier.is_some() {
+                out.extend([0.; 2]);
+            }
             return Ok((1., 0.));
         }
         let (c, s) = self.angle(view.layout().0.last.data())?;
         for pair in view.features().chunks_exact(2) {
             let (x, y) = (f64::from(pair[0]), f64::from(pair[1]));
             out.extend([(c * x - s * y) as f32, (s * x + c * y) as f32]);
+        }
+        if let Some(carrier) = self.cue_carrier {
+            out.extend(carrier.features(c, s, view.layout().0.role_route()?.scale));
         }
         Ok((c, s))
     }
@@ -195,6 +204,7 @@ mod tests {
             axis_bits: vec![1f32.to_bits(), 0],
             center: words(0.),
             half_span: words(1.),
+            cue_carrier: None,
         };
         assert!(frame.validate(2).is_ok());
         for span in [0., -1., f64::NAN, f64::INFINITY, f64::MAX] {

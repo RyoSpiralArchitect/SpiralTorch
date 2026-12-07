@@ -75,6 +75,85 @@ def companion_witness(role_type, primary, view, spec, case, peer):
     return result
 
 
+def matched_witness(role_type, scheduled, view, spec, peer):
+    history=spec["prefix"]+spec["suffix"]
+    a,b=[history[i] for i in spec["binding"]["positions"]]
+    linked=scheduled.with_companion_link(view.observe_companions(history,[1,3],key_decision=1,apply_decision=3))
+    x,y=(history+[k] for k in [4,6])
+    low,high=(view.with_suffix([ids[-1]]).observe_companions(ids,[1,3],key_decision=1,apply_decision=3) for ids in (x,y))
+    pair=linked.prepare_matched_contrast(low,high,x,y,low_target=a,high_target=b)
+    origin=linked.with_prefix_rotation(low,high)
+    zero,none=pair.propose(origin.with_prefix_rotation_mode("static"),mix=1.,max_distance=1/64)
+    assert none is None and zero["status"]=="no_active_gradient"
+    match=dict(preparation=pair.preparation_id,zero=zero,trials=[])
+    for alpha in [0,0.5]:
+        r,n=pair.propose(origin,mix=alpha,max_distance=1/64)
+        assert r["before"]==pair.score(origin,mix=alpha) and r["before"]["interaction"]==0
+        assert r["interaction_gradient_l2"]>0 and (n is not None)==(r["status"]=="accepted")
+        if alpha==0: assert n is not None
+        result=None
+        if n is not None:
+            assert r["trial"]==pair.score(n,mix=alpha) and n.without_prefix_rotation().artifact_id==linked.artifact_id
+            cur=n.greedy_generator(low,2);step(cur)
+            result=dict(role=wire(n),cut=checkpoint(cur),next=step(cur))
+        match["trials"].append(dict(report=r,result=result))
+    if "match_contract" in peer or "match" in peer:
+        assert peer["match_contract"]=="spiraltorch.matched_prefix_bridge.v1" and match==peer["match"]
+        for item in peer["match"]["trials"]:
+            if item["result"] is not None:
+                w=item["result"];r=role_type.from_json(w["role"]["payload"],expected_id=w["role"]["id"])
+                assert step(r.restore_generator(low,w["cut"]["payload"],expected_id=w["cut"]["id"]))==w["next"]
+    carrier = {}
+    for mode in ("muted", "route_odd", "route_even"):
+        wide = origin.with_prefix_cue_carrier(mode)
+        assert wide.without_prefix_cue_carrier().artifact_id == origin.artifact_id
+        report, candidate = pair.propose(wide, mix=0.5, max_distance=1/64)
+        assert candidate is not None and report["trial"] == pair.score(candidate, mix=0.5)
+        cursor = candidate.greedy_generator(low, 2)
+        step(cursor)
+        cut = checkpoint(cursor)
+        carrier[mode] = dict(role=wire(candidate), cut=cut, next=step(cursor),
+                             muted=candidate.with_prefix_cue_carrier("muted").artifact_id,
+                             features=list(wide.prefix_rotation_observation(low)[2]))
+    if "cue_carrier" in peer or "cue_carrier_contract" in peer:
+        assert peer["cue_carrier_contract"] == "spiraltorch.prefix_cue_carrier_bridge.v1"
+        assert carrier == peer["cue_carrier"]
+        for item in peer["cue_carrier"].values():
+            role = role_type.from_json(item["role"]["payload"], expected_id=item["role"]["id"])
+            resumed = role.restore_generator(low, item["cut"]["payload"], expected_id=item["cut"]["id"])
+            assert step(resumed) == item["next"]
+    def prepared(key):
+        return low.prepare_continuation(json.dumps({"targets": [{"token_id": key}, {"token_id": 1}]}))
+
+    training, other = prepared(a), prepared(b)
+    query = json.dumps(dict(decision=2, sharpness=4, basis="angular", scope="selected"))
+    release = '{"hold_steps":1,"fade_steps":3,"final_scale":0}'
+    base = origin.with_prefix_cue_carrier("route_even")
+    fit = base.with_decision_landmarks([training, other], query)
+    report, updated = training.propose_decision_landmark_step(fit, 2, max_distance=0.25, role_release_json=release)
+    assert updated is not None and report["trial"]["nll"] < report["before"]["nll"]
+    assert report["trial"] == training.score_decision(updated, 2, role_release_json=release)
+    def raw(role, n):
+        return training.decision_logits(role, n, role_release_json=release)
+
+    assert f32_bytes(raw(updated, 1)) == f32_bytes(raw(base, 1))
+    assert f32_bytes(raw(updated, 2)) != f32_bytes(raw(base, 2))
+    assert updated.without_decision_landmarks().artifact_id == base.artifact_id
+    assert f32_bytes(raw(updated.with_decision_landmark_policy("angular", "muted"), 2)) == f32_bytes(raw(base, 2))
+    cursor = updated.greedy_generator(low, 2)
+    step(cursor)
+    cut = checkpoint(cursor)
+    landmarks = dict(role=wire(updated), cut=cut, next=step(cursor), first=raw(updated, 1),
+                     second=raw(updated, 2), weights=report["trial"]["weights"])
+    if "decision_landmarks" in peer or "decision_landmark_contract" in peer:
+        assert peer["decision_landmark_contract"] == "spiraltorch.decision_landmark_bridge.v1"
+        sent = peer["decision_landmarks"]
+        assert landmarks == sent
+        received = role_type.from_json(sent["role"]["payload"], expected_id=sent["role"]["id"])
+        assert step(received.restore_generator(low, sent["cut"]["payload"], expected_id=sent["cut"]["id"])) == sent["next"]
+    return match, carrier, landmarks
+
+
 def run(st, spec, readout, case, peer):
     role_type = st.NativeCausalLmBoundRoleArtifact
     original = role_type.from_readouts(
@@ -224,6 +303,7 @@ def run(st, spec, readout, case, peer):
         w, ck = peer["rotation"]["trained"], peer["rotation"]["cut"]
         imported_rot = role_type.from_json(w["payload"], expected_id=w["id"])
         assert step(imported_rot.restore_generator(readout, ck["payload"], expected_id=ck["id"])) == rot_second
+    match, carrier, landmarks = matched_witness(role_type,prefix_role,readout,spec,peer)
     companion = companion_witness(role_type, prefix_role, readout, spec, case, peer.get("companion"))
     first_only = readout.prepare_continuation(json.dumps({"targets": [{"token_id": a}]}))
     options = '{"cases":[{}],"max_distance":0.015625}'
@@ -284,7 +364,10 @@ def run(st, spec, readout, case, peer):
     return dict(schema=case["schema"], artifacts=artifacts, logits=logits, shifts=shifts,
                 checkpoint=cut, reports=reports, training=training, precision_json=precision,
                 reversal=reversal, scope=scope, prefix=prefix, companion=companion, rival=rival, factors=factors, endpoint=endpoint,
-                rotation_contract="spiraltorch.prefix_rotation_bridge.v1", rotation=rotation, peer_replay=True)
+                rotation_contract="spiraltorch.prefix_rotation_bridge.v1", rotation=rotation,
+                match_contract="spiraltorch.matched_prefix_bridge.v1", match=match, peer_replay=True,
+                cue_carrier_contract="spiraltorch.prefix_cue_carrier_bridge.v1", cue_carrier=carrier,
+                decision_landmark_contract="spiraltorch.decision_landmark_bridge.v1", decision_landmarks=landmarks)
 
 
 def main():

@@ -65,6 +65,12 @@ impl NativeCausalLmBoundRoleArtifact {
         };
         let fixed = contrast.displacement(readout)?;
         let opposite: Vec<_> = fixed.iter().map(|&x| -x).collect();
+        let extra = self
+            .landmarks
+            .as_ref()
+            .map(|l| l.displacement(view.last.data(), 0, 1.))
+            .transpose()?
+            .flatten();
         Ok(CausalLmBoundRoleContentPrecision {
             schema: "spiraltorch.bound_role_content_precision.v1",
             artifact_id: self.artifact_id().to_owned(),
@@ -72,9 +78,16 @@ impl NativeCausalLmBoundRoleArtifact {
             tokens,
             route_scale: f64::from(scale),
             accumulator: self.payload.runtime.readout_accumulator,
-            muted: probe_arm(&row, &learned, &vec![0.; learned.len()], weights, scale)?,
-            forward: probe_arm(&row, &learned, &fixed, weights, scale)?,
-            opposite: probe_arm(&row, &learned, &opposite, weights, scale)?,
+            muted: probe_arm(
+                &row,
+                &learned,
+                &vec![0.; learned.len()],
+                weights,
+                scale,
+                extra.as_deref(),
+            )?,
+            forward: probe_arm(&row, &learned, &fixed, weights, scale, extra.as_deref())?,
+            opposite: probe_arm(&row, &learned, &opposite, weights, scale, extra.as_deref())?,
         })
     }
 }
@@ -94,11 +107,15 @@ fn probe_arm(
     direction: &[f32],
     weights: [&[f32]; 2],
     scale: f32,
+    extra: Option<&[f32]>,
 ) -> CausalLmResult<CausalLmBoundRoleContentPrecisionArm> {
     let mut mixed = learned.to_vec();
     add_content_to_mix(&mut mixed, direction)?;
     let mut shifted = Tensor::from_vec(1, mixed.len(), row.data().to_vec())?;
     shift(&mut shifted, &mixed, scale)?;
+    if let Some(extra) = extra {
+        shift(&mut shifted, extra, 1.)?;
+    }
     let projected = weights.map(|w| {
         let (mut ideal, mut mix, mut actual) = (
             Partials::default(),
@@ -112,6 +129,11 @@ fn probe_arm(
             add_scaled(&mut ideal, v, direction[i], scale);
             mix.add(base);
             add_scaled(&mut mix, v, mixed[i], scale);
+            if let Some(extra) = extra {
+                let d = f64::from(v) * f64::from(extra[i]);
+                ideal.add(d);
+                mix.add(d);
+            }
             actual.add(f64::from(v) * f64::from(shifted.data()[i]));
         }
         [ideal.total(), mix.total(), actual.total()]
@@ -148,6 +170,7 @@ mod tests {
             &[half_ulp, half_ulp],
             [&[1., 0.], &[0., 1.]],
             1.,
+            None,
         )
         .unwrap();
         let ideal = 1. + f64::from(half_ulp);

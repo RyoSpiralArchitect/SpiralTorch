@@ -268,8 +268,10 @@ impl NativeCausalLmBoundRoleReadout {
         role: &[f32],
         features: &[f32],
     ) -> CausalLmResult<Vec<f32>> {
-        if features.len() != self.features().len()
-            || role.len() != self.role_values()
+        let base = self.features().len();
+        if (features.len() != base && features.len() != base + 2)
+            || features.len().checked_mul(self.width()) != Some(role.len())
+            || role.len() > MAX_BOUND_ROLE_VALUES
             || role.iter().any(|v| !v.is_finite())
         {
             return Err("bound role needs a finite matrix of features by hidden width".into());

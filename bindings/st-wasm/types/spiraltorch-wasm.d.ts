@@ -171,7 +171,17 @@ declare module "spiraltorch-wasm" {
         prepareContinuation(planJson: string): NativeCausalLmPreparedBoundRoleContinuation;
         free(): void;
     }
+    export class NativeCausalLmPreparedBoundRoleMatch {
+        private constructor();
+        readonly preparationId: string;
+        scoreJson(artifact: NativeCausalLmBoundRoleArtifact, mix: number): string;
+        propose(artifact: NativeCausalLmBoundRoleArtifact, mix: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        free(): void;
+    }
     export class NativeCausalLmPreparedBoundRoleContinuation {
+        decisionLogits(role: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): Float32Array;
+        scoreDecisionJson(role: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): string;
+        proposeDecisionLandmarkStep(role: NativeCausalLmBoundRoleArtifact, decision: number, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         private constructor();
         readonly targetCount: number;
         readonly preparationId: string;
@@ -191,11 +201,17 @@ declare module "spiraltorch-wasm" {
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
+        withDecisionLandmarks(cases: NativeCausalLmBoundRoleNllCases, planJson: string): NativeCausalLmBoundRoleArtifact;
+        withDecisionLandmarkPolicy(basis: 'angular' | 'uniform', scope: 'selected' | 'all' | 'muted'): NativeCausalLmBoundRoleArtifact;
+        withoutDecisionLandmarks(): NativeCausalLmBoundRoleArtifact;
+        prepareMatchedContrast(low: NativeCausalLmBoundRoleReadout, high: NativeCausalLmBoundRoleReadout, lowIds: Uint32Array, highIds: Uint32Array, lowTarget: number, highTarget: number): NativeCausalLmPreparedBoundRoleMatch;
         roleDistanceTo(endpoint: NativeCausalLmBoundRoleArtifact): number;
         roleToward(endpoint: NativeCausalLmBoundRoleArtifact, maxDistance: number): NativeCausalLmBoundRoleArtifact;
         withPrefixRotation(low: NativeCausalLmBoundRoleReadout, high: NativeCausalLmBoundRoleReadout, mode: 'contextual' | 'static'): NativeCausalLmBoundRoleArtifact;
         withPrefixRotationMode(mode: 'contextual' | 'static'): NativeCausalLmBoundRoleArtifact;
         withoutPrefixRotation(): NativeCausalLmBoundRoleArtifact;
+        withPrefixCueCarrier(mode: 'muted' | 'route_odd' | 'route_even'): NativeCausalLmBoundRoleArtifact;
+        withoutPrefixCueCarrier(): NativeCausalLmBoundRoleArtifact;
         prefixRotationObservationJson(view: NativeCausalLmBoundRoleReadout): string;
         withCompanionLink(readout: NativeCausalLmBoundRoleReadout): NativeCausalLmBoundRoleArtifact;
         withoutCompanionLink(): NativeCausalLmBoundRoleArtifact;

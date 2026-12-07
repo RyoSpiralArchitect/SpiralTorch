@@ -9,8 +9,14 @@ use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+#[path = "bound_role_matched.rs"]
+mod matched;
 #[path = "bound_role_release_learning.rs"]
 mod release_learning;
+pub use matched::{
+    CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore, CausalLmBoundRoleMatchUpdate,
+    NativeCausalLmPreparedBoundRoleMatch,
+};
 pub use release_learning::{
     CausalLmBoundRoleReleaseObservation, CausalLmBoundRoleReleasePlan,
     CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
@@ -22,6 +28,14 @@ const SCOPED_CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v3";
 const PREFIX_CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v4";
 const COMPANION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v5";
 const ROTATION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v6";
+const CARRIER_SCHEMA: &str = "spiraltorch.bound_role_artifact.v7";
+const LANDMARK_SCHEMA: &str = "spiraltorch.bound_role_artifact.v8";
+use super::decision_landmarks::StoredLandmarks;
+#[path = "bound_decision_learning.rs"]
+mod decision_learning;
+pub use decision_learning::{
+    CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
+};
 
 #[path = "bound_role_content_precision.rs"]
 mod content_precision;
@@ -119,12 +133,21 @@ struct Payload {
     companion_link: Option<CompanionLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_rotation: Option<StoredRotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_landmarks: Option<StoredLandmarks>,
 }
 
 impl Payload {
     fn schema(&self) -> &'static str {
-        if self.prefix_rotation.is_some() {
-            return ROTATION_SCHEMA;
+        if self.decision_landmarks.is_some() {
+            return LANDMARK_SCHEMA;
+        }
+        if let Some(rotation) = &self.prefix_rotation {
+            return if rotation.frame.cue_carrier.is_some() {
+                CARRIER_SCHEMA
+            } else {
+                ROTATION_SCHEMA
+            };
         }
         if self.companion_link.is_some() {
             return COMPANION_SCHEMA;
@@ -137,6 +160,19 @@ impl Payload {
             (true, false) => CONTENT_SCHEMA,
             (false, false) => SCHEMA,
         }
+    }
+
+    fn residual_values(&self) -> CausalLmResult<usize> {
+        let augmented = self
+            .prefix_rotation
+            .as_ref()
+            .is_some_and(|r| r.frame.cue_carrier.is_some());
+        let axes = self.binding.axes.len() + if augmented { 2 } else { 0 };
+        self.runtime
+            .width
+            .checked_mul(axes)
+            .filter(|&n| n <= MAX_BOUND_ROLE_VALUES)
+            .ok_or_else(|| "bound residual exceeds its parameter budget".into())
     }
 }
 
@@ -159,6 +195,7 @@ pub struct NativeCausalLmBoundRoleArtifact {
     id: String,
     shared: Vec<f32>,
     role: Vec<f32>,
+    landmarks: Option<std::sync::Arc<StoredLandmarks>>,
 }
 
 pub(super) struct BoundRoleGenerationCue {
@@ -237,6 +274,7 @@ impl NativeCausalLmBoundRoleArtifact {
             observed_content_prefix_steps: None,
             companion_link: None,
             prefix_rotation: None,
+            decision_landmarks: None,
         })
     }
 
@@ -275,6 +313,12 @@ impl NativeCausalLmBoundRoleArtifact {
             return Err("invalid bound role artifact runtime".into());
         }
         payload.binding.validate(r.context, r.width)?;
+        if let Some(l) = &payload.decision_landmarks {
+            if payload.site != CausalLmRoleSite::Normalized {
+                return Err("decision landmarks need a normalized site".into());
+            }
+            l.validate(r.width)?;
+        }
         if let Some(rotation) = &payload.prefix_rotation {
             if payload.site != CausalLmRoleSite::Normalized {
                 return Err("prefix rotation requires a normalized role site".into());
@@ -293,7 +337,7 @@ impl NativeCausalLmBoundRoleArtifact {
             q.admit(r.context, r.vocabulary)?;
         }
         if payload.shared_bits.len() != r.width
-            || payload.role_bits.len() != r.width * payload.binding.axes.len()
+            || payload.role_bits.len() != payload.residual_values()?
             || !f32::from_bits(payload.gain_bits).is_finite()
             || payload
                 .shared_bits
@@ -320,7 +364,9 @@ impl NativeCausalLmBoundRoleArtifact {
             .copied()
             .map(f32::from_bits)
             .collect();
+        let landmarks = payload.decision_landmarks.clone().map(std::sync::Arc::new);
         Ok(Self {
+            landmarks,
             payload,
             id,
             shared,
@@ -400,6 +446,32 @@ impl NativeCausalLmBoundRoleArtifact {
             .take()
             .ok_or("missing prefix rotation")?
             .frozen_role_bits;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+
+    /// Extend the rotated lexical matrix with two zero-initialized cue-only rows.
+    /// Switching carrier on an existing v7 artifact preserves every parameter.
+    pub fn with_prefix_cue_carrier(&self, mode: CausalLmPrefixCueCarrier) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.prefix_rotation
+            .as_mut()
+            .ok_or("missing prefix rotation")?
+            .frame
+            .cue_carrier = Some(mode);
+        p.role_bits.resize(p.residual_values()?, 0);
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+
+    /// Discard only the two cue rows, retaining the fitted frame and lexical residual (v6).
+    pub fn without_prefix_cue_carrier(&self) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.prefix_rotation
+            .as_mut()
+            .and_then(|r| r.frame.cue_carrier.take())
+            .ok_or("missing prefix cue carrier")?;
+        p.role_bits.truncate(p.residual_values()?);
         p.schema = p.schema().to_owned();
         Self::admit(p)
     }
@@ -511,6 +583,7 @@ impl NativeCausalLmBoundRoleArtifact {
             })
             .transpose()?;
         let mut mix = BoundRoleMix {
+            landmarks: self.landmarks.clone(),
             full: match &rotation {
                 Some(r) => r.prior.clone(),
                 None => readout.mix(role)?,

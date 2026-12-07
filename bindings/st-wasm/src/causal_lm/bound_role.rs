@@ -17,8 +17,27 @@ use st_nn::causal_lm::{
     NativeCausalLmPreparedBoundRoleContinuation as PreparedContinuation,
     NativeCausalLmPreparedBoundRoleReleaseBank as PreparedReleaseBank,
 };
+use st_nn::causal_lm::{
+    CausalLmBoundRoleRelease, CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan,
+    CausalLmDecisionScope,
+};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
+
+fn continuation_release(
+    value: Option<JsString>,
+) -> Result<Option<CausalLmBoundRoleRelease>, JsValue> {
+    value
+        .map(|json| {
+            let text = bounded_json_string_from_js(
+                &json,
+                CausalLmBoundRoleContinuationPlan::MAX_RELEASE_JSON_BYTES as u64,
+                "bound role continuation release",
+            )?;
+            CausalLmBoundRoleContinuationPlan::release_from_json(text.as_bytes()).map_err(js_error)
+        })
+        .transpose()
+}
 
 fn objective(
     rival: Option<JsString>,
@@ -113,17 +132,7 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         competition_json: Option<JsString>,
         objective_json: Option<JsString>,
     ) -> Result<String, JsValue> {
-        let release = role_release_json
-            .map(|json| {
-                let text = bounded_json_string_from_js(
-                    &json,
-                    CausalLmBoundRoleContinuationPlan::MAX_RELEASE_JSON_BYTES as u64,
-                    "bound role continuation release",
-                )?;
-                CausalLmBoundRoleContinuationPlan::release_from_json(text.as_bytes())
-                    .map_err(js_error)
-            })
-            .transpose()?;
+        let release = continuation_release(role_release_json)?;
         serde_json::to_string(
             &self
                 .0
@@ -136,10 +145,107 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         )
         .map_err(js_error)
     }
+
+    #[wasm_bindgen(js_name=decisionLogits)]
+    pub fn decision_logits(
+        &self,
+        a: &NativeCausalLmBoundRoleArtifact,
+        #[wasm_bindgen(unchecked_param_type = "number")] decision: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<Float32Array, JsValue> {
+        let row = self
+            .0
+            .decision_logits(
+                &a.0,
+                js_u32(decision, "landmark decision")? as usize,
+                continuation_release(role_release_json)?,
+            )
+            .map_err(js_error)?;
+        Ok(Float32Array::from(row.as_slice()))
+    }
+    #[wasm_bindgen(js_name=scoreDecisionJson)]
+    pub fn score_decision_json(
+        &self,
+        a: &NativeCausalLmBoundRoleArtifact,
+        #[wasm_bindgen(unchecked_param_type = "number")] decision: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<String, JsValue> {
+        let score = self
+            .0
+            .score_decision(
+                &a.0,
+                js_u32(decision, "landmark decision")? as usize,
+                continuation_release(role_release_json)?,
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&score).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeDecisionLandmarkStep)]
+    pub fn propose_decision_landmark_step(
+        &self,
+        a: &NativeCausalLmBoundRoleArtifact,
+        #[wasm_bindgen(unchecked_param_type = "number")] decision: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+        role_release_json: Option<JsString>,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("landmark distance must be a number"))?;
+        let step = self
+            .0
+            .propose_decision_landmark_step(
+                &a.0,
+                js_u32(decision, "landmark decision")? as usize,
+                continuation_release(role_release_json)?,
+                d,
+            )
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&step.report, step.artifact)
+    }
 }
 
 #[wasm_bindgen]
 pub struct NativeCausalLmBoundRoleArtifact(Artifact);
+
+#[wasm_bindgen]
+pub struct NativeCausalLmPreparedBoundRoleMatch(
+    st_nn::causal_lm::NativeCausalLmPreparedBoundRoleMatch,
+);
+
+#[wasm_bindgen]
+impl NativeCausalLmPreparedBoundRoleMatch {
+    #[wasm_bindgen(getter,js_name=preparationId)]
+    pub fn preparation_id(&self) -> String {
+        self.0.preparation_id().to_owned()
+    }
+
+    #[wasm_bindgen(js_name=scoreJson)]
+    pub fn score_json(
+        &self,
+        a: &NativeCausalLmBoundRoleArtifact,
+        #[wasm_bindgen(unchecked_param_type = "number")] mix: &JsValue,
+    ) -> Result<String, JsValue> {
+        let m = mix
+            .as_f64()
+            .ok_or_else(|| js_error("matched mix must be a number"))?;
+        serde_json::to_string(&self.0.score(&a.0, m).map_err(js_error)?).map_err(js_error)
+    }
+    pub fn propose(
+        &self,
+        a: &NativeCausalLmBoundRoleArtifact,
+        #[wasm_bindgen(unchecked_param_type = "number")] mix: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let m = mix
+            .as_f64()
+            .ok_or_else(|| js_error("matched mix must be a number"))?;
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("matched distance must be a number"))?;
+        let r = self.0.propose(&a.0, m, d).map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&r.report, r.artifact)
+    }
+}
 
 #[wasm_bindgen]
 pub struct NativeCausalLmBoundRoleGenerator(Generator);
@@ -397,6 +503,35 @@ impl NativeCausalLmBoundRoleReadout {
 
 #[wasm_bindgen]
 impl NativeCausalLmBoundRoleArtifact {
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name=prepareMatchedContrast)]
+    pub fn prepare_matched_contrast(
+        &self,
+        low: &NativeCausalLmBoundRoleReadout,
+        high: &NativeCausalLmBoundRoleReadout,
+        low_ids: &Uint32Array,
+        high_ids: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] low_target: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] high_target: &JsValue,
+    ) -> Result<NativeCausalLmPreparedBoundRoleMatch, JsValue> {
+        let n = low.0.token_count();
+        if high.0.token_count() != n {
+            return Err(js_error("matched prefixes require equal admitted lengths"));
+        }
+        id_count_between(low_ids, n, n)?;
+        id_count_between(high_ids, n, n)?;
+        let t = [
+            js_u32(low_target, "low target")? as usize,
+            js_u32(high_target, "high target")? as usize,
+        ];
+        let words = snapshot_ids(super::menu_snapshot(low_ids, n, high_ids, n)?);
+        let (x, y) = words.split_at(n);
+        self.0
+            .prepare_matched_contrast(&low.0, &high.0, x, y, t)
+            .map(NativeCausalLmPreparedBoundRoleMatch)
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = roleDistanceTo)]
     pub fn role_distance_to(&self, endpoint: &Self) -> Result<f64, JsValue> {
         self.0.role_distance_to(&endpoint.0).map_err(js_error)
@@ -417,6 +552,41 @@ impl NativeCausalLmBoundRoleArtifact {
             .map_err(js_error)
     }
 
+    #[wasm_bindgen(js_name=withDecisionLandmarks)]
+    pub fn with_decision_landmarks(
+        &self,
+        cases: &NativeCausalLmBoundRoleNllCases,
+        plan_json: &JsString,
+    ) -> Result<Self, JsValue> {
+        let text = bounded_json_string_from_js(
+            plan_json,
+            CausalLmDecisionLandmarkPlan::MAX_JSON_BYTES as u64,
+            "decision landmarks",
+        )?;
+        let plan = CausalLmDecisionLandmarkPlan::from_json(text.as_bytes()).map_err(js_error)?;
+        let samples = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        self.0
+            .with_decision_landmarks(&samples, plan)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withDecisionLandmarkPolicy)]
+    pub fn with_decision_landmark_policy(&self, basis: &str, scope: &str) -> Result<Self, JsValue> {
+        self.0
+            .with_decision_landmark_policy(
+                CausalLmDecisionBasis::from_name(basis).map_err(js_error)?,
+                CausalLmDecisionScope::from_name(scope).map_err(js_error)?,
+            )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutDecisionLandmarks)]
+    pub fn without_decision_landmarks(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_decision_landmarks()
+            .map(Self)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(js_name = withPrefixRotation)]
     pub fn with_prefix_rotation(
         &self,
@@ -441,6 +611,23 @@ impl NativeCausalLmBoundRoleArtifact {
     #[wasm_bindgen(js_name = withoutPrefixRotation)]
     pub fn without_prefix_rotation(&self) -> Result<Self, JsValue> {
         self.0.without_prefix_rotation().map(Self).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = withPrefixCueCarrier)]
+    pub fn with_prefix_cue_carrier(&self, mode: &str) -> Result<Self, JsValue> {
+        let mode = st_nn::causal_lm::CausalLmPrefixCueCarrier::from_name(mode).map_err(js_error)?;
+        self.0
+            .with_prefix_cue_carrier(mode)
+            .map(Self)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = withoutPrefixCueCarrier)]
+    pub fn without_prefix_cue_carrier(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_prefix_cue_carrier()
+            .map(Self)
+            .map_err(js_error)
     }
 
     #[wasm_bindgen(js_name = prefixRotationObservationJson)]

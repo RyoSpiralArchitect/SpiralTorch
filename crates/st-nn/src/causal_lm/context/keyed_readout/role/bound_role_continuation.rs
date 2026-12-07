@@ -145,14 +145,14 @@ impl NativeCausalLmBoundRoleReadout {
     }
 }
 
-struct RawScore {
-    top: usize,
-    rank: usize,
-    nll: f64,
+pub(super) struct RawScore {
+    pub(super) top: usize,
+    pub(super) rank: usize,
+    pub(super) nll: f64,
     tail: f64,
 }
 
-fn raw_score(logits: &[f32], target: usize) -> RawScore {
+pub(super) fn raw_score(logits: &[f32], target: usize) -> RawScore {
     let mut top = 0;
     let mut rank = 1;
     let target_value = logits[target];
@@ -182,7 +182,7 @@ fn raw_score(logits: &[f32], target: usize) -> RawScore {
 }
 
 impl RawScore {
-    fn logp_seed(&self, logits: &[f32], target: usize) -> CausalLmResult<Tensor> {
+    pub(super) fn logp_seed(&self, logits: &[f32], target: usize) -> CausalLmResult<Tensor> {
         let max = f64::from(logits[self.top]);
         let inv = 1. / (1. + self.tail);
         let mut complement = Sum::default();
@@ -234,6 +234,20 @@ pub(super) struct ContinuationPass {
 }
 
 impl NativeCausalLmPreparedBoundRoleContinuation {
+    pub(super) fn point(
+        &self,
+        decision: usize,
+    ) -> CausalLmResult<(
+        &NativeCausalLmBoundRoleReadout,
+        &NativeCausalLmBoundRoleReadout,
+        CausalLmBoundRoleContinuationTarget,
+    )> {
+        let i = decision
+            .checked_sub(1)
+            .filter(|&i| i < self.targets.len())
+            .ok_or("decision outside prepared continuation")?;
+        Ok((&self.snapshots[0], &self.snapshots[i], self.targets[i]))
+    }
     pub fn preparation_id(&self) -> &str {
         &self.preparation_id
     }

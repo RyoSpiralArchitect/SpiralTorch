@@ -12,6 +12,14 @@ mod bound_prefix;
 mod bound_readout_identity;
 #[path = "bound_role.rs"]
 mod bound_role;
+#[path = "bound_role_carrier.rs"]
+mod bound_role_carrier;
+#[path = "decision_landmarks.rs"]
+mod decision_landmarks;
+pub use bound_role_carrier::CausalLmPrefixCueCarrier;
+pub use decision_landmarks::{
+    CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan, CausalLmDecisionScope,
+};
 #[path = "bound_role_companion.rs"]
 mod bound_role_companion;
 #[path = "bound_role_content.rs"]
@@ -51,7 +59,8 @@ pub use bound_artifact::{
     CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
     CausalLmBoundRoleContinuationFoil, CausalLmBoundRoleContinuationPlan,
     CausalLmBoundRoleContinuationReport, CausalLmBoundRoleContinuationStep,
-    CausalLmBoundRoleContinuationTarget, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleContinuationTarget, CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore,
+    CausalLmBoundRoleMatchUpdate, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
     CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
     CausalLmBoundRoleReleaseBankCase, CausalLmBoundRoleReleaseBankCaseReport,
     CausalLmBoundRoleReleaseBankObservation, CausalLmBoundRoleReleaseBankPlan,
@@ -59,7 +68,11 @@ pub use bound_artifact::{
     CausalLmBoundRoleReleaseCalibrationReport, CausalLmBoundRoleReleaseCalibrationStatus,
     CausalLmBoundRoleReleaseObservation, CausalLmBoundRoleReleasePlan,
     CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
-    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleReleaseBank,
+    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
+    NativeCausalLmPreparedBoundRoleReleaseBank,
+};
+pub use bound_artifact::{
+    CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
 };
 pub use bound_generation::{
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,

@@ -3,10 +3,12 @@ use super::bound_role_companion::LinkedColumns;
 use super::bound_role_content::add_content_to_mix;
 use super::bound_role_release::scaled_role;
 use super::bound_role_rotation::Frame;
+use super::decision_landmarks::StoredLandmarks;
 use super::*;
 
 #[derive(Clone)]
 pub(super) struct BoundRoleMix {
+    pub(super) landmarks: Option<std::sync::Arc<StoredLandmarks>>,
     pub(super) rotation: Option<LiveRotation>,
     pub(super) full: Vec<f32>,
     pub(super) observed: Option<ObservedContent>,
@@ -29,6 +31,7 @@ pub(super) struct ObservedContent {
 }
 
 pub(super) struct DecisionMix<'m> {
+    landmarks: Option<&'m StoredLandmarks>,
     rotation: Option<&'m LiveRotation>,
     full: &'m [f32],
     observed: Option<&'m ObservedContent>,
@@ -59,6 +62,7 @@ impl BoundRoleProjectionScratch {
 impl BoundRoleMix {
     pub(super) fn at_decision(&self, completed: usize) -> DecisionMix<'_> {
         DecisionMix {
+            landmarks: self.landmarks.as_deref(),
             rotation: self.rotation.as_ref(),
             completed,
             linked: self.linked,
@@ -103,6 +107,12 @@ impl DecisionMix<'_> {
             (self.full, self.observed.map(|o| o.learned.as_slice()))
         };
         let full = scaled_role(full, scale, &mut scratch.full)?;
+        let strength = scale.unwrap_or(1.);
+        let extra = self
+            .landmarks
+            .map(|l| l.displacement(readout.last.data(), self.completed, strength))
+            .transpose()?
+            .flatten();
         let (ctx, mut logits) = if let Some(observed) = self.observed {
             debug_assert_eq!(site, CausalLmRoleSite::Normalized);
             let learned = scaled_role(
@@ -110,7 +120,25 @@ impl DecisionMix<'_> {
                 scale,
                 &mut scratch.learned,
             )?;
-            readout.project_observed_content(shared, gain, learned, full, observed.tokens)
+            readout.project_normalized_roles(
+                shared,
+                gain,
+                learned,
+                full,
+                Some(observed.tokens),
+                extra.as_deref(),
+                strength,
+            )
+        } else if extra.is_some() {
+            readout.project_normalized_roles(
+                shared,
+                gain,
+                full,
+                full,
+                None,
+                extra.as_deref(),
+                strength,
+            )
         } else {
             readout.role_project_at(shared, full, gain, site)
         }?;
@@ -122,33 +150,42 @@ impl DecisionMix<'_> {
 }
 
 impl NativeCausalLmKeyedReadout {
-    fn project_observed_content<'a>(
+    #[allow(clippy::too_many_arguments)]
+    fn project_normalized_roles<'a>(
         &self,
         shared: &'a [f32],
         gain: f32,
         learned: &[f32],
         full: &[f32],
-        tokens: [usize; 2],
+        tokens: Option<[usize; 2]>,
+        extra: Option<&[f32]>,
+        strength: f32,
     ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
         let scale = self.role_route()?.scale;
         let residual = self.cued_row(shared, gain)?;
         let mut base = self.normalized_role_row(&residual)?;
-        let selected = if scale != 0. && learned != full {
+        let selected = if let Some(tokens) = tokens.filter(|_| scale != 0. && learned != full) {
             let mut active = Tensor::from_vec(1, self.width(), base.data().to_vec())?;
             shift(&mut active, full, scale)?;
+            if let Some(extra) = extra {
+                shift(&mut active, extra, strength)?;
+            }
             // Preserve the pinned F32 or F64 reduction, not the diagnostic cast.
             let weights = self.output_weight_rows(tokens)?;
             let rows = Tensor::from_vec(2, self.width(), weights.concat())?;
             let packed = PackedB::from_tensor_transpose(&rows, st_tensor::Tile::col_major())?;
             let precision = self.model.readout_accumulator.forward_precision();
             let z = precision.multiply(&active, &packed)?;
-            Some([z.data()[0], z.data()[1]])
+            Some((tokens, [z.data()[0], z.data()[1]]))
         } else {
             None
         };
         shift(&mut base, learned, scale)?;
+        if let Some(extra) = extra {
+            shift(&mut base, extra, strength)?;
+        }
         let mut logits = self.head_logits(&base)?;
-        if let Some(selected) = selected {
+        if let Some((tokens, selected)) = selected {
             for (id, value) in tokens.into_iter().zip(selected) {
                 logits.data_mut()[id] = value;
             }

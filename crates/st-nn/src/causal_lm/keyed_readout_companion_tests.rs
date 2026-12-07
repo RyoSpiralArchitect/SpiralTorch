@@ -1,6 +1,13 @@
 use super::*;
 
 fn view(ids: &[usize]) -> NativeCausalLmBoundRoleReadout {
+    view_on_route(ids, [2, 5])
+}
+
+fn view_on_route(
+    ids: &[usize],
+    [positive_id, negative_id]: [usize; 2],
+) -> NativeCausalLmBoundRoleReadout {
     attach(load(), SITE)
         .with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked)
         .prepare_bound_role_readout(
@@ -9,8 +16,8 @@ fn view(ids: &[usize]) -> NativeCausalLmBoundRoleReadout {
             CAP,
             CausalLmTokenCueRoute {
                 position: 0,
-                positive_id: 2,
-                negative_id: 5,
+                positive_id,
+                negative_id,
             },
             CausalLmRoleBinding {
                 positions: [2, 4],
@@ -57,6 +64,314 @@ fn probe_matrix(
     );
     let id = format!("sha256:{:x}", Sha256::digest(wire.as_bytes()));
     NativeCausalLmBoundRoleArtifact::from_json(wire.as_bytes(), &id).unwrap()
+}
+
+#[test]
+fn decision_landmarks_keep_first_prediction_and_train_only_the_chosen_row() {
+    use CausalLmDecisionBasis::*;
+    use CausalLmDecisionScope::*;
+    let ids = [2, 1, 7, 0, 3, 4];
+    let v = view(&ids).observe_companions(&ids, [1, 3], 1, 3).unwrap();
+    let base = original(&v).with_companion_link(&v).unwrap();
+    let prep = |tokens: [usize; 3]| {
+        v.prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+            targets: tokens
+                .map(|token_id| CausalLmBoundRoleContinuationTarget {
+                    token_id,
+                    foil_id: None,
+                })
+                .to_vec(),
+        })
+        .unwrap()
+    };
+    let a = prep([7, 1, 2]);
+    let alt = prep([7, 4, 3]);
+    let b = prep([3, 1, 2]);
+    let plan = CausalLmDecisionLandmarkPlan {
+        decision: 2,
+        sharpness: 4.,
+        basis: Angular,
+        scope: Selected,
+    };
+    let fit = base.with_decision_landmarks(&[&a, &b], plan).unwrap();
+    assert_eq!(
+        fit.artifact_id(),
+        base.with_decision_landmarks(&[&alt, &b], plan)
+            .unwrap()
+            .artifact_id()
+    );
+    assert!(base.with_decision_landmarks(&[&a, &alt], plan).is_err());
+    assert!(fit.with_decision_landmarks(&[&a, &b], plan).is_err());
+    let release = Some(CausalLmBoundRoleRelease {
+        hold_steps: 1,
+        fade_steps: 3,
+        final_scale: 0.,
+    });
+    let row = |x: &NativeCausalLmBoundRoleArtifact, i: usize| {
+        a.decision_logits(x, i, release)
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>()
+    };
+    for i in 1..=3 {
+        assert_eq!(row(&fit, i), row(&base, i));
+    }
+    assert!(a.score_decision(&fit, 0, release).is_err());
+    assert!(a.score_decision(&fit, 4, release).is_err());
+    assert!(a
+        .propose_decision_landmark_step(&fit, 1, release, 0.25)
+        .is_err());
+    for basis in [Angular, Uniform] {
+        let start = fit.with_decision_landmark_policy(basis, Selected).unwrap();
+        let step = a
+            .propose_decision_landmark_step(&start, 2, release, 0.25)
+            .unwrap();
+        assert_eq!(step.report.status, CausalLmPairedRoleCommonStatus::Accepted);
+        assert!((step.report.trial_distance - 0.25).abs() < 1e-6);
+        let trained = step.artifact.unwrap();
+        let trial = step.report.trial.unwrap();
+        assert!(trial.active && trial.nll < step.report.before.nll);
+        assert!((trial.role_scale - 2. / 3.).abs() < 1e-6);
+        if basis == Uniform {
+            assert_eq!(trial.weights, vec![0.5, 0.5]);
+        } else {
+            assert!(trial.weights[0] > 0.99);
+        }
+        assert_eq!(row(&trained, 1), row(&base, 1));
+        assert_ne!(row(&trained, 2), row(&base, 2));
+        assert_eq!(row(&trained, 3), row(&base, 3));
+        assert_eq!(
+            a.decision_logits(&trained, 2, release).unwrap(),
+            alt.decision_logits(&trained, 2, release).unwrap()
+        );
+        assert_eq!(trained.role_parameters(), base.role_parameters());
+        assert_eq!(
+            trained
+                .without_decision_landmarks()
+                .unwrap()
+                .to_json()
+                .unwrap(),
+            base.to_json().unwrap()
+        );
+        let muted = trained.with_decision_landmark_policy(basis, Muted).unwrap();
+        assert_eq!(row(&muted, 2), row(&base, 2));
+        assert!(a
+            .propose_decision_landmark_step(&muted, 2, release, 0.25)
+            .unwrap()
+            .artifact
+            .is_none());
+        let all = trained.with_decision_landmark_policy(basis, All).unwrap();
+        assert_ne!(row(&all, 1), row(&base, 1));
+        assert_eq!(row(&all, 2), row(&trained, 2));
+        let wire = trained.to_json().unwrap();
+        let restored =
+            NativeCausalLmBoundRoleArtifact::from_json(wire.as_bytes(), trained.artifact_id())
+                .unwrap();
+        assert_eq!(row(&restored, 2), row(&trained, 2));
+        let mut gen = trained.greedy_generator(&v, 3, &[]).unwrap();
+        gen.step().unwrap();
+        let (cp, id) = gen.checkpoint_with_id().unwrap();
+        let mut resumed = restored
+            .restore_generator(&v, cp.as_bytes(), &id, vec![])
+            .unwrap();
+        assert!(muted
+            .restore_generator(&v, cp.as_bytes(), &id, vec![])
+            .is_err());
+        assert_eq!(gen.step().unwrap(), resumed.step().unwrap());
+        // Differentiate the rounded deployed projection at the learned, nonzero rows.
+        let values: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        let stored: Vec<u32> =
+            serde_json::from_value(values["decision_landmarks"]["row_bits"].clone()).unwrap();
+        let bits = serde_json::to_string(&stored).unwrap();
+        let deriv = a.test_landmark_direction(&trained, 2, release);
+        let (mut err, mut mass) = (0., 0.);
+        for j in 0..stored.len() {
+            let nll = |d| {
+                use sha2::{Digest, Sha256};
+                let mut changed = stored.clone();
+                changed[j] = (f32::from_bits(changed[j]) + d as f32).to_bits();
+                let patched = wire.replace(
+                    &format!("\"row_bits\":{bits}"),
+                    &format!("\"row_bits\":{}", serde_json::to_string(&changed).unwrap()),
+                );
+                assert_ne!(wire, patched);
+                let hash = format!("sha256:{:x}", Sha256::digest(patched.as_bytes()));
+                a.score_decision(
+                    &NativeCausalLmBoundRoleArtifact::from_json(patched.as_bytes(), &hash).unwrap(),
+                    2,
+                    release,
+                )
+                .unwrap()
+                .nll
+            };
+            let h = 1. / 64.;
+            let num = (nll(-h) - nll(h)) / (2. * h);
+            err += (num - deriv[j]).powi(2);
+            mass += num * num;
+        }
+        assert!(
+            mass > 0. && (err / mass).sqrt() < 0.005,
+            "{basis:?}: {err}/{mass}"
+        );
+    }
+}
+
+#[test]
+fn prefix_cue_parity_changes_the_applied_logits_and_not_the_frozen_prior() {
+    use CausalLmPrefixCueCarrier::*;
+    let x = [2, 1, 7, 0, 3, 4];
+    let (a, opposite) = (view(&x), view_on_route(&x, [5, 2]));
+    let b = view(&[2, 1, 7, 0, 3, 6]);
+    let prior = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&a, &opposite],
+        &[0.; 4],
+        &[0.; 16],
+        0.,
+        CausalLmRoleSite::Normalized,
+    )
+    .unwrap();
+    assert!(prior.with_prefix_cue_carrier(RouteEven).is_err());
+    let frame = prior.with_prefix_rotation(&a, &b, "contextual").unwrap();
+    let initial = frame.with_prefix_cue_carrier(RouteEven).unwrap();
+    assert_eq!(
+        initial.role_parameters().len(),
+        a.role_values() + 2 * a.width()
+    );
+    assert_eq!(
+        initial.without_prefix_cue_carrier().unwrap().artifact_id(),
+        frame.artifact_id()
+    );
+    assert_eq!(
+        prior.role_logits(&a).unwrap(),
+        initial.role_logits(&a).unwrap()
+    );
+    let mut w = initial.role_parameters().to_vec();
+    w[a.role_values()] = 2.;
+    w[a.role_values() + 5] = -3.;
+    let even = probe_matrix(&initial, &w);
+    let odd = even.with_prefix_cue_carrier(RouteOdd).unwrap();
+    let muted = odd.with_prefix_cue_carrier(Muted).unwrap();
+    assert_eq!(
+        muted
+            .with_prefix_cue_carrier(RouteEven)
+            .unwrap()
+            .artifact_id(),
+        even.artifact_id()
+    );
+    assert!(even.role_distance_to(&odd).is_err());
+    let base = prior.role_logits(&a).unwrap();
+    let displaced = even.role_logits(&a).unwrap();
+    assert_ne!(displaced, base);
+    assert_eq!(even.role_logits(&opposite).unwrap(), displaced);
+    assert_eq!(odd.role_logits(&a).unwrap(), displaced);
+    assert_ne!(odd.role_logits(&opposite).unwrap(), displaced);
+    for v in [&a, &opposite] {
+        assert_eq!(muted.role_logits(v).unwrap(), base);
+        assert_eq!(
+            even.with_prefix_rotation_mode("static")
+                .unwrap()
+                .role_logits(v)
+                .unwrap(),
+            base
+        );
+    }
+    assert_eq!(
+        even.without_prefix_rotation().unwrap().artifact_id(),
+        prior.artifact_id()
+    );
+    assert_eq!(
+        even.without_prefix_cue_carrier().unwrap().artifact_id(),
+        frame.artifact_id()
+    );
+    let wire = even.to_json().unwrap();
+    assert!(wire.contains("spiraltorch.bound_role_artifact.v7"));
+    let imported =
+        NativeCausalLmBoundRoleArtifact::from_json(wire.as_bytes(), even.artifact_id()).unwrap();
+    assert_eq!(imported.role_logits(&opposite).unwrap(), displaced);
+    let mut gen = imported.greedy_generator(&opposite, 3, &[]).unwrap();
+    gen.step().unwrap();
+    let (cp, id) = gen.checkpoint_with_id().unwrap();
+    assert!(odd
+        .restore_generator(&opposite, cp.as_bytes(), &id, vec![])
+        .is_err());
+    let mut resumed = even
+        .restore_generator(&opposite, cp.as_bytes(), &id, vec![])
+        .unwrap();
+    assert_eq!(gen.step().unwrap(), resumed.step().unwrap());
+}
+
+#[test]
+fn identical_bound_keys_can_learn_a_paired_cue_without_lexical_gradients() {
+    use CausalLmPrefixCueCarrier::*;
+    let (x, y) = ([5, 1, 7, 0, 7, 4], [5, 1, 7, 0, 7, 6]);
+    let (a, b) = (view(&x), view(&y));
+    assert_eq!(a.features(), &[0.; 4]);
+    let prior = original(&a);
+    let pair = prior
+        .prepare_matched_contrast(&a, &b, &x, &y, [7, 1])
+        .unwrap();
+    let frame = prior.with_prefix_rotation(&a, &b, "contextual").unwrap();
+    for off in [&frame, &frame.with_prefix_cue_carrier(Muted).unwrap()] {
+        let step = pair.propose(off, 0.5, 1. / 64.).unwrap();
+        assert_eq!(
+            step.report.status,
+            CausalLmPairedRoleCommonStatus::NoActiveGradient
+        );
+        assert!(step.artifact.is_none());
+    }
+    for m in [RouteEven, RouteOdd] {
+        let origin = frame.with_prefix_cue_carrier(m).unwrap();
+        let weights = (0..origin.role_parameters().len())
+            .map(|i| (i as f32 - 11.) / 8.)
+            .collect::<Vec<_>>();
+        let trained = probe_matrix(&origin, &weights);
+        for mix in [0., 0.5, 1.] {
+            let dir = pair.test_direction(&trained, mix);
+            assert!(dir[..a.role_values()].iter().all(|v| *v == 0.));
+            let (mut err, mut norm) = (0., 0.);
+            for j in a.role_values()..dir.len() {
+                let h = 1. / 128.;
+                let val = |d| {
+                    let mut w = weights.clone();
+                    w[j] += d;
+                    pair.score(&probe_matrix(&origin, &w), mix)
+                        .unwrap()
+                        .objective
+                };
+                let num = (val(-h) - val(h)) / (2. * f64::from(h));
+                err += (num - dir[j]).powi(2);
+                norm += num * num;
+            }
+            assert!(
+                norm > 0. && (err / norm).sqrt() < 0.004,
+                "{m:?} {mix} {err}/{norm}"
+            );
+        }
+        let first = pair
+            .propose(&origin, 0.5, 1. / 64.)
+            .unwrap()
+            .artifact
+            .unwrap();
+        assert!(first.role_parameters()[..a.role_values()]
+            .iter()
+            .all(|v| *v == 0.));
+        assert!(first.role_parameters()[a.role_values()..]
+            .iter()
+            .any(|v| *v != 0.));
+        let again = prior
+            .prepare_matched_contrast(&view(&x), &view(&y), &x, &y, [7, 1])
+            .unwrap();
+        let recovered = NativeCausalLmBoundRoleArtifact::from_json(
+            first.to_json().unwrap().as_bytes(),
+            first.artifact_id(),
+        )
+        .unwrap();
+        let next = |p: &NativeCausalLmPreparedBoundRoleMatch, artifact| {
+            serde_json::to_value(p.propose(artifact, 0.5, 1. / 64.).unwrap().report).unwrap()
+        };
+        assert_eq!(next(&pair, &first), next(&again, &recovered));
+    }
 }
 
 #[test]
@@ -185,6 +500,145 @@ fn prefix_rotation_training_gradient_matches_multistep_finite_differences() {
             next.without_prefix_rotation().unwrap().to_json().unwrap(),
             prior.to_json().unwrap()
         );
+    }
+}
+
+#[test]
+fn matched_prefix_scores_are_reference_relative_and_static_interaction_cancels() {
+    let x = [2, 1, 7, 0, 3, 4];
+    let y = [2, 1, 7, 0, 3, 6];
+    let (a, b) = (view(&x), view(&y));
+    let prior = original(&a);
+    let task = prior
+        .prepare_matched_contrast(&a, &b, &x, &y, [7, 1])
+        .unwrap();
+    assert!(prior
+        .prepare_matched_contrast(&a, &a, &x, &x, [7, 1])
+        .is_err());
+    assert!(prior
+        .prepare_matched_contrast(&a, &b, &y, &x, [7, 1])
+        .is_err());
+    assert!(prior
+        .prepare_matched_contrast(&a, &b, &x, &y, [7, 7])
+        .is_err());
+    let multi = [2, 1, 7, 1, 3, 6];
+    assert!(prior
+        .prepare_matched_contrast(&a, &view(&multi), &x, &multi, [7, 1])
+        .is_err());
+    let key = [2, 1, 8, 0, 3, 4];
+    assert!(prior
+        .prepare_matched_contrast(&a, &view(&key), &x, &key, [7, 1])
+        .is_err());
+    let other_seg = view(&x[..5]).with_suffix(&y[5..]).unwrap();
+    assert!(prior
+        .prepare_matched_contrast(&a, &other_seg, &x, &y, [7, 1])
+        .is_err());
+    let pair = prior.with_prefix_rotation(&a, &b, "contextual").unwrap();
+    let fixed = pair.with_prefix_rotation_mode("static").unwrap();
+    let zero = task.score(&pair, 0.5).unwrap();
+    assert_eq!(zero.reference_logits, zero.logits);
+    assert_eq!(zero.interaction, 0.);
+    assert!((zero.contrast_nll - std::f64::consts::LN_2).abs() < 1e-15);
+    for (k, v) in [&a, &b].into_iter().enumerate() {
+        let t = zero.target_ids[k];
+        let c = v
+            .prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+                targets: vec![CausalLmBoundRoleContinuationTarget {
+                    token_id: t,
+                    foil_id: None,
+                }],
+            })
+            .unwrap();
+        assert_eq!(zero.nll[k], c.score(&pair, None).unwrap().mean_nll);
+    }
+    assert!(task.score(&prior, 0.).is_err());
+    assert!(task.score(&pair, f64::NAN).is_err());
+    let different = prior
+        .with_content_contrast(None)
+        .unwrap()
+        .with_prefix_rotation(&a, &b, "contextual")
+        .unwrap();
+    assert!(task.propose(&different, 0.5, 0.1).is_err());
+    let off = task.propose(&fixed, 1., 0.125).unwrap();
+    assert_eq!(off.report.interaction_gradient_l2, 0.);
+    assert!(off.artifact.is_none());
+    assert_eq!(
+        off.report.status,
+        CausalLmPairedRoleCommonStatus::NoActiveGradient
+    );
+    let ce = task
+        .propose(&fixed, 0., 0.015625)
+        .unwrap()
+        .artifact
+        .unwrap();
+    let mixed = task
+        .propose(&fixed, 0.5, 0.015625)
+        .unwrap()
+        .artifact
+        .unwrap();
+    assert_eq!(ce.artifact_id(), mixed.artifact_id());
+    assert_eq!(
+        task.propose(&pair, 0.5, 0.).unwrap().report.status,
+        CausalLmPairedRoleCommonStatus::RoundedToOrigin
+    );
+}
+
+#[test]
+fn matched_coupled_loss_gradient_matches_finite_differences_away_from_the_reference() {
+    let (x, y) = ([2, 1, 7, 0, 3, 4], [2, 1, 7, 0, 3, 6]);
+    let (a, b) = (view(&x), view(&y));
+    let prior = original(&a);
+    let forward = prior
+        .prepare_matched_contrast(&a, &b, &x, &y, [7, 1])
+        .unwrap();
+    let reverse = prior
+        .prepare_matched_contrast(&b, &a, &y, &x, [1, 7])
+        .unwrap();
+    assert_ne!(forward.preparation_id(), reverse.preparation_id());
+    let initial = prior.with_prefix_rotation(&a, &b, "contextual").unwrap();
+    let weights = (0..a.role_values())
+        .map(|j| (j as f32 - 6.) * 0.1875)
+        .collect::<Vec<_>>();
+    let origin = probe_matrix(&initial, &weights);
+    for mix in [0., 0.5, 1.] {
+        let before = forward.score(&origin, mix).unwrap();
+        assert!(before.interaction.abs() > 1e-5);
+        let q = reverse.score(&origin, mix).unwrap();
+        assert_eq!(q.interaction, before.interaction);
+        assert_eq!(q.objective, before.objective);
+        let dir = forward.test_direction(&origin, mix);
+        let h = 1. / 128.;
+        let mut num = Vec::new();
+        for j in 0..weights.len() {
+            let score = |d| {
+                let mut w = weights.clone();
+                w[j] += d;
+                forward
+                    .score(&probe_matrix(&initial, &w), mix)
+                    .unwrap()
+                    .objective
+            };
+            num.push((score(-h) - score(h)) / (2. * f64::from(h)));
+        }
+        let error = dir
+            .iter()
+            .zip(&num)
+            .map(|(x, y)| (x - y).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let norm = num.iter().map(|x| x * x).sum::<f64>().sqrt();
+        assert!(error / norm < 0.003, "{mix}: {error}/{norm}");
+        let step = forward.propose(&origin, mix, 0.015625).unwrap();
+        assert!(step.report.interaction_gradient_l2 > 0.);
+        if let Some(next) = step.artifact {
+            let trial = forward.score(&next, mix).unwrap();
+            assert_eq!(trial.objective, step.report.trial.unwrap().objective);
+            assert!(trial.mean_nll <= before.mean_nll && trial.objective < before.objective);
+            assert_eq!(
+                next.without_prefix_rotation().unwrap().artifact_id(),
+                prior.artifact_id()
+            );
+        }
     }
 }
 
