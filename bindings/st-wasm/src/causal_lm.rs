@@ -33,6 +33,9 @@ const proto = Object.getPrototypeOf(Uint8Array.prototype);
 const getter = (p, k) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(p, k).get);
 const brand = getter(proto, Symbol.toStringTag), length = getter(proto, 'length');
 const buffer = getter(proto, 'buffer'), ordinary = getter(ArrayBuffer.prototype, 'byteLength');
+const wasmBuffer = getter(WebAssembly.Memory.prototype, 'buffer');
+const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')
+    && getter(ArrayBuffer.prototype, 'resizable');
 const Bytes = Uint8Array, Words = Uint32Array, copy = Function.prototype.call.bind(Bytes.prototype.set);
 const Floats = Float32Array;
 export function causalLmArchiveSnapshot(value, maximum) {
@@ -56,6 +59,13 @@ export function causalLmIdSnapshot(value, admitted) {
     const result = new Words(admitted);
     copy(result, value);
     return result;
+}
+export function causalLmStableIds(value, admitted, memory) {
+    const backing = buffer(value);
+    // Model admission and hashing may grow linear memory. Fixed host arrays can
+    // wait for successful admission; aliases and resizable views cannot.
+    return backing === wasmBuffer(memory) || (resizable && resizable(backing))
+        ? causalLmIdSnapshot(value, admitted) : value;
 }
 export function causalLmMenuSnapshot(prompt, n, choices, k) {
     if (length(prompt) !== n || length(choices) !== k)
@@ -85,6 +95,12 @@ extern "C" {
     ) -> Result<usize, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmIdSnapshot)]
     fn id_snapshot(value: &Uint32Array, admitted: usize) -> Result<Uint32Array, JsValue>;
+    #[wasm_bindgen(catch, js_name = causalLmStableIds)]
+    fn stable_ids(
+        value: &Uint32Array,
+        admitted: usize,
+        memory: &JsValue,
+    ) -> Result<Uint32Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmMenuSnapshot)]
     fn menu_snapshot(
         prompt: &Uint32Array,

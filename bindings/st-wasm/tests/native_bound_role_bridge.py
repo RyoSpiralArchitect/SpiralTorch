@@ -12,9 +12,14 @@ SCHEMA = "spiraltorch.bound_role_wasm_exchange.v1"
 PORTABLE = ("portable_libm_exp_f64.v1", "portable_libm_tanh_f32.v1")
 
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
 def checkpoint(cursor):
     payload, pin = cursor.checkpoint_with_id()
-    assert pin == "sha256:" + sha256(payload.encode()).hexdigest()
+    require(pin == "sha256:" + sha256(payload.encode()).hexdigest(), "checkpoint hash mismatch")
     return dict(payload=payload, id=pin)
 
 
@@ -25,7 +30,7 @@ def setup(st, directory):
     path = directory / "weights.safetensors"
     path.write_bytes(base64.b64decode(fixture["weights"], validate=True))
     model = st.NativeCausalLm.from_gpt2(config, st.SafeTensorArchive(path))
-    assert (model.host_attention_exp, model.host_gelu_tanh) == PORTABLE
+    require((model.host_attention_exp, model.host_gelu_tanh) == PORTABLE, "nonportable arithmetic")
     model = model.with_readout_accumulator(spec["accumulator"]).with_forward_readout_storage(spec["storage"])
     model = model.with_keyed_damped_prefix_transport(spec["path"], spec["geometry_json"])
     seed = model.prepare_bound_role_prefix(
@@ -45,7 +50,7 @@ def issue(st, spec, readout, ids, path):
     reports = [cursor.step() for _ in range(spec["cut"])]
     at_cut = checkpoint(cursor)
     reports.extend(cursor.step() for _ in range(spec["cut"], count))
-    assert len(reports) == count and cursor.finish_reason == "length"
+    require(len(reports) == count and cursor.finish_reason == "length", "incomplete native generation")
     with path.open("x", encoding="utf-8") as fp:
         json.dump(dict(schema=SCHEMA, artifact=dict(payload=artifact.to_json(), id=artifact.artifact_id),
                        cut=spec["cut"], logits=artifact.role_logits(readout),
@@ -56,19 +61,24 @@ def issue(st, spec, readout, ids, path):
 def receive(st, readout, ids, source, reply):
     native = json.loads(source.read_bytes())
     wasm = json.loads(reply.read_bytes())
-    assert native["schema"] == SCHEMA and 0 <= wasm["max_delta"] <= 2e-12
+    require(native["schema"] == SCHEMA and 0 <= wasm["max_delta"] <= 2e-12, "invalid peer report")
     a = native["artifact"]
     artifact = st.NativeCausalLmBoundRoleArtifact.from_json(a["payload"], expected_id=a["id"])
     cut = native["checkpoint"]
     reference = artifact.restore_generator(readout, cut["payload"], expected_id=cut["id"], prompt_ids=ids)
-    assert reference.step() == native["reports"][native["cut"]]
-    assert checkpoint(reference) == wasm["checkpoint"]
+    first = reference.step()
+    require(first == native["reports"][native["cut"]], "reference first step differs")
+    require(checkpoint(reference) == wasm["checkpoint"], "peer checkpoint differs")
     c = wasm["checkpoint"]
     received = artifact.restore_generator(readout, c["payload"], expected_id=c["id"], prompt_ids=ids)
-    assert checkpoint(received) == c and received.evaluated_token_count == len(ids) + native["cut"]
-    assert received.step() == reference.step() == native["reports"][native["cut"] + 1]
-    assert received.finished and received.finish_reason == "length" and received.step() is None
-    assert received.generated_ids == [r["token_id"] for r in native["reports"]]
+    require(checkpoint(received) == c and received.evaluated_token_count == len(ids) + native["cut"],
+            "restored frontier differs")
+    actual, expected = received.step(), reference.step()
+    require(actual is not None and actual == expected == native["reports"][native["cut"] + 1],
+            "restored next step differs")
+    require(received.finished and received.finish_reason == "length" and received.step() is None,
+            "restored cursor did not finish")
+    require(received.generated_ids == [r["token_id"] for r in native["reports"]], "token history differs")
     print(json.dumps(dict(schema=SCHEMA, native_to_wasm=native["checkpoint"]["id"],
                           wasm_to_native=c["id"], ids=received.generated_ids,
                           max_report_delta=wasm["max_delta"], resumed_in_python=1), allow_nan=False))
@@ -86,14 +96,14 @@ def main():
     import spiraltorch as st
     if a.client:
         native = Path(sys.modules["spiraltorch.spiraltorch"].__file__).resolve()
-        assert native == a.client.resolve() / "spiraltorch/spiraltorch.abi3.so"
+        require(native == a.client.resolve() / "spiraltorch/spiraltorch.abi3.so", "unexpected extension")
     with tempfile.TemporaryDirectory() as directory:
         spec, readout, ids = setup(st, Path(directory))
         if a.mode == "issue":
             issue(st, spec, readout, ids, a.source)
         else:
             receive(st, readout, ids, a.source, a.reply)
-        assert not {"torch", "numpy", "transformers"} & sys.modules.keys()
+        require(not {"torch", "numpy", "transformers"} & sys.modules.keys(), "unexpected framework import")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 use super::{
-    dimension, error, gain_value, hidden_row, limit, reject_bool, tokens, PyNativeCausalLm,
+    dimension, error, gain_value, hidden_row, limit, reject_bool, role_label, step_radius, tokens,
+    PyNativeCausalLm,
 };
 use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
@@ -198,12 +199,12 @@ impl PyBoundRoleReadout {
         shared: &Bound<'_, PyAny>,
         role: &Bound<'_, PyAny>,
         gain: &Bound<'_, PyAny>,
-        site: &str,
+        site: &Bound<'_, PyString>,
     ) -> PyResult<Vec<f32>> {
         let b = hidden_row(shared, self.width(), "shared cue")?;
         let m = hidden_row(role, self.role_values(), "role matrix")?;
         let gain = gain_value(gain)?;
-        let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+        let site = CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?;
         py.detach(|| self.0.role_logits(&b, &m, gain, site))
             .map_err(error)
     }
@@ -222,6 +223,7 @@ impl BoundBankInputs {
         pairs: &Bound<'_, PyAny>,
         shared: &Bound<'_, PyAny>,
         role: &Bound<'_, PyAny>,
+        gradient_limit: Option<usize>,
     ) -> PyResult<Self> {
         let count = pairs.len()?;
         admit_paired_role_bank(count, 0).map_err(error)?;
@@ -239,6 +241,10 @@ impl BoundBankInputs {
             handles.push((a, b, ids));
         }
         let p = handles[0].0.get();
+        if let Some(limit) = gradient_limit {
+            NativeCausalLmBoundRoleOrigin::admit_gradient_values(count, p.role_values(), limit)
+                .map_err(error)?;
+        }
         let shared = hidden_row(shared, p.width(), "shared cue")?;
         let role = hidden_row(role, p.role_values(), "role matrix")?;
         Ok(Self {
@@ -274,13 +280,13 @@ fn backtrack_options(
 }
 
 fn fallback_policy(
-    kind: &str,
+    kind: &Bound<'_, PyString>,
     budget: &Bound<'_, PyAny>,
     capture_vectors: bool,
 ) -> PyResult<CausalLmRoleDirectionFallback> {
     use CausalLmRoleDirectionFallback as Policy;
     let budget = dimension(budget)?;
-    let fallback = match kind {
+    let fallback = match role_label(kind)?.as_str() {
         "none" if budget == 0 && !capture_vectors => Policy::None,
         "none" => {
             return Err(error(
@@ -323,11 +329,11 @@ impl PyBoundRoleArtifact {
         shared: &Bound<'_, PyAny>,
         role: &Bound<'_, PyAny>,
         gain: &Bound<'_, PyAny>,
-        site: &str,
+        site: &Bound<'_, PyString>,
     ) -> PyResult<Self> {
         let count = readouts.len()?;
         NativeCausalLmBoundRoleArtifact::admit_readout_count(count).map_err(error)?;
-        let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+        let site = CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?;
         let gain = gain_value(gain)?;
         let handles = (0..count)
             .map(|i| -> PyResult<Py<PyBoundRoleReadout>> { Ok(readouts.get_item(i)?.extract()?) })
@@ -606,7 +612,7 @@ impl PyBoundRoleOrigin {
     fn prepare_recovery(
         &self,
         py: Python<'_>,
-        fallback: &str,
+        fallback: &Bound<'_, PyString>,
         fallback_budget: &Bound<'_, PyAny>,
         capture_vectors: bool,
     ) -> PyResult<PyBoundRoleRecovery> {
@@ -622,7 +628,7 @@ impl PyBoundRoleOrigin {
         py: Python<'_>,
         max_distance: &Bound<'_, PyAny>,
         max_trials: &Bound<'_, PyAny>,
-        fallback: &str,
+        fallback: &Bound<'_, PyString>,
         fallback_budget: &Bound<'_, PyAny>,
         capture_vectors: bool,
     ) -> PyResult<Py<PyAny>> {
@@ -696,25 +702,26 @@ impl PyBoundRoleRecovery {
 /// Pair-local routes may use a different marker selector in each compatible pair.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature=(pairs, shared, role, gain, *, site, max_gradient_values=None, route_policy="bank_wide"))]
+#[pyo3(signature=(pairs, shared, role, gain, *, site, max_gradient_values=None, route_policy=pyo3::intern!(py, "bank_wide")), text_signature="(pairs, shared, role, gain, *, site, max_gradient_values=None, route_policy='bank_wide')")]
 fn prepare_paired_bound_role_origin(
     py: Python<'_>,
     pairs: &Bound<'_, PyAny>,
     shared: &Bound<'_, PyAny>,
     role: &Bound<'_, PyAny>,
     gain: &Bound<'_, PyAny>,
-    site: &str,
+    site: &Bound<'_, PyString>,
     max_gradient_values: Option<&Bound<'_, PyAny>>,
-    route_policy: &str,
+    route_policy: &Bound<'_, PyString>,
 ) -> PyResult<PyBoundRoleOrigin> {
-    let policy = CausalLmBoundRoleRoutePolicy::from_name(route_policy).map_err(error)?;
+    let policy =
+        CausalLmBoundRoleRoutePolicy::from_name(&role_label(route_policy)?).map_err(error)?;
     let cap = limit(
         max_gradient_values,
         NativeCausalLmBoundRoleOrigin::DEFAULT_MAX_GRADIENT_VALUES,
     )?;
-    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let site = CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?;
     let gain = gain_value(gain)?;
-    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role, Some(cap))?;
     py.detach(|| {
         prepare_origin(
             &bank.pairs(),
@@ -738,14 +745,13 @@ fn propose_paired_bound_role_common_step(
     shared: &Bound<'_, PyAny>,
     role: &Bound<'_, PyAny>,
     gain: &Bound<'_, PyAny>,
-    site: &str,
+    site: &Bound<'_, PyString>,
     max_distance: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
-    reject_bool(max_distance)?;
-    let cap = max_distance.extract::<f64>()?;
-    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let cap = step_radius(max_distance)?;
+    let site = CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?;
     let gain = gain_value(gain)?;
-    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role, None)?;
     let report = py
         .detach(|| propose(&bank.pairs(), &bank.shared, &bank.role, gain, site, cap))
         .map_err(error)?;
@@ -762,14 +768,14 @@ fn propose_paired_bound_role_backtracked_step(
     shared: &Bound<'_, PyAny>,
     role: &Bound<'_, PyAny>,
     gain: &Bound<'_, PyAny>,
-    site: &str,
+    site: &Bound<'_, PyString>,
     max_distance: &Bound<'_, PyAny>,
     max_trials: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
     let options = backtrack_options(max_distance, max_trials)?;
-    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let site = CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?;
     let gain = gain_value(gain)?;
-    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role, None)?;
     let report = py
         .detach(|| {
             propose_backtracked(&bank.pairs(), &bank.shared, &bank.role, gain, site, options)
@@ -788,15 +794,15 @@ fn propose_paired_bound_role_refined_step(
     shared: &Bound<'_, PyAny>,
     role: &Bound<'_, PyAny>,
     gain: &Bound<'_, PyAny>,
-    site: &str,
+    site: &Bound<'_, PyString>,
     max_distance: &Bound<'_, PyAny>,
     max_trials: &Bound<'_, PyAny>,
     capture_vectors: bool,
 ) -> PyResult<Py<PyAny>> {
     let options = backtrack_options(max_distance, max_trials)?;
-    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let site = CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?;
     let gain = gain_value(gain)?;
-    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role, None)?;
     let record = py
         .detach(|| {
             propose_refined(
@@ -823,18 +829,18 @@ fn propose_paired_bound_role_controlled_step(
     shared: &Bound<'_, PyAny>,
     role: &Bound<'_, PyAny>,
     gain: &Bound<'_, PyAny>,
-    site: &str,
+    site: &Bound<'_, PyString>,
     max_distance: &Bound<'_, PyAny>,
     max_trials: &Bound<'_, PyAny>,
-    fallback: &str,
+    fallback: &Bound<'_, PyString>,
     fallback_budget: &Bound<'_, PyAny>,
     capture_vectors: bool,
 ) -> PyResult<Py<PyAny>> {
     let options = backtrack_options(max_distance, max_trials)?;
     let fallback = fallback_policy(fallback, fallback_budget, capture_vectors)?;
-    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let site = CausalLmRoleSite::from_name(&role_label(site)?).map_err(error)?;
     let gain = gain_value(gain)?;
-    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role, None)?;
     let record = py
         .detach(|| {
             propose_controlled(

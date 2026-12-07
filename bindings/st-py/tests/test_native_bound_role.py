@@ -28,7 +28,7 @@ class BoundRoleTest(unittest.TestCase):
     def readout(self, ids, *, route=ROUTE, **kwargs):
         config = dict(bind_positions=[2, 4], axes=[0, 1, 2], max_cache_values=256)
         return self.model.prepare_bound_role_readout(
-            SITE, ids, **route, **(config | kwargs)
+            SITE, ids, **route, **{**config, **kwargs}
         )
 
     def test_history_aware_sampler_refuses_a_different_sequence_and_replays_chunks(self):
@@ -76,6 +76,48 @@ class BoundRoleTest(unittest.TestCase):
         self.assertEqual(chunked.step(), rows[2])
         self.assertEqual(chunked.generated_ids, cur.generated_ids)
         self.assertIsNone(chunked.step())
+
+    def test_bound_cursor_windows_are_portable_before_ids_are_read(self):
+        ids = [2, 9, 7, 1, 4]
+        view = self.readout(ids)
+        artifact = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+            [view], SHARED, [0.] * 9, 1., site="residual",
+        )
+        def config(field, value):
+            return json.dumps(dict(max_new_tokens=1, decoding=dict(
+                distribution=dict(kind="zspace", config={field: value}))))
+        class Unreadable:
+            def __len__(self):
+                return len(ids)
+            def __getitem__(self, index):
+                raise AssertionError("IDs read before portable checkpoint validation")
+        for field in ("repression_window", "ngram_size", "ngram_window"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                artifact.generator(view, Unreadable(), config(field, 2**32))
+        cursor = artifact.generator(view, ids, config("repression_window", 2**32 - 1))
+        payload, pin = cursor.checkpoint_with_id()
+        self.assertEqual(json.loads(payload)["decoding"]["config"]["distribution"]["config"]["repression_window"], 2**32 - 1)
+        restored = artifact.restore_generator(view, payload, expected_id=pin, prompt_ids=ids)
+        self.assertEqual(restored.step(), cursor.step())
+
+    def test_invalid_selectors_radius_and_gradient_budget_do_not_read_parameters(self):
+        class Unreadable:
+            def __len__(self):
+                raise AssertionError("inspected a parameter or bank before admission")
+            def __getitem__(self, index):
+                raise AssertionError("read a parameter or bank before admission")
+        v = Unreadable()
+        a = self.readout([2, 9, 7, 1, 4])
+        b = self.readout([5, 9, 7, 1, 4])
+        with self.assertRaisesRegex(ValueError, "gradient values"):
+            st.prepare_paired_bound_role_origin([(a, b, 7, 4)], v, v, 1, site="residual", max_gradient_values=0)
+        for call in (st.propose_paired_bound_role_common_step, st.propose_paired_role_common_step):
+            with self.assertRaises(ValueError):
+                call(v, v, v, 1, site="residual", max_distance=-1)
+        with self.assertRaisesRegex(ValueError, "text exceeds"):
+            st.prepare_paired_bound_role_origin(v, v, v, 1, site="residual", route_policy="\u03bb" * 33)
+        with self.assertRaisesRegex(ValueError, "text exceeds"):
+            st.propose_paired_role_bank_step(v, 0, v, v, 1, site="residual", direction="\u03bb" * 33, max_distance=0)
 
     def test_checkpointed_sampling_restores_byte_pin_and_same_policy_report(self):
         prefix = [0, 9, 7, 1, 4]
@@ -338,10 +380,7 @@ class BoundRoleTest(unittest.TestCase):
             dict(bind_positions=[2, 5]),
             dict(max_cache_values=2),
         ):
-            with (
-                self.subTest(options=options),
-                self.assertRaises((ValueError, TypeError)),
-            ):
+            with self.subTest(options=options), self.assertRaises((ValueError, TypeError)):
                 self.readout(Prompt(), **options)
         ids = [2, 9, 7, 1, 4]
         a = self.readout(ids)
@@ -474,10 +513,7 @@ class BoundRoleTest(unittest.TestCase):
                 raise AssertionError("invalid trial budget reached the bank")
 
         for cap, steps in ((1, 0), (1, 9), (1, True), (-1, 3), (math.nan, 3)):
-            with (
-                self.subTest(cap=cap, steps=steps),
-                self.assertRaises((ValueError, TypeError)),
-            ):
+            with self.subTest(cap=cap, steps=steps), self.assertRaises((ValueError, TypeError)):
                 st.propose_paired_bound_role_backtracked_step(
                     UnreadableBank(),
                     SHARED,
@@ -782,10 +818,7 @@ class BoundRoleTest(unittest.TestCase):
         self.assertEqual(selected["objective"]["minimum_margin_gain"], rank(best)[0])
         self.assertEqual(selected["objective"]["total_margin_gain"], rank(best)[1])
         for invalid in ([], [1.0] * 9, [0.1, 0.2], [0.1, 0.1], [True], [math.inf]):
-            with (
-                self.subTest(invalid=invalid),
-                self.assertRaises((ValueError, TypeError)),
-            ):
+            with self.subTest(invalid=invalid), self.assertRaises((ValueError, TypeError)):
                 resolved.select_radius(invalid)
 
 

@@ -1,7 +1,7 @@
 //! Bound-role inference transport. Rust owns the role, cache, policy, RNG, and checkpoint bytes.
 use super::{
     admitted_ids, cache_value_limit, cue_snapshot, geometry_site, id_count, id_count_between,
-    id_snapshot, keyed_readout, snapshot_ids, NativeCausalLm, WINDOW_IDS,
+    keyed_readout, snapshot_ids, stable_ids, NativeCausalLm, WINDOW_IDS,
 };
 use crate::utils::{bounded_json_string_from_js, js_error, js_u32};
 use js_sys::{Float32Array, JsString, Uint32Array};
@@ -20,9 +20,18 @@ fn small_json<T: DeserializeOwned>(value: &JsString, label: &str) -> Result<T, J
     serde_json::from_str(&text).map_err(js_error)
 }
 
-fn prompt_snapshot(prompt: &Uint32Array, cap: usize) -> Result<(usize, Uint32Array), JsValue> {
-    let n = id_count(prompt, WINDOW_IDS.min(cap))?;
-    Ok((n, id_snapshot(prompt, n)?))
+fn stable_prompt(
+    prompt: &Uint32Array,
+    min: usize,
+    max: usize,
+) -> Result<(usize, Uint32Array), JsValue> {
+    let n = id_count_between(prompt, min, WINDOW_IDS.min(max))?;
+    Ok((n, stable_ids(prompt, n, &wasm_bindgen::memory())?))
+}
+
+fn take_stable_ids(ids: Uint32Array, n: usize) -> Result<Vec<usize>, JsValue> {
+    id_count_between(&ids, n, n)?;
+    Ok(snapshot_ids(ids))
 }
 
 #[wasm_bindgen]
@@ -54,14 +63,14 @@ impl NativeCausalLm {
         binding_json: &JsString,
     ) -> Result<NativeCausalLmBoundRolePrefix, JsValue> {
         let cap = cache_value_limit(max_cache_values)?;
-        let (n, prompt) = prompt_snapshot(prompt, cap)?;
+        let (n, prompt) = stable_prompt(prompt, 1, cap.min(self.model.config().positions))?;
         let path = geometry_site(path)?;
         let binding = small_json::<CausalLmRoleBinding>(binding_json, "role binding")?;
         self.model
             .bound_role_prefix_input_count(&path, n, cap, &binding)
             .map_err(js_error)?;
         self.model
-            .prepare_bound_role_prefix(&path, &snapshot_ids(prompt), cap, binding)
+            .prepare_bound_role_prefix(&path, &take_stable_ids(prompt, n)?, cap, binding)
             .map(NativeCausalLmBoundRolePrefix)
             .map_err(js_error)
     }
@@ -76,7 +85,7 @@ impl NativeCausalLm {
         binding_json: &JsString,
     ) -> Result<NativeCausalLmBoundRoleReadout, JsValue> {
         let cap = cache_value_limit(max_cache_values)?;
-        let (n, prompt) = prompt_snapshot(prompt, cap)?;
+        let (n, prompt) = stable_prompt(prompt, 1, cap.min(self.model.config().positions))?;
         let path = geometry_site(path)?;
         let binding = small_json::<CausalLmRoleBinding>(binding_json, "role binding")?;
         let route = small_json::<CausalLmTokenCueRoute>(route_json, "token cue route")?;
@@ -84,7 +93,7 @@ impl NativeCausalLm {
             .bound_role_readout_input_count(&path, n, cap, route, &binding)
             .map_err(js_error)?;
         self.model
-            .prepare_bound_role_readout(&path, &snapshot_ids(prompt), cap, route, binding)
+            .prepare_bound_role_readout(&path, &take_stable_ids(prompt, n)?, cap, route, binding)
             .map(NativeCausalLmBoundRoleReadout)
             .map_err(js_error)
     }
@@ -113,12 +122,11 @@ impl NativeCausalLmBoundRolePrefix {
         suffix: &Uint32Array,
         route_json: &JsString,
     ) -> Result<NativeCausalLmBoundRoleReadout, JsValue> {
-        let n = id_count(suffix, WINDOW_IDS)?;
-        let suffix = id_snapshot(suffix, n)?;
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let route = small_json::<CausalLmTokenCueRoute>(route_json, "token cue route")?;
         self.0.suffix_input_count(n, route).map_err(js_error)?;
         self.0
-            .bind_suffix(&snapshot_ids(suffix), route)
+            .bind_suffix(&take_stable_ids(suffix, n)?, route)
             .map(NativeCausalLmBoundRoleReadout)
             .map_err(js_error)
     }
@@ -248,7 +256,8 @@ impl NativeCausalLmBoundRoleArtifact {
         prompt: &Uint32Array,
         config_json: &JsString,
     ) -> Result<NativeCausalLmBoundRoleGenerator, JsValue> {
-        let (n, prompt) = prompt_snapshot(prompt, MAX_HISTORY)?;
+        let count = readout.0.token_count();
+        let (n, prompt) = stable_prompt(prompt, count, count.min(MAX_HISTORY))?;
         let text = bounded_json_string_from_js(
             config_json,
             GenerationConfig::MAX_JSON_BYTES as u64,
@@ -259,7 +268,7 @@ impl NativeCausalLmBoundRoleArtifact {
             .generator_input_count(&readout.0, n, &config)
             .map_err(js_error)?;
         self.0
-            .generator(&readout.0, snapshot_ids(prompt), config)
+            .generator(&readout.0, take_stable_ids(prompt, n)?, config)
             .map(NativeCausalLmBoundRoleGenerator)
             .map_err(js_error)
     }
@@ -272,10 +281,19 @@ impl NativeCausalLmBoundRoleArtifact {
         expected_id: &JsString,
         prompt: Option<Uint32Array>,
     ) -> Result<NativeCausalLmBoundRoleGenerator, JsValue> {
+        if expected_id.length() != 71 {
+            return Err(js_error("invalid bound role checkpoint pin"));
+        }
         let prompt = prompt
             .map(|ids| {
-                let n = id_count_between(&ids, 0, MAX_HISTORY)?;
-                Ok::<_, JsValue>((n, id_snapshot(&ids, n)?))
+                let count = readout.0.token_count();
+                let n = id_count_between(&ids, 0, count.min(MAX_HISTORY))?;
+                if n != 0 && n != count {
+                    return Err(js_error(
+                        "bound role restore prompt length differs from cached input",
+                    ));
+                }
+                Ok::<_, JsValue>((n, stable_ids(&ids, n, &wasm_bindgen::memory())?))
             })
             .transpose()?;
         let pin = bounded_json_string_from_js(expected_id, 71, "bound role checkpoint pin")?;
@@ -293,7 +311,10 @@ impl NativeCausalLmBoundRoleArtifact {
                 "bound role restore prompt length differs from checkpoint mode",
             ));
         }
-        let ids = prompt.map_or_else(Vec::new, |(_, ids)| snapshot_ids(ids));
+        let ids = prompt
+            .map(|(n, ids)| take_stable_ids(ids, n))
+            .transpose()?
+            .unwrap_or_default();
         prepared
             .restore(ids)
             .map(NativeCausalLmBoundRoleGenerator)

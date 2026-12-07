@@ -6,6 +6,25 @@ use st_nn::causal_lm::NativeCausalLmContext;
 pub(super) mod bound_role;
 mod paired_bank;
 
+fn role_label(value: &Bound<'_, pyo3::types::PyString>) -> PyResult<String> {
+    let bytes = super::session_input::text_bytes(value, 32)?;
+    Ok(std::str::from_utf8(bytes.as_bytes())
+        .map_err(error)?
+        .to_owned())
+}
+
+fn step_radius(radius: &Bound<'_, PyAny>) -> PyResult<f64> {
+    reject_bool(radius)?;
+    let max_distance = radius.extract()?;
+    st_nn::causal_lm::CausalLmRoleBacktrackOptions {
+        max_distance,
+        max_trials: 1,
+    }
+    .validate()
+    .map_err(error)?;
+    Ok(max_distance)
+}
+
 #[pyclass(name = "NativeCausalLmContext", module = "spiraltorch")]
 pub struct PyNativeCausalLmContext {
     inner: NativeCausalLmContext,

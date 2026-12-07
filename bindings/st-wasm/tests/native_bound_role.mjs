@@ -48,6 +48,15 @@ export function checkBoundRole(M, fixture, spec, native, handoff) {
       && !eq(logits,zero.roleLogits(view)) && eq(artifact.roleParameters,d), 'inactive role or wrong logits');
     const rebuiltPrefix = own(model.prepareBoundRolePrefix(spec.path,pre,spec.cap,binding));
     const rebuilt = own(rebuiltPrefix.bindSuffix(suffix,route));
+    const windowConfig = n => JSON.stringify({max_new_tokens:1,decoding:{distribution:{
+      kind:'zspace',config:{repression_window:n}}}});
+    const maxWindow = own(artifact.generator(view,ids,windowConfig(0xffffffff)));
+    const maxCut = checkpoint(maxWindow);
+    need(JSON.parse(maxCut.payload).decoding.config.distribution.config.repression_window === 0xffffffff,
+      'portable maximum window was truncated');
+    const maxResume = own(artifact.restoreGenerator(rebuilt,maxCut.payload,maxCut.id,ids));
+    need(identical(step(maxResume),step(maxWindow)), 'portable window restore changed a decision');
+    reject(() => artifact.generator(view,ids,windowConfig(0x100000000)));
     const cursor = own(artifact.generator(view,ids,spec.config_json));
     const reports = Array.from({length:spec.cut},()=>step(cursor));
     const cut = checkpoint(cursor);
@@ -83,6 +92,7 @@ export function checkBoundRole(M, fixture, spec, native, handoff) {
 
     for (const f of [
       () => model.prepareBoundRoleReadout(spec.path,ids,view.cacheValues-1,route,binding),
+      () => model.prepareBoundRolePrefix(spec.path,new Uint32Array(65536),65536,binding),
       () => model.prepareBoundRolePrefix(spec.path,pre,spec.cap,'{"positions":[0,2],"axes":[0,0]}'),
       () => prefix.bindSuffix(suffix,JSON.stringify({...spec.route,position:0})),
       () => roleType.fromReadout(view,b,d.slice(1),spec.gain,spec.site),
