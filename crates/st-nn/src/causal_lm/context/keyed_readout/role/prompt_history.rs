@@ -51,6 +51,22 @@ pub(super) struct BoundRolePromptHistory {
     recent: [usize; Self::RECENT],
 }
 
+#[cfg(test)]
+mod field_history_tests {
+    use super::*;
+
+    #[test]
+    fn marker_must_be_contiguous_and_wholly_inside_the_last_32_physical_ids() {
+        let history = BoundRolePromptHistory::new(&[8; 5])
+            .with_suffix(&[2, 3])
+            .with_suffix(&[7; 30]);
+        assert!(history.has_field_marker(37, &[2, 3]));
+        assert!(!history.has_field_marker(37, &[8, 2]));
+        assert!(!history.with_suffix(&[5]).has_field_marker(38, &[2, 3]));
+        assert!(!BoundRolePromptHistory::new(&[1, 2]).has_field_marker(2, &[0, 1]));
+    }
+}
+
 impl BoundRolePromptHistory {
     pub(super) const MAX_VALUE_TOKENS: usize = 8;
     // Header + marker + two values and their delimiters + emitted prefix.
@@ -94,6 +110,14 @@ impl BoundRolePromptHistory {
 
     pub(super) fn recent(&self, count: usize) -> Option<&[usize]> {
         Some(&self.recent[Self::RECENT.checked_sub(count)?..])
+    }
+
+    pub(super) fn has_field_marker(&self, steps: usize, marker: &[usize]) -> bool {
+        const { assert!(BoundRolePromptHistory::RECENT >= 32) };
+        !marker.is_empty()
+            && self
+                .recent(steps.min(32))
+                .is_some_and(|ids| ids.windows(marker.len()).any(|win| win == marker))
     }
 
     pub(super) fn seal_suffix_positions(&mut self, start: usize, positions: &[usize]) {

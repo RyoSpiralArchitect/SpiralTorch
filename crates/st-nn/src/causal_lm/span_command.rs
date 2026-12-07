@@ -91,6 +91,8 @@ pub struct SpanCommandDecision {
     pub reliability: Option<SpanValueReliabilityDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegate_response: Option<super::span_delegate_response::DelegateResponseApplication>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instruction_shift: Option<super::span_response_route::InstructionShiftDecision>,
     pub allow_role: bool,
     pub reason: &'static str,
 }
@@ -221,6 +223,30 @@ impl NativeCausalLmSpanCommandGate {
         let lo = self.score_raw(self.lo);
         let u = ((s - lo) / (self.score_raw(self.hi) - lo)).clamp(0., 1.);
         2. * libm::sqrt(u * (1. - u))
+    }
+
+    pub(crate) fn original_anchor(&self, id: usize) -> bool {
+        self.recipe.copy.binary_search(&id).is_ok()
+            || self.recipe.delegate.binary_search(&id).is_ok()
+    }
+    pub(crate) fn instruction_axis(
+        &self,
+        m: &NativeCausalLm,
+        ends: [usize; 2],
+    ) -> CausalLmResult<axis::LearnedAxis> {
+        if m.base_model_identity() != self.base_id()
+            || ends[0] == ends[1]
+            || ends.iter().any(|&id| self.original_anchor(id))
+        {
+            return Err(
+                "instruction endpoints must be distinct, non-anchor commands on the frozen model"
+                    .into(),
+            );
+        }
+        let root = Self::fit(m, &self.recipe.copy, &self.recipe.delegate)?;
+        let mut terms = [(ends[0], -i16::MAX), (ends[1], i16::MAX)];
+        terms.sort_unstable();
+        axis::restore(&root, m, &terms)
     }
 
     pub(crate) fn protects_examples(&self, ticks: i16) -> bool {
@@ -468,6 +494,7 @@ impl NativeCausalLmSpanCommandGate {
             declaration_index: None,
             reliability: None,
             delegate_response: None,
+            instruction_shift: None,
             allow_role: false,
             reason: "syntax_abstained",
         };

@@ -123,7 +123,12 @@ impl StoredSuffixReadout {
         view: &NativeCausalLmBoundRoleReadout,
         completed: usize,
     ) -> CausalLmResult<Option<SuccessorBasis>> {
-        let Some(successor) = self.successor.filter(|_| completed != 0) else {
+        // A projected field starts inside its source value without appending
+        // the skipped tokens to the LM. The full-value path still starts unaided.
+        let Some(successor) = self
+            .successor
+            .filter(|_| completed != 0 || view.span_field_start != 0)
+        else {
             return Ok(None);
         };
         let Some((ids, Some(before))) = self.lexical_column(view, completed)? else {

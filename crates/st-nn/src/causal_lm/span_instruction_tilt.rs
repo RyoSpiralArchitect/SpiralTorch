@@ -1,0 +1,374 @@
+//! A signed, one-dimensional correction to an already deployed command gate.
+//! Only the two instruction words differ within a training pair; experts never move.
+use super::*;
+use crate::causal_lm::{
+    span_command::{axis::LearnedAxis, SpanCommandDecision, TICK_SCALE},
+    sum::Sum,
+    NativeCausalLm as Model,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_TICKS: i16 = 16 * 1024;
+pub(crate) struct InstructionAxis {
+    pub(crate) ends: [usize; 2],
+    axis: LearnedAxis,
+    pub(crate) endpoints: [f64; 2],
+}
+impl InstructionAxis {
+    pub(crate) fn new(m: &Model, g: &Gate, ends: [usize; 2]) -> CausalLmResult<Arc<Self>> {
+        let axis = g.instruction_axis(m, ends)?;
+        let endpoints = [axis.slope(m, ends[0])?, axis.slope(m, ends[1])?];
+        Ok(Arc::new(Self {
+            ends,
+            axis,
+            endpoints,
+        }))
+    }
+}
+#[derive(Debug, Serialize)]
+pub struct InstructionShiftDecision {
+    pub parent_gate_id: String,
+    pub before_score: f64,
+    pub alignment: f64,
+    pub ticks: i16,
+}
+pub(crate) struct InstructionAdjustment {
+    axis: Arc<InstructionAxis>,
+    ticks: i16,
+    id: String,
+}
+fn moved(s: f64, d: f64, t: i16) -> f64 {
+    s + (f64::from(t) / TICK_SCALE) * d
+}
+impl InstructionAdjustment {
+    pub(crate) fn apply(
+        &self,
+        m: &Model,
+        g: &Gate,
+        d: &mut SpanCommandDecision,
+    ) -> CausalLmResult<()> {
+        let parent = std::mem::replace(&mut d.gate_id, self.id.clone());
+        if let Some(s) = d.score {
+            let word = d.command_id.ok_or("scored instruction lacks its command")?;
+            let alignment = if g.original_anchor(word) {
+                0.
+            } else {
+                self.axis.axis.slope(m, word)?
+            };
+            let score = moved(s, alignment, self.ticks);
+            d.instruction_shift = Some(InstructionShiftDecision {
+                parent_gate_id: parent,
+                before_score: s,
+                alignment,
+                ticks: self.ticks,
+            });
+            d.score = Some(score);
+            d.allow_role = score > f64::from(d.threshold_ticks.unwrap_or(0)) / TICK_SCALE;
+            d.reason = if d.allow_role {
+                "command_copy"
+            } else {
+                "command_delegate"
+            };
+        }
+        Ok(())
+    }
+}
+impl NativeCausalLmSpanResponseRoute {
+    pub(crate) fn bind_instruction(
+        head: &Head,
+        parent: &Gate,
+        response: &Response,
+        policy: Policy,
+        axis: Arc<InstructionAxis>,
+        ticks: i16,
+    ) -> CausalLmResult<Self> {
+        head.check_delegate_response(parent, response, policy)?;
+        if ticks.unsigned_abs() > MAX_TICKS as u16 {
+            return Err("instruction correction exceeds the signed tick bound".into());
+        }
+        let ends = axis.ends;
+        let gate_id = if ticks == 0 {
+            parent.gate_id().to_owned()
+        } else {
+            let mut h = Sha256::new();
+            h.update(b"spiraltorch.command_instruction_tilt.v1\0");
+            h.update(parent.gate_id());
+            h.update(head.artifact_id());
+            for n in [
+                policy.boundary_id,
+                policy.max_query_tokens,
+                ends[0],
+                ends[1],
+            ] {
+                h.update((n as u64).to_le_bytes());
+            }
+            h.update(ticks.to_le_bytes());
+            format!("sha256:{:x}", h.finalize())
+        };
+        let recipe = Recipe {
+            schema: INSTRUCTION_SCHEMA.into(),
+            head: head.artifact_id().into(),
+            parent_gate: parent.gate_id().into(),
+            deployed_gate: gate_id.clone(),
+            response: response.artifact_id().into(),
+            policy,
+            ticks,
+            value_terms: None,
+            instruction: Some(ends),
+        };
+        let raw = serde_json::to_vec(&recipe)?;
+        if raw.len() > Self::MAX_JSON_BYTES {
+            return Err("instruction recipe exceeds byte bound".into());
+        }
+        Ok(Self(Arc::new(Bound {
+            id: format!("sha256:{:x}", Sha256::digest(raw)),
+            recipe,
+            head: head.clone(),
+            gate: parent.clone(),
+            response: response.clone(),
+            adjustment: (ticks != 0).then_some(InstructionAdjustment {
+                axis,
+                ticks,
+                id: gate_id,
+            }),
+        })))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionObjective {
+    Ordinary,
+    Response,
+}
+impl InstructionObjective {
+    pub fn parse(s: &str) -> CausalLmResult<Self> {
+        match s {
+            "ordinary" => Ok(Self::Ordinary),
+            "response" => Ok(Self::Response),
+            _ => Err("expected ordinary or response closed cost".into()),
+        }
+    }
+}
+#[derive(Debug, Serialize)]
+pub struct CausalLmInstructionPairAnswer {
+    pub first: CausalLmSpanResponseRouteAnswer,
+    pub second: CausalLmSpanResponseRouteAnswer,
+    pub alignments: [f64; 2],
+}
+#[derive(Debug, Serialize)]
+pub struct CausalLmInstructionTiltReport {
+    pub schema: &'static str,
+    pub parent_gate: String,
+    pub response: String,
+    pub route_id: String,
+    pub deployed_gate: String,
+    pub objective: InstructionObjective,
+    pub ticks: i16,
+    pub max_ticks: i16,
+    pub candidates: usize,
+    pub pairs: usize,
+    pub decisions: usize,
+    pub before_ordinary_nll: f64,
+    pub after_ordinary_nll: f64,
+    pub before_response_nll: f64,
+    pub after_response_nll: f64,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice_supervision: Option<CausalLmCompleteChoiceSupervision>,
+}
+pub(crate) struct Observation {
+    pub(crate) score: f64,
+    pub(crate) cut: f64,
+    pub(crate) alignment: f64,
+    pub(crate) source: f64,
+    pub(crate) ordinary: f64,
+    pub(crate) response: f64,
+}
+impl Observation {
+    fn open(&self, t: i16) -> bool {
+        moved(self.score, self.alignment, t) > self.cut
+    }
+}
+pub struct NativeCausalLmInstructionPairFit {
+    pub(crate) head: Head,
+    pub(crate) parent: Gate,
+    pub(crate) response: Response,
+    pub(crate) policy: Policy,
+    pub(crate) axis: Arc<InstructionAxis>,
+    pub(crate) cases: BTreeMap<[u8; 32], [Observation; 2]>,
+    pub(crate) decisions: usize,
+    pub(crate) concordant_choices: Option<usize>,
+    limit: i16,
+}
+impl Response {
+    pub fn instruction_pair_fit(
+        &self,
+        model: &Model,
+        head: &Head,
+        parent: &Gate,
+        policy: Policy,
+        endpoints: [usize; 2],
+        max_ticks: usize,
+    ) -> CausalLmResult<NativeCausalLmInstructionPairFit> {
+        head.check_delegate_response(parent, self, policy)?;
+        if max_ticks > MAX_TICKS as usize {
+            return Err("instruction tilt budget exceeds 16384 ticks".into());
+        }
+        let axis = InstructionAxis::new(model, parent, endpoints)?;
+        Ok(NativeCausalLmInstructionPairFit {
+            head: head.clone(),
+            parent: parent.clone(),
+            response: self.clone(),
+            policy,
+            axis,
+            cases: BTreeMap::new(),
+            decisions: 0,
+            concordant_choices: None,
+            limit: max_ticks as i16,
+        })
+    }
+}
+fn candidates<'a>(rows: impl Iterator<Item = &'a Observation>, limit: i16) -> Vec<i16> {
+    let mut candidates = BTreeSet::from([0]);
+    for x in rows {
+        for sign in [-1, 1] {
+            if x.open(0) == x.open(sign * limit) {
+                continue;
+            }
+            let (mut lo, mut hi) = (1, limit);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if x.open(sign * mid) == x.open(0) {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            candidates.insert(sign * lo);
+        }
+    }
+    let mut out: Vec<_> = candidates.into_iter().collect();
+    out.sort_by_key(|&t| (t.unsigned_abs(), t));
+    out
+}
+impl NativeCausalLmInstructionPairFit {
+    fn risks(&self, t: i16) -> [f64; 2] {
+        let (mut a, mut b) = (Sum::default(), Sum::default());
+        for x in self.cases.values().flatten() {
+            let on = x.open(t);
+            a.add(if on { x.source } else { x.ordinary });
+            b.add(if on { x.source } else { x.response })
+        }
+        let n = (2 * self.cases.len()) as u64;
+        [a.mean(n), b.mean(n)]
+    }
+    pub fn propose_step(
+        &self,
+        objective: InstructionObjective,
+    ) -> CausalLmResult<CausalLmSpanResponseRouteUpdate<CausalLmInstructionTiltReport>> {
+        if self.cases.is_empty() {
+            return Err("instruction fit has no complete pairs".into());
+        }
+        let trial = candidates(self.cases.values().flatten(), self.limit);
+        let base = self.risks(0);
+        let which = match objective {
+            InstructionObjective::Ordinary => 0,
+            InstructionObjective::Response => 1,
+        };
+        let (mut winner, mut best) = (0, base);
+        for &t in trial.iter().skip(1) {
+            let r = self.risks(t);
+            if r[which] < best[which] {
+                winner = t;
+                best = r
+            }
+        }
+        let route = NativeCausalLmSpanResponseRoute::bind_instruction(
+            &self.head,
+            &self.parent,
+            &self.response,
+            self.policy,
+            self.axis.clone(),
+            winner,
+        )?;
+        let report = CausalLmInstructionTiltReport {
+            schema: if self.concordant_choices.is_some() {
+                "spiraltorch.instruction_complete_choice_fit.v1"
+            } else {
+                "spiraltorch.instruction_pair_cost_fit.v1"
+            },
+            parent_gate: self.parent.gate_id().into(),
+            response: self.response.artifact_id().into(),
+            route_id: route.artifact_id().into(),
+            deployed_gate: route.0.recipe.deployed_gate.clone(),
+            objective,
+            ticks: winner,
+            max_ticks: self.limit,
+            candidates: trial.len(),
+            pairs: self.cases.len(),
+            decisions: self.decisions,
+            before_ordinary_nll: base[0],
+            after_ordinary_nll: best[0],
+            before_response_nll: base[1],
+            after_response_nll: best[1],
+            choice_supervision: self.concordant_choices.map(|n| {
+                CausalLmCompleteChoiceSupervision {
+                    normalization: "conditional_over_two_complete_sequences",
+                    teacher_paths: 4 * self.cases.len(),
+                    concordant_pairs: n,
+                }
+            }),
+            status: if winner == 0 {
+                "kept_parent"
+            } else {
+                "accepted"
+            },
+        };
+        Ok(CausalLmSpanResponseRouteUpdate { report, route })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strict_signed_boundaries_cover_each_reachable_partition() {
+        let rows: Vec<_> = [
+            (-0.25, 1.),
+            (0.25, -1.),
+            (0., -0.5),
+            (0., 0.),
+            (-0.013, 0.02),
+            (1., 0.33333),
+        ]
+        .into_iter()
+        .map(|(s, a)| Observation {
+            score: s,
+            alignment: a,
+            cut: 0.,
+            source: 0.,
+            ordinary: 0.,
+            response: 0.,
+        })
+        .collect();
+        for limit in [0, 1, 256, 1023, 16384] {
+            let cs = candidates(rows.iter(), limit);
+            let pat = |t| rows.iter().map(|x| x.open(t)).collect::<Vec<_>>();
+            let mut nearest = BTreeMap::new();
+            for t in -limit..=limit {
+                let k = (t.unsigned_abs(), t);
+                nearest
+                    .entry(pat(t))
+                    .and_modify(|v| {
+                        if k < *v {
+                            *v = k
+                        }
+                    })
+                    .or_insert(k);
+            }
+            for (_, (_, t)) in nearest {
+                assert!(cs.contains(&t))
+            }
+        }
+    }
+}

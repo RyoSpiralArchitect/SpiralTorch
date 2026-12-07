@@ -3,7 +3,8 @@ use st_nn::causal_lm::span_command::{NativeCausalLmSpanCommandGate as Gate, Span
 #[path = "span_delegate_response.rs"]
 mod delegate;
 pub(super) use delegate::{
-    PySpanDelegateFit, PySpanDelegateResponse, PySpanResponseRoute, PySpanResponseRouteFit,
+    PyInstructionPairFit, PySpanDelegateFit, PySpanDelegateResponse, PySpanFieldReader,
+    PySpanResponseRoute, PySpanResponseRouteFit,
 };
 
 #[pyclass(name = "NativeCausalLmSpanCommandGate", module = "spiraltorch", frozen)]

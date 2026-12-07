@@ -1,17 +1,17 @@
 //! Bound-role inference transport. Rust owns the role, cache, policy, RNG, and checkpoint bytes.
 #[path = "span_command_gate.rs"]
 mod command_gate;
-pub use command_gate::{
-    NativeCausalLmSpanCommandGate, NativeCausalLmSpanDelegateFit,
-    NativeCausalLmSpanDelegateResponse, NativeCausalLmSpanDelegateUpdate,
-    NativeCausalLmSpanResponseRoute, NativeCausalLmSpanResponseRouteFit,
-    NativeCausalLmSpanResponseRouteUpdate,
-};
 use super::{
     admitted_ids, cache_value_limit, cue_snapshot, geometry_site, id_count, id_count_between,
     id_snapshot, keyed_readout, snapshot_ids, NativeCausalLm, WINDOW_IDS,
 };
 use crate::utils::{bounded_json_string_from_js, js_error, js_u32};
+pub use command_gate::{
+    NativeCausalLmInstructionPairFit, NativeCausalLmSpanCommandGate, NativeCausalLmSpanDelegateFit,
+    NativeCausalLmSpanDelegateResponse, NativeCausalLmSpanDelegateUpdate,
+    NativeCausalLmSpanFieldReader, NativeCausalLmSpanResponseRoute,
+    NativeCausalLmSpanResponseRouteFit, NativeCausalLmSpanResponseRouteUpdate,
+};
 use js_sys::{Float32Array, JsString, Uint32Array};
 use serde::de::DeserializeOwned;
 use st_nn::causal_lm::{
@@ -1860,8 +1860,10 @@ impl NativeCausalLmBoundRoleArtifact {
         policy_json: &JsString,
     ) -> Result<usize, JsValue> {
         let site = geometry_site(path)?;
-        let policy =
-            small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy_json, "span query policy")?;
+        let policy = small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(
+            policy_json,
+            "span query policy",
+        )?;
         self.0
             .span_query_cache_requirement(
                 &model.model,

@@ -16,6 +16,24 @@ pub use compare::{
     CausalLmResponseCompareBudget, CausalLmResponseComparison, CausalLmResponseTrajectory,
 };
 
+#[path = "span_complete_choice.rs"]
+mod choice;
+pub use choice::{
+    CausalLmCompleteChoiceAnswer, CausalLmCompleteChoiceCosts, CausalLmCompleteChoicePair,
+    CausalLmCompleteChoiceSupervision,
+};
+
+#[path = "span_instruction_tilt.rs"]
+mod instruction;
+pub use instruction::{
+    CausalLmInstructionPairAnswer, CausalLmInstructionTiltReport, InstructionObjective,
+    InstructionShiftDecision, NativeCausalLmInstructionPairFit,
+};
+pub(crate) use instruction::{
+    InstructionAdjustment, InstructionAxis, Observation as InstructionObservation,
+};
+
+const INSTRUCTION_SCHEMA: &str = "spiraltorch.paired_instruction_response_route.v1";
 const SCHEMA: &str = "spiraltorch.paired_span_response_route.v1";
 const VALUE_SCHEMA: &str = "spiraltorch.paired_span_value_response_route.v1";
 
@@ -32,6 +50,8 @@ struct Recipe {
     // Only present on value routes. Threshold recipes retain their original canonical bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value_terms: Option<Vec<(usize, i16)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instruction: Option<[usize; 2]>,
 }
 struct Bound {
     recipe: Recipe,
@@ -39,6 +59,7 @@ struct Bound {
     head: Head,
     gate: Gate,
     response: Response,
+    adjustment: Option<InstructionAdjustment>,
 }
 /// Restore this small artifact against all three pinned parents. It never mutates or
 /// makes the response generally portable to a different gate.
@@ -143,6 +164,7 @@ impl NativeCausalLmSpanResponseRoute {
             policy,
             ticks,
             value_terms,
+            instruction: None,
         };
         let raw = serde_json::to_vec(&recipe)?;
         if raw.len() > Self::MAX_JSON_BYTES {
@@ -155,6 +177,7 @@ impl NativeCausalLmSpanResponseRoute {
             head: head.clone(),
             gate,
             response: response.clone(),
+            adjustment: None,
         })))
     }
     pub fn from_json(
@@ -183,10 +206,24 @@ impl NativeCausalLmSpanResponseRoute {
         raw: &[u8],
         expected_id: &str,
     ) -> CausalLmResult<Self> {
-        if model.base_model_identity() != parent.base_id() || parent.is_calibrated() {
+        let recipe = Self::read_recipe(raw, expected_id)?;
+        if recipe.schema == INSTRUCTION_SCHEMA {
+            if recipe.value_terms.is_some() {
+                return Err("mixed instruction and source-value route recipe".into());
+            }
+            let ends = recipe.instruction.ok_or("missing instruction endpoints")?;
+            let axis = InstructionAxis::new(model, parent, ends)?;
+            return Self::verify(
+                Self::bind_instruction(head, parent, response, recipe.policy, axis, recipe.ticks)?,
+                expected_id,
+            );
+        }
+        if model.base_model_identity() != parent.base_id()
+            || parent.is_calibrated()
+            || recipe.instruction.is_some()
+        {
             return Err("paired route needs its frozen model and original contrast".into());
         }
-        let recipe = Self::read_recipe(raw, expected_id)?;
         let route = match (recipe.schema.as_str(), recipe.value_terms) {
             (SCHEMA, None) => Self::bind(head, parent, response, recipe.policy, recipe.ticks)?,
             (VALUE_SCHEMA, Some(terms)) if recipe.ticks > 0 => {
@@ -229,6 +266,9 @@ impl NativeCausalLmSpanResponseRoute {
         self.0
             .head
             .span_query_input_count(prefix, n, self.0.recipe.policy, horizon)
+    }
+    pub(crate) fn instruction_adjustment(&self) -> Option<&InstructionAdjustment> {
+        self.0.adjustment.as_ref()
     }
     pub(crate) fn components(&self) -> (&Head, &Gate, &Response, Policy) {
         (

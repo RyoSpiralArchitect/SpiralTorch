@@ -89,7 +89,7 @@ impl NativeCausalLmBoundRoleArtifact {
         policy: CausalLmSpanQueryPolicy,
         horizon: usize,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
-        let mut q = self.command_query_generator(
+        let q = self.command_query_generator(
             gate,
             SpanCommandMode::Geometry,
             prefix,
@@ -97,6 +97,12 @@ impl NativeCausalLmBoundRoleArtifact {
             policy,
             horizon,
         )?;
+        Self::attach_to_cursor(q, response)
+    }
+    pub(super) fn attach_to_cursor(
+        mut q: NativeCausalLmSpanQueryGenerator,
+        response: &NativeCausalLmSpanDelegateResponse,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         let d = q.command.as_mut().ok_or("missing command decision")?;
         let applied = confirmed(d);
         if applied {
@@ -121,8 +127,11 @@ impl crate::causal_lm::span_response_route::NativeCausalLmSpanResponseRoute {
         ids: &[usize],
         horizon: usize,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
-        let (head, gate, response, policy) = self.components();
-        head.serving_response_cursor(gate, response, prefix, ids, policy, horizon)
+        let (_, _, response, _) = self.components();
+        NativeCausalLmBoundRoleArtifact::attach_to_cursor(
+            self.query_without_response(prefix, ids, horizon)?,
+            response,
+        )
     }
 }
 

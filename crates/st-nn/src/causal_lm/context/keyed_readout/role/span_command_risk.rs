@@ -4,8 +4,13 @@ use super::*;
 use crate::causal_lm::{span_command::TICK_SCALE, sum::Sum};
 
 use crate::causal_lm::span_delegate_response::NativeCausalLmSpanDelegateResponse as FrozenResponse;
+use crate::causal_lm::span_response_route::CausalLmSpanResponseRouteAnswer as RouteAnswer;
 #[path = "span_command_direction_fit.rs"]
 mod direction;
+#[path = "span_instruction_choice_fit.rs"]
+mod instruction_choice_fit;
+#[path = "span_instruction_pair_fit.rs"]
+mod instruction_pair_fit;
 #[path = "span_response_route_fit.rs"]
 mod response_route_fit;
 pub use direction::{CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate};
@@ -206,25 +211,68 @@ impl NativeCausalLmSpanCommandRiskFit {
     ) -> CausalLmResult<(CausalLmSpanCommandRiskAnswer, Option<Vec<f64>>)> {
         let k = targets.len();
         self.input_counts(prefix, suffix.len(), k)?;
-        learning::check_ids(&self.head, self.policy, suffix, targets)?;
         let prompt = prefix.physical_query_digest(suffix);
         let pos = match self.cases.binary_search_by_key(&prompt, |c| c.prompt) {
             Ok(_) => return Err("duplicate physical command-risk prompt".into()),
             Err(at) => at,
         };
-        let span = self.head.query_span(self.policy)?;
-        let (mut obs, slot) = self.policy.locate_with_declaration(
-            prefix.token_count(),
-            suffix,
-            prefix.query_keys(),
-            span,
-        );
-        let command = self.head.inspect_command(
+        let (answer, slot) = self.head.score_frozen_answer(
+            &self.gate,
+            self.policy,
+            response,
             prefix,
             suffix,
-            self.policy,
+            targets,
+            0,
+        )?;
+        let branches = &answer.branches;
+        // Sort by physical ID so input order cannot change a reduction or tie break.
+        self.cases.try_reserve(1)?;
+        self.cases.insert(
+            pos,
+            Case {
+                prompt,
+                score: branches.command.score,
+                command_id: branches.command.command_id,
+                slot: slot.map(|v| v.slot),
+                values: slot
+                    .filter(|_| self.capture_values && branches.command.score.is_some())
+                    .map(DeclaredValues::contrast),
+                closed_nll: mean(answer.response_nll.as_deref().unwrap_or(&branches.base_nll)),
+                role_nll: branches.role_nll.as_deref().map(mean),
+            },
+        );
+        self.decisions += k;
+        Ok((answer.branches, answer.response_nll))
+    }
+}
+
+impl NativeCausalLmBoundRoleArtifact {
+    // Neither a standalone teacher nor a paired candidate needs to clone the
+    // three experts, fingerprint the prompt, or allocate a one-use fit batch.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_frozen_answer<'a>(
+        &self,
+        gate: &NativeCausalLmSpanCommandGate,
+        policy: CausalLmSpanQueryPolicy,
+        response: Option<&FrozenResponse>,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        suffix: &'a [usize],
+        targets: &[usize],
+        field_start: usize,
+    ) -> CausalLmResult<(RouteAnswer, Option<DeclaredValues<'a>>)> {
+        let k = targets.len();
+        learning::admit_counts(self, prefix, policy, suffix.len(), k, 0, 0)?;
+        learning::check_ids(self, policy, suffix, targets)?;
+        let span = self.query_span(policy)?;
+        let (mut obs, slot) =
+            policy.locate_with_declaration(prefix.token_count(), suffix, prefix.query_keys(), span);
+        let command = self.inspect_command(
+            prefix,
+            suffix,
+            policy,
             (&mut obs, slot),
-            &self.gate,
+            gate,
             (SpanCommandMode::Geometry, None),
         )?;
         let mut base_nll = Vec::with_capacity(k);
@@ -232,13 +280,14 @@ impl NativeCausalLmSpanCommandRiskFit {
             .filter(|_| command.score.is_some())
             .map(|_| Vec::with_capacity(k));
         let role_nll = if command.score.is_some() {
-            let Cursor::Located(mut g) = self.head.start_observed_query(
+            let Cursor::Located(mut g) = self.start_observed_query_from(
                 &prefix.cache,
                 Some(prefix),
                 &mut obs,
                 suffix,
                 k,
                 span,
+                field_start,
             )?
             else {
                 return Err("scored command lost its declared source location".into());
@@ -265,33 +314,21 @@ impl NativeCausalLmSpanCommandRiskFit {
             }
             None
         };
-        // Sort by physical ID so input order cannot change a reduction or tie break.
-        self.cases.try_reserve(1)?;
-        self.cases.insert(
-            pos,
-            Case {
-                prompt,
-                score: command.score,
-                command_id: command.command_id,
-                slot: slot.map(|v| v.slot),
-                values: slot
-                    .filter(|_| self.capture_values && command.score.is_some())
-                    .map(DeclaredValues::contrast),
-                closed_nll: mean(response_nll.as_deref().unwrap_or(&base_nll)),
-                role_nll: role_nll.as_deref().map(mean),
-            },
-        );
-        self.decisions += k;
         Ok((
-            CausalLmSpanCommandRiskAnswer {
-                command,
-                base_nll,
-                role_nll,
+            RouteAnswer {
+                branches: CausalLmSpanCommandRiskAnswer {
+                    command,
+                    base_nll,
+                    role_nll,
+                },
+                response_nll,
             },
-            response_nll,
+            slot,
         ))
     }
+}
 
+impl NativeCausalLmSpanCommandRiskFit {
     pub fn propose_step(&self) -> CausalLmResult<CausalLmSpanCommandRiskUpdate> {
         if self.cases.is_empty() {
             return Err("command risk fit is empty".into());

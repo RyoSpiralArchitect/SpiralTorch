@@ -4,6 +4,86 @@ use st_nn::causal_lm::span_response_route::{
 };
 
 #[wasm_bindgen]
+pub struct NativeCausalLmInstructionPairFit(
+    pub(super) st_nn::causal_lm::span_response_route::NativeCausalLmInstructionPairFit,
+);
+#[wasm_bindgen]
+impl NativeCausalLmInstructionPairFit {
+    #[wasm_bindgen(js_name=addChoicePairJson)]
+    pub fn add_choice_pair(
+        &mut self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        tail: &Uint32Array,
+        a: &Uint32Array,
+        b: &Uint32Array,
+        first: &JsValue,
+        second: &JsValue,
+    ) -> Result<String, JsValue> {
+        let choice = [
+            js_u32(first, "first alternative index")? as usize,
+            js_u32(second, "second alternative index")? as usize,
+        ];
+        let (n, i, j) = (
+            id_count(tail, WINDOW_IDS)?,
+            id_count(a, WINDOW_IDS)?,
+            id_count(b, WINDOW_IDS)?,
+        );
+        self.0
+            .choice_input_counts(&pre.0, n, i, j, choice)
+            .map_err(js_error)?;
+        let result = self
+            .0
+            .add_choice_pair(
+                &pre.0,
+                &snapshot_ids(id_snapshot(tail, n)?),
+                &snapshot_ids(id_snapshot(a, i)?),
+                &snapshot_ids(id_snapshot(b, j)?),
+                choice,
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&result).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=addPairJson)]
+    pub fn add_pair(
+        &mut self,
+        pre: &NativeCausalLmBoundRolePrefix,
+        tail: &Uint32Array,
+        first: &Uint32Array,
+        second: &Uint32Array,
+    ) -> Result<String, JsValue> {
+        let (n, a, b) = (
+            id_count(tail, WINDOW_IDS)?,
+            id_count(first, WINDOW_IDS)?,
+            id_count(second, WINDOW_IDS)?,
+        );
+        self.0.input_counts(&pre.0, n, a, b).map_err(js_error)?;
+        let r = self
+            .0
+            .add_pair(
+                &pre.0,
+                &snapshot_ids(id_snapshot(tail, n)?),
+                &snapshot_ids(id_snapshot(first, a)?),
+                &snapshot_ids(id_snapshot(second, b)?),
+            )
+            .map_err(js_error)?;
+        serde_json::to_string(&r).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeStep)]
+    pub fn propose_step(
+        &self,
+        objective: &JsString,
+    ) -> Result<NativeCausalLmSpanResponseRouteUpdate, JsValue> {
+        let text = bounded_json_string_from_js(objective, 8, "instruction fit objective")?;
+        let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(&text)
+            .map_err(js_error)?;
+        let r = self.0.propose_step(kind).map_err(js_error)?;
+        Ok(NativeCausalLmSpanResponseRouteUpdate {
+            report: serde_json::to_string(&r.report).map_err(js_error)?,
+            route: Some(r.route),
+        })
+    }
+}
+#[wasm_bindgen]
 pub struct NativeCausalLmSpanResponseRouteFit(pub(super) Fit);
 #[wasm_bindgen]
 impl NativeCausalLmSpanResponseRouteFit {

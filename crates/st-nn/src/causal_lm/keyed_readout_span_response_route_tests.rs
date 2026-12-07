@@ -5,8 +5,14 @@ use crate::causal_lm::span_delegate_response::{
 };
 use crate::causal_lm::span_response_route::NativeCausalLmSpanResponseRoute as Pair;
 use sha2::{Digest, Sha256};
+#[path = "keyed_readout_field_reader_tests.rs"]
+mod field_reader;
 #[path = "keyed_readout_fixed_response_tests.rs"]
 mod fixed_response;
+#[path = "keyed_readout_instruction_choice_tests.rs"]
+mod instruction_choice;
+#[path = "keyed_readout_instruction_pair_tests.rs"]
+mod instruction_pair;
 
 fn expert(
     pre: &NativeCausalLmBoundRolePrefix,

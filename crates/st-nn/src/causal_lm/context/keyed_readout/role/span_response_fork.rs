@@ -92,7 +92,14 @@ impl Pair {
         h: usize,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         let (head, gate, _, policy) = self.components();
-        head.command_query_generator(gate, SpanCommandMode::Geometry, pre, ids, policy, h)
+        head.fixed_query_adjusted(
+            pre,
+            ids,
+            policy,
+            h,
+            Some((gate, SpanCommandMode::Geometry, None)),
+            self.instruction_adjustment(),
+        )
     }
     /// Shape-only; no suffix IDs are inspected or cache rows evaluated.
     pub fn comparison_cache_budget(

@@ -23,7 +23,10 @@ pub use inventory::{
 mod base_cursor;
 #[path = "span_delegate_fit.rs"]
 mod delegate_fit;
+#[path = "span_field_reader.rs"]
+mod field_reader;
 use base_cursor::BaseCursor;
+pub use field_reader::NativeCausalLmSpanFieldReader;
 #[path = "span_command_risk.rs"]
 mod risk;
 pub use risk::{
@@ -313,13 +316,45 @@ impl NativeCausalLmBoundRoleArtifact {
             Option<SpanValueReliability>,
         )>,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
+        self.fixed_query_adjusted(prefix, ids, policy, horizon, gate, None)
+    }
+    fn fixed_query_adjusted(
+        &self,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        ids: &[usize],
+        policy: CausalLmSpanQueryPolicy,
+        horizon: usize,
+        gate: Option<(
+            &NativeCausalLmSpanCommandGate,
+            SpanCommandMode,
+            Option<SpanValueReliability>,
+        )>,
+        adjustment: Option<&crate::causal_lm::span_response_route::InstructionAdjustment>,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
+        self.configured_query(prefix, ids, policy, horizon, gate, adjustment, 0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn configured_query(
+        &self,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        ids: &[usize],
+        policy: CausalLmSpanQueryPolicy,
+        horizon: usize,
+        gate: Option<(
+            &NativeCausalLmSpanCommandGate,
+            SpanCommandMode,
+            Option<SpanValueReliability>,
+        )>,
+        adjustment: Option<&crate::causal_lm::span_response_route::InstructionAdjustment>,
+        field_start: usize,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         self.span_query_input_count(prefix, ids.len(), policy, horizon)?;
         let p = self.query_span(policy)?;
         let start = prefix.token_count();
         let (mut observation, slot) =
             policy.locate_with_declaration(start, ids, prefix.query_keys(), p);
         let command = if let Some((gate, mode, bounds)) = gate {
-            let d = self.inspect_command(
+            let mut d = self.inspect_command(
                 prefix,
                 ids,
                 policy,
@@ -327,6 +362,9 @@ impl NativeCausalLmBoundRoleArtifact {
                 gate,
                 (mode, bounds),
             )?;
+            if let Some(a) = adjustment {
+                a.apply(&prefix.cache.model, gate, &mut d)?;
+            }
             if observation.cue_position.is_some() && !d.allow_role {
                 observation.cue_position = None;
                 observation.reason = d.reason;
@@ -335,13 +373,14 @@ impl NativeCausalLmBoundRoleArtifact {
         } else {
             None
         };
-        let cursor = self.start_observed_query(
+        let cursor = self.start_observed_query_from(
             &prefix.cache,
             Some(prefix),
             &mut observation,
             ids,
             horizon,
             p,
+            field_start,
         )?;
         let mut h = Sha256::new();
         h.update(b"spiraltorch.span_query_policy.v1\0");
@@ -380,6 +419,19 @@ impl NativeCausalLmBoundRoleArtifact {
         horizon: usize,
         p: ValueSpans,
     ) -> CausalLmResult<Cursor> {
+        self.start_observed_query_from(cache, bound, observation, ids, horizon, p, 0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn start_observed_query_from(
+        &self,
+        cache: &CachedRolePrefix,
+        bound: Option<&NativeCausalLmBoundRolePrefix>,
+        observation: &mut CausalLmSpanQueryObservation,
+        ids: &[usize],
+        horizon: usize,
+        p: ValueSpans,
+        field_start: usize,
+    ) -> CausalLmResult<Cursor> {
         let start = cache.token_count();
         observation.admit_anchor_geometry(bound);
         Ok(
@@ -387,9 +439,18 @@ impl NativeCausalLmBoundRoleArtifact {
                 (observation.cue_position, observation.boundary_position)
             {
                 let prefix = bound.ok_or("located query is missing observed bindings")?;
-                let view = prefix
+                let declarations = &ids[end - start + 1..];
+                if field_start != 0
+                    && !p
+                        .source_values(declarations)
+                        .is_some_and(|(_, vs)| vs.iter().all(|v| v.len() > field_start))
+                {
+                    return Err("requested field is absent from a declared value".into());
+                }
+                let mut view = prefix
                     .bind_suffix_from_prefix_keys(ids, cue)?
-                    .with_query_boundary(end, &ids[end - start + 1..]);
+                    .with_query_boundary(end, declarations);
+                view.span_field_start = field_start;
                 // One private observation-scoped child; no public method broadens v21 admission.
                 let mut payload = self.payload.clone();
                 payload.binding = prefix.query_runtime().3.clone();

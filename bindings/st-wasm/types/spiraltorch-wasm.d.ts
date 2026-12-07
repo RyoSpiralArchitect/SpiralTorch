@@ -441,6 +441,13 @@ declare module "spiraltorch-wasm" {
         takeResponse(): NativeCausalLmSpanDelegateResponse | undefined;
         free(): void;
     }
+    export class NativeCausalLmInstructionPairFit {
+        private constructor();
+        addPairJson(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array, first: Uint32Array, second: Uint32Array): string;
+        addChoicePairJson(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array, answerA: Uint32Array, answerB: Uint32Array, firstChoice: 0 | 1, secondChoice: 0 | 1): string;
+        proposeStep(objective: "ordinary" | "response"): NativeCausalLmSpanResponseRouteUpdate;
+        free(): void;
+    }
     export class NativeCausalLmSpanResponseRouteFit {
         private constructor();
         addAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
@@ -468,7 +475,19 @@ declare module "spiraltorch-wasm" {
         queryGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
         free(): void;
     }
+    export class NativeCausalLmSpanFieldReader {
+        private constructor();
+        static fromJson(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, response: NativeCausalLmSpanDelegateResponse, recipe: string, expectedId: string): NativeCausalLmSpanFieldReader;
+        readonly artifactId: string;
+        toJson(): string;
+        fieldStart(prefix: NativeCausalLmBoundRolePrefix): number;
+        teacherAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
+        queryGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        free(): void;
+    }
     export class NativeCausalLmSpanDelegateResponse {
+        fieldReader(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, policyJson: string, marker: Uint32Array, skipTokens: number): NativeCausalLmSpanFieldReader;
+        instructionPairFit(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, policyJson: string, first: number, second: number, maxTicks: number): NativeCausalLmInstructionPairFit;
         routeFit(head: NativeCausalLmBoundRoleArtifact, gate: NativeCausalLmSpanCommandGate, policy: string, maxTicks: number): NativeCausalLmSpanResponseRouteFit;
         private constructor();
         static fromJson(recipe: string, expectedId: string): NativeCausalLmSpanDelegateResponse;

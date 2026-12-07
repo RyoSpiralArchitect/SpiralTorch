@@ -32,10 +32,33 @@ fn parts_with_model(
     Gate,
     NativeCausalLm,
 ) {
+    parts_configured(fail_on_append, false)
+}
+fn parts_configured(
+    fail_on_append: bool,
+    instructions: bool,
+) -> (
+    NativeCausalLmBoundRolePrefix,
+    NativeCausalLmBoundRoleArtifact,
+    Gate,
+    NativeCausalLm,
+) {
     let mut cfg = config();
     cfg["tie_word_embeddings"] = serde_json::json!(false);
     cfg["n_positions"] = serde_json::json!(24);
     let mut w = parameters();
+    if instructions {
+        let e = &mut w.get_mut("wte.weight").unwrap().1;
+        for (i, row) in [
+            (1, [1., 0., 0., 0.]),
+            (7, [0., 1., 0., 0.]),
+            (8, [0., 0., -1., 0.]),
+            (9, [0., 0., 1., 0.]),
+            (10, [0., 0., 0.5, 0.5]),
+        ] {
+            e[4 * i..4 * i + 4].copy_from_slice(&row)
+        }
+    }
     let mut pos = vec![0.; 24 * 4];
     if fail_on_append {
         // Token zero is first emitted, not in the prompt. Its next physical embedding
