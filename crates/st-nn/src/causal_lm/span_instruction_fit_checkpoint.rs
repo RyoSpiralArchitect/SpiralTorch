@@ -4,6 +4,7 @@ use super::*;
 // A v1 key sealed only the first prompt. The second endpoint and the structural
 // boundary cannot be recovered from that hash; never import it as a v2 pair.
 const SCHEMA: &str = "spiraltorch.instruction_pair_fit_checkpoint.v2";
+const SINGLE_QUERY_SCHEMA: &str = "spiraltorch.instruction_pair_fit_checkpoint.v1";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,10 +55,13 @@ fn validate([score, source, ordinary, response]: [f64; 4]) -> CausalLmResult<()>
 impl NativeCausalLmInstructionPairFit {
     pub const MAX_CHECKPOINT_BYTES: usize = 64 * 1024;
 
-    fn configuration_id(&self) -> CausalLmResult<String> {
+    pub(in crate::causal_lm) fn checkpoint_configuration_id(
+        &self,
+        schema: &str,
+    ) -> CausalLmResult<String> {
         // The head identity covers the base, geometry, adapters and numerical runtime mode.
         Ok(id(&serde_json::to_vec(&(
-            SCHEMA,
+            schema,
             self.head.artifact_id(),
             self.parent.gate_id(),
             self.response.artifact_id(),
@@ -93,7 +97,7 @@ impl NativeCausalLmInstructionPairFit {
         }
         let raw = serde_json::to_string(&Checkpoint {
             schema: SCHEMA.into(),
-            configuration: self.configuration_id()?,
+            configuration: self.checkpoint_configuration_id(SCHEMA)?,
             pairs,
         })?;
         if raw.len() > Self::MAX_CHECKPOINT_BYTES {
@@ -105,6 +109,8 @@ impl NativeCausalLmInstructionPairFit {
 
     /// Restore only into an empty, identically configured collector. The expected ID
     /// is supplied independently by the caller. No teacher forward is replayed.
+    /// Empty v1 collectors are compatible; nonempty v1 observations cannot prove
+    /// both physical prompts and must be recollected from their original inputs.
     pub fn restore_checkpoint(&mut self, raw: &[u8], expected_id: &str) -> CausalLmResult<()> {
         if !self.cases.is_empty() {
             return Err("instruction fit is not empty".into());
@@ -116,14 +122,17 @@ impl NativeCausalLmInstructionPairFit {
             return Err("instruction pair checkpoint size or ID mismatch".into());
         }
         let packet: Checkpoint = serde_json::from_slice(raw)?;
-        if packet.schema != SCHEMA
-            || packet.configuration != self.configuration_id()?
+        if !matches!(packet.schema.as_str(), SCHEMA | SINGLE_QUERY_SCHEMA)
+            || packet.configuration != self.checkpoint_configuration_id(&packet.schema)?
             || packet.pairs.len() > 64
             || serde_json::to_vec(&packet)? != raw
         {
             return Err(
                 "instruction pair checkpoint configuration or canonical encoding mismatch".into(),
             );
+        }
+        if packet.schema == SINGLE_QUERY_SCHEMA && !packet.pairs.is_empty() {
+            return Err("legacy single-query checkpoint cannot identify both ordered prompts; rebuild the collector from the original observations".into());
         }
         let mut staged = Self {
             head: self.head.clone(),

@@ -42,6 +42,25 @@ fn restored_training_is_transactional_and_charges_the_original_histories() {
         assert!(resumed
             .restore_checkpoint(legacy.as_bytes(), &pin(&legacy))
             .is_err());
+        let schema = "spiraltorch.instruction_pair_fit_checkpoint";
+        let v1 = format!("{schema}.v1");
+        let v2 = format!("{schema}.v2");
+        let legacy_bytes = |raw: &str| {
+            raw.replace(&v2, &v1).replace(
+                &live.checkpoint_configuration_id(&v2).unwrap(),
+                &live.checkpoint_configuration_id(&v1).unwrap(),
+            )
+        };
+        let old_empty = legacy_bytes(&empty.0);
+        resumed
+            .restore_checkpoint(old_empty.as_bytes(), &pin(&old_empty))
+            .unwrap();
+        let old_pair = legacy_bytes(&one);
+        assert!(resumed
+            .restore_checkpoint(old_pair.as_bytes(), &pin(&old_pair))
+            .unwrap_err()
+            .to_string()
+            .contains("rebuild the collector from the original observations"));
         assert_eq!(resumed.checkpoint_with_id().unwrap(), empty);
         work_counts::take_cache_rows();
         resumed.restore_checkpoint(one.as_bytes(), &id).unwrap();
