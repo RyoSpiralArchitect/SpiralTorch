@@ -9,6 +9,46 @@ pub(crate) struct PyInstructionPairFit(
 );
 #[pymethods]
 impl PyInstructionPairFit {
+    fn choice_pair_cache_values(
+        &self,
+        prefix: &PyBoundRolePrefix,
+        tail_tokens: &Bound<'_, PyAny>,
+        first_tokens: &Bound<'_, PyAny>,
+        second_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        self.0
+            .choice_pair_cache_values(
+                &prefix.0,
+                dimension(tail_tokens)?,
+                dimension(first_tokens)?,
+                dimension(second_tokens)?,
+            )
+            .map_err(error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(prefix,tail,answer_a,answer_b,*,first_choice,second_choice,max_pair_cache_values))]
+    fn add_shared_choice_pair(
+        &mut self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        tail: &Bound<'_, PyAny>,
+        answer_a: &Bound<'_, PyAny>,
+        answer_b: &Bound<'_, PyAny>,
+        first_choice: &Bound<'_, PyAny>,
+        second_choice: &Bound<'_, PyAny>,
+        max_pair_cache_values: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        self.collect_choice(
+            py,
+            prefix,
+            tail,
+            [answer_a, answer_b],
+            [dimension(first_choice)?, dimension(second_choice)?],
+            Some(dimension(max_pair_cache_values)?),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(prefix,tail,answer_a,answer_b,*,first_choice,second_choice))]
     fn add_choice_pair(
@@ -21,16 +61,14 @@ impl PyInstructionPairFit {
         first_choice: &Bound<'_, PyAny>,
         second_choice: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let choice = [dimension(first_choice)?, dimension(second_choice)?];
-        let (n, a, b) = (tail.len()?, answer_a.len()?, answer_b.len()?);
-        self.0
-            .choice_input_counts(&prefix.0, n, a, b, choice)
-            .map_err(error)?;
-        let (tail, a, b) = (tokens(tail, n)?, tokens(answer_a, a)?, tokens(answer_b, b)?);
-        let result = py
-            .detach(|| self.0.add_choice_pair(&prefix.0, &tail, &a, &b, choice))
-            .map_err(error)?;
-        crate::json::json_to_py(py, &serde_json::to_value(result).map_err(error)?)
+        self.collect_choice(
+            py,
+            prefix,
+            tail,
+            [answer_a, answer_b],
+            [dimension(first_choice)?, dimension(second_choice)?],
+            None,
+        )
     }
     fn add_pair(
         &mut self,
@@ -57,13 +95,67 @@ impl PyInstructionPairFit {
         py: Python<'_>,
         objective: &str,
     ) -> PyResult<(Py<PyAny>, PySpanResponseRoute)> {
+        self.select_step(py, objective, None)
+    }
+    #[pyo3(signature=(objective, *, radius_ticks))]
+    fn propose_stable_step(
+        &self,
+        py: Python<'_>,
+        objective: &str,
+        radius_ticks: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, PySpanResponseRoute)> {
+        self.select_step(py, objective, Some(dimension(radius_ticks)?))
+    }
+}
+impl PyInstructionPairFit {
+    fn select_step(
+        &self,
+        py: Python<'_>,
+        objective: &str,
+        radius: Option<usize>,
+    ) -> PyResult<(Py<PyAny>, PySpanResponseRoute)> {
         let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(objective)
             .map_err(error)?;
-        let r = py.detach(|| self.0.propose_step(kind)).map_err(error)?;
+        let r = py
+            .detach(|| match radius {
+                Some(r) => self.0.propose_stable_step(kind, r),
+                None => self.0.propose_step(kind),
+            })
+            .map_err(error)?;
         Ok((
             crate::json::json_to_py(py, &serde_json::to_value(r.report).map_err(error)?)?,
             PySpanResponseRoute(r.route),
         ))
+    }
+}
+impl PyInstructionPairFit {
+    fn collect_choice(
+        &mut self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        tail: &Bound<'_, PyAny>,
+        [a, b]: [&Bound<'_, PyAny>; 2],
+        choice: [usize; 2],
+        cap: Option<usize>,
+    ) -> PyResult<Py<PyAny>> {
+        let (n, i, j) = (tail.len()?, a.len()?, b.len()?);
+        match cap {
+            Some(c) => self
+                .0
+                .shared_choice_input_counts(&prefix.0, n, i, j, choice, c),
+            None => self.0.choice_input_counts(&prefix.0, n, i, j, choice),
+        }
+        .map_err(error)?;
+        let (tail, a, b) = (tokens(tail, n)?, tokens(a, i)?, tokens(b, j)?);
+        let result = py
+            .detach(|| match cap {
+                Some(c) => self
+                    .0
+                    .add_shared_choice_pair(&prefix.0, &tail, &a, &b, choice, c),
+                None => self.0.add_choice_pair(&prefix.0, &tail, &a, &b, choice),
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(result).map_err(error)?)
     }
 }
 #[pyclass(name = "NativeCausalLmSpanResponseRouteFit", module = "spiraltorch")]
@@ -141,9 +233,42 @@ impl PySpanResponseRouteFit {
     module = "spiraltorch",
     frozen
 )]
-pub(crate) struct PySpanResponseRoute(Route);
+pub(crate) struct PySpanResponseRoute(pub(super) Route);
 #[pymethods]
 impl PySpanResponseRoute {
+    fn shared_teacher_answer(
+        &self,
+        py: Python<'_>,
+        other: &PySpanResponseRoute,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        target_ids: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (s, t) = teacher_ids(suffix_ids, target_ids, |n, k| {
+            self.0
+                .shared_teacher_counts(&other.0, &prefix.0, n, k)
+                .map_err(error)
+        })?;
+        let a = py
+            .detach(|| self.0.shared_teacher_answer(&other.0, &prefix.0, &s, &t))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(a).map_err(error)?)
+    }
+    fn teacher_answer(
+        &self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        target_ids: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (s, t) = teacher_ids(suffix_ids, target_ids, |n, k| {
+            self.0.teacher_counts(&prefix.0, n, k).map_err(error)
+        })?;
+        let a = py
+            .detach(|| self.0.teacher_answer(&prefix.0, &s, &t))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(a).map_err(error)?)
+    }
     #[staticmethod]
     #[pyo3(signature=(head,gate,response,payload,*,expected_id))]
     fn from_json(

@@ -5,6 +5,33 @@ use st_nn::causal_lm::NativeCausalLmSpanFieldReader as Reader;
 pub struct NativeCausalLmSpanFieldReader(pub(super) Reader);
 #[wasm_bindgen]
 impl NativeCausalLmSpanFieldReader {
+    #[wasm_bindgen(js_name=tiedInstructionPairFit)]
+    pub fn tied_instruction_pair_fit(
+        &self,
+        m: &NativeCausalLm,
+        first: &JsValue,
+        second: &JsValue,
+        ticks: &JsValue,
+        grade: &JsString,
+    ) -> Result<NativeCausalLmInstructionPairFit, JsValue> {
+        let grade = bounded_json_string_from_js(
+            grade,
+            Reader::MAX_GRADE_JSON_BYTES as u64,
+            "grade schema",
+        )?;
+        self.0
+            .tied_instruction_pair_fit(
+                &m.model,
+                [
+                    js_u32(first, "first command")? as usize,
+                    js_u32(second, "second command")? as usize,
+                ],
+                js_u32(ticks, "instruction budget")? as usize,
+                grade.as_bytes(),
+            )
+            .map(NativeCausalLmInstructionPairFit)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(js_name=fromJson)]
     pub fn from_json(
         head: &NativeCausalLmBoundRoleArtifact,
@@ -31,6 +58,26 @@ impl NativeCausalLmSpanFieldReader {
     #[wasm_bindgen(js_name=fieldStart)]
     pub fn field_start(&self, prefix: &NativeCausalLmBoundRolePrefix) -> usize {
         self.0.field_start(&prefix.0)
+    }
+    #[wasm_bindgen(js_name=sharedTeacherAnswerJson)]
+    pub fn shared_teacher_answer(
+        &self,
+        other: &NativeCausalLmSpanResponseRoute,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        suffix: &Uint32Array,
+        targets: &Uint32Array,
+    ) -> Result<String, JsValue> {
+        let (ids, n) = teacher_ids(suffix, targets, |n, k| {
+            self.0
+                .shared_teacher_counts(&other.0, &prefix.0, n, k)
+                .map_err(js_error)
+        })?;
+        let (s, t) = ids.split_at(n);
+        let a = self
+            .0
+            .shared_teacher_answer(&other.0, &prefix.0, s, t)
+            .map_err(js_error)?;
+        serde_json::to_string(&a).map_err(js_error)
     }
     #[wasm_bindgen(js_name=teacherAnswerJson)]
     pub fn teacher_answer(

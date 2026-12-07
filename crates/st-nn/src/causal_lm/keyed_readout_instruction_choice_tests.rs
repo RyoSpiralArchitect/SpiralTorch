@@ -2,6 +2,80 @@ use super::*;
 use crate::causal_lm::span_response_route::InstructionObjective as Obj;
 
 #[test]
+fn shared_choice_preserves_independent_teachers_fitted_routes_and_all_logical_budgets() {
+    let (pre, h, g, m) = parts_configured(false, true);
+    let e = expert(&pre, &h, &g);
+    let fresh = || {
+        e.instruction_pair_fit(&m, &h, &g, POLICY, [8, 9], 1024)
+            .unwrap()
+    };
+    let tail = &WIRE[1..];
+    for (a, b) in [
+        (&[3, 6][..], &[7, 6][..]),
+        (&[3, 6], &[3, 7, 6]),
+        (&[3, 7, 6], &[3, 6]),
+        (&[6], &[3, 7, 6]),
+        (&[3, 7, 2, 6], &[3, 7, 9, 6]),
+    ] {
+        let (mut reference, mut joint) = (fresh(), fresh());
+        let cap = joint
+            .choice_pair_cache_values(&pre, tail.len(), a.len(), b.len())
+            .unwrap();
+        let alternate = joint
+            .choice_pair_cache_values(&pre, tail.len(), b.len(), a.len())
+            .unwrap();
+        assert_eq!(cap, alternate);
+        work_counts::take_cache_rows();
+        assert!(joint
+            .add_shared_choice_pair(&pre, tail, a, b, [0, 1], cap - 1)
+            .is_err());
+        assert_eq!(work_counts::take_cache_rows(), [0; 2]);
+        let old = reference.add_choice_pair(&pre, tail, a, b, [0, 1]).unwrap();
+        let full = work_counts::take_cache_rows();
+        let new = joint
+            .add_shared_choice_pair(&pre, tail, a, b, [0, 1], cap)
+            .unwrap();
+        let shared = work_counts::take_cache_rows();
+        assert!(shared.iter().zip(full).all(|(&x, y)| x > 0 && x < y));
+        println!("choice histories {a:?} vs {b:?}: rows {full:?} -> {shared:?}, cap {cap}");
+        assert_eq!(
+            serde_json::to_value(old).unwrap(),
+            serde_json::to_value(new).unwrap()
+        );
+        for obj in [Obj::Ordinary, Obj::Response] {
+            let p = reference.propose_step(obj).unwrap();
+            let q = joint.propose_step(obj).unwrap();
+            assert_eq!(
+                serde_json::to_value(p.report).unwrap(),
+                serde_json::to_value(q.report).unwrap()
+            );
+            assert_eq!(p.route.to_json().unwrap(), q.route.to_json().unwrap());
+        }
+        assert!(joint
+            .add_shared_choice_pair(&pre, tail, b, a, [1, 0], cap)
+            .is_err());
+    }
+}
+
+#[test]
+fn failed_shared_choice_tail_cannot_change_training_state() {
+    let (pre, h, g, m) = parts_configured(true, true);
+    let e = expert(&pre, &h, &g);
+    let mut f = e
+        .instruction_pair_fit(&m, &h, &g, POLICY, [8, 9], 1024)
+        .unwrap();
+    let tail = &WIRE[1..];
+    let cap = f.choice_pair_cache_values(&pre, tail.len(), 2, 2).unwrap();
+    assert!(f
+        .add_shared_choice_pair(&pre, tail, &[3, 6], &[0, 6], [1, 1], cap)
+        .is_err());
+    assert!(f.propose_step(Obj::Ordinary).is_err());
+    f.add_shared_choice_pair(&pre, tail, &[3, 6], &[7, 6], [1, 1], cap)
+        .unwrap();
+    assert_eq!(f.propose_step(Obj::Response).unwrap().report.decisions, 8);
+}
+
+#[test]
 fn complete_choices_match_four_independent_histories_and_a_full_grid() {
     let (pre, h, g, m) = parts_configured(false, true);
     let e = expert(&pre, &h, &g);

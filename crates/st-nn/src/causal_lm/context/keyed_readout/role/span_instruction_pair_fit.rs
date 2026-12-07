@@ -10,16 +10,16 @@ impl Fit {
         pre: &NativeCausalLmBoundRolePrefix,
         wire: &[usize],
         targets: &[usize],
-    ) -> CausalLmResult<Answer> {
+    ) -> CausalLmResult<(Answer, bool)> {
         // Each candidate starts on the same frozen prompt; a rival never continues the gold history.
-        let (answer, _) = self.head.score_frozen_answer(
+        let (answer, values) = self.head.score_frozen_answer(
             &self.parent,
             self.policy,
             Some(&self.response),
             pre,
             wire,
             targets,
-            0,
+            self.field_tie.as_ref().map_or(0, |s| s.start(pre)),
         )?;
         if answer.branches.command.score.is_none()
             || answer.branches.command.command_id != wire.first().copied()
@@ -28,7 +28,10 @@ impl Fit {
                 "instruction pair requires a scored command bound to its physical query".into(),
             );
         }
-        Ok(answer)
+        Ok((
+            answer,
+            self.field_tie.as_ref().is_none_or(|s| s.matches(values)),
+        ))
     }
     pub fn input_counts(
         &self,
@@ -82,12 +85,15 @@ impl Fit {
         learning::check_ids(&self.head, self.policy, &wire, first)?;
         wire[0] = b;
         learning::check_ids(&self.head, self.policy, &wire, second)?;
-        let mut collect = |end, id, target: &[usize]| -> CausalLmResult<(Answer, Obs)> {
+        let mut collect = |end, id, target: &[usize]| -> CausalLmResult<(Answer, Obs, bool)> {
             wire[0] = id;
-            let Answer {
-                branches,
-                response_nll,
-            } = self.instruction_teacher(pre, &wire, target)?;
+            let (
+                Answer {
+                    branches,
+                    response_nll,
+                },
+                eligible,
+            ) = self.instruction_teacher(pre, &wire, target)?;
             let s = branches
                 .command
                 .score
@@ -95,7 +101,11 @@ impl Fit {
             let o = Obs {
                 score: s,
                 cut: f64::from(branches.command.threshold_ticks.unwrap_or(0)) / TICK_SCALE,
-                alignment: self.axis.endpoints[end],
+                alignment: if eligible {
+                    self.axis.endpoints[end]
+                } else {
+                    0.
+                },
                 ordinary: mean(&branches.base_nll),
                 source: mean(
                     branches
@@ -111,16 +121,22 @@ impl Fit {
                     response_nll,
                 },
                 o,
+                eligible,
             ))
         };
-        let (first_answer, x) = collect(0, a, first)?;
-        let (second_answer, y) = collect(1, b, second)?;
+        let (first_answer, x, e) = collect(0, a, first)?;
+        let (second_answer, y, f) = collect(1, b, second)?;
+        if e != f {
+            return Err("instruction pair changed its declared grade condition".into());
+        }
+        let alignments = [x.alignment, y.alignment];
         self.cases.insert(digest, [x, y]);
+        self.tie_pairs += usize::from(self.field_tie.is_some() && e);
         self.decisions += first.len() + second.len();
         Ok(CausalLmInstructionPairAnswer {
             first: first_answer,
             second: second_answer,
-            alignments: self.axis.endpoints,
+            alignments,
         })
     }
 }

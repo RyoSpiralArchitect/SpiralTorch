@@ -69,7 +69,7 @@ pub struct SpanCommandMarginReport {
     pub selection: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SpanCommandDecision {
     pub gate_id: String,
     pub mode: SpanCommandMode,
@@ -95,6 +95,14 @@ pub struct SpanCommandDecision {
     pub instruction_shift: Option<super::span_response_route::InstructionShiftDecision>,
     pub allow_role: bool,
     pub reason: &'static str,
+}
+impl SpanCommandDecision {
+    pub(crate) fn confirmed_delegate(&self) -> bool {
+        self.mode == SpanCommandMode::Geometry
+            && self.score.is_some()
+            && !self.allow_role
+            && self.reason == "command_delegate"
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

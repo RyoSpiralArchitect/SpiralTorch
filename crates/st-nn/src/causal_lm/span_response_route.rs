@@ -25,6 +25,8 @@ pub use choice::{
 
 #[path = "span_instruction_tilt.rs"]
 mod instruction;
+#[path = "span_instruction_margin.rs"]
+mod margin;
 pub use instruction::{
     CausalLmInstructionPairAnswer, CausalLmInstructionTiltReport, InstructionObjective,
     InstructionShiftDecision, NativeCausalLmInstructionPairFit,
@@ -32,7 +34,12 @@ pub use instruction::{
 pub(crate) use instruction::{
     InstructionAdjustment, InstructionAxis, Observation as InstructionObservation,
 };
+pub use margin::CausalLmInstructionMargin;
 
+#[path = "span_field_tie.rs"]
+mod field_tie;
+pub(crate) use field_tie::{FieldTieScope, GradeClasses};
+const FIELD_TIE_SCHEMA: &str = "spiraltorch.field_tied_instruction_route.v1";
 const INSTRUCTION_SCHEMA: &str = "spiraltorch.paired_instruction_response_route.v1";
 const SCHEMA: &str = "spiraltorch.paired_span_response_route.v1";
 const VALUE_SCHEMA: &str = "spiraltorch.paired_span_value_response_route.v1";
@@ -52,6 +59,8 @@ struct Recipe {
     value_terms: Option<Vec<(usize, i16)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instruction: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field_tie: Option<FieldTieScope>,
 }
 struct Bound {
     recipe: Recipe,
@@ -77,6 +86,40 @@ pub struct CausalLmSpanResponseRouteAnswer {
     /// A scored command has both expert losses even if the original threshold selects the source.
     /// An unscored clause always uses ordinary base logits; neither expert is evaluated.
     pub response_nll: Option<Vec<f64>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CausalLmTeacherBranch {
+    Ordinary,
+    Source,
+    Response,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CausalLmTeacherArm {
+    pub artifact_id: String,
+    pub command: super::span_command::SpanCommandDecision,
+    pub selected: CausalLmTeacherBranch,
+}
+
+/// Two deployed decisions on one physical gold history. Losses are stored once.
+#[derive(Debug, Serialize)]
+pub struct CausalLmSharedTeacherAnswer {
+    pub schema: &'static str,
+    pub arms: [CausalLmTeacherArm; 2],
+    pub base_nll: Vec<f64>,
+    pub role_nll: Option<Vec<f64>>,
+    pub response_nll: Option<Vec<f64>>,
+}
+impl CausalLmSharedTeacherAnswer {
+    pub fn selected_nll(&self, arm: usize) -> Option<&[f64]> {
+        match self.arms.get(arm)?.selected {
+            CausalLmTeacherBranch::Ordinary => Some(&self.base_nll),
+            CausalLmTeacherBranch::Source => self.role_nll.as_deref(),
+            CausalLmTeacherBranch::Response => self.response_nll.as_deref(),
+        }
+    }
 }
 #[derive(Debug, Serialize)]
 pub struct CausalLmSpanResponseRouteReport {
@@ -165,6 +208,7 @@ impl NativeCausalLmSpanResponseRoute {
             ticks,
             value_terms,
             instruction: None,
+            field_tie: None,
         };
         let raw = serde_json::to_vec(&recipe)?;
         if raw.len() > Self::MAX_JSON_BYTES {
@@ -207,14 +251,41 @@ impl NativeCausalLmSpanResponseRoute {
         expected_id: &str,
     ) -> CausalLmResult<Self> {
         let recipe = Self::read_recipe(raw, expected_id)?;
-        if recipe.schema == INSTRUCTION_SCHEMA {
-            if recipe.value_terms.is_some() {
+        if recipe.schema == INSTRUCTION_SCHEMA || recipe.schema == FIELD_TIE_SCHEMA {
+            if recipe.value_terms.is_some()
+                || (recipe.schema == FIELD_TIE_SCHEMA) != recipe.field_tie.is_some()
+            {
                 return Err("mixed instruction and source-value route recipe".into());
             }
             let ends = recipe.instruction.ok_or("missing instruction endpoints")?;
             let axis = InstructionAxis::new(model, parent, ends)?;
+            let scope = if let Some(s) = recipe.field_tie {
+                let reader = super::NativeCausalLmSpanFieldReader::bind(
+                    head,
+                    parent,
+                    response,
+                    recipe.policy,
+                    &s.marker,
+                    s.skip_tokens,
+                )?;
+                let rebuilt = reader.tie_scope(s.grade.clone())?;
+                if rebuilt != s {
+                    return Err("field scope identity or classes mismatch".into());
+                }
+                Some(rebuilt)
+            } else {
+                None
+            };
             return Self::verify(
-                Self::bind_instruction(head, parent, response, recipe.policy, axis, recipe.ticks)?,
+                Self::bind_instruction(
+                    head,
+                    parent,
+                    response,
+                    recipe.policy,
+                    axis,
+                    recipe.ticks,
+                    scope,
+                )?,
                 expected_id,
             );
         }
@@ -269,6 +340,9 @@ impl NativeCausalLmSpanResponseRoute {
     }
     pub(crate) fn instruction_adjustment(&self) -> Option<&InstructionAdjustment> {
         self.0.adjustment.as_ref()
+    }
+    pub(crate) fn field_tie(&self) -> Option<&FieldTieScope> {
+        self.0.recipe.field_tie.as_ref()
     }
     pub(crate) fn components(&self) -> (&Head, &Gate, &Response, Policy) {
         (

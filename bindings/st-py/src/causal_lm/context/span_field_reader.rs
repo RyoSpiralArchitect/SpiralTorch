@@ -5,6 +5,28 @@ use st_nn::causal_lm::NativeCausalLmSpanFieldReader as Reader;
 pub(crate) struct PySpanFieldReader(pub(super) Reader);
 #[pymethods]
 impl PySpanFieldReader {
+    #[pyo3(signature=(model, *, first_command, second_command, max_ticks, grade_schema_json))]
+    fn tied_instruction_pair_fit(
+        &self,
+        py: Python<'_>,
+        model: &PyNativeCausalLm,
+        first_command: &Bound<'_, PyAny>,
+        second_command: &Bound<'_, PyAny>,
+        max_ticks: &Bound<'_, PyAny>,
+        grade_schema_json: &Bound<'_, PyString>,
+    ) -> PyResult<PyInstructionPairFit> {
+        let ends = [dimension(first_command)?, dimension(second_command)?];
+        let ticks = dimension(max_ticks)?;
+        let bytes = session_input::text_bytes(grade_schema_json, Reader::MAX_GRADE_JSON_BYTES)?
+            .as_bytes()
+            .to_vec();
+        py.detach(|| {
+            self.0
+                .tied_instruction_pair_fit(&model.inner, ends, ticks, &bytes)
+        })
+        .map(PyInstructionPairFit)
+        .map_err(error)
+    }
     #[staticmethod]
     #[pyo3(signature=(head,gate,response,payload,*,expected_id))]
     fn from_json(
@@ -37,6 +59,24 @@ impl PySpanFieldReader {
         self.0.field_start(&prefix.0)
     }
 
+    fn shared_teacher_answer(
+        &self,
+        py: Python<'_>,
+        other: &PySpanResponseRoute,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        target_ids: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (s, t) = teacher_ids(suffix_ids, target_ids, |n, k| {
+            self.0
+                .shared_teacher_counts(&other.0, &prefix.0, n, k)
+                .map_err(error)
+        })?;
+        let a = py
+            .detach(|| self.0.shared_teacher_answer(&other.0, &prefix.0, &s, &t))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(a).map_err(error)?)
+    }
     fn teacher_answer(
         &self,
         py: Python<'_>,

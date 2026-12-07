@@ -19,7 +19,8 @@ fn anchored_shift_survives_a_calibrated_parent_but_not_a_parent_swap() {
     let axis = InstructionAxis::new(&m, &g, [8, 9]).unwrap();
     assert_eq!(axis.endpoints, [-1., 1.]);
     for ticks in [-512, 0, 512] {
-        let pair = Pair::bind_instruction(&head, &g, &r, POLICY, axis.clone(), ticks).unwrap();
+        let pair =
+            Pair::bind_instruction(&head, &g, &r, POLICY, axis.clone(), ticks, None).unwrap();
         let raw = pair.to_json().unwrap();
         let id = pair.artifact_id();
         assert!(Pair::from_json(&head, &g, &r, raw.as_bytes(), id).is_err());

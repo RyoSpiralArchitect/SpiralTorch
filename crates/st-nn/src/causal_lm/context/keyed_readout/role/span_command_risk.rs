@@ -5,6 +5,8 @@ use crate::causal_lm::{span_command::TICK_SCALE, sum::Sum};
 
 use crate::causal_lm::span_delegate_response::NativeCausalLmSpanDelegateResponse as FrozenResponse;
 use crate::causal_lm::span_response_route::CausalLmSpanResponseRouteAnswer as RouteAnswer;
+#[path = "span_choice_teacher.rs"]
+mod choice_teacher;
 #[path = "span_command_direction_fit.rs"]
 mod direction;
 #[path = "span_instruction_choice_fit.rs"]
@@ -95,12 +97,23 @@ fn mean(xs: &[f64]) -> f64 {
     s.mean(xs.len() as u64)
 }
 
-fn loss(z: &Tensor, id: usize) -> CausalLmResult<f64> {
+fn losses<const N: usize>(z: &Tensor, ids: [usize; N]) -> CausalLmResult<[f64; N]> {
     let row = z.data();
-    if id >= row.len() || row.iter().any(|x| !x.is_finite()) {
+    if N == 0 || ids.iter().any(|&id| id >= row.len()) || row.iter().any(|x| !x.is_finite()) {
         return Err("invalid command-risk logit row".into());
     }
-    Ok(raw_score(row, id).nll)
+    let score = raw_score(row, ids[0]);
+    Ok(ids.map(|id| {
+        if id == ids[0] {
+            score.nll
+        } else {
+            score.other_nll(row, id)
+        }
+    }))
+}
+
+fn loss(z: &Tensor, id: usize) -> CausalLmResult<f64> {
+    Ok(losses(z, [id])?[0])
 }
 
 fn risk(cases: &[Case], t: i16) -> f64 {
@@ -248,6 +261,31 @@ impl NativeCausalLmSpanCommandRiskFit {
 }
 
 impl NativeCausalLmBoundRoleArtifact {
+    fn frozen_command<'a>(
+        &self,
+        gate: &NativeCausalLmSpanCommandGate,
+        policy: CausalLmSpanQueryPolicy,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        suffix: &'a [usize],
+        span: ValueSpans,
+    ) -> CausalLmResult<(
+        CausalLmSpanQueryObservation,
+        Option<DeclaredValues<'a>>,
+        SpanCommandDecision,
+    )> {
+        let (mut obs, slot) =
+            policy.locate_with_declaration(prefix.token_count(), suffix, prefix.query_keys(), span);
+        let command = self.inspect_command(
+            prefix,
+            suffix,
+            policy,
+            (&mut obs, slot),
+            gate,
+            (SpanCommandMode::Geometry, None),
+        )?;
+        Ok((obs, slot, command))
+    }
+
     // Neither a standalone teacher nor a paired candidate needs to clone the
     // three experts, fingerprint the prompt, or allocate a one-use fit batch.
     #[allow(clippy::too_many_arguments)]
@@ -265,16 +303,7 @@ impl NativeCausalLmBoundRoleArtifact {
         learning::admit_counts(self, prefix, policy, suffix.len(), k, 0, 0)?;
         learning::check_ids(self, policy, suffix, targets)?;
         let span = self.query_span(policy)?;
-        let (mut obs, slot) =
-            policy.locate_with_declaration(prefix.token_count(), suffix, prefix.query_keys(), span);
-        let command = self.inspect_command(
-            prefix,
-            suffix,
-            policy,
-            (&mut obs, slot),
-            gate,
-            (SpanCommandMode::Geometry, None),
-        )?;
+        let (mut obs, slot, command) = self.frozen_command(gate, policy, prefix, suffix, span)?;
         let mut base_nll = Vec::with_capacity(k);
         let mut response_nll = response
             .filter(|_| command.score.is_some())
@@ -377,6 +406,24 @@ impl NativeCausalLmSpanCommandRiskFit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_partition_preserves_ties_and_tiny_winning_losses() {
+        for (z, ids) in [
+            (vec![100., 0., 0.], [1, 0]),
+            (vec![3., 3., 1.], [1, 0]),
+            (vec![-1e20, 1e20, 0.], [0, 2]),
+        ] {
+            let v = Tensor::from_vec(1, z.len(), z.clone()).unwrap();
+            let n = losses(&v, ids).unwrap();
+            assert_eq!(
+                n.map(f64::to_bits),
+                ids.map(|i| raw_score(&z, i).nll.to_bits())
+            );
+            if z[0] == 100. {
+                assert!(n[1] > 0. && n[1] < f64::EPSILON);
+            }
+        }
+    }
     fn c(s: Option<f64>, b: f64, r: f64) -> Case {
         Case {
             prompt: [0; 32],

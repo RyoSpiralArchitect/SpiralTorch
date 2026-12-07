@@ -363,7 +363,7 @@ impl NativeCausalLmBoundRoleArtifact {
                 (mode, bounds),
             )?;
             if let Some(a) = adjustment {
-                a.apply(&prefix.cache.model, gate, &mut d)?;
+                a.apply(&prefix.cache.model, gate, &mut d, slot)?;
             }
             if observation.cue_position.is_some() && !d.allow_role {
                 observation.cue_position = None;

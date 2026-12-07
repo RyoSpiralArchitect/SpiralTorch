@@ -25,7 +25,7 @@ impl InstructionAxis {
         }))
     }
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct InstructionShiftDecision {
     pub parent_gate_id: String,
     pub before_score: f64,
@@ -33,6 +33,7 @@ pub struct InstructionShiftDecision {
     pub ticks: i16,
 }
 pub(crate) struct InstructionAdjustment {
+    scope: Option<FieldTieScope>,
     axis: Arc<InstructionAxis>,
     ticks: i16,
     id: String,
@@ -46,7 +47,15 @@ impl InstructionAdjustment {
         m: &Model,
         g: &Gate,
         d: &mut SpanCommandDecision,
+        declaration: Option<crate::causal_lm::span_command::value::DeclaredValues<'_>>,
     ) -> CausalLmResult<()> {
+        if self.scope.as_ref().is_some_and(|s| {
+            !s.matches(declaration)
+                || d.score.is_none()
+                || d.command_id.is_some_and(|w| g.original_anchor(w))
+        }) {
+            return Ok(());
+        }
         let parent = std::mem::replace(&mut d.gate_id, self.id.clone());
         if let Some(s) = d.score {
             let word = d.command_id.ok_or("scored instruction lacks its command")?;
@@ -81,6 +90,7 @@ impl NativeCausalLmSpanResponseRoute {
         policy: Policy,
         axis: Arc<InstructionAxis>,
         ticks: i16,
+        scope: Option<FieldTieScope>,
     ) -> CausalLmResult<Self> {
         head.check_delegate_response(parent, response, policy)?;
         if ticks.unsigned_abs() > MAX_TICKS as u16 {
@@ -91,7 +101,12 @@ impl NativeCausalLmSpanResponseRoute {
             parent.gate_id().to_owned()
         } else {
             let mut h = Sha256::new();
-            h.update(b"spiraltorch.command_instruction_tilt.v1\0");
+            if let Some(s) = &scope {
+                h.update(b"spiraltorch.field_tied_command_tilt.v1\0");
+                h.update(serde_json::to_vec(s)?);
+            } else {
+                h.update(b"spiraltorch.command_instruction_tilt.v1\0");
+            }
             h.update(parent.gate_id());
             h.update(head.artifact_id());
             for n in [
@@ -106,7 +121,12 @@ impl NativeCausalLmSpanResponseRoute {
             format!("sha256:{:x}", h.finalize())
         };
         let recipe = Recipe {
-            schema: INSTRUCTION_SCHEMA.into(),
+            schema: if scope.is_some() {
+                FIELD_TIE_SCHEMA
+            } else {
+                INSTRUCTION_SCHEMA
+            }
+            .into(),
             head: head.artifact_id().into(),
             parent_gate: parent.gate_id().into(),
             deployed_gate: gate_id.clone(),
@@ -115,6 +135,7 @@ impl NativeCausalLmSpanResponseRoute {
             ticks,
             value_terms: None,
             instruction: Some(ends),
+            field_tie: scope.clone(),
         };
         let raw = serde_json::to_vec(&recipe)?;
         if raw.len() > Self::MAX_JSON_BYTES {
@@ -127,6 +148,7 @@ impl NativeCausalLmSpanResponseRoute {
             gate: parent.clone(),
             response: response.clone(),
             adjustment: (ticks != 0).then_some(InstructionAdjustment {
+                scope,
                 axis,
                 ticks,
                 id: gate_id,
@@ -176,6 +198,10 @@ pub struct CausalLmInstructionTiltReport {
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choice_supervision: Option<CausalLmCompleteChoiceSupervision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade_tie_pairs: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub training_margin: Option<CausalLmInstructionMargin>,
 }
 pub(crate) struct Observation {
     pub(crate) score: f64,
@@ -191,6 +217,8 @@ impl Observation {
     }
 }
 pub struct NativeCausalLmInstructionPairFit {
+    pub(crate) field_tie: Option<FieldTieScope>,
+    pub(crate) tie_pairs: usize,
     pub(crate) head: Head,
     pub(crate) parent: Gate,
     pub(crate) response: Response,
@@ -217,6 +245,8 @@ impl Response {
         }
         let axis = InstructionAxis::new(model, parent, endpoints)?;
         Ok(NativeCausalLmInstructionPairFit {
+            field_tie: None,
+            tie_pairs: 0,
             head: head.clone(),
             parent: parent.clone(),
             response: self.clone(),
@@ -267,6 +297,28 @@ impl NativeCausalLmInstructionPairFit {
         &self,
         objective: InstructionObjective,
     ) -> CausalLmResult<CausalLmSpanResponseRouteUpdate<CausalLmInstructionTiltReport>> {
+        self.select_step(objective, None)
+    }
+
+    /// Keep every branch decision of the minimum-movement optimum. For a strict
+    /// improvement, move the least additional distance needed for the requested
+    /// symmetric tick radius, or attain the largest feasible radius. This is a
+    /// training-set coefficient guarantee, not a certificate for new prompts.
+    pub fn propose_stable_step(
+        &self,
+        objective: InstructionObjective,
+        radius_ticks: usize,
+    ) -> CausalLmResult<CausalLmSpanResponseRouteUpdate<CausalLmInstructionTiltReport>> {
+        if radius_ticks > self.limit as usize {
+            return Err("training margin radius exceeds the fitted tick budget".into());
+        }
+        self.select_step(objective, Some(radius_ticks as u16))
+    }
+    fn select_step(
+        &self,
+        objective: InstructionObjective,
+        radius: Option<u16>,
+    ) -> CausalLmResult<CausalLmSpanResponseRouteUpdate<CausalLmInstructionTiltReport>> {
         if self.cases.is_empty() {
             return Err("instruction fit has no complete pairs".into());
         }
@@ -284,6 +336,11 @@ impl NativeCausalLmInstructionPairFit {
                 best = r
             }
         }
+        let training_margin = radius.map(|radius| {
+            let (stable, certificate) = super::margin::select(&trial, winner, self.limit, radius);
+            winner = stable;
+            certificate
+        });
         let route = NativeCausalLmSpanResponseRoute::bind_instruction(
             &self.head,
             &self.parent,
@@ -291,9 +348,12 @@ impl NativeCausalLmInstructionPairFit {
             self.policy,
             self.axis.clone(),
             winner,
+            self.field_tie.clone(),
         )?;
         let report = CausalLmInstructionTiltReport {
-            schema: if self.concordant_choices.is_some() {
+            schema: if self.field_tie.is_some() {
+                "spiraltorch.field_tied_instruction_fit.v1"
+            } else if self.concordant_choices.is_some() {
                 "spiraltorch.instruction_complete_choice_fit.v1"
             } else {
                 "spiraltorch.instruction_pair_cost_fit.v1"
@@ -308,6 +368,8 @@ impl NativeCausalLmInstructionPairFit {
             candidates: trial.len(),
             pairs: self.cases.len(),
             decisions: self.decisions,
+            grade_tie_pairs: self.field_tie.as_ref().map(|_| self.tie_pairs),
+            training_margin,
             before_ordinary_nll: base[0],
             after_ordinary_nll: best[0],
             before_response_nll: base[1],
@@ -331,6 +393,81 @@ impl NativeCausalLmInstructionPairFit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn symmetric_training_margin_matches_a_brute_force_decision_oracle() {
+        let rows: Vec<_> = [
+            (0., 1., 0.),
+            (0., -1., 0.),
+            (1. / 1024., -1., 0.),
+            (-1. / 1024., 1., 0.),
+            (0.25, 0.125, 0.125),
+            (0.7, -0.5, -0.2),
+            (0., 0., 0.),
+            (-0.3, 1e-12, 0.),
+            (16., 1., 0.),
+            (-16., -1., 0.),
+        ]
+        .into_iter()
+        .map(|(score, alignment, cut)| Observation {
+            score,
+            alignment,
+            cut,
+            source: 0.,
+            ordinary: 1.,
+            response: 2.,
+        })
+        .collect();
+        for limit in [0, 1, 7, 256, 16384] {
+            let cs = candidates(rows.iter(), limit);
+            let pattern = |t| {
+                rows.iter()
+                    .enumerate()
+                    .fold(0u32, |mask, (i, x)| mask | (u32::from(x.open(t)) << i))
+            };
+            let mut cells = BTreeMap::<u32, Vec<i16>>::new();
+            for t in -limit..=limit {
+                cells.entry(pattern(t)).or_default().push(t);
+            }
+            for points in cells.values() {
+                let nearest = *points
+                    .iter()
+                    .min_by_key(|&&t| (t.unsigned_abs(), t))
+                    .unwrap();
+                let (low, high) = (points[0], *points.last().unwrap());
+                assert!(cs.contains(&nearest));
+                for request in [0, 1, 7, 256, limit as u16]
+                    .into_iter()
+                    .filter(|&n| n <= limit as u16)
+                {
+                    let (t, r) = super::super::margin::select(&cs, nearest, limit, request);
+                    let dist = |t: i16| {
+                        (i32::from(t) - i32::from(low)).min(i32::from(high) - i32::from(t)) as u16
+                    };
+                    let expected = if nearest == 0 {
+                        0
+                    } else {
+                        *points
+                            .iter()
+                            .min_by_key(|&&x| {
+                                (request.saturating_sub(dist(x)), x.unsigned_abs(), x)
+                            })
+                            .unwrap()
+                    };
+                    assert_eq!(
+                        (
+                            r.decision_interval,
+                            r.nearest_ticks,
+                            t,
+                            r.certified_radius_ticks
+                        ),
+                        ([low, high], nearest, expected, dist(expected))
+                    );
+                }
+            }
+        }
+        let (t, r) = super::super::margin::select(&[0], 0, MAX_TICKS, MAX_TICKS as u16);
+        assert_eq!((t, r.certified_radius_ticks), (0, MAX_TICKS as u16));
+    }
     #[test]
     fn strict_signed_boundaries_cover_each_reachable_partition() {
         let rows: Vec<_> = [

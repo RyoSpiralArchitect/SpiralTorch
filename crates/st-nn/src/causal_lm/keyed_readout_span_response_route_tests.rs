@@ -13,6 +13,8 @@ mod fixed_response;
 mod instruction_choice;
 #[path = "keyed_readout_instruction_pair_tests.rs"]
 mod instruction_pair;
+#[path = "keyed_readout_tied_field_tests.rs"]
+mod tied_field;
 
 fn expert(
     pre: &NativeCausalLmBoundRolePrefix,

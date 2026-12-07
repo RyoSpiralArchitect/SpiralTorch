@@ -17,13 +17,6 @@ fn response_policy_id(raw: &str, response: &NativeCausalLmSpanDelegateResponse) 
     format!("sha256:{:x}", h.finalize())
 }
 
-fn confirmed(d: &SpanCommandDecision) -> bool {
-    d.mode == SpanCommandMode::Geometry
-        && d.score.is_some()
-        && !d.allow_role
-        && d.reason == "command_delegate"
-}
-
 impl NativeCausalLmBoundRoleArtifact {
     pub fn delegate_response_fit(
         &self,
@@ -104,7 +97,7 @@ impl NativeCausalLmBoundRoleArtifact {
         response: &NativeCausalLmSpanDelegateResponse,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         let d = q.command.as_mut().ok_or("missing command decision")?;
-        let applied = confirmed(d);
+        let applied = d.confirmed_delegate();
         if applied {
             let Cursor::Base(b) = &mut q.cursor else {
                 return Err("confirmed delegate did not retain a base branch".into());
@@ -128,10 +121,12 @@ impl crate::causal_lm::span_response_route::NativeCausalLmSpanResponseRoute {
         horizon: usize,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         let (_, _, response, _) = self.components();
-        NativeCausalLmBoundRoleArtifact::attach_to_cursor(
-            self.query_without_response(prefix, ids, horizon)?,
+        let mut q = NativeCausalLmBoundRoleArtifact::attach_to_cursor(
+            self.unsealed_response_query(prefix, ids, horizon)?,
             response,
-        )
+        )?;
+        q.policy_id = self.stamp_policy(prefix, q.policy_id);
+        Ok(q)
     }
 }
 
@@ -235,7 +230,7 @@ impl NativeCausalLmSpanDelegateFit {
             &self.gate,
             (SpanCommandMode::Geometry, None),
         )?;
-        if !confirmed(&d) {
+        if !d.confirmed_delegate() {
             return Err("delegate response requires an explicitly scored, closed command".into());
         }
         let mut cursor = BaseCursor::new(prefix.cache.query_without_readout(suffix)?);

@@ -410,6 +410,24 @@ impl NativeCausalLmBoundRoleGenerator {
         Ok(result)
     }
 
+    /// Two gold tokens can be scored on one row; neither is in KV until the next call.
+    pub(super) fn split_route_teacher<T>(
+        &mut self,
+        targets: [usize; 2],
+        observe: impl FnOnce(&Tensor, Tensor, Tensor) -> CausalLmResult<T>,
+    ) -> CausalLmResult<(T, Self)> {
+        let result = self.observe_route_teacher(targets[0], observe)?;
+        // Scratch belongs to the active tail, not to the shared model history.
+        let scratch = std::mem::take(&mut self.release_scratch);
+        let mut other = self.clone();
+        self.release_scratch = scratch;
+        *other
+            .tokens
+            .last_mut()
+            .expect("teacher just appended the pending ID") = targets[1];
+        Ok((result, other))
+    }
+
     fn role_logits(
         &mut self,
         view: &NativeCausalLmBoundRoleReadout,

@@ -206,6 +206,11 @@ pub(super) fn raw_score(logits: &[f32], target: usize) -> RawScore {
 }
 
 impl RawScore {
+    /// Reuse this row's compensated partition; do not subtract two large target losses.
+    pub(super) fn other_nll(&self, logits: &[f32], target: usize) -> f64 {
+        (f64::from(logits[self.top]) - f64::from(logits[target])) + libm::log1p(self.tail)
+    }
+
     /// One log-p derivative without allocating a dense vocabulary seed. Keep a
     /// small winning target's complement rather than subtracting from one.
     pub(super) fn logp_at(&self, logits: &[f32], target: usize, id: usize) -> f64 {
