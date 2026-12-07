@@ -38,10 +38,10 @@ def setup(st, directory):
         axes=spec["binding"]["axes"], max_cache_values=spec["cap"],
     )
     readout = seed.bind_suffix(spec["suffix"], **spec["route"])
-    return spec, readout, spec["prefix"] + spec["suffix"]
+    return spec, seed, readout, spec["prefix"] + spec["suffix"]
 
 
-def issue(st, spec, readout, ids, path):
+def issue(st, spec, seed, readout, ids, path):
     artifact = st.NativeCausalLmBoundRoleArtifact.from_readouts(
         [readout], spec["shared"], spec["role"], spec["gain"], site=spec["site"],
     )
@@ -51,10 +51,57 @@ def issue(st, spec, readout, ids, path):
     at_cut = checkpoint(cursor)
     reports.extend(cursor.step() for _ in range(spec["cut"], count))
     require(len(reports) == count and cursor.finish_reason == "length", "incomplete native generation")
+    alternative_ids = list(spec["suffix"])
+    alternative_ids[spec["route"]["position"] - len(spec["prefix"])] = spec["route"]["negative_id"]
+    alternative = seed.bind_suffix(alternative_ids, **spec["route"])
+    source = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+        [readout], spec["shared"], spec["role"], spec["gain"], site="normalized",
+    )
+    plan = dict(target_pairs=[[7, 3], [7, 3], [4, 4], [7, 3]], max_distance=0.125,
+                role_release=dict(hold_steps=1, fade_steps=2, final_scale=0))
+    report, candidate = source.propose_release_step(readout, alternative, json.dumps(plan))
+    require(report["step"]["status"] == "accepted" and candidate is not None, "release step was not accepted")
+    trained = dict(report=report, artifact=dict(id=candidate.artifact_id, payload=candidate.to_json()))
+    case = {k: v for k, v in plan.items() if k != "max_distance"}
+    guard = dict(guard_only=True, target_pairs=[[7, 3], [7, 3]],
+                 role_release=dict(hold_steps=1, fade_steps=1, final_scale=0.5))
+    bank = source.prepare_release_bank(
+        [(readout, alternative), (readout, alternative)], json.dumps(dict(cases=[case, guard])),
+    )
+    bank_report, bank_artifact = bank.propose(source, max_distance=plan["max_distance"])
+    require(bank_report["step"]["status"] == "accepted" and bank_artifact is not None
+            and bank_artifact.to_json() == candidate.to_json(), "release bank disagrees with the single step")
+    bank_proof = dict(report=bank_report, artifact=dict(id=bank_artifact.artifact_id,
+                                                        payload=bank_artifact.to_json()))
+    calibration = dict(guard, guard_only=False, calibrate=True, target_pairs=[[3, 9], [3, 9]])
+    calibrated = source.prepare_release_bank(
+        [(readout, alternative), (readout, alternative)],
+        json.dumps(dict(cases=[case, calibration], calibration_min_cosine=0.125)),
+    )
+    turn, turned_artifact = calibrated.propose(source, max_distance=plan["max_distance"])
+    require(turn["calibration"]["status"] == "turned" and turned_artifact is not None, "missing calibrated turn")
+    turn_proof = dict(report=turn, artifact=dict(id=turned_artifact.artifact_id,
+                                                 payload=turned_artifact.to_json()))
+    prepared = readout.prepare_continuation(json.dumps(
+        dict(targets=[dict(token_id=7, foil_id=3), dict(token_id=4), dict(token_id=1)]),
+    ))
+    continuation_score = prepared.score(artifact, role_release_json=json.dumps(
+        dict(hold_steps=1, fade_steps=2, final_scale=0),
+    ))
+    nll_report, nll_candidate = artifact.propose_continuation_nll_step(
+        [prepared], json.dumps(dict(cases=[dict(role_release=dict(hold_steps=1, fade_steps=2, final_scale=0))],
+                                    max_distance=0.0625)),
+    )
+    require(nll_report["status"] == "accepted" and nll_candidate is not None, "continuation NLL step was refused")
+    require(nll_report["checks"][0]["before"] == continuation_score, "continuation baseline differs")
+    nll_update = dict(report=nll_report, artifact=dict(id=nll_candidate.artifact_id,
+                                                        payload=nll_candidate.to_json()))
     with path.open("x", encoding="utf-8") as fp:
         json.dump(dict(schema=SCHEMA, artifact=dict(payload=artifact.to_json(), id=artifact.artifact_id),
                        cut=spec["cut"], logits=artifact.role_logits(readout),
-                       reports=reports, checkpoint=at_cut), fp, allow_nan=False)
+                       reports=reports, checkpoint=at_cut, release_training=trained,
+                       release_bank=bank_proof, release_calibration=turn_proof,
+                       continuation_score=continuation_score, continuation_nll=nll_update), fp, allow_nan=False)
         fp.write("\n")
 
 
@@ -98,9 +145,9 @@ def main():
         native = Path(sys.modules["spiraltorch.spiraltorch"].__file__).resolve()
         require(native == a.client.resolve() / "spiraltorch/spiraltorch.abi3.so", "unexpected extension")
     with tempfile.TemporaryDirectory() as directory:
-        spec, readout, ids = setup(st, Path(directory))
+        spec, seed, readout, ids = setup(st, Path(directory))
         if a.mode == "issue":
-            issue(st, spec, readout, ids, a.source)
+            issue(st, spec, seed, readout, ids, a.source)
         else:
             receive(st, readout, ids, a.source, a.reply)
         require(not {"torch", "numpy", "transformers"} & sys.modules.keys(), "unexpected framework import")

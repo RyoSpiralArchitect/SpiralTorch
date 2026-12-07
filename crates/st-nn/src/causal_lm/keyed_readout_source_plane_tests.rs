@@ -1,0 +1,221 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+fn sample(
+    v: &NativeCausalLmBoundRoleReadout,
+    t: usize,
+) -> NativeCausalLmPreparedBoundRoleContinuation {
+    v.prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+        targets: vec![
+            CausalLmBoundRoleContinuationTarget {
+                token_id: t,
+                foil_id: None,
+            },
+            CausalLmBoundRoleContinuationTarget {
+                token_id: 2,
+                foil_id: None,
+            },
+        ],
+    })
+    .unwrap()
+}
+fn gain(
+    origin: &NativeCausalLmBoundRoleArtifact,
+    xy: [f32; 2],
+) -> CausalLmResult<NativeCausalLmBoundRoleArtifact> {
+    let old = origin.to_json()?;
+    let b = serde_json::to_string(&xy.map(f32::to_bits))?;
+    let s = old.replace("\"gain_bits\":[0,0]", &format!("\"gain_bits\":{b}"));
+    assert_ne!(old, s);
+    let id = format!("sha256:{:x}", Sha256::digest(s.as_bytes()));
+    NativeCausalLmBoundRoleArtifact::from_json(s.as_bytes(), &id)
+}
+#[test]
+fn content_precision_follows_the_deployed_source_plane_on_the_first_decision() {
+    let v = attach(load(), SITE)
+        .with_readout_accumulator(CausalLmReadoutAccumulator::F64)
+        .with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked)
+        .prepare_bound_role_readout(
+            SITE,
+            &[2, 1, 7, 0, 3, 4],
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: [2, 4],
+                axes: vec![0, 1, 2, 3],
+            },
+        )
+        .unwrap();
+    let origin = original(&v).with_source_plane().unwrap();
+    let margins = [-32., 32.].map(|strength| {
+        let artifact = gain(&origin, [0., strength]).unwrap();
+        let probe = artifact.normalized_content_precision(&v).unwrap();
+        let logits = artifact.role_logits(&v).unwrap();
+        let expected = probe.tokens.map(|id| f64::from(logits[id]));
+        assert_eq!(probe.forward.reference_cast_logits, expected);
+        let [a, b] = expected;
+        a - b
+    });
+    assert!(
+        margins[0] * margins[1] < 0.,
+        "the plane must reverse the actual preference: {margins:?}"
+    );
+}
+
+#[test]
+fn component_gradients_match_independent_losses_and_reconstruct_full_ce() {
+    use CausalLmSourcePlaneObjective::*;
+    let v = view(&[2, 1, 7, 0, 3, 4]);
+    let case = sample(&v, 6);
+    let a = original(&v).with_source_plane().unwrap();
+    let forms = [7, 6, 3, 1];
+    let base = gain(&a, [0.15, -0.22]).unwrap();
+    let h = 1. / 64.;
+    let mut grads = Vec::new();
+    for o in [Membership, Conditional, Full] {
+        let rep = case
+            .propose_source_plane_step(&base, &forms, o, None, 0.)
+            .unwrap()
+            .report;
+        let s = &rep.before;
+        assert!((s.membership_nll + s.conditional_nll - s.full_nll).abs() < 1e-12);
+        assert_eq!(s.form_ids, [1, 3, 6, 7]);
+        assert_eq!(s.source_ids, [7, 3]);
+        let row = case.decision_logits(&base, 1, None).unwrap();
+        let max = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+        let exp = |z: f32| (f64::from(z) - max).exp();
+        let mass = forms.iter().map(|&i| exp(row[i])).sum::<f64>();
+        assert!(
+            ((row.iter().copied().map(exp).sum::<f64>() / mass).ln() - s.membership_nll).abs()
+                < 1e-12
+        );
+        assert!(((mass / exp(row[6])).ln() - s.conditional_nll).abs() < 1e-12);
+        for j in 0..2 {
+            let loss = |delta| {
+                let mut xy = [0.15, -0.22];
+                xy[j] += delta;
+                case.score_source_plane(&gain(&a, xy).unwrap(), &forms, o, None)
+                    .unwrap()
+                    .objective_nll
+            };
+            let num = (loss(-h) - loss(h)) / (2. * f64::from(h));
+            assert!(
+                (num - rep.logp_gradient[j]).abs() < 2e-4,
+                "{o:?}/{j}: {num} vs {:?}",
+                rep.logp_gradient
+            );
+        }
+        grads.push(rep.logp_gradient);
+    }
+    for i in 0..2 {
+        assert!((grads[0][i] + grads[1][i] - grads[2][i]).abs() < 2e-6);
+    }
+    assert!(gain(&a, [f32::NAN, 1.]).is_err());
+    assert!(gain(&a, [0., 65.]).is_err());
+}
+#[test]
+fn trained_source_plane_composes_with_later_landmarks_and_only_changes_first_decision() {
+    use CausalLmSourcePlaneObjective::Full;
+    use CausalLmSourcePlanePolicy::*;
+    let v = view(&[2, 1, 7, 0, 3, 4]);
+    let a = sample(&v, 7);
+    let b = sample(&v, 3);
+    let prior = original(&v);
+    let p = prior
+        .with_decision_landmarks(
+            &[&a, &b],
+            CausalLmDecisionLandmarkPlan {
+                decision: 2,
+                sharpness: 4.,
+                basis: CausalLmDecisionBasis::Uniform,
+                scope: CausalLmDecisionScope::Selected,
+            },
+        )
+        .unwrap();
+    let c = a
+        .propose_decision_landmark_step(&p, 2, None, 1. / 64.)
+        .unwrap()
+        .artifact
+        .unwrap()
+        .with_centered_decision_residual()
+        .unwrap();
+    let zero = c.with_source_plane().unwrap();
+    let forms = [1, 3, 5, 7];
+    assert_eq!(
+        zero.without_source_plane().unwrap().to_json().unwrap(),
+        c.to_json().unwrap()
+    );
+    assert!(zero.with_source_plane().is_err());
+    assert_eq!(zero.role_logits(&v).unwrap(), c.role_logits(&v).unwrap());
+    let update = a
+        .propose_source_plane_step(&zero, &forms, Full, None, 1. / 16.)
+        .unwrap();
+    let r = update.report;
+    let trained = update.artifact.unwrap();
+    assert_eq!(r.status, CausalLmPairedRoleCommonStatus::Accepted);
+    assert!(r.trial_distance > 0. && r.trial_distance <= 1. / 16.);
+    assert!(r.trial.unwrap().full_nll < r.before.full_nll);
+    assert_ne!(trained.role_logits(&v).unwrap(), c.role_logits(&v).unwrap());
+    assert_eq!(
+        trained.role_logits(&v).unwrap(),
+        a.decision_logits(&trained, 1, None).unwrap()
+    );
+    assert_eq!(
+        a.decision_logits(&trained, 2, None).unwrap(),
+        a.decision_logits(&c, 2, None).unwrap()
+    );
+    assert_eq!(
+        trained.without_source_plane().unwrap().to_json().unwrap(),
+        c.to_json().unwrap()
+    );
+    assert!(zero.role_distance_to(&trained).is_err());
+    let off = trained.with_source_plane_policy(Muted).unwrap();
+    assert_eq!(off.role_logits(&v).unwrap(), c.role_logits(&v).unwrap());
+    assert_eq!(
+        off.with_source_plane_policy(Joint).unwrap().artifact_id(),
+        trained.artifact_id()
+    );
+    assert!(a
+        .propose_source_plane_step(&off, &forms, Full, None, 1.)
+        .unwrap()
+        .artifact
+        .is_none());
+    for (mode, off_axis) in [(Common, 1), (Routed, 0)] {
+        let role = zero.with_source_plane_policy(mode).unwrap();
+        let q = a
+            .propose_source_plane_step(&role, &forms, Full, None, 0.)
+            .unwrap()
+            .report;
+        assert_eq!(q.logp_gradient[off_axis], 0.);
+    }
+    let invalid = Some(CausalLmBoundRoleRelease {
+        hold_steps: 0,
+        fade_steps: 0,
+        final_scale: 0.,
+    });
+    assert!(a.decision_logits(&trained, 1, invalid).is_err());
+    let z = Some(CausalLmBoundRoleRelease {
+        hold_steps: 0,
+        fade_steps: 1,
+        final_scale: 0.,
+    });
+    assert_eq!(
+        a.decision_logits(&trained, 1, z).unwrap(),
+        a.decision_logits(&c, 1, z).unwrap()
+    );
+    for ids in [
+        &[3, 7, 7][..],
+        &[7][..],
+        &[1, 3, 5][..],
+        &[3, 7, usize::MAX][..],
+    ] {
+        assert!(a.score_source_plane(&zero, ids, Full, None).is_err());
+    }
+    assert!(a
+        .propose_source_plane_step(&zero, &forms, Full, None, f64::NAN)
+        .is_err());
+}

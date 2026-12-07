@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import runpy
+from struct import pack
 import tempfile
 import unittest
 
@@ -30,6 +31,30 @@ class BoundRoleTest(unittest.TestCase):
         return self.model.prepare_bound_role_readout(
             SITE, ids, **route, **{**config, **kwargs}
         )
+
+    def test_first_source_plane_forms_are_training_only_and_bounded(self):
+        view = self.readout([2, 1, 7, 0, 4])
+        prior = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+            [view], SHARED, [0.] * 9, 0., site="normalized",
+        )
+        role = prior.with_source_plane()
+        sample = view.prepare_continuation('{"targets":[{"token_id":5}]}')
+        score = sample.score_source_plane(role, [7, 4, 5, 1])
+        self.assertEqual(score["form_ids"], [1, 4, 5, 7])
+        self.assertEqual(score["source_ids"], [7, 4])
+        self.assertAlmostEqual(score["membership_nll"] + score["conditional_nll"], score["full_nll"])
+        self.assertEqual(role.role_logits(view), prior.role_logits(view))
+        self.assertEqual(role.without_source_plane().to_json(), prior.to_json())
+        class Unreadable:
+            def __len__(self): return 17
+            def __getitem__(self, i): raise AssertionError("read before admission")
+        for forms in (Unreadable(), [4, 7], [7, 7, 5], [True, 4, 5, 7]):
+            with self.subTest(forms=type(forms).__name__), self.assertRaises((TypeError, ValueError, RuntimeError)):
+                sample.score_source_plane(role, forms)
+        with self.assertRaises((TypeError, ValueError, RuntimeError)):
+            sample.propose_source_plane_step(role, [7, 4, 5], max_distance=True)
+        with self.assertRaises((TypeError, ValueError, RuntimeError)):
+            role.with_source_plane_policy("unknown")
 
     def test_history_aware_sampler_refuses_a_different_sequence_and_replays_chunks(self):
         prefix = [0, 9, 7, 1, 4]
@@ -176,6 +201,221 @@ class BoundRoleTest(unittest.TestCase):
         self.assertEqual(recovered.finish_reason, "length")
         self.assertEqual(recovered.generated_ids, reference.generated_ids)
 
+    def test_role_release_scores_scaled_roles_at_the_same_prefix(self):
+        ids = [2, 9, 7, 1, 4]
+        readout = self.readout(ids)
+        config = dict(max_new_tokens=4, role_release=dict(
+            hold_steps=1, fade_steps=2, final_scale=0.,
+        ))
+        role = [0.125, -0.25, 0.375] * 3
+        for site in PLACEMENTS:
+            with self.subTest(site=site):
+                artifact = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+                    [readout], SHARED, role, 16., site=site,
+                )
+                live = artifact.generator(readout, ids, json.dumps(config))
+                view = readout
+                replay = None
+                for i, scale in enumerate((1., 0.5, 0., 0.)):
+                    row = live.step()
+                    self.assertEqual(row["role_scale"], scale)
+                    z = view.role_logits(SHARED, [v * scale for v in role], 16., site=site)
+                    token = max(range(len(z)), key=z.__getitem__)
+                    self.assertEqual((row["token_id"], row["logit"]), (token, z[token]))
+                    if replay is not None:
+                        self.assertEqual(replay.step(), row)
+                    if i == 1:
+                        raw, pin = live.checkpoint_with_id()
+                        self.assertEqual(json.loads(raw)["schema"], "spiraltorch.bound_role_generation.v2")
+                        replay = artifact.restore_generator(
+                            readout, raw, expected_id=pin, prompt_ids=ids,
+                        )
+                        self.assertEqual(replay.checkpoint_with_id(), (raw, pin))
+                    if i < 3:
+                        view = view.with_suffix([token])
+
+        class Unreadable:
+            def __len__(self):
+                return len(ids)
+
+            def __getitem__(self, _):
+                raise AssertionError("IDs read before release admission")
+
+        config["role_release"]["fade_steps"] = 0
+        with self.assertRaisesRegex(ValueError, "nonempty fade"):
+            artifact.generator(readout, Unreadable(), json.dumps(config))
+
+    def test_release_step_returns_a_new_usable_artifact_and_keeps_the_origin(self):
+        ids = [2, 0, 9, 1, 4]
+        first = self.readout(ids)
+        second = self.readout([5, *ids[1:]])
+        role = [0.125, -0.25, 0.375] * 3
+        kind = st.NativeCausalLmBoundRoleArtifact
+        artifact = kind.from_readouts([first, second], SHARED, role, 16., site="normalized")
+        saved = artifact.to_json()
+        release = dict(hold_steps=1, fade_steps=2, final_scale=0.)
+        plan = dict(target_pairs=[[7, 3], [7, 3], [4, 4], [7, 3]],
+                    role_release=release, max_distance=0.125)
+        result, candidate = artifact.propose_release_step(first, second, json.dumps(plan))
+        self.assertEqual(result["schema"], "spiraltorch.bound_role_release_training.v1")
+        self.assertEqual(result["origin_artifact_id"], artifact.artifact_id)
+        self.assertEqual(result["step"]["status"], "accepted")
+        self.assertEqual(result["step"]["active_lanes"], 4)
+        self.assertEqual(result["candidate_artifact_id"], candidate.artifact_id)
+        self.assertEqual(candidate.role_parameters, result["step"]["next_role"])
+        self.assertEqual(artifact.to_json(), saved)
+        self.assertEqual([o["decision"] for o in result["observations"]], [1, 2, 4])
+        self.assertEqual([o["role_scale"] for o in result["observations"]], [1., 0.5, 0.])
+        self.assertEqual(result["observations"][-1]["evaluated_tokens"], [8, 8])
+        self.assertEqual(result["step"]["checks"][-1]["margin_gains"], [0., 0.])
+        restored = kind.from_json(candidate.to_json(), expected_id=candidate.artifact_id)
+        cursor = restored.generator(first, ids, json.dumps(dict(max_new_tokens=4, role_release=release)))
+        self.assertEqual([cursor.step()["role_scale"] for _ in range(4)], [1., 0.5, 0., 0.])
+        muted, blocked = artifact.propose_release_step(first, second, json.dumps(
+            plan | dict(role_release=dict(hold_steps=0, fade_steps=1, final_scale=0.)),
+        ))
+        self.assertIsNone(blocked)
+        self.assertIsNone(muted["candidate_artifact_id"])
+        self.assertEqual(muted["step"]["status"], "no_active_gradient")
+        with self.assertRaisesRegex(ValueError, "outside the vocabulary"):
+            artifact.propose_release_step(first, second, json.dumps(
+                plan | dict(target_pairs=[[7, 3], [4, 4], [1 << 30, 1]]),
+            ))
+
+    def test_release_bank_guard_can_veto_without_steering(self):
+        ids = [2, 0, 9, 1, 4]
+        first = self.readout(ids)
+        second = self.readout([5, *ids[1:]])
+        role = [0.125, -0.25, 0.375] * 3
+        artifact = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+            [first, second], SHARED, role, 16., site="normalized",
+        )
+        release = dict(hold_steps=1, fade_steps=2, final_scale=0.)
+        case = dict(target_pairs=[[7, 3], [7, 3], [4, 4], [7, 3]], role_release=release)
+        guard = dict(target_pairs=[[3, 7], [3, 7]], guard_only=True,
+                     role_release=dict(hold_steps=1, fade_steps=1, final_scale=0.5))
+        guarded = json.dumps(dict(cases=[case, guard]))
+        view_pairs = [(first, second), (first, second)]
+        saved = artifact.to_json()
+        bank = artifact.prepare_release_bank(view_pairs, guarded)
+        self.assertIsInstance(bank, st.NativeCausalLmPreparedBoundRoleReleaseBank)
+        self.assertEqual(bank.case_count, 2)
+        for distance in (0.125, 0.0625):
+            report, candidate = bank.propose(artifact, max_distance=distance)
+            self.assertIsNone(candidate)
+            self.assertEqual(report["schema"], "spiraltorch.bound_role_release_bank.v1")
+            self.assertEqual(report["step"]["status"], "would_regress")
+            self.assertEqual(report["step"]["active_lanes"], 4)
+            self.assertEqual(report["observations"][-1]["case_index"], 1)
+            self.assertLess(max(report["step"]["checks"][-1]["margin_gains"]), 0.)
+        allowed = json.dumps(dict(cases=[case, guard | dict(target_pairs=[[7, 3], [7, 3]])]))
+        bank = artifact.prepare_release_bank(view_pairs, allowed.encode())
+        report, candidate = bank.propose(artifact, max_distance=0.125)
+        self.assertEqual(report["step"]["status"], "accepted")
+        self.assertEqual(report["candidate_artifact_id"], candidate.artifact_id)
+        self.assertNotEqual(candidate.to_json(), saved)
+        self.assertEqual(artifact.to_json(), saved)
+        self.assertIn("NativeCausalLmPreparedBoundRoleReleaseBank", st.__all__)
+
+        class Unreadable:
+            def __len__(self):
+                return 9
+
+            def __getitem__(self, _):
+                raise AssertionError("foreign handles read before bank admission")
+
+        with self.assertRaisesRegex(ValueError, "readout pairs"):
+            artifact.prepare_release_bank(Unreadable(), guarded)
+        with self.assertRaises((ValueError, TypeError)):
+            bank.propose(artifact, max_distance=True)
+
+        calibration = dict(guard, guard_only=False, calibrate=True, target_pairs=[[7, 3], [7, 3]])
+        with self.assertRaisesRegex(ValueError, "needs a cosine floor"):
+            artifact.prepare_release_bank(view_pairs, json.dumps(dict(cases=[case, calibration])))
+        calibrated = artifact.prepare_release_bank(
+            view_pairs, json.dumps(dict(cases=[case, calibration], calibration_min_cosine=0.125)),
+        )
+        direct, unchanged = calibrated.propose(artifact, max_distance=0.125)
+        self.assertEqual(direct["schema"], "spiraltorch.bound_role_release_bank.v2")
+        self.assertEqual(direct["calibration"]["status"], "direct")
+        self.assertEqual(unchanged.to_json(), candidate.to_json())
+        protected = artifact.prepare_release_bank(
+            [*view_pairs, (first, second)],
+            json.dumps(dict(cases=[case, calibration, guard], calibration_min_cosine=0.125)),
+        )
+        veto, refused = protected.propose(artifact, max_distance=0.125)
+        self.assertEqual(veto["calibration"], direct["calibration"])
+        self.assertEqual(veto["step"]["checks"][:5], direct["step"]["checks"])
+        self.assertEqual(veto["step"]["status"], "would_regress")
+        self.assertIsNone(refused)
+
+    def test_prepared_continuation_scores_raw_logits_at_fixed_targets(self):
+        readout = self.readout([2, 0, 9, 1, 4])
+        role = [0.125, -0.25, 0.375] * 3
+        artifact = st.NativeCausalLmBoundRoleArtifact.from_readouts(
+            [readout], SHARED, role, 16., site="residual",
+        )
+        targets = [{"token_id": 7, "foil_id": 3}, {"token_id": 4}, {"token_id": 1}]
+        prepared = readout.prepare_continuation(json.dumps({"targets": targets}))
+        self.assertIsInstance(prepared, st.NativeCausalLmPreparedBoundRoleContinuation)
+        self.assertEqual(prepared.target_count, 3)
+        self.assertIn("NativeCausalLmPreparedBoundRoleContinuation", st.__all__)
+        raw = prepared.score(artifact)
+        release = dict(hold_steps=1, fade_steps=2, final_scale=0.)
+        report = prepared.score(artifact, role_release_json=json.dumps(release).encode())
+        self.assertEqual(raw["steps"][0], report["steps"][0])
+        self.assertEqual(report["preparation_id"], prepared.preparation_id)
+        self.assertEqual(report["foil_count"], 1)
+        view = readout
+        for i, (step, scale) in enumerate(zip(report["steps"], [1., 0.5, 0.])):
+            target = targets[i]["token_id"]
+            z = view.role_logits(SHARED, [v * scale for v in role], 16., site="residual")
+            nll = math.log(math.fsum(math.exp(v - z[target]) for v in z))
+            self.assertAlmostEqual(step["nll"], nll, places=13)
+            self.assertEqual(step["role_scale"], scale)
+            self.assertEqual(step["target_logit"], z[target])
+            self.assertEqual(step["target_rank"], sorted(range(len(z)), key=lambda j: (-z[j], j)).index(target) + 1)
+            if i < 2:
+                view = view.with_suffix([target])
+        self.assertNotIn("foil", report["steps"][1])
+        with self.assertRaisesRegex(ValueError, "invalid target or foil"):
+            readout.prepare_continuation('{"targets":[{"token_id":1,"foil_id":1}]}')
+        with self.assertRaises(ValueError):
+            prepared.score(artifact, role_release_json=json.dumps(dict(release, fade_steps=3)))
+
+    def test_continuation_nll_proposal_matches_read_only_scores(self):
+        readout = self.readout([2, 0, 9, 1, 4])
+        def artifact(site):
+            return st.NativeCausalLmBoundRoleArtifact.from_readouts(
+                [readout], SHARED, [0.125, -0.25, 0.375] * 3, 16., site=site,
+            )
+        prepared = readout.prepare_continuation('{"targets":[{"token_id":7,"foil_id":3},{"token_id":4},{"token_id":1}]}')
+        schedule = dict(hold_steps=1, fade_steps=2, final_scale=0.)
+        plan = dict(cases=[dict(role_release=schedule)], max_distance=0.0625)
+        residual = artifact("residual")
+        refused, rejected = residual.propose_continuation_nll_step([prepared], json.dumps(plan))
+        self.assertIsNone(rejected)
+        self.assertEqual(refused["status"], "would_regress")
+        check = refused["checks"][0]
+        self.assertLess(check["trial"]["steps"][0]["nll"], check["before"]["steps"][0]["nll"])
+        self.assertLess(check["nll_gain"], 0.)
+        origin = artifact("normalized")
+        frozen = origin.to_json()
+        report, candidate = origin.propose_continuation_nll_step([prepared], json.dumps(plan))
+        self.assertEqual(origin.to_json(), frozen)
+        self.assertEqual(report["schema"], "spiraltorch.bound_role_continuation_nll_step.v1")
+        self.assertEqual(report["status"], "accepted")
+        self.assertEqual(report["active_training_cases"], 1)
+        self.assertEqual(report["candidate_artifact_id"], candidate.artifact_id)
+        comparison = report["checks"][0]
+        self.assertEqual(comparison["before"], prepared.score(origin, role_release_json=json.dumps(schedule)))
+        self.assertEqual(comparison["trial"], prepared.score(candidate, role_release_json=json.dumps(schedule)))
+        self.assertGreater(comparison["nll_gain"], 0)
+        self.assertEqual(comparison["before"]["steps"][2], comparison["trial"]["steps"][2])
+        plan["cases"][0]["guard_only"] = True
+        with self.assertRaisesRegex(ValueError, "training case"):
+            origin.propose_continuation_nll_step([prepared], json.dumps(plan))
+
     def test_restored_artifact_carries_greedy_generation_through_cache_queries(self):
         ids = [2, 9, 7, 1, 4]
         readout = self.readout(ids)
@@ -271,6 +511,69 @@ class BoundRoleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid bound role artifact values"):
             cls.from_json(json.dumps(bad), expected_id=identity)
 
+    def test_content_contrast_is_bound_to_observed_input_and_round_trips(self):
+        prefix = [0, 9, 7, 1, 4]
+        route = dict(position=5, positive_id=2, negative_id=5)
+
+        def view(left, right, marker, *, positions=(2, 4)):
+            ids = [*prefix[:2], left, prefix[3], right]
+            root = self.model.prepare_bound_role_prefix(
+                SITE, ids, bind_positions=positions, axes=[0],
+            )
+            result = root.bind_suffix([marker], **route)
+            direct = self.readout([*ids, marker], route=route,
+                                  bind_positions=positions, axes=[0])
+            return result, direct
+
+        def artifact(readout):
+            return st.NativeCausalLmBoundRoleArtifact.from_readouts(
+                [readout], [0.] * 3, [0.] * 3, 0, site="normalized",
+            )
+
+        plus, direct = view(7, 4, 2)
+        minus, _ = view(7, 4, 5)
+        other, _ = view(7, 4, 0)
+        equal, _ = view(7, 7, 2)
+        reverse, _ = view(7, 4, 2, positions=(4, 2))
+        base = artifact(plus)
+        spec = '{"space":"full_width","radius":0.5}'
+        full = base.with_content_contrast(spec)
+        axes = base.with_content_contrast('{"space":"binding_axes","radius":0.5}')
+        reversed_full = artifact(reverse).with_content_contrast(spec)
+
+        def margin(frozen, row):
+            z = frozen.role_logits(row)
+            return z[7] - z[4]
+
+        forward = margin(full, plus) - margin(base, plus)
+        self.assertGreater(forward, 0.)
+        self.assertGreater(forward, margin(axes, plus) - margin(base, plus))
+        self.assertAlmostEqual(margin(full, minus) - margin(base, minus),
+                               -forward, places=5)
+        self.assertAlmostEqual(margin(reversed_full, reverse) - margin(base, plus),
+                               -forward, places=5)
+        plain = self.model.prepare_token_routed_readout(SITE, [*prefix, 0], **route)
+        self.assertAlmostEqual(margin(full, other) - margin(base, other),
+                               plain.cue_route["scale"] * forward, places=5)
+        self.assertEqual(full.role_logits(equal), base.role_logits(equal))
+        self.assertEqual(full.role_logits(plus), full.role_logits(direct))
+
+        self.assertNotEqual(full.artifact_id, base.artifact_id)
+        self.assertNotEqual(axes.artifact_id, full.artifact_id)
+        cls = st.NativeCausalLmBoundRoleArtifact
+        restored = cls.from_json(full.to_json(), expected_id=full.artifact_id)
+        self.assertEqual(full.role_logits(plus), restored.role_logits(plus))
+        downgraded = restored.with_content_contrast()
+        self.assertEqual((downgraded.artifact_id, downgraded.to_json()),
+                         (base.artifact_id, base.to_json()))
+        for radius in (0, -0.5, 9, True):
+            with self.subTest(radius=radius), self.assertRaises(ValueError):
+                base.with_content_contrast(json.dumps(dict(space="full_width", radius=radius)))
+        broken = json.loads(full.to_json())
+        del broken["content_contrast"]
+        with self.assertRaises(ValueError):
+            cls.from_json(json.dumps(broken), expected_id=full.artifact_id)
+
     def test_shared_prefix_binds_two_late_routes_and_reserves_child_state(self):
         self.assertIn("NativeCausalLmBoundRolePrefix", st.__all__)
         prefix = [0, 9, 7, 1, 4]
@@ -319,6 +622,41 @@ class BoundRoleTest(unittest.TestCase):
                 self.assertEqual(len(actual), len(want))
                 self.assertTrue(all(math.isclose(a, b, abs_tol=2e-5, rel_tol=1e-5)
                                     for a, b in zip(actual, want)))
+
+    def test_reversed_binding_matches_an_independently_prepared_readout(self):
+        prefix = [0, 9, 7, 1, 4]
+        suffix = [9, 2]
+        route = dict(position=6, positive_id=2, negative_id=5)
+
+        def prepare(positions):
+            return self.model.prepare_bound_role_prefix(
+                SITE, prefix, bind_positions=positions, axes=[0, 1, 2],
+                max_cache_values=256,
+            ).bind_suffix(suffix, **route)
+
+        def freeze(view):
+            return st.NativeCausalLmBoundRoleArtifact.from_readouts(
+                [view], SHARED, [0.25] * 9, 1., site="normalized",
+            ).with_content_contrast('{"space":"full_width","radius":0.5}')
+
+        def bits(values):
+            return pack(f"<{len(values)}f", *values)
+
+        original, independent = prepare([2, 4]), prepare([4, 2])
+        reverse = original.reversed_binding()
+        self.assertEqual(reverse.cache_values, original.cache_values)
+        self.assertEqual(bits(reverse.features), bits(independent.features))
+        self.assertEqual(bits(reverse.reversed_binding().features), bits(original.features))
+        forward_role, reverse_role = freeze(original), freeze(reverse)
+        self.assertEqual(reverse_role.to_json(), freeze(independent).to_json())
+        self.assertEqual(forward_role.to_json(), freeze(reverse.reversed_binding()).to_json())
+        self.assertNotEqual(forward_role.artifact_id, reverse_role.artifact_id)
+        with self.assertRaises(ValueError):
+            forward_role.role_logits(reverse)
+        self.assertEqual(bits(reverse_role.role_logits(reverse)),
+                         bits(reverse_role.role_logits(independent)))
+        self.assertEqual(reverse_role.normalized_content_precision_json(reverse),
+                         reverse_role.normalized_content_precision_json(independent))
 
     def test_mixing_matches_plain_readout_and_the_binding_survives_a_suffix(self):
         ids = [2, 9, 7, 1, 4]

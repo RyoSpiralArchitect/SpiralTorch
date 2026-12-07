@@ -159,6 +159,7 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmBoundRoleReadout {
+        observeCompanions(prompt: Uint32Array, positions: Uint32Array, keyDecision: number, applyDecision: number): NativeCausalLmBoundRoleReadout;
         private constructor();
         readonly width: number;
         readonly tokenCount: number;
@@ -166,17 +167,77 @@ declare module "spiraltorch-wasm" {
         readonly cacheValues: number;
         readonly roleValues: number;
         withSuffix(suffix: Uint32Array): NativeCausalLmBoundRoleReadout;
+        reversedBinding(): NativeCausalLmBoundRoleReadout;
+        prepareContinuation(planJson: string): NativeCausalLmPreparedBoundRoleContinuation;
+        free(): void;
+    }
+    export class NativeCausalLmPreparedBoundRoleMatch {
+        private constructor();
+        readonly preparationId: string;
+        scoreJson(artifact: NativeCausalLmBoundRoleArtifact, mix: number): string;
+        propose(artifact: NativeCausalLmBoundRoleArtifact, mix: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        free(): void;
+    }
+    export class NativeCausalLmPreparedBoundRoleContinuation {
+        scoreSourcePlaneJson(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', releaseJson?: string | null): string;
+        proposeSourcePlaneStep(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        scoreCenteredDecisionPairJson(other: NativeCausalLmPreparedBoundRoleContinuation, role: NativeCausalLmBoundRoleArtifact, decision: number, mix: number, releaseJson?: string | null): string;
+        proposeCenteredDecisionPair(other: NativeCausalLmPreparedBoundRoleContinuation, role: NativeCausalLmBoundRoleArtifact, decision: number, mix: number, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        decisionLogits(role: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): Float32Array;
+        scoreDecisionJson(role: NativeCausalLmBoundRoleArtifact, decision: number, releaseJson?: string | null): string;
+        proposeDecisionLandmarkStep(role: NativeCausalLmBoundRoleArtifact, decision: number, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        private constructor();
+        readonly targetCount: number;
+        readonly preparationId: string;
+        scoreJson(role: NativeCausalLmBoundRoleArtifact, releaseJson?: string | null, competitionJson?: string | null, objectiveJson?: string | null): string;
+        free(): void;
+    }
+    export class NativeCausalLmBoundRoleNllCases {
+        constructor();
+        add(sample: NativeCausalLmPreparedBoundRoleContinuation): void;
+        free(): void;
+    }
+    export class NativeCausalLmBoundRoleReleaseUpdate {
+        private constructor();
+        reportJson(): string;
+        takeArtifact(): NativeCausalLmBoundRoleArtifact | undefined;
         free(): void;
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
+        withSourcePlane(): NativeCausalLmBoundRoleArtifact;
+        withSourcePlanePolicy(policy: 'joint' | 'common' | 'routed' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;
+        withoutSourcePlane(): NativeCausalLmBoundRoleArtifact;
+        withCenteredDecisionResidual(): NativeCausalLmBoundRoleArtifact;
+        withCenteredDecisionPolicy(policy: 'active' | 'muted' | 'reversed'): NativeCausalLmBoundRoleArtifact;
+        withoutCenteredDecisionResidual(): NativeCausalLmBoundRoleArtifact;
+        withDecisionLandmarks(cases: NativeCausalLmBoundRoleNllCases, planJson: string): NativeCausalLmBoundRoleArtifact;
+        withDecisionLandmarkPolicy(basis: 'angular' | 'uniform', scope: 'selected' | 'all' | 'muted'): NativeCausalLmBoundRoleArtifact;
+        withoutDecisionLandmarks(): NativeCausalLmBoundRoleArtifact;
+        prepareMatchedContrast(low: NativeCausalLmBoundRoleReadout, high: NativeCausalLmBoundRoleReadout, lowIds: Uint32Array, highIds: Uint32Array, lowTarget: number, highTarget: number): NativeCausalLmPreparedBoundRoleMatch;
+        roleDistanceTo(endpoint: NativeCausalLmBoundRoleArtifact): number;
+        roleToward(endpoint: NativeCausalLmBoundRoleArtifact, maxDistance: number): NativeCausalLmBoundRoleArtifact;
+        withPrefixRotation(low: NativeCausalLmBoundRoleReadout, high: NativeCausalLmBoundRoleReadout, mode: 'contextual' | 'static'): NativeCausalLmBoundRoleArtifact;
+        withPrefixRotationMode(mode: 'contextual' | 'static'): NativeCausalLmBoundRoleArtifact;
+        withoutPrefixRotation(): NativeCausalLmBoundRoleArtifact;
+        withPrefixCueCarrier(mode: 'muted' | 'route_odd' | 'route_even'): NativeCausalLmBoundRoleArtifact;
+        withoutPrefixCueCarrier(): NativeCausalLmBoundRoleArtifact;
+        prefixRotationObservationJson(view: NativeCausalLmBoundRoleReadout): string;
+        withCompanionLink(readout: NativeCausalLmBoundRoleReadout): NativeCausalLmBoundRoleArtifact;
+        withoutCompanionLink(): NativeCausalLmBoundRoleArtifact;
         private constructor();
+        withContentContrast(contrastJson?: string | null): NativeCausalLmBoundRoleArtifact;
+        withContentOutputScope(scope: "vocabulary" | "observed_tokens"): NativeCausalLmBoundRoleArtifact;
+        withObservedContentPrefix(decisions: number): NativeCausalLmBoundRoleArtifact;
+        roleLogitsAfter(readout: NativeCausalLmBoundRoleReadout, completedDecisions: number): Float32Array;
+        normalizedContentPrecisionJson(readout: NativeCausalLmBoundRoleReadout): string;
         static fromReadout(readout: NativeCausalLmBoundRoleReadout, shared: Float32Array, role: Float32Array, gain: number, site: CausalLmRoleSite): NativeCausalLmBoundRoleArtifact;
         static fromJson(payload: string, expectedId: string): NativeCausalLmBoundRoleArtifact;
         readonly artifactId: string;
         readonly roleParameters: Float32Array;
         toJson(): string;
         roleLogits(readout: NativeCausalLmBoundRoleReadout): Float32Array;
+        proposeContinuationNllStep(cases: NativeCausalLmBoundRoleNllCases, planJson: string, competitionJson?: string | null, objectiveJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         greedyGenerator(readout: NativeCausalLmBoundRoleReadout, maxNewTokens: number, eosIds?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
         generator(readout: NativeCausalLmBoundRoleReadout, prompt: Uint32Array, configJson: string): NativeCausalLmBoundRoleGenerator;
         /** Keep the payload and its independent pin verbatim. Configured decoding needs the original IDs. */
