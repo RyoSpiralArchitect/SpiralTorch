@@ -476,12 +476,14 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmInstructionCandidateScan {
+        refresh(fit: NativeCausalLmInstructionPairFit): number;
         private constructor();
         consider(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array): number;
         rankingJson(): string;
         free(): void;
     }
     export class NativeCausalLmInstructionPairFit {
+        optimalCandidateScan(objective: "ordinary" | "response"): NativeCausalLmInstructionCandidateScan;
         candidateScan(objective: "ordinary" | "response"): NativeCausalLmInstructionCandidateScan;
         proposeCrossFitStep(objective: "ordinary" | "response"): NativeCausalLmSpanResponseRouteUpdate;
         checkpoint(): CausalLmInstructionFitCheckpoint;
@@ -512,7 +514,36 @@ declare module "spiraltorch-wasm" {
         takeRoute(): NativeCausalLmSpanResponseRoute | undefined;
         free(): void;
     }
+    export class NativeCausalLmProjectedContinuationFit {
+        private constructor();
+        addAnswer(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): number;
+        proposeJson(mode: string): string;
+        free(): void;
+    }
+
+    export class NativeCausalLmProjectedStopFit {
+        private constructor();
+        addAnswer(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): number;
+        proposeJson(): string;
+        free(): void;
+    }
+    export class NativeCausalLmProjectedOnsetFit {
+        private constructor();
+        addFirst(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, target: number): boolean;
+        proposeJson(): string;
+        free(): void;
+    }
     export class NativeCausalLmSpanResponseRoute {
+        projectedContinuationFit(stop: string, pin: string, ticks: Uint32Array): NativeCausalLmProjectedContinuationFit;
+        projectedContinuationGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number, recipe: string, pin: string): NativeCausalLmSpanQueryGenerator;
+        projectedContinuationTeacherJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array, recipe: string, pin: string): string;
+
+        projectedStopFit(onset: string, pin: string, ticks: Uint32Array): NativeCausalLmProjectedStopFit;
+        projectedStopGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number, recipe: string, pin: string): NativeCausalLmSpanQueryGenerator;
+        projectedStopTeacherJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array, recipe: string, pin: string): string;
+        projectedOnsetFit(ticks: Uint32Array): NativeCausalLmProjectedOnsetFit;
+        projectedOnsetGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number, recipe: string, pin: string): NativeCausalLmSpanQueryGenerator;
+        projectedOnsetTeacherJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array, recipe: string, pin: string): string;
         sharedTeacherAnswerJson(other: NativeCausalLmSpanResponseRoute, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
         teacherAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
         private constructor();

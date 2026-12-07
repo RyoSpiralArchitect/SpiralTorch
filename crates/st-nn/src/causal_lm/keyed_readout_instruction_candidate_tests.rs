@@ -1,6 +1,87 @@
 use super::*;
 
 #[test]
+fn refreshing_an_extended_training_history_never_reads_the_pool_twice() {
+    let (pre, h, root, m) = parts_configured(false, true);
+    let g = root
+        .restore_value_axis(&m, h.artifact_id(), POLICY, 71, &[(8, i16::MAX)])
+        .unwrap();
+    let e = expert(&pre, &h, &g);
+    let reader = Reader::bind(&h, &g, &e, POLICY, &PRE, 1).unwrap();
+    let make = |cap| {
+        reader
+            .tied_instruction_pair_fit(&m, [8, 9], cap, SCHEMA)
+            .unwrap()
+    };
+    let mut un = TIE;
+    un[9] = 7;
+    let mut variable = TIE;
+    variable[7] = 8;
+    let mut later = TIE;
+    later[10] = 8;
+    for all in [false, true] {
+        let factory =
+            |fit: &crate::causal_lm::span_response_route::NativeCausalLmInstructionPairFit| {
+                if all {
+                    fit.optimal_candidate_scan(Obj::Response).unwrap()
+                } else {
+                    fit.candidate_scan(Obj::Response).unwrap()
+                }
+            };
+        let mut fit = make(2048);
+        let mut scan = factory(&fit);
+        for (i, w) in [un, TIE, variable].iter().enumerate() {
+            assert_eq!(scan.consider(&pre, &w[1..]).unwrap(), i);
+        }
+        fit.add_pair(&pre, &TIE[1..], &[3, 6], &[9, 6]).unwrap();
+        let (raw, pin) = fit.checkpoint_with_id().unwrap();
+        let mut copy = make(2048);
+        copy.restore_checkpoint(raw.as_bytes(), &pin).unwrap();
+        work_counts::take_cache_rows();
+        work_counts::take_suffixes();
+        work_counts::take();
+        assert_eq!(scan.refresh(&copy).unwrap(), 1);
+        assert_eq!(scan.refresh(&fit).unwrap(), 0);
+        assert_eq!(work_counts::take_cache_rows(), [0; 2]);
+        assert_eq!(work_counts::take_suffixes(), (0, 0));
+        assert_eq!(work_counts::take(), [0; 3]);
+        let kept = scan.ranking();
+        assert_eq!(kept.training_pairs, 1);
+        assert_eq!(kept.training_checkpoint_id, pin);
+        assert!(scan.consider(&pre, &TIE[1..]).is_err());
+        let mut fresh = factory(&copy);
+        for w in [un, variable] {
+            fresh.consider(&pre, &w[1..]).unwrap();
+        }
+        for (x, y) in kept.candidates.iter().zip(fresh.ranking().candidates) {
+            assert_eq!(
+                (x.pair_id.as_str(), x.decision_counts, x.candidate_index),
+                (
+                    y.pair_id.as_str(),
+                    y.decision_counts,
+                    [0, 2][y.candidate_index]
+                )
+            );
+        }
+        let old_json = serde_json::to_string(&kept).unwrap();
+        let mut rewrote = make(2048);
+        rewrote.add_pair(&pre, &TIE[1..], &[3], &[9]).unwrap();
+        for wrong in [rewrote, make(2048), make(256)] {
+            assert!(scan.refresh(&wrong).is_err());
+            assert_eq!(serde_json::to_string(&scan.ranking()).unwrap(), old_json);
+        }
+        assert_eq!(scan.consider(&pre, &later[1..]).unwrap(), 3);
+        // A newly labeled record need not have been scanned.
+        let mut off = TIE;
+        off[9] = 10;
+        fit.add_pair(&pre, &off[1..], &[3, 6], &[9, 6]).unwrap();
+        assert_eq!(scan.refresh(&fit).unwrap(), 0);
+        assert_eq!(scan.ranking().training_pairs, 2);
+        assert!(scan.consider(&pre, &off[1..]).is_err());
+    }
+}
+
+#[test]
 fn ranking_is_target_free_atomic_and_matches_the_two_frozen_teachers() {
     let (pre, h, root, m) = parts_configured(false, true);
     let g = root

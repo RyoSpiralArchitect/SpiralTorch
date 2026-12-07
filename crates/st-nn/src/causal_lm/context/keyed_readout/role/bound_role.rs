@@ -113,6 +113,10 @@ pub struct NativeCausalLmBoundRoleReadout {
     header: DeclaredKeyHeader,
     pub(super) span_boundary: Option<usize>,
     pub(super) span_field_start: usize,
+    pub(super) projected_onset_ticks: u16,
+    pub(super) projected_stop_ticks: u16,
+    pub(super) projected_continuation:
+        Option<crate::causal_lm::span_response_route::ContinuationKnob>,
     pub(super) companion: Option<CompanionTrace>,
 }
 
@@ -172,6 +176,9 @@ impl NativeCausalLmBoundRoleReadout {
             header,
             span_boundary: None,
             span_field_start: 0,
+            projected_onset_ticks: 0,
+            projected_stop_ticks: 0,
+            projected_continuation: None,
             companion: None,
         }
     }
@@ -301,6 +308,9 @@ impl NativeCausalLmBoundRoleReadout {
             header: self.header,
             span_boundary: self.span_boundary,
             span_field_start: self.span_field_start,
+            projected_onset_ticks: self.projected_onset_ticks,
+            projected_stop_ticks: self.projected_stop_ticks,
+            projected_continuation: self.projected_continuation,
             companion: self.companion.map(CompanionTrace::reversed),
         })
     }
@@ -317,6 +327,8 @@ impl NativeCausalLmBoundRoleReadout {
         next.companion = self.companion.map(|s| s.advanced(self.token_count(), ids));
         next.span_boundary = self.span_boundary;
         next.span_field_start = self.span_field_start;
+        next.projected_stop_ticks = self.projected_stop_ticks;
+        next.projected_continuation = self.projected_continuation;
         Ok(next)
     }
 

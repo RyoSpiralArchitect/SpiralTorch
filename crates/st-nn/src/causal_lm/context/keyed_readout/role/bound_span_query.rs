@@ -37,6 +37,12 @@ pub use risk::{
 };
 #[path = "span_command_learning.rs"]
 mod learning;
+#[path = "span_projected_continuation_cursor.rs"]
+mod projected_continuation;
+#[path = "span_projected_onset_cursor.rs"]
+mod projected_onset;
+#[path = "span_projected_stop_cursor.rs"]
+mod projected_stop;
 pub use learning::{
     CausalLmSpanCommandFitAnswer, CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate,
     NativeCausalLmSpanCommandFit,

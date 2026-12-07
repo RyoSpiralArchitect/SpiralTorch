@@ -18,6 +18,9 @@ To change an external role vector while protecting two frozen prefixes, see
 [paired role updates](paired-role-updates.md). The example uses a small public
 fixture, not a downloaded checkpoint.
 
+To fit a gate between a copied source span and a learned response, see
+[learning which source should answer](native-instruction-choice.md).
+
 ## Local Checkpoint to Logits
 
 ```python

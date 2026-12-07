@@ -43,6 +43,23 @@ pub use margin::CausalLmInstructionMargin;
 #[path = "span_field_tie.rs"]
 mod field_tie;
 pub(crate) use field_tie::{FieldTieScope, GradeClasses};
+#[path = "span_projected_onset.rs"]
+mod onset;
+pub use onset::{CausalLmProjectedOnsetReport, NativeCausalLmProjectedOnsetFit};
+#[path = "span_projected_stop.rs"]
+mod stop;
+pub(crate) use stop::StopRecipe;
+#[path = "span_projected_continuation.rs"]
+mod progress;
+pub(crate) use progress::basis::{ContinuationBasis, ContinuationKnob};
+pub(crate) use progress::ProgressPartition;
+pub use progress::{
+    CausalLmProjectedContinuationMode, CausalLmProjectedContinuationReport,
+    CausalLmProjectedContinuationTrace, NativeCausalLmProjectedContinuationFit,
+};
+pub use stop::{
+    CausalLmProjectedStopFitReport, CausalLmProjectedStopTrace, NativeCausalLmProjectedStopFit,
+};
 const FIELD_TIE_SCHEMA: &str = "spiraltorch.field_tied_instruction_route.v1";
 const INSTRUCTION_SCHEMA: &str = "spiraltorch.paired_instruction_response_route.v1";
 const SCHEMA: &str = "spiraltorch.paired_span_response_route.v1";

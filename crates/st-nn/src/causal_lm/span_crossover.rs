@@ -12,8 +12,27 @@ pub(super) fn shifted(base: f32, scale: f64, mass: f64) -> f32 {
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct GainColumn {
     pub id: usize,
+    /// Before the direct shift on a moving column; the final logit on a fixed column.
     pub base: f64,
+    /// weight * mass is the gain slope before rounding, not a derivative of the served logit.
     pub mass: f64,
+    /// v2 overlap: add to the rounded direct logit, then round to binary32 again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_shift: Option<f64>,
+}
+
+impl GainColumn {
+    fn logit(&self, scale: f64) -> f64 {
+        let direct = if scale == 0. || self.mass == 0. {
+            self.base as f32
+        } else {
+            shifted(self.base as f32, scale, self.mass)
+        };
+        f64::from(
+            self.continuation_shift
+                .map_or(direct, |d| shifted(direct, 1., d)),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -49,7 +68,7 @@ pub struct SpanGainCrossover {
     pub vocabulary: usize,
     pub target: usize,
     pub weight: f64,
-    /// The target, every other moving column, and the best untouched non-target (if any).
+    /// The target, every other gain-dependent column, and the best gain-independent rival (if any).
     pub columns: Vec<GainColumn>,
     pub zero: GainDecision,
     pub half: GainDecision,
@@ -75,6 +94,16 @@ impl Row {
         weight: f64,
         moves: [(usize, f64); 2],
     ) -> CausalLmResult<Self> {
+        Self::with_continuation(base, target, weight, moves, [(0, 0.); 2])
+    }
+
+    fn with_continuation(
+        base: &[f32],
+        target: usize,
+        weight: f64,
+        moves: [(usize, f64); 2],
+        after: [(usize, f64); 2],
+    ) -> CausalLmResult<Self> {
         if base.len() < 2
             || target >= base.len()
             || !weight.is_finite()
@@ -85,6 +114,10 @@ impl Row {
                     || !shifted(base[id], weight, m).is_finite()
             })
             || (moves[0].0 == moves[1].0 && moves[0].1 != 0. && moves[1].1 != 0.)
+            || after
+                .iter()
+                .any(|&(id, d)| id >= base.len() || !d.is_finite())
+            || (after[0].0 == after[1].0 && after[0].1 != 0. && after[1].1 != 0.)
         {
             return Err("invalid direct successor competition".into());
         }
@@ -98,11 +131,25 @@ impl Row {
                 .iter()
                 .find(|&&(i, m)| i == id && m != 0.)
                 .map_or(0., |v| v.1);
-            let col = GainColumn {
+            let mut col = GainColumn {
                 id,
                 base: x.into(),
                 mass,
+                continuation_shift: after
+                    .iter()
+                    .find(|&&(i, d)| i == id && d != 0.)
+                    .map(|v| v.1),
             };
+            if col.continuation_shift.is_some() {
+                let zero = col.logit(0.);
+                if !zero.is_finite() || !col.logit(weight).is_finite() {
+                    return Err("nonfinite continuation competition logit".into());
+                }
+                if mass == 0. {
+                    col.base = zero;
+                    col.continuation_shift = None;
+                }
+            }
             if mass != 0. || id == target {
                 columns.push(col)
             } else if fixed.is_none_or(|z| ahead(col.base, id, z.base, z.id)) {
@@ -121,11 +168,7 @@ impl Row {
         let mut target = 0.;
         let mut rival = (usize::MAX, f64::NEG_INFINITY);
         for c in &self.columns {
-            let z = if c.mass == 0. || g == 0. {
-                c.base
-            } else {
-                f64::from(shifted(c.base as f32, self.weight * g, c.mass))
-            };
+            let z = c.logit(self.weight * g);
             if c.id == self.target {
                 target = z
             } else if ahead(z, c.id, rival.1, rival.0) {
@@ -190,10 +233,12 @@ impl Row {
         let result = if search.accepts(start) {
             Outcome::First(start)
         } else if t.mass == 0.
-            || self
-                .columns
-                .iter()
-                .any(|c| c.id < t.id && c.base >= t.base && c.mass >= t.mass)
+            || self.columns.iter().any(|c| {
+                c.id < t.id
+                    && c.base >= t.base
+                    && c.mass >= t.mass
+                    && c.continuation_shift.unwrap_or(0.) >= t.continuation_shift.unwrap_or(0.)
+            })
         {
             Outcome::Empty
         } else {
@@ -300,17 +345,22 @@ pub(crate) fn compare(
     target: usize,
     weight: f64,
     moves: [(usize, f64); 2],
+    after: [(usize, f64); 2],
     gain: f64,
     ctx: GainContext<'_>,
 ) -> CausalLmResult<SpanGainCrossover> {
     if !(0. ..=1.).contains(&gain) {
         return Err("invalid deployed successor gain".into());
     }
-    let row = Row::new(base, target, weight, moves)?;
+    let row = Row::with_continuation(base, target, weight, moves, after)?;
     let (zero, half, deployed, one) = (row.at(0.), row.at(0.5), row.at(gain), row.at(1.));
     let crossing = row.crossing(zero, one, [half, deployed], MAX_INTERVALS);
     Ok(SpanGainCrossover {
-        schema: "spiraltorch.span_gain_crossover.v1",
+        schema: if row.columns.iter().any(|c| c.continuation_shift.is_some()) {
+            "spiraltorch.span_gain_crossover.v2"
+        } else {
+            "spiraltorch.span_gain_crossover.v1"
+        },
         parent_id: ctx.parent.into(),
         route_id: ctx.route.into(),
         decision: ctx.decision,
@@ -332,6 +382,100 @@ mod tests {
     use super::*;
     fn cross(r: &Row) -> GainCrossing {
         r.crossing(r.at(0.), r.at(1.), [r.at(0.25), r.at(0.5)], MAX_INTERVALS)
+    }
+    #[test]
+    fn continuation_follows_the_direct_cast_at_endpoints_and_the_first_winning_gain() {
+        let tiny = 2_f32.powi(-24);
+        let base = [1., tiny];
+        let weight = f64::from(tiny);
+        let moves = [(1, 1.), (0, 0.)];
+        let after = [(1, 1.), (0, 0.)];
+        let report = compare(
+            &base,
+            1,
+            weight,
+            moves,
+            after,
+            1.,
+            GainContext {
+                parent: "parent",
+                route: "route",
+                decision: 2,
+                evaluated_tokens: 3,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.schema, "spiraltorch.span_gain_crossover.v2");
+        let col = report.columns.iter().find(|c| c.id == 1).unwrap();
+        assert_eq!(
+            (col.base, col.mass, col.continuation_shift),
+            (weight, 1., Some(1.))
+        );
+
+        let check = |s: GainDecision| {
+            let direct = (f64::from(base[1]) + weight * s.gain) as f32;
+            let served = f64::from((f64::from(direct) + 1.) as f32);
+            assert_eq!((s.target_logit, s.rival, s.rival_logit), (served, 0, 1.));
+            assert_eq!(
+                (s.winner, s.margin),
+                (usize::from(served > 1.), served - 1.)
+            );
+        };
+        let continuation_first = (f64::from(tiny) + 1.) as f32;
+        assert_eq!((f64::from(continuation_first) + weight) as f32, 1.);
+        assert_eq!(report.zero.margin, 0.);
+        assert_eq!(report.deployed.margin, f64::from(f32::EPSILON));
+        assert_eq!(report.one.target_logit, 1. + f64::from(f32::EPSILON));
+        assert_eq!(report.crossing.status, "first_win");
+        let p = report.crossing.predecessor.unwrap();
+        let f = report.crossing.first.unwrap();
+        for s in [report.zero, report.half, report.deployed, report.one, p, f] {
+            check(s);
+        }
+        assert_eq!((p.winner, f.winner), (0, 1));
+        assert_eq!(p.gain.to_bits() + 1, f.gain.to_bits());
+
+        let r = Row::with_continuation(&base, 1, weight, moves, after).unwrap();
+        // Positive ideal slope does not confer a rounded advantage on this plateau.
+        assert_eq!(r.at(2_f64.powi(-25)).margin, 0.);
+        let bounded = r.crossing(report.zero, report.one, [report.half, report.deployed], 0);
+        assert_eq!(bounded.status, "unresolved");
+        assert!(bounded.first.is_none());
+        check(bounded.witness.unwrap());
+    }
+
+    #[test]
+    fn dominance_and_fixed_rival_selection_include_the_final_shift() {
+        let base = [0., 0., 1.25, 1.25, 1.];
+        let moves = [(0, 0.5), (1, 0.5)];
+        let r = Row::with_continuation(&base, 1, 2., moves, [(1, 1.), (4, 0.5)]).unwrap();
+        assert_eq!(r.columns.len(), 3);
+        assert_eq!((r.at(0.).rival, r.at(0.).margin), (4, -0.5));
+        assert_eq!((r.at(0.5).winner, r.at(0.5).margin), (1, 0.));
+        // ID 0 has the same direct base and slope as the target, but not its continuation.
+        let c = cross(&r);
+        assert_eq!(c.status, "first_win");
+        assert_eq!(
+            (c.predecessor.unwrap().winner, c.first.unwrap().winner),
+            (4, 1)
+        );
+        let legacy = compare(
+            &base,
+            1,
+            2.,
+            moves,
+            [(4, 0.25), (0, 0.)],
+            0.5,
+            GainContext {
+                parent: "parent",
+                route: "route",
+                decision: 2,
+                evaluated_tokens: 3,
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy.schema, "spiraltorch.span_gain_crossover.v1");
+        assert_eq!(legacy.zero.rival, 2); // Three gain-independent rivals tie.
     }
     #[test]
     fn middle_win_is_not_monotone_and_rival_changes() {
