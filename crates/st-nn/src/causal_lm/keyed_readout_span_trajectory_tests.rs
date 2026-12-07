@@ -426,18 +426,27 @@ fn transferred_rank_gate_accepts_local_support_without_weakening_its_source_pins
     let gate = prior
         .fit_rank_admission(&head, &m, SITE, &fit, "offset")
         .unwrap();
-    let first = serde_json::to_value(&fit).unwrap()["cases"][0].clone();
+    let mut origin_fit = serde_json::to_value(&fit).unwrap();
+    let first = origin_fit["cases"][0].clone();
+    origin_fit["epochs"] = 16.into();
+    let origin_fit =
+        CausalLmSpanKeyFitPlan::from_json(&serde_json::to_vec(&origin_fit).unwrap()).unwrap();
+    let origin = head
+        .fit_span_key_selector(&m, SITE, INVENTORY_POLICY, &origin_fit)
+        .unwrap();
+    assert_ne!(origin.selector_id(), prior.selector_id());
     let plan = CausalLmSpanKeyResidualPlan::new(fit, "none", vec![])
         .unwrap()
         .with_modifier_basis("polarized_governed")
         .unwrap()
         .with_eligibility(labels, vec![])
         .unwrap();
-    let scope = prior
+    let scope = origin
         .fit_scope_residual(&head, &m, SITE, &plan)
         .unwrap()
         .with_scope_admission("gap_only")
         .unwrap();
+    assert_eq!(scope.frozen_selector_id(), Some(origin.selector_id()));
     let transferred = prior
         .with_frozen_scope(&scope)
         .unwrap()
