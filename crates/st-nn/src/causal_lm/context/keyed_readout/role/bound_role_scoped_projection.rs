@@ -116,6 +116,24 @@ impl DecisionMix<'_> {
         };
         let full = scaled_role(full, scale, &mut scratch.full)?;
         let strength = scale.unwrap_or(1.);
+        let successor = if let Some((slot, w)) = self
+            .suffix_readout
+            .and_then(|s| s.successor.map(|p| (s, p.weight())))
+            .filter(|(_, w)| *w != 0. && strength != 0.)
+        {
+            if let Some(basis) = slot.successor_basis(view, self.completed)? {
+                let trust = slot
+                    .successor_trust
+                    .map(|g| g.signal(slot, view, self.completed))
+                    .transpose()?
+                    .map_or(1., |s| s.gain);
+                (trust != 0.).then_some((basis, f64::from(w) * trust))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut extra = self
             .landmarks
             .map(|l| l.displacement(readout.last.data(), self.completed, strength))
@@ -132,7 +150,10 @@ impl DecisionMix<'_> {
                 .map(|x| x.displacement_at(view, self.completed))
                 .transpose()?
                 .flatten();
-            for shift in plane.into_iter().chain(taps) {
+            let content = successor
+                .as_ref()
+                .and_then(|(basis, w)| basis.hidden_shift(*w as f32));
+            for shift in plane.into_iter().chain(taps).chain(content) {
                 if let Some(ref mut row) = extra {
                     add_content_to_mix(row, &shift)?;
                     if row.iter().all(|&x| x == 0.) {
@@ -170,6 +191,11 @@ impl DecisionMix<'_> {
         }?;
         if let Some(linked) = self.linked {
             linked.apply(view, self.completed, scale, logits.data_mut())?;
+        }
+        if let Some((basis, w)) = successor {
+            if w != 0. {
+                basis.shift_logits(logits.data_mut(), w * f64::from(strength))?;
+            }
         }
         Ok((ctx, logits))
     }

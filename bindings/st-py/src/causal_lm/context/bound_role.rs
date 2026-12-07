@@ -1915,6 +1915,173 @@ impl PyBoundRoleArtifact {
             .map(Self)
             .map_err(error)
     }
+    fn with_span_stop_phase(&self, py: Python<'_>, mode: &str) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_stop_phase(mode))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_span_stop_phase(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_span_stop_phase())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn span_stop_phase(&self) -> Option<(&'static str, Vec<f32>)> {
+        self.0.span_stop_phase().map(|(mode, w)| (mode, w.to_vec()))
+    }
+    #[pyo3(signature=(continuations, *, max_distance))]
+    fn propose_span_stop_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_stop_step(&cases, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    fn with_span_successor_trust(
+        &self,
+        py: Python<'_>,
+        feature: &str,
+        marker: &Bound<'_, PyAny>,
+        anchors: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let marker = dimension(marker)?;
+        let anchors = index_pair(anchors)?;
+        py.detach(|| self.0.with_span_successor_trust(feature, marker, anchors))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_successor_trust_transfer(
+        &self,
+        py: Python<'_>,
+        feature: &str,
+        marker: &Bound<'_, PyAny>,
+        anchors: &Bound<'_, PyAny>,
+        transfer: &str,
+    ) -> PyResult<Self> {
+        let marker = dimension(marker)?;
+        let anchors = index_pair(anchors)?;
+        py.detach(|| {
+            self.0
+                .with_span_successor_trust_transfer(feature, marker, anchors, transfer)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    #[getter]
+    fn span_successor_trust_policy(
+        &self,
+    ) -> Option<(&'static str, &'static str, usize, Vec<usize>)> {
+        self.0
+            .span_successor_trust_policy()
+            .map(|(f, t, m, a)| (f, t, m, a.to_vec()))
+    }
+    fn without_span_successor_trust(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_span_successor_trust())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn span_successor_trust_weights(&self) -> Option<Vec<f32>> {
+        self.0.span_successor_trust_weights().map(|w| w.to_vec())
+    }
+    fn observe_span_successor_trust(
+        &self,
+        py: Python<'_>,
+        case: &PyPreparedBoundRoleContinuation,
+        decision: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let i = dimension(decision)?;
+        let r = py
+            .detach(|| self.0.observe_span_successor_trust(&case.0, i))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+    #[pyo3(signature=(continuations, *, max_distance))]
+    fn propose_span_successor_trust_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_successor_trust_step(&cases, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, split_at, max_distance))]
+    fn propose_partitioned_span_successor_trust_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        split_at: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let (at, d) = (dimension(split_at)?, max_distance.extract()?);
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_partitioned_span_successor_trust_step(&cases, at, d)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    fn with_span_successor(&self, py: Python<'_>, mode: &str) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_successor(mode))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_span_successor(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_span_successor())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn span_successor(&self) -> Option<(&'static str, f32)> {
+        self.0.span_successor()
+    }
+    #[pyo3(signature=(continuations, *, max_distance))]
+    fn propose_span_successor_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_successor_step(&cases, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
     #[pyo3(signature=(continuations, *, max_distance, fit="full_answer"))]
     fn propose_span_trajectory_step(
         &self,
@@ -2497,6 +2664,33 @@ struct PySpanKeySelector(st_nn::causal_lm::NativeCausalLmSpanKeySelector);
 struct PySpanTapDeployment(st_nn::causal_lm::NativeCausalLmSpanTapDeployment);
 #[pymethods]
 impl PySpanTapDeployment {
+    fn with_span_successor_trust_update(
+        &self,
+        py: Python<'_>,
+        updated: &PyBoundRoleArtifact,
+    ) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_successor_trust_update(&updated.0))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_successor_update(
+        &self,
+        py: Python<'_>,
+        updated: &PyBoundRoleArtifact,
+    ) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_successor_update(&updated.0))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_stop_update(
+        &self,
+        py: Python<'_>,
+        updated: &PyBoundRoleArtifact,
+    ) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_stop_update(&updated.0))
+            .map(Self)
+            .map_err(error)
+    }
     #[getter]
     fn source_head_id(&self) -> &str {
         self.0.source_head_id()

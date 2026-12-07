@@ -1110,6 +1110,36 @@ pub struct NativeCausalLmPreparedPolarityQuery(
 pub struct NativeCausalLmSpanTapDeployment(st_nn::causal_lm::NativeCausalLmSpanTapDeployment);
 #[wasm_bindgen]
 impl NativeCausalLmSpanTapDeployment {
+    #[wasm_bindgen(js_name=withSpanSuccessorTrustUpdate)]
+    pub fn with_span_successor_trust_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Self, JsValue> {
+        self.0
+            .with_span_successor_trust_update(&updated.0)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessorUpdate)]
+    pub fn with_span_successor_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Self, JsValue> {
+        self.0
+            .with_span_successor_update(&updated.0)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanStopUpdate)]
+    pub fn with_span_stop_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+    ) -> Result<Self, JsValue> {
+        self.0
+            .with_span_stop_update(&updated.0)
+            .map(Self)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(getter,js_name=sourceHeadId)]
     pub fn source_head_id(&self) -> String {
         self.0.source_head_id().to_owned()
@@ -1982,6 +2012,152 @@ impl NativeCausalLmBoundRoleArtifact {
             .with_span_prefix_keys(enabled)
             .map(Self)
             .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanStopPhase)]
+    pub fn with_span_stop_phase(&self, mode: &str) -> Result<Self, JsValue> {
+        self.0
+            .with_span_stop_phase(mode)
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSpanStopPhase)]
+    pub fn without_span_stop_phase(&self) -> Result<Self, JsValue> {
+        self.0.without_span_stop_phase().map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(getter,js_name=spanStopPhaseJson)]
+    pub fn span_stop_phase_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_stop_phase()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSpanStopStep)]
+    pub fn propose_span_stop_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("span step requires a numeric distance"))?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self.0.propose_span_stop_step(&rows, d).map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessorTrust)]
+    pub fn with_span_successor_trust(
+        &self,
+        feature: &str,
+        marker: &JsValue,
+        anchors: &Uint32Array,
+    ) -> Result<Self, JsValue> {
+        self.with_span_successor_trust_transfer(feature, marker, anchors, "sigmoid")
+    }
+    #[wasm_bindgen(getter,js_name=spanSuccessorTrustPolicyJson)]
+    pub fn span_successor_trust_policy_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_successor_trust_policy()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessorTrustTransfer)]
+    pub fn with_span_successor_trust_transfer(
+        &self,
+        feature: &str,
+        marker: &JsValue,
+        anchors: &Uint32Array,
+        transfer: &str,
+    ) -> Result<Self, JsValue> {
+        id_count_between(anchors, 2, 2)?;
+        let aa = snapshot_ids(id_snapshot(anchors, 2)?);
+        self.0
+            .with_span_successor_trust_transfer(
+                feature,
+                js_u32(marker, "trust marker")? as usize,
+                [aa[0], aa[1]],
+                transfer,
+            )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSpanSuccessorTrust)]
+    pub fn without_span_successor_trust(&self) -> Result<Self, JsValue> {
+        self.0
+            .without_span_successor_trust()
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(getter,js_name=spanSuccessorTrustWeightsJson)]
+    pub fn span_successor_trust_weights_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_successor_trust_weights()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=observeSpanSuccessorTrust)]
+    pub fn observe_span_successor_trust(
+        &self,
+        case: &NativeCausalLmPreparedBoundRoleContinuation,
+        decision: &JsValue,
+    ) -> Result<String, JsValue> {
+        let r = self
+            .0
+            .observe_span_successor_trust(&case.0, js_u32(decision, "decision")? as usize)
+            .map_err(js_error)?;
+        serde_json::to_string(&r).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSpanSuccessorTrustStep)]
+    pub fn propose_span_successor_trust_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("trust step requires a numeric distance"))?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_span_successor_trust_step(&rows, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=proposePartitionedSpanSuccessorTrustStep)]
+    pub fn propose_partitioned_span_successor_trust_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        split_at: &JsValue,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let at = js_u32(split_at, "split_at")? as usize;
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("trust step requires a numeric distance"))?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_partitioned_span_successor_trust_step(&rows, at, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
+    }
+    #[wasm_bindgen(js_name=withSpanSuccessor)]
+    pub fn with_span_successor(&self, mode: &str) -> Result<Self, JsValue> {
+        self.0.with_span_successor(mode).map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=withoutSpanSuccessor)]
+    pub fn without_span_successor(&self) -> Result<Self, JsValue> {
+        self.0.without_span_successor().map(Self).map_err(js_error)
+    }
+    #[wasm_bindgen(getter,js_name=spanSuccessorJson)]
+    pub fn span_successor_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.0.span_successor()).map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=proposeSpanSuccessorStep)]
+    pub fn propose_span_successor_step(
+        &self,
+        cases: &NativeCausalLmSourceRadiusCases,
+        max_distance: &JsValue,
+    ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let d = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("span step requires a numeric distance"))?;
+        let rows = cases.0.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let u = self
+            .0
+            .propose_span_successor_step(&rows, d)
+            .map_err(js_error)?;
+        NativeCausalLmBoundRoleReleaseUpdate::new(&u.report, u.artifact)
     }
     #[wasm_bindgen(js_name=proposeSpanTrajectoryStep)]
     pub fn propose_span_trajectory_step(

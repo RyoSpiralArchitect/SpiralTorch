@@ -68,7 +68,10 @@ pub use credit::{CausalLmSuffixPositionCredit, CausalLmSuffixViewCredit};
 #[path = "bound_suffix_span_learning.rs"]
 mod span_learning;
 pub use position_pair::NativeCausalLmSuffixPositionPair;
-pub use span_learning::{CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanUpdate};
+pub use span_learning::{
+    CausalLmSpanFit, CausalLmSpanLoss, CausalLmSpanStep, CausalLmSpanTrustObservation,
+    CausalLmSpanUpdate,
+};
 
 #[derive(Debug, Serialize)]
 pub struct CausalLmSuffixModulationReport {
@@ -130,6 +133,9 @@ impl NativeCausalLmBoundRoleArtifact {
             modulation: None,
             occurrence_origin: None,
             value_spans: None,
+            stop_phase: None,
+            successor: None,
+            successor_trust: None,
         });
         p.schema = p.schema().to_owned();
         Self::admit(p)
@@ -263,6 +269,127 @@ impl NativeCausalLmBoundRoleArtifact {
         p.schema = p.schema().to_owned();
         Self::admit(p)
     }
+    /// Add a neutral phase, or retain an existing phase of the same kind without resetting it.
+    pub fn with_span_stop_phase(&self, mode: &str) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        let slot = p.suffix_readout.as_mut().ok_or("missing suffix readout")?;
+        let new = super::super::suffix_readout::StopPhase::zero(mode)?;
+        if let Some(old) = slot.stop_phase {
+            if old.name() != new.name() {
+                return Err("remove the existing stop phase before changing its mode".into());
+            }
+        } else {
+            slot.stop_phase = Some(new);
+        }
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+
+    /// Enable bounded, full-vocabulary continuation evidence; a same-mode call retains fitted weights.
+    pub fn with_span_successor(&self, mode: &str) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        let slot = p.suffix_readout.as_mut().ok_or("missing suffix readout")?;
+        let new = super::super::suffix_readout::Successor::zero(mode)?;
+        if let Some(old) = slot.successor {
+            if old.name() != new.name() {
+                return Err("remove the source successor before changing mode".into());
+            }
+        } else {
+            slot.successor = Some(new);
+        }
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+
+    pub fn with_span_successor_trust(
+        &self,
+        feature: &str,
+        marker: usize,
+        anchors: [usize; 2],
+    ) -> CausalLmResult<Self> {
+        self.with_span_successor_trust_transfer(feature, marker, anchors, "sigmoid")
+    }
+    /// Opt-in gain law for a pinned direct-logit successor. A zero gain skips its
+    /// write entirely. Changing a trained policy requires starting from the ungated head.
+    pub fn with_span_successor_trust_transfer(
+        &self,
+        feature: &str,
+        marker: usize,
+        anchors: [usize; 2],
+        transfer: &str,
+    ) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        let s = p.suffix_readout.as_mut().ok_or("missing successor")?;
+        let new =
+            super::super::suffix_readout::SourceTrust::new(feature, transfer, marker, anchors)?;
+        if let Some(old) = s.successor_trust {
+            if !old.same_policy(new) {
+                return Err("remove source trust before changing its policy".into());
+            }
+        } else {
+            s.successor_trust = Some(new);
+        }
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+    pub fn without_span_successor_trust(&self) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.suffix_readout
+            .as_mut()
+            .and_then(|s| s.successor_trust.take())
+            .ok_or("missing source trust")?;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+    pub fn span_successor_trust_policy(
+        &self,
+    ) -> Option<(&'static str, &'static str, usize, [usize; 2])> {
+        self.payload
+            .suffix_readout?
+            .successor_trust
+            .map(|g| g.policy())
+    }
+    pub fn span_successor_trust_weights(&self) -> Option<[f32; 2]> {
+        self.payload
+            .suffix_readout?
+            .successor_trust
+            .map(|g| g.weights())
+    }
+
+    pub fn without_span_successor(&self) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.suffix_readout
+            .as_mut()
+            .and_then(|s| s.successor.take())
+            .ok_or("missing span successor")?;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+
+    pub fn span_successor(&self) -> Option<(&'static str, f32)> {
+        self.payload
+            .suffix_readout?
+            .successor
+            .map(|s| (s.name(), s.weight()))
+    }
+
+    pub fn without_span_stop_phase(&self) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.suffix_readout
+            .as_mut()
+            .and_then(|s| s.stop_phase.take())
+            .ok_or("missing span stop phase")?;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+
+    pub fn span_stop_phase(&self) -> Option<(&'static str, [f32; 2])> {
+        self.payload
+            .suffix_readout?
+            .stop_phase
+            .map(|p| (p.name(), p.weights()))
+    }
+
     pub fn without_suffix_value_spans(&self) -> CausalLmResult<Self> {
         let mut p = self.payload.clone();
         p.suffix_readout

@@ -52,6 +52,104 @@ impl NativeCausalLmBoundRoleArtifact {
 }
 
 impl NativeCausalLmSpanTapDeployment {
+    /// Chain a stop-only update on the active readout. The original selector head
+    /// and all non-phase fields (including the already learned taps) stay pinned.
+    pub fn with_span_stop_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+    ) -> CausalLmResult<Self> {
+        let active = self.readout();
+        let (mode, _) = updated
+            .span_stop_phase()
+            .ok_or("missing updated stop phase")?;
+        if active.span_stop_phase().is_some_and(|(old, _)| old != mode) {
+            return Err("stop phase update changed mode".into());
+        }
+        let mut normalized = updated.payload.clone();
+        normalized
+            .suffix_readout
+            .as_mut()
+            .ok_or("missing span readout")?
+            .stop_phase = active.payload.suffix_readout.and_then(|s| s.stop_phase);
+        self.checked_update(
+            updated,
+            normalized,
+            "span stop update changed fields outside the active stop phase",
+        )
+    }
+
+    /// Pair a successor-only update with the currently active readout, not just
+    /// the original selector head. Its stop rule, learned taps and source remain pinned.
+    pub fn with_span_successor_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+    ) -> CausalLmResult<Self> {
+        let active = self.readout();
+        let (mode, _) = updated
+            .span_successor()
+            .ok_or("missing source successor update")?;
+        if active.span_successor().is_some_and(|(old, _)| old != mode) {
+            return Err("source successor update changed mode".into());
+        }
+        let mut normalized = updated.payload.clone();
+        normalized
+            .suffix_readout
+            .as_mut()
+            .ok_or("missing span readout")?
+            .successor = active.payload.suffix_readout.and_then(|s| s.successor);
+        self.checked_update(
+            updated,
+            normalized,
+            "span successor update changed fields outside the active successor",
+        )
+    }
+
+    /// Change just the tag gate on the active successor, keeping every upstream identity.
+    pub fn with_span_successor_trust_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+    ) -> CausalLmResult<Self> {
+        let old = self
+            .readout()
+            .payload
+            .suffix_readout
+            .and_then(|s| s.successor_trust);
+        let mut p = updated.payload.clone();
+        let slot = p
+            .suffix_readout
+            .as_mut()
+            .ok_or("missing successor readout")?;
+        let new = slot.successor_trust.ok_or("missing updated source trust")?;
+        if old.is_some_and(|g| !g.same_policy(new)) {
+            return Err("source trust update changed policy".into());
+        }
+        slot.successor_trust = old;
+        self.checked_update(
+            updated,
+            p,
+            "source trust update changed other output fields",
+        )
+    }
+
+    fn checked_update(
+        &self,
+        updated: &NativeCausalLmBoundRoleArtifact,
+        mut normalized: Payload,
+        mismatch: &'static str,
+    ) -> CausalLmResult<Self> {
+        normalized.schema = normalized.schema().to_owned();
+        let id = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&normalized)?)
+        );
+        if id != self.readout_head_id() {
+            return Err(mismatch.into());
+        }
+        Ok(Self {
+            source: self.source.clone(),
+            updated: Some(updated.clone()),
+        })
+    }
     pub fn source_head_id(&self) -> &str {
         self.source.artifact_id()
     }
