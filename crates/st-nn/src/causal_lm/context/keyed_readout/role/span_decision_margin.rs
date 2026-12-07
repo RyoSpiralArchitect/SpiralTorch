@@ -28,7 +28,7 @@ pub(super) fn extrema(z: [f64; 3], omit: Option<usize>) -> (f64, [f64; 3]) {
     )
 }
 
-fn logistic(x: f64) -> (f64, f64) {
+pub(super) fn logistic(x: f64) -> (f64, f64) {
     let e = libm::exp(-x.abs());
     (
         x.max(0.) + libm::log1p(e),

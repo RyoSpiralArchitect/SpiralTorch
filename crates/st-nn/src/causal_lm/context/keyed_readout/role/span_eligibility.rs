@@ -319,8 +319,10 @@ mod tests {
                 residual::Objective::None,
                 Some(&y),
                 &[],
-                None,
-                Some(&offsets),
+                &fit::Auxiliary {
+                    anchor_lanes: Some(&offsets),
+                    ..Default::default()
+                },
             )
         };
         let g = anchored(&w).grad;

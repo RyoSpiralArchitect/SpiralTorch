@@ -2483,6 +2483,54 @@ impl PySpanKeySelector {
         .map(Self)
         .map_err(error)
     }
+    fn fit_scope_null_residual(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+        evidence: &Bound<'_, PyString>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::CausalLmSpanKeyFitPlan as Plan;
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let mode = session_input::text_bytes(evidence, 16)?;
+        let mode = std::str::from_utf8(mode.as_bytes()).map_err(error)?;
+        let p = session_input::payload_with_limit(plan, Plan::MAX_BYTES)?;
+        let raw = p.as_bytes();
+        py.detach(|| {
+            self.0.fit_scope_null_residual(
+                &head.0,
+                &model.inner,
+                site,
+                &Plan::from_json(raw)?,
+                mode,
+            )
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn fit_governor_support(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::NativeCausalLmSpanKeySelector as Selector;
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let p = session_input::payload_with_limit(plan, Selector::MAX_SUPPORT_PLAN_BYTES)?;
+        let raw = p.as_bytes();
+        py.detach(|| {
+            self.0
+                .fit_governor_support(&head.0, &model.inner, site, raw)
+        })
+        .map(Self)
+        .map_err(error)
+    }
     fn with_frozen_scope(&self, py: Python<'_>, scope: &Self) -> PyResult<Self> {
         py.detach(|| self.0.with_frozen_scope(&scope.0))
             .map(Self)

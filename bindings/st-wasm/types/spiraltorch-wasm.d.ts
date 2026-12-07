@@ -375,6 +375,10 @@ declare module "spiraltorch-wasm" {
     export class NativeCausalLmSpanKeySelector {
         rankAdmissionReportJson(): string | undefined;
         fitRankAdmission(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string, evidence: "offset" | "scores" | "lanes"): NativeCausalLmSpanKeySelector;
+        /** One example per field/governor, or two sharing a separating direction with combine="paired_margin". */
+        fitGovernorSupport(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): NativeCausalLmSpanKeySelector;
+        /** Fit the null channel only: offset, scores, scope_scores, or scope_geometry. */
+        fitScopeNullResidual(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string, evidence: "offset" | "scores" | "scope_scores" | "scope_geometry"): NativeCausalLmSpanKeySelector;
         withRankAdmission(trained: NativeCausalLmSpanKeySelector): NativeCausalLmSpanKeySelector;
         eligibilityReportJson(): string | undefined;
         withScopeAdmission(policy: "singleton" | "gap_only"): NativeCausalLmSpanKeySelector;
@@ -385,6 +389,9 @@ declare module "spiraltorch-wasm" {
         scopeRivalGeometryJson(head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: string, planJson: string): string;
         /** JSON modifier_basis: governed (default), fixed_carrier, governor_interaction, polarized_carrier, or polarized_governed.
          * polarized_governed fits separate weights for the two trace-matched blocks in each field.
+         * For a polarized_carrier receiver, a pinned scope_anchor (selector_id, shared: frozen or trainable)
+         * continues from its exact scores. With set labels, candidate_gap_objective can be hardest_rival,
+         * empty_guard, or both. Only training changes; fitReportJson records the active initial/final terms.
          * The polarized carrier uses the training prior; fitReportJson includes its per-field polar_frame.
          * With set supervision, pass decision_margin_gate=gate.selectorId on the original rank gate
          * to optimize candidate and null margins. fitReportJson records the frozen gate and both losses.

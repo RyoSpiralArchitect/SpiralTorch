@@ -167,6 +167,10 @@ pub struct CausalLmSpanKeyFitReport {
     pub polar_frame: Option<CausalLmSpanPolarFrameReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_margin: Option<CausalLmSpanDecisionMarginReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_final_hardest_rival: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_final_empty_guard: Option<[f64; 2]>,
 }
 impl CausalLmSpanKeyFitReport {
     #[cfg(test)]
@@ -226,6 +230,8 @@ pub(super) struct StoredFit {
     pub(super) polar_frame: Option<polar::Frame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) decision_margin: Option<decision_margin::Stored>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) candidate_gap: Option<candidate_gap::Stored>,
 }
 impl StoredFit {
     pub(super) fn decode(&self) -> CausalLmSpanKeyFitReport {
@@ -240,6 +246,8 @@ impl StoredFit {
             initial_mean_ce,
             final_mean_ce,
             feature_work: self.feature_work.clone(),
+            initial_final_hardest_rival: self.candidate_gap.as_ref().and_then(|v| v.term(0)),
+            initial_final_empty_guard: self.candidate_gap.as_ref().and_then(|v| v.term(1)),
             crossed_quartets: self.crossed.as_ref().map(|g| g.count),
             initial_final_crossed_loss: self.crossed.as_ref().map(crossed::Stored::loss),
             polar_frame: self.polar_frame.as_ref().map(polar::Frame::report),
@@ -278,6 +286,14 @@ pub(super) struct Pass {
     pub(super) bce: f64,
     pub(super) anchor_mse: f64,
     pub(super) margins: [f64; 2],
+    pub(super) candidate_losses: [f64; 2],
+}
+
+#[derive(Default)]
+pub(super) struct Auxiliary<'a> {
+    pub(super) decision: Option<&'a decision_margin::Batch<'a>>,
+    pub(super) anchor_lanes: Option<&'a [[f64; 2]]>,
+    pub(super) candidate_gap: Option<&'a candidate_gap::Batch>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -301,8 +317,7 @@ pub(super) fn full_gradient(
         objective,
         sets,
         &[],
-        None,
-        None,
+        &Auxiliary::default(),
     )
 }
 
@@ -317,8 +332,7 @@ pub(super) fn grouped_gradient(
     objective: residual::Objective,
     sets: Option<&eligibility::Targets>,
     quartets: &[[usize; 4]],
-    decision: Option<&decision_margin::Batch<'_>>,
-    anchor_lanes: Option<&[[f64; 2]]>,
+    aux: &Auxiliary<'_>,
 ) -> Pass {
     let d = w.len() / 2;
     let proj: Vec<[f64; 2]> = table
@@ -349,9 +363,17 @@ pub(super) fn grouped_gradient(
     };
     let mut bce = 0.;
     let mut margins = [0.; 2];
+    let mut candidate_losses = [0.; 2];
     for (row, e) in cases.iter().enumerate() {
         let z = scores(e);
-        if let Some(batch) = decision {
+        if let Some((term, l, g)) = aux.candidate_gap.and_then(|b| b.contribution(row, z)) {
+            candidate_losses[term] += l;
+            for (i, [a, b]) in e.m.iter().copied().enumerate() {
+                adj[a][0] += g[i];
+                adj[b][1] += g[i];
+            }
+        }
+        if let Some(batch) = aux.decision {
             let (null, dn) = batch.gate.null_vjp(z, batch.lanes[row], batch.required);
             let (ls, gs) = decision_margin::row(z, e.y, batch.required, null, dn);
             let n = cases.len() as f64;
@@ -439,7 +461,9 @@ pub(super) fn grouped_gradient(
     if let Some(sets) = sets {
         for &[row, c, side] in &sets.anchors {
             let ix = cases[row].m[c][side];
-            let diff = anchor_lanes.map_or(proj[ix][side], |a| a[ix][side] + proj[ix][side]);
+            let diff = aux
+                .anchor_lanes
+                .map_or(proj[ix][side], |a| a[ix][side] + proj[ix][side]);
             anchor_mse += diff * diff;
             adj[ix][side] += diff * cases.len() as f64 / sets.anchors.len() as f64;
         }
@@ -465,6 +489,7 @@ pub(super) fn grouped_gradient(
         bce: bce * inv,
         anchor_mse,
         margins: margins.map(|v| v * inv),
+        candidate_losses: candidate_losses.map(|v| v * inv),
     }
 }
 
@@ -555,6 +580,7 @@ impl NativeCausalLmBoundRoleArtifact {
             frozen: None,
             transfer: None,
             admission: None,
+            support: None,
             anchor: None,
             report: StoredFit {
                 plan_id,
@@ -562,6 +588,7 @@ impl NativeCausalLmBoundRoleArtifact {
                 crossed: None,
                 polar_frame: None,
                 decision_margin: None,
+                candidate_gap: None,
                 cases: cases.len(),
                 null_cases,
                 updates: plan.epochs,
@@ -593,6 +620,8 @@ mod tests {
                 block_traces: None,
             }),
             decision_margin: None,
+            initial_final_hardest_rival: None,
+            initial_final_empty_guard: None,
         };
         assert!(report.valid());
         for side in 0..2 {

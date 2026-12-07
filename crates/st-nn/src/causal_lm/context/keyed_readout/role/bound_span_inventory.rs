@@ -12,9 +12,10 @@ pub use selector::{
     CausalLmSpanDecisionMarginReport, CausalLmSpanEligibilityDecision,
     CausalLmSpanEligibilityReport, CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan,
     CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan, CausalLmSpanMarkerWork,
-    CausalLmSpanPolarFrameReport, CausalLmSpanRankAdmissionDecision,
-    CausalLmSpanRankAdmissionReport, CausalLmSpanResidualDecision, CausalLmSpanRivalPlan,
-    CausalLmSpanRivalReport, CausalLmSpanRivalRow, NativeCausalLmSpanKeySelector,
+    CausalLmSpanNullResidualReport, CausalLmSpanPolarFrameReport,
+    CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
+    CausalLmSpanRivalRow, NativeCausalLmSpanKeySelector,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

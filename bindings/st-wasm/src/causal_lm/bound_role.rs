@@ -871,6 +871,51 @@ impl NativeCausalLmSpanKeySelector {
             .map(Self)
             .map_err(js_error)
     }
+    #[wasm_bindgen(js_name=fitScopeNullResidual)]
+    pub fn fit_scope_null_residual(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        model: &NativeCausalLm,
+        path: &JsString,
+        plan_json: &JsString,
+        evidence: &JsString,
+    ) -> Result<Self, JsValue> {
+        use st_nn::causal_lm::CausalLmSpanKeyFitPlan as Plan;
+        let site = geometry_site(path)?;
+        let mode = bounded_json_string_from_js(evidence, 16, "scope null evidence")?;
+        let raw =
+            bounded_json_string_from_js(plan_json, Plan::MAX_BYTES as u64, "scope null plan")?;
+        self.0
+            .fit_scope_null_residual(
+                &head.0,
+                &model.model,
+                &site,
+                &Plan::from_json(raw.as_bytes()).map_err(js_error)?,
+                &mode,
+            )
+            .map(Self)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=fitGovernorSupport)]
+    pub fn fit_governor_support(
+        &self,
+        head: &NativeCausalLmBoundRoleArtifact,
+        model: &NativeCausalLm,
+        path: &JsString,
+        plan_json: &JsString,
+    ) -> Result<Self, JsValue> {
+        use st_nn::causal_lm::NativeCausalLmSpanKeySelector as Selector;
+        let site = geometry_site(path)?;
+        let raw = bounded_json_string_from_js(
+            plan_json,
+            Selector::MAX_SUPPORT_PLAN_BYTES as u64,
+            "local governor support plan",
+        )?;
+        self.0
+            .fit_governor_support(&head.0, &model.model, &site, raw.as_bytes())
+            .map(Self)
+            .map_err(js_error)
+    }
     #[wasm_bindgen(js_name=withFrozenScope)]
     pub fn with_frozen_scope(&self, scope: &Self) -> Result<Self, JsValue> {
         self.0

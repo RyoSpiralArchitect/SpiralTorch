@@ -1572,6 +1572,12 @@ class NativeCausalLmSpanKeySelector:
     @property
     def rank_admission_report(self) -> dict[str, Any] | None: ...
     def fit_rank_admission(self, head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: str, plan: str, evidence: Literal["offset", "scores", "lanes"]) -> NativeCausalLmSpanKeySelector: ...
+    def fit_governor_support(self, head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: str, plan: str) -> NativeCausalLmSpanKeySelector:
+        """Fit a bounded field/governor contrast. With combine='paired_margin', supply two examples per unit."""
+        ...
+    def fit_scope_null_residual(self, head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: str, plan: str, evidence: Literal["offset", "scores", "scope_scores", "scope_geometry"]) -> NativeCausalLmSpanKeySelector:
+        """Fit only a contextual correction to the null score of this frozen, gap-only polarized selector."""
+        ...
     def with_rank_admission(self, trained: NativeCausalLmSpanKeySelector) -> NativeCausalLmSpanKeySelector: ...
     @property
     def source_scope_selector_id(self) -> str | None: ...
@@ -1587,6 +1593,11 @@ class NativeCausalLmSpanKeySelector:
     def fit_scope_residual(self, head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, path: str, plan: str) -> NativeCausalLmSpanKeySelector:
         """Rust scope fit. modifier_basis: governed (default), fixed_carrier, governor_interaction, polarized_carrier, or polarized_governed.
         polarized_governed jointly fits independent shared-carrier and governed blocks in each field.
+        To continue from a fitted polarized_carrier selector, call this method on that selector with
+        scope_anchor={"selector_id": original_id, "shared": "frozen"} and polarized_governed; use "trainable" to move both deltas.
+        With set labels, candidate_gap_objective may be "hardest_rival", "empty_guard", or "both".
+        These class-balanced training terms do not change the serving threshold. Active losses appear as
+        initial_final_hardest_rival and/or initial_final_empty_guard in fit_report; omit for the legacy fit.
         fit_report["polar_frame"]["block_traces"] records both unscaled training gap energies.
         polarized_carrier uses fixed training-prior coordinates; fit_report["polar_frame"] reports them for both fields.
         To train against both candidate and null margins, call on the original rank gate with

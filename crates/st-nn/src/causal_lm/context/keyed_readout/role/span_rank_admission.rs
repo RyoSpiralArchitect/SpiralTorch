@@ -47,6 +47,8 @@ pub(super) struct Stored {
     null_cases: usize,
     updates: usize,
     bce_bits: [u32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) scope_null: Option<scope_null::Stored>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -63,6 +65,8 @@ pub struct CausalLmSpanRankAdmissionReport {
     // Widen the stored binary32 exactly for clients whose JSON number is binary64.
     pub initial_balanced_bce: f64,
     pub final_balanced_bce: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_null: Option<CausalLmSpanNullResidualReport>,
 }
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct CausalLmSpanRankAdmissionDecision {
@@ -73,6 +77,12 @@ pub struct CausalLmSpanRankAdmissionDecision {
     pub winner_vs_null: f64,
     pub winner_vs_runner_up: f64,
     pub complete_markers: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unadjusted_null_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_null_logit_shift: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_null_features: Option<Vec<f64>>,
 }
 
 fn squash(x: f64) -> f64 {
@@ -157,6 +167,7 @@ impl Stored {
     pub(super) fn validate(&self, s: &NativeCausalLmSpanKeySelector) -> CausalLmResult<()> {
         let mut original = s.wire.clone();
         original.admission = None;
+        original.support = None;
         original.schema = original.rank_schema().into();
         let source = format!(
             "sha256:{:x}",
@@ -187,6 +198,9 @@ impl Stored {
         {
             return Err("invalid rank admission contract or frozen source pin".into());
         }
+        if let Some(n) = &self.scope_null {
+            n.validate(s)?;
+        }
         Ok(())
     }
     fn report(&self) -> CausalLmSpanRankAdmissionReport {
@@ -202,6 +216,7 @@ impl Stored {
             updates: self.updates,
             initial_balanced_bce: f64::from(f32::from_bits(self.bce_bits[0])),
             final_balanced_bce: f64::from(f32::from_bits(self.bce_bits[1])),
+            scope_null: self.scope_null.as_ref().map(scope_null::Stored::report),
         }
     }
     fn null_score(&self, scores: [f64; 3], lanes: [[f64; 2]; 3], margin: f64) -> f64 {
@@ -258,6 +273,9 @@ impl Stored {
             winner_vs_null: scores[best] - null_score,
             winner_vs_runner_up: scores[best] - second,
             complete_markers,
+            unadjusted_null_score: None,
+            scope_null_logit_shift: None,
+            scope_null_features: None,
         }
     }
 }
@@ -395,6 +413,7 @@ impl NativeCausalLmSpanKeySelector {
             ))?)
         );
         self.attach_admission(Stored {
+            scope_null: None,
             source_selector_id: self.id.clone(),
             lexical_selector_id: self.id.clone(),
             plan_id,
@@ -415,6 +434,7 @@ mod tests {
     #[test]
     fn two_margin_heads_match_dense_and_score_space_differences() {
         let mut gate = Stored {
+            scope_null: None,
             source_selector_id: String::new(),
             lexical_selector_id: String::new(),
             plan_id: String::new(),
@@ -478,8 +498,10 @@ mod tests {
                 residual::Objective::None,
                 None,
                 &[],
-                Some(&aux),
-                None,
+                &fit::Auxiliary {
+                    decision: Some(&aux),
+                    ..Default::default()
+                },
             )
         };
         let w = [0.4, -0.1, 0.2, 0.3];
@@ -507,6 +529,7 @@ mod tests {
         let init = 0.6184724_f32;
         let last = 0.61498225_f32;
         let stored = Stored {
+            scope_null: None,
             source_selector_id: String::new(),
             lexical_selector_id: String::new(),
             plan_id: String::new(),

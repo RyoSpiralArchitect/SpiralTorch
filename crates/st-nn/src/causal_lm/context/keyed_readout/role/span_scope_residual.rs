@@ -75,6 +75,8 @@ pub struct CausalLmSpanKeyResidualPlan {
     decision_margin_gate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope_anchor: Option<anchor::Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_gap_objective: Option<candidate_gap::Mode>,
 }
 impl CausalLmSpanKeyResidualPlan {
     pub const MAX_BYTES: usize = CausalLmSpanKeyFitPlan::MAX_BYTES;
@@ -98,6 +100,7 @@ impl CausalLmSpanKeyResidualPlan {
             quartets: Vec::new(),
             decision_margin_gate: None,
             scope_anchor: None,
+            candidate_gap_objective: None,
         };
         plan.admit()?;
         Ok(plan)
@@ -119,6 +122,13 @@ impl CausalLmSpanKeyResidualPlan {
             selector_id: selector_id.into(),
             shared,
         });
+        self.admit()?;
+        Ok(self)
+    }
+    /// Target the strongest rival on unique labels, guard the runner-up gap on empty sets, or both.
+    /// This training-only term never changes the serving gate or its threshold.
+    pub fn with_candidate_gap_objective(mut self, name: &str) -> CausalLmResult<Self> {
+        self.candidate_gap_objective = Some(candidate_gap::Mode::parse(name)?);
         self.admit()?;
         Ok(self)
     }
@@ -165,6 +175,13 @@ impl CausalLmSpanKeyResidualPlan {
     }
     fn admit(&self) -> CausalLmResult<()> {
         self.fit.controls()?;
+        if self.candidate_gap_objective.is_some()
+            && (self.set_supervision.is_none() || self.decision_margin_gate.is_some())
+        {
+            return Err(
+                "candidate gap training needs set labels and no additional decision margin".into(),
+            );
+        }
         if self.scope_anchor.as_ref().is_some_and(|a| {
             !valid_id(&a.selector_id)
                 || self.modifier_basis.feature() != Feature::LocalPolarizedGoverned
@@ -505,6 +522,16 @@ impl NativeCausalLmSpanKeySelector {
             required: f64::from(p.min_margin),
             positives: cases.len() - nulls,
         });
+        let candidate_gap = plan
+            .candidate_gap_objective
+            .zip(targets.as_ref())
+            .map(|(mode, t)| candidate_gap::Batch::new(mode, &t.eligible, f64::from(p.min_margin)))
+            .transpose()?;
+        let aux = fit::Auxiliary {
+            decision: decision.as_ref(),
+            anchor_lanes: anchor_lanes.as_deref(),
+            candidate_gap: candidate_gap.as_ref(),
+        };
         let pass = |w: &[f64]| {
             fit::grouped_gradient(
                 &ctx,
@@ -516,18 +543,19 @@ impl NativeCausalLmSpanKeySelector {
                 plan.pair_objective,
                 targets.as_ref(),
                 &plan.quartets,
-                decision.as_ref(),
-                anchor_lanes.as_deref(),
+                &aux,
             )
         };
         let mut initial = 0.;
         let mut initial_crossed = 0.;
         let mut initial_margins = [0.; 2];
+        let mut first_gaps = [0.; 2];
         let mut first = [0.; 2];
         for step in 0..p.epochs {
             let result = pass(&w);
             if step == 0 {
                 initial = result.ce;
+                first_gaps = result.candidate_losses;
                 initial_crossed = result.pair;
                 initial_margins = result.margins;
                 first = [result.bce, result.anchor_mse];
@@ -550,7 +578,9 @@ impl NativeCausalLmSpanKeySelector {
             .as_ref()
             .map(|s| eligibility::Stored::new(s, first, [last.bce, last.anchor_mse]));
         Self::new(Wire {
-            schema: if source.is_some() {
+            schema: if candidate_gap.is_some() {
+                CANDIDATE_GAP_SCHEMA
+            } else if source.is_some() {
                 ANCHOR_SCHEMA
             } else if feature == Feature::LocalPolarizedGoverned {
                 BLOCK_SCHEMA
@@ -585,6 +615,7 @@ impl NativeCausalLmSpanKeySelector {
                 .map(|(p, s)| anchor::Stored::new(p, s))
                 .transpose()?,
             admission: None,
+            support: None,
             frozen: Some(Frozen {
                 lexical_selector_id: self.id.clone(),
                 lexical_json: self.to_json()?,
@@ -598,6 +629,9 @@ impl NativeCausalLmSpanKeySelector {
                 updates: p.epochs,
                 ce_bits: [initial, ce].map(|v| [v.to_bits() as u32, (v.to_bits() >> 32) as u32]),
                 feature_work,
+                candidate_gap: plan.candidate_gap_objective.map(|mode| {
+                    candidate_gap::Stored::new(mode, first_gaps, last.candidate_losses)
+                }),
                 polar_frame,
                 decision_margin: plan
                     .decision_margin_gate

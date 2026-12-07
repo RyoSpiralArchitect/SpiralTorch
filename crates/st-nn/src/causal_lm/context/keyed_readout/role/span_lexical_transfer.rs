@@ -69,6 +69,7 @@ impl NativeCausalLmSpanKeySelector {
                 | DECISION_MARGIN_SCHEMA
                 | BLOCK_SCHEMA
                 | ANCHOR_SCHEMA
+                | CANDIDATE_GAP_SCHEMA
         ) || scope.wire.set.is_none()
             || !matches!(self.wire.schema.as_str(), SCHEMA | CARRIER_SCHEMA)
             || self.wire.mode != Mode::Both

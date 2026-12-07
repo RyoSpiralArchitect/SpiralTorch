@@ -9,10 +9,10 @@ pub use inventory::{
     CausalLmSpanEligibilityReport, CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy,
     CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport,
     CausalLmSpanKeyResidualPlan, CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork,
-    CausalLmSpanPolarFrameReport, CausalLmSpanRankAdmissionDecision,
-    CausalLmSpanRankAdmissionReport, CausalLmSpanResidualDecision, CausalLmSpanRivalPlan,
-    CausalLmSpanRivalReport, CausalLmSpanRivalRow, NativeCausalLmSpanInventory,
-    NativeCausalLmSpanKeySelector,
+    CausalLmSpanNullResidualReport, CausalLmSpanPolarFrameReport,
+    CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
+    CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
+    CausalLmSpanRivalRow, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
 };
 use st_core::inference::token_decoding::{greedy_token_id_f32, TokenDecodingConfig};
 

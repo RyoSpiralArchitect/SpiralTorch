@@ -11,10 +11,13 @@ mod context_features;
 pub use context_features::CausalLmSpanMarkerWork;
 use context_features::{Feature, Table};
 
+#[path = "span_candidate_gap.rs"]
+mod candidate_gap;
 #[path = "span_crossed_scope.rs"]
 mod crossed;
 #[path = "span_decision_margin.rs"]
 mod decision_margin;
+const CANDIDATE_GAP_SCHEMA: &str = "spiraltorch.span_key_selector.candidate_gap.v1";
 #[path = "span_rival_geometry.rs"]
 mod rival_geometry;
 pub use rival_geometry::{CausalLmSpanRivalPlan, CausalLmSpanRivalReport, CausalLmSpanRivalRow};
@@ -22,6 +25,9 @@ pub use rival_geometry::{CausalLmSpanRivalPlan, CausalLmSpanRivalReport, CausalL
 mod anchor;
 #[path = "span_governor_blocks.rs"]
 mod blocks;
+#[path = "span_governor_support.rs"]
+mod support;
+const SUPPORT_SCHEMA: &str = "spiraltorch.span_key_selector.local_governor_support.v1";
 #[path = "span_modifier_contrast.rs"]
 mod modifier;
 #[path = "span_polar_transport.rs"]
@@ -38,6 +44,10 @@ const CONTRAST_SCHEMA: &str = "spiraltorch.span_key_selector.modifier_contrast.v
 
 #[path = "span_rank_admission.rs"]
 mod admission;
+#[path = "span_scope_null.rs"]
+mod scope_null;
+pub use scope_null::CausalLmSpanNullResidualReport;
+const SCOPE_NULL_SCHEMA: &str = "spiraltorch.span_key_selector.scope_null_residual.v1";
 pub use admission::{CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport};
 const ADMISSION_SCHEMA: &str = "spiraltorch.span_key_selector.rank_admission.v1";
 
@@ -99,6 +109,8 @@ struct Wire {
     admission: Option<admission::Stored>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     anchor: Option<anchor::Stored>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    support: Option<support::Stored>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -138,6 +150,9 @@ pub struct CausalLmSpanKeyDecision {
     pub eligibility: Option<CausalLmSpanEligibilityDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<CausalLmSpanRankAdmissionDecision>,
+    /// Signed support corrections by candidate and field (prefix, header), before admission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub governor_support: Option<[[f64; 2]; 3]>,
 }
 
 pub struct NativeCausalLmSpanKeySelector {
@@ -174,7 +189,16 @@ fn choose(scores: [f64; 3], required: f64) -> (f64, Option<usize>) {
 
 impl Wire {
     fn admission_schema(&self) -> &'static str {
-        if self.set.as_ref().is_some_and(|s| !s.gap_only()) {
+        if let Some(support) = &self.support {
+            return support.schema();
+        }
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|g| g.scope_null.is_some())
+        {
+            SCOPE_NULL_SCHEMA
+        } else if self.set.as_ref().is_some_and(|s| !s.gap_only()) {
             SINGLETON_GATE_SCHEMA
         } else {
             ADMISSION_SCHEMA
@@ -183,6 +207,8 @@ impl Wire {
     fn rank_schema(&self) -> &'static str {
         if self.transfer.is_some() {
             TRANSFER_SCHEMA
+        } else if self.report.candidate_gap.is_some() {
+            CANDIDATE_GAP_SCHEMA
         } else if self.anchor.is_some() {
             ANCHOR_SCHEMA
         } else if self.features == Feature::LocalPolarizedGoverned {
@@ -227,6 +253,12 @@ impl NativeCausalLmSpanKeySelector {
                 .as_ref()
                 .is_some_and(|s| !wire.features.is_scope() || !s.valid(&report))
             || (wire.frozen.is_some() != wire.features.is_scope())
+            || wire.report.candidate_gap.as_ref().is_some_and(|g| {
+                wire.set.is_none()
+                    || wire.frozen.is_none()
+                    || wire.report.decision_margin.is_some()
+                    || !g.valid()
+            })
             || (wire.report.decision_margin.is_some()
                 && (wire.set.is_none() || wire.frozen.is_none()))
             || (wire.report.polar_frame.is_some() != wire.features.polar())
@@ -285,6 +317,9 @@ impl NativeCausalLmSpanKeySelector {
         };
         if let Some(g) = &s.wire.admission {
             g.validate(&s)?;
+        }
+        if let Some(support) = &s.wire.support {
+            support.validate(&s.wire)?;
         }
         Ok(s)
     }
@@ -377,6 +412,20 @@ impl NativeCausalLmSpanKeySelector {
         cache: Option<&marker_cache::Local>,
         observe: impl FnOnce(&Table, [[usize; 2]; 3]),
     ) -> CausalLmResult<CausalLmSpanKeyDecision> {
+        self.decide_inner(model, c, fields, mask, cache, observe, None)
+            .map(|(d, _)| d)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn decide_inner(
+        &self,
+        model: &NativeCausalLm,
+        c: &[Shared; 3],
+        fields: [&[usize]; 2],
+        mask: usize,
+        cache: Option<&marker_cache::Local>,
+        observe: impl FnOnce(&Table, [[usize; 2]; 3]),
+        collect_null: Option<bool>,
+    ) -> CausalLmResult<(CausalLmSpanKeyDecision, Option<scope_null::Observation>)> {
         let w = self.wire.width;
         let mut table = Table::new(w, self.wire.features);
         let mut m = table.markers(c, fields, mask);
@@ -455,8 +504,15 @@ impl NativeCausalLmSpanKeySelector {
             } else {
                 (increments, None, root_lanes, m)
             };
+        let governor_support = self
+            .wire
+            .support
+            .as_ref()
+            .map(|a| a.corrections(c, fields, &table, m));
+        let scores =
+            governor_support.map_or(scores, |d| anchor::add(scores, d.map(|v| v[0] + v[1])));
         let required_gap = f64::from(f32::from_bits(self.wire.min_margin_bits));
-        let admission = self.wire.admission.as_ref().map(|g| {
+        let mut admission = self.wire.admission.as_ref().map(|g| {
             g.decision(
                 scores,
                 lanes,
@@ -464,6 +520,31 @@ impl NativeCausalLmSpanKeySelector {
                 lex_keys.iter().flatten().all(|&v| v != 0),
             )
         });
+        let trained = self
+            .wire
+            .admission
+            .as_ref()
+            .and_then(|g| g.scope_null.as_ref());
+        let mut null_observation = None;
+        if let (Some(geometry), Some(gate), Some(res)) = (
+            collect_null.or_else(|| trained.map(scope_null::Stored::geometry)),
+            admission.as_mut(),
+            residual.as_ref(),
+        ) {
+            null_observation = scope_null::Observation::read(
+                scores,
+                required_gap,
+                scoped,
+                res,
+                gate,
+                &table,
+                m,
+                geometry,
+            );
+            if let (Some(o), Some(fit)) = (&null_observation, trained) {
+                fit.apply(o, scores, gate);
+            }
+        }
         let (best_gap, proposed) = choose_against(
             scores,
             admission.as_ref().map_or(0., |a| a.null_score),
@@ -478,18 +559,22 @@ impl NativeCausalLmSpanKeySelector {
             !eligibility.as_ref().is_some_and(|e| e.vetoed)
                 && admission.as_ref().is_none_or(|a| a.complete_markers)
         });
-        Ok(CausalLmSpanKeyDecision {
-            selector_id: self.id.clone(),
-            candidate_ids: c.map(|x| x.id),
-            scores,
-            best_gap,
-            required_gap,
-            dropped_id: drop.map(|i| c[i].id),
-            feature_work,
-            residual,
-            eligibility,
-            admission,
-        })
+        Ok((
+            CausalLmSpanKeyDecision {
+                selector_id: self.id.clone(),
+                candidate_ids: c.map(|x| x.id),
+                scores,
+                best_gap,
+                required_gap,
+                dropped_id: drop.map(|i| c[i].id),
+                feature_work,
+                residual,
+                eligibility,
+                admission,
+                governor_support,
+            },
+            null_observation,
+        ))
     }
     /// Admit the parent, grammar, KV budget and horizon before copying foreign IDs.
     pub fn input_count(
