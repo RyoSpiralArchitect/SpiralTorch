@@ -46,7 +46,7 @@ compares it against a real wasm32 module. For checkpoint handoff, use the
 set `ST_REQUIRE_GPT2_BLOB=1` on the [full Node suite](../../bindings/st-wasm/tests/native_causal_lm_node.mjs)
 to require the optional Blob loader. No model download, PyTorch, or NumPy is needed.
 
-At the [jointly exercised source](https://github.com/RyoSpiralArchitect/SpiralTorch/commit/bce2ea3d601feff02a3e18c061c34dfb9a3ffe91), 747
+At the [jointly exercised source](https://github.com/RyoSpiralArchitect/SpiralTorch/commit/c9f38e40068ee18ca0477451449bbd10070da029), 747
 causal-LM tests passed (3 ignored). Python ran 38 bound-role, 5 paired-bank and
 2 untied-head tests. Seeded Python/WASM/Python resume selected the same next
 IDs; the separate content checkpoint round trip also passed. All nine
