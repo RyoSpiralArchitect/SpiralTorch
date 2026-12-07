@@ -1,6 +1,43 @@
 //! A common ascent direction in raw margin units, not equal-angle geometry.
 use super::norm;
-use crate::causal_lm::common_geometry::hull::dot;
+
+// For a unit step, either lane's slope is an upper bound on the worse slope.
+// Thus every convex combination of the raw gradients bounds the optimum from
+// above by its norm. Enclose both sides independently of the ray construction.
+fn certified(strong: &[f64], weak: &[f64], d: &[f64], weight: f64) -> bool {
+    if !(0.0..=1.0).contains(&weight) {
+        return false;
+    }
+    let top = strong.iter().chain(weak).fold(0f64, |m, x| m.max(x.abs()));
+    let power = f64::from_bits(top.to_bits() & (0x7ff_u64 << 52)).max(f64::MIN_POSITIVE);
+    let (mut a_lo, mut b_lo, mut d2_hi, mut hull2_hi) = (0., 0., 0., 0.);
+    for ((&a, &b), &x) in strong.iter().zip(weak).zip(d) {
+        let (p, q) = (a / power, b / power);
+        // Power-of-two scaling is exact unless it rounds into the subnormal range.
+        if (a != 0. && !p.is_normal()) || (b != 0. && !q.is_normal()) {
+            return false;
+        }
+        a_lo = p.mul_add(x, a_lo).next_down();
+        b_lo = q.mul_add(x, b_lo).next_down();
+        d2_hi = x.mul_add(x, d2_hi).next_up();
+        // The exact dual coordinate is q + weight*(p-q), including when p and
+        // q almost cancel. The retained interval also encloses subtraction error.
+        let m = if weight == 0. {
+            q.abs()
+        } else if weight == 1. {
+            p.abs()
+        } else {
+            let delta = p - q;
+            let lo = weight.mul_add(delta.next_down(), q).next_down();
+            let hi = weight.mul_add(delta.next_up(), q).next_up();
+            lo.abs().max(hi.abs())
+        };
+        hull2_hi = m.mul_add(m, hull2_hi).next_up();
+    }
+    let lower = (a_lo.min(b_lo) / d2_hi.sqrt().next_up()).next_down();
+    let upper = hull2_hi.sqrt().next_up();
+    lower > 0. && upper.is_finite() && lower >= (upper * (1. - 1e-10)).next_up()
+}
 
 pub(super) fn ray(a: &[f64], b: &[f64], norms: [f64; 2]) -> (Vec<f64>, f64) {
     let none = || (Vec::new(), 0.);
@@ -34,11 +71,8 @@ pub(super) fn ray(a: &[f64], b: &[f64], norms: [f64; 2]) -> (Vec<f64>, f64) {
     if n == 0. || !n.is_finite() {
         return none();
     }
-    // Measured worst slope is a lower bound. The corresponding convex combination
-    // of the raw gradients gives an upper bound in units of the weaker norm.
-    let lower = ((dot(&u, &direction) / n) / ratio).min(dot(&v, &direction) / n);
-    let upper = n / (wv + ratio * wu);
-    if !lower.is_finite() || lower <= 0. || (upper - lower).abs() > 1e-10 * upper {
+    let weight = (ratio * wu) / (wv + ratio * wu);
+    if !certified(strong, weak, &direction, weight) {
         return none();
     }
     (direction, n)
@@ -73,5 +107,18 @@ mod tests {
         assert!(unit(&[2., 0.], &[0., 0.]).is_none());
         let p = unit(&[2., 0.], &[-1., 1.]).unwrap();
         assert!(p[0] > 0. && (2. * p[0] - (p[1] - p[0])).abs() < 1e-13);
+    }
+
+    #[test]
+    fn normalized_cancellation_cannot_certify_a_raw_descent_or_a_false_upper_bound() {
+        let k = 2f64.powi(58);
+        let n = 3. * 2f64.powi(51);
+        for (a, b) in [
+            ([k, 7. * k, -8. * k, -1.], [1.; 4]),
+            ([n + 1., n, n + 2., n], [-n, -n - 1., -n, -n - 2.]),
+        ] {
+            assert!(unit(&a, &b).is_none());
+            assert!(unit(&b, &a).is_none());
+        }
     }
 }

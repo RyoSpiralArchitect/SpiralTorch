@@ -340,7 +340,11 @@ impl NativeCausalLmKeyedReadout {
     ) -> Result<String, JsValue> {
         use st_nn::causal_lm::{CausalLmPairedRoleDirection, CausalLmPairedRoleStepOptions};
         let (b, d) = role_vectors(shared, role, self.width())?;
-        let direction = bounded_json_string_from_js(direction, 8, "paired role direction")?;
+        let direction = bounded_json_string_from_js(
+            direction,
+            CausalLmPairedRoleDirection::MAX_NAME_BYTES,
+            "paired role direction",
+        )?;
         let options = CausalLmPairedRoleStepOptions {
             gain: gain_value(gain)?,
             site: role_site(site)?,

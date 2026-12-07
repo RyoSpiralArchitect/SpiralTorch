@@ -16,13 +16,29 @@ pub enum CausalLmPairedRoleDirection {
 }
 
 impl CausalLmPairedRoleDirection {
-    pub fn from_name(name: &str) -> CausalLmResult<Self> {
-        match name {
-            "common" => Ok(Self::Common),
-            "weakest" => Ok(Self::Weakest),
-            "raw_maximin" => Ok(Self::RawMaximin),
-            _ => Err("paired role direction must be common, weakest or raw_maximin".into()),
+    const NAMES: [(Self, &'static str); 3] = [
+        (Self::Common, "common"),
+        (Self::Weakest, "weakest"),
+        (Self::RawMaximin, "raw_maximin"),
+    ];
+
+    pub const MAX_NAME_BYTES: usize = {
+        let (mut i, mut max) = (0, 0);
+        while i < Self::NAMES.len() {
+            let len = Self::NAMES[i].1.len();
+            if len > max {
+                max = len;
+            }
+            i += 1;
         }
+        max
+    };
+
+    pub fn from_name(name: &str) -> CausalLmResult<Self> {
+        Self::NAMES
+            .into_iter()
+            .find_map(|(value, s)| (s == name).then_some(value))
+            .ok_or_else(|| "paired role direction must be common, weakest or raw_maximin".into())
     }
 }
 
