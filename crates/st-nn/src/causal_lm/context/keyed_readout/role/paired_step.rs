@@ -1,3 +1,4 @@
+pub(super) use super::super::margin::serialize_role;
 use super::super::margin::{exact_sum, norm, rounded_step, stored_distance};
 use super::*;
 
@@ -56,14 +57,6 @@ pub struct CausalLmPairedRoleStep {
     /// Candidate on acceptance; otherwise the original role, unchanged.
     #[serde(serialize_with = "serialize_role")]
     pub next_role: Vec<f32>,
-}
-
-pub(super) fn serialize_role<S: serde::Serializer>(role: &[f32], s: S) -> Result<S::Ok, S::Error> {
-    if s.is_human_readable() {
-        s.collect_seq(role.iter().copied().map(f64::from))
-    } else {
-        role.serialize(s)
-    }
 }
 
 pub(super) fn margin_change([a, b]: [f64; 2], [c, d]: [f64; 2]) -> f64 {
