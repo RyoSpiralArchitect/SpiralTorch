@@ -39,7 +39,7 @@ impl NativeCausalLmBoundRoleArtifact {
         &self,
         readout: &NativeCausalLmBoundRoleReadout,
     ) -> CausalLmResult<CausalLmBoundRoleContentPrecision> {
-        self.validate_readout(readout)?;
+        self.validate_origin(readout)?;
         if self.payload.site != CausalLmRoleSite::Normalized {
             return Err("content precision needs the normalized role site".into());
         }
@@ -50,7 +50,11 @@ impl NativeCausalLmBoundRoleArtifact {
             .decode()?;
         let (view, _) = readout.layout();
         let tokens = readout.bound_token_ids();
-        let weights = view.output_weight_rows(tokens)?;
+        // Two bound positions may contain the same token; this is not a pairwise gap objective.
+        let weights = [
+            view.output_weight_row(tokens[0])?,
+            view.output_weight_row(tokens[1])?,
+        ];
         let scale = view.role_route()?.scale;
         let gain = f32::from_bits(self.payload.gain_bits);
         let row = view.normalized_role_row(&view.cued_row(&self.shared, gain)?)?;

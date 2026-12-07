@@ -357,6 +357,9 @@ class BoundRoleTest(unittest.TestCase):
         )
         targets = [{"token_id": 7, "foil_id": 3}, {"token_id": 4}, {"token_id": 1}]
         prepared = readout.prepare_continuation(json.dumps({"targets": targets}))
+        plain = readout.prepare_continuation(json.dumps({"targets": [{"token_id": t["token_id"]} for t in targets]}))
+        self.assertEqual(plain.training_example_id, prepared.training_example_id)
+        self.assertNotEqual(plain.preparation_id, prepared.preparation_id)
         self.assertIsInstance(prepared, st.NativeCausalLmPreparedBoundRoleContinuation)
         self.assertEqual(prepared.target_count, 3)
         self.assertIn("NativeCausalLmPreparedBoundRoleContinuation", st.__all__)

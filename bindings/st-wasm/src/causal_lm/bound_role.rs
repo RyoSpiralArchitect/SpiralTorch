@@ -129,6 +129,11 @@ impl NativeCausalLmBoundRoleNllCases {
 
 #[wasm_bindgen]
 impl NativeCausalLmPreparedBoundRoleContinuation {
+    #[wasm_bindgen(getter, js_name = trainingExampleId)]
+    pub fn training_example_id(&self) -> String {
+        self.0.training_example_id().to_owned()
+    }
+
     #[wasm_bindgen(getter, js_name = preparationId)]
     pub fn preparation_id(&self) -> String {
         self.0.preparation_id().to_owned()

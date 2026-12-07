@@ -31,6 +31,97 @@ fn gain(
     NativeCausalLmBoundRoleArtifact::from_json(s.as_bytes(), &id)
 }
 #[test]
+fn preparations_distinguish_binding_slots_but_teacher_identity_ignores_foils() {
+    let m = attach(load(), SITE)
+        .with_readout_accumulator(CausalLmReadoutAccumulator::F64)
+        .with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let view = |positions| {
+        m.prepare_bound_role_readout(
+            SITE,
+            &[2, 1, 7, 7, 3],
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions,
+                axes: vec![0, 1, 2, 3],
+            },
+        )
+        .unwrap()
+    };
+    let prepare = |v: &NativeCausalLmBoundRoleReadout, token_id, foil_id| {
+        v.prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+            targets: vec![CausalLmBoundRoleContinuationTarget { token_id, foil_id }],
+        })
+        .unwrap()
+    };
+    let left = view([2, 4]);
+    let right = view([3, 4]);
+    assert_eq!(left.features(), right.features());
+    let a = prepare(&left, 7, None);
+    let b = prepare(&right, 7, None);
+    let foil = prepare(&left, 7, Some(3));
+    assert_ne!(a.preparation_id(), b.preparation_id());
+    assert_ne!(a.training_example_id(), b.training_example_id());
+    assert_ne!(a.preparation_id(), foil.preparation_id());
+    assert_eq!(a.training_example_id(), foil.training_example_id());
+    assert_ne!(
+        a.training_example_id(),
+        prepare(&left, 3, None).training_example_id()
+    );
+
+    let repeated = view([2, 3]);
+    let art = original(&repeated);
+    let report = art.normalized_content_precision(&repeated).unwrap();
+    let row = art.role_logits(&repeated).unwrap();
+    assert_eq!(report.tokens, [7, 7]);
+    assert_eq!(report.forward.reference_cast_logits, [f64::from(row[7]); 2]);
+}
+
+#[test]
+fn invalid_companion_origin_is_rejected_before_any_case_warms_the_head() {
+    let m = attach(load(), SITE).with_readout_accumulator(CausalLmReadoutAccumulator::F64);
+    let ids = [2, 1, 7, 0, 3];
+    let v = m
+        .prepare_bound_role_readout(
+            SITE,
+            &ids,
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: [2, 4],
+                axes: vec![0, 1, 2, 3],
+            },
+        )
+        .unwrap()
+        .observe_companions(&ids, [1, 3], 1, 3)
+        .unwrap();
+    let artifact = original(&v).with_companion_link(&v).unwrap();
+    let good = sample(&v, 3);
+    let late = sample(&v.with_suffix(&[7]).unwrap(), 3);
+    let bank =
+        CausalLmBoundRoleNllPlan::from_json(br#"{"max_distance":0,"cases":[{},{}]}"#).unwrap();
+    assert!(m.backward_head.get().is_none());
+    assert!(artifact
+        .propose_continuation_nll_step(&[&good, &late], &bank)
+        .is_err());
+    assert!(m.backward_head.get().is_none());
+    let single =
+        CausalLmBoundRoleNllPlan::from_json(br#"{"max_distance":0,"cases":[{}]}"#).unwrap();
+    artifact
+        .propose_continuation_nll_step(&[&good], &single)
+        .unwrap();
+    assert!(m.backward_head.get().is_some());
+}
+
+#[test]
 fn content_precision_follows_the_deployed_source_plane_on_the_first_decision() {
     let v = attach(load(), SITE)
         .with_readout_accumulator(CausalLmReadoutAccumulator::F64)
@@ -203,6 +294,13 @@ fn trained_source_plane_composes_with_later_landmarks_and_only_changes_first_dec
         fade_steps: 1,
         final_scale: 0.,
     });
+    let released = a.score_source_plane(&trained, &forms, Full, z).unwrap();
+    let held = a.score_source_plane(&trained, &forms, Full, None).unwrap();
+    assert_eq!(released.role_release, z);
+    assert_eq!(released.role_scale, 0.);
+    assert_eq!(held.role_release, None);
+    assert_eq!(held.role_scale, 1.);
+    assert_eq!(released.route_scale, held.route_scale);
     assert_eq!(
         a.decision_logits(&trained, 1, z).unwrap(),
         a.decision_logits(&c, 1, z).unwrap()

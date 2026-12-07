@@ -38,6 +38,10 @@ pub struct CausalLmSourcePlaneScore {
     pub artifact_id: String,
     pub source_ids: [usize; 2],
     pub route_scale: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_release: Option<CausalLmBoundRoleRelease>,
+    /// Scale applied at the first scored decision, independently of the cue route.
+    pub role_scale: f64,
     pub form_ids: Vec<usize>,
     pub target: usize,
     pub greedy: usize,
@@ -183,6 +187,8 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 artifact_id: a.id.clone(),
                 source_ids: ids,
                 route_scale: f64::from(site.role_route()?.scale),
+                role_release: release,
+                role_scale: scale,
                 form_ids,
                 target,
                 greedy: raw.top,

@@ -179,6 +179,7 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmPreparedBoundRoleContinuation {
+        readonly trainingExampleId: string;
         scoreSourcePlaneJson(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', releaseJson?: string | null): string;
         proposeSourcePlaneStep(role: NativeCausalLmBoundRoleArtifact, forms: Uint32Array, objective: 'full' | 'membership' | 'conditional', maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         scoreCenteredDecisionPairJson(other: NativeCausalLmPreparedBoundRoleContinuation, role: NativeCausalLmBoundRoleArtifact, decision: number, mix: number, releaseJson?: string | null): string;

@@ -134,6 +134,12 @@ export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
     const evalPlan = {targets:[{token_id:7,foil_id:3},{token_id:4},{token_id:1}]};
     const schedule = {hold_steps:1,fade_steps:2,final_scale:0};
     const evalPrepared = own(view.prepareContinuation(JSON.stringify(evalPlan)));
+    const withoutFoils = own(view.prepareContinuation(JSON.stringify({
+      targets: evalPlan.targets.map(({token_id}) => ({token_id})),
+    })));
+    need(evalPrepared.trainingExampleId.startsWith('sha256:')
+      && evalPrepared.trainingExampleId === withoutFoils.trainingExampleId
+      && evalPrepared.preparationId !== withoutFoils.preparationId, 'teacher example identity');
     const score = JSON.parse(evalPrepared.scoreJson(artifact,JSON.stringify(schedule)));
     const constantScore = JSON.parse(evalPrepared.scoreJson(artifact));
     need(score.preparation_id === evalPrepared.preparationId && evalPrepared.targetCount === 3

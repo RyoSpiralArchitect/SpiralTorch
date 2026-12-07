@@ -46,6 +46,7 @@ impl CausalLmBoundRoleContinuationPlan {
 pub struct NativeCausalLmPreparedBoundRoleContinuation {
     snapshots: Vec<NativeCausalLmBoundRoleReadout>,
     targets: Vec<CausalLmBoundRoleContinuationTarget>,
+    training_example_id: String,
     preparation_id: String,
 }
 
@@ -118,12 +119,26 @@ impl NativeCausalLmBoundRoleReadout {
             .checked_mul(steps)
             .filter(|&n| n <= CausalLmBoundRoleReleasePlan::MAX_SNAPSHOT_VALUES)
             .ok_or("bound role continuation exceeds retained prefix budget")?;
-        let mut hash = Sha256::new();
-        hash.update(b"spiraltorch.bound_role.continuation.v1\0");
-        hash.update(readout_id(self)?.as_bytes());
-        hash.update((steps as u64).to_le_bytes());
+        let binding = self.layout().1;
+        let mut teacher = Sha256::new();
+        teacher.update(b"spiraltorch.bound_role.training_example.v1\0");
+        teacher.update(readout_id(self)?.as_bytes());
+        for position in binding.positions {
+            teacher.update((position as u64).to_le_bytes());
+        }
+        teacher.update((binding.axes.len() as u64).to_le_bytes());
+        for &axis in &binding.axes {
+            teacher.update((axis as u64).to_le_bytes());
+        }
+        teacher.update((steps as u64).to_le_bytes());
         for t in &plan.targets {
-            hash.update((t.token_id as u64).to_le_bytes());
+            teacher.update((t.token_id as u64).to_le_bytes());
+        }
+        let training_example_id = format!("sha256:{:x}", teacher.finalize());
+        let mut hash = Sha256::new();
+        hash.update(b"spiraltorch.bound_role.continuation.v2\0");
+        hash.update(training_example_id.as_bytes());
+        for t in &plan.targets {
             hash.update([u8::from(t.foil_id.is_some())]);
             if let Some(id) = t.foil_id {
                 hash.update((id as u64).to_le_bytes());
@@ -140,6 +155,7 @@ impl NativeCausalLmBoundRoleReadout {
         Ok(NativeCausalLmPreparedBoundRoleContinuation {
             snapshots,
             targets: plan.targets.clone(),
+            training_example_id,
             preparation_id: format!("sha256:{:x}", hash.finalize()),
         })
     }
@@ -252,6 +268,11 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         &self.preparation_id
     }
 
+    /// Origin, binding slots/axes and teacher IDs. Optional scoring foils are not training data.
+    pub fn training_example_id(&self) -> &str {
+        &self.training_example_id
+    }
+
     pub fn target_count(&self) -> usize {
         self.targets.len()
     }
@@ -301,7 +322,7 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         if protect_foils && !self.targets.iter().any(|t| t.foil_id.is_some()) {
             return Err("bound role NLL foil protection requires an explicit foil".into());
         }
-        artifact.validate_readout(&self.snapshots[0])
+        artifact.validate_origin(&self.snapshots[0])
     }
 
     pub(super) fn score_pass(

@@ -322,6 +322,11 @@ struct PyPreparedBoundRoleContinuation(NativeCausalLmPreparedBoundRoleContinuati
 #[pymethods]
 impl PyPreparedBoundRoleContinuation {
     #[getter]
+    fn training_example_id(&self) -> &str {
+        self.0.training_example_id()
+    }
+
+    #[getter]
     fn preparation_id(&self) -> &str {
         self.0.preparation_id()
     }
