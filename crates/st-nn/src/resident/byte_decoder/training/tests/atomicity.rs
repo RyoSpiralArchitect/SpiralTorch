@@ -48,15 +48,24 @@ fn report_row(label: &str, forward: &ResidentByteDecoderForward, row: usize) {
 }
 
 pub(super) fn check(
-    old: &[f32],
-    new: &[f32],
+    forward: &ResidentByteDecoderForward,
+    recovered: &ResidentByteDecoderForward,
     shape: [usize; 2],
     geometry: bool,
     fault: usize,
-    forward: &ResidentByteDecoderForward,
-    recovered: &ResidentByteDecoderForward,
 ) {
-    if let Some((i, reason)) = first_error(old, new, shape) {
+    let read_logits = |label, pass: &ResidentByteDecoderForward| {
+        read(pass.prediction()).unwrap_or_else(|error| {
+            if matches!(error, GpuTensorError::NonFinite) {
+                // This guard has no failing coordinate. Sample only the first row.
+                report_row(label, pass, 0);
+            }
+            panic!("{label} prediction read failed: geometry={geometry} rejected_slot={fault}: {error}");
+        })
+    };
+    let old = read_logits("original", forward);
+    let new = read_logits("recovered", recovered);
+    if let Some((i, reason)) = first_error(&old, &new, shape) {
         let row = i / BYTE_LM_VOCAB;
         report_row("original", forward, row);
         report_row("recovered", recovered, row);
@@ -85,6 +94,8 @@ fn exact_replay_and_independent_reference_are_separate_checks() {
     );
 
     let mut shared = good;
+    shared[second_query] = 0.0;
+    assert_eq!(first_error(&shared, &shared, shape), None);
     let second_batch = 3 * BYTE_LM_VOCAB + 7;
     shared[second_batch] = 0.096153595;
     assert_eq!(
