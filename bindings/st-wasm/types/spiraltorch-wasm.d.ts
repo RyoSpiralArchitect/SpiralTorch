@@ -63,7 +63,7 @@ declare module "spiraltorch-wasm" {
     export class NativeCausalLm {
         private constructor();
         static fromGpt2(config: string, weights: Uint8Array): NativeCausalLm;
-        /** Requires wasm-gpt2-blob-import. Reads a tied GPT-2 safetensors Blob or File in bounded slices. */
+        /** Requires wasm-gpt2-blob-import. Reads a GPT-2 Blob in slices; an untied config requires lm_head.weight. */
         static fromGpt2Blob(config: string, weights: Blob): Promise<NativeCausalLm>;
         /** Requires wasm-gpt2-blob-import. Observe or cancel the same staged loader. */
         static startGpt2Blob(config: string, weights: Blob): CausalLmGpt2BlobImport;

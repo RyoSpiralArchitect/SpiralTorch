@@ -2,6 +2,9 @@
 use super::super::bound_prefix::CachedRolePrefix;
 use super::super::suffix_readout::ValueSpans;
 use super::*;
+use crate::causal_lm::span_command::{
+    NativeCausalLmSpanCommandGate, SpanCommandDecision, SpanCommandMode,
+};
 #[path = "bound_span_inventory.rs"]
 mod inventory;
 pub use inventory::{
@@ -15,7 +18,9 @@ pub use inventory::{
     CausalLmSpanRivalRow, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
     NativeCausalLmSpanKeySelector, NativeCausalLmSpanTapDeployment,
 };
-use st_core::inference::token_decoding::{greedy_token_id_f32, TokenDecodingConfig};
+#[path = "span_base_cursor.rs"]
+mod base_cursor;
+use base_cursor::BaseCursor;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -97,19 +102,26 @@ impl CausalLmSpanQueryPolicy {
     }
 }
 
+impl CausalLmSpanQueryObservation {
+    fn admit_anchor_geometry(&mut self, bound: Option<&NativeCausalLmBoundRolePrefix>) {
+        // Distinct token IDs need not have distinct embedding rows.
+        if self.cue_position.is_some() && bound.is_some_and(|p| !p.has_distinct_query_anchors()) {
+            self.reason = "coincident_anchor_embeddings";
+            self.cue_position = None;
+        }
+    }
+}
+
 enum Cursor {
     Located(NativeCausalLmBoundRoleGenerator),
-    Base {
-        row: NativeCausalLmKeyedReadout,
-        previous: Option<usize>,
-        completed: usize,
-    },
+    Base(BaseCursor),
 }
 
 /// A single free-running greedy interface. An abstention bypasses the *whole*
 /// bound-role readout, not just the sparse suffix term. Model adapters stay active.
 pub struct NativeCausalLmSpanQueryGenerator {
     observation: CausalLmSpanQueryObservation,
+    command: Option<SpanCommandDecision>,
     selection: Option<CausalLmSpanKeyDecision>,
     inventory: Option<CausalLmSpanInventoryObservation>,
     parent_id: String,
@@ -135,6 +147,32 @@ impl NativeCausalLmBoundRoleArtifact {
             return Err("invalid span query policy or unsupported companion".into());
         }
         Ok(p)
+    }
+
+    /// Minimum persistent f32 words for this artifact's fixed binding and a single
+    /// greedy query, including a command veto. The last emitted token stays pending.
+    /// Checks shapes, runtime and policy, but neither reads IDs nor reserves memory.
+    pub fn span_query_cache_requirement(
+        &self,
+        model: &NativeCausalLm,
+        path: &str,
+        prefix_tokens: usize,
+        suffix_tokens: usize,
+        max_new_tokens: usize,
+        policy: CausalLmSpanQueryPolicy,
+    ) -> CausalLmResult<usize> {
+        self.query_span(policy)?;
+        let a = model.bound_role_prefix_admission(
+            path,
+            prefix_tokens,
+            CachedRolePrefix::QUOTE_LIMIT,
+            &self.payload.binding,
+        )?;
+        let packed = model.backward_head.get().is_some_and(Result::is_ok);
+        if Runtime::for_model(model, a.slot, packed)? != self.payload.runtime {
+            return Err("span query model or keyed site mismatch".into());
+        }
+        CachedRolePrefix::query_requirement(model, prefix_tokens, suffix_tokens, max_new_tokens, &a)
     }
 
     /// Validate the parent even on an abstention, before an FFI caller copies IDs.
@@ -164,10 +202,54 @@ impl NativeCausalLmBoundRoleArtifact {
         policy: CausalLmSpanQueryPolicy,
         horizon: usize,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
+        self.fixed_query(prefix, ids, policy, horizon, None)
+    }
+
+    /// After the ordinary locator succeeds, optionally veto the whole readout using
+    /// only a single command before the bound key. The same base KV branch is retained.
+    pub fn command_query_generator(
+        &self,
+        gate: &NativeCausalLmSpanCommandGate,
+        mode: SpanCommandMode,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        ids: &[usize],
+        policy: CausalLmSpanQueryPolicy,
+        horizon: usize,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
+        self.fixed_query(prefix, ids, policy, horizon, Some((gate, mode)))
+    }
+
+    fn fixed_query(
+        &self,
+        prefix: &NativeCausalLmBoundRolePrefix,
+        ids: &[usize],
+        policy: CausalLmSpanQueryPolicy,
+        horizon: usize,
+        gate: Option<(&NativeCausalLmSpanCommandGate, SpanCommandMode)>,
+    ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         self.span_query_input_count(prefix, ids.len(), policy, horizon)?;
         let p = self.query_span(policy)?;
         let start = prefix.token_count();
         let mut observation = policy.locate(start, ids, prefix.query_keys(), p);
+        let command = if let Some((gate, mode)) = gate {
+            observation.admit_anchor_geometry(Some(prefix));
+            let token = if observation.reason == "located"
+                && observation.cue_position == start.checked_add(1)
+                && observation.boundary_position == start.checked_add(2)
+            {
+                ids.first().copied()
+            } else {
+                None
+            };
+            let d = gate.decide(&prefix.cache.model, mode, observation.reason, token)?;
+            if observation.cue_position.is_some() && !d.allow_role {
+                observation.cue_position = None;
+                observation.reason = d.reason;
+            }
+            Some(d)
+        } else {
+            None
+        };
         let cursor = self.start_observed_query(
             &prefix.cache,
             Some(prefix),
@@ -181,8 +263,14 @@ impl NativeCausalLmBoundRoleArtifact {
         h.update(self.artifact_id().as_bytes());
         h.update((policy.boundary_id as u64).to_le_bytes());
         h.update((policy.max_query_tokens as u64).to_le_bytes());
+        if let Some(d) = &command {
+            h.update(b"span_command_gate.v1\0");
+            h.update(d.gate_id.as_bytes());
+            h.update(d.mode.name().as_bytes());
+        }
         Ok(NativeCausalLmSpanQueryGenerator {
             observation,
+            command,
             inventory: None,
             selection: None,
             parent_id: self.artifact_id().to_owned(),
@@ -202,13 +290,7 @@ impl NativeCausalLmBoundRoleArtifact {
         p: ValueSpans,
     ) -> CausalLmResult<Cursor> {
         let start = cache.token_count();
-        // Token identity can separate the declarations even when the actual cue geometry cannot.
-        if observation.cue_position.is_some()
-            && bound.is_some_and(|p| !p.has_distinct_query_anchors())
-        {
-            observation.reason = "coincident_anchor_embeddings";
-            observation.cue_position = None;
-        }
+        observation.admit_anchor_geometry(bound);
         Ok(
             if let (Some(cue), Some(end)) =
                 (observation.cue_position, observation.boundary_position)
@@ -227,11 +309,7 @@ impl NativeCausalLmBoundRoleArtifact {
                     &[p.delimiter],
                 )?)
             } else {
-                Cursor::Base {
-                    row: cache.query_without_readout(ids)?,
-                    previous: None,
-                    completed: 0,
-                }
+                Cursor::Base(BaseCursor::new(cache.query_without_readout(ids)?))
             },
         )
     }
@@ -251,7 +329,7 @@ impl NativeCausalLmSpanQueryGenerator {
             Cursor::Located(g) => g
                 .inspect_successor_crossing(&self.parent_id, target)
                 .map(Some),
-            Cursor::Base { .. } => Err("unlocated span query has no direct successor".into()),
+            Cursor::Base(_) => Err("unlocated span query has no direct successor".into()),
         }
     }
     /// Counterfactual full vocabulary row. Does not advance the cursor or change its weights.
@@ -261,8 +339,11 @@ impl NativeCausalLmSpanQueryGenerator {
         }
         match &self.cursor {
             Cursor::Located(g) => Ok(Some(g.direct_gain_projection(gain)?.0.logits)),
-            Cursor::Base { .. } => Err("unlocated span query has no direct successor".into()),
+            Cursor::Base(_) => Err("unlocated span query has no direct successor".into()),
         }
+    }
+    pub fn command_decision(&self) -> Option<&SpanCommandDecision> {
+        self.command.as_ref()
     }
     pub fn selection(&self) -> Option<&CausalLmSpanKeyDecision> {
         self.selection.as_ref()
@@ -282,50 +363,33 @@ impl NativeCausalLmSpanQueryGenerator {
     pub fn finish_reason(&self) -> Option<&'static str> {
         match &self.cursor {
             Cursor::Located(g) => g.finish_reason(),
-            Cursor::Base {
-                previous: Some(id), ..
-            } if *id == self.eos => Some("eos"),
-            Cursor::Base { completed, .. } if *completed == self.horizon => Some("length"),
-            _ => None,
+            Cursor::Base(b) => b.finish_reason(self.horizon, self.eos),
         }
     }
 
     pub fn step_with_logits(
         &mut self,
     ) -> CausalLmResult<Option<(CausalLmBoundRoleGenerationStep, Tensor)>> {
-        if self.finish_reason().is_some() {
-            return Ok(None);
-        }
         match &mut self.cursor {
             Cursor::Located(g) => g.step_with_logits(),
-            Cursor::Base {
-                row,
-                previous,
-                completed,
-            } => {
-                let next = previous.map(|id| row.with_suffix(&[id])).transpose()?;
-                let current = next.as_ref().unwrap_or(row);
-                let logits = current.model.context_readout(&current.last)?;
-                let token_id =
-                    greedy_token_id_f32(logits.data(), &[], &TokenDecodingConfig::default())?;
-                let evaluated_tokens = current.token_count();
-                if let Some(next) = next {
-                    *row = next;
-                }
-                *previous = Some(token_id);
-                *completed += 1;
-                let report = CausalLmBoundRoleGenerationStep {
-                    step: *completed,
-                    token_id,
-                    logit: f64::from(logits.data()[token_id]),
-                    evaluated_tokens,
-                    finish_reason: self.finish_reason(),
-                    decoding: None,
-                    sampling_uniform: None,
-                    role_scale: None,
-                };
-                Ok(Some((report, logits)))
-            }
+            Cursor::Base(b) => b.step_with_logits(self.horizon, self.eos),
+        }
+    }
+
+    /// Advance once without constructing a report or returning a vocabulary row.
+    pub fn step_token_id(&mut self) -> CausalLmResult<Option<usize>> {
+        match &mut self.cursor {
+            Cursor::Located(g) => g.step_token_id(),
+            Cursor::Base(b) => b.step_token_id(self.horizon, self.eos),
+        }
+    }
+
+    /// Return only new IDs, up to count (1..=1024), EOS or the sealed horizon.
+    /// A failed call commits neither IDs nor their evaluated cache history.
+    pub fn advance_ids(&mut self, count: usize) -> CausalLmResult<Vec<usize>> {
+        match &mut self.cursor {
+            Cursor::Located(g) => g.advance_ids(count),
+            Cursor::Base(b) => b.advance_ids(count, self.horizon, self.eos),
         }
     }
 }

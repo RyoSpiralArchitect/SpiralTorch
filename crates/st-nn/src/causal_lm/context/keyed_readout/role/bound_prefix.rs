@@ -23,7 +23,7 @@ pub(super) struct CachedRolePrefix {
 }
 
 impl NativeCausalLm {
-    fn bound_role_prefix_admission(
+    pub(super) fn bound_role_prefix_admission(
         &self,
         path: &str,
         steps: usize,
@@ -148,6 +148,22 @@ impl CachedRolePrefix {
     pub(super) fn admit_query(&self, n: usize, horizon: usize) -> CausalLmResult<usize> {
         Self::admit_extent(&self.model, self.token_count(), n, horizon, self.kv_limit)?;
         Ok(n)
+    }
+
+    pub(super) const QUOTE_LIMIT: usize = isize::MAX as usize / 4;
+
+    /// Convert the admitted KV extent back to the caller's total persistent-word budget.
+    pub(super) fn query_requirement(
+        model: &NativeCausalLm,
+        prefix: usize,
+        suffix: usize,
+        horizon: usize,
+        admission_at_limit: &ReadoutAdmission,
+    ) -> CausalLmResult<usize> {
+        let limit = admission_at_limit.kv_limit;
+        let last = Self::admit_extent(model, prefix, suffix, horizon, limit)?;
+        let kv = model.context_cache_values(last, limit)?;
+        Ok(kv + (Self::QUOTE_LIMIT - limit))
     }
 
     pub(super) fn admit_extent(

@@ -13,6 +13,9 @@ use st_nn::causal_lm::{
     CausalLmSourcePlaneScope, CausalLmSourcePlaneUpdate, CausalLmSuffixMassSearch,
 };
 
+#[path = "span_command_gate.rs"]
+mod command_gate;
+
 fn nll_plan(value: &Bound<'_, PyAny>) -> PyResult<CausalLmBoundRoleNllPlan> {
     let bytes = session_input::payload_with_limit(value, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
     CausalLmBoundRoleNllPlan::from_json(bytes.as_bytes()).map_err(error)
@@ -1346,6 +1349,35 @@ impl PyBoundRoleArtifact {
         .map(PySpanKeySelector)
         .map_err(error)
     }
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(model,path,prefix_tokens,suffix_tokens,*,max_new_tokens,boundary_id,max_query_tokens))]
+    fn span_query_cache_requirement(
+        &self,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        prefix_tokens: &Bound<'_, PyAny>,
+        suffix_tokens: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let label = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(label.as_bytes()).map_err(error)?;
+        self.0
+            .span_query_cache_requirement(
+                &model.inner,
+                site,
+                dimension(prefix_tokens)?,
+                dimension(suffix_tokens)?,
+                dimension(max_new_tokens)?,
+                st_nn::causal_lm::CausalLmSpanQueryPolicy {
+                    boundary_id: dimension(boundary_id)?,
+                    max_query_tokens: dimension(max_query_tokens)?,
+                },
+            )
+            .map_err(error)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(model,path,prefix_tokens,suffix_tokens,*,max_new_tokens,boundary_id,max_prefix_tokens,max_query_tokens))]
     fn span_inventory_cache_requirement(
@@ -3168,6 +3200,11 @@ struct PySpanQueryGenerator(st_nn::causal_lm::NativeCausalLmSpanQueryGenerator);
 
 #[pymethods]
 impl PySpanQueryGenerator {
+    #[getter]
+    fn command_decision(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let decision = serde_json::to_value(self.0.command_decision()).map_err(error)?;
+        crate::json::json_to_py(py, &decision)
+    }
     fn successor_gain_crossover(
         &self,
         py: Python<'_>,
@@ -3239,9 +3276,11 @@ impl PySpanQueryGenerator {
             .transpose()
     }
     fn step_token_id(&mut self, py: Python<'_>) -> PyResult<Option<usize>> {
-        py.detach(|| self.0.step_with_logits())
-            .map(|r| r.map(|(s, _)| s.token_id))
-            .map_err(error)
+        py.detach(|| self.0.step_token_id()).map_err(error)
+    }
+    fn advance_ids(&mut self, py: Python<'_>, count: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let count = dimension(count)?;
+        py.detach(|| self.0.advance_ids(count)).map_err(error)
     }
 }
 
@@ -3648,6 +3687,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPreparedReleaseBank>()?;
     module.add_class::<PyBoundRoleGenerator>()?;
     module.add_class::<PySpanQueryGenerator>()?;
+    module.add_class::<command_gate::PySpanCommandGate>()?;
     module.add_class::<PyPreparedPolarityQuery>()?;
     module.add_class::<PySpanTapDeployment>()?;
     module.add_class::<PySpanInventory>()?;

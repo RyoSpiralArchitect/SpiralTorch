@@ -2171,7 +2171,8 @@ impl PyNativeCausalLm {
             .map_err(error)
     }
 
-    /// Import a pinned tied GPT-2 file without retaining the entire archive.
+    /// Import a pinned GPT-2 file without retaining the entire archive. An untied
+    /// config requires a separate lm_head.weight within the same parameter budget.
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (config_json, weights, *, expected_archive_id, progress=None, max_file_bytes=None, max_parameter_elements=None, max_activation_elements=None, max_attention_pairs=None, max_logit_elements=None, max_training_checkpoint_elements=None))]

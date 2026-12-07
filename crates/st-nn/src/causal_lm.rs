@@ -60,6 +60,7 @@ pub mod route_calibration;
 mod scalar_output;
 mod session;
 pub mod simplex_window;
+pub mod span_command;
 pub mod span_crossover;
 mod sum;
 pub use bound_role_budget::CausalLmBoundRoleContinuationBudget;
@@ -446,6 +447,52 @@ impl NativeCausalLm {
         gpt2::load(config, weights, limits)
     }
 
+    /// Import an archive in bounded byte ranges using the output layout in
+    /// the GPT-2 config. An untied head is required and counts toward the same
+    /// total parameter budget; it is never inferred from a missing tensor.
+    /// Header admission precedes the first payload read; payload windows are at most 1 MiB.
+    pub async fn from_gpt2_stream<F, Fut>(
+        config: &[u8],
+        file_len: usize,
+        limits: CausalLmLimits,
+        archive_limits: crate::weights::WeightLoadLimits,
+        read: F,
+    ) -> CausalLmResult<Self>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Fut,
+        Fut: std::future::Future<Output = CausalLmResult<Vec<u8>>>,
+    {
+        Self::from_gpt2_stream_observed(config, file_len, limits, archive_limits, read, |_| Ok(()))
+            .await
+    }
+
+    /// Like [`Self::from_gpt2_stream`], with cooperative progress and cancellation.
+    /// A callback error aborts the import before any model is returned.
+    pub async fn from_gpt2_stream_observed<F, Fut, Observe>(
+        config: &[u8],
+        file_len: usize,
+        limits: CausalLmLimits,
+        archive_limits: crate::weights::WeightLoadLimits,
+        read: F,
+        observe: Observe,
+    ) -> CausalLmResult<Self>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Fut,
+        Fut: std::future::Future<Output = CausalLmResult<Vec<u8>>>,
+        Observe: FnMut(CausalLmGpt2ImportProgress) -> CausalLmResult<()>,
+    {
+        gpt2::load_stream(
+            gpt2::config(config, limits)?,
+            file_len,
+            limits,
+            archive_limits,
+            read,
+            observe,
+            None,
+        )
+        .await
+    }
+
     /// Import a tied GPT-2 archive from stable, exact byte ranges. The header,
     /// complete model shape and budgets are validated before payload reads.
     /// Payload windows are at most 1 MiB; identity hashes all original bytes.
@@ -482,8 +529,12 @@ impl NativeCausalLm {
         Fut: std::future::Future<Output = CausalLmResult<Vec<u8>>>,
         Observe: FnMut(CausalLmGpt2ImportProgress) -> CausalLmResult<()>,
     {
-        gpt2::load_tied_stream(
-            config,
+        let parsed = gpt2::config(config, limits)?;
+        if !parsed.0.tied_head {
+            return Err("staged GPT-2 import requires tied word embeddings".into());
+        }
+        gpt2::load_stream(
+            parsed,
             file_len,
             limits,
             archive_limits,

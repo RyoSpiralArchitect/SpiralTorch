@@ -1,4 +1,6 @@
 //! Bound-role inference transport. Rust owns the role, cache, policy, RNG, and checkpoint bytes.
+#[path = "span_command_gate.rs"]
+mod command_gate;
 use super::{
     admitted_ids, cache_value_limit, cue_snapshot, geometry_site, id_count, id_count_between,
     id_snapshot, keyed_readout, snapshot_ids, NativeCausalLm, WINDOW_IDS,
@@ -1233,6 +1235,14 @@ impl NativeCausalLmPreparedPolarityQuery {
 
 #[wasm_bindgen]
 impl NativeCausalLmSpanQueryGenerator {
+    #[wasm_bindgen(js_name=commandDecisionJson)]
+    pub fn command_decision_json(&self) -> Result<Option<String>, JsValue> {
+        self.0
+            .command_decision()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(js_error)
+    }
     #[wasm_bindgen(js_name=successorGainCrossoverJson)]
     pub fn successor_gain_crossover_json(&self, target: &JsValue) -> Result<String, JsValue> {
         let r = self
@@ -1302,8 +1312,19 @@ impl NativeCausalLmSpanQueryGenerator {
     #[wasm_bindgen(js_name=stepTokenId)]
     pub fn step_token_id(&mut self) -> Result<Option<u32>, JsValue> {
         self.0
-            .step_with_logits()
-            .map(|r| r.map(|(s, _)| s.token_id as u32))
+            .step_token_id()
+            .map(|id| id.map(|v| v as u32))
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name=advanceIds)]
+    pub fn advance_ids(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "number")] count: &JsValue,
+    ) -> Result<Vec<u32>, JsValue> {
+        let count = js_u32(count, "new token count")? as usize;
+        self.0
+            .advance_ids(count)
+            .map(|ids| word_ids(&ids))
             .map_err(js_error)
     }
 }
@@ -1822,6 +1843,31 @@ impl NativeCausalLmBoundRoleArtifact {
             .map(NativeCausalLmSpanKeySelector)
             .map_err(js_error)
     }
+    #[wasm_bindgen(js_name=spanQueryCacheRequirement)]
+    pub fn span_query_cache_requirement(
+        &self,
+        model: &NativeCausalLm,
+        path: &JsString,
+        prefix_tokens: &JsValue,
+        suffix_tokens: &JsValue,
+        max_new_tokens: &JsValue,
+        policy_json: &JsString,
+    ) -> Result<usize, JsValue> {
+        let site = geometry_site(path)?;
+        let policy =
+            small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy_json, "span query policy")?;
+        self.0
+            .span_query_cache_requirement(
+                &model.model,
+                &site,
+                js_u32(prefix_tokens, "prefix length")? as usize,
+                js_u32(suffix_tokens, "suffix length")? as usize,
+                js_u32(max_new_tokens, "generation horizon")? as usize,
+                policy,
+            )
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name=spanInventoryCacheRequirement)]
     pub fn span_inventory_cache_requirement(
         &self,

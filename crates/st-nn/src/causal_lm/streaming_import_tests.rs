@@ -2,6 +2,9 @@ use super::*;
 use half::{bf16, f16};
 use std::ops::Range;
 
+#[path = "streaming_untied_tests.rs"]
+mod untied;
+
 type Entry = (Vec<usize>, &'static str, Vec<u8>);
 
 fn entries(vocab: usize) -> BTreeMap<String, Entry> {

@@ -1,7 +1,9 @@
+import {checkUntiedGpt2Blob} from './native_gpt2_untied_blob.mjs';
+
 const need = (ok, label) => { if (!ok) throw Error(label); };
 const f32Words = a => new Uint32Array(a.buffer, a.byteOffset, a.length);
 
-export async function checkGpt2Blob(M, fixture) {
+export async function checkGpt2Blob(M, fixture, trainingFixture) {
   const Model = M.NativeCausalLm;
   need(typeof Model.fromGpt2Blob === 'function', 'required GPT-2 Blob feature is absent');
   const weights = Uint8Array.from(atob(fixture.weights), c => c.charCodeAt(0));
@@ -124,5 +126,6 @@ export async function checkGpt2Blob(M, fixture) {
     need(error && final.status === 'failed' && final.phase === 'header'
       && final.bytes_read < final.total_bytes && !malformed.cancel(), 'bad failed state');
   } finally { malformed.free(); }
-  return {models, pairs, refused, exact: true, import_job: {completed:true, cancelled:true, failed:true}};
+  const untied = await checkUntiedGpt2Blob(M, trainingFixture);
+  return {models, pairs, refused, exact: true, untied, import_job: {completed:true, cancelled:true, failed:true}};
 }
