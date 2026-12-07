@@ -1,8 +1,9 @@
 //! Durable inference parameters for compatible prepared bound-role readouts.
 use super::bound_role_companion::{CompanionLink, LinkedColumns};
 use super::bound_role_content::{add_content_to_mix, StoredContentContrast};
+use super::bound_role_rotation::{Frame, Mode, StoredRotation};
 use super::bound_role_scoped_projection::{
-    BoundRoleMix, BoundRoleProjectionScratch, ObservedContent,
+    BoundRoleMix, BoundRoleProjectionScratch, LiveRotation, ObservedContent,
 };
 use super::*;
 use serde::Deserialize;
@@ -20,11 +21,14 @@ const CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v2";
 const SCOPED_CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v3";
 const PREFIX_CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v4";
 const COMPANION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v5";
+const ROTATION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v6";
 
 #[path = "bound_role_content_precision.rs"]
 mod content_precision;
 #[path = "bound_role_continuation.rs"]
 mod continuation;
+#[path = "bound_role_endpoint.rs"]
+mod endpoint;
 pub use content_precision::{
     CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
 };
@@ -113,10 +117,15 @@ struct Payload {
     observed_content_prefix_steps: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     companion_link: Option<CompanionLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix_rotation: Option<StoredRotation>,
 }
 
 impl Payload {
     fn schema(&self) -> &'static str {
+        if self.prefix_rotation.is_some() {
+            return ROTATION_SCHEMA;
+        }
         if self.companion_link.is_some() {
             return COMPANION_SCHEMA;
         }
@@ -227,6 +236,7 @@ impl NativeCausalLmBoundRoleArtifact {
             observed_content_only: false,
             observed_content_prefix_steps: None,
             companion_link: None,
+            prefix_rotation: None,
         })
     }
 
@@ -265,6 +275,12 @@ impl NativeCausalLmBoundRoleArtifact {
             return Err("invalid bound role artifact runtime".into());
         }
         payload.binding.validate(r.context, r.width)?;
+        if let Some(rotation) = &payload.prefix_rotation {
+            if payload.site != CausalLmRoleSite::Normalized {
+                return Err("prefix rotation requires a normalized role site".into());
+            }
+            rotation.validate(r.width, payload.binding.axes.len())?;
+        }
         if !(1..=MAX_PAIRED_ROLE_BANK_PAIRS).contains(&payload.routes.len())
             || payload
                 .routes
@@ -335,6 +351,74 @@ impl NativeCausalLmBoundRoleArtifact {
 
     pub fn role_parameters(&self) -> &[f32] {
         &self.role
+    }
+
+    /// Fit a fixed frame to two prepared training prefixes, in low/high order.
+    /// Freeze the existing role as a prior; only the new zero matrix is trainable.
+    pub fn with_prefix_rotation(
+        &self,
+        low: &NativeCausalLmBoundRoleReadout,
+        high: &NativeCausalLmBoundRoleReadout,
+        mode: &str,
+    ) -> CausalLmResult<Self> {
+        let mode = Mode::parse(mode)?;
+        if self.payload.prefix_rotation.is_some()
+            || self.payload.site != CausalLmRoleSite::Normalized
+        {
+            return Err("prefix rotation needs an unrotated normalized role artifact".into());
+        }
+        self.validate_origin(low)?;
+        self.validate_origin(high)?;
+        let frame = Frame::fit(low, high, mode)?;
+        let mut p = self.payload.clone();
+        let count = p.role_bits.len();
+        let frozen_role_bits = std::mem::replace(&mut p.role_bits, vec![0; count]);
+        p.prefix_rotation = Some(StoredRotation {
+            frame,
+            frozen_role_bits,
+        });
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+
+    /// Switch only the applied rotation; preserve the exact frame and learned residual.
+    pub fn with_prefix_rotation_mode(&self, mode: &str) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.prefix_rotation
+            .as_mut()
+            .ok_or("missing prefix rotation")?
+            .frame
+            .mode = Mode::parse(mode)?;
+        Self::admit(p)
+    }
+
+    /// Drop the residual and restore the frozen prior, not a flattened learned matrix.
+    pub fn without_prefix_rotation(&self) -> CausalLmResult<Self> {
+        let mut p = self.payload.clone();
+        p.role_bits = p
+            .prefix_rotation
+            .take()
+            .ok_or("missing prefix rotation")?
+            .frozen_role_bits;
+        p.schema = p.schema().to_owned();
+        Self::admit(p)
+    }
+
+    /// Applied cosine, sine and feature coordinates for this causal prefix.
+    pub fn prefix_rotation_observation(
+        &self,
+        readout: &NativeCausalLmBoundRoleReadout,
+    ) -> CausalLmResult<(f64, f64, Vec<f32>)> {
+        self.validate_readout(readout)?;
+        let mut features = Vec::new();
+        let (c, s) = self
+            .payload
+            .prefix_rotation
+            .as_ref()
+            .ok_or("missing prefix rotation")?
+            .frame
+            .features(readout, &mut features)?;
+        Ok((c, s, features))
     }
 
     /// Return a new pinned artifact with an optional fixed content term.
@@ -413,8 +497,25 @@ impl NativeCausalLmBoundRoleArtifact {
         readout: &NativeCausalLmBoundRoleReadout,
         role: &[f32],
     ) -> CausalLmResult<BoundRoleMix> {
+        let rotation = self
+            .payload
+            .prefix_rotation
+            .as_ref()
+            .map(|r| -> CausalLmResult<_> {
+                Ok(LiveRotation {
+                    frame: r.frame.clone(),
+                    prior: r.prior(readout)?,
+                    residual: role.to_vec(),
+                    fixed: None,
+                })
+            })
+            .transpose()?;
         let mut mix = BoundRoleMix {
-            full: readout.mix(role)?,
+            full: match &rotation {
+                Some(r) => r.prior.clone(),
+                None => readout.mix(role)?,
+            },
+            rotation,
             observed: None,
             linked: None,
         };
@@ -434,7 +535,12 @@ impl NativeCausalLmBoundRoleArtifact {
                     prefix_steps: self.payload.observed_content_prefix_steps,
                 });
             }
-            add_content_to_mix(&mut mix.full, &contrast.displacement(readout)?)?;
+            let fixed = contrast.displacement(readout)?;
+            if let Some(r) = &mut mix.rotation {
+                r.fixed = Some(fixed);
+            } else {
+                add_content_to_mix(&mut mix.full, &fixed)?;
+            }
         }
         Ok(mix)
     }

@@ -154,8 +154,8 @@ impl Observation {
             )?;
             logits[lane] = scores;
             gradients.push(
-                self.views[lane]
-                    .features()
+                scratch
+                    .features_for(&self.views[lane])
                     .iter()
                     .flat_map(|&f| grad.iter().map(move |&g| f64::from(f) * g * scale))
                     .collect(),

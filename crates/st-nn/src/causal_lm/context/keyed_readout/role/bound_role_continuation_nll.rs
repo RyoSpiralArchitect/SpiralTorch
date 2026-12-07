@@ -6,6 +6,7 @@ use super::super::{
     paired_step::{margin_change, validate_role_step_radius},
 };
 use super::*;
+use crate::causal_lm::CausalLmBoundRoleObjective;
 use st_tensor::classification::RivalCrossEntropy;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -134,10 +135,24 @@ impl NativeCausalLmBoundRoleArtifact {
         plan: &CausalLmBoundRoleNllPlan,
         competition: Option<RivalCrossEntropy>,
     ) -> CausalLmResult<CausalLmBoundRoleNllUpdate> {
+        self.propose_continuation_nll_with_objective(
+            continuations,
+            plan,
+            competition.map(CausalLmBoundRoleObjective::Rival),
+        )
+    }
+
+    /// A component changes the direction, never the full-NLL or foil admission guards.
+    pub fn propose_continuation_nll_with_objective(
+        &self,
+        continuations: &[&NativeCausalLmPreparedBoundRoleContinuation],
+        plan: &CausalLmBoundRoleNllPlan,
+        recipe: Option<CausalLmBoundRoleObjective>,
+    ) -> CausalLmResult<CausalLmBoundRoleNllUpdate> {
         use CausalLmPairedRoleCommonStatus::*;
         plan.admit_case_count(continuations.len())?;
-        if let Some(recipe) = competition {
-            recipe.validate(self.payload.runtime.vocabulary)?;
+        if let Some(value) = recipe {
+            value.validate(self.payload.runtime.vocabulary)?;
         }
         let mut count = 0usize;
         for (&sample, options) in continuations.iter().zip(&plan.cases) {
@@ -151,7 +166,7 @@ impl NativeCausalLmBoundRoleArtifact {
         let mut gradients = Vec::with_capacity(continuations.len());
         for (&sample, options) in continuations.iter().zip(&plan.cases) {
             let pass =
-                sample.score_pass(self, options.role_release, !options.guard_only, competition)?;
+                sample.score_pass(self, options.role_release, !options.guard_only, recipe)?;
             if let Some(g) = pass.mean_logp_gradient {
                 gradients.push(g);
             }
@@ -168,7 +183,9 @@ impl NativeCausalLmBoundRoleArtifact {
         let direction = search(gradients, MAX_SEARCH_STEPS)?;
         let mut update = CausalLmBoundRoleNllUpdate {
             report: CausalLmBoundRoleNllReport {
-                schema: if competition.is_some() {
+                schema: if matches!(recipe, Some(CausalLmBoundRoleObjective::BoundPair { .. })) {
+                    "spiraltorch.bound_role_continuation_pair_step.v1"
+                } else if recipe.is_some() {
                     "spiraltorch.bound_role_continuation_rival_step.v1"
                 } else {
                     "spiraltorch.bound_role_continuation_nll_step.v1"
@@ -208,14 +225,13 @@ impl NativeCausalLmBoundRoleArtifact {
         let report = &mut update.report;
         report.trial_distance = role_step_distance(&self.role, &role);
         let (mut regressed, mut improved) = (false, false);
-        let mut objective_improved = competition.is_none();
+        let mut objective_improved = recipe.is_none();
         for ((&sample, options), check) in continuations
             .iter()
             .zip(&plan.cases)
             .zip(&mut report.checks)
         {
-            let trial =
-                sample.score_with_competition(&candidate, options.role_release, competition)?;
+            let trial = sample.score_with_objective(&candidate, options.role_release, recipe)?;
             let gain = check.before.mean_nll - trial.mean_nll;
             if let Some((before, after)) = check
                 .before

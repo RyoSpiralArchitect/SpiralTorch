@@ -3,7 +3,10 @@ use super::super::bound_readout_identity::readout_id;
 use super::release_learning::snapshot_bound;
 use super::*;
 use crate::causal_lm::sum::Sum;
-use st_tensor::classification::{RivalCrossEntropy, RivalRowScore};
+use crate::causal_lm::CausalLmBoundRoleObjective;
+use st_tensor::classification::{
+    BoundPairComponent, BoundPairScore, RivalCrossEntropy, RivalRowScore,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +72,8 @@ pub struct CausalLmBoundRoleContinuationStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub competition: Option<RivalRowScore>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_pair: Option<BoundPairScore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub foil: Option<CausalLmBoundRoleContinuationFoil>,
 }
 
@@ -82,6 +87,8 @@ pub struct CausalLmBoundRoleContinuationReport {
     pub mean_nll: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub competition: Option<RivalCrossEntropy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_pair: Option<BoundPairComponent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mean_objective_nll: Option<f64>,
     pub greedy_hits: usize,
@@ -252,9 +259,20 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         release: Option<CausalLmBoundRoleRelease>,
         competition: Option<RivalCrossEntropy>,
     ) -> CausalLmResult<CausalLmBoundRoleContinuationReport> {
-        Ok(self
-            .score_pass(artifact, release, false, competition)?
-            .report)
+        self.score_with_objective(
+            artifact,
+            release,
+            competition.map(CausalLmBoundRoleObjective::Rival),
+        )
+    }
+
+    pub fn score_with_objective(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        release: Option<CausalLmBoundRoleRelease>,
+        recipe: Option<CausalLmBoundRoleObjective>,
+    ) -> CausalLmResult<CausalLmBoundRoleContinuationReport> {
+        Ok(self.score_pass(artifact, release, false, recipe)?.report)
     }
 
     pub(super) fn admit_score(
@@ -277,11 +295,16 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         artifact: &NativeCausalLmBoundRoleArtifact,
         release: Option<CausalLmBoundRoleRelease>,
         differentiate: bool,
-        competition: Option<RivalCrossEntropy>,
+        recipe: Option<CausalLmBoundRoleObjective>,
     ) -> CausalLmResult<ContinuationPass> {
-        if let Some(recipe) = competition {
-            recipe.validate(artifact.payload.runtime.vocabulary)?;
+        if let Some(value) = recipe {
+            value.validate(artifact.payload.runtime.vocabulary)?;
         }
+        let (competition, bound_pair) = match recipe {
+            Some(CausalLmBoundRoleObjective::Rival(r)) => (Some(r), None),
+            Some(CausalLmBoundRoleObjective::BoundPair { bound_pair }) => (None, Some(bound_pair)),
+            None => (None, None),
+        };
         if let Some(r) = release {
             r.validate(self.target_count())?;
         }
@@ -307,8 +330,24 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             let logits = z.data();
             let scored = raw_score(logits, target.token_id);
             let role_scale = f64::from(scale.unwrap_or(1.));
-            let mut seed = (differentiate && role_scale != 0.)
-                .then(|| scored.logp_seed(logits, target.token_id))
+            let mut seed = if !differentiate || role_scale == 0. {
+                None
+            } else if bound_pair.is_some() {
+                Some(Tensor::zeros(1, logits.len())?)
+            } else {
+                Some(scored.logp_seed(logits, target.token_id)?)
+            };
+            let pair_score = bound_pair
+                .map(|component| {
+                    let row = component.logp_row(
+                        logits,
+                        target.token_id,
+                        view.bound_token_ids(),
+                        seed.as_mut().map(|g| g.data_mut()),
+                    )?;
+                    objective.add(component.nll(row));
+                    Ok::<_, st_tensor::TensorError>(row)
+                })
                 .transpose()?;
             let rival = competition
                 .map(|recipe| {
@@ -328,7 +367,10 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 .transpose()?;
             if let (Some(gradient), Some(seed)) = (&mut direction, seed) {
                 let lane = logp_role_pullback(readout, &ctx, &seed, cue.gain, cue.site)?;
-                for (row, &f) in gradient.chunks_exact_mut(view.width()).zip(view.features()) {
+                for (row, &f) in gradient
+                    .chunks_exact_mut(view.width())
+                    .zip(scratch.features_for(view))
+                {
                     let scale = role_scale * f64::from(f);
                     for (g, &v) in row.iter_mut().zip(&lane) {
                         g.add(scale * v);
@@ -365,11 +407,14 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 greedy_token_id,
                 nll,
                 competition: rival,
+                bound_pair: pair_score,
                 foil,
             });
         }
         let report = CausalLmBoundRoleContinuationReport {
-            schema: if competition.is_some() {
+            schema: if bound_pair.is_some() {
+                "spiraltorch.bound_role_continuation_pair_score.v1"
+            } else if competition.is_some() {
                 "spiraltorch.bound_role_continuation_rival_score.v1"
             } else {
                 "spiraltorch.bound_role_continuation_score.v1"
@@ -380,7 +425,8 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             steps,
             mean_nll: sum.mean(self.target_count() as u64),
             competition,
-            mean_objective_nll: competition.map(|_| objective.mean(self.target_count() as u64)),
+            bound_pair,
+            mean_objective_nll: recipe.map(|_| objective.mean(self.target_count() as u64)),
             greedy_hits,
             foil_count,
             foil_wins,

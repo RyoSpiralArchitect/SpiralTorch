@@ -260,7 +260,18 @@ impl NativeCausalLmBoundRoleReadout {
     }
 
     pub(super) fn mix(&self, role: &[f32]) -> CausalLmResult<Vec<f32>> {
-        if role.len() != self.role_values() || role.iter().any(|v| !v.is_finite()) {
+        self.mix_with_features(role, self.features())
+    }
+
+    pub(super) fn mix_with_features(
+        &self,
+        role: &[f32],
+        features: &[f32],
+    ) -> CausalLmResult<Vec<f32>> {
+        if features.len() != self.features().len()
+            || role.len() != self.role_values()
+            || role.iter().any(|v| !v.is_finite())
+        {
             return Err("bound role needs a finite matrix of features by hidden width".into());
         }
         let width = self.width();
@@ -268,7 +279,7 @@ impl NativeCausalLmBoundRoleReadout {
         (0..width)
             .map(|j| {
                 let mut value = Sum::default();
-                for (&f, row) in self.features().iter().zip(rows.clone()) {
+                for (&f, row) in features.iter().zip(rows.clone()) {
                     value.add(f64::from(f) * f64::from(row[j]));
                 }
                 let out = value.value() as f32;

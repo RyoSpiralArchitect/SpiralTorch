@@ -175,7 +175,7 @@ declare module "spiraltorch-wasm" {
         private constructor();
         readonly targetCount: number;
         readonly preparationId: string;
-        scoreJson(role: NativeCausalLmBoundRoleArtifact, releaseJson?: string | null, competitionJson?: string | null): string;
+        scoreJson(role: NativeCausalLmBoundRoleArtifact, releaseJson?: string | null, competitionJson?: string | null, objectiveJson?: string | null): string;
         free(): void;
     }
     export class NativeCausalLmBoundRoleNllCases {
@@ -191,6 +191,12 @@ declare module "spiraltorch-wasm" {
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
+        roleDistanceTo(endpoint: NativeCausalLmBoundRoleArtifact): number;
+        roleToward(endpoint: NativeCausalLmBoundRoleArtifact, maxDistance: number): NativeCausalLmBoundRoleArtifact;
+        withPrefixRotation(low: NativeCausalLmBoundRoleReadout, high: NativeCausalLmBoundRoleReadout, mode: 'contextual' | 'static'): NativeCausalLmBoundRoleArtifact;
+        withPrefixRotationMode(mode: 'contextual' | 'static'): NativeCausalLmBoundRoleArtifact;
+        withoutPrefixRotation(): NativeCausalLmBoundRoleArtifact;
+        prefixRotationObservationJson(view: NativeCausalLmBoundRoleReadout): string;
         withCompanionLink(readout: NativeCausalLmBoundRoleReadout): NativeCausalLmBoundRoleArtifact;
         withoutCompanionLink(): NativeCausalLmBoundRoleArtifact;
         private constructor();
@@ -205,7 +211,7 @@ declare module "spiraltorch-wasm" {
         readonly roleParameters: Float32Array;
         toJson(): string;
         roleLogits(readout: NativeCausalLmBoundRoleReadout): Float32Array;
-        proposeContinuationNllStep(cases: NativeCausalLmBoundRoleNllCases, planJson: string, competitionJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeContinuationNllStep(cases: NativeCausalLmBoundRoleNllCases, planJson: string, competitionJson?: string | null, objectiveJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         greedyGenerator(readout: NativeCausalLmBoundRoleReadout, maxNewTokens: number, eosIds?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
         generator(readout: NativeCausalLmBoundRoleReadout, prompt: Uint32Array, configJson: string): NativeCausalLmBoundRoleGenerator;
         /** Keep the payload and its independent pin verbatim. Configured decoding needs the original IDs. */

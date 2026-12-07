@@ -1,13 +1,24 @@
 //! Project the fixed content contrast only on its observed output columns.
 use super::bound_role_companion::LinkedColumns;
+use super::bound_role_content::add_content_to_mix;
 use super::bound_role_release::scaled_role;
+use super::bound_role_rotation::Frame;
 use super::*;
 
 #[derive(Clone)]
 pub(super) struct BoundRoleMix {
+    pub(super) rotation: Option<LiveRotation>,
     pub(super) full: Vec<f32>,
     pub(super) observed: Option<ObservedContent>,
     pub(super) linked: Option<LinkedColumns>,
+}
+
+#[derive(Clone)]
+pub(super) struct LiveRotation {
+    pub(super) frame: Frame,
+    pub(super) prior: Vec<f32>,
+    pub(super) residual: Vec<f32>,
+    pub(super) fixed: Option<Vec<f32>>,
 }
 
 #[derive(Clone)]
@@ -18,6 +29,7 @@ pub(super) struct ObservedContent {
 }
 
 pub(super) struct DecisionMix<'m> {
+    rotation: Option<&'m LiveRotation>,
     full: &'m [f32],
     observed: Option<&'m ObservedContent>,
     completed: usize,
@@ -26,13 +38,28 @@ pub(super) struct DecisionMix<'m> {
 
 #[derive(Clone, Default)]
 pub(super) struct BoundRoleProjectionScratch {
+    features: Vec<f32>,
     full: Vec<f32>,
     learned: Vec<f32>,
+}
+
+impl BoundRoleProjectionScratch {
+    pub(super) fn features_for<'a>(
+        &'a self,
+        view: &'a NativeCausalLmBoundRoleReadout,
+    ) -> &'a [f32] {
+        if self.features.is_empty() {
+            view.features()
+        } else {
+            &self.features
+        }
+    }
 }
 
 impl BoundRoleMix {
     pub(super) fn at_decision(&self, completed: usize) -> DecisionMix<'_> {
         DecisionMix {
+            rotation: self.rotation.as_ref(),
             completed,
             linked: self.linked,
             full: &self.full,
@@ -55,10 +82,34 @@ impl DecisionMix<'_> {
         scratch: &mut BoundRoleProjectionScratch,
     ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
         let readout = view.layout().0;
-        let full = scaled_role(self.full, scale, &mut scratch.full)?;
+        scratch.features.clear();
+        let live_learned;
+        let live_full;
+        let (full, learned): (&[f32], Option<&[f32]>) = if let Some(r) = self.rotation {
+            r.frame.features(view, &mut scratch.features)?;
+            let delta = view.mix_with_features(&r.residual, &scratch.features)?;
+            let mut row = r.prior.clone();
+            add_content_to_mix(&mut row, &delta)?;
+            live_learned = row;
+            if let Some(fixed) = &r.fixed {
+                let mut full = live_learned.clone();
+                add_content_to_mix(&mut full, fixed)?;
+                live_full = full;
+                (&live_full, Some(&live_learned))
+            } else {
+                (&live_learned, Some(&live_learned))
+            }
+        } else {
+            (self.full, self.observed.map(|o| o.learned.as_slice()))
+        };
+        let full = scaled_role(full, scale, &mut scratch.full)?;
         let (ctx, mut logits) = if let Some(observed) = self.observed {
             debug_assert_eq!(site, CausalLmRoleSite::Normalized);
-            let learned = scaled_role(&observed.learned, scale, &mut scratch.learned)?;
+            let learned = scaled_role(
+                learned.ok_or("missing learned role row")?,
+                scale,
+                &mut scratch.learned,
+            )?;
             readout.project_observed_content(shared, gain, learned, full, observed.tokens)
         } else {
             readout.role_project_at(shared, full, gain, site)

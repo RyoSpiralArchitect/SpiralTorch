@@ -16,6 +16,8 @@ mod bound_role;
 mod bound_role_companion;
 #[path = "bound_role_content.rs"]
 mod bound_role_content;
+#[path = "bound_role_rotation.rs"]
+mod bound_role_rotation;
 #[path = "bound_role_scoped_projection.rs"]
 mod bound_role_scoped_projection;
 #[path = "common_bank.rs"]

@@ -196,6 +196,34 @@ def run(st, spec, readout, case, peer):
         prefix_rows.append(row)
         prefix_logits.append(z)
     assert resumed.finished
+    other = readout.with_suffix([4])
+    frame = prefix_role.with_prefix_rotation(readout, other)
+    fixed = frame.with_prefix_rotation_mode("static")
+    assert wire(frame.without_prefix_rotation()) == wire(prefix_role)
+    angles = [list(frame.prefix_rotation_observation(v)) for v in (readout, other)]
+    assert angles[0][1] < -0.7 and angles[1][1] > 0.7
+    for i, v in enumerate((readout, other)):
+        for role in (frame, fixed):
+            assert f32_bytes(role.role_logits_after(v, i)) == f32_bytes(prefix_role.role_logits_after(v, i))
+    report, residual = frame.propose_continuation_nll_step([prepared], case["nll_plan_json"])
+    assert report["status"] == "accepted"
+    off = residual.with_prefix_rotation_mode("static")
+    assert f32_bytes(off.role_logits(readout)) != f32_bytes(residual.role_logits(readout))
+    rot_cursor = residual.greedy_generator(readout, 3)
+    rot_first = step(rot_cursor)
+    rot_cut = checkpoint(rot_cursor)
+    rot_row = residual.role_logits_after(readout.with_suffix([rot_first["token_id"]]), 1)
+    rot_second = step(rot_cursor)
+    assert rot_second["logit"] == max(rot_row)
+    rotation = dict(frame=wire(frame), trained=wire(residual), off=off.artifact_id,
+                    angles=angles, cut=rot_cut, row=rot_row, second=rot_second)
+    if "rotation_contract" in peer or "rotation" in peer:
+        if "rotation_contract" in peer:
+            assert peer["rotation_contract"] == "spiraltorch.prefix_rotation_bridge.v1"
+        assert rotation == peer["rotation"]
+        w, ck = peer["rotation"]["trained"], peer["rotation"]["cut"]
+        imported_rot = role_type.from_json(w["payload"], expected_id=w["id"])
+        assert step(imported_rot.restore_generator(readout, ck["payload"], expected_id=ck["id"])) == rot_second
     companion = companion_witness(role_type, prefix_role, readout, spec, case, peer.get("companion"))
     first_only = readout.prepare_continuation(json.dumps({"targets": [{"token_id": a}]}))
     options = '{"cases":[{}],"max_distance":0.015625}'
@@ -212,6 +240,36 @@ def run(st, spec, readout, case, peer):
     assert row["strongest_rival_id"] == best and row["target_minus_best_rival"] == rival["margin"]
     if "rival" in peer:
         assert rival == peer["rival"]
+    short = prefix_role.role_toward(rival_role, max_distance=1/128)
+    endpoint = dict(capped=wire(short), origin=prefix_role.artifact_id, trained=rival_role.artifact_id)
+    assert prefix_role.role_toward(rival_role, max_distance=0).artifact_id == prefix_role.artifact_id
+    assert prefix_role.role_toward(rival_role, max_distance=1).artifact_id == rival_role.artifact_id
+    assert (1/128)*0.9999 < prefix_role.role_distance_to(short) <= 1/128
+    for invalid in (True, '1', float('nan'), float('inf'), -1):
+        try:
+            prefix_role.role_toward(rival_role, max_distance=invalid)
+        except (ValueError, TypeError):
+            pass
+        else:
+            raise AssertionError(f"accepted invalid endpoint cap: {invalid!r}")
+    if "endpoint" in peer:
+        assert endpoint == peer["endpoint"]
+    factors = {}
+    for t in [a, next(i for i in range(len(scoped_logits)) if i not in (a, b))]:
+        one = readout.prepare_continuation(json.dumps({"targets":[{"token_id": t}]}))
+        for name in ("membership", "conditional"):
+            objective = json.dumps({"bound_pair": name})
+            before = one.score(prefix_role, objective_json=objective)
+            group = before["steps"][0]["bound_pair"]
+            assert group["bound_ids"] == [a, b] and group["target_in_pair"] == (t == a)
+            assert abs(group["membership_nll"] + group["conditional_nll"] - before["mean_nll"]) < 1e-12
+            report, new = prefix_role.propose_continuation_nll_step([one], options, objective_json=objective)
+            assert (new is not None) == (report["status"] == "accepted")
+            assert report["checks"][0]["before"] == before
+            factors[f"{t}:{name}"] = dict(status=report["status"], candidate=wire(new) if new else None,
+                                          group=group["target_in_pair"], ids=group["bound_ids"])
+    if "factors" in peer:
+        assert factors == peer["factors"]
     prefix = dict(artifact=wire(prefix_role), checkpoint=prefix_cut, candidate=wire(learned),
                   reports=prefix_rows, logits=prefix_logits)
     assert prefix == incoming
@@ -225,7 +283,8 @@ def run(st, spec, readout, case, peer):
     assert replay.finished and replay.step() is None
     return dict(schema=case["schema"], artifacts=artifacts, logits=logits, shifts=shifts,
                 checkpoint=cut, reports=reports, training=training, precision_json=precision,
-                reversal=reversal, scope=scope, prefix=prefix, companion=companion, rival=rival, peer_replay=True)
+                reversal=reversal, scope=scope, prefix=prefix, companion=companion, rival=rival, factors=factors, endpoint=endpoint,
+                rotation_contract="spiraltorch.prefix_rotation_bridge.v1", rotation=rotation, peer_replay=True)
 
 
 def main():

@@ -84,7 +84,7 @@ impl CausalLmBoundRoleContentContrast {
 }
 
 // Hash the binary64 word rather than a decimal representation of the radius.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredContentContrast {
     space: CausalLmBoundRoleContentSpace,

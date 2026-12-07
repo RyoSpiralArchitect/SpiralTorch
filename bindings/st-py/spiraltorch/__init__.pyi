@@ -904,7 +904,14 @@ class _BoundRoleRivalRecipe(TypedDict):
     rivals: int
     mix: float
 
+class _BoundPairRow(TypedDict):
+    bound_ids: list[int]
+    target_in_pair: bool
+    membership_nll: float
+    conditional_nll: float
+
 class _BoundRoleContinuationOptionalFoil(TypedDict, total=False):
+    bound_pair: _BoundPairRow
     competition: _BoundRoleRivalRow
     foil: _BoundRoleContinuationFoil
 
@@ -919,12 +926,13 @@ class _BoundRoleContinuationStep(_BoundRoleContinuationOptionalFoil):
     nll: float
 
 class _BoundRoleContinuationOptionalSchedule(TypedDict, total=False):
+    bound_pair: Literal["membership", "conditional"]
     competition: _BoundRoleRivalRecipe
     mean_objective_nll: float
     role_release: _BoundRoleReleaseSettings
 
 class _BoundRoleContinuationScore(_BoundRoleContinuationOptionalSchedule):
-    schema: Literal["spiraltorch.bound_role_continuation_score.v1", "spiraltorch.bound_role_continuation_rival_score.v1"]
+    schema: Literal["spiraltorch.bound_role_continuation_score.v1", "spiraltorch.bound_role_continuation_rival_score.v1", "spiraltorch.bound_role_continuation_pair_score.v1"]
     preparation_id: str
     artifact_id: str
     mean_nll: float
@@ -945,7 +953,7 @@ class _BoundRoleNllCheck(_BoundRoleOptionalObjectiveGain):
     min_foil_gain: float | None
 
 class _BoundRoleNllReport(TypedDict):
-    schema: Literal["spiraltorch.bound_role_continuation_nll_step.v1", "spiraltorch.bound_role_continuation_rival_step.v1"]
+    schema: Literal["spiraltorch.bound_role_continuation_nll_step.v1", "spiraltorch.bound_role_continuation_rival_step.v1", "spiraltorch.bound_role_continuation_pair_step.v1"]
     site: _RoleSite
     origin_artifact_id: str
     candidate_artifact_id: str | None
@@ -965,6 +973,7 @@ class NativeCausalLmPreparedBoundRoleContinuation:
     def score(
         self, artifact: NativeCausalLmBoundRoleArtifact, *, role_release_json: str | bytes | None = None,
         competition_json: str | bytes | None = None,
+        objective_json: str | bytes | None = None,
     ) -> _BoundRoleContinuationScore: ...
 
 class _BoundRoleReleaseObservation(TypedDict):
@@ -1025,6 +1034,12 @@ class NativeCausalLmPreparedBoundRoleReleaseBank:
     ) -> tuple[_BoundRoleReleaseBankReport, NativeCausalLmBoundRoleArtifact | None]: ...
 
 class NativeCausalLmBoundRoleArtifact:
+    def role_distance_to(self, endpoint: NativeCausalLmBoundRoleArtifact) -> float: ...
+    def role_toward(self, endpoint: NativeCausalLmBoundRoleArtifact, *, max_distance: float) -> NativeCausalLmBoundRoleArtifact: ...
+    def with_prefix_rotation(self, low: NativeCausalLmBoundRoleReadout, high: NativeCausalLmBoundRoleReadout, *, mode: str = "contextual") -> NativeCausalLmBoundRoleArtifact: ...
+    def with_prefix_rotation_mode(self, mode: str) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_prefix_rotation(self) -> NativeCausalLmBoundRoleArtifact: ...
+    def prefix_rotation_observation(self, readout: NativeCausalLmBoundRoleReadout) -> tuple[float, float, list[float]]: ...
     def with_companion_link(self, readout: NativeCausalLmBoundRoleReadout) -> NativeCausalLmBoundRoleArtifact: ...
     def without_companion_link(self) -> NativeCausalLmBoundRoleArtifact: ...
     def with_observed_content_prefix(self, decisions: int) -> NativeCausalLmBoundRoleArtifact: ...
@@ -1058,7 +1073,7 @@ class NativeCausalLmBoundRoleArtifact:
     ) -> NativeCausalLmPreparedBoundRoleReleaseBank: ...
     def propose_continuation_nll_step(
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes,
-        *, competition_json: str | bytes | None = None,
+        *, competition_json: str | bytes | None = None, objective_json: str | bytes | None = None,
     ) -> tuple[_BoundRoleNllReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def greedy_generator(
         self, readout: NativeCausalLmBoundRoleReadout, max_new_tokens: int, *,

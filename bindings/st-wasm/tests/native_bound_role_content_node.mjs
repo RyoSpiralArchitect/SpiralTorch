@@ -202,6 +202,32 @@ try {
   const prefix = {artifact: prefixWire, checkpoint: prefixCut, candidate: prefixCandidate,
     reports: prefixRows, logits: prefixLogits};
 
+  const other = own(view.withSuffix(Uint32Array.of(4)));
+  const frame = own(scheduled.withPrefixRotation(view, other, 'contextual'));
+  const fixed = own(frame.withPrefixRotationMode('static'));
+  assert.equal(own(frame.withoutPrefixRotation()).artifactId, scheduled.artifactId);
+  assert.throws(() => frame.roleDistanceTo(fixed));
+  const angles = [view,other].map(v => {
+    const [cos,sin,f] = JSON.parse(frame.prefixRotationObservationJson(v));
+    return [cos,sin,f.map(Math.fround)];
+  });
+  assert(angles[0][1]<-0.7 && angles[1][1]>0.7);
+  for (const [i,v] of [view,other].entries()) {
+    assert.deepEqual(frame.roleLogitsAfter(v,i),scheduled.roleLogitsAfter(v,i));
+    assert.deepEqual(fixed.roleLogitsAfter(v,i),scheduled.roleLogitsAfter(v,i));
+  }
+  const rotCases=own(new M.NativeCausalLmBoundRoleNllCases()); rotCases.add(prepared);
+  const rotFit=own(frame.proposeContinuationNllStep(rotCases,c.nll_plan_json));
+  const residual=own(rotFit.takeArtifact()), off=own(residual.withPrefixRotationMode('static'));
+  assert.equal(JSON.parse(rotFit.reportJson()).status,'accepted');
+  assert.notDeepEqual(residual.roleLogits(view),off.roleLogits(view));
+  const rotCursor=own(residual.greedyGenerator(view,3)), firstRot=step(rotCursor), cutRot=checkpoint(rotCursor);
+  const future=own(view.withSuffix(Uint32Array.of(firstRot.token_id)));
+  const rotRow=Array.from(residual.roleLogitsAfter(future,1)), secondRot=step(rotCursor);
+  assert.equal(secondRot.logit, Math.max(...rotRow));
+  const rotation={frame:roleWire(frame),trained:roleWire(residual),off:off.artifactId,
+    angles,cut:cutRot,row:rotRow,second:secondRot};
+
   const history = Uint32Array.from([...spec.prefix, ...spec.suffix]);
   const observe = positions => own(view.observeCompanions(history, Uint32Array.from(positions), 1, 3));
   const linkedView = observe([1, 3]);
@@ -263,6 +289,33 @@ try {
   assert(guard.nll_gain > 0 && guard.objective_gain > 0);
   const rival = {candidate: roleWire(trained), id: expectedRival,
     margin: guard.before.steps[0].competition.target_minus_best_rival};
+  const cap = 1/128, short = own(scheduled.roleToward(trained, cap));
+  const endpoint = {capped:roleWire(short), origin:scheduled.artifactId, trained:trained.artifactId};
+  assert.equal(own(scheduled.roleToward(trained,0)).artifactId, scheduled.artifactId);
+  assert.equal(own(scheduled.roleToward(trained,1)).artifactId, trained.artifactId);
+  assert(scheduled.roleDistanceTo(short)<=cap && scheduled.roleDistanceTo(short)>cap*0.9999);
+  assert.throws(()=>scheduled.roleDistanceTo(original));
+  for(const invalid of [true,'1',NaN,Infinity,-1]) assert.throws(()=>scheduled.roleToward(trained,invalid));
+  const factors = {};
+  assert.throws(() => firstOnly.scoreJson(scheduled, undefined, recipe, '{"bound_pair":"membership"}'));
+  for (const t of [a, scopedLogits.findIndex((_, i) => i !== a && i !== b)]) {
+    const single = own(view.prepareContinuation(JSON.stringify({targets:[{token_id:t}]})));
+    const cases = own(new M.NativeCausalLmBoundRoleNllCases()); cases.add(single);
+    for (const name of ['membership','conditional']) {
+      const objective = JSON.stringify({bound_pair:name});
+      const before = JSON.parse(single.scoreJson(scheduled, undefined, undefined, objective));
+      const row = before.steps[0].bound_pair;
+      assert.deepEqual(row.bound_ids,[a,b]); assert.equal(row.target_in_pair,t===a);
+      assert(Math.abs(row.membership_nll + row.conditional_nll - before.mean_nll)<1e-12);
+      const u = own(scheduled.proposeContinuationNllStep(cases, options, undefined, objective));
+      const rep = JSON.parse(u.reportJson()), candidate = u.takeArtifact();
+      if (candidate) own(candidate);
+      assert.deepEqual(rep.checks[0].before,before);
+      assert.equal(!!candidate, rep.status==='accepted');
+      factors[t+':'+name] = {status:rep.status, candidate:candidate ? roleWire(candidate) : null,
+        group:row.target_in_pair, ids:row.bound_ids};
+    }
+  }
   const comparison = new BoundRoleGenerationComparison(linked, 1);
   try {
     assert.deepEqual(comparison.artifactIds, {learned_only: wires.original.id, dense: wires.full.id,
@@ -286,6 +339,17 @@ try {
   if (peerPath) {
     const peer = JSON.parse(readFileSync(peerPath));
     if (peer.rival) assert.deepEqual(peer.rival, rival);
+    if (peer.factors) assert.deepEqual(peer.factors, factors);
+    if (peer.endpoint) assert.deepEqual(peer.endpoint, endpoint);
+    // Published v1 witnesses predate the rotation extension. A versioned peer
+    // must include the complete extension, including the actual restore.
+    if ('rotation_contract' in peer || 'rotation' in peer) {
+      if ('rotation_contract' in peer) assert.equal(peer.rotation_contract, 'spiraltorch.prefix_rotation_bridge.v1');
+      assert.deepEqual(peer.rotation, rotation);
+      const rotPeer=own(Type.fromJson(peer.rotation.trained.payload,peer.rotation.trained.id));
+      const rotResume=own(rotPeer.restoreGenerator(view,peer.rotation.cut.payload,peer.rotation.cut.id));
+      assert.deepEqual(step(rotResume),secondRot);
+    }
     assert.equal(peer.schema, c.schema);
     assert.deepEqual(peer.artifacts, wires);
     assert.deepEqual(peer.logits, logits);
@@ -324,7 +388,8 @@ try {
   }
   writeFileSync(output, JSON.stringify({
     schema: c.schema, artifacts: wires, logits, shifts, checkpoint: cut, reports, training,
-    precision_json: precisionJson, reversal, scope, prefix, companion, rival, peer_replay: peerReplay,
+    precision_json: precisionJson, reversal, scope, prefix, companion, rival, factors, endpoint,
+    rotation_contract: 'spiraltorch.prefix_rotation_bridge.v1', rotation, peer_replay: peerReplay,
   }) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({artifact: wires.full.id, checkpoint: cut.id, shifts, peer_replay: peerReplay}));
 } finally {

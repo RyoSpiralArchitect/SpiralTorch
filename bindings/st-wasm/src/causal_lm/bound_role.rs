@@ -10,8 +10,8 @@ use st_core::inference::token_decoding::MAX_HISTORY;
 use st_nn::causal_lm::{
     CausalLmBoundRoleContentContrast as ContentContrast, CausalLmBoundRoleContinuationPlan,
     CausalLmBoundRoleGenerationConfig as GenerationConfig, CausalLmBoundRoleNllPlan,
-    CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleasePlan, CausalLmRoleBinding,
-    CausalLmTokenCueRoute, NativeCausalLmBoundRoleArtifact as Artifact,
+    CausalLmBoundRoleObjective, CausalLmBoundRoleReleaseBankPlan, CausalLmBoundRoleReleasePlan,
+    CausalLmRoleBinding, CausalLmTokenCueRoute, NativeCausalLmBoundRoleArtifact as Artifact,
     NativeCausalLmBoundRoleGenerator as Generator, NativeCausalLmBoundRolePrefix as Prefix,
     NativeCausalLmBoundRoleReadout as Readout,
     NativeCausalLmPreparedBoundRoleContinuation as PreparedContinuation,
@@ -20,18 +20,35 @@ use st_nn::causal_lm::{
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
-fn competition(
-    json: Option<JsString>,
-) -> Result<Option<st_nn::causal_lm::RivalCrossEntropy>, JsValue> {
-    json.map(|value| {
+fn objective(
+    rival: Option<JsString>,
+    objective: Option<JsString>,
+) -> Result<Option<CausalLmBoundRoleObjective>, JsValue> {
+    if rival.is_some() && objective.is_some() {
+        return Err(js_error("pass only one bound role objective"));
+    }
+    if let Some(value) = objective {
         let text = bounded_json_string_from_js(
             &value,
-            CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES as u64,
-            "bound role competition",
+            CausalLmBoundRoleObjective::MAX_JSON_BYTES as u64,
+            "bound role objective",
         )?;
-        CausalLmBoundRoleNllPlan::competition_from_json(text.as_bytes()).map_err(js_error)
-    })
-    .transpose()
+        return CausalLmBoundRoleObjective::from_json(text.as_bytes())
+            .map(Some)
+            .map_err(js_error);
+    }
+    rival
+        .map(|value| {
+            let text = bounded_json_string_from_js(
+                &value,
+                CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES as u64,
+                "bound role competition",
+            )?;
+            CausalLmBoundRoleNllPlan::competition_from_json(text.as_bytes())
+                .map(CausalLmBoundRoleObjective::Rival)
+                .map_err(js_error)
+        })
+        .transpose()
 }
 
 fn small_json<T: DeserializeOwned>(value: &JsString, label: &str) -> Result<T, JsValue> {
@@ -94,6 +111,7 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         artifact: &NativeCausalLmBoundRoleArtifact,
         role_release_json: Option<JsString>,
         competition_json: Option<JsString>,
+        objective_json: Option<JsString>,
     ) -> Result<String, JsValue> {
         let release = role_release_json
             .map(|json| {
@@ -109,7 +127,11 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         serde_json::to_string(
             &self
                 .0
-                .score_with_competition(&artifact.0, release, competition(competition_json)?)
+                .score_with_objective(
+                    &artifact.0,
+                    release,
+                    objective(competition_json, objective_json)?,
+                )
                 .map_err(js_error)?,
         )
         .map_err(js_error)
@@ -375,6 +397,66 @@ impl NativeCausalLmBoundRoleReadout {
 
 #[wasm_bindgen]
 impl NativeCausalLmBoundRoleArtifact {
+    #[wasm_bindgen(js_name = roleDistanceTo)]
+    pub fn role_distance_to(&self, endpoint: &Self) -> Result<f64, JsValue> {
+        self.0.role_distance_to(&endpoint.0).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = roleToward)]
+    pub fn role_toward(
+        &self,
+        endpoint: &Self,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let radius = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("role distance must be a number"))?;
+        self.0
+            .role_toward(&endpoint.0, radius)
+            .map(Self)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = withPrefixRotation)]
+    pub fn with_prefix_rotation(
+        &self,
+        low: &NativeCausalLmBoundRoleReadout,
+        high: &NativeCausalLmBoundRoleReadout,
+        mode: &str,
+    ) -> Result<Self, JsValue> {
+        self.0
+            .with_prefix_rotation(&low.0, &high.0, mode)
+            .map(Self)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = withPrefixRotationMode)]
+    pub fn with_prefix_rotation_mode(&self, mode: &str) -> Result<Self, JsValue> {
+        self.0
+            .with_prefix_rotation_mode(mode)
+            .map(Self)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = withoutPrefixRotation)]
+    pub fn without_prefix_rotation(&self) -> Result<Self, JsValue> {
+        self.0.without_prefix_rotation().map(Self).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = prefixRotationObservationJson)]
+    pub fn prefix_rotation_observation_json(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+    ) -> Result<String, JsValue> {
+        serde_json::to_string(
+            &self
+                .0
+                .prefix_rotation_observation(&view.0)
+                .map_err(js_error)?,
+        )
+        .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = withCompanionLink)]
     pub fn with_companion_link(
         &self,
@@ -564,6 +646,7 @@ impl NativeCausalLmBoundRoleArtifact {
         cases: &NativeCausalLmBoundRoleNllCases,
         plan_json: &JsString,
         competition_json: Option<JsString>,
+        objective_json: Option<JsString>,
     ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
         let text = bounded_json_string_from_js(
             plan_json,
@@ -574,10 +657,10 @@ impl NativeCausalLmBoundRoleArtifact {
         let samples: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
         let update = self
             .0
-            .propose_continuation_nll_with_competition(
+            .propose_continuation_nll_with_objective(
                 &samples,
                 &plan,
-                competition(competition_json)?,
+                objective(competition_json, objective_json)?,
             )
             .map_err(js_error)?;
         NativeCausalLmBoundRoleReleaseUpdate::new(&update.report, update.artifact)

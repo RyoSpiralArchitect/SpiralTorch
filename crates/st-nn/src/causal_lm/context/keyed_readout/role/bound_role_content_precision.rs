@@ -54,7 +54,15 @@ impl NativeCausalLmBoundRoleArtifact {
         let scale = view.role_route()?.scale;
         let gain = f32::from_bits(self.payload.gain_bits);
         let row = view.normalized_role_row(&view.cued_row(&self.shared, gain)?)?;
-        let learned = readout.mix(&self.role)?;
+        let learned = match &self.payload.prefix_rotation {
+            Some(r) => {
+                let mut v = r.prior(readout)?;
+                let (_, _, features) = self.prefix_rotation_observation(readout)?;
+                add_content_to_mix(&mut v, &readout.mix_with_features(&self.role, &features)?)?;
+                v
+            }
+            None => readout.mix(&self.role)?,
+        };
         let fixed = contrast.displacement(readout)?;
         let opposite: Vec<_> = fixed.iter().map(|&x| -x).collect();
         Ok(CausalLmBoundRoleContentPrecision {

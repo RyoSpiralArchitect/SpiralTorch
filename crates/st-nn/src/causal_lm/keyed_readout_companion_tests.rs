@@ -38,6 +38,156 @@ fn original(v: &NativeCausalLmBoundRoleReadout) -> NativeCausalLmBoundRoleArtifa
     .unwrap()
 }
 
+fn probe_matrix(
+    a: &NativeCausalLmBoundRoleArtifact,
+    role: &[f32],
+) -> NativeCausalLmBoundRoleArtifact {
+    use sha2::{Digest, Sha256};
+    let old = serde_json::to_string(
+        &a.role_parameters()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let new = serde_json::to_string(&role.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).unwrap();
+    let wire = a.to_json().unwrap().replace(
+        &format!("\"role_bits\":{old}"),
+        &format!("\"role_bits\":{new}"),
+    );
+    let id = format!("sha256:{:x}", Sha256::digest(wire.as_bytes()));
+    NativeCausalLmBoundRoleArtifact::from_json(wire.as_bytes(), &id).unwrap()
+}
+
+#[test]
+fn prefix_rotation_preserves_prior_and_recomputes_on_the_live_causal_row() {
+    let v = view(&[2, 1, 7, 0, 3]);
+    let w = v.with_suffix(&[7]).unwrap();
+    let prior = original(&v);
+    assert!(prior.with_prefix_rotation(&v, &v, "static").is_err());
+    assert!(prior.with_prefix_rotation(&v, &w, "automatic").is_err());
+    assert!(prior
+        .with_prefix_rotation(&v, &w.reversed_binding().unwrap(), "contextual")
+        .is_err());
+    let live = prior.with_prefix_rotation(&v, &w, "contextual").unwrap();
+    assert!(live.with_prefix_rotation(&v, &w, "contextual").is_err());
+    let fixed = live.with_prefix_rotation_mode("static").unwrap();
+    assert_eq!(
+        fixed.to_json().unwrap(),
+        prior
+            .with_prefix_rotation(&v, &w, "static")
+            .unwrap()
+            .to_json()
+            .unwrap()
+    );
+    assert!(live.role_distance_to(&fixed).is_err());
+    assert_eq!(
+        live.without_prefix_rotation().unwrap().to_json().unwrap(),
+        prior.to_json().unwrap()
+    );
+    for (i, site) in [&v, &w].into_iter().enumerate() {
+        let (c, s, f) = live.prefix_rotation_observation(site).unwrap();
+        assert!((c - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((s - [-c, c][i]).abs() < 1e-6);
+        let norm = |x: &[f32]| x.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+        assert!((norm(&f) - norm(site.features())).abs() < 1e-7);
+        assert_eq!(
+            fixed.prefix_rotation_observation(site).unwrap(),
+            (1., 0., site.features().to_vec())
+        );
+        for a in [&live, &fixed] {
+            let bits = |x: Vec<f32>| x.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            assert_eq!(
+                bits(a.role_logits_after(site, i).unwrap()),
+                bits(prior.role_logits_after(site, i).unwrap())
+            );
+        }
+    }
+    let matrix: Vec<_> = (0..v.role_values())
+        .map(|j| (j as f32 - 4.) / 16.)
+        .collect();
+    let learned = probe_matrix(&live, &matrix);
+    let counter = learned.with_prefix_rotation_mode("static").unwrap();
+    assert_eq!(counter.role_parameters(), learned.role_parameters());
+    assert_ne!(
+        learned.role_logits(&v).unwrap(),
+        counter.role_logits(&v).unwrap()
+    );
+    let mut cursor = learned.greedy_generator(&v, 4, &[]).unwrap();
+    let mut site = v.clone();
+    for i in 0..4 {
+        let (wire, id) = cursor.checkpoint_with_id().unwrap();
+        assert!(counter
+            .restore_generator(&v, wire.as_bytes(), &id, vec![])
+            .is_err());
+        let mut replay = learned
+            .restore_generator(&v, wire.as_bytes(), &id, vec![])
+            .unwrap();
+        let z = learned.role_logits_after(&site, i).unwrap();
+        let step = cursor.step().unwrap().unwrap();
+        assert_eq!(step, replay.step().unwrap().unwrap());
+        assert_eq!(f64::from(z[step.token_id]), step.logit);
+        if i < 3 {
+            site = site.with_suffix(&[step.token_id]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn prefix_rotation_training_gradient_matches_multistep_finite_differences() {
+    let low = view(&[2, 1, 7, 0, 3]);
+    let high = low.with_suffix(&[7]).unwrap();
+    let prior = original(&low);
+    let sample = low
+        .prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+            targets: [7, 4]
+                .map(|token_id| CausalLmBoundRoleContinuationTarget {
+                    token_id,
+                    foil_id: None,
+                })
+                .to_vec(),
+        })
+        .unwrap();
+    let plan = CausalLmBoundRoleNllPlan {
+        cases: vec![CausalLmBoundRoleNllCase {
+            role_release: None,
+            guard_only: false,
+            protect_foils: false,
+        }],
+        max_distance: 0.015625,
+    };
+    for mode in ["contextual", "static"] {
+        let origin = prior.with_prefix_rotation(&low, &high, mode).unwrap();
+        let result = origin
+            .propose_continuation_nll_step(&[&sample], &plan)
+            .unwrap();
+        let next = result.artifact.unwrap();
+        let mut numer = Vec::new();
+        for j in 0..low.role_values() {
+            let score = |delta| {
+                let mut row = vec![0.; low.role_values()];
+                row[j] = delta;
+                sample
+                    .score(&probe_matrix(&origin, &row), None)
+                    .unwrap()
+                    .mean_nll
+            };
+            let h = 1. / 256.;
+            numer.push((score(-h) - score(h)) / (2. * f64::from(h)));
+        }
+        let dir = next.role_parameters();
+        let dot: f64 = numer.iter().zip(dir).map(|(a, &b)| a * f64::from(b)).sum();
+        let product = (numer.iter().map(|x| x * x).sum::<f64>()
+            * dir.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>())
+        .sqrt();
+        assert!(dot / product > 0.999, "{mode}: {}", dot / product);
+        assert_eq!(
+            next.without_prefix_rotation().unwrap().to_json().unwrap(),
+            prior.to_json().unwrap()
+        );
+    }
+}
+
 #[test]
 fn causal_companion_has_one_trigger_two_columns_and_no_lookahead() {
     let model = attach(load(), SITE);
@@ -199,6 +349,122 @@ fn companion_pins_coordinates_clock_and_causal_cursor_across_restore() {
         if i < 3 {
             advanced = advanced.with_suffix(&[step.token_id]).unwrap();
         }
+    }
+}
+
+#[test]
+fn endpoint_caps_pin_the_full_contract_and_preserve_boundary_artifact_ids() {
+    let ids = [2, 1, 7, 0, 3];
+    let v = view(&ids).observe_companions(&ids, [1, 3], 1, 3).unwrap();
+    let origin = original(&v).with_companion_link(&v).unwrap();
+    let weights = [-0.5, 0.125, 0.0625, -0.125].repeat(4);
+    let base = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&v],
+        &[0.25, -0.375, 0.125, 0.5],
+        &weights,
+        16.,
+        CausalLmRoleSite::Normalized,
+    )
+    .unwrap();
+    let endpoint = base
+        .with_content_contrast(Some(CausalLmBoundRoleContentContrast {
+            space: CausalLmBoundRoleContentSpace::FullWidth,
+            radius: 0.5,
+        }))
+        .unwrap()
+        .with_observed_content_prefix(1)
+        .unwrap()
+        .with_companion_link(&v)
+        .unwrap();
+    let distance = origin.role_distance_to(&endpoint).unwrap();
+    assert!(distance > 1.);
+    assert_eq!(distance, endpoint.role_distance_to(&origin).unwrap());
+    let candidate = origin.role_toward(&endpoint, distance / 2.).unwrap();
+    let attained = origin.role_distance_to(&candidate).unwrap();
+    assert!(attained <= distance / 2. && attained > distance * 0.49999);
+    assert_eq!(
+        candidate.role_logits(&v).unwrap().len(),
+        origin.role_logits(&v).unwrap().len()
+    );
+    assert_eq!(
+        origin.role_toward(&endpoint, 0.).unwrap().artifact_id(),
+        origin.artifact_id()
+    );
+    assert_eq!(
+        origin
+            .role_toward(&endpoint, distance * 2.)
+            .unwrap()
+            .artifact_id(),
+        endpoint.artifact_id()
+    );
+    for wrong in [&base, &origin.without_companion_link().unwrap()] {
+        assert!(origin.role_distance_to(wrong).is_err());
+        assert!(origin.role_toward(wrong, 0.).is_err());
+    }
+    for invalid in [f64::NAN, f64::INFINITY, -1., f64::MAX] {
+        assert!(origin.role_toward(&endpoint, invalid).is_err());
+    }
+}
+
+#[test]
+fn group_steps_use_observed_ids_and_never_bypass_full_nll() {
+    let v = view(&[2, 1, 7, 0, 3]);
+    let role = original(&v);
+    let plan =
+        CausalLmBoundRoleNllPlan::from_json(br#"{"cases":[{}],"max_distance":0.015625}"#).unwrap();
+    for invalid in [
+        r#"{"bound_pair":"invalid"}"#,
+        r#"{"bound_pair":"membership","target":7}"#,
+        r#"{"bound_pair":"conditional","mix":0.5,"rivals":1}"#,
+    ] {
+        assert!(CausalLmBoundRoleObjective::from_json(invalid.as_bytes()).is_err());
+    }
+    for name in ["membership", "conditional"] {
+        let recipe = CausalLmBoundRoleObjective::from_json(
+            format!(r#"{{"bound_pair":"{name}"}}"#).as_bytes(),
+        )
+        .unwrap();
+        let mut accepted = [0; 2];
+        for t in 0..role.role_logits(&v).unwrap().len() {
+            let sample = v
+                .prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+                    targets: vec![CausalLmBoundRoleContinuationTarget {
+                        token_id: t,
+                        foil_id: None,
+                    }],
+                })
+                .unwrap();
+            let baseline = sample.score(&role, None).unwrap();
+            let update = role
+                .propose_continuation_nll_with_objective(&[&sample], &plan, Some(recipe))
+                .unwrap();
+            let check = &update.report.checks[0];
+            let row = check.before.steps[0].bound_pair.unwrap();
+            assert_eq!(row.bound_ids, [7, 3]);
+            assert_eq!(row.target_in_pair, [7, 3].contains(&t));
+            assert_eq!(check.before.mean_nll, baseline.mean_nll);
+            assert!((row.membership_nll + row.conditional_nll - baseline.mean_nll).abs() < 1e-12);
+            assert_eq!(
+                check.before.mean_objective_nll,
+                Some(if name == "membership" {
+                    row.membership_nll
+                } else {
+                    row.conditional_nll
+                })
+            );
+            if let Some(next) = update.artifact {
+                accepted[usize::from(row.target_in_pair)] += 1;
+                assert!(check.nll_gain.unwrap() > 0. && check.objective_gain.unwrap() > 0.);
+                let fresh = sample
+                    .score_with_objective(&next, None, Some(recipe))
+                    .unwrap();
+                assert_eq!(
+                    fresh.mean_objective_nll,
+                    check.trial.as_ref().unwrap().mean_objective_nll
+                );
+            }
+        }
+        assert!(accepted.iter().all(|&n| n > 0), "{name}: {accepted:?}");
     }
 }
 

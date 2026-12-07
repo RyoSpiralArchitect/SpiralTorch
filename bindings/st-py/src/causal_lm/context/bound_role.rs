@@ -4,7 +4,6 @@ use super::{
 use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
-use st_nn::causal_lm::CausalLmBoundRoleContentContrast;
 use st_nn::causal_lm::{
     admit_paired_role_bank, prepare_paired_bound_role_origin_with_route_policy as prepare_origin,
     propose_paired_bound_role_backtracked_step as propose_backtracked,
@@ -20,19 +19,34 @@ use st_nn::causal_lm::{
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleReleaseBank,
     MAX_BOUND_ROLE_AXES, MAX_ROLE_RADIUS_TRIALS,
 };
+use st_nn::causal_lm::{CausalLmBoundRoleContentContrast, CausalLmBoundRoleObjective};
 use std::path::PathBuf;
 
-fn competition(
-    json: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Option<st_nn::causal_lm::RivalCrossEntropy>> {
-    json.map(|value| {
-        let bytes = session_input::payload_with_limit(
-            value,
-            CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES,
-        )?;
-        CausalLmBoundRoleNllPlan::competition_from_json(bytes.as_bytes()).map_err(error)
-    })
-    .transpose()
+fn objective(
+    rival: Option<&Bound<'_, PyAny>>,
+    objective: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<CausalLmBoundRoleObjective>> {
+    if rival.is_some() && objective.is_some() {
+        return Err(error("pass only one bound role objective"));
+    }
+    if let Some(value) = objective {
+        let bytes =
+            session_input::payload_with_limit(value, CausalLmBoundRoleObjective::MAX_JSON_BYTES)?;
+        return CausalLmBoundRoleObjective::from_json(bytes.as_bytes())
+            .map(Some)
+            .map_err(error);
+    }
+    rival
+        .map(|value| {
+            let bytes = session_input::payload_with_limit(
+                value,
+                CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES,
+            )?;
+            CausalLmBoundRoleNllPlan::competition_from_json(bytes.as_bytes())
+                .map(CausalLmBoundRoleObjective::Rival)
+                .map_err(error)
+        })
+        .transpose()
 }
 
 #[pyclass(
@@ -288,13 +302,14 @@ impl PyPreparedBoundRoleContinuation {
         self.0.target_count()
     }
 
-    #[pyo3(signature=(artifact, *, role_release_json=None, competition_json=None))]
+    #[pyo3(signature=(artifact, *, role_release_json=None, competition_json=None, objective_json=None))]
     fn score(
         &self,
         py: Python<'_>,
         artifact: PyRef<'_, PyBoundRoleArtifact>,
         role_release_json: Option<&Bound<'_, PyAny>>,
         competition_json: Option<&Bound<'_, PyAny>>,
+        objective_json: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let release = role_release_json
             .map(|json| {
@@ -307,9 +322,9 @@ impl PyPreparedBoundRoleContinuation {
             })
             .transpose()?;
         let artifact = &artifact.0;
-        let recipe = competition(competition_json)?;
+        let recipe = objective(competition_json, objective_json)?;
         let report = py
-            .detach(|| self.0.score_with_competition(artifact, release, recipe))
+            .detach(|| self.0.score_with_objective(artifact, release, recipe))
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
     }
@@ -453,6 +468,62 @@ impl PyPreparedReleaseBank {
 
 #[pymethods]
 impl PyBoundRoleArtifact {
+    fn role_distance_to(&self, py: Python<'_>, endpoint: PyRef<'_, Self>) -> PyResult<f64> {
+        let other = &endpoint.0;
+        py.detach(|| self.0.role_distance_to(other)).map_err(error)
+    }
+
+    #[pyo3(signature=(endpoint, *, max_distance))]
+    fn role_toward(
+        &self,
+        py: Python<'_>,
+        endpoint: PyRef<'_, Self>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        reject_bool(max_distance)?;
+        let radius = max_distance.extract()?;
+        let other = &endpoint.0;
+        py.detach(|| self.0.role_toward(other, radius))
+            .map(Self)
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(low, high, *, mode="contextual"))]
+    fn with_prefix_rotation(
+        &self,
+        py: Python<'_>,
+        low: PyRef<'_, PyBoundRoleReadout>,
+        high: PyRef<'_, PyBoundRoleReadout>,
+        mode: &str,
+    ) -> PyResult<Self> {
+        let (a, b) = (&low.0, &high.0);
+        py.detach(|| self.0.with_prefix_rotation(a, b, mode))
+            .map(Self)
+            .map_err(error)
+    }
+
+    fn with_prefix_rotation_mode(&self, py: Python<'_>, mode: &str) -> PyResult<Self> {
+        py.detach(|| self.0.with_prefix_rotation_mode(mode))
+            .map(Self)
+            .map_err(error)
+    }
+
+    fn without_prefix_rotation(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_prefix_rotation())
+            .map(Self)
+            .map_err(error)
+    }
+
+    fn prefix_rotation_observation(
+        &self,
+        py: Python<'_>,
+        readout: PyRef<'_, PyBoundRoleReadout>,
+    ) -> PyResult<(f64, f64, Vec<f32>)> {
+        let view = &readout.0;
+        py.detach(|| self.0.prefix_rotation_observation(view))
+            .map_err(error)
+    }
+
     fn with_companion_link(
         &self,
         py: Python<'_>,
@@ -641,18 +712,19 @@ impl PyBoundRoleArtifact {
         Ok((report, update.artifact.map(Self)))
     }
 
-    #[pyo3(signature=(continuations, plan_json, *, competition_json=None))]
+    #[pyo3(signature=(continuations, plan_json, *, competition_json=None, objective_json=None))]
     fn propose_continuation_nll_step(
         &self,
         py: Python<'_>,
         continuations: &Bound<'_, PyAny>,
         plan_json: &Bound<'_, PyAny>,
         competition_json: Option<&Bound<'_, PyAny>>,
+        objective_json: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Py<PyAny>, Option<Self>)> {
         let bytes =
             session_input::payload_with_limit(plan_json, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
         let plan = CausalLmBoundRoleNllPlan::from_json(bytes.as_bytes()).map_err(error)?;
-        let recipe = competition(competition_json)?;
+        let recipe = objective(competition_json, objective_json)?;
         let n = continuations.len()?;
         plan.admit_case_count(n).map_err(error)?;
         let handles = (0..n)
@@ -664,7 +736,7 @@ impl PyBoundRoleArtifact {
         let update = py
             .detach(|| {
                 self.0
-                    .propose_continuation_nll_with_competition(&samples, &plan, recipe)
+                    .propose_continuation_nll_with_objective(&samples, &plan, recipe)
             })
             .map_err(error)?;
         let report =

@@ -114,23 +114,109 @@ pub(super) fn rounded_step(
             *dest = (g / slope).mul_add(length, f64::from(x)).clamp(-cap, cap) as f32;
         }
     };
-    write(&mut v, step);
-    if !inside(origin, &v, radius) {
+    fit_stored_radius(origin, &mut v, step, radius, write);
+    v
+}
+
+fn fit_stored_radius(
+    origin: &[f32],
+    v: &mut [f32],
+    step: f64,
+    radius: f64,
+    write: impl Fn(&mut [f32], f64),
+) {
+    write(v, step);
+    if !inside(origin, v, radius) {
         // Each rounded coordinate moves monotonically away from its origin along
         // this ray. Binary-search positive f64 bit patterns; no model re-evaluation.
         let (mut lo, mut hi) = (0u64, step.to_bits());
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
-            write(&mut v, f64::from_bits(mid));
-            if inside(origin, &v, radius) {
+            write(v, f64::from_bits(mid));
+            if inside(origin, v, radius) {
                 lo = mid;
             } else {
                 hi = mid - 1;
             }
         }
-        write(&mut v, f64::from_bits(lo));
+        write(v, f64::from_bits(lo));
     }
+}
+
+/// Retract along a finite parameter segment, with the same exact stored-radius guard as training.
+pub(super) fn capped_segment(origin: &[f32], endpoint: &[f32], radius: f64) -> Vec<f32> {
+    if radius == 0. {
+        return origin.to_vec();
+    }
+    if inside(origin, endpoint, radius) {
+        return endpoint.to_vec();
+    }
+    let mut v = origin.to_vec();
+    fit_stored_radius(origin, &mut v, 1., radius, |out, t| {
+        if t == 0. {
+            out.copy_from_slice(origin);
+            return;
+        }
+        if t == 1. {
+            out.copy_from_slice(endpoint);
+            return;
+        }
+        for ((v, &a), &b) in out.iter_mut().zip(origin).zip(endpoint) {
+            if a == b {
+                *v = a;
+                continue;
+            }
+            let (a, b) = (f64::from(a), f64::from(b));
+            // Anchor at the nearer end; x + (y-x)*t can erase a small y near t=1.
+            let x = if t <= 0.5 {
+                (b - a).mul_add(t, a)
+            } else {
+                (a - b).mul_add(1. - t, b)
+            };
+            *v = x.clamp(a.min(b), a.max(b)) as f32;
+        }
+    });
     v
+}
+
+#[cfg(test)]
+mod endpoint_radius_tests {
+    use super::*;
+    #[test]
+    fn a_rounded_norm_equal_to_the_cap_is_not_a_membership_test() {
+        let tiny = 2f32.powi(-60);
+        assert_eq!(norm([1., f64::from(tiny)].into_iter()), 1.);
+        let a = [0., 0.];
+        let b = [1., tiny];
+        let c = capped_segment(&a, &b, 1.);
+        assert_ne!(c, b);
+        assert!(inside(&a, &c, 1.));
+        assert!(c[0] > 0.99999 && c[1] > 0.);
+        assert_eq!(capped_segment(&a, &b, 2.), b);
+    }
+
+    #[test]
+    fn caps_include_the_origin_and_never_extrapolate_at_extreme_scales() {
+        let z = f32::from_bits(1);
+        for (a, b) in [
+            ([f32::MAX, -f32::MAX, 0.], [-1., f32::MAX, z]),
+            ([-z, 2. * z, 3. * z], [3. * z, -z, 0.]),
+        ] {
+            for r in [0., f64::from(z), 0.125, 1., f64::from(f32::MAX)] {
+                let c = capped_segment(&a, &b, r);
+                assert!(inside(&a, &c, r));
+                assert!(c
+                    .iter()
+                    .zip(a.iter().zip(b))
+                    .all(|(&x, (&a, b))| (a.min(b)..=a.max(b)).contains(&x)));
+            }
+        }
+        assert_eq!(
+            capped_segment(&[-0.], &[0.], 0.)[0].to_bits(),
+            (-0f32).to_bits()
+        );
+        assert_eq!(capped_segment(&[-0.], &[0.], 1.)[0].to_bits(), 0);
+    }
 }
 
 pub(super) fn exact_sum<const N: usize>(xs: [f64; N]) -> f64 {
