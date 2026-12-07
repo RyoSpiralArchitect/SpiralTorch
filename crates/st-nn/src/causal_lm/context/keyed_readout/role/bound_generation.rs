@@ -7,18 +7,21 @@ use super::{
     CausalLmBoundRoleRelease, NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleReadout,
 };
 use crate::causal_lm::{
-    generation::{token_decision_f32, validate_eos_ids, MAX_EOS_IDS, MAX_NEW_TOKENS},
+    generation::{token_decision_f32, token_id_f32, validate_eos_ids, MAX_EOS_IDS, MAX_NEW_TOKENS},
     CausalLmGenerationConfig, CausalLmResult,
 };
 use serde::{Deserialize, Serialize};
 use st_core::inference::token_decoding::{
-    greedy_token_id_f32, TokenDecision, TokenDecodingConfig, TokenSelection, MAX_HISTORY,
+    greedy_token_id_f32, TokenDecision, TokenDecodingConfig, MAX_HISTORY,
 };
 use st_tensor::Tensor;
 use std::sync::Arc;
 
 #[path = "bound_generation_checkpoint.rs"]
 mod checkpoint;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "bound_shortlist_profile.rs"]
+mod shortlist_profile;
 pub use checkpoint::{
     CausalLmPreparedBoundRoleGenerationInterval, CausalLmPreparedBoundRoleRestore,
 };
@@ -463,17 +466,13 @@ impl NativeCausalLmBoundRoleGenerator {
         let scores = self.role_logits(&next, completed, role_scale)?;
         let logits = scores.data();
         let (id, decoding, uniform) = match &self.decoding {
-            Some(p) if reported || p.config.selection == TokenSelection::Sample => {
+            Some(p) if reported => {
                 let (decision, uniform) =
                     token_decision_f32(logits, &self.tokens, &p.config, p.seed, completed)?;
-                (
-                    decision.token_id,
-                    reported.then_some(decision),
-                    if reported { uniform } else { None },
-                )
+                (decision.token_id, Some(decision), uniform)
             }
             Some(p) => (
-                greedy_token_id_f32(logits, &self.tokens, &p.config)?,
+                token_id_f32(logits, &self.tokens, &p.config, p.seed, completed)?,
                 None,
                 None,
             ),

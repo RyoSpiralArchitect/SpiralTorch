@@ -9703,6 +9703,8 @@ if _resolve_rs_attr("NativeCausalLm") is not None and _resolve_rs_attr("Geometry
     _EXPORTED.update(("save_native_geometry", "restore_native_geometry"))
 for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAdapterArtifact",
               "NativeGeometryRuntime", "NativeGeometryBatch", "NativeGeometryAdamW", "SafeTensorArchive",
+              "greedy_token_id_f32le", "greedy_token_decision_f32le",
+              "sample_token_id_f32le", "sample_token_decision_f32le",
               "NdTensor", "score_token_logits_f32le", "NativeCausalLm", "NativeCausalLmEvaluation", "NativeCausalLmQkvEvaluation", "NativeCausalLmQkvComparison", "NativeCausalLmQkvAnswerComparison", "NativeCausalLmEvaluationComparison", "NativeCausalLmAnswerComparison", "NativeCausalLmGradients",
               "CausalLmGpt2ImportProgress",
               "NativeCausalLmLoraGradients", "NativeCausalLmAccumulator", "NativeCausalLmAdaptationGradients", "NativeCausalLmScalarOutput", "NativeCausalLmQkvAdamW", "NativeCausalLmQkvTrainer", "NativeCausalLmProjectionPrefix",

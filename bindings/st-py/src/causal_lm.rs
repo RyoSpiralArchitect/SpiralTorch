@@ -16,6 +16,7 @@ mod accumulation;
 mod conditional_projection;
 mod context;
 mod declared;
+mod decoding;
 mod documents;
 mod evaluation;
 mod generation;
@@ -2484,6 +2485,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     qkv::register(module)?;
     qkv_session::register(module)?;
     module.add_function(wrap_pyfunction!(score_token_logits_f32le, module)?)?;
+    decoding::register(module)?;
     module.add_class::<supervision::PyCausalTargetAlignment>()?;
     module.add_class::<supervision::PyCausalCompletion>()?;
     module.add_class::<PyNativeCausalLm>()?;
