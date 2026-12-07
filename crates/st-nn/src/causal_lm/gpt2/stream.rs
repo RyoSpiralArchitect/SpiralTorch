@@ -11,6 +11,10 @@ use std::ops::Range;
 const PAYLOAD_BYTES: usize = 1 << 20;
 const CHUNK_VALUES: usize = PAYLOAD_BYTES / 4;
 
+#[cfg(test)]
+#[path = "stream_packing_tests.rs"]
+mod packing_tests;
+
 struct Reader<F, Observe> {
     read: F,
     observe: Observe,

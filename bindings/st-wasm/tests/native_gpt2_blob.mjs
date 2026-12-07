@@ -105,9 +105,18 @@ export async function checkGpt2Blob(M, fixture) {
       'cancel must reject without exposing a model');
   } finally { stopped.free(); }
   const abandoned = Model.startGpt2Blob(baseFixture.config, archive);
-  need(abandoned.cancel(), 'a polled job can be cancelled without awaiting its result');
-  abandoned.free();
-  await new Promise(resolve => setTimeout(resolve, 0)); // allow unhandled rejections to surface
+  let unhandled = false;
+  const onRejected = event => { if (event.reason?.name === 'AbortError') unhandled = true; };
+  globalThis.addEventListener?.('unhandledrejection', onRejected);
+  try {
+    abandoned.result().then = () => { throw Error('cancel must not dispatch to user code'); };
+    need(abandoned.cancel(), 'a polled job can be cancelled without awaiting its result');
+  } finally { abandoned.free(); }
+  try {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    need(!unhandled, 'abandoned cancellation emitted a browser unhandledrejection');
+  } finally { globalThis.removeEventListener?.('unhandledrejection', onRejected); }
   const malformed = Model.startGpt2Blob(baseFixture.config, archive.slice(0,-1));
   try {
     const error = await malformed.result().then(m => { m.free(); return null; }, e => e);

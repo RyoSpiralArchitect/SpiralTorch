@@ -18,6 +18,7 @@ const BLOB_LIMITS: CausalLmLimits = CausalLmLimits {
 #[wasm_bindgen(inline_js = r#"
 const proto = globalThis.Blob?.prototype;
 const apply = Reflect.apply;
+const then = Promise.prototype.then;
 const size = proto && Object.getOwnPropertyDescriptor(proto, 'size')?.get;
 const slice = proto?.slice;
 const arrayBuffer = proto?.arrayBuffer;
@@ -35,7 +36,7 @@ export function causalLmReadBlob(value, start, end) {
 export function causalLmObserveCancellation(result) {
     // A progress-only consumer can cancel and free its handle without calling result().
     // Keep the original rejected Promise intact for callers that do await it.
-    result.then(undefined, () => {});
+    apply(then, result, [undefined, () => {}]);
 }
 "#)]
 extern "C" {
@@ -114,8 +115,9 @@ impl CausalLmGpt2BlobImport {
     pub fn cancel(&self) -> bool {
         let mut state = self.state.borrow_mut();
         if matches!(state.status, ImportStatus::Queued | ImportStatus::Running) {
-            observe_cancellation(&self.result);
             state.status = ImportStatus::Cancelling;
+            drop(state);
+            observe_cancellation(&self.result);
             true
         } else {
             false
