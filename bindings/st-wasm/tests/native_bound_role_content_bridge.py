@@ -28,6 +28,53 @@ def f32_bytes(row):
     return struct.pack(f"<{len(row)}f", *row)
 
 
+def companion_witness(role_type, primary, view, spec, case, peer):
+    history = spec["prefix"] + spec["suffix"]
+
+    def observe(positions):
+        return view.observe_companions(history, positions, key_decision=1, apply_decision=3)
+
+    observed, reverse = observe([1, 3]), observe([3, 1])
+    linked = primary.with_companion_link(observed)
+    swapped = primary.with_companion_link(reverse)
+    assert wire(linked.without_companion_link()) == wire(primary)
+    a, b = (history[i] for i in spec["binding"]["positions"])
+    rows = []
+    for key in (a, b, 4):
+        advanced = observed.with_suffix([key, 4])
+        plain = primary.role_logits_after(advanced, 2)
+        matched = linked.role_logits_after(advanced, 2)
+        opposite = swapped.role_logits_after(reverse.with_suffix([key, 4]), 2)
+        for i, z in enumerate(plain):
+            if key == 4 or i not in (history[1], history[3]):
+                assert matched[i] == opposite[i] == z
+            else:
+                assert (matched[i] - z) * (opposite[i] - z) < 0
+        rows.append(dict(key=key, plain=plain, matched=matched, swapped=opposite))
+    prepared = observed.prepare_continuation(case["continuation_json"])
+    release = '{"hold_steps":1,"fade_steps":2,"final_scale":0.5}'
+    live, control = ([s["target_logit"] for s in prepared.score(
+        role, role_release_json=release)["steps"]] for role in (linked, primary))
+    assert live[:2] == control[:2] and live[2] != control[2]
+    cursor = linked.greedy_generator(observed, 3)
+    reports = [step(cursor), step(cursor)]
+    cut = checkpoint(cursor)
+    reports.append(step(cursor))
+    artifact = wire(linked) if peer is None else peer["artifact"]
+    received = role_type.from_json(artifact["payload"], expected_id=artifact["id"])
+    sent = cut if peer is None else peer["checkpoint"]
+    replay = received.restore_generator(observed, sent["payload"], expected_id=sent["id"])
+    assert checkpoint(replay) == cut and step(replay) == reports[2] and replay.finished
+    result = dict(artifact=wire(linked), swapped=wire(swapped), rows=rows, live=live,
+                  checkpoint=cut, reports=reports)
+    if peer is not None:
+        assert result == peer
+        for ours, theirs in zip(rows, peer["rows"]):
+            for name in ("plain", "matched", "swapped"):
+                assert f32_bytes(ours[name]) == f32_bytes(theirs[name])
+    return result
+
+
 def run(st, spec, readout, case, peer):
     role_type = st.NativeCausalLmBoundRoleArtifact
     original = role_type.from_readouts(
@@ -149,6 +196,22 @@ def run(st, spec, readout, case, peer):
         prefix_rows.append(row)
         prefix_logits.append(z)
     assert resumed.finished
+    companion = companion_witness(role_type, prefix_role, readout, spec, case, peer.get("companion"))
+    first_only = readout.prepare_continuation(json.dumps({"targets": [{"token_id": a}]}))
+    options = '{"cases":[{}],"max_distance":0.015625}'
+    recipe = '{"rivals":1,"mix":0.5}'
+    report, rival_role = prefix_role.propose_continuation_nll_step([first_only], options, competition_json=recipe)
+    assert rival_role is not None
+    check = report["checks"][0]
+    assert check["nll_gain"] > 0 and check["objective_gain"] > 0
+    assert check["before"] == first_only.score(prefix_role, competition_json=recipe)
+    assert check["trial"] == first_only.score(rival_role, competition_json=recipe)
+    best = max((i for i in range(len(scoped_logits)) if i != a), key=scoped_logits.__getitem__)
+    row = check["before"]["steps"][0]["competition"]
+    rival = dict(candidate=wire(rival_role), id=best, margin=scoped_logits[a] - scoped_logits[best])
+    assert row["strongest_rival_id"] == best and row["target_minus_best_rival"] == rival["margin"]
+    if "rival" in peer:
+        assert rival == peer["rival"]
     prefix = dict(artifact=wire(prefix_role), checkpoint=prefix_cut, candidate=wire(learned),
                   reports=prefix_rows, logits=prefix_logits)
     assert prefix == incoming
@@ -162,7 +225,7 @@ def run(st, spec, readout, case, peer):
     assert replay.finished and replay.step() is None
     return dict(schema=case["schema"], artifacts=artifacts, logits=logits, shifts=shifts,
                 checkpoint=cut, reports=reports, training=training, precision_json=precision,
-                reversal=reversal, scope=scope, prefix=prefix, peer_replay=True)
+                reversal=reversal, scope=scope, prefix=prefix, companion=companion, rival=rival, peer_replay=True)
 
 
 def main():

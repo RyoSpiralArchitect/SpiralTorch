@@ -32,7 +32,7 @@ pub struct CausalLmBoundRoleContentPrecision {
 }
 
 impl NativeCausalLmBoundRoleArtifact {
-    /// Probe the fixed contrast at the normalized role site. No target IDs,
+    /// Probe the primary fixed contrast, not a later companion shift. No target IDs,
     /// vocabulary projection, decoder replay, gradient, or parameter update.
     /// Compare the reference cast to a separately observed deployed logit.
     pub fn normalized_content_precision(

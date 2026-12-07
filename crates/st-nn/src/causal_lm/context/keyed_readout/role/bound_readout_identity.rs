@@ -24,5 +24,8 @@ pub(super) fn readout_id(readout: &NativeCausalLmBoundRoleReadout) -> CausalLmRe
             h.update(v.to_bits().to_le_bytes());
         }
     }
+    if let Some(trace) = readout.companion {
+        trace.seal(&mut h);
+    }
     Ok(format!("sha256:{:x}", h.finalize()))
 }

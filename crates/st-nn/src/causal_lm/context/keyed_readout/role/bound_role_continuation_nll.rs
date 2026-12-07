@@ -6,6 +6,7 @@ use super::super::{
     paired_step::{margin_change, validate_role_step_radius},
 };
 use super::*;
+use st_tensor::classification::RivalCrossEntropy;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +31,16 @@ impl CausalLmBoundRoleNllPlan {
     pub const MAX_CASES: usize = 8;
     pub const MAX_DECISIONS: usize = 64;
     pub const MAX_JSON_BYTES: usize = 4096;
+    pub const MAX_COMPETITION_BYTES: usize = 256;
+
+    pub fn competition_from_json(json: &[u8]) -> CausalLmResult<RivalCrossEntropy> {
+        if json.len() > Self::MAX_COMPETITION_BYTES {
+            return Err("bound role rival recipe exceeds byte budget".into());
+        }
+        let recipe: RivalCrossEntropy = serde_json::from_slice(json)?;
+        recipe.validate(usize::MAX)?;
+        Ok(recipe)
+    }
 
     pub fn from_json(json: &[u8]) -> CausalLmResult<Self> {
         if json.len() > Self::MAX_JSON_BYTES {
@@ -57,6 +68,8 @@ pub struct CausalLmBoundRoleNllCheck {
     pub trial: Option<CausalLmBoundRoleContinuationReport>,
     /// Before minus trial mean NLL, positive for a measured improvement.
     pub nll_gain: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objective_gain: Option<f64>,
     /// Worst trial-minus-before change across all declared foil margins, if any.
     pub min_foil_gain: Option<f64>,
 }
@@ -108,8 +121,24 @@ impl NativeCausalLmBoundRoleArtifact {
         continuations: &[&NativeCausalLmPreparedBoundRoleContinuation],
         plan: &CausalLmBoundRoleNllPlan,
     ) -> CausalLmResult<CausalLmBoundRoleNllUpdate> {
+        self.propose_continuation_nll_with_competition(continuations, plan, None)
+    }
+
+    /// Keep every ordinary NLL and opted-in foil guard. For a rival recipe,
+    /// also require nonregression of each training objective and a strict
+    /// objective improvement on at least one training case. Guard-only cases
+    /// never contribute a direction. No rivals are stored in the artifact.
+    pub fn propose_continuation_nll_with_competition(
+        &self,
+        continuations: &[&NativeCausalLmPreparedBoundRoleContinuation],
+        plan: &CausalLmBoundRoleNllPlan,
+        competition: Option<RivalCrossEntropy>,
+    ) -> CausalLmResult<CausalLmBoundRoleNllUpdate> {
         use CausalLmPairedRoleCommonStatus::*;
         plan.admit_case_count(continuations.len())?;
+        if let Some(recipe) = competition {
+            recipe.validate(self.payload.runtime.vocabulary)?;
+        }
         let mut count = 0usize;
         for (&sample, options) in continuations.iter().zip(&plan.cases) {
             count = count
@@ -121,7 +150,8 @@ impl NativeCausalLmBoundRoleArtifact {
         let mut checks = Vec::with_capacity(continuations.len());
         let mut gradients = Vec::with_capacity(continuations.len());
         for (&sample, options) in continuations.iter().zip(&plan.cases) {
-            let pass = sample.score_pass(self, options.role_release, !options.guard_only)?;
+            let pass =
+                sample.score_pass(self, options.role_release, !options.guard_only, competition)?;
             if let Some(g) = pass.mean_logp_gradient {
                 gradients.push(g);
             }
@@ -131,13 +161,18 @@ impl NativeCausalLmBoundRoleArtifact {
                 before: pass.report,
                 trial: None,
                 nll_gain: None,
+                objective_gain: None,
                 min_foil_gain: None,
             });
         }
         let direction = search(gradients, MAX_SEARCH_STEPS)?;
         let mut update = CausalLmBoundRoleNllUpdate {
             report: CausalLmBoundRoleNllReport {
-                schema: "spiraltorch.bound_role_continuation_nll_step.v1",
+                schema: if competition.is_some() {
+                    "spiraltorch.bound_role_continuation_rival_step.v1"
+                } else {
+                    "spiraltorch.bound_role_continuation_nll_step.v1"
+                },
                 site: self.payload.site,
                 origin_artifact_id: self.artifact_id().to_owned(),
                 candidate_artifact_id: None,
@@ -173,13 +208,25 @@ impl NativeCausalLmBoundRoleArtifact {
         let report = &mut update.report;
         report.trial_distance = role_step_distance(&self.role, &role);
         let (mut regressed, mut improved) = (false, false);
+        let mut objective_improved = competition.is_none();
         for ((&sample, options), check) in continuations
             .iter()
             .zip(&plan.cases)
             .zip(&mut report.checks)
         {
-            let trial = sample.score(&candidate, options.role_release)?;
+            let trial =
+                sample.score_with_competition(&candidate, options.role_release, competition)?;
             let gain = check.before.mean_nll - trial.mean_nll;
+            if let Some((before, after)) = check
+                .before
+                .mean_objective_nll
+                .zip(trial.mean_objective_nll)
+            {
+                let delta = before - after;
+                regressed |= !options.guard_only && delta < 0.;
+                objective_improved |= !options.guard_only && delta > 0.;
+                check.objective_gain = Some(delta);
+            }
             let foil_gain = minimum_foil_gain(&check.before, &trial);
             regressed |= gain < 0. || (options.protect_foils && foil_gain.is_some_and(|x| x < 0.));
             improved |= !options.guard_only && gain > 0.;
@@ -189,7 +236,7 @@ impl NativeCausalLmBoundRoleArtifact {
         }
         report.status = if regressed {
             WouldRegress
-        } else if improved {
+        } else if improved && objective_improved {
             Accepted
         } else {
             NoMeasuredGain

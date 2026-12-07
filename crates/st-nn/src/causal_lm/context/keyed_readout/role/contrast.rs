@@ -47,6 +47,18 @@ impl NativeCausalLmKeyedReadout {
     }
 }
 
+pub(super) fn projected_gap([preferred, alternative]: [&[f32]; 2], displacement: &[f32]) -> f64 {
+    let mut change = Partials::default();
+    for ((&a, &b), &d) in preferred.iter().zip(alternative).zip(displacement) {
+        let (a, b, d) = (f64::from(a), f64::from(b), f64::from(d));
+        // Each f32-by-f32 product is exact in f64. Differencing the rounded
+        // axis first could discard a small term that survives cancellation.
+        change.add(a * d);
+        change.add(-b * d);
+    }
+    change.total()
+}
+
 fn contrast(
     [preferred, alternative]: [&[f32]; 2],
     displacement: &[f32],
@@ -54,16 +66,11 @@ fn contrast(
     tokens: [usize; 2],
 ) -> CausalLmNormalizedRoleContrast {
     let scale = f64::from(scale);
-    let mut axis = Vec::with_capacity(displacement.len());
-    let mut change = Partials::default();
-    for ((&a, &b), &d) in preferred.iter().zip(alternative).zip(displacement) {
-        let (a, b, d) = (f64::from(a), f64::from(b), f64::from(d));
-        axis.push(scale * (a - b));
-        // Each f32-by-f32 product is exact in f64. Differencing the rounded
-        // axis first could discard a small term that survives cancellation.
-        change.add(a * d);
-        change.add(-b * d);
-    }
+    let axis: Vec<_> = preferred
+        .iter()
+        .zip(alternative)
+        .map(|(&a, &b)| scale * (f64::from(a) - f64::from(b)))
+        .collect();
     let axis_l2 = norm(axis.iter().copied());
     let displacement_l2 = norm(displacement.iter().copied().map(f64::from));
     CausalLmNormalizedRoleContrast {
@@ -72,7 +79,7 @@ fn contrast(
         axis,
         axis_l2,
         displacement_l2,
-        predicted_margin_change: scale * change.total(),
+        predicted_margin_change: scale * projected_gap([preferred, alternative], displacement),
         max_gain_at_same_l2: axis_l2 * displacement_l2,
     }
 }

@@ -320,7 +320,7 @@ impl NativeCausalLmBoundRoleGenerator {
         };
         let c = &self.cue;
         let (_, logits) = c.mixed.at_decision(completed).project_at(
-            next.layout().0,
+            &next,
             &c.shared,
             c.gain,
             c.site,

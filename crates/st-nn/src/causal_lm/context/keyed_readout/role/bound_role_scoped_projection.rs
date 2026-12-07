@@ -1,4 +1,5 @@
 //! Project the fixed content contrast only on its observed output columns.
+use super::bound_role_companion::LinkedColumns;
 use super::bound_role_release::scaled_role;
 use super::*;
 
@@ -6,6 +7,7 @@ use super::*;
 pub(super) struct BoundRoleMix {
     pub(super) full: Vec<f32>,
     pub(super) observed: Option<ObservedContent>,
+    pub(super) linked: Option<LinkedColumns>,
 }
 
 #[derive(Clone)]
@@ -18,6 +20,8 @@ pub(super) struct ObservedContent {
 pub(super) struct DecisionMix<'m> {
     full: &'m [f32],
     observed: Option<&'m ObservedContent>,
+    completed: usize,
+    linked: Option<LinkedColumns>,
 }
 
 #[derive(Clone, Default)]
@@ -29,6 +33,8 @@ pub(super) struct BoundRoleProjectionScratch {
 impl BoundRoleMix {
     pub(super) fn at_decision(&self, completed: usize) -> DecisionMix<'_> {
         DecisionMix {
+            completed,
+            linked: self.linked,
             full: &self.full,
             observed: self
                 .observed
@@ -41,21 +47,26 @@ impl BoundRoleMix {
 impl DecisionMix<'_> {
     pub(super) fn project_at<'a>(
         &self,
-        readout: &NativeCausalLmKeyedReadout,
+        view: &NativeCausalLmBoundRoleReadout,
         shared: &'a [f32],
         gain: f32,
         site: CausalLmRoleSite,
         scale: Option<f32>,
         scratch: &mut BoundRoleProjectionScratch,
     ) -> CausalLmResult<(RoleProjection<'a>, Tensor)> {
+        let readout = view.layout().0;
         let full = scaled_role(self.full, scale, &mut scratch.full)?;
-        if let Some(observed) = self.observed {
+        let (ctx, mut logits) = if let Some(observed) = self.observed {
             debug_assert_eq!(site, CausalLmRoleSite::Normalized);
             let learned = scaled_role(&observed.learned, scale, &mut scratch.learned)?;
             readout.project_observed_content(shared, gain, learned, full, observed.tokens)
         } else {
             readout.role_project_at(shared, full, gain, site)
+        }?;
+        if let Some(linked) = self.linked {
+            linked.apply(view, self.completed, scale, logits.data_mut())?;
         }
+        Ok((ctx, logits))
     }
 }
 

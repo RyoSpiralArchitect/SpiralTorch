@@ -12,6 +12,8 @@ mod bound_prefix;
 mod bound_readout_identity;
 #[path = "bound_role.rs"]
 mod bound_role;
+#[path = "bound_role_companion.rs"]
+mod bound_role_companion;
 #[path = "bound_role_content.rs"]
 mod bound_role_content;
 #[path = "bound_role_scoped_projection.rs"]

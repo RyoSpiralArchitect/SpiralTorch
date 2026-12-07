@@ -56,8 +56,16 @@ impl CausalLmBoundRoleContentContrast {
         self,
         readout: &NativeCausalLmBoundRoleReadout,
     ) -> CausalLmResult<Vec<f32>> {
+        self.displacement_for_tokens(readout, readout.bound_token_ids())
+    }
+
+    pub(super) fn displacement_for_tokens(
+        self,
+        readout: &NativeCausalLmBoundRoleReadout,
+        tokens: [usize; 2],
+    ) -> CausalLmResult<Vec<f32>> {
         let (keyed, binding) = readout.layout();
-        let rows = keyed.model.token.gather_rows(&readout.bound_token_ids())?;
+        let rows = keyed.model.token.gather_rows(&tokens)?;
         let (left, right) = rows.data().split_at(readout.width());
         let axes = match self.space {
             CausalLmBoundRoleContentSpace::FullWidth => None,

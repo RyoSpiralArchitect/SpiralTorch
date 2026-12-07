@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {BoundRoleGenerationComparison} from '../examples/bound-role-comparison.mjs';
 
 const [gluePath, output, peerPath] = process.argv.slice(2);
 if (!gluePath || !output) throw Error('usage: node ...mjs GLUE OUT [PYTHON_WITNESS]');
@@ -201,9 +202,90 @@ try {
   const prefix = {artifact: prefixWire, checkpoint: prefixCut, candidate: prefixCandidate,
     reports: prefixRows, logits: prefixLogits};
 
+  const history = Uint32Array.from([...spec.prefix, ...spec.suffix]);
+  const observe = positions => own(view.observeCompanions(history, Uint32Array.from(positions), 1, 3));
+  const linkedView = observe([1, 3]);
+  const swappedView = observe([3, 1]);
+  const linked = own(scheduled.withCompanionLink(linkedView));
+  const swapped = own(scheduled.withCompanionLink(swappedView));
+  assert.throws(() => linked.roleLogits(swappedView));
+  assert.throws(() => observe([1, 2]));
+  assert.deepEqual(roleWire(own(linked.withoutCompanionLink())), prefixWire);
+  assert.equal(JSON.parse(linked.toJson()).schema, 'spiraltorch.bound_role_artifact.v5');
+  const rows = [];
+  for (const key of [a, b, 4]) {
+    const suffix = Uint32Array.of(key, 4);
+    const known = own(linkedView.withSuffix(suffix));
+    const reversed = own(swappedView.withSuffix(suffix));
+    const plain = Array.from(scheduled.roleLogitsAfter(known, 2));
+    const matched = Array.from(linked.roleLogitsAfter(known, 2));
+    const swappedScores = Array.from(swapped.roleLogitsAfter(reversed, 2));
+    for (const [i, z] of plain.entries()) {
+      if (key === 4 || (i !== history[1] && i !== history[3])) {
+        assert.equal(matched[i], z);
+        assert.equal(swappedScores[i], z);
+      } else {
+        assert((matched[i] - z) * (swappedScores[i] - z) < 0);
+      }
+    }
+    rows.push({key, plain, matched, swapped: swappedScores});
+  }
+  const liveRelease = '{"hold_steps":1,"fade_steps":2,"final_scale":0.5}';
+  const teaching = own(linkedView.prepareContinuation(c.continuation_json));
+  const targets = role => JSON.parse(teaching.scoreJson(role, liveRelease)).steps.map(s => s.target_logit);
+  const live = targets(linked), control = targets(scheduled);
+  assert.deepEqual(live.slice(0, 2), control.slice(0, 2));
+  assert.notEqual(live[2], control[2]);
+  const linkedCursor = own(linked.greedyGenerator(linkedView, 3));
+  const linkedReports = [step(linkedCursor), step(linkedCursor)];
+  const linkedCut = checkpoint(linkedCursor);
+  linkedReports.push(step(linkedCursor));
+  const companion = {artifact: roleWire(linked), swapped: roleWire(swapped), rows, live,
+    checkpoint: linkedCut, reports: linkedReports};
+
+  const firstOnly = own(view.prepareContinuation(JSON.stringify({targets: [{token_id: a}]})));
+  const firstCases = own(new M.NativeCausalLmBoundRoleNllCases());
+  firstCases.add(firstOnly);
+  const options = '{"cases":[{}],"max_distance":0.015625}', recipe = '{"rivals":1,"mix":0.5}';
+  const scored = JSON.parse(firstOnly.scoreJson(scheduled, undefined, recipe));
+  const expectedRival = scopedLogits.reduce((best, value, i) =>
+    i !== a && (best < 0 || value > scopedLogits[best]) ? i : best, -1);
+  assert.equal(scored.steps[0].competition.strongest_rival_id, expectedRival);
+  assert.equal(scored.steps[0].competition.target_minus_best_rival, scopedLogits[a] - scopedLogits[expectedRival]);
+  assert.throws(() => scheduled.proposeContinuationNllStep(firstCases, options, '{"rivals":0,"mix":0.5}'));
+  const update = own(scheduled.proposeContinuationNllStep(firstCases, options, recipe));
+  const trained = update.takeArtifact();
+  assert(trained);
+  own(trained);
+  const guard = JSON.parse(update.reportJson()).checks[0];
+  assert.deepEqual(guard.before, scored);
+  assert.deepEqual(guard.trial, JSON.parse(firstOnly.scoreJson(trained, undefined, recipe)));
+  assert(guard.nll_gain > 0 && guard.objective_gain > 0);
+  const rival = {candidate: roleWire(trained), id: expectedRival,
+    margin: guard.before.steps[0].competition.target_minus_best_rival};
+  const comparison = new BoundRoleGenerationComparison(linked, 1);
+  try {
+    assert.deepEqual(comparison.artifactIds, {learned_only: wires.original.id, dense: wires.full.id,
+      observed: scopedWire.id, scheduled: prefixWire.id});
+    const prompt = Uint32Array.from([...spec.prefix, ...spec.suffix]);
+    const cfg = '{"max_new_tokens":3,"seed":18446744073709551611,"decoding":{"selection":"sample","top_k":5}}';
+    const refs = [original, restored, scoped, scheduled].map(role => own(role.generator(view, prompt, cfg)));
+    const rows = [...comparison.steps(view, prompt, cfg)];
+    assert.equal(rows.length, 3);
+    for (const row of rows) {
+      assert.equal(new Set(Object.values(row).map(s => s.sampling_uniform)).size, 1);
+      for (const [i, arm] of ['learned_only', 'dense', 'observed', 'scheduled'].entries()) {
+        assert.deepEqual(row[arm], JSON.parse(refs[i].stepJson()));
+      }
+    }
+  } finally {
+    comparison.free();
+  }
+
   let peerReplay = false;
   if (peerPath) {
     const peer = JSON.parse(readFileSync(peerPath));
+    if (peer.rival) assert.deepEqual(peer.rival, rival);
     assert.equal(peer.schema, c.schema);
     assert.deepEqual(peer.artifacts, wires);
     assert.deepEqual(peer.logits, logits);
@@ -213,6 +295,15 @@ try {
     if (peer.reversal) assert.deepEqual(peer.reversal, reversal);
     if (peer.scope) assert.deepEqual(peer.scope, scope);
     assert.deepEqual(peer.prefix, prefix);
+    if (peer.companion) {
+      assert.deepEqual(peer.companion, companion);
+      const sent = own(Type.fromJson(peer.companion.artifact.payload, peer.companion.artifact.id));
+      const sentCut = peer.companion.checkpoint;
+      const continued = own(sent.restoreGenerator(linkedView, sentCut.payload, sentCut.id));
+      assert.deepEqual(checkpoint(continued), linkedCut);
+      assert.deepEqual(step(continued), linkedReports[2]);
+      assert(continued.finished);
+    }
     const peerPrefix = own(Type.fromJson(peer.prefix.artifact.payload, peer.prefix.artifact.id));
     const prefixReplay = own(peerPrefix.restoreGenerator(view, peer.prefix.checkpoint.payload, peer.prefix.checkpoint.id));
     assert.deepEqual(checkpoint(prefixReplay), prefixCut);
@@ -233,7 +324,7 @@ try {
   }
   writeFileSync(output, JSON.stringify({
     schema: c.schema, artifacts: wires, logits, shifts, checkpoint: cut, reports, training,
-    precision_json: precisionJson, reversal, scope, prefix, peer_replay: peerReplay,
+    precision_json: precisionJson, reversal, scope, prefix, companion, rival, peer_replay: peerReplay,
   }) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({artifact: wires.full.id, checkpoint: cut.id, shifts, peer_replay: peerReplay}));
 } finally {

@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "keyed_readout_companion_tests.rs"]
+mod companions;
 #[path = "keyed_readout_content_prefix_tests.rs"]
 mod content_prefix;
 

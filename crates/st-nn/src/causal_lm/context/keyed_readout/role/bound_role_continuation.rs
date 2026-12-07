@@ -3,6 +3,7 @@ use super::super::bound_readout_identity::readout_id;
 use super::release_learning::snapshot_bound;
 use super::*;
 use crate::causal_lm::sum::Sum;
+use st_tensor::classification::{RivalCrossEntropy, RivalRowScore};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +67,8 @@ pub struct CausalLmBoundRoleContinuationStep {
     /// Full-vocabulary negative log-probability in nats; no sampler filters.
     pub nll: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub competition: Option<RivalRowScore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub foil: Option<CausalLmBoundRoleContinuationFoil>,
 }
 
@@ -77,6 +80,10 @@ pub struct CausalLmBoundRoleContinuationReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role_release: Option<CausalLmBoundRoleRelease>,
     pub mean_nll: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub competition: Option<RivalCrossEntropy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_objective_nll: Option<f64>,
     pub greedy_hits: usize,
     pub foil_count: usize,
     pub foil_wins: usize,
@@ -85,7 +92,7 @@ pub struct CausalLmBoundRoleContinuationReport {
 
 impl NativeCausalLmBoundRoleReadout {
     /// Prepare every prefix before its corresponding target is appended.
-    /// Labels affect later teacher-forced inputs, never earlier logits or routing.
+    /// A teacher token can trigger a later companion decision, never its own score.
     pub fn prepare_continuation(
         &self,
         plan: &CausalLmBoundRoleContinuationPlan,
@@ -234,7 +241,20 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         artifact: &NativeCausalLmBoundRoleArtifact,
         release: Option<CausalLmBoundRoleRelease>,
     ) -> CausalLmResult<CausalLmBoundRoleContinuationReport> {
-        Ok(self.score_pass(artifact, release, false)?.report)
+        self.score_with_competition(artifact, release, None)
+    }
+
+    /// Select competitors from each deployed, full-vocabulary row. Scoring
+    /// a training objective does not mask tokens or change decoding.
+    pub fn score_with_competition(
+        &self,
+        artifact: &NativeCausalLmBoundRoleArtifact,
+        release: Option<CausalLmBoundRoleRelease>,
+        competition: Option<RivalCrossEntropy>,
+    ) -> CausalLmResult<CausalLmBoundRoleContinuationReport> {
+        Ok(self
+            .score_pass(artifact, release, false, competition)?
+            .report)
     }
 
     pub(super) fn admit_score(
@@ -257,7 +277,11 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         artifact: &NativeCausalLmBoundRoleArtifact,
         release: Option<CausalLmBoundRoleRelease>,
         differentiate: bool,
+        competition: Option<RivalCrossEntropy>,
     ) -> CausalLmResult<ContinuationPass> {
+        if let Some(recipe) = competition {
+            recipe.validate(artifact.payload.runtime.vocabulary)?;
+        }
         if let Some(r) = release {
             r.validate(self.target_count())?;
         }
@@ -266,13 +290,14 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             differentiate.then(|| vec![Sum::default(); artifact.role_parameters().len()]);
         let mut steps = Vec::with_capacity(self.target_count());
         let mut sum = Sum::default();
+        let mut objective = Sum::default();
         let (mut greedy_hits, mut foil_count, mut foil_wins) = (0, 0, 0);
         let mut scratch = BoundRoleProjectionScratch::default();
         for (i, (view, target)) in self.snapshots.iter().zip(&self.targets).enumerate() {
             let scale = release.map(|r| r.scale(i));
             let readout = view.layout().0;
             let (ctx, z) = cue.mixed.at_decision(i).project_at(
-                readout,
+                view,
                 &cue.shared,
                 cue.gain,
                 cue.site,
@@ -282,8 +307,26 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             let logits = z.data();
             let scored = raw_score(logits, target.token_id);
             let role_scale = f64::from(scale.unwrap_or(1.));
-            if let Some(gradient) = direction.as_mut().filter(|_| role_scale != 0.) {
-                let seed = scored.logp_seed(logits, target.token_id)?;
+            let mut seed = (differentiate && role_scale != 0.)
+                .then(|| scored.logp_seed(logits, target.token_id))
+                .transpose()?;
+            let rival = competition
+                .map(|recipe| {
+                    let row = recipe.logp_row(
+                        logits,
+                        target.token_id,
+                        seed.as_mut().map(|g| g.data_mut()),
+                    )?;
+                    let nll = if recipe.mix == 0. || recipe.rivals == logits.len() - 1 {
+                        scored.nll
+                    } else {
+                        (1. - recipe.mix) * scored.nll + recipe.mix * row.rival_nll
+                    };
+                    objective.add(nll);
+                    Ok::<_, st_tensor::TensorError>(row)
+                })
+                .transpose()?;
+            if let (Some(gradient), Some(seed)) = (&mut direction, seed) {
                 let lane = logp_role_pullback(readout, &ctx, &seed, cue.gain, cue.site)?;
                 for (row, &f) in gradient.chunks_exact_mut(view.width()).zip(view.features()) {
                     let scale = role_scale * f64::from(f);
@@ -321,16 +364,23 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 target_rank,
                 greedy_token_id,
                 nll,
+                competition: rival,
                 foil,
             });
         }
         let report = CausalLmBoundRoleContinuationReport {
-            schema: "spiraltorch.bound_role_continuation_score.v1",
+            schema: if competition.is_some() {
+                "spiraltorch.bound_role_continuation_rival_score.v1"
+            } else {
+                "spiraltorch.bound_role_continuation_score.v1"
+            },
             artifact_id: artifact.artifact_id().to_owned(),
             preparation_id: self.preparation_id.clone(),
             role_release: release,
             steps,
             mean_nll: sum.mean(self.target_count() as u64),
+            competition,
+            mean_objective_nll: competition.map(|_| objective.mean(self.target_count() as u64)),
             greedy_hits,
             foil_count,
             foil_wins,

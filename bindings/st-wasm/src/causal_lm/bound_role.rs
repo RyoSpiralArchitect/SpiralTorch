@@ -20,6 +20,20 @@ use st_nn::causal_lm::{
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
+fn competition(
+    json: Option<JsString>,
+) -> Result<Option<st_nn::causal_lm::RivalCrossEntropy>, JsValue> {
+    json.map(|value| {
+        let text = bounded_json_string_from_js(
+            &value,
+            CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES as u64,
+            "bound role competition",
+        )?;
+        CausalLmBoundRoleNllPlan::competition_from_json(text.as_bytes()).map_err(js_error)
+    })
+    .transpose()
+}
+
 fn small_json<T: DeserializeOwned>(value: &JsString, label: &str) -> Result<T, JsValue> {
     let text = bounded_json_string_from_js(value, 512, label)?;
     serde_json::from_str(&text).map_err(js_error)
@@ -79,6 +93,7 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         &self,
         artifact: &NativeCausalLmBoundRoleArtifact,
         role_release_json: Option<JsString>,
+        competition_json: Option<JsString>,
     ) -> Result<String, JsValue> {
         let release = role_release_json
             .map(|json| {
@@ -91,8 +106,13 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                     .map_err(js_error)
             })
             .transpose()?;
-        serde_json::to_string(&self.0.score(&artifact.0, release).map_err(js_error)?)
-            .map_err(js_error)
+        serde_json::to_string(
+            &self
+                .0
+                .score_with_competition(&artifact.0, release, competition(competition_json)?)
+                .map_err(js_error)?,
+        )
+        .map_err(js_error)
     }
 }
 
@@ -269,6 +289,29 @@ impl NativeCausalLmBoundRolePrefix {
 
 #[wasm_bindgen]
 impl NativeCausalLmBoundRoleReadout {
+    /// Seal two companion slots from this exact cached origin, not supplied target IDs.
+    #[wasm_bindgen(js_name = observeCompanions)]
+    pub fn observe_companions(
+        &self,
+        prompt: &Uint32Array,
+        positions: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] key_decision: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] apply_decision: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let n = self.0.token_count();
+        id_count_between(prompt, n, n)?;
+        id_count_between(positions, 2, 2)?;
+        let snapshot = super::menu_snapshot(prompt, n, positions, 2)?;
+        let key = js_u32(key_decision, "companion key decision")? as usize;
+        let apply = js_u32(apply_decision, "companion application decision")? as usize;
+        let words = snapshot_ids(snapshot);
+        let (ids, pair) = words.split_at(n);
+        self.0
+            .observe_companions(ids, [pair[0], pair[1]], key, apply)
+            .map(Self)
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = prepareContinuation)]
     pub fn prepare_continuation(
         &self,
@@ -332,6 +375,22 @@ impl NativeCausalLmBoundRoleReadout {
 
 #[wasm_bindgen]
 impl NativeCausalLmBoundRoleArtifact {
+    #[wasm_bindgen(js_name = withCompanionLink)]
+    pub fn with_companion_link(
+        &self,
+        readout: &NativeCausalLmBoundRoleReadout,
+    ) -> Result<Self, JsValue> {
+        self.0
+            .with_companion_link(&readout.0)
+            .map(Self)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = withoutCompanionLink)]
+    pub fn without_companion_link(&self) -> Result<Self, JsValue> {
+        self.0.without_companion_link().map(Self).map_err(js_error)
+    }
+
     /// Set or clear a bounded fixed contrast derived from two observed positions.
     #[wasm_bindgen(js_name = withContentContrast)]
     pub fn with_content_contrast(&self, contrast_json: Option<JsString>) -> Result<Self, JsValue> {
@@ -504,6 +563,7 @@ impl NativeCausalLmBoundRoleArtifact {
         &self,
         cases: &NativeCausalLmBoundRoleNllCases,
         plan_json: &JsString,
+        competition_json: Option<JsString>,
     ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
         let text = bounded_json_string_from_js(
             plan_json,
@@ -514,7 +574,11 @@ impl NativeCausalLmBoundRoleArtifact {
         let samples: Vec<_> = cases.0.iter().map(Arc::as_ref).collect();
         let update = self
             .0
-            .propose_continuation_nll_step(&samples, &plan)
+            .propose_continuation_nll_with_competition(
+                &samples,
+                &plan,
+                competition(competition_json)?,
+            )
             .map_err(js_error)?;
         NativeCausalLmBoundRoleReleaseUpdate::new(&update.report, update.artifact)
     }

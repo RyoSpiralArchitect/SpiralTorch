@@ -112,7 +112,7 @@ impl Observation {
         let mut logits = [[0.; 2]; 2];
         for lane in 0..2 {
             let (_, scores) = mixed[lane].at_decision(self.completed).project_at(
-                self.views[lane].layout().0,
+                &self.views[lane],
                 shared,
                 gain,
                 site,
@@ -139,7 +139,7 @@ impl Observation {
         for lane in 0..2 {
             let readout = self.views[lane].layout().0;
             let projected = mixed[lane].at_decision(self.completed).project_at(
-                readout,
+                &self.views[lane],
                 shared,
                 gain,
                 site,
@@ -206,7 +206,7 @@ impl ReleaseTrace<'_> {
             .rposition(|ids| ids[0] != ids[1])
             .ok_or("bound role release training needs at least one contrast")?;
         for view in views {
-            artifact.validate_readout(view)?;
+            artifact.validate_origin(view)?;
         }
         views[0]
             .layout()

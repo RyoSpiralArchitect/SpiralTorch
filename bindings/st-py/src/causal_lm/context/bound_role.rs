@@ -22,6 +22,19 @@ use st_nn::causal_lm::{
 };
 use std::path::PathBuf;
 
+fn competition(
+    json: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<st_nn::causal_lm::RivalCrossEntropy>> {
+    json.map(|value| {
+        let bytes = session_input::payload_with_limit(
+            value,
+            CausalLmBoundRoleNllPlan::MAX_COMPETITION_BYTES,
+        )?;
+        CausalLmBoundRoleNllPlan::competition_from_json(bytes.as_bytes()).map_err(error)
+    })
+    .transpose()
+}
+
 #[pyclass(
     name = "NativeCausalLmBoundRoleReadout",
     module = "spiraltorch",
@@ -216,6 +229,28 @@ impl PyBoundRoleReadout {
             .map_err(error)
     }
 
+    /// Seal two companion slots from the cached origin; no future token IDs are accepted.
+    #[pyo3(signature=(prompt_ids, positions, *, key_decision, apply_decision))]
+    fn observe_companions(
+        &self,
+        py: Python<'_>,
+        prompt_ids: &Bound<'_, PyAny>,
+        positions: &Bound<'_, PyAny>,
+        key_decision: &Bound<'_, PyAny>,
+        apply_decision: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let positions = tokens(positions, 2)?;
+        let key = dimension(key_decision)?;
+        let apply = dimension(apply_decision)?;
+        let ids = tokens(prompt_ids, self.0.token_count())?;
+        py.detach(|| {
+            self.0
+                .observe_companions(&ids, [positions[0], positions[1]], key, apply)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+
     #[pyo3(signature=(shared, role, gain, *, site))]
     fn role_logits(
         &self,
@@ -253,12 +288,13 @@ impl PyPreparedBoundRoleContinuation {
         self.0.target_count()
     }
 
-    #[pyo3(signature=(artifact, *, role_release_json=None))]
+    #[pyo3(signature=(artifact, *, role_release_json=None, competition_json=None))]
     fn score(
         &self,
         py: Python<'_>,
         artifact: PyRef<'_, PyBoundRoleArtifact>,
         role_release_json: Option<&Bound<'_, PyAny>>,
+        competition_json: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let release = role_release_json
             .map(|json| {
@@ -271,8 +307,9 @@ impl PyPreparedBoundRoleContinuation {
             })
             .transpose()?;
         let artifact = &artifact.0;
+        let recipe = competition(competition_json)?;
         let report = py
-            .detach(|| self.0.score(artifact, release))
+            .detach(|| self.0.score_with_competition(artifact, release, recipe))
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
     }
@@ -416,6 +453,23 @@ impl PyPreparedReleaseBank {
 
 #[pymethods]
 impl PyBoundRoleArtifact {
+    fn with_companion_link(
+        &self,
+        py: Python<'_>,
+        readout: PyRef<'_, PyBoundRoleReadout>,
+    ) -> PyResult<Self> {
+        let view = &readout.0;
+        py.detach(|| self.0.with_companion_link(view))
+            .map(Self)
+            .map_err(error)
+    }
+
+    fn without_companion_link(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_companion_link())
+            .map(Self)
+            .map_err(error)
+    }
+
     /// Set or clear a bounded fixed contrast derived from two observed positions.
     #[pyo3(signature=(contrast_json=None))]
     fn with_content_contrast(
@@ -587,15 +641,18 @@ impl PyBoundRoleArtifact {
         Ok((report, update.artifact.map(Self)))
     }
 
+    #[pyo3(signature=(continuations, plan_json, *, competition_json=None))]
     fn propose_continuation_nll_step(
         &self,
         py: Python<'_>,
         continuations: &Bound<'_, PyAny>,
         plan_json: &Bound<'_, PyAny>,
+        competition_json: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Py<PyAny>, Option<Self>)> {
         let bytes =
             session_input::payload_with_limit(plan_json, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
         let plan = CausalLmBoundRoleNllPlan::from_json(bytes.as_bytes()).map_err(error)?;
+        let recipe = competition(competition_json)?;
         let n = continuations.len()?;
         plan.admit_case_count(n).map_err(error)?;
         let handles = (0..n)
@@ -605,7 +662,10 @@ impl PyBoundRoleArtifact {
             .collect::<PyResult<Vec<_>>>()?;
         let samples: Vec<_> = handles.iter().map(|h| &h.get().0).collect();
         let update = py
-            .detach(|| self.0.propose_continuation_nll_step(&samples, &plan))
+            .detach(|| {
+                self.0
+                    .propose_continuation_nll_with_competition(&samples, &plan, recipe)
+            })
             .map_err(error)?;
         let report =
             crate::json::json_to_py(py, &serde_json::to_value(update.report).map_err(error)?)?;

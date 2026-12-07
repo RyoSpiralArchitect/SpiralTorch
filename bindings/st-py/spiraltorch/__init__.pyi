@@ -871,6 +871,7 @@ class NativeCausalLmBoundRolePrefix:
     ) -> NativeCausalLmBoundRoleReadout: ...
 
 class NativeCausalLmBoundRoleReadout:
+    def observe_companions(self, prompt_ids: Sequence[int], positions: Sequence[int], *, key_decision: int, apply_decision: int) -> NativeCausalLmBoundRoleReadout: ...
     def prepare_continuation(self, plan_json: str | bytes) -> NativeCausalLmPreparedBoundRoleContinuation: ...
     @property
     def width(self) -> int: ...
@@ -894,7 +895,17 @@ class _BoundRoleContinuationFoil(TypedDict):
     logit: float
     margin: float
 
+class _BoundRoleRivalRow(TypedDict):
+    strongest_rival_id: int
+    target_minus_best_rival: float
+    rival_nll: float
+
+class _BoundRoleRivalRecipe(TypedDict):
+    rivals: int
+    mix: float
+
 class _BoundRoleContinuationOptionalFoil(TypedDict, total=False):
+    competition: _BoundRoleRivalRow
     foil: _BoundRoleContinuationFoil
 
 class _BoundRoleContinuationStep(_BoundRoleContinuationOptionalFoil):
@@ -908,10 +919,12 @@ class _BoundRoleContinuationStep(_BoundRoleContinuationOptionalFoil):
     nll: float
 
 class _BoundRoleContinuationOptionalSchedule(TypedDict, total=False):
+    competition: _BoundRoleRivalRecipe
+    mean_objective_nll: float
     role_release: _BoundRoleReleaseSettings
 
 class _BoundRoleContinuationScore(_BoundRoleContinuationOptionalSchedule):
-    schema: Literal["spiraltorch.bound_role_continuation_score.v1"]
+    schema: Literal["spiraltorch.bound_role_continuation_score.v1", "spiraltorch.bound_role_continuation_rival_score.v1"]
     preparation_id: str
     artifact_id: str
     mean_nll: float
@@ -920,7 +933,10 @@ class _BoundRoleContinuationScore(_BoundRoleContinuationOptionalSchedule):
     foil_wins: int
     steps: list[_BoundRoleContinuationStep]
 
-class _BoundRoleNllCheck(TypedDict):
+class _BoundRoleOptionalObjectiveGain(TypedDict, total=False):
+    objective_gain: float
+
+class _BoundRoleNllCheck(_BoundRoleOptionalObjectiveGain):
     guard_only: bool
     protect_foils: bool
     before: _BoundRoleContinuationScore
@@ -929,7 +945,7 @@ class _BoundRoleNllCheck(TypedDict):
     min_foil_gain: float | None
 
 class _BoundRoleNllReport(TypedDict):
-    schema: Literal["spiraltorch.bound_role_continuation_nll_step.v1"]
+    schema: Literal["spiraltorch.bound_role_continuation_nll_step.v1", "spiraltorch.bound_role_continuation_rival_step.v1"]
     site: _RoleSite
     origin_artifact_id: str
     candidate_artifact_id: str | None
@@ -948,6 +964,7 @@ class NativeCausalLmPreparedBoundRoleContinuation:
     def target_count(self) -> int: ...
     def score(
         self, artifact: NativeCausalLmBoundRoleArtifact, *, role_release_json: str | bytes | None = None,
+        competition_json: str | bytes | None = None,
     ) -> _BoundRoleContinuationScore: ...
 
 class _BoundRoleReleaseObservation(TypedDict):
@@ -1008,6 +1025,8 @@ class NativeCausalLmPreparedBoundRoleReleaseBank:
     ) -> tuple[_BoundRoleReleaseBankReport, NativeCausalLmBoundRoleArtifact | None]: ...
 
 class NativeCausalLmBoundRoleArtifact:
+    def with_companion_link(self, readout: NativeCausalLmBoundRoleReadout) -> NativeCausalLmBoundRoleArtifact: ...
+    def without_companion_link(self) -> NativeCausalLmBoundRoleArtifact: ...
     def with_observed_content_prefix(self, decisions: int) -> NativeCausalLmBoundRoleArtifact: ...
     def role_logits_after(self, readout: NativeCausalLmBoundRoleReadout, completed_decisions: int) -> list[float]: ...
     def normalized_content_precision_json(self, readout: NativeCausalLmBoundRoleReadout) -> str: ...
@@ -1039,6 +1058,7 @@ class NativeCausalLmBoundRoleArtifact:
     ) -> NativeCausalLmPreparedBoundRoleReleaseBank: ...
     def propose_continuation_nll_step(
         self, continuations: Sequence[NativeCausalLmPreparedBoundRoleContinuation], plan_json: str | bytes,
+        *, competition_json: str | bytes | None = None,
     ) -> tuple[_BoundRoleNllReport, NativeCausalLmBoundRoleArtifact | None]: ...
     def greedy_generator(
         self, readout: NativeCausalLmBoundRoleReadout, max_new_tokens: int, *,

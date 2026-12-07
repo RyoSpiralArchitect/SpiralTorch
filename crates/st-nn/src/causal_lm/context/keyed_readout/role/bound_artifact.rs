@@ -1,4 +1,5 @@
 //! Durable inference parameters for compatible prepared bound-role readouts.
+use super::bound_role_companion::{CompanionLink, LinkedColumns};
 use super::bound_role_content::{add_content_to_mix, StoredContentContrast};
 use super::bound_role_scoped_projection::{
     BoundRoleMix, BoundRoleProjectionScratch, ObservedContent,
@@ -18,6 +19,7 @@ const SCHEMA: &str = "spiraltorch.bound_role_artifact.v1";
 const CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v2";
 const SCOPED_CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v3";
 const PREFIX_CONTENT_SCHEMA: &str = "spiraltorch.bound_role_artifact.v4";
+const COMPANION_SCHEMA: &str = "spiraltorch.bound_role_artifact.v5";
 
 #[path = "bound_role_content_precision.rs"]
 mod content_precision;
@@ -109,10 +111,15 @@ struct Payload {
     observed_content_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed_content_prefix_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    companion_link: Option<CompanionLink>,
 }
 
 impl Payload {
     fn schema(&self) -> &'static str {
+        if self.companion_link.is_some() {
+            return COMPANION_SCHEMA;
+        }
         if self.observed_content_prefix_steps.is_some() {
             return PREFIX_CONTENT_SCHEMA;
         }
@@ -219,6 +226,7 @@ impl NativeCausalLmBoundRoleArtifact {
             content_contrast: None,
             observed_content_only: false,
             observed_content_prefix_steps: None,
+            companion_link: None,
         })
     }
 
@@ -235,7 +243,12 @@ impl NativeCausalLmBoundRoleArtifact {
                 return Err("invalid or conflicting observed content prefix".into());
             }
         }
-        if (payload.observed_content_only || payload.observed_content_prefix_steps.is_some())
+        if let Some(link) = payload.companion_link {
+            link.validate(payload.binding.positions, r.context)?;
+        }
+        if (payload.observed_content_only
+            || payload.observed_content_prefix_steps.is_some()
+            || payload.companion_link.is_some())
             && (payload.content_contrast.is_none() || payload.site != CausalLmRoleSite::Normalized)
         {
             return Err("observed-token content requires a normalized content contrast".into());
@@ -335,6 +348,7 @@ impl NativeCausalLmBoundRoleArtifact {
         if contrast.is_none() {
             payload.observed_content_only = false;
             payload.observed_content_prefix_steps = None;
+            payload.companion_link = None;
         }
         payload.schema = payload.schema().to_owned();
         Self::admit(payload)
@@ -343,7 +357,7 @@ impl NativeCausalLmBoundRoleArtifact {
     /// Keep the learned displacement on the full vocabulary. In
     /// `observed_tokens` mode a fixed normalized content contrast changes
     /// only the scores of the two observed tokens, not their alternatives.
-    /// `vocabulary` restores the original dense behavior and artifact pin.
+    /// `vocabulary` restores dense primary contrast, retaining any companion link.
     pub fn with_content_output_scope(&self, scope: &str) -> CausalLmResult<Self> {
         let mut payload = self.payload.clone();
         payload.observed_content_only = match scope {
@@ -368,6 +382,32 @@ impl NativeCausalLmBoundRoleArtifact {
         Self::admit(payload)
     }
 
+    /// Pin the readout's positional companion rule, not its token IDs.
+    /// The source readout must be at the origin where the mapping was observed.
+    pub fn with_companion_link(
+        &self,
+        readout: &NativeCausalLmBoundRoleReadout,
+    ) -> CausalLmResult<Self> {
+        let mut payload = self.payload.clone();
+        payload.companion_link = Some(
+            readout
+                .companion
+                .ok_or("missing companion observation")?
+                .link,
+        );
+        payload.schema = payload.schema().to_owned();
+        let next = Self::admit(payload)?;
+        next.validate_origin(readout)?;
+        Ok(next)
+    }
+
+    pub fn without_companion_link(&self) -> CausalLmResult<Self> {
+        let mut payload = self.payload.clone();
+        payload.companion_link = None;
+        payload.schema = payload.schema().to_owned();
+        Self::admit(payload)
+    }
+
     pub(super) fn mixed_role(
         &self,
         readout: &NativeCausalLmBoundRoleReadout,
@@ -376,8 +416,15 @@ impl NativeCausalLmBoundRoleArtifact {
         let mut mix = BoundRoleMix {
             full: readout.mix(role)?,
             observed: None,
+            linked: None,
         };
         if let Some(contrast) = self.payload.content_contrast {
+            let contrast = contrast.decode()?;
+            mix.linked = self
+                .payload
+                .companion_link
+                .map(|link| LinkedColumns::prepare(link, contrast, readout))
+                .transpose()?;
             if self.payload.observed_content_only
                 || self.payload.observed_content_prefix_steps.is_some()
             {
@@ -387,7 +434,7 @@ impl NativeCausalLmBoundRoleArtifact {
                     prefix_steps: self.payload.observed_content_prefix_steps,
                 });
             }
-            add_content_to_mix(&mut mix.full, &contrast.decode()?.displacement(readout)?)?;
+            add_content_to_mix(&mut mix.full, &contrast.displacement(readout)?)?;
         }
         Ok(mix)
     }
@@ -404,6 +451,11 @@ impl NativeCausalLmBoundRoleArtifact {
     ) -> CausalLmResult<()> {
         let (r, binding) = readout.layout();
         let key = route_key(&r.role_route()?.selector);
+        if let Some(link) = self.payload.companion_link {
+            if readout.companion.map(|t| t.link) != Some(link) {
+                return Err("bound role companion mapping mismatch".into());
+            }
+        }
         if Runtime::of(r)? != self.payload.runtime
             || binding != &self.payload.binding
             || self
@@ -417,11 +469,23 @@ impl NativeCausalLmBoundRoleArtifact {
         Ok(())
     }
 
+    fn validate_origin(&self, readout: &NativeCausalLmBoundRoleReadout) -> CausalLmResult<()> {
+        self.validate_readout(readout)?;
+        if self.payload.companion_link.is_some()
+            && readout
+                .companion
+                .is_some_and(|s| s.origin_tokens != readout.token_count())
+        {
+            return Err("bound role companion needs its original prepared readout".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn generation_cue(
         &self,
         readout: &NativeCausalLmBoundRoleReadout,
     ) -> CausalLmResult<BoundRoleGenerationCue> {
-        self.validate_readout(readout)?;
+        self.validate_origin(readout)?;
         Ok(BoundRoleGenerationCue {
             shared: self.shared.clone(),
             mixed: self.mixed_role(readout, &self.role)?,
@@ -455,7 +519,7 @@ impl NativeCausalLmBoundRoleArtifact {
             .mixed_role(readout, &self.role)?
             .at_decision(completed_decisions)
             .project_at(
-                readout.layout().0,
+                readout,
                 &self.shared,
                 f32::from_bits(self.payload.gain_bits),
                 self.payload.site,
