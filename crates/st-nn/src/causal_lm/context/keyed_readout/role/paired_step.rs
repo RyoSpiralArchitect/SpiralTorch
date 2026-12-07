@@ -2,6 +2,9 @@ pub(super) use super::super::margin::serialize_role;
 use super::super::margin::{exact_sum, norm, rounded_step, stored_distance};
 use super::*;
 
+#[path = "raw_maximin.rs"]
+mod raw_maximin;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CausalLmPairedRoleDirection {
@@ -9,15 +12,34 @@ pub enum CausalLmPairedRoleDirection {
     Common,
     /// Follow the smaller origin margin (equal raw weights at a tie).
     Weakest,
+    /// Maximize the smaller first-order change in the two raw logit margins.
+    RawMaximin,
 }
 
 impl CausalLmPairedRoleDirection {
-    pub fn from_name(name: &str) -> CausalLmResult<Self> {
-        match name {
-            "common" => Ok(Self::Common),
-            "weakest" => Ok(Self::Weakest),
-            _ => Err("paired role direction must be common or weakest".into()),
+    const NAMES: [(Self, &'static str); 3] = [
+        (Self::Common, "common"),
+        (Self::Weakest, "weakest"),
+        (Self::RawMaximin, "raw_maximin"),
+    ];
+
+    pub const MAX_NAME_BYTES: usize = {
+        let (mut i, mut max) = (0, 0);
+        while i < Self::NAMES.len() {
+            let len = Self::NAMES[i].1.len();
+            if len > max {
+                max = len;
+            }
+            i += 1;
         }
+        max
+    };
+
+    pub fn from_name(name: &str) -> CausalLmResult<Self> {
+        Self::NAMES
+            .into_iter()
+            .find_map(|(value, s)| (s == name).then_some(value))
+            .ok_or_else(|| "paired role direction must be common, weakest or raw_maximin".into())
     }
 }
 
@@ -78,6 +100,7 @@ fn choose_direction(
     direction: CausalLmPairedRoleDirection,
 ) -> (Vec<f64>, f64) {
     let (v, floor) = match direction {
+        CausalLmPairedRoleDirection::RawMaximin => return raw_maximin::ray(a, b, norms),
         CausalLmPairedRoleDirection::Common => {
             let unit = |x, n| if n == 0. { 0. } else { x / n };
             // For two nonzero gradients this is the equal-angle ascent ray.

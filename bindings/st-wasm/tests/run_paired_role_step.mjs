@@ -51,7 +51,7 @@ try {
   };
   for (const site of ['history', 'residual', 'normalized']) {
     const before = logits(role, site), reports = {};
-    for (const direction of ['common', 'weakest']) {
+    for (const direction of ['common', 'weakest', 'raw_maximin']) {
       const p = JSON.parse(a.proposePairedRoleStepJson(b, shared, role, first, second, gain, site, cap, direction));
       assert.deepEqual(p.before_logits, before);
       assert(p.trial_distance >= 0 && p.trial_distance <= cap);
@@ -63,9 +63,9 @@ try {
       assert.deepEqual(p, py.sites[site][direction]);
       reports[direction] = p;
     }
-    const lengths = [reports.common.trial_distance, reports.weakest.trial_distance];
+    const lengths = Object.values(reports).map(report => report.trial_distance);
     matched_distances[site] = lengths.every(x => x > 0) &&
-      Math.abs(lengths[0] - lengths[1]) <= cap * spec.distance_match_relative;
+      Math.max(...lengths) - Math.min(...lengths) <= cap * spec.distance_match_relative;
     sites[site] = reports;
   }
   assert.equal(matched_distances.normalized, true, 'normalized policies must exercise a matched nonzero trial');
