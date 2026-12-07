@@ -61,9 +61,9 @@ mod scalar_output;
 mod session;
 pub mod simplex_window;
 pub mod span_command;
+pub mod span_crossover;
 pub mod span_delegate_response;
 pub mod span_response_route;
-pub mod span_crossover;
 mod sum;
 pub use bound_role_budget::CausalLmBoundRoleContinuationBudget;
 pub use bound_role_objective::CausalLmBoundRoleObjective;
@@ -139,18 +139,20 @@ pub use context::{
 };
 pub use context::{
     delegation, CausalLmSpanBacktrackReport, CausalLmSpanBacktrackUpdate,
-    CausalLmSpanDecisionMarginReport, CausalLmSpanEligibilityDecision,
-    CausalLmSpanEligibilityReport, CausalLmSpanFit, CausalLmSpanInventoryObservation,
-    CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision, CausalLmSpanKeyFitPlan,
-    CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan, CausalLmSpanLoss,
-    CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork, CausalLmSpanNullResidualReport,
-    CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation, CausalLmSpanQueryPolicy,
-    CausalLmSpanRadiusTrial, CausalLmSpanRankAdmissionDecision, CausalLmSpanRankAdmissionReport,
-    CausalLmSpanResidualDecision, CausalLmSpanRivalPlan, CausalLmSpanRivalReport,
-    CausalLmSpanRivalRow, CausalLmSpanStep, CausalLmSpanTrustObservation, CausalLmSpanUpdate,
-    CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport, CausalLmSuffixBoundKeys,
-    CausalLmSuffixCeFloor, CausalLmSuffixCeGate, CausalLmSuffixCeTrackStep,
-    CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate, CausalLmSpanCommandFitAnswer,
+    CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate, CausalLmSpanCommandRiskAnswer,
+    CausalLmSpanCommandRiskReport, CausalLmSpanCommandRiskUpdate, CausalLmSpanDecisionMarginReport,
+    CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport, CausalLmSpanFit,
+    CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision,
+    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
+    CausalLmSpanLoss, CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork,
+    CausalLmSpanNullResidualReport, CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation,
+    CausalLmSpanQueryPolicy, CausalLmSpanRadiusTrial, CausalLmSpanRankAdmissionDecision,
+    CausalLmSpanRankAdmissionReport, CausalLmSpanResidualDecision, CausalLmSpanRivalPlan,
+    CausalLmSpanRivalReport, CausalLmSpanRivalRow, CausalLmSpanStep, CausalLmSpanTrustObservation,
+    CausalLmSpanUpdate, CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport,
+    CausalLmSuffixBoundKeys, CausalLmSuffixCeFloor, CausalLmSuffixCeGate,
+    CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
     CausalLmSuffixKeyValueAssignment, CausalLmSuffixKeyValueInit, CausalLmSuffixMassGuardReport,
     CausalLmSuffixMassMetric, CausalLmSuffixMassProbe, CausalLmSuffixMassSearch,
     CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit, CausalLmSuffixModulationReport,
@@ -158,12 +160,10 @@ pub use context::{
     CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
     CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
     CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
-    CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanInventory,
-    CausalLmSpanCommandFitAnswer, CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate,
-    CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate,
-    CausalLmSpanCommandRiskAnswer, CausalLmSpanCommandRiskReport, CausalLmSpanCommandRiskUpdate, NativeCausalLmSpanCommandRiskFit,
-    NativeCausalLmSpanCommandFit, NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
-    NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
+    CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanCommandFit,
+    NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanInventory, NativeCausalLmSpanKeySelector,
+    NativeCausalLmSpanQueryGenerator, NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack,
+    NativeCausalLmSuffixKeySwapPair,
 };
 pub use context::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
