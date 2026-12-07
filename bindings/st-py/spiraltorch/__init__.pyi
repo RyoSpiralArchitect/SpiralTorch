@@ -34,7 +34,9 @@ class _TokenCueRoute(TypedDict):
     negative_id: int
 
 _RoleSite = Literal["history", "residual", "normalized"]
+_BoundRoleRoutePolicy = Literal["bank_wide", "pair_local"]
 _PairedRoleDirection = Literal["common", "weakest"]
+_PairedRoleStatus = Literal["accepted", "no_direction", "rounded_to_origin", "would_regress", "no_measured_gain"]
 
 class _PairedRoleStep(TypedDict):
     schema: Literal["spiraltorch.paired_role_step.v1"]
@@ -42,11 +44,143 @@ class _PairedRoleStep(TypedDict):
     direction: _PairedRoleDirection
     tokens: list[int]
     max_distance: float
-    status: Literal["accepted", "no_direction", "rounded_to_origin", "would_regress", "no_measured_gain"]
+    status: _PairedRoleStatus
     before_logits: list[list[float]]
     trial_logits: list[list[float]] | None
     margin_gains: list[float] | None
     trial_distance: float
+    next_role: list[float]
+
+class _PairedRoleBankCheck(TypedDict):
+    pair_index: int
+    tokens: list[int]
+    before_logits: list[list[float]]
+    trial_logits: list[list[float]] | None
+    margin_gains: list[float] | None
+
+class _PairedRoleBankStep(TypedDict):
+    schema: Literal["spiraltorch.paired_role_bank_step.v1"]
+    site: _RoleSite
+    direction: _PairedRoleDirection
+    gain: float
+    pair_count: int
+    primary_index: int
+    primary_status: _PairedRoleStatus
+    status: Literal["accepted", "primary_refused", "bank_would_regress"]
+    max_distance: float
+    trial_distance: float
+    checks: list[_PairedRoleBankCheck]
+    next_role: list[float]
+
+_RoleCommonStatus = Literal[
+    "accepted", "no_active_gradient", "hull_near_origin", "direction_unresolved",
+    "rounded_to_origin", "would_regress", "no_measured_gain",
+]
+
+class _PairedRoleCommonFields(TypedDict):
+    site: _RoleSite
+    gain: float
+    max_distance: float
+    status: _RoleCommonStatus
+    active_lanes: int
+    search_steps: int
+    min_direction_cosine: float | None
+    trial_distance: float
+    checks: list[_PairedRoleBankCheck]
+    next_role: list[float]
+
+class _PairedRoleCommonStep(_PairedRoleCommonFields):
+    schema: Literal["spiraltorch.paired_role_common_step.v1"]
+
+class _PairedBoundRoleCommonStep(_PairedRoleCommonFields):
+    schema: Literal["spiraltorch.paired_bound_role_common_step.v1"]
+
+class _RoleRadiusTrial(TypedDict):
+    radius: float
+    trial_distance: float
+    status: _RoleCommonStatus
+    reused_trial: int | None
+    checks: list[_PairedRoleBankCheck]
+
+class _PairedRoleBacktrackedStep(TypedDict):
+    schema: Literal["spiraltorch.paired_bound_role_backtracked_step.v1"]
+    site: _RoleSite
+    gain: float
+    max_distance: float
+    max_trials: int
+    status: _RoleCommonStatus
+    active_lanes: int
+    search_steps: int
+    min_direction_cosine: float | None
+    origin_checks: list[_PairedRoleBankCheck]
+    trials: list[_RoleRadiusTrial]
+    accepted_trial: int | None
+    next_role: list[float]
+
+class _RoleFirstSearch(TypedDict):
+    refusal: _RoleCommonStatus | None
+    active_lanes: int
+    search_steps: int
+    min_direction_cosine: float | None
+
+class _RoleHullRefinement(TypedDict):
+    status: Literal["common_ray", "below_cosine_floor", "unresolved"]
+    stop: str
+    cosine_floor: float
+    corrections: int
+    support: list[list[int | float]]
+    hull_dot_upper: float
+    ray_dot_lower: float | None
+    normalized_gradients: list[list[float]] | None
+    ray: list[float] | None
+
+class _PairedRoleRefinedStep(TypedDict):
+    schema: Literal["spiraltorch.paired_bound_role_refined_step.v1"]
+    first_search: _RoleFirstSearch
+    refinement: _RoleHullRefinement | None
+    step: _PairedRoleBacktrackedStep
+
+_RoleFallbackKind = Literal["none", "extend_search", "refine_face"]
+
+class _NoRoleFallback(TypedDict):
+    kind: Literal["none"]
+
+class _ExtendRoleSearch(TypedDict):
+    kind: Literal["extend_search"]
+    max_extra_steps: int
+
+class _RefineRoleFace(TypedDict):
+    kind: Literal["refine_face"]
+    max_corrections: int
+    capture_vectors: bool
+
+class _PairedRoleControlledStep(TypedDict):
+    schema: Literal["spiraltorch.paired_bound_role_controlled_step.v1"]
+    fallback: _NoRoleFallback | _ExtendRoleSearch | _RefineRoleFace
+    first_search: _RoleFirstSearch
+    extension_steps: int
+    refinement: _RoleHullRefinement | None
+    step: _PairedRoleBacktrackedStep
+
+class _RoleRadiusObjective(TypedDict):
+    minimum_margin_gain: float
+    total_margin_gain: float
+
+class _BoundRoleRadiusSelection(TypedDict):
+    schema: Literal["spiraltorch.bound_role_radius_selection.v1"]
+    site: _RoleSite
+    gain: float
+    fallback: _NoRoleFallback | _ExtendRoleSearch | _RefineRoleFace
+    first_search: _RoleFirstSearch
+    extension_steps: int
+    refinement: _RoleHullRefinement | None
+    min_direction_cosine: float | None
+    requested_radii: list[float]
+    status: _RoleCommonStatus
+    origin_checks: list[_PairedRoleBankCheck]
+    trials: list[_RoleRadiusTrial]
+    selected_trial: int | None
+    objective: _RoleRadiusObjective | None
     next_role: list[float]
 
 class _RoleSiteGradient(TypedDict):
@@ -219,6 +353,15 @@ class CausalLmGpt2ImportProgress:
 class NativeCausalLm:
     def prepare_keyed_readout(self, path: str, prompt_ids: Sequence[int], *, max_cache_values: int | None = None) -> NativeCausalLmKeyedReadout: ...
     def prepare_token_routed_readout(self, path: str, prompt_ids: Sequence[int], *, position: int, positive_id: int, negative_id: int, max_cache_values: int | None = None) -> NativeCausalLmKeyedReadout: ...
+    def prepare_bound_role_prefix(
+        self, path: str, prompt_ids: Sequence[int], *,
+        bind_positions: Sequence[int], axes: Sequence[int], max_cache_values: int | None = None,
+    ) -> NativeCausalLmBoundRolePrefix: ...
+    def prepare_bound_role_readout(
+        self, path: str, prompt_ids: Sequence[int], *,
+        position: int, positive_id: int, negative_id: int,
+        bind_positions: Sequence[int], axes: Sequence[int], max_cache_values: int | None = None,
+    ) -> NativeCausalLmBoundRoleReadout: ...
     def fit_token_cue_axis(self, path: str, flat_prompt_ids: Sequence[int], lengths: Sequence[int], targets: Sequence[int], *, position: int, gain: float, max_cache_values: int | None = None) -> _CueAxisFit: ...
     def rank_one_projection(self, site: Literal["query", "key", "value", "output"], *,
                             layer: int, left_f64le: bytes, right_f64le: bytes | None = None) -> NativeCausalLmRankOneProjection: ...
@@ -692,6 +835,218 @@ class NativeCausalLmKeyedReadout:
     def role_cue_nll_gradient(self, shared: Sequence[float], role: Sequence[float], target_id: int, gain: float) -> dict[str, Any]: ...
     def paired_role_cue_gradient(self, other: NativeCausalLmKeyedReadout, shared: Sequence[float], role: Sequence[float], first_id: int, second_id: int, gain: float, objective: _PairedGapKind, *, reference_center: float | None = None, stiffness: float | None = None, site: Literal["history", "residual", "normalized"] = "history") -> _PairedRoleCueGradient: ...
     def with_suffix(self, suffix_ids: Sequence[int]) -> NativeCausalLmKeyedReadout: ...
+
+def propose_paired_role_bank_step(
+    pairs: Sequence[tuple[NativeCausalLmKeyedReadout, NativeCausalLmKeyedReadout, int, int]],
+    primary_index: int,
+    shared: Sequence[float],
+    role: Sequence[float],
+    gain: float,
+    *,
+    site: _RoleSite,
+    max_distance: float,
+    direction: _PairedRoleDirection = "common",
+) -> _PairedRoleBankStep: ...
+
+def propose_paired_role_common_step(
+    pairs: Sequence[tuple[NativeCausalLmKeyedReadout, NativeCausalLmKeyedReadout, int, int]],
+    shared: Sequence[float],
+    role: Sequence[float],
+    gain: float,
+    *,
+    site: _RoleSite,
+    max_distance: float,
+) -> _PairedRoleCommonStep: ...
+
+class NativeCausalLmBoundRolePrefix:
+    @property
+    def token_count(self) -> int: ...
+    @property
+    def features(self) -> list[float]: ...
+    @property
+    def cache_values(self) -> int: ...
+    def bind_suffix(
+        self, suffix_ids: Sequence[int], *,
+        position: int, positive_id: int, negative_id: int,
+    ) -> NativeCausalLmBoundRoleReadout: ...
+
+class NativeCausalLmBoundRoleReadout:
+    @property
+    def width(self) -> int: ...
+    @property
+    def role_values(self) -> int: ...
+    @property
+    def features(self) -> list[float]: ...
+    @property
+    def cache_values(self) -> int: ...
+    def with_suffix(self, suffix_ids: Sequence[int]) -> NativeCausalLmBoundRoleReadout: ...
+    def role_logits(self, shared: Sequence[float], role: Sequence[float], gain: float, *, site: _RoleSite) -> list[float]: ...
+
+class NativeCausalLmBoundRoleArtifact:
+    @staticmethod
+    def from_readouts(
+        readouts: Sequence[NativeCausalLmBoundRoleReadout],
+        shared: Sequence[float], role: Sequence[float], gain: float, *, site: _RoleSite,
+    ) -> NativeCausalLmBoundRoleArtifact: ...
+    @staticmethod
+    def from_json(payload: str | bytes, *, expected_id: str) -> NativeCausalLmBoundRoleArtifact: ...
+    def to_json(self) -> str: ...
+    @property
+    def artifact_id(self) -> str: ...
+    @property
+    def role_parameters(self) -> list[float]: ...
+    def role_logits(self, readout: NativeCausalLmBoundRoleReadout) -> list[float]: ...
+    def greedy_generator(
+        self, readout: NativeCausalLmBoundRoleReadout, max_new_tokens: int, *,
+        eos_token_ids: Sequence[int] | None = None,
+    ) -> NativeCausalLmBoundRoleGenerator: ...
+    def generator(
+        self, readout: NativeCausalLmBoundRoleReadout,
+        prompt_ids: Sequence[int], config_json: str | bytes,
+    ) -> NativeCausalLmBoundRoleGenerator: ...
+    def restore_generator(
+        self, readout: NativeCausalLmBoundRoleReadout, payload: str | bytes, *,
+        expected_id: str, prompt_ids: Sequence[int] | None = None,
+    ) -> NativeCausalLmBoundRoleGenerator: ...
+
+class _BoundRoleGenerationDecision(TypedDict):
+    token_id: int
+    probability: float
+    entropy: float
+    control_entropy: float
+    effective_temperature: float
+    raw_top_token: int
+    controlled_top_token: int
+    pre_nucleus_candidates: int
+    candidates: int
+    zspace_contract: str | None
+
+class _BoundRoleGenerationTelemetry(TypedDict, total=False):
+    decoding: _BoundRoleGenerationDecision
+    sampling_uniform: float
+
+class _BoundRoleGenerationStep(_BoundRoleGenerationTelemetry):
+    step: int
+    token_id: int
+    logit: float
+    evaluated_tokens: int
+    finish_reason: Literal["length", "eos"] | None
+
+class NativeCausalLmBoundRoleGenerator:
+    @property
+    def artifact_id(self) -> str: ...
+    @property
+    def generated_ids(self) -> list[int]: ...
+    @property
+    def evaluated_token_count(self) -> int: ...
+    @property
+    def cache_values(self) -> int: ...
+    @property
+    def finish_reason(self) -> Literal["length", "eos"] | None: ...
+    @property
+    def finished(self) -> bool: ...
+    def step(self) -> _BoundRoleGenerationStep | None: ...
+    def step_token_id(self) -> int | None: ...
+    def advance_ids(self, count: int) -> list[int]: ...
+    def checkpoint_with_id(self) -> tuple[str, str]: ...
+    def save_checkpoint_new(self, path: str | PathLike[str]) -> str: ...
+    def advance_to_checkpoint_new(
+        self, stop_after: int, path: str | PathLike[str],
+    ) -> tuple[list[_BoundRoleGenerationStep], str]: ...
+
+class NativeCausalLmBoundRoleRecovery:
+    def freeze_role(self, role: Sequence[float]) -> NativeCausalLmBoundRoleArtifact: ...
+    @property
+    def route_policy(self) -> _BoundRoleRoutePolicy: ...
+    def propose(
+        self, *, max_distance: float, max_trials: int,
+    ) -> _PairedRoleControlledStep: ...
+    def select_radius(self, radii: Sequence[float]) -> _BoundRoleRadiusSelection: ...
+
+class NativeCausalLmBoundRoleOrigin:
+    def freeze_role(self, role: Sequence[float]) -> NativeCausalLmBoundRoleArtifact: ...
+    @property
+    def pair_count(self) -> int: ...
+    @property
+    def gradient_values(self) -> int: ...
+    @property
+    def route_policy(self) -> _BoundRoleRoutePolicy: ...
+    @property
+    def first_search(self) -> _RoleFirstSearch: ...
+    def prepare_recovery(
+        self,
+        *,
+        fallback: _RoleFallbackKind,
+        fallback_budget: int,
+        capture_vectors: bool = False,
+    ) -> NativeCausalLmBoundRoleRecovery: ...
+    def propose(
+        self,
+        *,
+        max_distance: float,
+        max_trials: int,
+        fallback: _RoleFallbackKind,
+        fallback_budget: int,
+        capture_vectors: bool = False,
+    ) -> _PairedRoleControlledStep: ...
+
+def prepare_paired_bound_role_origin(
+    pairs: Sequence[tuple[NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleReadout, int, int]],
+    shared: Sequence[float],
+    role: Sequence[float],
+    gain: float,
+    *,
+    site: _RoleSite,
+    max_gradient_values: int | None = None,
+    route_policy: _BoundRoleRoutePolicy = "bank_wide",
+) -> NativeCausalLmBoundRoleOrigin: ...
+
+def propose_paired_bound_role_common_step(
+    pairs: Sequence[tuple[NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleReadout, int, int]],
+    shared: Sequence[float],
+    role: Sequence[float],
+    gain: float,
+    *,
+    site: _RoleSite,
+    max_distance: float,
+) -> _PairedBoundRoleCommonStep: ...
+
+def propose_paired_bound_role_backtracked_step(
+    pairs: Sequence[tuple[NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleReadout, int, int]],
+    shared: Sequence[float],
+    role: Sequence[float],
+    gain: float,
+    *,
+    site: _RoleSite,
+    max_distance: float,
+    max_trials: int,
+) -> _PairedRoleBacktrackedStep: ...
+
+def propose_paired_bound_role_refined_step(
+    pairs: Sequence[tuple[NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleReadout, int, int]],
+    shared: Sequence[float],
+    role: Sequence[float],
+    gain: float,
+    *,
+    site: _RoleSite,
+    max_distance: float,
+    max_trials: int,
+    capture_vectors: bool = False,
+) -> _PairedRoleRefinedStep: ...
+
+def propose_paired_bound_role_controlled_step(
+    pairs: Sequence[tuple[NativeCausalLmBoundRoleReadout, NativeCausalLmBoundRoleReadout, int, int]],
+    shared: Sequence[float],
+    role: Sequence[float],
+    gain: float,
+    *,
+    site: _RoleSite,
+    max_distance: float,
+    max_trials: int,
+    fallback: _RoleFallbackKind,
+    fallback_budget: int,
+    capture_vectors: bool = False,
+) -> _PairedRoleControlledStep: ...
 
 class NativeCausalLmGenerator:
     def __init__(self, model: NativeCausalLm, prompt_ids: Sequence[int], config_json: str | bytes) -> None: ...
@@ -14352,6 +14707,19 @@ __all__ = [
     "NativeCausalLmGenerator",
     "NativeCausalLmContext",
     "NativeCausalLmKeyedReadout",
+    "NativeCausalLmBoundRoleReadout",
+    "NativeCausalLmBoundRolePrefix",
+    "NativeCausalLmBoundRoleArtifact",
+    "NativeCausalLmBoundRoleGenerator",
+    "NativeCausalLmBoundRoleOrigin",
+    "NativeCausalLmBoundRoleRecovery",
+    "prepare_paired_bound_role_origin",
+    "propose_paired_role_bank_step",
+    "propose_paired_role_common_step",
+    "propose_paired_bound_role_common_step",
+    "propose_paired_bound_role_backtracked_step",
+    "propose_paired_bound_role_controlled_step",
+    "propose_paired_bound_role_refined_step",
     "NativeCausalLmGenerationStep",
     "Tensor",
     "AutogradTensor",

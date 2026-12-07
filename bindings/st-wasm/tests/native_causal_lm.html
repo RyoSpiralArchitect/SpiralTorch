@@ -53,6 +53,7 @@ import {checkCueAxis} from './native_cue_axis.mjs';
 import {checkRoleCue} from './native_role_cue.mjs';
 import {checkRoleMargin} from './native_role_margin.mjs';
 import {checkRoleSites} from './native_role_sites.mjs';
+import {checkBoundRole} from './native_bound_role.mjs';
 import {checkCachedLines} from './native_cached_lines.mjs';
 import {checkLineGradients} from './native_line_gradients.mjs';
 import {checkLineOwners} from './native_line_owners.mjs';
@@ -67,6 +68,7 @@ try {
   const fixture = await (await fetch('./native_causal_lm_fixture.json')).json();
   const report = checkNativeCausalLm(M, fixture);
   const models = await (await fetch('./native_causal_lm_cache_fixture.json')).json();
+  report.bound_role = checkBoundRole(M, models, await (await fetch('./native_bound_role_case.json')).json());
   report.token_cue_route = checkTokenCueRoute(M, models, await (await fetch('./native_token_cue_midpoints.json')).json());
   report.fitted_cue_axis = checkCueAxis(M, models);
   report.role_cue = checkRoleCue(M, models);

@@ -1,0 +1,879 @@
+use super::{
+    dimension, error, gain_value, hidden_row, limit, reject_bool, tokens, PyNativeCausalLm,
+};
+use crate::causal_lm::{checkpoint_error, session_input};
+use pyo3::prelude::*;
+use pyo3::types::{PyList, PyString, PyTuple};
+use st_nn::causal_lm::{
+    admit_paired_role_bank, prepare_paired_bound_role_origin_with_route_policy as prepare_origin,
+    propose_paired_bound_role_backtracked_step as propose_backtracked,
+    propose_paired_bound_role_common_step as propose,
+    propose_paired_bound_role_controlled_step as propose_controlled,
+    propose_paired_bound_role_refined_step as propose_refined, CausalLmBoundRoleGenerationConfig,
+    CausalLmBoundRolePair, CausalLmBoundRoleRoutePolicy, CausalLmRoleBacktrackOptions,
+    CausalLmRoleBinding, CausalLmRoleDirectionFallback, CausalLmRoleSite, CausalLmTokenCueRoute,
+    NativeCausalLm, NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleGenerator,
+    NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
+    NativeCausalLmBoundRoleRecovery, NativeCausalLmContext, MAX_BOUND_ROLE_AXES,
+    MAX_ROLE_RADIUS_TRIALS,
+};
+use std::path::PathBuf;
+
+#[pyclass(
+    name = "NativeCausalLmBoundRoleReadout",
+    module = "spiraltorch",
+    frozen
+)]
+pub(in crate::causal_lm) struct PyBoundRoleReadout(NativeCausalLmBoundRoleReadout);
+
+fn role_binding(
+    bind_positions: &Bound<'_, PyAny>,
+    axes: &Bound<'_, PyAny>,
+) -> PyResult<CausalLmRoleBinding> {
+    let n = axes.len()?;
+    if !(1..=MAX_BOUND_ROLE_AXES).contains(&n) || bind_positions.len()? != 2 {
+        return Err(error("bound role needs two positions and 1..=8 axes"));
+    }
+    Ok(CausalLmRoleBinding {
+        axes: tokens(axes, n)?,
+        positions: [
+            dimension(&bind_positions.get_item(0)?)?,
+            dimension(&bind_positions.get_item(1)?)?,
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::causal_lm) fn prepare(
+    model: &PyNativeCausalLm,
+    py: Python<'_>,
+    path: &Bound<'_, PyString>,
+    prompt_ids: &Bound<'_, PyAny>,
+    position: &Bound<'_, PyAny>,
+    positive_id: &Bound<'_, PyAny>,
+    negative_id: &Bound<'_, PyAny>,
+    bind_positions: &Bound<'_, PyAny>,
+    axes: &Bound<'_, PyAny>,
+    max_cache_values: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyBoundRoleReadout> {
+    let label = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+    let path = std::str::from_utf8(label.as_bytes()).map_err(error)?;
+    let binding = role_binding(bind_positions, axes)?;
+    let route = CausalLmTokenCueRoute {
+        position: dimension(position)?,
+        positive_id: dimension(positive_id)?,
+        negative_id: dimension(negative_id)?,
+    };
+    let cap = limit(
+        max_cache_values,
+        NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+    )?;
+    let ids = model
+        .inner
+        .bound_role_readout_input_count(path, prompt_ids.len()?, cap, route, &binding)
+        .map_err(error)?;
+    let ids = tokens(prompt_ids, ids)?;
+    py.detach(|| {
+        model
+            .inner
+            .prepare_bound_role_readout(path, &ids, cap, route, binding)
+    })
+    .map(PyBoundRoleReadout)
+    .map_err(error)
+}
+
+#[pyclass(name = "NativeCausalLmBoundRolePrefix", module = "spiraltorch", frozen)]
+pub(in crate::causal_lm) struct PyBoundRolePrefix(NativeCausalLmBoundRolePrefix);
+
+pub(in crate::causal_lm) fn prepare_prefix(
+    model: &PyNativeCausalLm,
+    py: Python<'_>,
+    path: &Bound<'_, PyString>,
+    prompt_ids: &Bound<'_, PyAny>,
+    bind_positions: &Bound<'_, PyAny>,
+    axes: &Bound<'_, PyAny>,
+    max_cache_values: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyBoundRolePrefix> {
+    let label = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+    let path = std::str::from_utf8(label.as_bytes()).map_err(error)?;
+    let binding = role_binding(bind_positions, axes)?;
+    let cap = limit(
+        max_cache_values,
+        NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+    )?;
+    let ids = model
+        .inner
+        .bound_role_prefix_input_count(path, prompt_ids.len()?, cap, &binding)
+        .map_err(error)?;
+    let ids = tokens(prompt_ids, ids)?;
+    py.detach(|| {
+        model
+            .inner
+            .prepare_bound_role_prefix(path, &ids, cap, binding)
+    })
+    .map(PyBoundRolePrefix)
+    .map_err(error)
+}
+
+#[pymethods]
+impl PyBoundRolePrefix {
+    #[getter]
+    fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+
+    #[getter]
+    fn features(&self) -> Vec<f32> {
+        self.0.features().to_vec()
+    }
+
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    /// The route position is absolute in the combined prefix and suffix.
+    #[pyo3(signature=(suffix_ids, *, position, positive_id, negative_id))]
+    fn bind_suffix(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBoundRoleReadout> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.bind_suffix(&ids, route))
+            .map(PyBoundRoleReadout)
+            .map_err(error)
+    }
+}
+
+#[pymethods]
+impl PyBoundRoleReadout {
+    #[getter]
+    fn width(&self) -> usize {
+        self.0.width()
+    }
+
+    #[getter]
+    fn role_values(&self) -> usize {
+        self.0.role_values()
+    }
+
+    #[getter]
+    fn features(&self) -> Vec<f32> {
+        self.0.features().to_vec()
+    }
+
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    fn with_suffix(&self, py: Python<'_>, suffix_ids: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.with_suffix(&ids))
+            .map(Self)
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(shared, role, gain, *, site))]
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        site: &str,
+    ) -> PyResult<Vec<f32>> {
+        let b = hidden_row(shared, self.width(), "shared cue")?;
+        let m = hidden_row(role, self.role_values(), "role matrix")?;
+        let gain = gain_value(gain)?;
+        let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+        py.detach(|| self.0.role_logits(&b, &m, gain, site))
+            .map_err(error)
+    }
+}
+
+type OwnedPair = (Py<PyBoundRoleReadout>, Py<PyBoundRoleReadout>, [usize; 2]);
+
+struct BoundBankInputs {
+    handles: Vec<OwnedPair>,
+    shared: Vec<f32>,
+    role: Vec<f32>,
+}
+
+impl BoundBankInputs {
+    fn extract(
+        pairs: &Bound<'_, PyAny>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let count = pairs.len()?;
+        admit_paired_role_bank(count, 0).map_err(error)?;
+        let mut handles = Vec::with_capacity(count);
+        for i in 0..count {
+            let row = pairs.get_item(i)?;
+            if row.len()? != 4 {
+                return Err(error(
+                    "bound role bank entries need two readouts and two token IDs",
+                ));
+            }
+            let a: Py<PyBoundRoleReadout> = row.get_item(0)?.extract()?;
+            let b: Py<PyBoundRoleReadout> = row.get_item(1)?.extract()?;
+            let ids = [dimension(&row.get_item(2)?)?, dimension(&row.get_item(3)?)?];
+            handles.push((a, b, ids));
+        }
+        let p = handles[0].0.get();
+        let shared = hidden_row(shared, p.width(), "shared cue")?;
+        let role = hidden_row(role, p.role_values(), "role matrix")?;
+        Ok(Self {
+            handles,
+            shared,
+            role,
+        })
+    }
+
+    fn pairs(&self) -> Vec<CausalLmBoundRolePair<'_>> {
+        self.handles
+            .iter()
+            .map(|(a, b, ids)| CausalLmBoundRolePair {
+                first: &a.get().0,
+                second: &b.get().0,
+                tokens: *ids,
+            })
+            .collect()
+    }
+}
+
+fn backtrack_options(
+    max_distance: &Bound<'_, PyAny>,
+    max_trials: &Bound<'_, PyAny>,
+) -> PyResult<CausalLmRoleBacktrackOptions> {
+    reject_bool(max_distance)?;
+    let options = CausalLmRoleBacktrackOptions {
+        max_distance: max_distance.extract()?,
+        max_trials: dimension(max_trials)?,
+    };
+    options.validate().map_err(error)?;
+    Ok(options)
+}
+
+fn fallback_policy(
+    kind: &str,
+    budget: &Bound<'_, PyAny>,
+    capture_vectors: bool,
+) -> PyResult<CausalLmRoleDirectionFallback> {
+    use CausalLmRoleDirectionFallback as Policy;
+    let budget = dimension(budget)?;
+    let fallback = match kind {
+        "none" if budget == 0 && !capture_vectors => Policy::None,
+        "none" => {
+            return Err(error(
+                "no fallback requires budget zero and no vector capture",
+            ))
+        }
+        "extend_search" if !capture_vectors => Policy::ExtendSearch {
+            max_extra_steps: budget,
+        },
+        "extend_search" => return Err(error("vector capture requires refine_face")),
+        "refine_face" => Policy::RefineFace {
+            max_corrections: budget,
+            capture_vectors,
+        },
+        _ => {
+            return Err(error(
+                "role fallback must be none, extend_search or refine_face",
+            ))
+        }
+    };
+    fallback.validate().map_err(error)?;
+    Ok(fallback)
+}
+
+#[pyclass(
+    name = "NativeCausalLmBoundRoleArtifact",
+    module = "spiraltorch",
+    frozen
+)]
+struct PyBoundRoleArtifact(NativeCausalLmBoundRoleArtifact);
+
+#[pymethods]
+impl PyBoundRoleArtifact {
+    /// Freeze existing role parameters on prepared readouts without any labels or gradients.
+    #[staticmethod]
+    #[pyo3(signature=(readouts, shared, role, gain, *, site))]
+    fn from_readouts(
+        py: Python<'_>,
+        readouts: &Bound<'_, PyAny>,
+        shared: &Bound<'_, PyAny>,
+        role: &Bound<'_, PyAny>,
+        gain: &Bound<'_, PyAny>,
+        site: &str,
+    ) -> PyResult<Self> {
+        let count = readouts.len()?;
+        NativeCausalLmBoundRoleArtifact::admit_readout_count(count).map_err(error)?;
+        let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+        let gain = gain_value(gain)?;
+        let handles = (0..count)
+            .map(|i| -> PyResult<Py<PyBoundRoleReadout>> { Ok(readouts.get_item(i)?.extract()?) })
+            .collect::<PyResult<Vec<_>>>()?;
+        let first = handles[0].get();
+        let shared = hidden_row(shared, first.width(), "shared cue")?;
+        let role = hidden_row(role, first.role_values(), "frozen role matrix")?;
+        let readouts: Vec<_> = handles.iter().map(|r| &r.get().0).collect();
+        py.detach(|| {
+            NativeCausalLmBoundRoleArtifact::from_readouts(&readouts, &shared, &role, gain, site)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(payload, *, expected_id))]
+    fn from_json(
+        py: Python<'_>,
+        payload: &Bound<'_, PyAny>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let expected_id = session_input::pin(expected_id)?;
+        let data = session_input::payload_with_limit(
+            payload,
+            NativeCausalLmBoundRoleArtifact::MAX_PAYLOAD_BYTES,
+        )?;
+        let bytes = data.as_bytes();
+        py.detach(|| NativeCausalLmBoundRoleArtifact::from_json(bytes, &expected_id))
+            .map(Self)
+            .map_err(error)
+    }
+
+    fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.0.to_json()).map_err(error)
+    }
+
+    #[getter]
+    fn artifact_id(&self) -> &str {
+        self.0.artifact_id()
+    }
+
+    #[getter]
+    fn role_parameters(&self) -> Vec<f32> {
+        self.0.role_parameters().to_vec()
+    }
+
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        readout: PyRef<'_, PyBoundRoleReadout>,
+    ) -> PyResult<Vec<f32>> {
+        let readout = &readout.0;
+        py.detach(|| self.0.role_logits(readout)).map_err(error)
+    }
+
+    /// Open a label-free cached greedy cursor under this artifact.
+    #[pyo3(signature=(readout, max_new_tokens, *, eos_token_ids=None))]
+    fn greedy_generator(
+        &self,
+        py: Python<'_>,
+        readout: PyRef<'_, PyBoundRoleReadout>,
+        max_new_tokens: &Bound<'_, PyAny>,
+        eos_token_ids: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyBoundRoleGenerator> {
+        let max = dimension(max_new_tokens)?;
+        NativeCausalLmBoundRoleGenerator::validate_length(max).map_err(error)?;
+        let eos = match eos_token_ids {
+            Some(values) => {
+                let len = values.len()?;
+                if len > NativeCausalLmBoundRoleGenerator::MAX_EOS_IDS {
+                    return Err(error("too many bound role EOS IDs"));
+                }
+                tokens(values, len)?
+            }
+            None => Vec::new(),
+        };
+        let readout = &readout.0;
+        py.detach(|| self.0.greedy_generator(readout, max, &eos))
+            .map(PyBoundRoleGenerator)
+            .map_err(error)
+    }
+
+    /// Use the native decoding policy with IDs verified against this readout's cached prompt.
+    fn generator(
+        &self,
+        py: Python<'_>,
+        readout: PyRef<'_, PyBoundRoleReadout>,
+        prompt_ids: &Bound<'_, PyAny>,
+        config_json: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBoundRoleGenerator> {
+        let bytes = session_input::payload_with_limit(
+            config_json,
+            CausalLmBoundRoleGenerationConfig::MAX_JSON_BYTES,
+        )?;
+        let cfg = CausalLmBoundRoleGenerationConfig::from_json(bytes.as_bytes()).map_err(error)?;
+        let view = &readout.0;
+        let n = self
+            .0
+            .generator_input_count(view, prompt_ids.len()?, &cfg)
+            .map_err(error)?;
+        let prompt = tokens(prompt_ids, n)?;
+        py.detach(|| self.0.generator(view, prompt, cfg))
+            .map(PyBoundRoleGenerator)
+            .map_err(error)
+    }
+
+    /// Resume with the original prepared readout; configured decoding needs its exact IDs.
+    #[pyo3(signature=(readout, payload, *, expected_id, prompt_ids=None))]
+    fn restore_generator(
+        &self,
+        py: Python<'_>,
+        readout: PyRef<'_, PyBoundRoleReadout>,
+        payload: &Bound<'_, PyAny>,
+        expected_id: &Bound<'_, PyAny>,
+        prompt_ids: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyBoundRoleGenerator> {
+        let pin = session_input::pin(expected_id)?;
+        let payload = session_input::payload_with_limit(
+            payload,
+            NativeCausalLmBoundRoleGenerator::MAX_CHECKPOINT_BYTES,
+        )?;
+        let view = &readout.0;
+        let bytes = payload.as_bytes();
+        let prepared = py
+            .detach(|| self.0.prepare_generator_restore(view, bytes, &pin))
+            .map_err(error)?;
+        let n = prepared.prompt_input_count();
+        let ids = match prompt_ids {
+            Some(ids) if ids.len()? == n => tokens(ids, n)?,
+            None if n == 0 => Vec::new(),
+            _ => {
+                return Err(error(
+                    "bound role restore prompt length differs from checkpoint mode",
+                ))
+            }
+        };
+        py.detach(|| prepared.restore(ids))
+            .map(PyBoundRoleGenerator)
+            .map_err(error)
+    }
+}
+
+#[pyclass(name = "NativeCausalLmBoundRoleGenerator", module = "spiraltorch")]
+struct PyBoundRoleGenerator(NativeCausalLmBoundRoleGenerator);
+
+#[pymethods]
+impl PyBoundRoleGenerator {
+    #[getter]
+    fn artifact_id(&self) -> &str {
+        self.0.artifact_id()
+    }
+
+    #[getter]
+    fn generated_ids(&self) -> Vec<usize> {
+        self.0.generated_ids().to_vec()
+    }
+
+    #[getter]
+    fn evaluated_token_count(&self) -> usize {
+        self.0.evaluated_token_count()
+    }
+
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    #[getter]
+    fn finish_reason(&self) -> Option<&'static str> {
+        self.0.finish_reason()
+    }
+
+    #[getter]
+    fn finished(&self) -> bool {
+        self.0.finished()
+    }
+
+    fn step(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match py.detach(|| self.0.step()).map_err(error)? {
+            Some(row) => crate::json::json_to_py(py, &serde_json::to_value(row).map_err(error)?),
+            None => Ok(py.None()),
+        }
+    }
+
+    fn step_token_id(&mut self, py: Python<'_>) -> PyResult<Option<usize>> {
+        py.detach(|| self.0.step_token_id()).map_err(error)
+    }
+
+    fn advance_ids(&mut self, py: Python<'_>, count: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let count = dimension(count)?;
+        py.detach(|| self.0.advance_ids(count)).map_err(error)
+    }
+
+    fn checkpoint_with_id(&self, py: Python<'_>) -> PyResult<(String, String)> {
+        py.detach(|| self.0.checkpoint_with_id()).map_err(error)
+    }
+
+    fn save_checkpoint_new<'py>(
+        &self,
+        py: Python<'py>,
+        path: PathBuf,
+    ) -> PyResult<Bound<'py, PyString>> {
+        let staged = py
+            .detach(|| self.0.prepare_checkpoint_save(path))
+            .map_err(checkpoint_error)?;
+        let pin = PyString::new(py, staged.checkpoint_id());
+        py.detach(|| staged.publish()).map_err(checkpoint_error)?;
+        Ok(pin)
+    }
+
+    fn advance_to_checkpoint_new<'py>(
+        &mut self,
+        py: Python<'py>,
+        stop_after: &Bound<'_, PyAny>,
+        path: PathBuf,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let stop = dimension(stop_after)?;
+        let staged = py
+            .detach(|| self.0.prepare_checkpoint_interval(stop, path))
+            .map_err(checkpoint_error)?;
+        let reports = staged
+            .reports()
+            .iter()
+            .map(|row| crate::json::json_to_py(py, &serde_json::to_value(row).map_err(error)?))
+            .collect::<PyResult<Vec<_>>>()?;
+        let reports = PyList::new(py, reports)?.into_any();
+        let pin = PyString::new(py, staged.checkpoint_id()).into_any();
+        let output = PyTuple::new(py, [reports, pin])?;
+        py.detach(|| staged.publish()).map_err(checkpoint_error)?;
+        Ok(output)
+    }
+}
+
+#[pyclass(name = "NativeCausalLmBoundRoleOrigin", module = "spiraltorch", frozen)]
+struct PyBoundRoleOrigin(NativeCausalLmBoundRoleOrigin);
+
+#[pymethods]
+impl PyBoundRoleOrigin {
+    #[getter]
+    fn pair_count(&self) -> usize {
+        self.0.pair_count()
+    }
+
+    #[getter]
+    fn gradient_values(&self) -> usize {
+        self.0.gradient_values()
+    }
+
+    fn freeze_role(
+        &self,
+        py: Python<'_>,
+        role: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBoundRoleArtifact> {
+        let role = hidden_row(role, self.0.role_values(), "frozen role matrix")?;
+        py.detach(|| self.0.freeze_role(&role))
+            .map(PyBoundRoleArtifact)
+            .map_err(error)
+    }
+
+    #[getter]
+    fn route_policy(&self) -> &'static str {
+        self.0.route_policy().as_str()
+    }
+
+    #[getter]
+    fn first_search(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(
+            py,
+            &serde_json::to_value(self.0.first_search()).map_err(error)?,
+        )
+    }
+
+    /// Resolve a policy once before trying any radii.
+    #[pyo3(signature=(*, fallback, fallback_budget, capture_vectors=false))]
+    fn prepare_recovery(
+        &self,
+        py: Python<'_>,
+        fallback: &str,
+        fallback_budget: &Bound<'_, PyAny>,
+        capture_vectors: bool,
+    ) -> PyResult<PyBoundRoleRecovery> {
+        let fallback = fallback_policy(fallback, fallback_budget, capture_vectors)?;
+        py.detach(|| self.0.prepare_recovery(fallback))
+            .map(PyBoundRoleRecovery)
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(*, max_distance, max_trials, fallback, fallback_budget, capture_vectors=false))]
+    fn propose(
+        &self,
+        py: Python<'_>,
+        max_distance: &Bound<'_, PyAny>,
+        max_trials: &Bound<'_, PyAny>,
+        fallback: &str,
+        fallback_budget: &Bound<'_, PyAny>,
+        capture_vectors: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let options = backtrack_options(max_distance, max_trials)?;
+        let fallback = fallback_policy(fallback, fallback_budget, capture_vectors)?;
+        let report = py
+            .detach(|| self.0.propose(options, fallback))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+}
+
+#[pyclass(
+    name = "NativeCausalLmBoundRoleRecovery",
+    module = "spiraltorch",
+    frozen
+)]
+struct PyBoundRoleRecovery(NativeCausalLmBoundRoleRecovery);
+
+#[pymethods]
+impl PyBoundRoleRecovery {
+    fn freeze_role(
+        &self,
+        py: Python<'_>,
+        role: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBoundRoleArtifact> {
+        let role = hidden_row(role, self.0.role_values(), "frozen role matrix")?;
+        py.detach(|| self.0.freeze_role(&role))
+            .map(PyBoundRoleArtifact)
+            .map_err(error)
+    }
+
+    #[getter]
+    fn route_policy(&self) -> &'static str {
+        self.0.route_policy().as_str()
+    }
+
+    /// Guard a new rounded step on the stored direction without searching again.
+    #[pyo3(signature=(*, max_distance, max_trials))]
+    fn propose(
+        &self,
+        py: Python<'_>,
+        max_distance: &Bound<'_, PyAny>,
+        max_trials: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let options = backtrack_options(max_distance, max_trials)?;
+        let report = py.detach(|| self.0.propose(options)).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    /// Score a decreasing list of radii, selecting the best guarded candidate by worst gain.
+    fn select_radius(&self, py: Python<'_>, radii: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let count = radii.len()?;
+        if !(1..=MAX_ROLE_RADIUS_TRIALS).contains(&count) {
+            return Err(error(format!(
+                "role radius selection needs 1..={MAX_ROLE_RADIUS_TRIALS} radii"
+            )));
+        }
+        let mut values = Vec::with_capacity(count);
+        for i in 0..count {
+            let value = radii.get_item(i)?;
+            reject_bool(&value)?;
+            values.push(value.extract::<f64>()?);
+        }
+        let report = py.detach(|| self.0.select_radius(&values)).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+}
+
+/// Retain one supervised origin and initial search for repeated guarded proposals.
+/// Pair-local routes may use a different marker selector in each compatible pair.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature=(pairs, shared, role, gain, *, site, max_gradient_values=None, route_policy="bank_wide"))]
+fn prepare_paired_bound_role_origin(
+    py: Python<'_>,
+    pairs: &Bound<'_, PyAny>,
+    shared: &Bound<'_, PyAny>,
+    role: &Bound<'_, PyAny>,
+    gain: &Bound<'_, PyAny>,
+    site: &str,
+    max_gradient_values: Option<&Bound<'_, PyAny>>,
+    route_policy: &str,
+) -> PyResult<PyBoundRoleOrigin> {
+    let policy = CausalLmBoundRoleRoutePolicy::from_name(route_policy).map_err(error)?;
+    let cap = limit(
+        max_gradient_values,
+        NativeCausalLmBoundRoleOrigin::DEFAULT_MAX_GRADIENT_VALUES,
+    )?;
+    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let gain = gain_value(gain)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    py.detach(|| {
+        prepare_origin(
+            &bank.pairs(),
+            &bank.shared,
+            &bank.role,
+            gain,
+            site,
+            cap,
+            policy,
+        )
+    })
+    .map(PyBoundRoleOrigin)
+    .map_err(error)
+}
+
+#[pyfunction]
+#[pyo3(signature=(pairs, shared, role, gain, *, site, max_distance))]
+fn propose_paired_bound_role_common_step(
+    py: Python<'_>,
+    pairs: &Bound<'_, PyAny>,
+    shared: &Bound<'_, PyAny>,
+    role: &Bound<'_, PyAny>,
+    gain: &Bound<'_, PyAny>,
+    site: &str,
+    max_distance: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    reject_bool(max_distance)?;
+    let cap = max_distance.extract::<f64>()?;
+    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let gain = gain_value(gain)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    let report = py
+        .detach(|| propose(&bank.pairs(), &bank.shared, &bank.role, gain, site, cap))
+        .map_err(error)?;
+    crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+}
+
+/// Guard a bounded sequence of halvings along one common direction.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature=(pairs, shared, role, gain, *, site, max_distance, max_trials))]
+fn propose_paired_bound_role_backtracked_step(
+    py: Python<'_>,
+    pairs: &Bound<'_, PyAny>,
+    shared: &Bound<'_, PyAny>,
+    role: &Bound<'_, PyAny>,
+    gain: &Bound<'_, PyAny>,
+    site: &str,
+    max_distance: &Bound<'_, PyAny>,
+    max_trials: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let options = backtrack_options(max_distance, max_trials)?;
+    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let gain = gain_value(gain)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    let report = py
+        .detach(|| {
+            propose_backtracked(&bank.pairs(), &bank.shared, &bank.role, gain, site, options)
+        })
+        .map_err(error)?;
+    crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+}
+
+/// Check a bounded corrective face on a direction refusal, then retain the usual guard.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature=(pairs, shared, role, gain, *, site, max_distance, max_trials, capture_vectors=false))]
+fn propose_paired_bound_role_refined_step(
+    py: Python<'_>,
+    pairs: &Bound<'_, PyAny>,
+    shared: &Bound<'_, PyAny>,
+    role: &Bound<'_, PyAny>,
+    gain: &Bound<'_, PyAny>,
+    site: &str,
+    max_distance: &Bound<'_, PyAny>,
+    max_trials: &Bound<'_, PyAny>,
+    capture_vectors: bool,
+) -> PyResult<Py<PyAny>> {
+    let options = backtrack_options(max_distance, max_trials)?;
+    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let gain = gain_value(gain)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    let record = py
+        .detach(|| {
+            propose_refined(
+                &bank.pairs(),
+                &bank.shared,
+                &bank.role,
+                gain,
+                site,
+                options,
+                capture_vectors,
+            )
+        })
+        .map_err(error)?;
+    crate::json::json_to_py(py, &serde_json::to_value(record).map_err(error)?)
+}
+
+/// Compare continued search and bounded face correction under one measured guard.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature=(pairs, shared, role, gain, *, site, max_distance, max_trials, fallback, fallback_budget, capture_vectors=false))]
+fn propose_paired_bound_role_controlled_step(
+    py: Python<'_>,
+    pairs: &Bound<'_, PyAny>,
+    shared: &Bound<'_, PyAny>,
+    role: &Bound<'_, PyAny>,
+    gain: &Bound<'_, PyAny>,
+    site: &str,
+    max_distance: &Bound<'_, PyAny>,
+    max_trials: &Bound<'_, PyAny>,
+    fallback: &str,
+    fallback_budget: &Bound<'_, PyAny>,
+    capture_vectors: bool,
+) -> PyResult<Py<PyAny>> {
+    let options = backtrack_options(max_distance, max_trials)?;
+    let fallback = fallback_policy(fallback, fallback_budget, capture_vectors)?;
+    let site = CausalLmRoleSite::from_name(site).map_err(error)?;
+    let gain = gain_value(gain)?;
+    let bank = BoundBankInputs::extract(pairs, shared, role)?;
+    let record = py
+        .detach(|| {
+            propose_controlled(
+                &bank.pairs(),
+                &bank.shared,
+                &bank.role,
+                gain,
+                site,
+                options,
+                fallback,
+            )
+        })
+        .map_err(error)?;
+    crate::json::json_to_py(py, &serde_json::to_value(record).map_err(error)?)
+}
+
+pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PyBoundRoleArtifact>()?;
+    module.add_class::<PyBoundRoleGenerator>()?;
+    module.add_class::<PyBoundRolePrefix>()?;
+    module.add_class::<PyBoundRoleReadout>()?;
+    module.add_class::<PyBoundRoleOrigin>()?;
+    module.add_class::<PyBoundRoleRecovery>()?;
+    module.add_function(wrap_pyfunction!(prepare_paired_bound_role_origin, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        propose_paired_bound_role_common_step,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        propose_paired_bound_role_backtracked_step,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        propose_paired_bound_role_refined_step,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        propose_paired_bound_role_controlled_step,
+        module
+    )?)?;
+    Ok(())
+}

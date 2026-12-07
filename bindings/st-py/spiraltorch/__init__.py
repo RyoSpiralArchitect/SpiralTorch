@@ -9713,7 +9713,16 @@ for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAd
               "NativeCausalLmConditionalAnswerComparison",
               "NativeCausalLmTrainingPrefixCache", "NativeCausalLmTrainingSession", "NativeCausalLmLineTrainingSession", "NativeCausalLmTrainingSessionStep", "NativeCausalLmTrainer",
               "NativeCausalLmTrainingStep", "NativeCausalLmObservedTrainingStep", "NativeCausalLmGenerator",
-              "NativeCausalLmGenerationStep", "NativeCausalLmContext", "NativeCausalLmKeyedReadout"):
+              "NativeCausalLmGenerationStep", "NativeCausalLmContext", "NativeCausalLmKeyedReadout",
+              "propose_paired_role_bank_step", "propose_paired_role_common_step",
+              "NativeCausalLmBoundRoleReadout", "NativeCausalLmBoundRolePrefix",
+              "NativeCausalLmBoundRoleArtifact", "NativeCausalLmBoundRoleGenerator",
+              "propose_paired_bound_role_common_step",
+              "NativeCausalLmBoundRoleOrigin", "prepare_paired_bound_role_origin",
+              "NativeCausalLmBoundRoleRecovery",
+              "propose_paired_bound_role_backtracked_step",
+              "propose_paired_bound_role_controlled_step",
+              "propose_paired_bound_role_refined_step"):
     if _resolve_rs_attr(_name) is not None:
         _EXPORTED.add(_name)
 _EXPORTED.update(

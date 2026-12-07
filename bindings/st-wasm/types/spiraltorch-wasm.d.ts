@@ -94,6 +94,8 @@ declare module "spiraltorch-wasm" {
         prefill(promptIds: Uint32Array, maxCacheValues: number): NativeCausalLmContext;
         prepareKeyedReadout(path: string, prompt: Uint32Array, maxCacheValues: number): NativeCausalLmKeyedReadout;
         prepareTokenRoutedReadout(path: string, prompt: Uint32Array, maxCacheValues: number, position: number, positiveId: number, negativeId: number): NativeCausalLmKeyedReadout;
+        prepareBoundRolePrefix(path: string, prompt: Uint32Array, maxCacheValues: number, bindingJson: string): NativeCausalLmBoundRolePrefix;
+        prepareBoundRoleReadout(path: string, prompt: Uint32Array, maxCacheValues: number, routeJson: string, bindingJson: string): NativeCausalLmBoundRoleReadout;
         fitTokenCueAxisJson(path: string, flat: Uint32Array, lengths: Uint32Array, targets: Uint32Array, position: number, gain: number, maxCacheValues: number): string;
         /** Preflight only: chunk schedule, rectangular attention pairs and geometry prefix work. */
         planChunkedPrefillJson(promptTokens: number, maxCacheValues: number, maxChunkSteps?: number): string;
@@ -145,6 +147,62 @@ declare module "spiraltorch-wasm" {
         cancel(): boolean;
         /** Repeated calls return the same Promise and model handle. */
         result(): Promise<NativeCausalLm>;
+        free(): void;
+    }
+    /** Frozen content observation before a late absolute route position is supplied. */
+    export class NativeCausalLmBoundRolePrefix {
+        private constructor();
+        readonly tokenCount: number;
+        readonly features: Float32Array;
+        readonly cacheValues: number;
+        bindSuffix(suffix: Uint32Array, routeJson: string): NativeCausalLmBoundRoleReadout;
+        free(): void;
+    }
+    export class NativeCausalLmBoundRoleReadout {
+        private constructor();
+        readonly width: number;
+        readonly tokenCount: number;
+        readonly features: Float32Array;
+        readonly cacheValues: number;
+        readonly roleValues: number;
+        withSuffix(suffix: Uint32Array): NativeCausalLmBoundRoleReadout;
+        free(): void;
+    }
+    /** One frozen role and its runtime and admitted routes. */
+    export class NativeCausalLmBoundRoleArtifact {
+        private constructor();
+        static fromReadout(readout: NativeCausalLmBoundRoleReadout, shared: Float32Array, role: Float32Array, gain: number, site: CausalLmRoleSite): NativeCausalLmBoundRoleArtifact;
+        static fromJson(payload: string, expectedId: string): NativeCausalLmBoundRoleArtifact;
+        readonly artifactId: string;
+        readonly roleParameters: Float32Array;
+        toJson(): string;
+        roleLogits(readout: NativeCausalLmBoundRoleReadout): Float32Array;
+        greedyGenerator(readout: NativeCausalLmBoundRoleReadout, maxNewTokens: number, eosIds?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
+        generator(readout: NativeCausalLmBoundRoleReadout, prompt: Uint32Array, configJson: string): NativeCausalLmBoundRoleGenerator;
+        /** Keep the payload and its independent pin verbatim. Configured decoding needs the original IDs. */
+        restoreGenerator(readout: NativeCausalLmBoundRoleReadout, payload: string, expectedId: string, prompt?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
+        free(): void;
+    }
+    export class NativeCausalLmBoundRoleGenerator {
+        private constructor();
+        readonly artifactId: string;
+        readonly generatedIds: Uint32Array;
+        readonly evaluatedTokenCount: number;
+        readonly cacheValues: number;
+        readonly finishReason: "length" | "eos" | undefined;
+        readonly finished: boolean;
+        stepJson(): string | undefined;
+        stepTokenId(): number | undefined;
+        advanceIds(count: number): Uint32Array;
+        /** Share the frozen cache while keeping independent cursor state. */
+        fork(): NativeCausalLmBoundRoleGenerator;
+        checkpoint(): CausalLmBoundRoleGenerationCheckpoint;
+        free(): void;
+    }
+    export class CausalLmBoundRoleGenerationCheckpoint {
+        private constructor();
+        readonly payload: string;
+        readonly id: string;
         free(): void;
     }
     /** Immutable single-sequence Rust KV cache; fork with already known continuation IDs. */

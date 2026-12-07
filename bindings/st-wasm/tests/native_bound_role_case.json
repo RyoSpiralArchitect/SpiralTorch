@@ -1,0 +1,48 @@
+{
+  "path": "transformer.h.1.mlp",
+  "geometry_json": "{\"rotation\":\"quarter_turn\",\"retention\":0.75,\"learnable_retention\":false}",
+  "accumulator": "f32",
+  "storage": "original_packed",
+  "cap": 256,
+  "prefix": [
+    3,
+    1,
+    9
+  ],
+  "suffix": [
+    5,
+    2
+  ],
+  "binding": {
+    "positions": [
+      0,
+      2
+    ],
+    "axes": [
+      0,
+      2
+    ]
+  },
+  "route": {
+    "position": 4,
+    "positive_id": 2,
+    "negative_id": 5
+  },
+  "shared": [
+    0.25,
+    -0.375,
+    0.125
+  ],
+  "role": [
+    0.125,
+    -0.25,
+    0.375,
+    -0.5,
+    0.0625,
+    0.25
+  ],
+  "gain": 16,
+  "site": "residual",
+  "cut": 2,
+  "config_json": "{\"max_new_tokens\":4,\"seed\":18446744073709551611,\"decoding\":{\"selection\":\"sample\",\"top_k\":8,\"top_p\":0.95,\"distribution\":{\"kind\":\"zspace\",\"config\":{\"curvature\":-0.04,\"temperature\":0.9,\"repression_strength\":2,\"last_token_repression\":1,\"ngram_size\":2,\"ngram_window\":8,\"ngram_repression_strength\":2}}}}"
+}

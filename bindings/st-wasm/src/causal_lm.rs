@@ -44,11 +44,11 @@ export function causalLmArchiveSnapshot(value, maximum) {
     copy(result, value);
     return result;
 }
-export function causalLmIdCount(value, maximum) {
+export function causalLmIdCount(value, minimum, maximum) {
     if (brand(value) !== 'Uint32Array') throw new TypeError('token IDs must be a Uint32Array');
     ordinary(buffer(value));
     const n = length(value);
-    if (n === 0 || n > maximum) throw new RangeError('invalid cached token count');
+    if (n < minimum || n > maximum) throw new RangeError('invalid cached token count');
     return n;
 }
 export function causalLmIdSnapshot(value, admitted) {
@@ -78,7 +78,11 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = causalLmArchiveSnapshot)]
     fn archive_snapshot(value: &JsValue, maximum: usize) -> Result<Uint8Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmIdCount)]
-    fn id_count(value: &Uint32Array, maximum: usize) -> Result<usize, JsValue>;
+    fn id_count_between(
+        value: &Uint32Array,
+        minimum: usize,
+        maximum: usize,
+    ) -> Result<usize, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmIdSnapshot)]
     fn id_snapshot(value: &Uint32Array, admitted: usize) -> Result<Uint32Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmMenuSnapshot)]
@@ -90,6 +94,10 @@ extern "C" {
     ) -> Result<Uint32Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmCueSnapshot)]
     fn cue_snapshot(value: &Float32Array, width: usize) -> Result<Float32Array, JsValue>;
+}
+
+fn id_count(value: &Uint32Array, maximum: usize) -> Result<usize, JsValue> {
+    id_count_between(value, 1, maximum)
 }
 
 fn admitted_ids(ids: &Uint32Array, admitted: usize) -> Result<Vec<usize>, JsValue> {
@@ -250,8 +258,15 @@ pub struct NativeCausalLm {
     max_chunked_cache_values: usize,
 }
 
+#[path = "causal_lm/bound_role.rs"]
+mod bound_role;
 #[path = "causal_lm/keyed_readout.rs"]
 mod keyed_readout;
+pub use bound_role::{
+    CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleArtifact,
+    NativeCausalLmBoundRoleGenerator, NativeCausalLmBoundRolePrefix,
+    NativeCausalLmBoundRoleReadout,
+};
 
 #[wasm_bindgen]
 impl NativeCausalLm {
