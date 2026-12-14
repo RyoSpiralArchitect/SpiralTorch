@@ -1,6 +1,7 @@
 //! Make the role displacement depend on two observed prefix positions.
 use super::super::margin::{norm, rounded_step};
 use super::backtrack::{backtrack_with_direction, backtracked_common_step};
+use super::bound_role_companion::{CompanionLink, CompanionTrace};
 use super::common_bank::{guarded_common_step, CommonStepOptions};
 use super::common_direction::PreparedSearch;
 use super::direction_control::{control, ControlledDirection};
@@ -59,12 +60,19 @@ impl CausalLmRoleBinding {
         Ok(())
     }
 
-    pub(super) fn features(
+    pub(super) fn observe(
         &self,
         model: &NativeCausalLm,
         ids: &[usize],
-    ) -> CausalLmResult<Vec<f32>> {
-        let tokens = self.positions.map(|i| ids[i]);
+    ) -> CausalLmResult<Arc<BoundRoleObservation>> {
+        self.observe_tokens(model, self.positions.map(|i| ids[i]))
+    }
+
+    fn observe_tokens(
+        &self,
+        model: &NativeCausalLm,
+        tokens: [usize; 2],
+    ) -> CausalLmResult<Arc<BoundRoleObservation>> {
         if tokens.iter().any(|&id| id >= model.config.vocabulary) {
             return Err("bound role observed token is outside the vocabulary".into());
         }
@@ -80,8 +88,16 @@ impl CausalLmRoleBinding {
         }
         let zero = [0.; MAX_BOUND_ROLE_AXES];
         let length = norm(delta.iter().copied());
-        Ok(rounded_step(&zero[..delta.len()], &delta, length, 1., 1.))
+        Ok(Arc::new(BoundRoleObservation {
+            token_ids: tokens,
+            features: rounded_step(&zero[..delta.len()], &delta, length, 1., 1.),
+        }))
     }
+}
+
+pub(super) struct BoundRoleObservation {
+    token_ids: [usize; 2],
+    pub(super) features: Vec<f32>,
 }
 
 /// A routed readout with an additional frozen content observation. The matrix
@@ -90,8 +106,9 @@ impl CausalLmRoleBinding {
 pub struct NativeCausalLmBoundRoleReadout {
     inner: Arc<NativeCausalLmKeyedReadout>,
     binding: CausalLmRoleBinding,
-    features: Vec<f32>,
+    observation: Arc<BoundRoleObservation>,
     history: BoundRolePromptHistory,
+    pub(super) companion: Option<CompanionTrace>,
 }
 
 impl NativeCausalLm {
@@ -118,12 +135,12 @@ impl NativeCausalLm {
     ) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
         let cap = binding.admit(ids.len(), self.config.width, cache_values)?;
         self.token_routed_readout_input_count(path, ids.len(), cap, route)?;
-        let features = binding.features(self, ids)?;
+        let observation = binding.observe(self, ids)?;
         let inner = self.prepare_token_routed_readout(path, ids, cap, route)?;
         Ok(NativeCausalLmBoundRoleReadout::from_readout(
             inner,
             binding,
-            features,
+            observation,
             BoundRolePromptHistory::new(ids),
         ))
     }
@@ -137,19 +154,24 @@ impl NativeCausalLmBoundRoleReadout {
     pub(super) fn from_readout(
         inner: NativeCausalLmKeyedReadout,
         binding: CausalLmRoleBinding,
-        features: Vec<f32>,
+        observation: Arc<BoundRoleObservation>,
         history: BoundRolePromptHistory,
     ) -> Self {
         Self {
             inner: Arc::new(inner),
             binding,
-            features,
+            observation,
             history,
+            companion: None,
         }
     }
 
     pub fn features(&self) -> &[f32] {
-        &self.features
+        &self.observation.features
+    }
+
+    pub(super) fn bound_token_ids(&self) -> [usize; 2] {
+        self.observation.token_ids
     }
 
     pub(super) fn matches_history(&self, ids: &[usize]) -> bool {
@@ -169,29 +191,89 @@ impl NativeCausalLmBoundRoleReadout {
     }
 
     pub fn role_values(&self) -> usize {
-        self.features.len() * self.width()
+        self.features().len() * self.width()
     }
 
     pub fn cache_values(&self) -> usize {
-        self.inner.cache_values() + self.features.len()
+        self.inner.cache_values() + self.features().len()
+    }
+
+    /// Attach two companion positions in the actual cached prompt. Keys are
+    /// the existing binding positions; decisions are one-based relative to
+    /// this origin. Only the two IDs and one past decision are retained.
+    pub fn observe_companions(
+        &self,
+        prompt: &[usize],
+        positions: [usize; 2],
+        key_decision: usize,
+        apply_decision: usize,
+    ) -> CausalLmResult<Self> {
+        let link = CompanionLink {
+            positions,
+            key_decision,
+            apply_decision,
+        };
+        link.validate(self.binding.positions, self.token_count())?;
+        if !self.matches_history(prompt) {
+            return Err("companion prompt differs from cached input".into());
+        }
+        let mut next = self.clone();
+        next.companion = Some(CompanionTrace::from_prompt(link, prompt));
+        Ok(next)
     }
 
     pub fn suffix_input_count(&self, added: usize) -> CausalLmResult<usize> {
         self.inner.suffix_input_count(added)
     }
 
+    /// Swap the two observed positions while sharing the prepared decoder
+    /// state, terminal row, prompt history and route. This does not replay the
+    /// prompt or require its IDs again.
+    ///
+    /// Both learned features and fixed content now use the reversed binding.
+    /// Use a compatible artifact pinned to that order; this is not a
+    /// fixed-contrast-only sign flip.
+    pub fn reversed_binding(&self) -> CausalLmResult<Self> {
+        let mut binding = self.binding.clone();
+        binding.positions.reverse();
+        let [first, second] = self.bound_token_ids();
+        let observation = binding.observe_tokens(&self.inner.model, [second, first])?;
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            binding,
+            observation,
+            history: self.history.clone(),
+            companion: self.companion.map(CompanionTrace::reversed),
+        })
+    }
+
     /// The bound positions are absolute; appending never rebinds the prefix.
     pub fn with_suffix(&self, ids: &[usize]) -> CausalLmResult<Self> {
-        Ok(Self::from_readout(
+        let mut next = Self::from_readout(
             self.inner.with_suffix(ids)?,
             self.binding.clone(),
-            self.features.clone(),
+            self.observation.clone(),
             self.history.with_suffix(ids),
-        ))
+        );
+        next.companion = self.companion.map(|s| s.advanced(self.token_count(), ids));
+        Ok(next)
     }
 
     pub(super) fn mix(&self, role: &[f32]) -> CausalLmResult<Vec<f32>> {
-        if role.len() != self.role_values() || role.iter().any(|v| !v.is_finite()) {
+        self.mix_with_features(role, self.features())
+    }
+
+    pub(super) fn mix_with_features(
+        &self,
+        role: &[f32],
+        features: &[f32],
+    ) -> CausalLmResult<Vec<f32>> {
+        let base = self.features().len();
+        if (features.len() != base && features.len() != base + 2)
+            || features.len().checked_mul(self.width()) != Some(role.len())
+            || role.len() > MAX_BOUND_ROLE_VALUES
+            || role.iter().any(|v| !v.is_finite())
+        {
             return Err("bound role needs a finite matrix of features by hidden width".into());
         }
         let width = self.width();
@@ -199,7 +281,7 @@ impl NativeCausalLmBoundRoleReadout {
         (0..width)
             .map(|j| {
                 let mut value = Sum::default();
-                for (&f, row) in self.features.iter().zip(rows.clone()) {
+                for (&f, row) in features.iter().zip(rows.clone()) {
                     value.add(f64::from(f) * f64::from(row[j]));
                 }
                 let out = value.value() as f32;
@@ -235,7 +317,7 @@ impl NativeCausalLmBoundRoleReadout {
             self.inner
                 .paired_margin_lane(shared, &self.mix(role)?, tokens, gain, site)?;
         let lifted = self
-            .features
+            .features()
             .iter()
             .flat_map(|&f| grad.iter().map(move |&g| g * f64::from(f)))
             .collect();

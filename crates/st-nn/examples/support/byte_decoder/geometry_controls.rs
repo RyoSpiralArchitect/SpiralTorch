@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "geometry_off_prefix.rs"]
+mod geometry_off_prefix;
+
 // Absolute tolerance alone can accept a severed, tiny geometry derivative.
 pub(super) fn relative_gradient(actual: &[f32], expected: &[f32]) -> Result<f64> {
     if actual.len() != expected.len() || actual.iter().chain(expected).any(|v| !v.is_finite()) {
@@ -81,7 +85,22 @@ pub(super) async fn run(
         &off_values,
         &data(&case["controls"]["off_output"]),
         "geometry off logits",
-    )?;
+    );
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    if off_error.is_err()
+        && case["name"].as_str() == Some("causal_geometry_blocks1_metric_onlyTrue")
+    {
+        // The logits have already been read. Use the same forward, before the detached control.
+        let capture = || -> Result<_> {
+            let snapshot = model.graph_diagnostic_snapshot(&off, 256 * 1024)?.read()?;
+            geometry_off_prefix::report(&snapshot, &ordinary)
+        };
+        match capture() {
+            Ok(observation) => eprintln!("geometry off block=0 batch=0 token=0: {observation}"),
+            Err(error) => eprintln!("geometry off prefix observation unavailable: {error}"),
+        }
+    }
+    let off_error = off_error?;
     let separation = off_values
         .iter()
         .zip(coupled_output.iter().copied())

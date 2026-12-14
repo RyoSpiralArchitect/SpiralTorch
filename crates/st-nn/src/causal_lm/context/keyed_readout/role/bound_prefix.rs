@@ -1,6 +1,8 @@
 //! Reuse content-bound prefix work before the query route has been observed.
+use super::bound_role::BoundRoleObservation;
 use super::prompt_history::BoundRolePromptHistory;
 use super::*;
+use std::sync::Arc;
 
 /// A frozen keyed prefix and its bound content coordinates. Each continuation
 /// supplies its own newly observed route marker; the prefix itself never moves.
@@ -11,7 +13,7 @@ pub struct NativeCausalLmBoundRolePrefix {
     kv_limit: usize,
     use_existing_pack: bool,
     binding: CausalLmRoleBinding,
-    features: Vec<f32>,
+    observation: Arc<BoundRoleObservation>,
     history: BoundRolePromptHistory,
 }
 
@@ -55,7 +57,7 @@ impl NativeCausalLm {
     ) -> CausalLmResult<NativeCausalLmBoundRolePrefix> {
         let ReadoutAdmission { slot, kv_limit, .. } =
             self.bound_role_prefix_admission(path, ids.len(), cache_values, &binding)?;
-        let features = binding.features(self, ids)?;
+        let observation = binding.observe(self, ids)?;
         let (branch, _) =
             NativeCausalLmContext::prefill_hidden(self, ids, kv_limit, LastBlockWork::Full)?;
         Ok(NativeCausalLmBoundRolePrefix {
@@ -65,7 +67,7 @@ impl NativeCausalLm {
             kv_limit,
             use_existing_pack: self.backward_head.get().is_some_and(Result::is_ok),
             binding,
-            features,
+            observation,
             history: BoundRolePromptHistory::new(ids),
         })
     }
@@ -77,12 +79,12 @@ impl NativeCausalLmBoundRolePrefix {
     }
 
     pub fn features(&self) -> &[f32] {
-        &self.features
+        &self.observation.features
     }
 
     /// Retained numeric state now, excluding the reserved child-only row and multiplier.
     pub fn cache_values(&self) -> usize {
-        block_cache_values(&self.branch.blocks) + self.features.len()
+        block_cache_values(&self.branch.blocks) + self.features().len()
     }
 
     pub fn suffix_input_count(
@@ -130,7 +132,7 @@ impl NativeCausalLmBoundRolePrefix {
         Ok(NativeCausalLmBoundRoleReadout::from_readout(
             readout,
             self.binding.clone(),
-            self.features.clone(),
+            self.observation.clone(),
             self.history.with_suffix(ids),
         ))
     }

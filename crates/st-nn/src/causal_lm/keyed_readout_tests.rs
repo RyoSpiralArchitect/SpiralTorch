@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "keyed_readout_companion_tests.rs"]
+mod companions;
+#[path = "keyed_readout_content_prefix_tests.rs"]
+mod content_prefix;
+
 const SITE: &str = "transformer.h.1.mlp";
 const IDS: [usize; 6] = [2, 4, 6, 7, 3, 1];
 const CAP: usize = 1024;
@@ -1320,6 +1325,170 @@ fn bound_role_features_are_antisymmetric_and_admitted_with_the_cache() {
 }
 
 #[test]
+fn content_contrast_parses_one_radius_word_independently_of_json_features() {
+    let spec = CausalLmBoundRoleContentContrast::from_json(
+        br#"{"space":"full_width","radius":0.9745365320034685}"#,
+    )
+    .unwrap();
+    assert_eq!(spec.radius.to_bits(), 0x3fef_2f67_3cb6_c9f8);
+    for input in [
+        r#"{"space":"full_width","radius":"0.5"}"#,
+        r#"{"space":"full_width","radius":0.5,"radius":0.25}"#,
+        r#"{"space":"full_width","radius":0.5,"other":1}"#,
+        r#"{"space":"full_width","radius":1e800}"#,
+    ] {
+        assert!(CausalLmBoundRoleContentContrast::from_json(input.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn content_contrast_tied_margin_and_cached_generation_share_pinned_displacement() {
+    use CausalLmBoundRoleContentSpace::*;
+    let mut weights = parameters();
+    let (_, embeddings) = weights.get_mut("wte.weight").unwrap();
+    // Marker 1 lies on the bisector of marker 2 and marker 5 exactly.
+    embeddings[4..8].copy_from_slice(&[0., 0.125, 0., 0.]);
+    embeddings[8..12].copy_from_slice(&[0.125, 0., 0., 0.]);
+    embeddings[20..24].copy_from_slice(&[-0.125, 0., 0., 0.]);
+    let model = NativeCausalLm::from_gpt2_json(
+        &serde_json::to_vec(&config()).unwrap(),
+        &archive(&weights),
+        Default::default(),
+    )
+    .unwrap();
+    let model =
+        attach(model, SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let prefix = [1, 0, 7, 3];
+    let route = CausalLmTokenCueRoute {
+        position: prefix.len(),
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let binding = CausalLmRoleBinding {
+        positions: [2, 3],
+        axes: vec![0],
+    };
+    let view = |ids: &[usize], binding| {
+        model
+            .prepare_bound_role_prefix(SITE, ids, CAP, binding)
+            .unwrap()
+    };
+    let seed = view(&prefix, binding.clone());
+    let plus = seed.bind_suffix(&[2], route).unwrap();
+    let minus = seed.bind_suffix(&[5], route).unwrap();
+    let neutral = seed.bind_suffix(&[1], route).unwrap();
+    let equal = view(&[1, 0, 7, 7], binding.clone())
+        .bind_suffix(&[2], route)
+        .unwrap();
+    let reverse = view(
+        &prefix,
+        CausalLmRoleBinding {
+            positions: [3, 2],
+            ..binding
+        },
+    )
+    .bind_suffix(&[2], route)
+    .unwrap();
+    let freeze = |row| {
+        NativeCausalLmBoundRoleArtifact::from_readouts(
+            &[row],
+            &[0.; 4],
+            &[0.; 4],
+            0.,
+            CausalLmRoleSite::Normalized,
+        )
+        .unwrap()
+    };
+    let add = |base: &NativeCausalLmBoundRoleArtifact, space, radius| {
+        base.with_content_contrast(Some(CausalLmBoundRoleContentContrast { space, radius }))
+            .unwrap()
+    };
+    let base = freeze(&plus);
+    let full = add(&base, FullWidth, 0.5);
+    let axes = add(&base, BindingAxes, 0.5);
+    let swapped = add(&freeze(&reverse), FullWidth, 0.5);
+    assert!(base.normalized_content_precision(&plus).is_err());
+    assert!(full.normalized_content_precision(&reverse).is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    let precision = full.normalized_content_precision(&plus).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+    assert_eq!(precision.tokens, [7, 3]);
+    assert_eq!(precision.artifact_id, full.artifact_id());
+    let projected_logits = full.role_logits(&plus).unwrap();
+    for (i, id) in precision.tokens.into_iter().enumerate() {
+        let diff = precision.forward.reference_cast_logits[i] - f64::from(projected_logits[id]);
+        assert!(diff.abs() < 2e-6);
+    }
+    let tied = model.token.gather_rows(&[7, 3]).unwrap();
+    let (a, b) = tied.data().split_at(4);
+    let delta: Vec<_> = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) - f64::from(y))
+        .collect();
+    let predicted = 0.5 * delta.iter().map(|d| d * d).sum::<f64>().sqrt();
+    let projected = 0.5 * delta[0].abs();
+    assert!(predicted > projected);
+    let margin = |artifact: &NativeCausalLmBoundRoleArtifact, row| {
+        let scores = artifact.role_logits(row).unwrap();
+        f64::from(scores[7]) - f64::from(scores[3])
+    };
+    let origin = margin(&base, &plus);
+    let near = |actual: f64, expected: f64| {
+        assert!(
+            (actual - expected).abs() < 5e-6,
+            "actual={actual}, expected={expected}"
+        );
+    };
+    near(margin(&full, &plus) - origin, predicted);
+    near(margin(&axes, &plus) - origin, projected);
+    near(margin(&full, &minus) - margin(&base, &minus), -predicted);
+    near(margin(&swapped, &reverse) - origin, -predicted);
+    for row in [&neutral, &equal] {
+        assert_eq!(
+            full.role_logits(row).unwrap(),
+            base.role_logits(row).unwrap()
+        );
+    }
+    let restored = NativeCausalLmBoundRoleArtifact::from_json(
+        full.to_json().unwrap().as_bytes(),
+        full.artifact_id(),
+    )
+    .unwrap();
+    assert_eq!(restored.to_json().unwrap(), full.to_json().unwrap());
+    let old = restored.with_content_contrast(None).unwrap();
+    assert_eq!(old.artifact_id(), base.artifact_id());
+    assert_eq!(old.to_json().unwrap(), base.to_json().unwrap());
+    assert_ne!(full.artifact_id(), base.artifact_id());
+    assert_ne!(full.artifact_id(), axes.artifact_id());
+    assert_ne!(
+        full.artifact_id(),
+        add(&base, FullWidth, 0.5f64.next_up()).artifact_id()
+    );
+    assert!(base
+        .with_content_contrast(Some(CausalLmBoundRoleContentContrast {
+            space: FullWidth,
+            radius: f64::NAN,
+        }))
+        .is_err());
+
+    let mut cursor = restored.greedy_generator(&plus, 2, &[]).unwrap();
+    let mut row = plus.clone();
+    for _ in 0..2 {
+        let step = cursor.step().unwrap().unwrap();
+        let scores = restored.role_logits(&row).unwrap();
+        assert_eq!(
+            step.logit.to_bits(),
+            f64::from(scores[step.token_id]).to_bits()
+        );
+        assert!(scores.iter().all(|&x| f64::from(x) <= step.logit));
+        row = row.with_suffix(&[step.token_id]).unwrap();
+    }
+}
+
+#[test]
 fn bound_role_lifts_opposite_token_orders_into_a_compatible_bank() {
     let model =
         attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
@@ -1446,6 +1615,7 @@ fn bound_role_sampler_binds_history_and_matches_core_decoding_with_seeded_draws(
         max_new_tokens: 3,
         eos_token_ids: Vec::new(),
         seed: 73,
+        role_release: None,
         decoding: TokenDecodingConfig {
             selection: TokenSelection::Sample,
             distribution: TokenDistribution::ZSpace {
@@ -1544,6 +1714,7 @@ fn bound_role_checkpoint_restores_the_reported_sampling_cursor_without_scoring()
         max_new_tokens: 3,
         eos_token_ids: vec![],
         seed: u64::MAX - 17,
+        role_release: None,
         decoding: TokenDecodingConfig {
             selection: TokenSelection::Sample,
             distribution: TokenDistribution::Softmax {
@@ -1591,6 +1762,1167 @@ fn bound_role_checkpoint_restores_the_reported_sampling_cursor_without_scoring()
     assert_eq!(recovered.generated_ids(), control.generated_ids());
     assert!(recovered.finished());
     assert!(recovered.step().unwrap().is_none());
+}
+
+#[test]
+fn bound_role_release_changes_only_displacement_and_resumes_at_the_same_scale() {
+    use sha2::{Digest, Sha256};
+    use st_core::inference::token_decoding::{greedy_token_id_f32, TokenDecodingConfig};
+
+    let model = attach(load(), SITE);
+    let prompt = &IDS[..5];
+    let view = model
+        .prepare_bound_role_readout(
+            SITE,
+            prompt,
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 5,
+                negative_id: 2,
+            },
+            CausalLmRoleBinding {
+                positions: [1, 2],
+                axes: vec![0, 2],
+            },
+        )
+        .unwrap();
+    let shared = [0.25, -0.375, 0.125, 0.5];
+    let role = [0.125, -0.25, 0.375, 0.25, 0.375, 0.5, -0.125, 0.75];
+    let schedule = CausalLmBoundRoleRelease {
+        hold_steps: 1,
+        fade_steps: 2,
+        final_scale: 0.0,
+    };
+    let mut cfg = CausalLmBoundRoleGenerationConfig {
+        max_new_tokens: 4,
+        eos_token_ids: vec![],
+        seed: 0,
+        decoding: TokenDecodingConfig::default(),
+        role_release: Some(schedule),
+    };
+    for site in [
+        CausalLmRoleSite::History,
+        CausalLmRoleSite::Residual,
+        CausalLmRoleSite::Normalized,
+    ] {
+        let artifact =
+            NativeCausalLmBoundRoleArtifact::from_readouts(&[&view], &shared, &role, 16., site)
+                .unwrap();
+        let mut live = artifact
+            .generator(&view, prompt.to_vec(), cfg.clone())
+            .unwrap();
+        let mut manual = view.clone();
+        let mut resumed: Option<NativeCausalLmBoundRoleGenerator> = None;
+        let mut changed = false;
+        for (i, scale) in [1.0_f32, 0.5, 0.0, 0.0].into_iter().enumerate() {
+            let row = live.step().unwrap().unwrap();
+            assert_eq!(row.role_scale, Some(f64::from(scale)));
+            let projected = role.map(|value| value * scale);
+            let want = manual.role_logits(&shared, &projected, 16., site).unwrap();
+            assert_eq!(
+                row.token_id,
+                greedy_token_id_f32(&want, &[], &cfg.decoding).unwrap()
+            );
+            assert_eq!(row.logit, f64::from(want[row.token_id]));
+            if scale != 1.0 {
+                changed |=
+                    artifact.role_logits(&manual).unwrap()[row.token_id] != want[row.token_id];
+            }
+            if let Some(recovered) = resumed.as_mut() {
+                assert_eq!(recovered.step().unwrap().unwrap(), row);
+            }
+            if i == 1 {
+                let (raw, pin) = live.checkpoint_with_id().unwrap();
+                assert!(raw.contains("\"schema\":\"spiraltorch.bound_role_generation.v2\""));
+                resumed = Some(
+                    artifact
+                        .restore_generator(&view, raw.as_bytes(), &pin, prompt.to_vec())
+                        .unwrap(),
+                );
+                assert_eq!(
+                    resumed.as_ref().unwrap().checkpoint_with_id().unwrap(),
+                    (raw.clone(), pin)
+                );
+                let mut wrong: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let deny = |value: &serde_json::Value| {
+                    let bytes = serde_json::to_vec(value).unwrap();
+                    let id = format!("sha256:{:x}", Sha256::digest(&bytes));
+                    artifact
+                        .prepare_generator_restore(&view, &bytes, &id)
+                        .is_err()
+                };
+                wrong["schema"] = "spiraltorch.bound_role_generation.v1".into();
+                assert!(deny(&wrong));
+                wrong["schema"] = "spiraltorch.bound_role_generation.v2".into();
+                wrong["decoding"]["role_release"]["final_scale_bits"] = f64::NAN.to_bits().into();
+                assert!(deny(&wrong));
+                wrong["decoding"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("role_release");
+                assert!(deny(&wrong));
+            }
+            if i + 1 < cfg.max_new_tokens {
+                manual = manual.with_suffix(&[row.token_id]).unwrap();
+            }
+        }
+        assert!(changed, "release was inert at {site:?}");
+        let mut chunked = artifact
+            .generator(&view, prompt.to_vec(), cfg.clone())
+            .unwrap();
+        assert_eq!(chunked.advance_ids(4).unwrap(), live.generated_ids());
+    }
+    let artifact = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&view],
+        &shared,
+        &role,
+        16.,
+        CausalLmRoleSite::Normalized,
+    )
+    .unwrap();
+    for invalid in [
+        CausalLmBoundRoleRelease {
+            fade_steps: 0,
+            ..schedule
+        },
+        CausalLmBoundRoleRelease {
+            hold_steps: usize::MAX,
+            ..schedule
+        },
+        CausalLmBoundRoleRelease {
+            hold_steps: 3,
+            ..schedule
+        },
+        CausalLmBoundRoleRelease {
+            final_scale: f64::from_bits(1.0_f64.to_bits() + 1),
+            ..schedule
+        },
+        CausalLmBoundRoleRelease {
+            final_scale: f64::NAN,
+            ..schedule
+        },
+    ] {
+        cfg.role_release = Some(invalid);
+        assert!(artifact
+            .generator_input_count(&view, prompt.len(), &cfg)
+            .is_err());
+    }
+    cfg.role_release = Some(CausalLmBoundRoleRelease {
+        final_scale: f64::from_bits(0x3fb9_9999_9999_999b),
+        ..schedule
+    });
+    let mut early = artifact
+        .generator(&view, prompt.to_vec(), cfg.clone())
+        .unwrap();
+    let token = early.step_token_id().unwrap().unwrap();
+    cfg.eos_token_ids = vec![token];
+    let mut stop = artifact.generator(&view, prompt.to_vec(), cfg).unwrap();
+    let row = stop.step().unwrap().unwrap();
+    assert_eq!(
+        (row.finish_reason, row.role_scale),
+        (Some("eos"), Some(1.0))
+    );
+    let (raw, pin) = stop.checkpoint_with_id().unwrap();
+    let mut recovered = artifact
+        .restore_generator(&view, raw.as_bytes(), &pin, prompt.to_vec())
+        .unwrap();
+    assert_eq!(recovered.checkpoint_with_id().unwrap(), (raw, pin));
+    assert!(recovered.step().unwrap().is_none());
+}
+
+#[test]
+fn release_training_guards_actual_scaled_logits_and_returns_a_frozen_candidate() {
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let binding = CausalLmRoleBinding {
+        positions: [2, 4],
+        axes: vec![0, 1, 2, 3],
+    };
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let prepare = |marker, route, cap| {
+        model
+            .prepare_bound_role_readout(SITE, &[marker, 1, 7, 0, 3], cap, route, binding.clone())
+            .unwrap()
+    };
+    let first = prepare(2, route, CAP);
+    let second = prepare(5, route, CAP);
+    let third = prepare(
+        2,
+        CausalLmTokenCueRoute {
+            position: 1,
+            ..route
+        },
+        CAP,
+    );
+    let shared = [0.25, -0.375, 0.125, 0.5];
+    let role = [0.125, -0.125, 0.25, -0.0625].repeat(4);
+    let mut plan = CausalLmBoundRoleReleasePlan {
+        target_pairs: vec![[7, 3], [7, 3], [4, 4], [7, 3]],
+        role_release: CausalLmBoundRoleRelease {
+            hold_steps: 1,
+            fade_steps: 2,
+            final_scale: 0.,
+        },
+        max_distance: 0.125,
+    };
+    for site in [
+        CausalLmRoleSite::History,
+        CausalLmRoleSite::Residual,
+        CausalLmRoleSite::Normalized,
+    ] {
+        let artifact = NativeCausalLmBoundRoleArtifact::from_readouts(
+            &[&first, &second, &third],
+            &shared,
+            &role,
+            16.,
+            site,
+        )
+        .unwrap();
+        let original = artifact.to_json().unwrap();
+        let update = artifact
+            .propose_release_step(&first, &second, &plan)
+            .unwrap();
+        let report = update.report;
+        assert_eq!(report.origin_artifact_id, artifact.artifact_id());
+        assert_eq!(report.planned_decisions, 4);
+        assert_eq!(
+            report
+                .observations
+                .iter()
+                .map(|o| (o.decision, o.role_scale, o.evaluated_tokens))
+                .collect::<Vec<_>>(),
+            [(1, 1., [5, 5]), (2, 0.5, [6, 6]), (4, 0., [8, 8])]
+        );
+        assert_eq!(report.step.checks.len(), 3);
+        let mut views = [first.clone(), second.clone()];
+        for (i, targets) in plan.target_pairs.iter().copied().enumerate() {
+            if let Some((j, obs)) = report
+                .observations
+                .iter()
+                .enumerate()
+                .find(|(_, o)| o.decision == i + 1)
+            {
+                let check = &report.step.checks[j];
+                assert_eq!((check.pair_index, check.tokens), (j, targets));
+                let projected = |role: &[f32]| {
+                    let scaled: Vec<_> = role.iter().map(|x| x * obs.role_scale as f32).collect();
+                    std::array::from_fn(|lane| {
+                        let z = views[lane]
+                            .role_logits(&shared, &scaled, 16., site)
+                            .unwrap();
+                        [z[targets[lane]], z[targets[1 - lane]]].map(f64::from)
+                    })
+                };
+                assert_eq!(check.before_logits, projected(&role));
+                if let Some(candidate) = update.artifact.as_ref() {
+                    assert_eq!(
+                        check.trial_logits,
+                        Some(projected(candidate.role_parameters()))
+                    );
+                    assert!(check.margin_gains.unwrap().iter().all(|&v| v >= 0.));
+                    if obs.role_scale == 0. {
+                        assert_eq!(check.margin_gains, Some([0., 0.]));
+                    }
+                }
+            }
+            if i + 1 < plan.target_pairs.len() {
+                views = [
+                    views[0].with_suffix(&targets[..1]).unwrap(),
+                    views[1].with_suffix(&targets[1..]).unwrap(),
+                ];
+            }
+        }
+        if site == CausalLmRoleSite::Normalized {
+            assert_eq!(report.step.status, CausalLmPairedRoleCommonStatus::Accepted);
+            assert_eq!(report.step.active_lanes, 4);
+            assert!(
+                report.step.trial_distance > 0. && report.step.trial_distance <= plan.max_distance
+            );
+            let candidate = update.artifact.unwrap();
+            assert_eq!(
+                report.candidate_artifact_id.as_deref(),
+                Some(candidate.artifact_id())
+            );
+            assert_ne!(candidate.artifact_id(), artifact.artifact_id());
+            assert_eq!(candidate.role_parameters(), report.step.next_role);
+            let decoded = NativeCausalLmBoundRoleArtifact::from_json(
+                candidate.to_json().unwrap().as_bytes(),
+                candidate.artifact_id(),
+            )
+            .unwrap();
+            assert_eq!(
+                decoded.role_logits(&third).unwrap(),
+                candidate.role_logits(&third).unwrap()
+            );
+        }
+        assert_eq!(artifact.to_json().unwrap(), original);
+    }
+
+    let artifact = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&first, &second],
+        &shared,
+        &role,
+        16.,
+        CausalLmRoleSite::Normalized,
+    )
+    .unwrap();
+    plan.role_release = CausalLmBoundRoleRelease {
+        hold_steps: 0,
+        fade_steps: 1,
+        final_scale: 0.,
+    };
+    let zero = artifact
+        .propose_release_step(&first, &second, &plan)
+        .unwrap();
+    assert_eq!(
+        zero.report.step.status,
+        CausalLmPairedRoleCommonStatus::NoActiveGradient
+    );
+    assert_eq!(zero.report.step.active_lanes, 0);
+    assert_eq!(zero.report.step.next_role, role);
+    assert!(zero.artifact.is_none());
+    plan.target_pairs[3] = [usize::MAX, 3];
+    assert!(artifact
+        .propose_release_step(&first, &second, &plan)
+        .is_err());
+    plan.target_pairs = vec![[3, 3]; 4];
+    assert!(artifact
+        .propose_release_step(&first, &second, &plan)
+        .is_err());
+    plan.target_pairs[3] = [7, 3];
+    let tight = prepare(2, route, first.cache_values());
+    assert!(artifact
+        .propose_release_step(&tight, &second, &plan)
+        .is_err());
+    assert!(artifact
+        .propose_release_step(&first, &third, &plan)
+        .is_err());
+}
+
+#[test]
+fn content_contrast_release_checks_match_continuation_scores_before_and_after_learning() {
+    check_content_release("vocabulary");
+}
+
+#[test]
+fn observed_content_release_checks_use_the_same_scoped_logits_as_scoring() {
+    check_content_release("observed_tokens");
+}
+
+fn check_content_release(scope: &str) {
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let views = [2, 5].map(|marker| {
+        model
+            .prepare_bound_role_readout(
+                SITE,
+                &[marker, 1, 7, 0, 3],
+                CAP,
+                route,
+                CausalLmRoleBinding {
+                    positions: [2, 4],
+                    axes: vec![0, 1, 2, 3],
+                },
+            )
+            .unwrap()
+    });
+    let base = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&views[0], &views[1]],
+        &[0.25, -0.375, 0.125, 0.5],
+        &[0.125, -0.125, 0.25, -0.0625].repeat(4),
+        16.,
+        CausalLmRoleSite::Normalized,
+    )
+    .unwrap();
+    let contrast = base
+        .with_content_contrast(Some(CausalLmBoundRoleContentContrast {
+            space: CausalLmBoundRoleContentSpace::FullWidth,
+            radius: 0.125,
+        }))
+        .unwrap()
+        .with_content_output_scope(scope)
+        .unwrap();
+    let plan = CausalLmBoundRoleReleasePlan {
+        target_pairs: vec![[7, 3], [7, 3], [4, 4], [7, 3]],
+        role_release: CausalLmBoundRoleRelease {
+            hold_steps: 1,
+            fade_steps: 2,
+            final_scale: 0.,
+        },
+        max_distance: 0.125,
+    };
+    let prepared = std::array::from_fn::<_, 2, _>(|lane| {
+        let targets = plan
+            .target_pairs
+            .iter()
+            .map(|p| CausalLmBoundRoleContinuationTarget {
+                token_id: p[lane],
+                foil_id: (p[0] != p[1]).then_some(p[1 - lane]),
+            })
+            .collect();
+        views[lane]
+            .prepare_continuation(&CausalLmBoundRoleContinuationPlan { targets })
+            .unwrap()
+    });
+    let score = |artifact| {
+        prepared
+            .each_ref()
+            .map(|p| p.score(artifact, Some(plan.role_release)).unwrap())
+    };
+    let old = score(&base);
+    let before = score(&contrast);
+    let update = contrast
+        .propose_release_step(&views[0], &views[1], &plan)
+        .unwrap();
+    assert_eq!(
+        update.report.step.status,
+        CausalLmPairedRoleCommonStatus::Accepted
+    );
+    let candidate = update.artifact.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&candidate.to_json().unwrap()).unwrap()
+            ["observed_content_only"],
+        serde_json::from_str::<serde_json::Value>(&contrast.to_json().unwrap()).unwrap()
+            ["observed_content_only"],
+    );
+    let after = score(&candidate);
+    assert_ne!(
+        before[0].steps[0].target_logit,
+        old[0].steps[0].target_logit
+    );
+    assert_eq!(before[0].steps[3].nll, old[0].steps[3].nll);
+    for (obs, row) in update
+        .report
+        .observations
+        .iter()
+        .zip(&update.report.step.checks)
+    {
+        let logits = |reports: &[CausalLmBoundRoleContinuationReport; 2]| {
+            reports.each_ref().map(|r| {
+                let step = &r.steps[obs.decision - 1];
+                [step.target_logit, step.foil.as_ref().unwrap().logit]
+            })
+        };
+        assert_eq!(row.before_logits, logits(&before));
+        assert_eq!(row.trial_logits, Some(logits(&after)));
+        if obs.role_scale == 0. {
+            assert_eq!(row.before_logits, logits(&old));
+        }
+    }
+}
+
+#[test]
+fn observed_content_projects_one_full_row_and_replaces_exactly_two_logits() {
+    let model = attach(load(), SITE);
+    let route = CausalLmTokenCueRoute {
+        position: 0,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let spec = CausalLmBoundRoleContentContrast {
+        space: CausalLmBoundRoleContentSpace::FullWidth,
+        radius: 0.5,
+    };
+    for policy in [
+        CausalLmReadoutAccumulator::F32,
+        CausalLmReadoutAccumulator::F32WideBackward,
+        CausalLmReadoutAccumulator::F64,
+    ] {
+        // Exercise both original packing and an already available transpose.
+        let model = model.with_readout_accumulator(policy);
+        model
+            .vocabulary_head_pullback_as(
+                &Tensor::zeros(1, model.config.vocabulary).unwrap(),
+                policy.backward_precision(),
+            )
+            .unwrap();
+        for storage in [
+            CausalLmForwardStorage::OriginalPacked,
+            CausalLmForwardStorage::PreferCachedTranspose,
+        ] {
+            let model = model.with_forward_readout_storage(storage);
+            for (position, marker) in [(4, 2), (4, 5), (2, 5)] {
+                let ids = [marker, 4, 7, 7, 3, 1];
+                let tokens = [ids[3], ids[position]];
+                let view = model
+                    .prepare_bound_role_readout(
+                        SITE,
+                        &ids,
+                        CAP,
+                        route,
+                        CausalLmRoleBinding {
+                            positions: [3, position],
+                            axes: vec![0, 2],
+                        },
+                    )
+                    .unwrap();
+                let freeze = |site| {
+                    NativeCausalLmBoundRoleArtifact::from_readouts(
+                        &[&view],
+                        &[0.25, -0.375, 0.125, 0.5],
+                        &[0.125, -0.25, 0.375, 0.25, 0.375, 0.5, -0.125, 0.75],
+                        1.,
+                        site,
+                    )
+                    .unwrap()
+                };
+                let base = freeze(CausalLmRoleSite::Normalized);
+                assert!(base.with_content_output_scope("observed_tokens").is_err());
+                assert!(freeze(CausalLmRoleSite::Residual)
+                    .with_content_contrast(Some(spec))
+                    .unwrap()
+                    .with_content_output_scope("observed_tokens")
+                    .is_err());
+                let dense = base.with_content_contrast(Some(spec)).unwrap();
+                assert!(dense.with_content_output_scope("unknown").is_err());
+                let sparse = dense.with_content_output_scope("observed_tokens").unwrap();
+                let payload = sparse.to_json().unwrap();
+                let wire: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(wire["schema"], "spiraltorch.bound_role_artifact.v3");
+                assert_eq!(wire["observed_content_only"], true);
+                assert_ne!(sparse.artifact_id(), dense.artifact_id());
+                assert_eq!(
+                    sparse
+                        .with_content_output_scope("vocabulary")
+                        .unwrap()
+                        .to_json()
+                        .unwrap(),
+                    dense.to_json().unwrap()
+                );
+                assert_eq!(
+                    sparse
+                        .with_content_contrast(None)
+                        .unwrap()
+                        .to_json()
+                        .unwrap(),
+                    base.to_json().unwrap()
+                );
+                let restored = NativeCausalLmBoundRoleArtifact::from_json(
+                    payload.as_bytes(),
+                    sparse.artifact_id(),
+                )
+                .unwrap();
+                let baseline = base.role_logits(&view).unwrap();
+                let complete = dense.role_logits(&view).unwrap();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    decoder::work_counts::take();
+                    decoder::work_counts::take_suffixes();
+                }
+                let observed = restored.role_logits(&view).unwrap();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    assert_eq!(decoder::work_counts::take(), [0, 0, 1]);
+                    assert_eq!(decoder::work_counts::take_suffixes(), (0, 0));
+                }
+                for (id, &actual) in observed.iter().enumerate() {
+                    let expected = if tokens.contains(&id) {
+                        complete[id]
+                    } else {
+                        baseline[id]
+                    };
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "{policy:?} {storage:?} {id}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn release_bank_reuses_prepared_prefixes_and_guards_without_steering() {
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let prepare = |ids: &[usize], position| {
+        model
+            .prepare_bound_role_readout(
+                SITE,
+                ids,
+                CAP,
+                CausalLmTokenCueRoute {
+                    position,
+                    positive_id: 2,
+                    negative_id: 5,
+                },
+                CausalLmRoleBinding {
+                    positions: [2, 4],
+                    axes: vec![0, 1, 2, 3],
+                },
+            )
+            .unwrap()
+    };
+    let a = prepare(&[2, 1, 7, 0, 3], 0);
+    let b = prepare(&[5, 1, 7, 0, 3], 0);
+    let c = prepare(&[8, 2, 7, 0, 3], 1);
+    let d = prepare(&[8, 5, 7, 0, 3], 1);
+    let views = [[&a, &b], [&c, &d]];
+    let shared = [0.25, -0.375, 0.125, 0.5];
+    let role = [0.125, -0.125, 0.25, -0.0625].repeat(4);
+    let site = CausalLmRoleSite::Normalized;
+    let artifact = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&a, &b, &c, &d],
+        &shared,
+        &role,
+        16.,
+        site,
+    )
+    .unwrap();
+    let limited =
+        NativeCausalLmBoundRoleArtifact::from_readouts(&[&a, &b], &shared, &role, 16., site)
+            .unwrap();
+    let release = CausalLmBoundRoleRelease {
+        hold_steps: 1,
+        fade_steps: 2,
+        final_scale: 0.,
+    };
+    let trace = CausalLmBoundRoleReleasePlan {
+        target_pairs: vec![[7, 3], [7, 3], [4, 4], [7, 3]],
+        role_release: release,
+        max_distance: 0.125,
+    };
+    let single = artifact.propose_release_step(&a, &b, &trace).unwrap();
+    assert_eq!(
+        single.report.step.status,
+        CausalLmPairedRoleCommonStatus::Accepted
+    );
+    let mut plan = CausalLmBoundRoleReleaseBankPlan {
+        calibration_min_cosine: None,
+        cases: vec![
+            CausalLmBoundRoleReleaseBankCase {
+                target_pairs: trace.target_pairs.clone(),
+                role_release: release,
+                guard_only: false,
+                calibrate: false,
+            },
+            CausalLmBoundRoleReleaseBankCase {
+                target_pairs: vec![[3, 7], [3, 7]],
+                role_release: CausalLmBoundRoleRelease {
+                    fade_steps: 1,
+                    final_scale: 0.5,
+                    ..release
+                },
+                guard_only: true,
+                calibrate: false,
+            },
+        ],
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take_suffixes();
+    plan.cases[1].target_pairs[1] = [3, usize::MAX];
+    assert!(artifact.prepare_release_bank(&views, &plan).is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take_suffixes(), (0, 0));
+    plan.cases[1].target_pairs[1] = [3, 7];
+    let veto = artifact.prepare_release_bank(&views, &plan).unwrap();
+    assert_eq!(veto.case_count(), 2);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take_suffixes(), (8, 8));
+    assert!(veto.propose(&limited, trace.max_distance).is_err());
+    for radius in [trace.max_distance, trace.max_distance / 2.] {
+        let conflicting = veto.propose(&artifact, radius).unwrap();
+        assert!(conflicting.artifact.is_none());
+        let reported = conflicting.report;
+        assert_eq!(
+            reported.step.status,
+            CausalLmPairedRoleCommonStatus::WouldRegress
+        );
+        assert_eq!(reported.step.active_lanes, single.report.step.active_lanes);
+        assert_eq!(
+            reported.step.min_direction_cosine,
+            single.report.step.min_direction_cosine
+        );
+        assert_eq!(reported.step.next_role, role);
+        assert_eq!(
+            reported
+                .cases
+                .iter()
+                .map(|c| c.guard_only)
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert_eq!(
+            reported
+                .observations
+                .iter()
+                .map(|o| (
+                    o.case_index,
+                    o.observation.decision,
+                    o.observation.role_scale
+                ))
+                .collect::<Vec<_>>(),
+            [(0, 1, 1.), (0, 2, 0.5), (0, 4, 0.), (1, 1, 1.), (1, 2, 0.5)]
+        );
+        assert!(reported.step.checks[3..].iter().all(|c| c
+            .margin_gains
+            .unwrap()
+            .iter()
+            .all(|&g| g < 0.)));
+        if radius == trace.max_distance {
+            assert_eq!(
+                serde_json::to_value(&reported.step.checks[..3]).unwrap(),
+                serde_json::to_value(&single.report.step.checks).unwrap()
+            );
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take_suffixes(), (0, 0));
+
+    plan.cases[1].target_pairs = vec![[7, 3], [7, 3]];
+    let accepted = artifact
+        .prepare_release_bank(&views, &plan)
+        .unwrap()
+        .propose(&artifact, trace.max_distance)
+        .unwrap();
+    assert_eq!(
+        accepted.report.step.status,
+        CausalLmPairedRoleCommonStatus::Accepted
+    );
+    let candidate = accepted.artifact.unwrap();
+    assert_eq!(
+        candidate.to_json().unwrap(),
+        single.artifact.unwrap().to_json().unwrap()
+    );
+    plan.cases[1].calibrate = true;
+    plan.calibration_min_cosine = Some(0.125);
+    assert!(artifact.prepare_release_bank(&views, &plan).is_err());
+    plan.cases[1].guard_only = false;
+    plan.calibration_min_cosine = None;
+    assert!(artifact.prepare_release_bank(&views, &plan).is_err());
+    plan.calibration_min_cosine = Some(0.125);
+    let direct = artifact
+        .prepare_release_bank(&views, &plan)
+        .unwrap()
+        .propose(&artifact, trace.max_distance)
+        .unwrap();
+    assert_eq!(
+        direct.report.schema,
+        "spiraltorch.bound_role_release_bank.v2"
+    );
+    assert_eq!(direct.report.step.active_lanes, 4);
+    assert_eq!(
+        direct.report.calibration.unwrap().status,
+        CausalLmBoundRoleReleaseCalibrationStatus::Direct
+    );
+    assert_eq!(
+        direct.artifact.unwrap().artifact_id(),
+        candidate.artifact_id()
+    );
+    plan.cases[1].target_pairs = vec![[3, 7], [3, 7]];
+    let opposed = artifact
+        .prepare_release_bank(&views, &plan)
+        .unwrap()
+        .propose(&artifact, trace.max_distance)
+        .unwrap();
+    assert!(opposed.artifact.is_none());
+    assert_eq!(
+        opposed.report.step.status,
+        CausalLmPairedRoleCommonStatus::DirectionUnresolved
+    );
+    assert_eq!(
+        opposed.report.calibration.unwrap().status,
+        CausalLmBoundRoleReleaseCalibrationStatus::AnchorUnresolved
+    );
+    assert!(opposed
+        .report
+        .step
+        .checks
+        .iter()
+        .all(|c| c.trial_logits.is_none()));
+    plan.cases[1].target_pairs = vec![[7, 3], [7, 3]];
+    plan.cases[1].calibrate = false;
+    plan.calibration_min_cosine = None;
+    plan.cases[1].guard_only = false;
+    let joint = artifact
+        .prepare_release_bank(&views, &plan)
+        .unwrap()
+        .propose(&candidate, trace.max_distance)
+        .unwrap();
+    assert_eq!(
+        joint.report.step.status,
+        CausalLmPairedRoleCommonStatus::Accepted
+    );
+    assert_eq!(joint.report.step.active_lanes, 8);
+    assert_ne!(
+        joint.artifact.unwrap().artifact_id(),
+        candidate.artifact_id()
+    );
+
+    plan.cases[0].role_release = CausalLmBoundRoleRelease {
+        hold_steps: 0,
+        fade_steps: 1,
+        final_scale: 0.,
+    };
+    plan.cases[1].guard_only = true;
+    let muted = artifact
+        .prepare_release_bank(&views, &plan)
+        .unwrap()
+        .propose(&artifact, trace.max_distance)
+        .unwrap();
+    assert_eq!(
+        muted.report.step.status,
+        CausalLmPairedRoleCommonStatus::NoActiveGradient
+    );
+    assert!(muted.artifact.is_none());
+    plan.cases[0].role_release.final_scale = f64::from(f32::MIN_POSITIVE);
+    let guard_only_gain = artifact
+        .prepare_release_bank(&views, &plan)
+        .unwrap()
+        .propose(&artifact, trace.max_distance)
+        .unwrap();
+    assert_eq!(
+        guard_only_gain.report.step.status,
+        CausalLmPairedRoleCommonStatus::NoMeasuredGain
+    );
+    assert!(guard_only_gain.artifact.is_none());
+    assert!(guard_only_gain.report.step.checks[..3]
+        .iter()
+        .all(|c| c.margin_gains == Some([0., 0.])));
+    assert!(guard_only_gain.report.step.checks[3..].iter().all(|c| c
+        .margin_gains
+        .unwrap()
+        .iter()
+        .all(|&g| g > 0.)));
+    plan.cases[0].guard_only = true;
+    assert!(artifact.prepare_release_bank(&views, &plan).is_err());
+}
+
+#[test]
+fn bound_role_continuation_scores_actual_prefixes_and_never_replays_them() {
+    let m =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let view = m
+        .prepare_bound_role_readout(
+            SITE,
+            &IDS,
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: [1, 2],
+                axes: vec![0, 2],
+            },
+        )
+        .unwrap();
+    let shared = [0.25, -0.375, 0.125, 0.5];
+    let role = [0.125, -0.25, 0.375, 0.25, 0.375, 0.5, -0.125, 0.75];
+    let site = CausalLmRoleSite::Residual;
+    let artifact =
+        NativeCausalLmBoundRoleArtifact::from_readouts(&[&view], &shared, &role, 16., site)
+            .unwrap();
+    let mut plan = CausalLmBoundRoleContinuationPlan {
+        targets: vec![
+            CausalLmBoundRoleContinuationTarget {
+                token_id: 7,
+                foil_id: Some(3),
+            },
+            CausalLmBoundRoleContinuationTarget {
+                token_id: 4,
+                foil_id: None,
+            },
+            CausalLmBoundRoleContinuationTarget {
+                token_id: 1,
+                foil_id: Some(1),
+            },
+        ],
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take_suffixes();
+    assert!(view.prepare_continuation(&plan).is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take_suffixes(), (0, 0));
+    plan.targets[2].foil_id = None;
+    let curve = CausalLmBoundRoleRelease {
+        hold_steps: 1,
+        fade_steps: 2,
+        final_scale: 0.,
+    };
+    let prepared = view.prepare_continuation(&plan).unwrap();
+    assert_eq!(prepared.target_count(), 3);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take_suffixes(), (2, 2));
+    let constant = prepared.score(&artifact, None).unwrap();
+    let scored = prepared.score(&artifact, Some(curve)).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take_suffixes(), (0, 0));
+    assert_eq!(scored.preparation_id, prepared.preparation_id());
+    assert_eq!(scored.preparation_id, constant.preparation_id);
+    assert_eq!(scored.foil_count, 1);
+    assert_eq!(constant.steps[0].target_logit, scored.steps[0].target_logit);
+    assert!(prepared
+        .score(
+            &artifact,
+            Some(CausalLmBoundRoleRelease {
+                fade_steps: 3,
+                ..curve
+            })
+        )
+        .is_err());
+
+    let mut observed = view.clone();
+    for (i, (row, scale)) in scored.steps.iter().zip([1., 0.5, 0.]).enumerate() {
+        let intended = &plan.targets[i];
+        let z = observed
+            .role_logits(&shared, &role.map(|v| v * scale), 16., site)
+            .unwrap();
+        let target = f64::from(z[intended.token_id]);
+        let expected = z
+            .iter()
+            .map(|&v| (f64::from(v) - target).exp())
+            .sum::<f64>()
+            .ln();
+        assert_eq!((row.decision, row.evaluated_tokens), (i + 1, IDS.len() + i));
+        assert_eq!(
+            (row.target_id, row.target_logit, row.role_scale),
+            (intended.token_id, target, f64::from(scale))
+        );
+        assert!((row.nll - expected).abs() <= 1e-13);
+        assert_eq!(
+            row.foil.as_ref().map(|f| f.margin),
+            intended.foil_id.map(|id| target - f64::from(z[id]))
+        );
+        if i < 2 {
+            observed = observed.with_suffix(&[intended.token_id]).unwrap();
+        }
+    }
+    plan.targets[0].foil_id = Some(4);
+    let alternate = view
+        .prepare_continuation(&plan)
+        .unwrap()
+        .score(&artifact, Some(curve))
+        .unwrap();
+    assert_ne!(alternate.preparation_id, scored.preparation_id);
+    assert_eq!(alternate.mean_nll, scored.mean_nll);
+    assert_eq!(
+        alternate.steps[1].target_logit,
+        scored.steps[1].target_logit
+    );
+}
+
+#[test]
+fn continuation_nll_uses_the_readout_scores_and_keeps_guard_cases_read_only() {
+    check_continuation_nll(None, false);
+}
+
+#[test]
+fn content_contrast_drives_continuation_nll_and_survives_accepted_role_updates() {
+    check_continuation_nll(
+        Some(CausalLmBoundRoleContentContrast {
+            space: CausalLmBoundRoleContentSpace::FullWidth,
+            radius: 0.125,
+        }),
+        false,
+    );
+}
+
+#[test]
+fn observed_content_scope_survives_continuation_nll_updates() {
+    check_continuation_nll(
+        Some(CausalLmBoundRoleContentContrast {
+            space: CausalLmBoundRoleContentSpace::FullWidth,
+            radius: 0.125,
+        }),
+        true,
+    );
+}
+
+fn check_continuation_nll(contrast: Option<CausalLmBoundRoleContentContrast>, observed_only: bool) {
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let view = model
+        .prepare_bound_role_readout(
+            SITE,
+            &IDS[..5],
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: if observed_only { [3, 4] } else { [1, 2] },
+                axes: vec![0, 2],
+            },
+        )
+        .unwrap();
+    let make = |ids: &[usize]| {
+        view.prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+            targets: ids
+                .iter()
+                .map(|&token_id| CausalLmBoundRoleContinuationTarget {
+                    token_id,
+                    foil_id: None,
+                })
+                .collect(),
+        })
+        .unwrap()
+    };
+    let prepared = make(&[7, 4, 1]);
+    let release = CausalLmBoundRoleRelease {
+        hold_steps: 1,
+        fade_steps: 2,
+        final_scale: 0.,
+    };
+    let mut plan = CausalLmBoundRoleNllPlan {
+        cases: vec![CausalLmBoundRoleNllCase {
+            role_release: Some(release),
+            guard_only: false,
+            protect_foils: false,
+        }],
+        max_distance: 0.015625,
+    };
+    for site in [
+        CausalLmRoleSite::History,
+        CausalLmRoleSite::Residual,
+        CausalLmRoleSite::Normalized,
+    ] {
+        if observed_only && site != CausalLmRoleSite::Normalized {
+            continue;
+        }
+        let without_content = NativeCausalLmBoundRoleArtifact::from_readouts(
+            &[&view],
+            &[0.25, -0.375, 0.125, 0.5],
+            &[0.125, -0.25, 0.375, 0.25, 0.375, 0.5, -0.125, 0.75],
+            16.,
+            site,
+        )
+        .unwrap();
+        let origin = without_content.with_content_contrast(contrast).unwrap();
+        let origin = if observed_only {
+            origin.with_content_output_scope("observed_tokens").unwrap()
+        } else {
+            origin
+        };
+        let saved = origin.to_json().unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        decoder::work_counts::take_suffixes();
+        let trained = origin
+            .propose_continuation_nll_step(&[&prepared], &plan)
+            .unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(decoder::work_counts::take_suffixes(), (0, 0));
+        assert_eq!(
+            trained.report.status,
+            CausalLmPairedRoleCommonStatus::Accepted
+        );
+        assert_eq!(trained.report.active_training_cases, 1);
+        assert!(
+            trained.report.trial_distance > 0.
+                && trained.report.trial_distance <= plan.max_distance
+        );
+        assert_eq!(origin.to_json().unwrap(), saved);
+        let candidate = trained.artifact.unwrap();
+        let r = &trained.report.checks[0];
+        let before = prepared.score(&origin, Some(release)).unwrap();
+        let after = prepared.score(&candidate, Some(release)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&r.before).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(r.trial.as_ref().unwrap()).unwrap(),
+            serde_json::to_value(&after).unwrap()
+        );
+        assert_eq!(r.nll_gain, Some(before.mean_nll - after.mean_nll));
+        assert!(r.nll_gain.unwrap() > 0.);
+        assert_eq!(before.steps[2].nll, after.steps[2].nll);
+        if contrast.is_some() {
+            let no_content = prepared.score(&without_content, Some(release)).unwrap();
+            assert_ne!(
+                no_content.steps[0].target_logit,
+                before.steps[0].target_logit
+            );
+            assert_eq!(
+                before.steps[0].target_logit,
+                f64::from(origin.role_logits(&view).unwrap()[7])
+            );
+            assert_eq!(before.steps[2].nll, no_content.steps[2].nll);
+            let payload = candidate.to_json().unwrap();
+            let original: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            let next: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(next["schema"], original["schema"]);
+            assert_eq!(
+                next["observed_content_only"],
+                original["observed_content_only"]
+            );
+            assert_eq!(next["content_contrast"], original["content_contrast"]);
+            let reopened = NativeCausalLmBoundRoleArtifact::from_json(
+                payload.as_bytes(),
+                candidate.artifact_id(),
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.score(&reopened, Some(release)).unwrap().mean_nll,
+                after.mean_nll
+            );
+        }
+        if site == CausalLmRoleSite::Normalized {
+            let guard = (0..model.config.vocabulary)
+                .filter(|&i| i != 7)
+                .map(|i| make(&[i]))
+                .find(|g| {
+                    g.score(&candidate, None).unwrap().mean_nll
+                        > g.score(&origin, None).unwrap().mean_nll
+                })
+                .expect("a moved probability must displace another token");
+            let origin_only = origin.artifact_id().to_owned();
+            plan.cases.push(CausalLmBoundRoleNllCase {
+                role_release: None,
+                guard_only: true,
+                protect_foils: false,
+            });
+            let refused = origin
+                .propose_continuation_nll_step(&[&prepared, &guard], &plan)
+                .unwrap();
+            assert_eq!(
+                refused.report.status,
+                CausalLmPairedRoleCommonStatus::WouldRegress
+            );
+            assert!(refused.artifact.is_none());
+            assert_eq!(refused.report.origin_artifact_id, origin_only);
+            assert_eq!(refused.report.active_training_cases, 1);
+            assert_eq!(refused.report.checks[0].nll_gain, r.nll_gain);
+            assert!(refused.report.checks[1].nll_gain.unwrap() < 0.);
+            assert_eq!(
+                refused.report.checks[1].trial.as_ref().unwrap().artifact_id,
+                candidate.artifact_id()
+            );
+            plan.cases[1].protect_foils = true;
+            assert!(origin
+                .propose_continuation_nll_step(&[&prepared, &guard], &plan)
+                .is_err());
+            plan.cases.pop();
+        }
+        plan.cases[0].role_release = Some(CausalLmBoundRoleRelease {
+            hold_steps: 0,
+            fade_steps: 1,
+            final_scale: 0.,
+        });
+        let muted = origin
+            .propose_continuation_nll_step(&[&prepared], &plan)
+            .unwrap();
+        assert_eq!(
+            muted.report.status,
+            CausalLmPairedRoleCommonStatus::NoActiveGradient
+        );
+        assert!(muted.artifact.is_none());
+        plan.cases[0].role_release = Some(release);
+    }
 }
 
 #[test]
@@ -1870,6 +3202,7 @@ fn f64_bound_artifact_and_cursor_restore_across_an_unused_warmed_pack() {
                 eos_token_ids: vec![],
                 seed: 17,
                 decoding: Default::default(),
+                role_release: None,
             },
         )
         .unwrap();
@@ -2226,6 +3559,128 @@ fn bound_role_prefix_binds_late_queries_without_replaying_shared_content() {
     )
     .unwrap();
     assert_eq!(origin.pair_count(), 1);
+}
+
+#[test]
+fn reversing_bound_role_observations_reuses_the_prepared_readout() {
+    let model =
+        attach(load(), SITE).with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let route = CausalLmTokenCueRoute {
+        position: 5,
+        positive_id: 2,
+        negative_id: 5,
+    };
+    let binding = CausalLmRoleBinding {
+        positions: [2, 3],
+        axes: vec![1, 0, 3],
+    };
+    let reverse_binding = CausalLmRoleBinding {
+        positions: [3, 2],
+        axes: binding.axes.clone(),
+    };
+    let bits = |row: &[f32]| row.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for policy in [
+        CausalLmReadoutAccumulator::F32,
+        CausalLmReadoutAccumulator::F64,
+    ] {
+        let model = model.with_readout_accumulator(policy);
+        for last in [3, 7] {
+            let prefix = [1, 0, 7, last];
+            let suffix = [4, route.positive_id, 9];
+            let prepare = |binding| {
+                model
+                    .prepare_bound_role_prefix(SITE, &prefix, CAP, binding)
+                    .unwrap()
+                    .bind_suffix(&suffix, route)
+                    .unwrap()
+            };
+            let original = prepare(binding.clone());
+            let independent = prepare(reverse_binding.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                decoder::work_counts::take();
+                decoder::work_counts::take_suffixes();
+                decoder::work_counts::take_cache_rows();
+            }
+            let reversed = original.reversed_binding().unwrap();
+            let twice = reversed.reversed_binding().unwrap();
+            assert_eq!(reversed.token_count(), original.token_count());
+            assert_eq!(reversed.role_values(), original.role_values());
+            assert_eq!(reversed.cache_values(), original.cache_values());
+            assert_eq!(bits(reversed.features()), bits(independent.features()));
+            assert_eq!(bits(twice.features()), bits(original.features()));
+            if last == 7 {
+                assert_eq!(bits(reversed.features()), vec![0; binding.axes.len()]);
+            }
+            let artifact = |readout: &NativeCausalLmBoundRoleReadout| {
+                let artifact = NativeCausalLmBoundRoleArtifact::from_readouts(
+                    &[readout],
+                    &[0.25, -0.375, 0.125, 0.5],
+                    &[0.125, -0.125, 0.25, -0.0625].repeat(binding.axes.len()),
+                    1.,
+                    CausalLmRoleSite::Normalized,
+                )
+                .unwrap();
+                if last == 7 {
+                    artifact
+                } else {
+                    artifact
+                        .with_content_contrast(Some(CausalLmBoundRoleContentContrast {
+                            space: CausalLmBoundRoleContentSpace::FullWidth,
+                            radius: 0.5,
+                        }))
+                        .unwrap()
+                }
+            };
+            let fwd = artifact(&original);
+            let rev = artifact(&reversed);
+            assert_eq!(fwd.to_json().unwrap(), artifact(&twice).to_json().unwrap());
+            assert_ne!(fwd.artifact_id(), rev.artifact_id());
+            assert_eq!(
+                rev.to_json().unwrap(),
+                artifact(&independent).to_json().unwrap()
+            );
+            assert!(fwd.role_logits(&reversed).is_err());
+            assert!(rev.role_logits(&original).is_err());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+                assert_eq!(decoder::work_counts::take_suffixes(), (0, 0));
+                assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
+            }
+            let check = |a, b| {
+                assert_eq!(
+                    bits(&rev.role_logits(a).unwrap()),
+                    bits(&rev.role_logits(b).unwrap())
+                );
+            };
+            check(&reversed, &independent);
+            let more = [1];
+            check(
+                &reversed.with_suffix(&more).unwrap(),
+                &independent.with_suffix(&more).unwrap(),
+            );
+            let continuation = CausalLmBoundRoleContinuationPlan {
+                targets: vec![
+                    CausalLmBoundRoleContinuationTarget {
+                        token_id: 7,
+                        foil_id: Some(3),
+                    },
+                    CausalLmBoundRoleContinuationTarget {
+                        token_id: 4,
+                        foil_id: None,
+                    },
+                ],
+            };
+            let a = reversed.prepare_continuation(&continuation).unwrap();
+            let b = independent.prepare_continuation(&continuation).unwrap();
+            assert_eq!(a.preparation_id(), b.preparation_id());
+            assert_eq!(
+                serde_json::to_string(&a.score(&rev, None).unwrap()).unwrap(),
+                serde_json::to_string(&b.score(&rev, None).unwrap()).unwrap()
+            );
+        }
+    }
 }
 
 #[test]
