@@ -94,6 +94,114 @@ declare module "spiraltorch-wasm" {
         readonly id: string;
         free(): void;
     }
+    /** Requires nn. Token and absolute position features use frozen embeddings. */
+    export class MetricEncoder {
+        private constructor();
+        product(right: MetricEncoder): MetricProduct;
+        withProductMetric(metric: 'poincare' | 'fisher_rao' | 'complex_projective'): MetricEncoder;
+        rotatedProjectivePlane(a: number, b: number, angle: number): MetricEncoder;
+        readonly productMetric: 'poincare' | 'fisher_rao' | 'complex_projective';
+        withChartSource(source: 'combined' | 'token' | 'position'): MetricEncoder;
+        withMaskedChartTokens(ids: Uint32Array): MetricEncoder;
+        readonly maskedChartTokens: Uint32Array;
+        readonly chartSource: 'combined' | 'token' | 'position';
+        withQueryPolicy(router: QueryGeometryRouter): MetricEncoder;
+        withoutQueryPolicy(): MetricEncoder;
+        readonly policyParameters: Float32Array | undefined;
+        readonly policyDecay: number | undefined;
+        readonly policyUsesEnergy: boolean | undefined;
+        forward(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
+        readonly parameters: Float32Array;
+        readonly rawGain: Float32Array;
+        readonly curvature: number;
+        readonly radius: number;
+        readonly layer: number;
+        readonly dimension: number;
+        coordinates(ids: Uint32Array, batch: number, steps: number): Float32Array;
+        logits(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): Float32Array;
+        lossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): MetricEncoderLoss;
+        prefill(prompt: Uint32Array, maxCacheValues: number): MetricEncoderContext;
+        free(): void;
+    }
+    /** Two selectable distance channels. The left encoder owns the decoder and policy. */
+    export class MetricProduct {
+        private constructor();
+        forward(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
+        lossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss];
+        probeProjectivePlane(windows: Uint32Array, batch: number, windowLength: number, factor: number, a: number, b: number, radius: number, labels?: Int32Array | null): ProjectivePlaneProbe;
+        adaptiveProjectiveGradients(windows: Uint32Array, batch: number, windowLength: number, factor: number, a: number, b: number, radius: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProjectivePlaneProbe | null];
+        selectProjectiveGradients(windows: Uint32Array, batch: number, windowLength: number, factor: number, radius: number, maxPlanes: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProjectivePlaneChoice];
+        searchProjectiveTangent(windows: Uint32Array, batch: number, windowLength: number, factor: number, radius: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProjectiveTangentStep];
+        prefill(prompt: Uint32Array, maxCacheValues: number): MetricProductContext;
+        free(): void;
+    }
+    export class ProjectiveTangentStep {
+        private constructor();
+        /** Free the returned handle independently. */
+        readonly encoder: MetricEncoder;
+        readonly targetTokens: number;
+        readonly gradientNorm: number;
+        readonly forwardPasses: number;
+        readonly backwardPasses: number;
+        readonly lengths: Float64Array;
+        readonly losses: Float32Array;
+        readonly selected: number;
+        free(): void;
+    }
+    export class ProjectivePlaneChoice {
+        private constructor();
+        readonly axes: Uint32Array;
+        readonly candidates: number;
+        readonly initialGradient: number;
+        /** Free the returned handle independently when present. */
+        readonly probe: ProjectivePlaneProbe | undefined;
+        free(): void;
+    }
+    export class ProjectivePlaneProbe {
+        private constructor();
+        /** Free the returned handle independently. */
+        readonly encoder: MetricEncoder;
+        readonly losses: Float32Array;
+        readonly targetTokens: number;
+        readonly angularCurvature: number;
+        readonly angle: number;
+        free(): void;
+    }
+    export class MetricProductContext {
+        private constructor();
+        readonly lastWeights: Float32Array;
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        nextLogits(): Float32Array;
+        withSuffix(ids: Uint32Array): MetricProductContext;
+        free(): void;
+    }
+    export class MetricEncoderLoss {
+        private constructor();
+        projectivePlaneGradient(a: number, b: number): number;
+        projectiveTangentGradients(): Float32Array;
+        sgdProjectiveTangent(rate: number, maxNorm: number): MetricEncoder;
+        sgdProjectivePlane(a: number, b: number, rate: number): MetricEncoder;
+        readonly policyGradients: Float32Array | undefined;
+        sgdPolicy(interceptRate: number, slopeRate: number): MetricEncoder;
+        sgdJoint(parameterRate: number, gainRate: number, curvatureRate: number, policyRate: number): MetricEncoder;
+        readonly loss: number;
+        readonly targetTokens: number;
+        readonly gradients: Float32Array;
+        readonly rawGainGradients: Float32Array;
+        readonly curvatureGradient: number;
+        sgd(parameterRate: number, gainRate: number, curvatureRate: number): MetricEncoder;
+        free(): void;
+    }
+    export class MetricEncoderContext {
+        private constructor();
+        readonly lastWeights: Float32Array;
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        nextLogits(): Float32Array;
+        withSuffix(ids: Uint32Array): MetricEncoderContext;
+        free(): void;
+    }
     /** Requires nn. Intercept first: [heads,1+headDim] for queryGeometry, [heads,2] for queryEnergy. */
     export class QueryGeometryRouter {
         private constructor();
@@ -191,6 +299,7 @@ declare module "spiraltorch-wasm" {
         restoreQueryAdamW(payload: Uint8Array, expectedId: string): QueryGeometryAdamW;
         queryGeometry(layer: number, parameters: Float32Array, curvature: number, radius: number, rawGain: number, decay: number): QueryGeometryRouter;
         queryEnergy(layer: number, parameters: Float32Array, curvature: number, radius: number, rawGain: number, decay: number): QueryGeometryRouter;
+        metricEncoder(layer: number, dimension: number, parameters: Float32Array, rawGain: Float32Array, curvature: number, radius: number): MetricEncoder;
         routerPrefill(layer: number, router: ProjectedQueryMixture, prompt: Uint32Array, maxCacheValues: number): ProjectedQueryContext;
         routerLogits(layer: number, router: ProjectedQueryMixture, ids: Uint32Array, lastOnly: boolean): Float32Array;
         routerLossGradients(layer: number, router: ProjectedQueryMixture, windows: Uint32Array, labels?: Int32Array | null): CausalLmRouterLoss;
@@ -739,8 +848,24 @@ declare module "spiraltorch-wasm" {
         intoRouter(): ProjectedQueryGradients;
         free(): void;
     }
+    export class MetricPairParameters {
+        private constructor();
+        readonly coordinates: Float32Array;
+        readonly raw_gain: Float32Array;
+        readonly curvature: number;
+        free(): void;
+    }
+    export class MetricPairGradients {
+        private constructor();
+        readonly coordinates: Float32Array;
+        readonly raw_gain: Float32Array;
+        readonly curvature: number;
+        sgd(coordinate_rate: number, gain_rate: number, curvature_rate: number): MetricPairParameters;
+        free(): void;
+    }
     export class ProjectedQueryGradients {
         private constructor();
+        metric_gradients(): MetricPairGradients;
         readonly components: Float32Array;
         readonly projection: Float32Array;
         sum_for_shared_logits(): Float32Array;

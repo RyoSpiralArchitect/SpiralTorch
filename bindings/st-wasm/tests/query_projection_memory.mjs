@@ -42,3 +42,43 @@ try {
     mix?.free();
     wasm.__wbindgen_free(ptr, 16, 4);
 }
+
+// Use nonzero offsets in the module's own buffer for both simultaneous
+// views. Neither the bound map nor its loss may retain caller storage.
+const fixture = name => JSON.parse(readFileSync(new URL(name, import.meta.url), 'utf8'));
+const c = fixture('../../fixtures/lm_metric_encoder.json');
+const f = fixture('./native_causal_lm_cache_fixture.json');
+const model = M.NativeCausalLm.fromGpt2(f.cases[0].config, Buffer.from(f.weights, 'base64'));
+const offset = wasm.__wbindgen_malloc(48, 4);
+let encoder, loss;
+try {
+    const inputs = new Float32Array(wasm.memory.buffer, offset + 4, 11);
+    inputs.set([...c.parameters, ...c.raw_gain]);
+    encoder = model.metricEncoder(c.layer, c.dimension, inputs.subarray(0,8), inputs.subarray(8), c.curvature, c.radius);
+    const mask = new Uint32Array(wasm.memory.buffer, offset + 8, 2);
+    mask.set([3, 0]);
+    const masked = encoder.withMaskedChartTokens(mask);
+    try {
+        new Uint32Array(wasm.memory.buffer, offset + 8, 2).fill(9);
+        assert.deepEqual([...masked.maskedChartTokens], [0, 3]);
+    } finally {
+        masked.free();
+    }
+    const windows = new Uint32Array(wasm.memory.buffer, offset + 4, 5);
+    const labels = new Int32Array(wasm.memory.buffer, offset + 24, 5);
+    windows.set(c.windows);
+    labels.set(c.labels);
+    loss = encoder.lossGradients(windows, 1, 5, labels);
+    const before = loss.gradients;
+    new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+    assert.deepEqual([...encoder.parameters], c.parameters);
+    assert.deepEqual([...encoder.rawGain], c.raw_gain);
+    assert.equal(loss.targetTokens, 2);
+    assert(before.some(x => x !== 0));
+    assert.deepEqual(loss.gradients, before);
+} finally {
+    loss?.free();
+    encoder?.free();
+    model.free();
+    wasm.__wbindgen_free(offset, 48, 4);
+}

@@ -2,7 +2,8 @@
 use crate::channel_affine::{dimension, reject_bool, sequence, sequence_len};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use st_nn::query_mixture::{
-    bounded_spec, CausalRead, MetricPairPlan, ProjectedRouter, RouterGradients, MAX_VALUES,
+    bounded_spec, CausalRead, MetricPairGradients, MetricPairPlan, ProjectedRouter,
+    RouterGradients, MAX_VALUES,
 };
 
 /// Mix flat [B,H,Q,S,K] scores with [B,Q,H*K] logits plus an optional [H,K] table.
@@ -15,6 +16,66 @@ pub(crate) struct PyMixture {
 #[pyclass(name = "ProjectedQueryGradients", module = "spiraltorch.nn", frozen)]
 pub(crate) struct PyGradients {
     pub(crate) inner: RouterGradients,
+}
+
+#[pyclass(name = "MetricPairParameters", module = "spiraltorch.nn", frozen)]
+struct PyMetricParameters {
+    #[pyo3(get)]
+    coordinates: Vec<f32>,
+    #[pyo3(get)]
+    raw_gain: Vec<f32>,
+    #[pyo3(get)]
+    curvature: f32,
+}
+
+#[pyclass(name = "MetricPairGradients", module = "spiraltorch.nn", frozen)]
+struct PyMetricGradients {
+    inner: MetricPairGradients,
+}
+
+#[pymethods]
+impl PyMetricGradients {
+    #[getter]
+    fn coordinates(&self) -> Vec<f32> {
+        self.inner.coordinates().to_vec()
+    }
+
+    #[getter]
+    fn raw_gain(&self) -> Vec<f32> {
+        self.inner.raw_gain().to_vec()
+    }
+
+    #[getter]
+    fn curvature(&self) -> f32 {
+        self.inner.curvature()
+    }
+
+    /// Validate a new metric without modifying the saved inputs or KV history.
+    fn sgd(
+        &self,
+        py: Python<'_>,
+        coordinate_rate: &Bound<'_, PyAny>,
+        gain_rate: &Bound<'_, PyAny>,
+        curvature_rate: &Bound<'_, PyAny>,
+    ) -> PyResult<PyMetricParameters> {
+        let rate = |value: &Bound<'_, PyAny>| {
+            reject_bool(value)?;
+            value.extract::<f64>()
+        };
+        let (x, g, k) = (
+            rate(coordinate_rate)?,
+            rate(gain_rate)?,
+            rate(curvature_rate)?,
+        );
+        let next = py
+            .detach(|| self.inner.sgd(x, g, k))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyMetricParameters {
+            coordinates: next.coordinates,
+            raw_gain: next.raw_gain,
+            curvature: next.curvature,
+        })
+    }
 }
 
 #[pyclass(name = "ProjectedQueryAttention", module = "spiraltorch.nn", frozen)]
@@ -196,6 +257,13 @@ impl PyRead {
 
 #[pymethods]
 impl PyGradients {
+    /// Differentiate the inputs of from_metric_pair; reject raw score tapes.
+    fn metric_gradients(&self, py: Python<'_>) -> PyResult<PyMetricGradients> {
+        py.detach(|| self.inner.metric_gradients())
+            .map(|inner| PyMetricGradients { inner })
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     #[getter]
     fn components(&self) -> Vec<f32> {
         self.inner.components().to_vec()
@@ -229,7 +297,10 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyMixture>()?;
     module.add_class::<PyRead>()?;
     module.add_class::<PyReadGradients>()?;
+    module.add_class::<PyMetricParameters>()?;
+    module.add_class::<PyMetricGradients>()?;
     module.add_class::<crate::causal_lm::PyRouterContext>()?;
+    crate::causal_lm::metric_encoder::register(module)?;
     crate::causal_lm::query_geometry::register(module)?;
     module.add_class::<PyGradients>()
 }

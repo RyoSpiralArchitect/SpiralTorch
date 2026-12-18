@@ -413,6 +413,70 @@ function cacheCheck(model, layer, context, args, table, next, baseline) {
     }
 }
 
+// The Python contract independently recomputes these 1-D derivatives
+// with a high-precision central difference of endpoint primitives.
+function checkMetricDerivatives() {
+    const bits = n => new Uint32Array(Float32Array.of(n).buffer)[0];
+    for (const {args: [x,y,g,k], expected} of require('../../fixtures/metric_pair_vjp.json')) {
+        let mix, local, metric;
+        try {
+            mix = Tape.from_metric_pair([1,1,2,1], floats([x,y]), floats([g]), k, floats([100,-100,100,-100]));
+            equal(mix.weights, [1,0,1,0]);
+            local = mix.backward(floats([0,0,1,0]));
+            metric = local.metric_gradients();
+            local.free();
+            local = undefined;
+            const got = [...metric.coordinates, ...metric.raw_gain, metric.curvature];
+            assert.equal(got.length, 4);
+            got.forEach((v, i) => assert(v === expected[i] || Math.abs(bits(v) - bits(expected[i])) <= 2));
+        } finally {
+            for (const h of [metric, local, mix]) h?.free();
+        }
+    }
+}
+
+checkMetricDerivatives();
+
+function learnMetric(model, c, windows, labels, grad, before) {
+    const metric = grad.metric_gradients();
+    try {
+        assert.equal(metric.coordinates.length, 4);
+        assert.equal(metric.raw_gain.length, 3);
+        assert(metric.curvature > 0);
+        metric.coordinates[0] = metric.raw_gain[0] = 999;
+        for (const bad of [true, '0', NaN, -1, 1e-100, 100]) {
+            assert.throws(() => metric.sgd(bad, 0, 0));
+        }
+        for (const rates of [[0,0,0], [1,0,0], [0,1,0], [0,0,1], [1,1,1]]) {
+            let p, route, next, prefix, root, tail;
+            try {
+                p = metric.sgd(...rates);
+                p.coordinates[0] = p.raw_gain[0] = 999;
+                const x = p.coordinates, gain = p.raw_gain, k = p.curvature;
+                assert.equal(x.some((v, i) => v !== c.coordinates[i]), !!rates[0]);
+                assert.equal(gain.some((v, i) => v !== c.raw_gain[i]), !!rates[1]);
+                assert.equal(k !== c.curvature, !!rates[2]);
+                p.free();
+                p = undefined;
+                const projection = floats(c.projection);
+                route = Tape.from_metric_pair(c.shape, x, gain, k, projection);
+                next = model.routerLossGradients(c.layer, route, windows, labels);
+                if (rates.some(Boolean)) assert(next.loss < before);
+                else assert.equal(next.loss, before);
+                const logits = model.routerLogits(c.layer, route, windows.slice(0, -1), true);
+                prefix = Tape.from_metric_pair([1,3,2,1], x.slice(0,2), gain, k, projection.slice(0,12));
+                root = model.routerPrefill(c.layer, prefix, windows.slice(0,2), 68);
+                tail = root.withMetricSuffix(windows.slice(2,-1), x.slice(2), projection.slice(12));
+                equal(tail.nextLogits(), logits);
+            } finally {
+                for (const h of [tail, root, prefix, next, route, p]) h?.free();
+            }
+        }
+    } finally {
+        metric.free();
+    }
+}
+
 function decoderMetricPair() {
     const c = require('../../fixtures/lm_metric_pair.json');
     const f = require('./native_causal_lm_cache_fixture.json');
@@ -443,6 +507,7 @@ function decoderMetricPair() {
         const before = loss.loss;
         grad = loss.intoGradients();
         loss = undefined;
+        learnMetric(model, c, windows, labels, grad, before);
         const table = grad.sgd_shared_logits(c.rate);
         assert(table.some(x => x !== 0));
         next = Tape.from_metric_pair(...args, table);
@@ -465,6 +530,370 @@ function decoderMetricPair() {
     }
 }
 
+function decoderMetricEncoder() {
+    const c = require('../../fixtures/lm_metric_encoder.json');
+    const f = require('./native_causal_lm_cache_fixture.json');
+    const ids = Uint32Array.from(c.transfer);
+    const windows = Uint32Array.from(c.windows), labels = Int32Array.from(c.labels);
+    const owned = [];
+    const keep = h => { owned.push(h); return h; };
+    try {
+        const model = keep(NativeCausalLm.fromGpt2(f.cases[0].config, Buffer.from(f.weights, 'base64')));
+        const make = (p, g, radius) => keep(model.metricEncoder(c.layer, c.dimension, p, g, c.curvature, radius));
+        const enc = make(foreignView(c.parameters), floats(c.raw_gain), c.radius);
+        enc.parameters.fill(99);
+        enc.rawGain.fill(99);
+        equal(enc.parameters, c.parameters);
+        equal(enc.rawGain, c.raw_gain);
+        const coords = enc.coordinates(ids, 1, 4);
+        equal(enc.coordinates(ids.slice(0,2), 1, 2), coords.slice(0,4));
+        const route = keep(Tape.from_metric_pair([1,3,4,2], coords, enc.rawGain, enc.curvature, new Float32Array(24)));
+        const original = model.routerLogits(enc.layer, route, ids, true);
+        equal(enc.logits(ids, 1, 4, true), original);
+        assert.equal(enc.logits(ids, 1, 4, false).length, 44);
+        const prefix = keep(enc.prefill(ids.slice(0,2), 100));
+        const loss = e => keep(e.lossGradients(windows, 1, 5, labels));
+        const start = loss(enc);
+        assert.equal(start.targetTokens, 2);
+        assert.equal(start.gradients.length, 8);
+        assert.equal(start.rawGainGradients.length, 3);
+        assert.notEqual(start.curvatureGradient, 0);
+        const updated = keep(start.sgd(c.rate, 0, 0));
+        assert(loss(updated).loss < start.loss);
+        equal(updated.rawGain, enc.rawGain);
+        assert.equal(updated.curvature, enc.curvature);
+        assert.notDeepEqual(updated.coordinates(ids, 1, 4), coords);
+        const logits = updated.logits(ids, 1, 4, true);
+        assert.notDeepEqual(logits, original);
+        const controls = keep(start.sgd(0, c.rate, c.rate));
+        equal(controls.parameters, enc.parameters);
+        assert.notDeepEqual(controls.rawGain, enc.rawGain);
+        assert.notEqual(controls.curvature, enc.curvature);
+        for (const [root, expected] of [[prefix, original], [keep(updated.prefill(ids.slice(0,2),100)), logits]]) {
+            const branch = keep(root.withSuffix(ids.slice(2)));
+            assert.equal(root.tokenCount, 2);
+            assert.equal(branch.tokenCount, 4);
+            const cached = branch.nextLogits();
+            assert.equal(cached.length, expected.length);
+            expected.forEach((v, i) => assert(Math.abs(cached[i] - v) < 2e-6));
+            assert.throws(() => keep(enc.prefill(ids, branch.cacheValues - 1)));
+        }
+        assert.throws(() => make(c.parameters, floats(c.raw_gain), c.radius));
+        assert.throws(() => make(floats(c.parameters), floats(c.raw_gain), 0.990000001));
+        assert.throws(() => keep(enc.lossGradients(windows,1,5,windows)));
+        assert.throws(() => keep(start.sgd(1,true,1)));
+        assert.throws(() => keep(prefix.withSuffix(Uint32Array.of(11))));
+    } finally {
+        for (const h of owned.reverse()) h.free();
+    }
+}
+
+function decoderMetricPolicy() {
+    const c = require('../../fixtures/lm_metric_encoder.json');
+    const q = require('../../fixtures/query_geometry.json');
+    const f = require('./native_causal_lm_cache_fixture.json');
+    const ids = Uint32Array.from(c.transfer);
+    const windows = Uint32Array.from(q.windows), labels = Int32Array.from(q.labels);
+    const owned = [];
+    const keep = h => { owned.push(h); return h; };
+    try {
+        const model = keep(NativeCausalLm.fromGpt2(f.cases[0].config, Buffer.from(f.weights, 'base64')));
+        const enc = keep(model.metricEncoder(c.layer, c.dimension, floats(c.parameters), floats(c.raw_gain), c.curvature, c.radius));
+        const loss = e => keep(e.lossGradients(windows, 2, 5, labels));
+        const read = e => keep(e.forward(ids, 1, 4, true));
+        assert.equal(enc.chartSource, 'combined');
+        {
+            const hide = Uint32Array.of(10, 9);
+            const masked = keep(enc.withMaskedChartTokens(hide));
+            hide.fill(0);
+            masked.maskedChartTokens.fill(0);
+            assert.deepEqual([...masked.maskedChartTokens], [9, 10]);
+            assert.deepEqual([...enc.maskedChartTokens], []);
+            const direct = enc.coordinates(ids, 1, 4);
+            const pos = keep(enc.withChartSource('position')).coordinates(ids, 1, 4);
+            equal(masked.coordinates(ids, 1, 4), [...pos.slice(0, 2), ...direct.slice(2, 4),
+                ...pos.slice(4, 6), ...direct.slice(6)]);
+            equal(keep(masked.withMaskedChartTokens(new Uint32Array())).coordinates(ids, 1, 4), direct);
+            const token = keep(masked.withChartSource('token'));
+            const x = token.coordinates(ids, 1, 4);
+            equal(x.slice(0, 2), x.slice(4, 6));
+            const updated = keep(loss(token).sgd(1, 0, 0));
+            assert.deepEqual([...updated.maskedChartTokens], [9, 10]);
+            const root = keep(updated.prefill(ids.slice(0, 2), 256));
+            const child = keep(root.withSuffix(ids.slice(2)));
+            const logits = read(updated).logits;
+            child.nextLogits().forEach((v, i) => assert(Math.abs(v - logits[i]) < 2e-6));
+            assert.throws(() => keep(updated.prefill(ids, child.cacheValues - 1)));
+            const foreign = vm.runInNewContext('Uint32Array.of(0)');
+            assert.deepEqual([...keep(masked.withMaskedChartTokens(foreign)).maskedChartTokens], [0]);
+            for (const bad of [Uint32Array.of(1, 1), Uint32Array.of(11), new Uint32Array(12),
+                [1], null, Int32Array.of(1), new Uint32Array(new SharedArrayBuffer(4))]) {
+                assert.throws(() => keep(enc.withMaskedChartTokens(bad)));
+            }
+        }
+        for (const key of ['Combined', 'positions', '', 'token\0', null, 0]) {
+            assert.throws(() => keep(enc.withChartSource(key)));
+        }
+        for (const key of ['position', 'token']) {
+            const branch = keep(enc.withChartSource(key));
+            assert.equal(branch.chartSource, key);
+            assert.notDeepEqual(branch.coordinates(ids, 1, 4), enc.coordinates(ids, 1, 4));
+            assert.equal(keep(loss(branch).sgd(1,0,0)).chartSource, key);
+            const restored = keep(branch.withChartSource('combined'));
+            equal(read(restored).logits, read(enc).logits);
+            assert.throws(() => branch.coordinates(Uint32Array.of(11), 1, 1));
+        }
+        assert.equal(enc.chartSource, 'combined');
+        assert.equal(enc.policyParameters, undefined);
+        assert.equal(loss(enc).policyGradients, undefined);
+        assert.throws(() => keep(loss(enc).sgdJoint(0, 0, 0, 1)));
+        assert.throws(() => keep(loss(enc).sgdPolicy(0, 0)));
+        assert.throws(() => keep(enc.forward(ids, 1, 4, 1)));
+        equal(read(enc).weights, new Float32Array(24).fill(0.5));
+        for (const energy of [false, true]) {
+            const method = energy ? 'queryEnergy' : 'queryGeometry';
+            const gate = model[method](q.layer, floats(q.parameters), q.curvature, q.radius, q.raw_gain, q.decay);
+            let e, expected;
+            try {
+                expected = read(gate).weights;
+                e = keep(enc.withQueryPolicy(gate));
+            } finally {
+                gate.free();
+            }
+            assert.equal(e.policyUsesEnergy, energy);
+            assert.equal(e.policyDecay, q.decay);
+            e.policyParameters.fill(0);
+            equal(e.policyParameters, q.parameters);
+            equal(read(e).weights, expected);
+            const position = keep(e.withChartSource('position'));
+            const token = keep(keep(model.metricEncoder(0, 1, floats([0.125, -2, 3, 1]),
+                floats(c.raw_gain), -0.625, 0.9375)).withChartSource('token'));
+            assert.throws(() => keep(enc.product(token)));
+            assert.throws(() => keep(position.product(e)));
+            const pair = keep(position.product(token));
+            const original = read(pair);
+            equal(original.weights, expected);
+            assert.notDeepEqual(original.logits, read(position).logits);
+            assert.equal(position.productMetric, 'poincare');
+            for (const bad of ['', 'fisher', 'Fisher_Rao', 'fisher_rao ', 'poincare\0', 0, null]) {
+                assert.throws(() => keep(position.withProductMetric(bad)));
+            }
+            assert.throws(() => keep(token.withProductMetric('fisher_rao')));
+            assert.throws(() => keep(token.withProductMetric('complex_projective')));
+            const rays = keep(position.withProductMetric('complex_projective'));
+            equal(read(rays).logits, read(position).logits);
+            const projected = keep(rays.product(token));
+            equal(read(projected).weights, expected);
+            assert.notDeepEqual(read(projected).logits, original.logits);
+            const [pa, pb] = projected.lossGradients(windows, 2, 5, labels).map(keep);
+            assert.equal(pa.loss, pb.loss);
+            assert(pa.gradients.some(x => x !== 0));
+            const nextRays = keep(pa.sgdJoint(8, 1, 1, 16));
+            assert.equal(nextRays.productMetric, 'complex_projective');
+            const nextProjected = keep(nextRays.product(keep(pb.sgd(8, 1, 1))));
+            const affine = [...c.parameters, 1, -2, 0, 3, 0.25, 2, 1, -4];
+            const four = keep(model.metricEncoder(0, 4, floats(affine), floats(c.raw_gain),
+                c.curvature, c.radius));
+            const source = keep(four.withProductMetric('complex_projective'));
+            const tilted = keep(source.rotatedProjectivePlane(1, 3, 0.5));
+            equal(source.parameters, affine);
+            assert.notDeepEqual(tilted.parameters, source.parameters);
+            const planes = keep(position.product(tilted));
+            const [other, plane] = planes.lossGradients(windows, 2, 5, labels).map(keep);
+            const probe = planes.probeProjectivePlane(windows, 2, 5, 1, 1, 3, 0.25, labels);
+            let selected, angle;
+            try {
+                selected = keep(probe.encoder);
+                angle = probe.angle;
+                probe.losses.fill(0);
+                const [minus, center, plus] = probe.losses;
+                assert.equal(center, plane.loss);
+                assert.equal(probe.targetTokens, plane.targetTokens);
+                assert.equal(probe.angularCurvature, (minus + plus - 2 * center) / 0.25**2);
+            } finally {
+                probe.free();
+            }
+            equal(selected.parameters, keep(tilted.rotatedProjectivePlane(1, 3, angle)).parameters);
+            for (const bad of [true, NaN, 0, '0.25', Infinity, 0.8]) {
+                assert.throws(() => keep(planes.probeProjectivePlane(windows, 2, 5, 1, 1, 3, bad)));
+            }
+            assert.throws(() => keep(planes.probeProjectivePlane(windows, 2, 5, 1.5, 1, 3, 0.25)));
+            assert.throws(() => keep(planes.probeProjectivePlane(windows, 2, 5, 1, 1, 3, 0.25, windows)));
+            const angular = plane.projectivePlaneGradient(1, 3);
+            const [rayLeft, rayRight, ray] = planes.searchProjectiveTangent(windows, 2, 5, 1, 0.25, labels);
+            keep(rayLeft);
+            keep(rayRight);
+            let rayChart;
+            try {
+                rayChart = keep(ray.encoder);
+                ray.lengths.fill(NaN);
+                ray.losses.fill(NaN);
+                assert.equal(ray.lengths[0], 0);
+                assert.equal(ray.losses[0], plane.loss);
+                assert.equal(ray.losses[ray.selected], rayRight.loss);
+                assert.equal(ray.targetTokens, plane.targetTokens);
+                const replay = ray.selected > 0 && ray.selected < ray.lengths.length - 1;
+                assert.equal(ray.forwardPasses, ray.lengths.length + Number(replay));
+                assert.equal(ray.backwardPasses, 1 + Number(ray.selected !== 0));
+                assert(Math.abs(ray.gradientNorm - Math.hypot(...plane.projectiveTangentGradients())) < 1e-10);
+            } finally {
+                ray.free();
+            }
+            const freshRay = keep(position.product(rayChart)).lossGradients(windows, 2, 5, labels).map(keep);
+            equal(freshRay[0].policyGradients, rayLeft.policyGradients);
+            equal(freshRay[1].gradients, rayRight.gradients);
+            for (const [factor, radius] of [[0, 0.25], [1.5, 0.25], [1, true], [1, 0], [1, 1.1]]) {
+                assert.throws(() => planes.searchProjectiveTangent(windows, 2, 5, factor, radius));
+            }
+            assert.throws(() => planes.searchProjectiveTangent(windows, 2, 5, 1, 0.25, windows));
+            const [sa, sb, selectedPlane] = planes.selectProjectiveGradients(
+                windows, 2, 5, 1, 0.25, 2, labels
+            );
+            keep(sa);
+            keep(sb);
+            let chosenAxes, chosenProbe;
+            try {
+                selectedPlane.axes.fill(0);
+                chosenAxes = [...selectedPlane.axes];
+                assert.equal(selectedPlane.candidates, 2);
+                assert.equal(selectedPlane.initialGradient, plane.projectivePlaneGradient(...chosenAxes));
+                chosenProbe = selectedPlane.probe;
+                if (chosenProbe) keep(chosenProbe);
+            } finally {
+                selectedPlane.free();
+            }
+            const [ma, mb, manual] = planes.adaptiveProjectiveGradients(
+                windows, 2, 5, 1, ...chosenAxes, 0.25, labels
+            ).map(x => x === null ? null : keep(x));
+            assert.equal(chosenProbe === undefined, manual === null);
+            if (chosenProbe) equal(chosenProbe.losses, manual.losses);
+            equal(sa.policyGradients, ma.policyGradients);
+            equal(sb.gradients, mb.gradients);
+            for (const limit of [true, 1, 1.5, 33]) {
+                assert.throws(() => planes.selectProjectiveGradients(windows, 2, 5, 1, 0.25, limit, labels));
+            }
+            assert.throws(() => planes.selectProjectiveGradients(windows, 2, 5, 1, 0.25, 2, windows));
+            const [da, db, trial] = planes.adaptiveProjectiveGradients(
+                windows, 2, 5, 1, 1, 3, 0.25, labels
+            ).map(x => x === null ? null : keep(x));
+            assert.equal(trial === null, Math.abs(angular) * 0.25 > 8 * 2**-23 * Math.max(1, Math.abs(plane.loss)));
+            if (trial !== null) {
+                assert.equal(trial.angle, angle);
+                assert.equal(trial.losses[1], plane.loss);
+            }
+            const [ea, eb] = trial === null ? [other, plane]
+                : keep(position.product(selected)).lossGradients(windows, 2, 5, labels).map(keep);
+            equal(da.policyGradients, ea.policyGradients);
+            equal(db.gradients, eb.gradients);
+            assert.equal(da.loss, db.loss);
+            assert.throws(() => planes.adaptiveProjectiveGradients(windows, 2, 5, true, 1, 3, 0.25));
+            assert.throws(() => planes.adaptiveProjectiveGradients(windows, 2, 5, 1, 1, 3, 0.25, windows));
+            assert(Number.isFinite(angular));
+            assert(angular === -plane.projectivePlaneGradient(3, 1));
+            const tangent = plane.projectiveTangentGradients();
+            assert.equal(tangent.length, 2);
+            assert(Math.abs(tangent[1] - (angular - plane.projectivePlaneGradient(0, 2))/2) < 1e-6);
+            tangent.fill(NaN);
+            assert(plane.projectiveTangentGradients().every(Number.isFinite));
+            equal(keep(plane.sgdProjectiveTangent(0, 0.25)).parameters, tilted.parameters);
+            const jointRotation = keep(plane.sgdProjectiveTangent(16, 0.25));
+            assert.equal(jointRotation.productMetric, 'complex_projective');
+            equal(jointRotation.rawGain, tilted.rawGain);
+            for (const bad of [true, '0.25', 0, -1, Infinity, NaN, 1.01]) {
+                assert.throws(() => keep(plane.sgdProjectiveTangent(16, bad)));
+            }
+            equal(keep(plane.sgdProjectivePlane(1, 3, 0)).parameters, tilted.parameters);
+            equal(keep(plane.sgdProjectivePlane(1, 3, 16)).parameters,
+                keep(tilted.rotatedProjectivePlane(1, 3, -16 * angular)).parameters);
+            const alone = keep(tilted.lossGradients(windows, 2, 5, labels));
+            for (const invalid of [other, alone]) {
+                assert.throws(() => invalid.projectiveTangentGradients());
+                assert.throws(() => keep(invalid.sgdProjectiveTangent(0, 0.25)));
+                assert.throws(() => invalid.projectivePlaneGradient(1, 3));
+            }
+            for (const bad of [true, -1, 1.5, 2, 3, 4, 2**32, '1']) {
+                assert.throws(() => plane.projectivePlaneGradient(bad, 3));
+            }
+            for (const bad of [true, -1, Infinity, NaN, 1e-100]) {
+                assert.throws(() => keep(plane.sgdProjectivePlane(1, 3, bad)));
+            }
+            const fisher = keep(position.withProductMetric('fisher_rao'));
+            equal(fisher.coordinates(ids, 1, 4), position.coordinates(ids, 1, 4));
+            equal(read(fisher).logits, read(position).logits);
+            const mixed = keep(fisher.product(token));
+            equal(read(mixed).weights, expected);
+            assert.notDeepEqual(read(mixed).logits, original.logits);
+            const [fa, fb] = mixed.lossGradients(windows, 2, 5, labels).map(keep);
+            const nextLeft = keep(fa.sgdJoint(8, 1, 1, 16));
+            const nextRight = keep(fb.sgd(8, 1, 1));
+            assert.equal(nextLeft.productMetric, 'fisher_rao');
+            assert.equal(nextRight.productMetric, 'poincare');
+            const reverted = keep(keep(fisher.withProductMetric('poincare')).product(token));
+            equal(read(reverted).logits, original.logits);
+            const [a, b] = pair.lossGradients(windows, 2, 5, labels).map(keep);
+            assert.equal(a.loss, b.loss);
+            assert.equal(a.targetTokens, 5);
+            assert.equal(b.targetTokens, 5);
+            assert(a.policyGradients.some(x => x !== 0));
+            assert.equal(b.policyGradients, undefined);
+            assert.equal(a.gradients.length, 8);
+            assert.equal(b.gradients.length, 4);
+            const updatedPair = keep(keep(a.sgdJoint(8, 1, 1, 16)).product(keep(b.sgd(8, 1, 1))));
+            equal(read(pair).logits, original.logits);
+            for (const current of [pair, updatedPair, mixed, keep(nextLeft.product(nextRight)),
+                projected, nextProjected]) {
+                const {logits, weights} = read(current);
+                const prefix = keep(current.prefill(ids.slice(0,2), 256));
+                const tail = keep(prefix.withSuffix(ids.slice(2)));
+                equal(tail.lastWeights, [...weights.slice(6,8), ...weights.slice(14,16), ...weights.slice(22)]);
+                assert.equal(prefix.tokenCount, 2);
+                const cached = tail.nextLogits();
+                assert.equal(cached.length, logits.length);
+                logits.forEach((v, i) => assert(Math.abs(cached[i] - v) < 2e-6));
+                assert.throws(() => keep(current.prefill(ids, tail.cacheValues - 1)));
+            }
+            equal(read(keep(e.withoutQueryPolicy())).logits, read(enc).logits);
+            equal(e.coordinates(ids, 1, 4), enc.coordinates(ids, 1, 4));
+            assert.notDeepEqual(read(e).logits, read(enc).logits);
+            const root = keep(e.prefill(ids.slice(0, 2), 128));
+            const g = loss(e);
+            assert.equal(g.targetTokens, 5);
+            assert(g.policyGradients.some((x, i) => i % 2 && x !== 0));
+            assert.throws(() => keep(g.sgdJoint(0, 0, 0, true)));
+            equal(keep(g.sgd(1, 1, 1)).policyParameters, q.parameters);
+            const gateOnly = keep(g.sgdJoint(0, 0, 0, q.rate));
+            for (const rates of [[true, 1], [1, false], [1, 1e-100], [NaN, 1]]) {
+                assert.throws(() => keep(g.sgdPolicy(...rates)));
+            }
+            const bias = keep(g.sgdPolicy(q.rate, 0));
+            const slopes = keep(g.sgdPolicy(0, q.rate));
+            const learned = gateOnly.policyParameters;
+            equal(bias.policyParameters, q.parameters.map((v, i) => i % 2 ? v : learned[i]));
+            equal(slopes.policyParameters, q.parameters.map((v, i) => i % 2 ? learned[i] : v));
+            equal(slopes.parameters, e.parameters);
+            assert.notDeepEqual(gateOnly.policyParameters, e.policyParameters);
+            equal(gateOnly.coordinates(ids, 1, 4), enc.coordinates(ids, 1, 4));
+            const joint = keep(g.sgdJoint(1, 1, 1, q.rate));
+            equal(joint.policyParameters, gateOnly.policyParameters);
+            assert.notDeepEqual(joint.parameters, e.parameters);
+            assert(loss(joint).loss < g.loss);
+            for (const [snapshot, prefix] of [[e, root], [joint, keep(joint.prefill(ids.slice(0, 2), 128))]]) {
+                const {logits, weights} = read(snapshot);
+                const tail = keep(prefix.withSuffix(ids.slice(2)));
+                equal(tail.lastWeights, [...weights.slice(6,8), ...weights.slice(14,16), ...weights.slice(22)]);
+                const cached = tail.nextLogits();
+                assert.equal(cached.length, logits.length);
+                logits.forEach((v, i) => assert(Math.abs(cached[i] - v) < 2e-6));
+                assert.throws(() => keep(snapshot.prefill(ids, tail.cacheValues - 1)));
+            }
+        }
+    } finally {
+        for (const handle of owned.reverse()) handle.free();
+    }
+}
+
+decoderMetricPolicy();
+decoderMetricEncoder();
 decoderMetricPair();
 
 function equal(array, expected) {
@@ -718,6 +1147,7 @@ function checkCausal(sample) {
     let table;
     try {
         equal(grad.components, sample.grad_components);
+        assert.throws(() => grad.metric_gradients(), /metric pair/);
         equal(grad.projection, sample.grad_projection);
         equal(grad.sum_for_shared_logits(), [-2, 2]);
         for (const rate of [true, '1', -1, NaN, 1e-70, 3e38]) {

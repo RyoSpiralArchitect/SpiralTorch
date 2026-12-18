@@ -24,6 +24,7 @@ mod gpt2_import;
 mod groups;
 mod line_menu;
 mod line_session;
+pub(crate) mod metric_encoder;
 mod mixture_probe;
 mod output_margin;
 mod paired_gap;
@@ -2486,6 +2487,28 @@ impl PyNativeCausalLm {
         py.detach(|| self.inner.restore_query_geometry(bytes, &pin))
             .map(query_geometry::PyGate)
             .map_err(error)
+    }
+
+    /// Trainable shared coordinates from token and position embeddings.
+    #[pyo3(signature=(layer, dimension, parameters, raw_gain, *, curvature, radius))]
+    fn metric_encoder(
+        &self,
+        layer: &Bound<'_, PyAny>,
+        dimension: &Bound<'_, PyAny>,
+        parameters: &Bound<'_, PyAny>,
+        raw_gain: &Bound<'_, PyAny>,
+        curvature: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+    ) -> PyResult<metric_encoder::PyEncoder> {
+        metric_encoder::bind(
+            &self.inner,
+            layer,
+            dimension,
+            parameters,
+            raw_gain,
+            curvature,
+            radius,
+        )
     }
 
     /// Bind [heads,1+head_dim] innovation parameters to this model snapshot.

@@ -29,19 +29,20 @@ pub struct FisherRaoBiasSpec {
     scores: usize,
 }
 
+fn count(dims: &[usize]) -> Result<usize, FisherRaoError> {
+    let n = dims
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or(FisherRaoError::Overflow)?;
+    u32::try_from(n).map_err(|_| FisherRaoError::Overflow)?;
+    Ok(n)
+}
+
 impl FisherRaoBiasSpec {
     pub fn new(shape: [usize; 3], heads: usize) -> Result<Self, FisherRaoError> {
         if shape.contains(&0) || heads == 0 {
             return Err(FisherRaoError::Shape);
         }
-        let count = |dims: &[usize]| {
-            let n = dims
-                .iter()
-                .try_fold(1usize, |n, &d| n.checked_mul(d))
-                .ok_or(FisherRaoError::Overflow)?;
-            u32::try_from(n).map_err(|_| FisherRaoError::Overflow)?;
-            Ok(n)
-        };
         Ok(Self {
             shape,
             heads,
@@ -113,6 +114,91 @@ pub struct FisherRaoBiasVjp {
     pub raw_gain: Vec<f32>,
 }
 
+fn normalized_roots(logits: &[f32], cols: usize) -> Vec<f64> {
+    let mut roots = Vec::with_capacity(logits.len());
+    for row in logits.chunks_exact(cols) {
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let start = roots.len();
+        roots.extend(
+            row.iter()
+                .map(|&x| ((f64::from(x) - f64::from(max)) * 0.5).exp()),
+        );
+        let norm = roots[start..].iter().map(|x| x * x).sum::<f64>().sqrt();
+        for x in &mut roots[start..] {
+            *x /= norm;
+        }
+    }
+    roots
+}
+
+fn measure(
+    logits: &[f32],
+    roots: &[f64],
+    cols: usize,
+    qi: usize,
+    ki: usize,
+) -> Result<((f64, f64), bool), FisherRaoError> {
+    let x = &logits[qi..qi + cols];
+    let y = &logits[ki..ki + cols];
+    let chart = CloseChart::new(x, y, &roots[ki..ki + cols]);
+    let chord = (0..cols)
+        .map(|i| {
+            chart
+                .map_or_else(
+                    || roots[qi + i] - roots[ki + i],
+                    |chart| chart.delta(x, y, roots[ki + i], i),
+                )
+                .powi(2)
+        })
+        .sum::<f64>();
+    Ok((
+        squared_distance_from_root_chord(chord.min(2.))?,
+        chart.is_some(),
+    ))
+}
+
+/// Causal scores for just the last `queries` rows, laid out [B,H,Q,T].
+/// Normalize all keys but do not allocate a training tape or visit prior
+/// query rows. Shares the close-pair treatment with the full pullback.
+pub fn fisher_rao_rows(
+    [batch, time, cols]: [usize; 3],
+    queries: usize,
+    logits: &[f32],
+    raw_gain: &[f32],
+    output: &mut [f32],
+) -> Result<(), FisherRaoError> {
+    let heads = raw_gain.len();
+    if [batch, time, cols, queries, heads].contains(&0) || queries > time {
+        return Err(FisherRaoError::Shape);
+    }
+    if logits.len() != count(&[batch, time, cols])?
+        || output.len() != count(&[batch, heads, queries, time])?
+    {
+        return Err(FisherRaoError::Length);
+    }
+    if logits.iter().chain(raw_gain).any(|x| !x.is_finite()) {
+        return Err(FisherRaoError::NonFinite);
+    }
+    let roots = normalized_roots(logits, cols);
+    let gains: Vec<_> = raw_gain.iter().map(|&x| softplus_gain(x).0).collect();
+    output.fill(0.);
+    for b in 0..batch {
+        for local in 0..queries {
+            let q = time - queries + local;
+            let qi = (b * time + q) * cols;
+            for k in 0..=q {
+                let ki = (b * time + k) * cols;
+                let ((distance, _), _) = measure(logits, &roots, cols, qi, ki)?;
+                for (h, &gain) in gains.iter().enumerate() {
+                    output[((b * heads + h) * queries + local) * time + k] =
+                        narrow(-gain * distance)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl FisherRaoBiasForward {
     pub fn new(
         spec: FisherRaoBiasSpec,
@@ -126,19 +212,7 @@ impl FisherRaoBiasForward {
             return Err(FisherRaoError::NonFinite);
         }
         let [batch, time, cols] = spec.shape;
-        let mut roots = Vec::with_capacity(spec.coordinates);
-        for row in logits.chunks_exact(cols) {
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let start = roots.len();
-            roots.extend(
-                row.iter()
-                    .map(|&x| ((f64::from(x) - f64::from(max)) * 0.5).exp()),
-            );
-            let norm = roots[start..].iter().map(|x| x * x).sum::<f64>().sqrt();
-            for x in &mut roots[start..] {
-                *x /= norm;
-            }
-        }
+        let roots = normalized_roots(logits, cols);
         let gains: Vec<_> = raw_gain.iter().map(|&r| softplus_gain(r)).collect();
         let mut distances = vec![(0., 0.); spec.pairs];
         let mut close_pairs = vec![false; spec.pairs];
@@ -148,21 +222,8 @@ impl FisherRaoBiasForward {
                 for k in 0..=q {
                     let qi = (b * time + q) * cols;
                     let ki = (b * time + k) * cols;
-                    let x = &logits[qi..qi + cols];
-                    let y = &logits[ki..ki + cols];
-                    let chart = CloseChart::new(x, y, &roots[ki..ki + cols]);
-                    close_pairs[(b * time + q) * time + k] = chart.is_some();
-                    let chord = (0..cols)
-                        .map(|i| {
-                            chart
-                                .map_or_else(
-                                    || roots[qi + i] - roots[ki + i],
-                                    |chart| chart.delta(x, y, roots[ki + i], i),
-                                )
-                                .powi(2)
-                        })
-                        .sum::<f64>();
-                    let distance = squared_distance_from_root_chord(chord.min(2.))?;
+                    let (distance, close) = measure(logits, &roots, cols, qi, ki)?;
+                    close_pairs[(b * time + q) * time + k] = close;
                     distances[(b * time + q) * time + k] = distance;
                     for h in 0..spec.heads {
                         scores[((b * spec.heads + h) * time + q) * time + k] =

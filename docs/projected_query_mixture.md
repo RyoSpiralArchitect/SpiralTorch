@@ -268,7 +268,7 @@ The metric constructor accepts dimensions `[B,H,T,D]`, coordinates
 projection logits `[B,T,H*2]` and an optional `[H,2]` table. It builds
 `[Poincare, Euclidean]` score channels with the same softplus gain.
 The squared Euclidean distance is scaled by four to match the ball near
-the origin. Coordinates and gains are frozen. Supply an ordinary
+the origin. The table-only example leaves both metrics fixed. Supply an ordinary
 `ProjectedQueryMixture` for other geometries with 2 to 8 components.
 Coordinates, scores and projections must depend only on the available prefix.
 
@@ -292,6 +292,202 @@ Coordinates, scores and projections must depend only on the available prefix.
   `intoGradients()`, which consumes the loss handle. Call
   `model.routerLogits(layer, updated, ids, true)` for last-row inference.
   Free remaining handles, including gradients and routers, when done.
+
+## Learn the metric from the same LM loss
+
+For a router built by `from_metric_pair`, continue the score pullback into
+the **shared coordinates**, **raw gains** and **negative curvature**. Using
+the original `grad` and `case` above, take one metric-only step instead of
+updating the table. The base decoder and projection stay fixed:
+
+```python
+metric = grad.metric_gradients()
+candidate = metric.sgd(coordinate_rate=1.0, gain_rate=1.0, curvature_rate=1.0)
+trained = st.nn.ProjectedQueryMixture.from_metric_pair(
+    case["shape"], candidate.coordinates, candidate.raw_gain,
+    candidate.curvature, case["projection"],
+)
+new_loss, _, _ = model.router_loss_gradients(layer, trained, ids, labels=labels)
+assert new_loss < loss  # This synthetic fixture only.
+next_logits = model.router_logits(layer, trained, ids[:-1])
+```
+
+In Rust use `let metric = loss.gradients.metric_gradients()?;` and
+`let candidate = metric.sgd(1., 1., 1.)?;`. Construct a **new**
+`MetricPairPlan` using the candidate curvature before projecting. In WASM use
+`const metric = grad.metric_gradients(); const candidate = metric.sgd(1, 1, 1);`
+and the same three fields as Python. Free both handles separately. Neither
+operation consumes `grad`. The pullback also works on the gradients from
+`mix.backward`, `read.backward_router` and the router part of `read.backward`.
+Raw component tapes cannot recover metric inputs and reject this operation.
+
+* Coordinates are independent inputs in `[B,T,D]`. Each receives both
+  endpoint contributions, summed over heads and both channels. A coordinate
+  can have a gradient even when its own target is ignored. Backpropagate
+  these gradients yourself if another model produced the coordinates.
+* `metric.raw_gain` is the derivative **before** softplus, one per head.
+  `metric.curvature` is with respect to the signed value, not its magnitude.
+  Only the Poincare channel depends on curvature. The pullback starts from
+  the returned f32 component gradients and uses compensated host reductions.
+* The gradient retains immutable metric inputs, not distance tapes. SGD is
+  an ordinary coordinate step, not a Riemannian retraction. Rates are finite,
+  nonnegative and must survive f32 conversion. Zero freezes a group. Invalid
+  updates fail without clipping: curvature must stay negative, all coordinates
+  must be inside the **new** ball and both score channels must remain finite.
+* Reuse the original projection and any shared table explicitly. After any
+  update, prefill a fresh cache from the updated prefix; old contexts keep
+  their original metric. For a suffix, supply only its new coordinates.
+  The example fits one window, not a coordinate generator for unseen tokens.
+
+## Learn coordinates for new sequences
+
+Use `metric_encoder` instead of learning one coordinate table per window.
+The map shares a single affine transform across tokens, positions and heads.
+By default it reads the frozen embedding of the current token plus its absolute
+position, not a future target or a contextual hidden state. By default one
+layer adds the equal-weight mean of the Poincare and origin-matched flat
+score biases. This trains positions **in the metric**, not token embeddings
+or decoder weights. To learn the mixing weights too, see the next section.
+
+With the same synthetic `model` as above, but a fresh fixture:
+
+```python
+case = json.loads(Path("bindings/fixtures/lm_metric_encoder.json").read_text())
+encoder = model.metric_encoder(
+    case["layer"], case["dimension"], case["parameters"], case["raw_gain"],
+    curvature=case["curvature"], radius=case["radius"],
+)
+loss = encoder.loss_gradients(case["windows"], [1, 5], labels=case["labels"])
+trained = loss.sgd(case["rate"], 0, 0)  # affine only; freeze gains and curvature
+ids = case["transfer"]  # different tokens, no targets or updates
+points = trained.coordinates(ids, [1, 4])
+positions = trained.with_chart_source("position")
+assert positions.chart_source == "position" and trained.chart_source == "combined"
+assert positions.coordinates(ids, [1, 4]) == positions.coordinates(ids[::-1], [1, 4])
+logits = trained.logits(ids, [1, 4])
+prefix = trained.prefill(ids[:2])
+cached = prefix.with_suffix(ids[2:]).next_logits()
+assert max(abs(x - y) for x, y in zip(cached, logits, strict=True)) < 2e-6
+```
+
+* Choose the inputs to the affine map with `encoder.with_chart_source(source)`.
+  The default `"combined"` sums the two embeddings. `"token"` uses the
+  token table alone; `"position"` uses only absolute positions, restarting
+  at zero in each batch row. A suffix starts at the cached prefix length.
+  The decoder still receives both embeddings, and an attached gate still
+  reads decoder queries. Changing the source reuses the weights, not the
+  previous cache or any learned calibration. Select it **before** fitting.
+  Rust accepts `CausalEmbeddingSource::{Combined, Token, Position}`;
+  WASM uses `encoder.withChartSource("position")` and `encoder.chartSource`.
+  See the [joint learning control](metric_policy_selector.md#learn-the-chart-and-the-gate)
+  for why the chart's input matters when interpreting a gate.
+* Each of the D rows of `parameters` is an intercept followed by W weights
+  for decoder width W. Given the affine output u, the coordinate is
+  `r u / sqrt(1 - k ||u||^2)`, where `0 < r <= 0.99` and signed curvature
+  `k < 0`. The bound keeps the point inside the open ball. This chart is
+  not an exponential map. Both channels depend on these coordinates.
+* `loss.gradients` follows the affine layout; `raw_gain_gradients` is per head.
+  `curvature_gradient` includes the explicit distance derivative **and** the
+  chart derivative. These are the three SGD rate groups in order. The
+  proposal validates finite parameters and negative curvature, not that
+  every future score is representable or that a step improves the loss.
+* After an update start a new prefix. Appends encode only the new rows at
+  their absolute offsets. Relative to the metric-pair KV budget below (no
+  shared table), count another `D*(W+1)+1` words for the map and radius.
+  Zero initialization collapses all pairs and gives zero distance gradients;
+  start with a nonconstant map.
+* Rust: bind `model.metric_encoder(config, parameters, raw_gain)?` using
+  `st_nn::causal_lm::MetricEncoderConfig`. In WASM use
+  `model.metricEncoder(layer, D, parameters, rawGain, k, r)` with two
+  `Float32Array` inputs. Use `lossGradients(windows, B, T+1, labels)`,
+  `logits(ids, B, T, true)`, and `prefill(prompt, budget).withSuffix(ids)`
+  with unsigned 32-bit IDs and optional signed 32-bit labels. Keep and
+  free each handle separately, including the prefix and its branch.
+
+## Learn when to use the curved channel
+
+`encoder.with_query_policy(router)` keeps the encoder's decoder, QKV,
+layer, chart, gains and distances. From `query_geometry` or `query_energy`
+it uses the intercepts, slopes, innovation feature mode and mean decay.
+The layer, width and number of heads must match. This transfers a policy,
+**not** the donor's QKV updates, score basis, optimizer or KV state.
+
+The local decoder's actual Q rows determine the Poincare/flat mix in the
+same pass that applies the score bias. Gradients flow through both the
+coordinates and the policy, with the decoder frozen. Compare from one
+common starting point using the synthetic `encoder` above, before any SGD:
+
+```python
+q = json.loads(Path("bindings/fixtures/query_geometry.json").read_text())
+controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+
+def attach(metric, rows):
+    gate = model.query_geometry(q["layer"], rows, **controls)
+    return metric.with_query_policy(gate)
+
+def fit_loss(metric):
+    return metric.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+
+neutral = attach(encoder, [0.0] * len(q["parameters"]))
+step = fit_loss(neutral)
+assert step.loss == fit_loss(encoder).loss  # zero logits give 50/50
+metric_only = step.sgd(1, 1, 1)
+policy_only = step.sgd_joint(0, 0, 0, 16)
+joint = step.sgd_joint(1, 1, 1, 16)
+
+# Fit two controls from neutral, without moving the metric.
+constant = step.sgd_policy(intercept_rate=16, slope_rate=0)
+dynamic = step.sgd_policy(intercept_rate=0, slope_rate=16)
+assert constant.policy_parameters[1::2] == [0.0] * 3
+assert dynamic.policy_parameters[::2] == [0.0] * 3
+
+# A different control: remove the learned slopes AFTER a joint update.
+# The fixture has three heads and head width one: [intercept, slope].
+static = joint.policy_parameters
+static[1::2] = [0.0] * 3
+intercepts = attach(joint, static)
+for name, branch in [("metric", metric_only), ("policy", policy_only),
+                     ("intercepts + metric", intercepts), ("joint", joint)]:
+    print(name, fit_loss(branch).loss)  # training CE, not held-out quality
+
+probe = [9, 0, 10, 8]  # no targets
+logits, weights = joint.forward(probe, [1, 4])
+tail = joint.prefill(probe[:2]).with_suffix(probe[2:])
+assert max(abs(x - y) for x, y in zip(logits, tail.next_logits(), strict=True)) < 2e-6
+assert len(weights) == 1 * 3 * 4 * 2 and len(tail.last_weights) == 3 * 2
+```
+
+* `sgd` freezes the policy. `sgd_joint` requires one and takes separate
+  rates for the affine chart, raw gains, signed curvature and policy.
+  `without_query_policy()` restores 50/50 **at the current metric**, not
+  the initial model. Returned arrays are copies. The three policy getters
+  and `policy_gradients` return None on the fixed path.
+* Rust and Python `loss.sgd_policy(intercept_rate, slope_rate)` and WASM
+  `loss.sgdPolicy(interceptRate, slopeRate)` require an attached gate and
+  freeze the entire metric. The first rate applies to the log-odds offset
+  in each head, the second to all its component slopes or its single energy
+  slope. Zero freezes existing entries, including nonzero slopes. Equal
+  rates `r` reproduce `sgd_joint(0,0,0,r)`. See the
+  [two-slot retrieval control](metric_policy_selector.md) for a complete fit.
+* `forward` returns logits and `[batch,heads,time,2]` mixture probabilities,
+  even for last-only logits. These are not attention probabilities over keys.
+  The first query uses its intercept alone. Each immutable KV fork retains
+  the running mean, not a second Q history. Add W + 4 + policy parameter
+  count to the fixed cache budget, independent of prefix length. Start a
+  fresh prefix after an update. This is not a combined checkpoint format.
+* Rust uses the same method names and returns `QueryGeometryRead`.
+  WASM uses `encoder.withQueryPolicy(gate)`, `loss.sgdJoint(1,1,1,16)`,
+  `encoder.withoutQueryPolicy()` and `context.lastWeights`. The handle from
+  `forward(ids, B, T, true)` owns `logits` and `weights`; free it separately.
+
+## Route between two learned charts
+
+Use `left.with_query_policy(gate).product(right)` to route between two
+charts. Each can select position, token or combined features and a
+Poincare, categorical Fisher-Rao or complex projective chord distance.
+See the [product example
+and controlled retrieval task](metric_product.md) for masked training,
+prefix reuse and a test for cues reaching the chart without the gate.
 
 ## Extend a routed KV cache
 

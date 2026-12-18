@@ -31,6 +31,8 @@ mod value_read_gate;
 mod key_lag_cases;
 #[path = "lm_router_tests.rs"]
 mod lm_router_cases;
+#[path = "metric_encoder_tests.rs"]
+mod metric_encoder_cases;
 #[path = "qkv_causal_tests.rs"]
 mod qkv_causal_cases;
 #[path = "qkv_document_tests.rs"]

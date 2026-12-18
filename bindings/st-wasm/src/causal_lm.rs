@@ -292,6 +292,9 @@ mod bound_role;
 #[path = "causal_lm/lm_router.rs"]
 mod lm_router;
 pub use lm_router::{CausalLmRouterLoss, ProjectedQueryContext};
+#[path = "causal_lm/metric_encoder.rs"]
+mod metric_encoder;
+pub use metric_encoder::{MetricEncoder, MetricEncoderContext, MetricEncoderLoss};
 #[path = "causal_lm/query_geometry.rs"]
 mod query_geometry;
 pub use query_geometry::{

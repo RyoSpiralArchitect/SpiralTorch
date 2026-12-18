@@ -27,8 +27,8 @@ pub enum RouterError {
     RateUnderflow,
 }
 
-/// Immutable router snapshot. A read keeps the mix alive, while a gradient
-/// retains only the original shared table, not the (much larger) saved scores.
+/// Immutable router snapshot. A gradient retains the table and optional
+/// metric inputs, not the (much larger) mixture tape.
 #[derive(Clone, Debug)]
 pub struct ProjectedRouter {
     mix: Arc<QuerywiseMixtureForward>,
@@ -82,11 +82,12 @@ impl ProjectedRouter {
         RouterGradients {
             spec: self.mix.spec(),
             table: self.table.clone(),
+            metric: self.metric.clone(),
             local,
         }
     }
 
-    /// Validate [B,H,Q,D] and [B,H,S,D] sizes before copying client buffers.
+    /// Validate `[B,H,Q,D]` and `[B,H,S,D]` sizes before copying client buffers.
     /// The caller supplies causal features; masking cannot undo future leakage
     /// in the construction of the scores, projection or Q/K/V.
     pub fn causal_plan(
@@ -121,10 +122,27 @@ impl ProjectedRouter {
 pub struct RouterGradients {
     spec: QuerywiseMixtureSpec,
     table: Option<Arc<Vec<f32>>>,
+    metric: Option<super::MetricHistory>,
     local: QuerywiseProjectionVjp,
 }
 
+pub(crate) fn checked_step(rate: f64) -> Result<SgdStep, RouterError> {
+    let step = SgdStep::new(rate as f32)?;
+    if rate != 0. && step.rate() == 0. {
+        return Err(RouterError::RateUnderflow);
+    }
+    Ok(step)
+}
+
 impl RouterGradients {
+    /// Continue the score VJP through the exact metric snapshot. Raw
+    /// components have no such provenance, even if they have two channels.
+    pub fn metric_gradients(
+        &self,
+    ) -> Result<super::MetricPairGradients, super::MetricPairLearningError> {
+        super::MetricPairGradients::new(self.spec, self.metric.as_ref(), self.components())
+    }
+
     pub fn components(&self) -> &[f32] {
         &self.local.input
     }
@@ -139,12 +157,9 @@ impl RouterGradients {
 
     /// Propose, never commit, a plain SGD step from this gradient's snapshot.
     /// No implicit averaging. A zero rate validates the sum but retains even
-    /// the sign of a saved zero. The returned [H,K] table can seed another mix.
+    /// the sign of a saved zero. The returned `[H,K]` table can seed another mix.
     pub fn sgd_shared_logits(&self, learning_rate: f64) -> Result<Vec<f32>, RouterError> {
-        let step = SgdStep::new(learning_rate as f32)?;
-        if learning_rate != 0. && step.rate() == 0. {
-            return Err(RouterError::RateUnderflow);
-        }
+        let step = checked_step(learning_rate)?;
         let mut next = self.sum_for_shared_logits()?;
         for (i, value) in next.iter_mut().enumerate() {
             let initial = self.table.as_ref().map_or(0., |t| t[i]);

@@ -14,6 +14,7 @@ pub use adamw::QueryGeometryAdamW;
 mod batching;
 mod centered;
 mod checkpoint;
+mod encoded;
 mod joint;
 mod merge;
 mod metric;
@@ -132,30 +133,60 @@ impl QueryGeometryLoss {
 
     /// A new immutable snapshot; existing branches keep their original gate.
     pub fn sgd(&self, rate: f64) -> CausalLmResult<QueryGeometryRouter> {
-        self.update(rate, &self.gradients, 1)
+        self.update(rate, &self.gradients, false)
     }
 
     /// Update only each head's log-odds offset. Starting from zero slopes
     /// this learns a static mixture; nonzero slopes are preserved, not reset.
     pub fn sgd_intercepts(&self, rate: f64) -> CausalLmResult<QueryGeometryRouter> {
-        self.update(rate, &self.gradients, 1 + self.router.feature_width())
+        self.update(rate, &self.gradients, true)
     }
 
     fn update(
         &self,
         rate: f64,
         direction: &[f32],
-        stride: usize,
+        intercepts_only: bool,
     ) -> CausalLmResult<QueryGeometryRouter> {
         let step = SgdStep::new(rate as f32)?;
         if rate != 0. && step.rate() == 0. {
             return Err("query geometry rate underflows f32".into());
         }
-        let mut result = self.router.clone();
-        if rate != 0. {
+        let slopes = if intercepts_only {
+            SgdStep::new(0.)?
+        } else {
+            step
+        };
+        self.router.stepped_policy(direction, step, slopes)
+    }
+}
+
+impl QueryGeometryRouter {
+    pub(in crate::causal_lm) fn stepped_policy(
+        &self,
+        gradients: &[f32],
+        intercept: SgdStep,
+        slopes: SgdStep,
+    ) -> CausalLmResult<Self> {
+        if gradients.len() != self.parameters.len() {
+            return Err("query policy gradient length mismatch".into());
+        }
+        let mut result = self.clone();
+        if intercept.rate() != 0. || slopes.rate() != 0. {
+            let stride = 1 + self.feature_width();
             let next = Arc::make_mut(&mut result.parameters);
-            for i in (0..next.len()).step_by(stride) {
-                next[i] = step.candidate(next[i], direction[i])?;
+            for (row, grad) in next
+                .chunks_exact_mut(stride)
+                .zip(gradients.chunks_exact(stride))
+            {
+                if intercept.rate() != 0. {
+                    row[0] = intercept.candidate(row[0], grad[0])?;
+                }
+                if slopes.rate() != 0. {
+                    for (p, &g) in row[1..].iter_mut().zip(&grad[1..]) {
+                        *p = slopes.candidate(*p, g)?;
+                    }
+                }
             }
         }
         Ok(result)
@@ -456,7 +487,15 @@ pub(super) struct JointQkv<'a> {
     pub(super) weight: &'a mut Option<Tensor>,
 }
 
+enum EncodedScores {
+    Metric(crate::query_mixture::MetricHistory),
+    Product(Vec<f32>),
+}
+
 pub(super) struct QueryPass {
+    // When present the query determines the gate only. Never infer a
+    // query-source or QKV derivative from these external coordinates.
+    encoded: Option<EncodedScores>,
     retain_sources: bool,
     gate: QueryGeometryRouter,
     spec: QuerywiseMixtureSpec,
@@ -497,6 +536,7 @@ impl QueryPass {
             .checked_add(shape[1])
             .ok_or("query positions overflow")?;
         Ok(Self {
+            encoded: None,
             gate: gate.clone(),
             spec: gate.spec(shape, steps)?,
             previous,
@@ -525,7 +565,11 @@ impl QueryPass {
         }
         let radius = f64::from(cfg.radius) / (-f64::from(cfg.curvature)).sqrt();
         let mut logits = vec![0.; self.spec.router_len()];
-        let source_width = self.gate.source_width();
+        let source_width = if self.encoded.is_some() {
+            0
+        } else {
+            self.gate.source_width()
+        };
         let mut sources = Vec::with_capacity(b * h * s * source_width);
         let mut means = vec![0.; b * h * d];
         let start = s - q;
@@ -550,14 +594,16 @@ impl QueryPass {
                 let mut energy = 0_f64;
                 let mut source_energy = 0_f64;
                 visit_innovation(row, mean, start + i == 0, cfg.decay, |j, u, delta| {
-                    match self.gate.source {
-                        Source::Metric | Source::SignedTangent | Source::SignedPoincare => {
-                            sources.push((radius * f64::from(u)) as f32)
+                    if source_width != 0 {
+                        match self.gate.source {
+                            Source::Metric | Source::SignedTangent | Source::SignedPoincare => {
+                                sources.push((radius * f64::from(u)) as f32)
+                            }
+                            Source::SignedCosine => sources.push(row[j]),
+                            Source::Axis(axis) if axis == j => sources.push(u),
+                            Source::Axis(_) => {}
+                            Source::Energy => source_energy += f64::from(u).powi(2),
                         }
-                        Source::SignedCosine => sources.push(row[j]),
-                        Source::Axis(axis) if axis == j => sources.push(u),
-                        Source::Axis(_) => {}
-                        Source::Energy => source_energy += f64::from(u).powi(2),
                     }
                     if self.gate.uses_innovation_energy() {
                         energy += f64::from(delta).powi(2);
@@ -568,7 +614,7 @@ impl QueryPass {
                         }
                     }
                 });
-                if self.gate.uses_source_energy() {
+                if source_width != 0 && self.gate.uses_source_energy() {
                     // Rounded bounded coordinates can overshoot unit norm by a few ulps.
                     sources.push(source_energy.min(1.) as f32);
                 }
@@ -583,12 +629,20 @@ impl QueryPass {
                 logits[((group / h * q + i) * h + head) * 2] = score as f32;
             }
         }
-        // Treat heads as separate sequences: each uses its own Q coordinates.
-        let mut pairs = vec![0.; self.spec.len()];
-        self.gate
-            .source
-            .scores([b * h, s, d], q, cfg, &sources, &mut pairs)?;
-        self.tape = Some(ProjectedRouter::new(self.spec, &pairs, logits, None)?);
+        self.tape = Some(match self.encoded.take() {
+            Some(EncodedScores::Metric(metric)) => Self::encoded_tape(self.spec, metric, logits)?,
+            Some(EncodedScores::Product(scores)) => {
+                ProjectedRouter::new(self.spec, &scores, logits, None)?
+            }
+            None => {
+                // Treat heads as separate sequences: each uses its own Q coordinates.
+                let mut pairs = vec![0.; self.spec.len()];
+                self.gate
+                    .source
+                    .scores([b * h, s, d], q, cfg, &sources, &mut pairs)?;
+                ProjectedRouter::new(self.spec, &pairs, logits, None)?
+            }
+        });
         if self.retain_sources {
             self.next = QueryHistory {
                 sources,

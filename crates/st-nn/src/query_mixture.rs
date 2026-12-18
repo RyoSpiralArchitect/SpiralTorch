@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Query-local mixtures of geometry scores. The caller owns masking and
 //! causal provenance for the raw mix. The opt-in causal read masks keys
-//! structurally after mixing and leaves the caller's Q/K/V frozen.
+//! structurally after mixing and can differentiate Q/K/V and routing inputs.
 
 mod causal;
 mod metric_pair;
-pub(crate) use causal::check_read_budget;
+pub(crate) use causal::{check_read_budget, checked_step};
 pub use causal::{
     CausalRead, CausalReadGradients, CausalReadPlan, ProjectedRouter, RouterError, RouterGradients,
 };
 pub(crate) use metric_pair::MetricHistory;
-pub use metric_pair::{MetricPairError, MetricPairPlan};
+pub use metric_pair::{
+    MetricPairError, MetricPairGradients, MetricPairLearningError, MetricPairParameters,
+    MetricPairPlan,
+};
 
 pub use st_kernel_contracts::mixture::{
     MixtureError, QuerywiseMixtureForward, QuerywiseMixtureSpec, QuerywiseProjectionVjp,
@@ -18,7 +21,7 @@ pub use st_kernel_contracts::mixture::{
 use st_kernel_contracts::pointwise::BroadcastAdjoint;
 
 /// Maximum component input length on the copying Python and WASM surfaces.
-/// Every other flat array is no longer than this input.
+/// Coordinates and Q/K/V are bounded independently.
 pub const MAX_VALUES: usize = 1 << 20;
 
 /// Validate dimensions and enforce the shared budget before copying values.
@@ -31,8 +34,8 @@ pub fn bounded_spec(shape: [usize; 5]) -> Result<QuerywiseMixtureSpec, &'static 
     Ok(spec)
 }
 
-/// Route with an optional shared [H,K] logit table. As in the byte decoder's
-/// query graph, add it to each packed [B,Q,H*K] row *before* the softmax.
+/// Route with an optional shared `[H,K]` logit table. As in the byte decoder's
+/// query graph, add it to each packed `[B,Q,H*K]` row *before* the softmax.
 /// Consume the client's projection copy so the broadcast needs no extra buffer.
 pub fn projected_mixture(
     spec: QuerywiseMixtureSpec,
@@ -56,7 +59,7 @@ pub fn projected_mixture(
     QuerywiseMixtureForward::from_projection(spec, components, &projection)
 }
 
-/// Pull back the additive table from [B,Q,H*K] to [H,K]. Use the same
+/// Pull back the additive table from `[B,Q,H*K]` to `[H,K]`. Use the same
 /// reduction tree as the resident pointwise add, not a sequential sum or mean.
 /// Also valid at a zero table when no shared logits were supplied.
 pub fn sum_for_shared_logits(
