@@ -541,6 +541,8 @@ function decoderMetricEncoder() {
         const model = keep(NativeCausalLm.fromGpt2(f.cases[0].config, Buffer.from(f.weights, 'base64')));
         const make = (p, g, radius) => keep(model.metricEncoder(c.layer, c.dimension, p, g, c.curvature, radius));
         const enc = make(foreignView(c.parameters), floats(c.raw_gain), c.radius);
+        const edge = make(floats(c.parameters), floats(c.raw_gain), 0.99);
+        assert.equal(make(edge.parameters, edge.rawGain, edge.radius).radius, 0.99);
         enc.parameters.fill(99);
         enc.rawGain.fill(99);
         equal(enc.parameters, c.parameters);

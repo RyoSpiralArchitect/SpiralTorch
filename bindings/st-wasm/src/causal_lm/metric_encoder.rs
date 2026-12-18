@@ -189,8 +189,8 @@ impl MetricEncoder {
         self.0.config().curvature
     }
     #[wasm_bindgen(getter)]
-    pub fn radius(&self) -> f32 {
-        self.0.config().radius
+    pub fn radius(&self) -> f64 {
+        self.0.config().radius_f64()
     }
     #[wasm_bindgen(getter)]
     pub fn layer(&self) -> usize {

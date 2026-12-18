@@ -58,11 +58,20 @@ impl MetricEncoderLoss {
     ) -> CausalLmResult<MetricEncoder> {
         let step = checked_step(rate)?;
         let tangent = self.projective_tangent()?;
-        let mut angles = tangent.gradients(&self.encoder.parameters, &self.gradients)?;
-        for g in &mut angles {
-            *g = step.candidate(0., *g)?;
+        let angles = tangent.gradients(&self.encoder.parameters, &self.gradients)?;
+        if !(max_norm > 0. && max_norm <= 1.) {
+            return Err("invalid tangent norm limit".into());
         }
-        let next = tangent.rotated(&self.encoder.parameters, &angles, max_norm)?;
+        let norm = angles
+            .iter()
+            .map(|&g| f64::from(g).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let length = (f64::from(step.rate()) * norm).min(max_norm);
+        if length == 0. {
+            return Ok(self.encoder.clone());
+        }
+        let next = tangent.descent(&self.encoder.parameters, &angles, length)?;
         Ok(MetricEncoder {
             parameters: Arc::new(next),
             ..self.encoder.clone()

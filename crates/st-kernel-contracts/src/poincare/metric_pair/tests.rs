@@ -2,6 +2,17 @@ use super::*;
 use crate::poincare::metric_pair_rows;
 
 #[test]
+fn opposing_channels_retain_the_first_curvature_term() {
+    let m = 2f32.powi(60);
+    let spec = PoincareBiasSpec::new([1, 2, 1], 1, -1. / m).unwrap();
+    let seed = [0., 0., 0., 0., m, -m, 0., 0.];
+    let grad = metric_pair_vjp(spec, &[0., 0.5], &[0.], &seed).unwrap();
+    assert_eq!(grad.raw_gain, [-1. / 12.]);
+    let g = std::f64::consts::LN_2;
+    assert_eq!(grad.coordinates, [(g / 3.) as f32, (-4. * g / 3.) as f32]);
+}
+
+#[test]
 fn ball_only_seed_matches_zero_flat_channel_bit_for_bit() {
     let x = [
         -0.5, 0.25, 0.5, 0., -0.5, 0.25, 0.25, -0.7, 0., 0.25, -0.18, 0.1,

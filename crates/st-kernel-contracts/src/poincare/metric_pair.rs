@@ -109,6 +109,18 @@ fn pullback<const WITH_FLAT: bool>(
                 }
                 let (distance, v, kernel) = pair_terms(square, c, a, b);
                 let tangent = 4. * square;
+                // Near the flat limit keep D - tangent and kernel/(ab) - 1
+                // separately: forming either ratio near 1 first can round
+                // away the entire signal from opposed channel seeds.
+                let residual = if v < 1e-4 && c * (nx + ny) < 1e-4 {
+                    // 1/(ab) - 1, using nx = |x|^2/a and ny = |y|^2/b.
+                    let extra = c * (nx + ny + c * nx * ny);
+                    let f = v * (-1. / 3. + v * (8. / 45. - v * (4. / 35.)));
+                    let k = v * (-2. / 3. + v * (8. / 15. - v * (16. / 35.)));
+                    Some((tangent * (extra + f / (a * b)), extra + k / (a * b)))
+                } else {
+                    None
+                };
                 ball.clear();
                 flat.clear();
                 for (h, &(g, derivative)) in gains.iter().enumerate() {
@@ -116,7 +128,12 @@ fn pullback<const WITH_FLAT: bool>(
                     let p = f64::from(seed[stride * i]);
                     narrow(-g * distance)?;
                     ball.product(p, g);
-                    dg[h].product(p, -derivative * distance);
+                    if let Some((difference, _)) = residual {
+                        dg[h].product(p, -derivative * tangent);
+                        dg[h].product(p, -derivative * difference);
+                    } else {
+                        dg[h].product(p, -derivative * distance);
+                    }
                     if WITH_FLAT {
                         let t = f64::from(seed[stride * i + 1]);
                         narrow(-g * tangent)?;
@@ -131,12 +148,22 @@ fn pullback<const WITH_FLAT: bool>(
                     let (l, r) = (f64::from(l), f64::from(r));
                     let delta = (l - r) / (a * b);
                     let left = &mut endpoints[q * width + j];
-                    left.add_scaled(&ball, -8. * kernel * (delta + v * l / a));
+                    if let Some((_, correction)) = residual {
+                        left.add_scaled(&ball, -8. * (l - r));
+                        left.add_scaled(&ball, -8. * ((l - r) * correction + kernel * v * l / a));
+                    } else {
+                        left.add_scaled(&ball, -8. * kernel * (delta + v * l / a));
+                    }
                     if WITH_FLAT {
                         left.add_scaled(&flat, -8. * (l - r));
                     }
                     let right = &mut endpoints[k * width + j];
-                    right.add_scaled(&ball, -8. * kernel * (-delta + v * r / b));
+                    if let Some((_, correction)) = residual {
+                        right.add_scaled(&ball, 8. * (l - r));
+                        right.add_scaled(&ball, -8. * ((r - l) * correction + kernel * v * r / b));
+                    } else {
+                        right.add_scaled(&ball, -8. * kernel * (-delta + v * r / b));
+                    }
                     if WITH_FLAT {
                         right.add_scaled(&flat, 8. * (l - r));
                     }

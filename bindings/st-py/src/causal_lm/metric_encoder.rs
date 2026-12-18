@@ -177,8 +177,8 @@ impl PyEncoder {
         self.0.config().curvature
     }
     #[getter]
-    fn radius(&self) -> f32 {
-        self.0.config().radius
+    fn radius(&self) -> f64 {
+        self.0.config().radius_f64()
     }
     #[getter]
     fn dimension(&self) -> usize {

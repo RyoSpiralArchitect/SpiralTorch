@@ -29,6 +29,11 @@ pub struct MetricEncoderConfig {
 }
 
 impl MetricEncoderConfig {
+    /// Round-trip the inclusive decimal ceiling through JS and Python numbers.
+    pub fn radius_f64(&self) -> f64 {
+        f64::from(self.radius).min(0.99)
+    }
+
     pub fn from_f64(
         layer: usize,
         dimension: usize,

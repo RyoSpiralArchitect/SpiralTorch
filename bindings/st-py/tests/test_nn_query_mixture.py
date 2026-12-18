@@ -930,6 +930,9 @@ class TestProjectedQueryMixture(unittest.TestCase):
         model = self.model()
         args = [c[k] for k in ("layer", "dimension", "parameters", "raw_gain")]
         enc = model.metric_encoder(*args, curvature=c["curvature"], radius=c["radius"])
+        edge = model.metric_encoder(*args, curvature=c["curvature"], radius=0.99)
+        same = model.metric_encoder(*args, curvature=edge.curvature, radius=edge.radius)
+        self.assertEqual(same.radius, 0.99)
         ids = c["transfer"]
         enc.parameters[0] = enc.raw_gain[0] = 123
         self.assertEqual((enc.parameters, enc.raw_gain), tuple(args[2:]))

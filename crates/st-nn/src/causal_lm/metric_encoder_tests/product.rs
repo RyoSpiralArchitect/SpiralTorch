@@ -817,6 +817,9 @@ fn tangent_step_follows_the_joint_loss_and_keeps_old_prefixes() {
         assert!((numerical - f64::from(*g)).abs() < 1.5e-6 + 0.006 * numerical.abs());
     }
     let next = b.sgd_projective_tangent(128., 0.25).unwrap();
+    let large = b.sgd_projective_tangent(f64::from(f32::MAX), 0.25).unwrap();
+    let clipped = b.sgd_projective_tangent(1e30, 0.25).unwrap();
+    assert_eq!(large.parameters(), clipped.parameters());
     assert_ne!(next.parameters(), right.parameters());
     assert_eq!(next.masked_chart_tokens(), &[8]);
     assert_eq!(next.raw_gain(), right.raw_gain());

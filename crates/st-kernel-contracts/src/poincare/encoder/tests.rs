@@ -48,6 +48,11 @@ fn saturation_keeps_the_radial_derivative_and_points_inside() {
 
 #[test]
 fn zero_rows_overflow_and_nonfinite_or_misaligned_inputs_are_rejected() {
+    let oversized = isize::MAX as usize / size_of::<f32>() + 1;
+    assert_eq!(
+        buffer::<f32>(oversized).unwrap_err(),
+        PoincareError::Overflow
+    );
     assert!(BallEncoderSpec::new(usize::MAX, 2, -1., 0.9).is_err());
     assert!(BallEncoderSpec::new(1, 0, -1., 0.9).is_err());
     assert!(BallEncoderSpec::new(1, 1, -1., 1.).is_err());

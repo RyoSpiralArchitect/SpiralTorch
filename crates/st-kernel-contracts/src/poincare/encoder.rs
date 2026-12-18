@@ -28,6 +28,14 @@ fn count(a: usize, b: usize) -> Result<usize, PoincareError> {
         .ok_or(PoincareError::Overflow)
 }
 
+fn buffer<T>(n: usize) -> Result<Vec<T>, PoincareError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(n)
+        .map_err(|_| PoincareError::Overflow)?;
+    Ok(values)
+}
+
 impl BallEncoderSpec {
     pub fn new(
         width: usize,
@@ -79,8 +87,8 @@ impl BallEncoderSpec {
     /// Flat `[rows,width]` features; returns `[rows,dimension]`. Rows never interact.
     pub fn encode(self, features: &[f32], parameters: &[f32]) -> Result<Vec<f32>, PoincareError> {
         let n = self.validate(features, parameters)?;
-        let mut out = Vec::with_capacity(n);
-        let mut row = ChartRow::new(self.dimension);
+        let mut out = buffer(n)?;
+        let mut row = ChartRow::new(self.dimension)?;
         for f in features.chunks_exact(self.width) {
             row.evaluate(self, f, parameters);
             for &u in &row.affine {
@@ -104,9 +112,10 @@ impl BallEncoderSpec {
         if !seed.iter().all(|x| x.is_finite()) {
             return Err(PoincareError::NonFinite);
         }
-        let mut grad = vec![Sum::default(); parameters.len()];
+        let mut grad = buffer(parameters.len())?;
+        grad.resize_with(parameters.len(), Sum::default);
         let mut curvature = Sum::default();
-        let mut row = ChartRow::new(self.dimension);
+        let mut row = ChartRow::new(self.dimension)?;
         let mut dot = Sum::default();
         let mut radial = Sum::default();
         for (f, dx) in features
@@ -158,14 +167,16 @@ struct ChartRow {
 }
 
 impl ChartRow {
-    fn new(dimension: usize) -> Self {
-        Self {
-            affine: vec![0.; dimension],
+    fn new(dimension: usize) -> Result<Self, PoincareError> {
+        let mut affine = buffer(dimension)?;
+        affine.resize(dimension, 0.);
+        Ok(Self {
+            affine,
             norm: Sum::default(),
             scratch: Sum::default(),
             scale: 0.,
             denominator: 1.,
-        }
+        })
     }
 
     fn evaluate(&mut self, spec: BallEncoderSpec, features: &[f32], parameters: &[f32]) {
