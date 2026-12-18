@@ -59,7 +59,7 @@ impl QueryGeometryConfig {
     }
 }
 
-/// Per-head [intercept, slopes...] for log odds of Poincare vs tangent.
+/// Per-head `[intercept, slopes...]` for log odds of Poincare vs tangent.
 #[derive(Clone, Debug)]
 pub struct QueryGeometryRouter {
     pub(super) model: Arc<NativeCausalLm>,
@@ -70,7 +70,7 @@ pub struct QueryGeometryRouter {
 #[derive(Debug)]
 pub struct QueryGeometryRead {
     pub logits: Tensor,
-    /// [B,H,T,2], including all positions even on last-only reads.
+    /// `[B,H,T,2]`, including all positions even on last-only reads.
     pub weights: Vec<f32>,
 }
 
@@ -108,7 +108,7 @@ impl QueryGeometryLoss {
 }
 
 impl NativeCausalLm {
-    /// Validate scalars and size before clients copy [H,1+D] parameters.
+    /// Validate scalars and size before clients copy `[H,1+D]` parameters.
     pub fn query_geometry_parameter_count(
         &self,
         cfg: QueryGeometryConfig,

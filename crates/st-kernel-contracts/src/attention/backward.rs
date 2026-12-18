@@ -121,7 +121,7 @@ pub fn attention_key_lag_vjp_reference(
     })
 }
 
-/// Differentiate only the additive pair scores [B,H,Q,S]. Frozen Q/K/V and
+/// Differentiate only the additive pair scores `[B,H,Q,S]`. Frozen Q/K/V and
 /// slot biases incur no gradient buffers, accumulation, or narrowing failures.
 /// Masked slots stay zero; lag changes the key source, never the bias slot.
 #[allow(clippy::too_many_arguments)]
@@ -214,8 +214,8 @@ impl<'a> ScorePullback<'a> {
         })
     }
 
-    /// With unnormalized masses e, Z=sum(e), and t[k]=seed dot V[k],
-    /// ds[k] = e[k] * (Z*t[k] - sum(e*t)) / Z^2. Keep the numerator
+    /// With unnormalized masses e, `Z=sum(e)`, and `t[k]=seed dot V[k]`,
+    /// `ds[k] = e[k] * (Z*t[k] - sum(e*t)) / Z^2`. Keep the numerator
     /// expanded through cancellation. A consumer can contract a whole row
     /// before dividing, without storing a quadratic table of expansions.
     pub(crate) fn visit<const CONTRACT_KEYS: bool>(

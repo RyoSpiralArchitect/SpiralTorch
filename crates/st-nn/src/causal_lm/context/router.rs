@@ -151,7 +151,7 @@ impl NativeCausalLmRouterContext {
         self.inner.logit_values()
     }
 
-    /// Mixture probabilities [H,K] at the most recent query, not attention
+    /// Mixture probabilities `[H,K]` at the most recent query, not attention
     /// weights over the key slots.
     pub fn last_weights(&self) -> &[f32] {
         &self.last_weights
@@ -172,7 +172,7 @@ impl NativeCausalLmRouterContext {
     }
 
     /// The prefix fixes the layer, metric, gain and shared logits. Only
-    /// [Q,D] coordinates and [Q,H*2] unshifted projection logits are new.
+    /// `[Q,D]` coordinates and `[Q,H*2]` unshifted projection logits are new.
     pub fn metric_suffix(&self, added: usize) -> CausalLmResult<CausalLmRouterSuffix<'_>> {
         if self.metric.is_none() {
             return Err("metric suffix requires a metric-pair prefix".into());
@@ -180,8 +180,8 @@ impl NativeCausalLmRouterContext {
         self.plan(added)
     }
 
-    /// For externally supplied scores the caller provides [H,Q,S,K] and
-    /// [Q,H*K]. S includes the prefix. Component order is caller-owned.
+    /// For externally supplied scores the caller provides `[H,Q,S,K]` and
+    /// `[Q,H*K]`. S includes the prefix. Component order is caller-owned.
     pub fn score_suffix(&self, added: usize) -> CausalLmResult<CausalLmRouterSuffix<'_>> {
         if self.metric.is_some() {
             return Err("use a metric suffix with a metric-pair prefix".into());

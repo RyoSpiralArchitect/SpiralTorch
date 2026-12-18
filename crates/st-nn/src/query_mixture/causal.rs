@@ -86,7 +86,7 @@ impl ProjectedRouter {
         }
     }
 
-    /// Validate [B,H,Q,D] and [B,H,S,D] sizes before copying client buffers.
+    /// Validate `[B,H,Q,D]` and `[B,H,S,D]` sizes before copying client buffers.
     /// The caller supplies causal features; masking cannot undo future leakage
     /// in the construction of the scores, projection or Q/K/V.
     pub fn causal_plan(
@@ -139,7 +139,7 @@ impl RouterGradients {
 
     /// Propose, never commit, a plain SGD step from this gradient's snapshot.
     /// No implicit averaging. A zero rate validates the sum but retains even
-    /// the sign of a saved zero. The returned [H,K] table can seed another mix.
+    /// the sign of a saved zero. The returned `[H,K]` table can seed another mix.
     pub fn sgd_shared_logits(&self, learning_rate: f64) -> Result<Vec<f32>, RouterError> {
         let step = SgdStep::new(learning_rate as f32)?;
         if learning_rate != 0. && step.rate() == 0. {

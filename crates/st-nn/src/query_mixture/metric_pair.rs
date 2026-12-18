@@ -30,7 +30,7 @@ pub enum MetricPairError {
 }
 
 /// Compare the ball and its tangent metric on the *same* coordinates and
-/// per-head gains. Component order is always [Poincare, Euclidean].
+/// per-head gains. Component order is always `[Poincare, Euclidean]`.
 #[derive(Debug)]
 pub struct MetricPairPlan {
     ball: PoincareBiasSpec,
@@ -39,7 +39,7 @@ pub struct MetricPairPlan {
 }
 
 impl MetricPairPlan {
-    /// [batch, heads, time, coordinate width]; coordinates are shared by heads.
+    /// `[batch, heads, time, coordinate width]`; coordinates are shared by heads.
     pub fn new([b, h, t, d]: [usize; 4], curvature: f32) -> Result<Self, MetricPairError> {
         let ball = PoincareBiasSpec::new([b, t, d], h, curvature)?;
         let spec = bounded_spec([b, h, t, t, 2]).map_err(|_| MetricPairError::Budget)?;
