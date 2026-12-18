@@ -3,10 +3,10 @@
 use super::*;
 
 impl QueryGeometryBlend {
-    /// Fit one fraction in [0, 1] on separate calibration rows. For each
+    /// Fit one fraction in `[0, 1]` on separate calibration rows. For each
     /// row, route is the second curve's weight and exposure is the maximum
     /// fraction of the remaining distance to +1. Both must be label-free.
-    /// Returns [fraction, mean token CE improvement over the frozen route].
+    /// Returns `[fraction, mean token CE improvement over the frozen route]`.
     #[allow(clippy::too_many_arguments)]
     pub fn fit_soft_pair_binding_lift(
         &self,

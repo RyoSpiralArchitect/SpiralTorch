@@ -68,6 +68,8 @@ struct Summary {
     nll: f64,
     correct: usize,
     complete_quartets: usize,
+    #[serde(skip)]
+    complete_mask: Vec<bool>,
     high_past: Costs,
     high_current: Costs,
 }
@@ -101,6 +103,7 @@ fn summarize_logits(logits: &[[f64; ANSWERS]], rows: &[Row]) -> CausalLmResult<S
         complete &= hit;
         if i % 4 == 3 {
             out.complete_quartets += usize::from(complete);
+            out.complete_mask.push(complete);
             complete = true;
         }
         let c = costs(l, target);
@@ -142,6 +145,22 @@ pub(super) struct Scores {
 }
 
 impl Scores {
+    fn keeps_quartets(&self, control: &Self) -> bool {
+        [
+            (&self.conflict, &control.conflict),
+            (&self.agree, &control.agree),
+        ]
+        .into_iter()
+        .all(|(trial, base)| {
+            trial.complete_mask.len() == base.complete_mask.len()
+                && trial
+                    .complete_mask
+                    .iter()
+                    .zip(&base.complete_mask)
+                    .all(|(&now, &was)| !was || now)
+        })
+    }
+
     pub(super) fn from_logits(
         seed: u64,
         arm: &str,
@@ -159,9 +178,7 @@ impl Scores {
     }
 
     pub(super) fn improves_without_drops(&self, control: &Self) -> bool {
-        self.improves_source(control)
-            && self.conflict.complete_quartets >= control.conflict.complete_quartets
-            && self.agree.complete_quartets >= control.agree.complete_quartets
+        self.improves_source(control) && self.keeps_quartets(control)
     }
 
     fn improves_source(&self, control: &Self) -> bool {
@@ -181,8 +198,7 @@ impl Scores {
         self.conflict.high_past.nll < control.conflict.high_past.nll
             && self.conflict.high_current.nll <= control.conflict.high_current.nll
             && self.conflict.nll <= control.conflict.nll
-            && self.conflict.complete_quartets >= control.conflict.complete_quartets
-            && self.agree.complete_quartets >= control.agree.complete_quartets
+            && self.keeps_quartets(control)
     }
 }
 
@@ -252,6 +268,23 @@ pub(crate) fn score(reader: impl Read, sha256: &str) -> CausalLmResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_totals_do_not_hide_a_dropped_quartet() {
+        let scores = |mask: [bool; 2]| Scores {
+            seed: 1,
+            arm: String::new(),
+            conflict: Summary {
+                complete_quartets: mask.iter().filter(|&&b| b).count(),
+                complete_mask: mask.to_vec(),
+                ..Summary::default()
+            },
+            agree: Summary::default(),
+        };
+        let base = scores([true, false]);
+        assert!(!scores([false, true]).keeps_quartets(&base));
+        assert!(scores([true, true]).keeps_quartets(&base));
+    }
 
     #[test]
     fn packed_costs_include_non_answers_and_split_symbol_from_bit() {

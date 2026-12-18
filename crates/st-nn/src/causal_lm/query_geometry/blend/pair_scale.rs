@@ -6,7 +6,7 @@ mod routed;
 
 impl QueryGeometryBlend {
     /// Rescale odds between disjoint pairs, then within each pair. The union
-    /// keeps its total mass. Other logits stay untouched. Input: [rows, vocab].
+    /// keeps its total mass. Other logits stay untouched. Input: `[rows, vocab]`.
     pub fn pair_scale_logits(
         &self,
         rows: usize,
@@ -22,7 +22,7 @@ impl QueryGeometryBlend {
         rescale(logits, cols, pairs.as_chunks::<2>().0, scales)
     }
 
-    /// [mean KL(teacher || readout), d/d between, d/d within]. Both input
+    /// `[mean KL(teacher || readout), d/d between, d/d within]`. Both input
     /// matrices are detached. This does not train the underlying selector.
     pub fn pair_scale_gradients(
         &self,

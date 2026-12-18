@@ -5,7 +5,7 @@ use super::*;
 /// A signed shrinkage of a supplied binding map, shared across all heads.
 #[derive(Clone, Debug)]
 pub struct QueryBindingCalibration {
-    /// Multiplier in [-1, 1]. Zero abstains, negative reverses the association.
+    /// Multiplier in `[-1, 1]`. Zero abstains, negative reverses the association.
     pub gain: f64,
     /// Number of rows with at least one nonzero label-relative score shift.
     /// This is not a count of independent or correctly labeled examples.

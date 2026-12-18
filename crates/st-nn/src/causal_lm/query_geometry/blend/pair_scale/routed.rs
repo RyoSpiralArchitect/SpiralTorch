@@ -52,7 +52,7 @@ fn apply(
 }
 
 impl QueryGeometryBlend {
-    /// One soft read: final logits [B,V] and one scalar per prompt. The scalar is
+    /// One soft read: final logits `[B,V]` and one scalar per prompt. The scalar is
     /// the head mean of the first selector feature (signed Q projection for
     /// axis/direction/alignment, key tilt for tilt-only, bounded radius otherwise).
     pub fn forward_pair_rows(

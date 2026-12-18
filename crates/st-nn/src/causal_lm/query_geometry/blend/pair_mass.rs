@@ -20,7 +20,7 @@ impl QueryGeometryBlend {
     }
 
     /// Compose one next-token read, including cached reads. Supply raw logits
-    /// in the same vocabulary and flat, nonoverlapping IDs [a,b,c,d,...].
+    /// in the same vocabulary and flat, nonoverlapping IDs `[a,b,c,d,...]`.
     /// Unpaired logits are copied from the reference, not the candidate.
     pub fn pair_mass_logits(
         &self,
@@ -35,7 +35,7 @@ impl QueryGeometryBlend {
         Reference::new(cols, reference, pairs)?.compose(candidate)
     }
 
-    /// Compose two ordered readouts on [rows, vocabulary] logits. The second
+    /// Compose two ordered readouts on `[rows, vocabulary]` logits. The second
     /// map preserves the intermediate masses, not the original reference.
     /// The maps may overlap each other but each must be internally disjoint.
     pub fn compose_pair_mass_logits(
@@ -58,7 +58,7 @@ impl QueryGeometryBlend {
         Ok(out)
     }
 
-    /// Paired final-answer loss with a detached reference [batch, vocabulary].
+    /// Paired final-answer loss with a detached reference `[batch, vocabulary]`.
     /// The reference must be from the same prompts, excluding the answers.
     /// Vocabulary pairs are independent of the adjacent training row pairs.
     pub fn paired_mass_loss_gradients(
@@ -131,6 +131,22 @@ pub(super) fn project_pair(old: [f32; 2], [x, y]: [f64; 2]) -> CausalLmResult<[f
         if !slot.is_finite() {
             return Err("pair-mass logit overflow".into());
         }
+    }
+    // Measure against the original mass, not a renormalized output pair.
+    // Subtract the peak before the small log-sum-exp tail.
+    let tail = (-(a - b).abs()).exp().ln_1p();
+    let target_tail = (-(x - y).abs()).exp().ln_1p();
+    let error = out
+        .iter()
+        .zip([x, y])
+        .map(|(&actual, wanted)| {
+            let p = ((f64::from(actual) - a.max(b)) - tail).exp();
+            let q = ((wanted - x.max(y)) - target_tail).exp();
+            (p - q).abs()
+        })
+        .sum::<f64>();
+    if !error.is_finite() || error > 1e-5 {
+        return Err("pair logits cannot preserve the requested mass in f32".into());
     }
     Ok(out)
 }

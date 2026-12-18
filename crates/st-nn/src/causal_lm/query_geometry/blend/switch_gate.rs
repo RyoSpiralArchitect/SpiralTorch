@@ -98,7 +98,7 @@ impl QueryGeometryBlend {
 
     /// Fit a threshold on separate calibration rows. Each alternative
     /// receives probability p and each primary target 1-p. Returns
-    /// [threshold, mean CE saved in nats over all rows], or [1, 0] if
+    /// `[threshold, mean CE saved in nats over all rows]`, or `[1, 0]` if
     /// there is no measurable gain. Does not fit or update either read.
     pub fn fit_soft_switch_gate(
         &self,

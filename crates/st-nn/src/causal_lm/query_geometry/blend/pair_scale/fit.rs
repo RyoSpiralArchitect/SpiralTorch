@@ -3,8 +3,8 @@
 use super::*;
 
 impl QueryGeometryBlend {
-    /// Minimize mean KL(teacher || readout) over [0,4] inverse temperatures.
-    /// The two output scales are [between, within]. With tied=true solve for
+    /// Minimize mean KL(teacher || readout) over `[0,4]` inverse temperatures.
+    /// The two output scales are `[between, within]`. With tied=true solve for
     /// one shared scale. An unidentifiable factor retains its neutral value.
     /// Neither matrix is differentiated or stored in the returned readout.
     pub fn fit_pair_scales(
@@ -106,13 +106,44 @@ pub(super) fn fit_rows(
 // Both derivatives are monotone: their slopes are weighted variances
 // of log masses or log odds. The tied derivative is their sum.
 fn solve(tied: bool, mut derivative: impl FnMut([f64; 2]) -> [f64; 2]) -> [f64; 2] {
+    let mut grad = |x| {
+        let g = derivative(x);
+        if tied {
+            [g[0] + g[1]; 2]
+        } else {
+            g
+        }
+    };
     let mut lo = [0.; 2];
     let mut hi = [4.; 2];
     let mut x = [1.; 2];
-    for _ in 0..30 {
-        let g = derivative(x);
-        let g = if tied { [g[0] + g[1]; 2] } else { g };
+    let lower = grad(lo);
+    let upper = grad(hi);
+    for i in 0..2 {
+        if lower[i] >= 0. || upper[i] <= 0. {
+            x[i] = if lower[i] == 0. && upper[i] == 0. {
+                1.
+            } else if lower[i] >= 0. {
+                0.
+            } else {
+                4.
+            };
+            lo[i] = x[i];
+            hi[i] = x[i];
+        }
+    }
+    // A small positive inverse temperature can still span many nats.
+    // Relative bracketing scales with the logit difference, including
+    // subnormal f32 scales; never infer an endpoint from iteration count.
+    for _ in 0..192 {
+        if lo == hi {
+            break;
+        }
+        let g = grad(x);
         for i in 0..2 {
+            if lo[i] == hi[i] {
+                continue;
+            }
             if g[i] < 0. {
                 lo[i] = x[i];
             } else if g[i] > 0. {
@@ -122,17 +153,10 @@ fn solve(tied: bool, mut derivative: impl FnMut([f64; 2]) -> [f64; 2]) -> [f64; 
                 hi[i] = x[i];
             }
             x[i] = (lo[i] + hi[i]) * 0.5;
-        }
-        if lo == hi {
-            break;
-        }
-    }
-    for i in 0..2 {
-        if lo[i] == 0. {
-            x[i] = 0.;
-        }
-        if hi[i] == 4. {
-            x[i] = 4.;
+            if hi[i] - lo[i] <= 1e-10 * hi[i] {
+                lo[i] = x[i];
+                hi[i] = x[i];
+            }
         }
     }
     x

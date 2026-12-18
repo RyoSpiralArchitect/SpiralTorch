@@ -4,7 +4,7 @@ use super::*;
 
 impl QueryGeometryBlend {
     /// Learn answer pairs from consecutive quartets of supervised windows:
-    /// [off-A, on-A, off-B, on-B]. A/B is a negative control. The four
+    /// `[off-A, on-A, off-B, on-B]`. A/B is a negative control. The four
     /// treatments must use distinct IDs at one common prompt position.
     /// Count a context once, and only if a within-quartet switch changed
     /// the answer. Return no pairs if controls change answers, support is

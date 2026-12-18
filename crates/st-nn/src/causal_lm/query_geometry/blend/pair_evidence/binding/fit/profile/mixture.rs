@@ -80,7 +80,7 @@ impl QueryGeometryBlend {
     }
 
     /// Fit the second curve's weight at route 0 and 1. The route is a
-    /// separate label-free covariate in [0,1], not either curve's axis.
+    /// separate label-free covariate in `[0,1]`, not either curve's axis.
     /// If it has no span on informative rows, repeat the scalar fit.
     #[allow(clippy::too_many_arguments)]
     pub fn fit_pair_binding_router(

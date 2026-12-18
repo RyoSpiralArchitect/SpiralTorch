@@ -248,6 +248,9 @@ fn main() -> CausalLmResult<()> {
         return emit(&paired::blend::pressure::expert_gain::plan()?);
     }
     if let [flag, fit] = args.as_slice() {
+        if flag == "--switch-run" {
+            return emit(&paired::blend::switch::report(Some(fit))?);
+        }
         use paired::blend::pressure::payload::switch::frozen::{compare, Experiment};
         let experiment = match flag.as_str() {
             "--compass-mass-plan" | "--compass-mass-run" => Some(Experiment::Mass),
@@ -366,8 +369,11 @@ fn main() -> CausalLmResult<()> {
             args == ["--assignment-run"],
         )?);
     }
-    if args == ["--switch-plan"] || args == ["--switch-run"] {
-        return emit(&paired::blend::switch::report(args == ["--switch-run"])?);
+    if args == ["--switch-plan"] {
+        return emit(&paired::blend::switch::report(None)?);
+    }
+    if args == ["--switch-run"] {
+        return Err("--switch-run requires the trusted blend report SHA-256".into());
     }
     if args == ["--blend-plan"] || args == ["--blend-run"] {
         return emit(&paired::blend::report(args == ["--blend-run"])?);

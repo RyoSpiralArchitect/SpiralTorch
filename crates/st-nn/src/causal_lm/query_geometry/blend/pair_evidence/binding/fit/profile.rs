@@ -202,7 +202,7 @@ impl QueryGeometryBlend {
             .collect())
     }
 
-    /// Fit two signed endpoints in [-1,1] by token CE on labeled training
+    /// Fit two signed endpoints in `[-1,1]` by token CE on labeled training
     /// rows. The supplied map is frozen. Use the same map at inference.
     pub fn fit_pair_binding_profile(
         &self,
@@ -234,7 +234,7 @@ impl QueryGeometryBlend {
         data.fit(logits, targets, weights, Axis::Concordance)
     }
 
-    /// Fit [global gain, full-opposition gain] by two consecutive token
+    /// Fit `[global gain, full-opposition gain]` by two consecutive token
     /// CE line searches. Agreement is relative to the calibrated map, so
     /// a negative global gain reverses which rows count as opposing.
     pub fn fit_pair_binding_opposition(
@@ -269,7 +269,7 @@ impl QueryGeometryBlend {
         Ok([reference_gain, samples.endpoint(reference_gain)])
     }
 
-    /// Fit [reference, weak, strong] on training labels. Preserve the
+    /// Fit `[reference, weak, strong]` on training labels. Preserve the
     /// scalar reference on agreement and learn a continuous quadratic
     /// response on opposition. Use the same frozen map at inference.
     pub fn fit_pair_binding_curve(
@@ -309,7 +309,7 @@ impl QueryGeometryBlend {
         )
     }
 
-    /// Train [reference, at_zero, at_one]. Optional per-row coordinates
+    /// Train `[reference, at_zero, at_one]`. Optional per-row coordinates
     /// interpolate the two controls; only opposition gates the correction.
     /// None uses opposition for both. Recompute the same coordinate at inference.
     #[allow(clippy::too_many_arguments)]

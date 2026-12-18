@@ -2,7 +2,35 @@
 //! Exploratory calibration using training-group risks, not test-time labels.
 use super::*;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::io::Read;
+
+const LIMIT: u64 = 4 * 1024 * 1024;
+
+fn pinned_bytes(reader: impl Read, expected: &str) -> CausalLmResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT || format!("{:x}", Sha256::digest(&bytes)) != expected {
+        return Err("expected a trusted blend SHA-256 and at most 4 MiB".into());
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn pin_rejects_replaced_experts_and_trailing_bytes() {
+    let input = br#"{"experts":[1,2]}"#;
+    let pin = format!("{:x}", Sha256::digest(input));
+    assert_eq!(pinned_bytes(&input[..], &pin).unwrap(), input);
+    assert!(pinned_bytes(&br#"{"experts":[2,1]}"#[..], &pin).is_err());
+    let mut padded = input.to_vec();
+    padded.resize(LIMIT as usize, b' ');
+    let limit_pin = format!("{:x}", Sha256::digest(&padded));
+    assert!(pinned_bytes(&padded[..], &limit_pin).is_ok());
+    padded.push(b'!');
+    assert!(pinned_bytes(&padded[..], &limit_pin).is_err());
+    let full_pin = format!("{:x}", Sha256::digest(&padded));
+    assert!(pinned_bytes(&padded[..], &full_pin).is_err());
+}
 
 const READOUT: [f32; 3] = [0.70, 1.00, 1.18];
 const CONDITIONS: [&str; 6] = [
@@ -98,7 +126,7 @@ fn gates(model: &NativeCausalLm, source: &Fit) -> CausalLmResult<Experts> {
     Ok([a?, b?, c?])
 }
 
-pub fn report(run: bool) -> CausalLmResult<Value> {
+pub fn report(pin: Option<&str>) -> CausalLmResult<Value> {
     let (train, test) = fixture::rows();
     let models = FIT
         .into_iter()
@@ -117,11 +145,12 @@ pub fn report(run: bool) -> CausalLmResult<Value> {
         "train_predictions":3*3*calibration.len()*train.len(),
         "test_predictions":3*CONDITIONS.len()*probes.len()*test.len()
     }});
-    if !run {
+    let Some(pin) = pin else {
         return Ok(out);
-    }
-    let input = std::io::stdin().lock().take(4 * 1024 * 1024);
-    let source: Source = serde_json::from_reader(input)?;
+    };
+    let input = pinned_bytes(std::io::stdin().lock(), pin)?;
+    let source: Source = serde_json::from_slice(&input)?;
+    out["source_sha256"] = json!(pin);
     let canonical: Value = serde_json::from_slice(&serde_json::to_vec(&base["plan"])?)?;
     if source.plan != canonical || source.trials.each_ref().map(|t| t.seed) != [17, 41, 97] {
         return Err("expected the matching --blend-run output on stdin".into());

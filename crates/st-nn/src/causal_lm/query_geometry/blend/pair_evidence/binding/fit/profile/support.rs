@@ -28,7 +28,7 @@ impl QueryGeometryBlend {
     /// The two anchors are distinct calibration modes, not range limits.
     /// Each has triangular support with radius half their separation.
     /// Supply pre-binding coordinates, for example binding_source_affinities.
-    /// Pass the result as the route with endpoints [0., 1.] to
+    /// Pass the result as the route with endpoints `[0., 1.]` to
     /// routed_binding_mix_logits. No target labels or batch statistics enter.
     pub fn supported_binding_mix_weights(
         &self,

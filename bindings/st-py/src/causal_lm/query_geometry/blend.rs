@@ -116,7 +116,7 @@ fn binding_positions(value: &Bound<'_, PyAny>) -> PyResult<[usize; 3]> {
 }
 
 fn binding_gains<const N: usize>(gains: &Bound<'_, PyAny>) -> PyResult<[f64; N]> {
-    if gains.len()? != N {
+    if crate::channel_affine::sequence_len(gains)? != N {
         return Err(error(format!("expected {N} binding gains")));
     }
     let mut values = [0.; N];
@@ -168,7 +168,7 @@ enum MassMethod {
 }
 
 fn direction_ids(pairs: &Bound<'_, PyAny>, width: usize) -> PyResult<Vec<usize>> {
-    let count = pairs.len()?;
+    let count = crate::channel_affine::sequence_len(pairs)?;
     if count > width * QueryBindingReadout::MAX_RECORD_DIRECTIONS {
         return Err(error(match width {
             5 => "too many record direction sources",
@@ -473,7 +473,7 @@ impl BindingReadout {
         cue: &Bound<'_, PyAny>,
         fields: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        let count = fields.len()?;
+        let count = crate::channel_affine::sequence_len(fields)?;
         if count > QueryBindingReadout::MAX_CUE_ROUTE_FIELDS {
             return Err(error("too many cue route fields"));
         }
@@ -1189,7 +1189,7 @@ impl PyBlend {
     }
 
     fn mass_pairs(&self, pairs: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-        let n = pairs.len()?;
+        let n = crate::channel_affine::sequence_len(pairs)?;
         if n > self.0.pair_mass_logit_count(1).map_err(error)? {
             return Err(error("too many vocabulary pair IDs"));
         }
@@ -3227,7 +3227,7 @@ impl PyBlend {
     ) -> PyResult<Vec<f32>> {
         let rows = dimension(batch)?;
         let n = self.0.pair_mass_logit_count(rows).map_err(error)?;
-        if weights.len()? != 4 {
+        if crate::channel_affine::sequence_len(weights)? != 4 {
             return Err(error("expected four coupling coefficients"));
         }
         let mut fitted = [0.; 4];
@@ -3289,7 +3289,7 @@ impl PyBlend {
     ) -> PyResult<Vec<f32>> {
         let rows = dimension(batch)?;
         let n = self.0.pair_mass_logit_count(rows).map_err(error)?;
-        if scales.len()? != 4 {
+        if crate::channel_affine::sequence_len(scales)? != 4 {
             return Err(error("expected four fitted pair scales"));
         }
         let mut fitted = [0.; 4];
@@ -3470,7 +3470,7 @@ impl PyBlend {
         )?;
         let n = self
             .0
-            .prefill_pair_count(prompt_ids.len()?, budget)
+            .prefill_pair_count(crate::channel_affine::sequence_len(prompt_ids)?, budget)
             .map_err(error)?;
         let ids = tokens(prompt_ids, n)?;
         py.detach(|| self.0.prefill_pair(ids, budget))
@@ -3531,7 +3531,7 @@ impl PyBlend {
         let ids = tokens(
             prompt_ids,
             self.0
-                .prefill_count(prompt_ids.len()?, budget)
+                .prefill_count(crate::channel_affine::sequence_len(prompt_ids)?, budget)
                 .map_err(error)?,
         )?;
         py.detach(|| self.0.prefill_with_mode(ids, budget, mode))
@@ -3723,7 +3723,7 @@ impl BlendContext {
         cue: &Bound<'_, PyAny>,
         parameters: &Bound<'_, PyAny>,
     ) -> PyResult<(Vec<f32>, Vec<f32>)> {
-        let n = pairs.len()?;
+        let n = crate::channel_affine::sequence_len(pairs)?;
         if n > self.0.logit_values().len() {
             return Err(error("too many vocabulary pair IDs"));
         }
@@ -3742,7 +3742,7 @@ impl BlendContext {
         pairs: &Bound<'_, PyAny>,
         positions: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<f32>> {
-        let n = pairs.len()?;
+        let n = crate::channel_affine::sequence_len(pairs)?;
         if n > self.0.logit_values().len() {
             return Err(error("too many vocabulary pair IDs"));
         }
@@ -3753,7 +3753,7 @@ impl BlendContext {
     }
 
     fn pair_value_contrasts(&self, py: Python<'_>, pairs: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
-        let n = pairs.len()?;
+        let n = crate::channel_affine::sequence_len(pairs)?;
         if n > self.0.logit_values().len() {
             return Err(error("too many vocabulary pair IDs"));
         }
@@ -3785,7 +3785,7 @@ impl BlendContext {
     fn with_suffix(&self, py: Python<'_>, suffix_ids: &Bound<'_, PyAny>) -> PyResult<Self> {
         let n = self
             .0
-            .suffix_input_count(suffix_ids.len()?)
+            .suffix_input_count(crate::channel_affine::sequence_len(suffix_ids)?)
             .map_err(error)?;
         let ids = tokens(suffix_ids, n)?;
         py.detach(|| self.0.with_suffix(&ids))

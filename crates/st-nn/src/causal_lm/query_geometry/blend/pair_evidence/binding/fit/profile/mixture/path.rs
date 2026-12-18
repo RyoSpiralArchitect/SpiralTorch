@@ -117,7 +117,7 @@ impl QueryGeometryBlend {
     }
 
     /// Interpolate between two label-free vectors of mixture weights. Pass
-    /// the result to routed_binding_mix_logits with endpoints [0, 1].
+    /// the result to routed_binding_mix_logits with endpoints `[0, 1]`.
     pub fn binding_path_mix_weights(
         &self,
         rows: usize,
@@ -138,7 +138,7 @@ impl QueryGeometryBlend {
 
     /// Fit a single fraction on separate calibration rows. The start and
     /// end routers must mix the same two curves, before log normalization.
-    /// Returns [fraction, mean token CE improvement over start in nats].
+    /// Returns `[fraction, mean token CE improvement over start in nats]`.
     /// If there is no measurable improvement (<= 1e-12), keep the start.
     #[allow(clippy::too_many_arguments)]
     pub fn fit_soft_pair_binding_path(

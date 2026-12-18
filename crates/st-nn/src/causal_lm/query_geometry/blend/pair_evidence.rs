@@ -7,7 +7,7 @@ mod residual;
 mod tempering;
 
 impl QueryGeometryBlend {
-    /// Size of a row-major [batch, pairs] contrast buffer.
+    /// Size of a row-major `[batch, pairs]` contrast buffer.
     pub fn pair_contrast_count(&self, rows: usize, pairs: &[usize]) -> CausalLmResult<usize> {
         self.pair_mass_logit_count(rows)?;
         pair_mass::validate_pairs(self.pair_mass_logit_count(1)?, pairs)?;

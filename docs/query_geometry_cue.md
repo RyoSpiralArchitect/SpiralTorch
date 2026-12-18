@@ -69,11 +69,15 @@ cargo build --locked -p st-nn --features portable-host-lm --example query_geomet
 exe=target/debug/examples/query_geometry_cue
 "$exe" --blend-plan
 "$exe" --blend-run > blend.json
+blend_sha256=$(sha256sum blend.json | cut -d' ' -f1)
 "$exe" --switch-plan
-"$exe" --switch-run < blend.json > switch.json
+"$exe" --switch-run "$blend_sha256" < blend.json > switch.json
 ```
 
-Use fresh output paths; adjust `target` if using a separate Cargo target
+Record the digest when producing the trusted blend report. For a later
+replay, use that saved digest, not one computed from an unverified input.
+Only reports of at most 4 MiB are accepted. Use fresh output paths;
+adjust `target` if using a separate Cargo target
 directory. Both plans run without fitting or scoring. Each run emits the
 plan plus three trials, one per **order of the same data**. Read
 `trials[].reads[probe_index][arm_index]` using `plan.probe_q` and
@@ -1134,8 +1138,8 @@ current read, while a separate cue still selects the symbol?
 
 ```sh
 "$exe" --compass-switch-plan > switch-plan.json
-"$exe" --compass-switch-run > switch.json
-python bindings/st-py/tests/query_switch_transfer.py /path/to/spiraltorch_wasm.js switch.json
+"$exe" --compass-switch-run > compass_switch.json
+python bindings/st-py/tests/query_switch_transfer.py /path/to/spiraltorch_wasm.js compass_switch.json
 ```
 
 This is a constructed routing test. The oblique decoder has one head of
@@ -1239,8 +1243,8 @@ Neither the match flag nor the answer is given to the selector.
 
 ```sh
 "$exe" --compass-alignment-plan > alignment-plan.json
-"$exe" --compass-alignment-run > alignment.json
-python bindings/st-py/tests/query_switch_transfer.py /path/to/spiraltorch_wasm.js alignment.json
+"$exe" --compass-alignment-run > compass_alignment.json
+python bindings/st-py/tests/query_switch_transfer.py /path/to/spiraltorch_wasm.js compass_alignment.json
 ```
 
 Use the [causal V feature](projected_query_mixture.md#condition-the-switch-on-value-agreement).
@@ -1408,7 +1412,7 @@ Each digest covers the entire input file, including its trailing newline.
 "$exe" --compass-frozen-run "$parity_sha256" < parity.json > frozen.json
 sha256sum frozen.json
 # Record frozen_sha256 from this run before transferring the file.
-"$exe" --compass-frozen-score "$frozen_sha256" < frozen.json > scores.json
+"$exe" --compass-frozen-score "$frozen_sha256" < frozen.json > frozen_scores.json
 python bindings/st-py/tests/query_switch_transfer.py /path/to/spiraltorch_wasm.js frozen.json
 ```
 
@@ -1468,7 +1472,7 @@ evidence that the unmodified attention output preserves symbol identity.
 "$exe" --compass-mass-run "$parity_sha256" < parity.json > mass.json
 sha256sum mass.json
 # Pin mass_sha256 to the digest recorded for this file.
-"$exe" --compass-frozen-score "$mass_sha256" < mass.json > scores.json
+"$exe" --compass-frozen-score "$mass_sha256" < mass.json > mass_scores.json
 python bindings/st-py/tests/query_switch_transfer.py /path/to/spiraltorch_wasm.js mass.json
 ```
 

@@ -43,7 +43,7 @@ impl QueryGeometryBlend {
             .ok_or_else(|| "binding requires an expert with full query coordinates".into())
     }
 
-    /// One row-major [heads, head_width, head_width] bilinear map.
+    /// One row-major `[heads, head_width, head_width]` bilinear map.
     pub fn binding_weight_count(&self) -> CausalLmResult<usize> {
         let m = &self.experts[0].model;
         let c = &m.config;
@@ -94,7 +94,7 @@ impl QueryGeometryBlend {
     }
 
     /// Half the range of projected slot support across answer pairs per row.
-    /// This label-free coordinate in [0, 1] ignores common shifts and slot
+    /// This label-free coordinate in `[0, 1]` ignores common shifts and slot
     /// orientation. A single pair or constant support has zero spread.
     /// Accepts both forward_pair_binding and cached pair_binding_features.
     pub fn binding_item_spreads(
@@ -121,7 +121,7 @@ impl QueryGeometryBlend {
     }
 
     /// One soft read: as forward_pair_evidence, plus binding features for
-    /// zero-based [cue, left, right] positions shared across the batch.
+    /// zero-based `[cue, left, right]` positions shared across the batch.
     #[allow(clippy::type_complexity)]
     pub fn forward_pair_binding(
         &self,

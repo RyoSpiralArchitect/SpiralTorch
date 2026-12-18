@@ -7,15 +7,12 @@ impl QueryGeometryBlend {
     /// Bound both input snapshots and the training tape before a binding copies data.
     pub fn distill_input_counts(&self, shape: [usize; 2]) -> CausalLmResult<(usize, usize)> {
         let ids = self.input_count(shape, true)?;
-        let first = &self.experts[0];
-        first
-            .model
-            .router_checkpoints(first.config.layer, shape, 1)?;
+        self.check_feature_tape(shape)?;
         Ok((ids, self.pair_mass_logit_count(shape[0])?))
     }
 
     /// Mean KL(teacher || student) over the last position of each full prompt.
-    /// Supply detached raw logits [batch, vocabulary], not probabilities or
+    /// Supply detached raw logits `[batch, vocabulary]`, not probabilities or
     /// answer IDs. Gradients affect only this blend's selector parameters.
     pub fn distill_loss_gradients(
         &self,

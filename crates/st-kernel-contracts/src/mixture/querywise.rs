@@ -92,9 +92,9 @@ fn unique_peak(weights: &[f32]) -> Option<usize> {
 /// Inference only. This read has no softmax pullback.
 #[derive(Debug)]
 pub struct QuerywiseSelection {
-    /// Effective weights in [B,H,Q,K] order.
+    /// Effective weights in `[B,H,Q,K]` order.
     pub weights: Vec<f32>,
-    /// Selected scores in [B,H,Q,S] order, before masking and attention.
+    /// Selected scores in `[B,H,Q,S]` order, before masking and attention.
     pub output: Vec<f32>,
 }
 
@@ -281,7 +281,7 @@ impl QuerywiseMixtureForward {
             .map(|(local, [scale, _])| (local, scale))
     }
 
-    /// Derivatives of [component multiplier, additive suffix self bias].
+    /// Derivatives of `[component multiplier, additive suffix self bias]`.
     /// No score table or rounded f32 component gradients in either reduction.
     pub fn backward_attention_and_controls(
         &self,

@@ -96,7 +96,7 @@ impl Features {
     }
 }
 
-/// Per-head [intercept, slopes...] for channel 0 vs 1. The gate features
+/// Per-head `[intercept, slopes...]` for channel 0 vs 1. The gate features
 /// and the two scores it mixes are independent, immutable choices.
 #[derive(Clone, Debug)]
 pub struct QueryGeometryRouter {
@@ -111,8 +111,8 @@ pub struct QueryGeometryRouter {
 #[derive(Debug)]
 pub struct QueryGeometryRead {
     pub logits: Tensor,
-    /// Binding-attention reads return [B,T] position probabilities. For
-    /// decoder routes this is [B,H,T,K] even on last-only reads: two
+    /// Binding-attention reads return `[B,T]` position probabilities. For
+    /// decoder routes this is `[B,H,T,K]` even on last-only reads: two
     /// channels per gate, or three experts per blend.
     pub weights: Vec<f32>,
 }
@@ -210,7 +210,7 @@ impl QueryGeometryRouter {
 }
 
 impl NativeCausalLm {
-    /// Validate scalars and size before clients copy [H,1+D] parameters.
+    /// Validate scalars and size before clients copy `[H,1+D]` parameters.
     pub fn query_geometry_parameter_count(
         &self,
         cfg: QueryGeometryConfig,
@@ -218,7 +218,7 @@ impl NativeCausalLm {
         self.gate_count(cfg, Features::Components)
     }
 
-    /// Validate before copying energy gate parameters [H,2].
+    /// Validate before copying energy gate parameters `[H,2]`.
     pub fn query_energy_parameter_count(&self, cfg: QueryGeometryConfig) -> CausalLmResult<usize> {
         self.gate_count(cfg, Features::Energy)
     }
@@ -310,7 +310,7 @@ impl QueryGeometryRouter {
             .width(self.model.config.width / self.model.config.heads)
     }
 
-    /// Replace both distances by [-g*r, +g*r] where r = ||u_source||^2.
+    /// Replace both distances by `[-g*r, +g*r]` where r = ||u_source||^2.
     /// One scalar per source and head, independent of coordinate orientation.
     pub fn with_signed_source_energy(&self) -> Self {
         Self {
@@ -324,7 +324,7 @@ impl QueryGeometryRouter {
     }
 
     /// Return a new snapshot with the same innovation gate but no distances.
-    /// For every head, score source j with [-g*u_j[axis], +g*u_j[axis]],
+    /// For every head, score source j with `[-g*u_j[axis], +g*u_j[axis]]`,
     /// where u is its bounded query, not K, and g = softplus(raw_gain).
     /// Radius and curvature remain validated but do not affect these scores.
     /// Start a fresh cache for this gate.

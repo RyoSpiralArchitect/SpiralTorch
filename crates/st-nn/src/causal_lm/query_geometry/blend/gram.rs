@@ -112,7 +112,7 @@ fn solve(gram: &[f64], stride: usize, damping: f64, directions: &mut [f64]) -> C
 }
 
 impl QueryGeometryBlendLoss {
-    /// Mean x x^T on supervised queries, [head, coefficient, coefficient],
+    /// Mean x x^T on supervised queries, `[head, coefficient, coefficient]`,
     /// row major. x starts with 1 and follows the selector's stored order.
     pub fn feature_gram(&self) -> &[f64] {
         &self.moments.gram

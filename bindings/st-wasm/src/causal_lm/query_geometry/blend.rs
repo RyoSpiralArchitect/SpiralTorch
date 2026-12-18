@@ -686,7 +686,7 @@ impl QueryBindingReadout {
             .collect()
     }
 
-    #[wasm_bindgen(getter, js_name=recordQueryFieldRule)]
+    #[wasm_bindgen(getter, js_name=recordQueryFieldRule, unchecked_return_type = "'ambient' | 'parallel' | undefined")]
     pub fn record_query_field_rule(&self) -> Option<String> {
         self.0
             .record_query_field_rule()
@@ -981,8 +981,15 @@ impl QueryBindingReadout {
         #[wasm_bindgen(unchecked_param_type = "number")] cue: &JsValue,
     ) -> Result<usize, JsValue> {
         let [rows, steps] = dimensions(rows, steps)?;
+        if !(1..=WINDOW_IDS).contains(&steps) {
+            return Err(js_error("read length exceeds WASM input budget"));
+        }
         self.0
-            .read_batch_size(rows, steps, js_u32(cue, "cue")? as usize)
+            .read_batch_size(
+                rows.min(WINDOW_IDS / steps),
+                steps,
+                js_u32(cue, "cue")? as usize,
+            )
             .map_err(js_error)
     }
 
@@ -1268,14 +1275,6 @@ struct BindingInputs {
     features: Vec<f32>,
 }
 
-fn logit_snapshot(value: &JsValue, count: usize) -> Result<Vec<f32>, JsValue> {
-    let data = crate::query_mixture::stable_bounded(value, count, &wasm_bindgen::memory())?;
-    if data.length() as usize != count {
-        return Err(js_error("expected one logit row per prompt"));
-    }
-    Ok(data.to_vec())
-}
-
 fn swap_flag(swapped: &JsValue) -> Result<bool, JsValue> {
     swapped
         .as_bool()
@@ -1406,9 +1405,9 @@ impl QueryGeometryBlend {
         if n != self.0.input_count(shape, true).map_err(js_error)? || m != shape[0] {
             return Err(js_error("wrong binding attention input or target length"));
         }
-        let pairs = self.mass_pairs(pairs)?;
         let size = self.binding_attention_parameter_count()?;
         let params = crate::query_mixture::stable(parameters, size, &wasm_bindgen::memory())?;
+        let pairs = self.mass_pairs(pairs)?;
         Ok(MatchedCalibration {
             ids: snapshot_ids(ids),
             shape,
@@ -1864,7 +1863,6 @@ impl QueryGeometryBlend {
         pairs: &Uint32Array,
     ) -> Result<Vec<f32>, JsValue> {
         let n = self.0.pair_mass_logit_count(1).map_err(js_error)?;
-        let pairs = self.mass_pairs(pairs)?;
         let reference =
             crate::query_mixture::stable_bounded(reference, n, &wasm_bindgen::memory())?;
         let candidate =
@@ -1872,6 +1870,7 @@ impl QueryGeometryBlend {
         if reference.length() as usize != n || candidate.length() as usize != n {
             return Err(js_error("expected one row per logit input"));
         }
+        let pairs = self.mass_pairs(pairs)?;
         self.0
             .pair_mass_logits(&reference.to_vec(), &candidate.to_vec(), &pairs)
             .map_err(js_error)
@@ -1889,15 +1888,20 @@ impl QueryGeometryBlend {
     ) -> Result<Vec<f32>, JsValue> {
         let rows = js_u32(batch, "batch")? as usize;
         let n = self.0.pair_mass_logit_count(rows).map_err(js_error)?;
+        let memory = wasm_bindgen::memory();
+        let reference = crate::query_mixture::stable(reference, n, &memory)?;
+        let first = crate::query_mixture::stable(first, n, &memory)?;
+        let second = crate::query_mixture::stable(second, n, &memory)?;
+        let (second_pairs, _) = pinned(second_pairs)?;
         let left = self.mass_pairs(first_pairs)?;
-        let right = self.mass_pairs(second_pairs)?;
+        let right = self.mass_pairs(&second_pairs)?;
         self.0
             .compose_pair_mass_logits(
                 rows,
-                &logit_snapshot(reference, n)?,
-                &logit_snapshot(first, n)?,
+                &reference.to_vec(),
+                &first.to_vec(),
                 &left,
-                &logit_snapshot(second, n)?,
+                &second.to_vec(),
                 &right,
             )
             .map_err(js_error)
@@ -1915,6 +1919,9 @@ impl QueryGeometryBlend {
     ) -> Result<Vec<f64>, JsValue> {
         let rows = js_u32(batch, "batch")? as usize;
         let n = self.0.pair_mass_logit_count(rows).map_err(js_error)?;
+        let memory = wasm_bindgen::memory();
+        let baseline = crate::query_mixture::stable(baseline, n, &memory)?;
+        let candidate = crate::query_mixture::stable(candidate, n, &memory)?;
         let (targets, count) = pinned(targets)?;
         let (alternatives, other) = pinned(alternatives)?;
         if count != rows || other != rows {
@@ -1924,8 +1931,8 @@ impl QueryGeometryBlend {
         self.0
             .fit_soft_switch_gate(
                 rows,
-                &logit_snapshot(baseline, n)?,
-                &logit_snapshot(candidate, n)?,
+                &baseline.to_vec(),
+                &candidate.to_vec(),
                 &snapshot_ids(targets),
                 &snapshot_ids(alternatives),
                 &probabilities.to_vec(),
@@ -1944,11 +1951,14 @@ impl QueryGeometryBlend {
     ) -> Result<Vec<f32>, JsValue> {
         let rows = js_u32(batch, "batch")? as usize;
         let n = self.0.pair_mass_logit_count(rows).map_err(js_error)?;
+        let memory = wasm_bindgen::memory();
+        let baseline = crate::query_mixture::stable(baseline, n, &memory)?;
+        let candidate = crate::query_mixture::stable(candidate, n, &memory)?;
         self.0
             .switch_gate_logits(
                 rows,
-                &logit_snapshot(baseline, n)?,
-                &logit_snapshot(candidate, n)?,
+                &baseline.to_vec(),
+                &candidate.to_vec(),
                 number(threshold)?,
             )
             .map_err(js_error)
@@ -1965,6 +1975,9 @@ impl QueryGeometryBlend {
     ) -> Result<Vec<f32>, JsValue> {
         let rows = js_u32(batch, "batch")? as usize;
         let n = self.0.pair_mass_logit_count(rows).map_err(js_error)?;
+        let memory = wasm_bindgen::memory();
+        let reference = crate::query_mixture::stable(reference, n, &memory)?;
+        let logits = crate::query_mixture::stable(logits, n, &memory)?;
         let (targets, count) = pinned(targets)?;
         if count != rows {
             return Err(js_error("expected one target per row"));
@@ -1973,8 +1986,8 @@ impl QueryGeometryBlend {
         self.0
             .fit_matched_binding_prior(
                 rows,
-                &logit_snapshot(reference, n)?,
-                &logit_snapshot(logits, n)?,
+                &reference.to_vec(),
+                &logits.to_vec(),
                 &snapshot_ids(targets),
                 &pairs,
             )
@@ -1991,11 +2004,14 @@ impl QueryGeometryBlend {
     ) -> Result<Vec<f32>, JsValue> {
         let rows = js_u32(batch, "batch")? as usize;
         let n = self.0.pair_mass_logit_count(rows).map_err(js_error)?;
-        let pairs = self.mass_pairs(pairs)?;
+        let memory = wasm_bindgen::memory();
+        let logits = crate::query_mixture::stable(logits, n, &memory)?;
+        let (pairs, _) = pinned(pairs)?;
         let offsets =
             crate::query_mixture::stable(offsets, pairs.len() / 2, &wasm_bindgen::memory())?;
+        let pairs = self.mass_pairs(&pairs)?;
         self.0
-            .binding_prior_logits(rows, &logit_snapshot(logits, n)?, &pairs, &offsets.to_vec())
+            .binding_prior_logits(rows, &logits.to_vec(), &pairs, &offsets.to_vec())
             .map_err(js_error)
     }
 
@@ -2010,10 +2026,12 @@ impl QueryGeometryBlend {
     ) -> Result<Vec<f32>, JsValue> {
         let rows = js_u32(batch, "batch")? as usize;
         let n = self.0.pair_mass_logit_count(rows).map_err(js_error)?;
+        let memory = wasm_bindgen::memory();
+        let logits = crate::query_mixture::stable(logits, n, &memory)?;
         let pairs = self.mass_pairs(pairs)?;
         let scales = [number(between)?, number(within)?];
         self.0
-            .pair_scale_logits(rows, &logit_snapshot(logits, n)?, &pairs, scales)
+            .pair_scale_logits(rows, &logits.to_vec(), &pairs, scales)
             .map_err(js_error)
     }
 
@@ -2028,6 +2046,9 @@ impl QueryGeometryBlend {
     ) -> Result<Vec<f64>, JsValue> {
         let rows = js_u32(batch, "batch")? as usize;
         let n = self.0.pair_mass_logit_count(rows).map_err(js_error)?;
+        let memory = wasm_bindgen::memory();
+        let logits = crate::query_mixture::stable(logits, n, &memory)?;
+        let teacher_logits = crate::query_mixture::stable(teacher_logits, n, &memory)?;
         let tied = tied
             .as_bool()
             .ok_or_else(|| js_error("expected boolean tied"))?;
@@ -2035,8 +2056,8 @@ impl QueryGeometryBlend {
         self.0
             .fit_pair_scales(
                 rows,
-                &logit_snapshot(logits, n)?,
-                &logit_snapshot(teacher_logits, n)?,
+                &logits.to_vec(),
+                &teacher_logits.to_vec(),
                 &pairs,
                 tied,
             )
@@ -2454,9 +2475,9 @@ impl QueryGeometryBlend {
         if n != self.0.input_count(shape, true).map_err(js_error)? {
             return Err(js_error("wrong binding attention input length"));
         }
-        let pairs = self.mass_pairs(pairs)?;
         let size = self.binding_attention_parameter_count()?;
         let params = crate::query_mixture::stable(parameters, size, &wasm_bindgen::memory())?;
+        let pairs = self.mass_pairs(pairs)?;
         self.0
             .forward_binding_attention(
                 &snapshot_ids(ids),
@@ -3957,13 +3978,16 @@ impl QueryGeometryBlend {
     ) -> Result<Vec<f64>, JsValue> {
         let rows = js_u32(batch, "batch")? as usize;
         let n = self.0.pair_mass_logit_count(rows).map_err(js_error)?;
+        let memory = wasm_bindgen::memory();
+        let logits = crate::query_mixture::stable(logits, n, &memory)?;
+        let teacher_logits = crate::query_mixture::stable(teacher_logits, n, &memory)?;
         let pairs = self.mass_pairs(pairs)?;
         let scales = [number(between)?, number(within)?];
         self.0
             .pair_scale_gradients(
                 rows,
-                &logit_snapshot(logits, n)?,
-                &logit_snapshot(teacher_logits, n)?,
+                &logits.to_vec(),
+                &teacher_logits.to_vec(),
                 &pairs,
                 scales,
             )
@@ -3981,16 +4005,14 @@ impl QueryGeometryBlend {
     ) -> Result<QueryGeometryBlendLoss, JsValue> {
         let shape = dimensions(batch, steps)?;
         let (count, n) = self.0.distill_input_counts(shape).map_err(js_error)?;
+        let memory = wasm_bindgen::memory();
+        let teacher_logits = crate::query_mixture::stable(teacher_logits, n, &memory)?;
         let (ids, size) = pinned(prompts)?;
         if size != count {
             return Err(js_error("wrong distillation prompt length"));
         }
         self.0
-            .distill_loss_gradients(
-                &snapshot_ids(ids),
-                shape,
-                &logit_snapshot(teacher_logits, n)?,
-            )
+            .distill_loss_gradients(&snapshot_ids(ids), shape, &teacher_logits.to_vec())
             .map(QueryGeometryBlendLoss)
             .map_err(js_error)
     }
@@ -4015,13 +4037,13 @@ impl QueryGeometryBlend {
         {
             return Err(js_error("wrong paired blend window length"));
         }
-        let pairs = self.mass_pairs(pairs)?;
         let count = self.0.pair_mass_logit_count(shape[0]).map_err(js_error)?;
         let reference =
             crate::query_mixture::stable_bounded(reference, count, &wasm_bindgen::memory())?;
         if reference.length() as usize != count {
             return Err(js_error("expected one reference row per window"));
         }
+        let pairs = self.mass_pairs(pairs)?;
         self.0
             .paired_mass_loss_gradients(&snapshot_ids(ids), shape, mix, &reference.to_vec(), &pairs)
             .map(QueryGeometryBlendLoss)

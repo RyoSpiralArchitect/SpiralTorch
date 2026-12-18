@@ -47,7 +47,7 @@ impl QueryGeometryBlend {
             .apply(strength)
     }
 
-    /// Minimize token CE over a single shared attenuation in [0,1] before
+    /// Minimize token CE over a single shared attenuation in `[0,1]` before
     /// fitting any subsequent correction. All-one contrasts fit a uniform control.
     pub fn fit_pair_tempering(
         &self,

@@ -6,7 +6,7 @@ impl QueryGeometryBlend {
     /// Maximum total rows (observed plus candidate) in a single group design.
     pub const MAX_BINDING_DESIGN_ROWS: usize = 1 << 17;
 
-    /// Flat row-major [rows, 2] square-root factors of the token CE Hessian
+    /// Flat row-major `[rows, 2]` square-root factors of the token CE Hessian
     /// at weak = strong = reference_gain. No target IDs enter the design.
     /// For row u the information matrix is u u^T, not diag(u).
     pub fn binding_curve_factors(
@@ -22,7 +22,7 @@ impl QueryGeometryBlend {
     }
 
     /// Hessian factors with an optional routing coordinate t. The
-    /// opposition a sets the amplitude, while [1-t,t] sets the direction.
+    /// opposition a sets the amplitude, while `[1-t,t]` sets the direction.
     #[allow(clippy::too_many_arguments)]
     pub fn binding_curve_factors_on(
         &self,
