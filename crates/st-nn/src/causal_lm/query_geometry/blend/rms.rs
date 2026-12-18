@@ -44,7 +44,7 @@ fn balance_slopes(head: &mut [f64], errors: &[f64], moments: &[f64], damping: f6
 
 impl QueryGeometryBlendLoss {
     /// Mean of each squared feature over queries with a supervised shifted label.
-    /// Flat [head, feature], in slope order, excluding the intercept.
+    /// Flat `[head, feature]`, in slope order, excluding the intercept.
     pub fn feature_mean_squares(&self) -> &[f64] {
         &self.moments.squares
     }

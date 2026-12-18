@@ -9,11 +9,11 @@ pub(super) const TRIALS: usize = 5;
 pub struct RankedChartStep {
     /// First radius to try, in (0, 1].
     pub radius: f64,
-    /// Minimum retained fraction of each original winning gap, in [0, 1].
+    /// Minimum retained fraction of each original winning gap, in `[0, 1]`.
     pub retain: f64,
     /// Optional absolute bound on the rounded unseen slope norm.
     pub max_unseen_norm: Option<f64>,
-    /// Fraction of conflicting descent to remove before normalization, in [0, 1].
+    /// Fraction of conflicting descent to remove before normalization, in `[0, 1]`.
     pub margin_steering: f64,
 }
 

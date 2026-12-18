@@ -67,7 +67,7 @@ impl MetricProduct {
     }
 
     /// Run 1..=8 independent policy SGD steps per distance on the same
-    /// masked batch at [intercept, slope] rates. All trials start with the
+    /// masked batch at `[intercept, slope]` rates. All trials start with the
     /// original gate. No chart gradients or updates. Compare endpoints, not
     /// improvement from baseline or held-out accuracy. No mutation or replay.
     pub fn fit_metric_policy(

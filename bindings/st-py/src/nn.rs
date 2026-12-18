@@ -11070,6 +11070,7 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
             "QueryFrameAlignment",
             "QueryBindingReadout",
             "QueryBindingCalibration",
+            "QueryBindingTransport",
             "QueryGeometryAdamW",
             "QueryGeometryLoss",
             "QueryGeometryContext",

@@ -155,7 +155,7 @@ impl QueryGeometryBlend {
     }
 
     /// Re-express Q, K, innovation slopes and selector directions under
-    /// x' = R x. Flat row-major [heads, head_width, head_width]. No cache
+    /// x' = R x. Flat row-major `[heads, head_width, head_width]`. No cache
     /// or optimizer state is transferred. Fixed source axes and frozen Q/K
     /// biases must be invariant. The original blend remains unchanged.
     pub fn with_query_frame(&self, frame: &[f32]) -> CausalLmResult<Self> {

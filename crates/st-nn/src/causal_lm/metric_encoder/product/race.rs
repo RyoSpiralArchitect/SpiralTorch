@@ -11,7 +11,7 @@ pub struct ProductMetricRace {
     pub metrics: Vec<ProductMetric>,
     /// Number of policy updates per candidate through the decision round.
     pub updates: Vec<usize>,
-    /// Each candidate contributes updates[i] + 1 CE values, including the
+    /// Each candidate contributes updates`[i]` + 1 CE values, including the
     /// score at elimination or at H. There are no forecast values in here.
     pub trace: Vec<f32>,
     pub selected: usize,

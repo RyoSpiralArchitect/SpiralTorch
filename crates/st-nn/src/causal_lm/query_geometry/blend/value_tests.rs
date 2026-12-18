@@ -120,6 +120,43 @@ fn fit_pair_scales_separates_conditional_targets_and_ties_the_control() -> Causa
 }
 
 #[test]
+fn narrow_pair_scale_and_unrepresentable_pair_mass() -> CausalLmResult<()> {
+    let m = gradient_model();
+    let [a, b, c] = experts(&m);
+    let p = a.blend(&b, &c, P.to_vec())?;
+    let mut z = vec![0.; p.pair_mass_logit_count(1)?];
+    let mut teacher = z.clone();
+    z[1] = -2f32.powi(34);
+    teacher[1] = -8.;
+    let scale = p.fit_pair_scales(1, &z, &teacher, &[0, 1], false)?;
+    assert!((scale[1] * 2f64.powi(34) - 8.).abs() < 1e-7);
+    z.fill(0.);
+    teacher[0] = 2f32.powi(30);
+    teacher[1] = 0.;
+    teacher[2] = teacher[0];
+    assert!(p.pair_mass_logits(&teacher, &z, &[0, 1]).is_err());
+    Ok(())
+}
+
+#[test]
+fn radial_odd_checkpoint_bound_counts_four_features_per_head() -> CausalLmResult<()> {
+    for (limit, fits) in [(159, false), (160, true)] {
+        let mut m = gradient_model();
+        // 8 tokens * (3 replay states * 4 channels + 2 heads * 4 features).
+        m.limits.max_training_checkpoint_elements = limit;
+        let [a, b, c] = experts(&m);
+        let p = a
+            .blend(&b, &c, P.to_vec())?
+            .with_query_directions(&[0.6, 0.8, -0.8, 0.6])?
+            .with_value_alignment(RadialOdd)?;
+        assert_eq!(p.loss_input_count([2, 5], false).is_ok(), fits);
+        assert_eq!(p.paired_loss_input_count([2, 5], 0.5).is_ok(), fits);
+        assert_eq!(p.distill_input_counts([2, 4]).is_ok(), fits);
+    }
+    Ok(())
+}
+
+#[test]
 fn fit_pair_scales_respects_background_and_flat_axes() -> CausalLmResult<()> {
     let m = gradient_model();
     let [a, b, c] = experts(&m);

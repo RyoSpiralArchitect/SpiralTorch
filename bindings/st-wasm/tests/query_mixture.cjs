@@ -383,6 +383,10 @@ function queryGeometry() {
                     assert.equal(twin.cueResponse, undefined);
                     assert.equal(twin.cueResponseMix, 0);
                     assert.equal(twin.readBatchSize(2,4,2), 2);
+                    const batchLimit = twin.readBatchSize(16385, 4, 2);
+                    assert.ok(batchLimit > 0 && batchLimit <= 16384);
+                    const batchRead = twin.forward(new Uint32Array(4 * batchLimit), batchLimit, 4, 2);
+                    batchRead.free();
                     for (const bad of [[0,4,2],[true,4,2],[2,4,1],[2,4,4]]) {
                         assert.throws(()=>twin.readBatchSize(...bad));
                     }

@@ -67,7 +67,7 @@ impl ProjectivePlane {
         Ok(())
     }
 
-    /// Left multiply rows (a,b) by [[cos,-sin],[sin,cos]]. Angles in radians.
+    /// Left multiply rows (a,b) by `[[cos,-sin],[sin,cos]]`. Angles in radians.
     pub fn rotated(self, p: &[f32], angle: f64) -> Result<Vec<f32>, ProjectivePlaneError> {
         self.validate(p)?;
         if !angle.is_finite() {

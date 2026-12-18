@@ -92,7 +92,7 @@ impl QueryBindingTransport {
         self.blend.binding_feature_count(rows, self.pairs.len())
     }
 
-    /// Agreement in [-1,1]. Normalize before transport, never after it:
+    /// Agreement in `[-1,1]`. Normalize before transport, never after it:
     /// projecting away an unsupported component must lower the score.
     pub fn alignments(
         &self,

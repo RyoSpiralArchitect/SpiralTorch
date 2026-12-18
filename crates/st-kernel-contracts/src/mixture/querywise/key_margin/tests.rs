@@ -40,7 +40,7 @@ fn tight_bound_comes_from_a_slot_other_than_the_winners_runner_up() {
     assert!(tape.output()[2] > tape.output()[0]);
     assert!((y.weights[1] - 0.4 / 3.).abs() < 1e-6);
     assert!(y.output[0] - y.output[2] >= 1. && y.output[0] - y.output[1] >= 1.);
-    for (row, &v) in x.chunks_exact(2).zip(&y.output) {
+    for (row, &v) in x.as_chunks::<2>().0.iter().zip(&y.output) {
         assert_eq!(v, row[0] * y.weights[0] + row[1] * y.weights[1]);
     }
     let (_, full) = read(&x, [2f32.ln(), 0.], &[0.; 3], 2, 0, 1.);
@@ -100,7 +100,7 @@ fn all_heads_offsets_and_lags_preserve_the_actual_f32_gap() {
                     .clone()
                     .into_key_margin(att, &q, &k, lag, KeyMargin::new(retain).unwrap())
                     .unwrap();
-                for (i, w) in tape.weights().chunks_exact(3).enumerate() {
+                for (i, w) in tape.weights().as_chunks::<3>().0.iter().enumerate() {
                     let e = unique_peak(w).unwrap();
                     let n = i % 4 + offset + 1;
                     if n == 1 {

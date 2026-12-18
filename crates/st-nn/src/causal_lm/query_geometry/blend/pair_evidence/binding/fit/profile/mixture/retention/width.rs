@@ -8,9 +8,9 @@ const TIE_NATS: f64 = 1e-12;
 impl QueryGeometryBlend {
     /// Select a shared center width while keeping both routers and the
     /// retention fractions frozen. Use calibration rows, not check labels.
-    /// Returns [width, mean token CE improvement over width 1 in nats].
+    /// Returns `[width, mean token CE improvement over width 1 in nats]`.
     /// Widths are 0, 1/32, ..., 1. Prefer the widest within 1e-12 of best.
-    /// An uninformative batch therefore returns [1, 0].
+    /// An uninformative batch therefore returns `[1, 0]`.
     #[allow(clippy::too_many_arguments)]
     pub fn fit_soft_pair_binding_width(
         &self,
