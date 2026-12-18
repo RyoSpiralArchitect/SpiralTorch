@@ -2460,6 +2460,34 @@ impl PyNativeCausalLm {
         .map_err(error)
     }
 
+    /// Restore a trained router and both AdamW moment pairs together.
+    fn restore_query_adamw(
+        &self,
+        py: Python<'_>,
+        payload: &Bound<'_, PyBytes>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyQueryAdamW> {
+        let pin = session_input::pin(expected_id)?;
+        let bytes = payload.as_bytes();
+        py.detach(|| self.inner.restore_query_adamw(bytes, &pin))
+            .map(query_geometry::PyQueryAdamW)
+            .map_err(error)
+    }
+
+    /// Restore gate and QKV weights on this base using a separately trusted digest.
+    fn restore_query_geometry(
+        &self,
+        py: Python<'_>,
+        payload: &Bound<'_, PyBytes>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyGate> {
+        let pin = session_input::pin(expected_id)?;
+        let bytes = payload.as_bytes();
+        py.detach(|| self.inner.restore_query_geometry(bytes, &pin))
+            .map(query_geometry::PyGate)
+            .map_err(error)
+    }
+
     /// Bind [heads,1+head_dim] innovation parameters to this model snapshot.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (layer, parameters, *, curvature, radius, raw_gain, decay))]
@@ -2476,10 +2504,28 @@ impl PyNativeCausalLm {
             &self.inner,
             layer,
             parameters,
-            curvature,
-            radius,
-            raw_gain,
-            decay,
+            [curvature, radius, raw_gain, decay],
+            false,
+        )
+    }
+
+    /// Bind [heads, 2] intercept and innovation-energy slope pairs.
+    #[pyo3(signature = (layer, parameters, *, curvature, radius, raw_gain, decay))]
+    fn query_energy(
+        &self,
+        layer: &Bound<'_, PyAny>,
+        parameters: &Bound<'_, PyAny>,
+        curvature: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+        raw_gain: &Bound<'_, PyAny>,
+        decay: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyGate> {
+        query_geometry::bind(
+            &self.inner,
+            layer,
+            parameters,
+            [curvature, radius, raw_gain, decay],
+            true,
         )
     }
 

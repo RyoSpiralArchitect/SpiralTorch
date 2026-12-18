@@ -6,7 +6,9 @@
 mod causal;
 mod metric_pair;
 pub(crate) use causal::check_read_budget;
-pub use causal::{CausalRead, CausalReadPlan, ProjectedRouter, RouterError, RouterGradients};
+pub use causal::{
+    CausalRead, CausalReadGradients, CausalReadPlan, ProjectedRouter, RouterError, RouterGradients,
+};
 pub(crate) use metric_pair::MetricHistory;
 pub use metric_pair::{MetricPairError, MetricPairPlan};
 

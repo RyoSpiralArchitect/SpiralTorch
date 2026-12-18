@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn equal_keys_cancel_even_when_no_single_score_derivative_is_small() {
+    let shape = [1, 1, 3, 1];
+    let spec = AttentionSpec::new(
+        &shape,
+        &shape,
+        &shape,
+        1.,
+        AttentionMask::Causal { query_offset: 0 },
+    )
+    .unwrap();
+    let big = 2f32.powi(60);
+    let k = [big; 3];
+    let v = [1., 0., 0.];
+    let up = [0., 0., 1.];
+    let g = attention_key_lag_vjp_reference(spec, &[0.; 3], &k, &v, None, None, &up, 2).unwrap();
+    assert_eq!(g.query, [0.; 3]);
+    let materialized = attention_vjp_reference(spec, &[0.; 3], &k, &v, None, None, &up).unwrap();
+    assert_eq!(materialized.query, g.query);
+    for lag in [0, 2] {
+        let (g, pair) =
+            routed_attention_vjp_reference(spec, &[0.; 3], &k, &v, &[0.; 9], &up, lag).unwrap();
+        assert_eq!(g.query, [0.; 3]);
+        assert!(g.pair_bias.is_none());
+        assert_eq!(pair, [0., 0., 0., 0., 0., 0., 2. / 9., -1. / 9., -1. / 9.]);
+    }
+}
+
+#[test]
 fn lag_matches_materialized_keys_and_their_scatter_adjoint() {
     let spec = AttentionSpec::new(
         &[2, 2, 2, 2],

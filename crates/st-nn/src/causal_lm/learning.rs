@@ -158,7 +158,11 @@ pub(super) enum DecoderTarget<'a> {
     Joint,
     Projection(&'a mut dyn projection_probe::ProjectionCapture),
     QkvWeight(&'a mut Option<Tensor>),
-    Router(&'a ProjectedRouter, &'a mut Option<RouterGradients>),
+    Router(
+        &'a ProjectedRouter,
+        &'a mut Option<RouterGradients>,
+        Option<query_geometry::JointQkv<'a>>,
+    ),
 }
 
 fn geometry_pullback(
@@ -703,7 +707,7 @@ impl NativeCausalLm {
         for index in (first_layer..self.config.layers).rev() {
             let input = checkpoints.pop().unwrap();
             let pair_bias = match &target {
-                DecoderTarget::Router(router, _) if index == first_layer => {
+                DecoderTarget::Router(router, ..) if index == first_layer => {
                     Some(router.mixture().output())
                 }
                 _ => None,
@@ -773,7 +777,10 @@ impl NativeCausalLm {
         // This side connection bypasses the MLP and the attention output projection.
         // A gate-only terminal update must not evaluate its unused source adjoint.
         let reach_values = index > first_layer
-            || matches!(target, DecoderTarget::QkvWeight(_))
+            || matches!(
+                target,
+                DecoderTarget::QkvWeight(_) | DecoderTarget::Router(_, _, Some(_))
+            )
             || matches!(target,DecoderTarget::Projection(p) if p.site()!=CausalLmProjectionSite::Output);
         // The attention-valued side read depends on the score router. A
         // fixed or uniform read only depends on V, which stays frozen here.
@@ -849,30 +856,30 @@ impl NativeCausalLm {
             d_merge = d_merge.add_with_backend(extra, TensorUtilBackend::Cpu)?;
         }
         let [d_heads] = self.split_heads::<1>(&d_merge, shape)?;
-        if let DecoderTarget::Router(router, result) = target {
-            if index == first_layer {
-                let local = router.mixture().backward_attention(
-                    self.attention_spec(index, shape)?,
-                    &cache.qkv[0],
-                    &cache.qkv[1],
-                    &cache.qkv[2],
-                    &d_heads,
-                    self.key_lag_at(index),
-                )?;
-                **result = Some(router.gradients(local));
-                return Ok(None);
+        let spec = self.attention_spec(index, shape)?;
+        let lag = self.key_lag_at(index);
+        let [query, key, value] = &cache.qkv;
+        let mut d_qkv = match target {
+            DecoderTarget::Router(router, result, joint) if index == first_layer => {
+                let mix = router.mixture();
+                let Some(joint) = joint else {
+                    let local = mix.backward_attention(spec, query, key, value, &d_heads, lag)?;
+                    **result = Some(router.gradients(local));
+                    return Ok(None);
+                };
+                let (local, mut direct, scores) =
+                    mix.backward_attention_with_scores(spec, query, key, value, &d_heads, lag)?;
+                let gradient = router.gradients(local);
+                joint
+                    .pass
+                    .add_query_vjp(query, &gradient, scores, &mut direct.query)?;
+                **result = Some(gradient);
+                direct
             }
-        }
-        let mut d_qkv = attention_key_lag_vjp_reference(
-            self.attention_spec(index, shape)?,
-            &cache.qkv[0],
-            &cache.qkv[1],
-            &cache.qkv[2],
-            None,
-            None,
-            &d_heads,
-            self.key_lag_at(index),
-        )?;
+            _ => {
+                attention_key_lag_vjp_reference(spec, query, key, value, None, None, &d_heads, lag)?
+            }
+        };
         if let Some((route, extra)) = value_side {
             if route != crate::geometry_artifact::AttentionValueRoute::Attention {
                 let [adj] = self.split_heads::<1>(&extra, shape)?;
@@ -909,7 +916,10 @@ impl NativeCausalLm {
             ],
             shape,
         )?;
-        if let DecoderTarget::QkvWeight(slot) = target {
+        if let DecoderTarget::QkvWeight(slot)
+        | DecoderTarget::Router(_, _, Some(query_geometry::JointQkv { weight: slot, .. })) =
+            target
+        {
             if index == first_layer {
                 let source = block.first_norm.forward(input, c.norm_epsilon)?;
                 // Directly produce [Q/K/V output channel, input channel], matching PackedB.

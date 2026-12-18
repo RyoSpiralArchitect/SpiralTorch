@@ -42,6 +42,53 @@ pub fn attention_key_lag_vjp_reference(
     lag: usize,
 ) -> Result<AttentionGradients, AttentionError> {
     let scores = ScorePullback::new(spec, query, key, value, z_bias, pair_bias, upstream, lag)?;
+    qkv_pullback::<false>(scores, |_| Ok(()))
+}
+
+/// QKV pullback for a learned pair bias. Return the score gradient in
+/// `[B,H,Q,S]` order separately in f64, not in the f32 pair_bias field.
+/// Contract each query row before dividing, including without key lag.
+pub fn routed_attention_vjp_reference(
+    spec: AttentionSpec,
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    pair_bias: &[f32],
+    upstream: &[f32],
+    lag: usize,
+) -> Result<(AttentionGradients, Vec<f64>), AttentionError> {
+    let scores = ScorePullback::new(
+        spec,
+        query,
+        key,
+        value,
+        None,
+        Some(pair_bias),
+        upstream,
+        lag,
+    )?;
+    let mut precise = vec![0.; pair_bias.len()];
+    let gradients = scores.visit_with_qkv(|s| {
+        precise[s.row * spec.keys() + s.slot] = s.derivative;
+        Ok(())
+    })?;
+    Ok((gradients, precise))
+}
+
+fn qkv_pullback<const ROUTED: bool>(
+    scores: ScorePullback<'_>,
+    mut route: impl FnMut(ScoreDerivative<'_>) -> Result<(), AttentionError>,
+) -> Result<AttentionGradients, AttentionError> {
+    let ScorePullback {
+        spec,
+        query,
+        key,
+        value,
+        z_bias,
+        pair_bias,
+        upstream,
+        lag,
+    } = scores;
     // Each key/value can receive many query rows. Retain the low part
     // of their sum without allocating an expansion per output element.
     #[derive(Clone, Copy, Default)]
@@ -61,12 +108,14 @@ pub fn attention_key_lag_vjp_reference(
     let mut dk = vec![Acc::default(); key.len()];
     let mut dv = vec![Acc::default(); value.len()];
     let mut dz = z_bias.map(|v| vec![Acc::default(); v.len()]);
-    let mut dpair = pair_bias.map(|v| vec![0.0_f32; v.len()]);
+    let mut dpair = pair_bias
+        .filter(|_| !ROUTED)
+        .map(|v| vec![0.0_f32; v.len()]);
     let d = spec.head_dim();
     let mut row_query = Vec::<Sum>::new();
     let mut repeated_key = Sum::default();
     scores.visit::<true>(|s| {
-        let ds = s.derivative();
+        let ds = s.derivative;
         let source = s.key_row - s.slot.min(lag);
         let scale = f64::from(spec.scale());
         // Every slot contributes to one query. Dividing each contribution
@@ -101,7 +150,9 @@ pub fn attention_key_lag_vjp_reference(
         if let Some(values) = &mut dz {
             values[s.key_row].add(ds);
         }
-        if let Some(values) = &mut dpair {
+        if ROUTED {
+            route(s)?;
+        } else if let Some(values) = &mut dpair {
             values[s.row * spec.keys() + s.slot] = finite(ds as f32)?;
         }
         Ok(())
@@ -121,7 +172,7 @@ pub fn attention_key_lag_vjp_reference(
     })
 }
 
-/// Differentiate only the additive pair scores [B,H,Q,S]. Frozen Q/K/V and
+/// Differentiate only the additive pair scores `[B,H,Q,S]`. Frozen Q/K/V and
 /// slot biases incur no gradient buffers, accumulation, or narrowing failures.
 /// Masked slots stay zero; lag changes the key source, never the bias slot.
 #[allow(clippy::too_many_arguments)]
@@ -147,7 +198,7 @@ pub fn attention_key_lag_pair_vjp_reference(
     )?;
     let mut pair = vec![0.; pair_bias.len()];
     scores.visit::<false>(|s| {
-        pair[s.row * spec.keys() + s.slot] = finite(s.derivative() as f32)?;
+        pair[s.row * spec.keys() + s.slot] = finite(s.derivative as f32)?;
         Ok(())
     })?;
     Ok(pair)
@@ -170,17 +221,22 @@ pub(crate) struct ScoreDerivative<'a> {
     pub last_visible: bool,
     key_row: usize,
     probability: f64,
+    // Share the scalar across consumers, retaining the expansion for contractions.
+    pub derivative: f64,
     pub numerator: &'a Sum,
     pub denominator: f64,
 }
 
-impl ScoreDerivative<'_> {
-    pub fn derivative(&self) -> f64 {
-        self.numerator.total() / self.denominator
-    }
-}
-
 impl<'a> ScorePullback<'a> {
+    /// Share expanded derivatives between QKV and a learned pair bias.
+    /// The consumer owns any score storage; no f32 pair buffer is created.
+    pub(crate) fn visit_with_qkv(
+        self,
+        emit: impl FnMut(ScoreDerivative<'_>) -> Result<(), AttentionError>,
+    ) -> Result<AttentionGradients, AttentionError> {
+        qkv_pullback::<true>(self, emit)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         spec: AttentionSpec,
@@ -317,6 +373,7 @@ impl<'a> ScorePullback<'a> {
                                 last_visible: k + 1 == visible,
                                 key_row: slot_start + k,
                                 probability,
+                                derivative: numerator.total(),
                                 numerator: &numerator,
                                 denominator: 1.,
                             })?;
@@ -351,6 +408,7 @@ impl<'a> ScorePullback<'a> {
                         last_visible: k + 1 == visible,
                         key_row: slot_start + k,
                         probability: e / total,
+                        derivative: numerator.total() / denominator,
                         numerator: &numerator,
                         denominator,
                     })?;

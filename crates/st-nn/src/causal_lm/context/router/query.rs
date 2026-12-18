@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
 use crate::causal_lm::query_geometry::{QueryHistory, QueryPass};
+use crate::causal_lm::QueryScoreBasis;
 
 /// Tokens are the only append input. Neither the frozen gate nor its history
 /// can be switched independently of the K/V that they produced.
@@ -14,14 +15,18 @@ pub struct QueryGeometryContext {
 
 impl QueryGeometryRouter {
     fn fixed_values(&self) -> usize {
-        // Four scalars, [H,D+1] gate, [H,2] last probabilities.
-        4 + self.parameters().len() + 2 * self.model.config.heads
+        // Four scalars, optional signed source, optional energy gate flag,
+        // parameters and [H,2] last probabilities. Preserve legacy budgets.
+        4 + usize::from(self.score_basis() != QueryScoreBasis::Metric)
+            + usize::from(self.uses_innovation_energy())
+            + self.parameters().len()
+            + 2 * self.model.config.heads
     }
 
     fn admit(&self, added: usize, steps: usize, budget: usize) -> CausalLmResult<()> {
         self.spec([1, added], steps)?;
         let history = product(
-            &[steps, self.model.config.width],
+            &[steps, self.model.config.heads, self.source_width()],
             MAX_VALUES,
             "query geometry history",
         )?;

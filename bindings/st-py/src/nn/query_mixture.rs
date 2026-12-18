@@ -22,6 +22,22 @@ struct PyRead {
     inner: CausalRead,
 }
 
+#[pyclass(
+    name = "ProjectedQueryAttentionGradients",
+    module = "spiraltorch.nn",
+    frozen
+)]
+struct PyReadGradients {
+    #[pyo3(get)]
+    query: Vec<f32>,
+    #[pyo3(get)]
+    key: Vec<f32>,
+    #[pyo3(get)]
+    value: Vec<f32>,
+    #[pyo3(get)]
+    router: Py<PyGradients>,
+}
+
 #[pymethods]
 impl PyMixture {
     #[new]
@@ -118,7 +134,7 @@ impl PyMixture {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    /// Read frozen Q/K/V with mixed scores as the causal attention pair bias.
+    /// Read Q/K/V with mixed scores as the causal attention pair bias.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (query, key, value, head_dim, query_offset=None, key_lag=None))]
     fn causal_attention(
@@ -153,6 +169,20 @@ impl PyRead {
     #[getter]
     fn output(&self) -> Vec<f32> {
         self.inner.output().to_vec()
+    }
+
+    /// Direct Q/K/V and router derivatives treating routing features as independent.
+    fn backward(&self, py: Python<'_>, seed: &Bound<'_, PyAny>) -> PyResult<PyReadGradients> {
+        let seed = sequence(seed, MAX_VALUES, self.inner.output().len())?;
+        let grad = py
+            .detach(|| self.inner.backward(&seed))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyReadGradients {
+            query: grad.query,
+            key: grad.key,
+            value: grad.value,
+            router: Py::new(py, PyGradients { inner: grad.router })?,
+        })
     }
 
     /// Seed the read output [B,H,Q,D]; no gradients for the frozen Q/K/V.
@@ -198,6 +228,7 @@ impl PyGradients {
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyMixture>()?;
     module.add_class::<PyRead>()?;
+    module.add_class::<PyReadGradients>()?;
     module.add_class::<crate::causal_lm::PyRouterContext>()?;
     crate::causal_lm::query_geometry::register(module)?;
     module.add_class::<PyGradients>()

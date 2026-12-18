@@ -39,6 +39,15 @@ pub(crate) fn sequence(
     budget: usize,
     expected: usize,
 ) -> PyResult<Vec<f32>> {
+    sequence_with(value, budget, expected, |item| item.extract())
+}
+
+pub(crate) fn sequence_with(
+    value: &Bound<'_, PyAny>,
+    budget: usize,
+    expected: usize,
+    convert: impl Fn(&Bound<'_, PyAny>) -> PyResult<f32>,
+) -> PyResult<Vec<f32>> {
     let count = sequence_len(value)?;
     if count > budget || count != expected {
         return Err(error(
@@ -50,7 +59,7 @@ pub(crate) fn sequence(
     for i in 0..count {
         let item = value.get_item(i)?;
         reject_bool(&item)?;
-        result.push(item.extract()?);
+        result.push(convert(&item)?);
     }
     Ok(result)
 }

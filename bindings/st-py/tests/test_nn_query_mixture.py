@@ -1,9 +1,11 @@
 """The same projected geometry router fixture as the WASM client, CPU only."""
 
 import base64
+import hashlib
 import importlib.abc
 import json
 import math
+import struct
 import sys
 import unittest
 from collections import Counter, UserDict
@@ -27,6 +29,8 @@ if __name__ == "__main__":
 
 import spiraltorch as st  # noqa: E402 - install the forbidden-import guard first.
 
+INITIAL_NN_EXPORTS = tuple(st.nn.__all__)
+INITIAL_NATIVE_EXPORTS = tuple(st._rs.nn.__all__)
 
 FIXTURE = (
     Path(__file__).resolve().parents[2] / "fixtures" / "projected_query_mixture.json"
@@ -34,16 +38,425 @@ FIXTURE = (
 
 
 class TestProjectedQueryMixture(unittest.TestCase):
+    def test_initial_nn_exports_include_query_optimizer(self):
+        self.assertIn("QueryGeometryAdamW", INITIAL_NN_EXPORTS)
+        namespace = {}
+        exec("from spiraltorch.nn import *", namespace)
+        self.assertIs(namespace["QueryGeometryAdamW"], st.nn.QueryGeometryAdamW)
+
     @staticmethod
-    def model():
+    def model(*, one_head=False):
         fixture = (
             FIXTURE.parents[1] / "st-wasm/tests/native_causal_lm_cache_fixture.json"
         )
         weights = json.loads(fixture.read_text())
+        config = weights["cases"][0]["config"]
+        if one_head:
+            config = json.dumps({**json.loads(config), "n_head": 1})
         return st.NativeCausalLm.from_gpt2(
-            weights["cases"][0]["config"],
+            config,
             st.SafeTensorArchive.from_bytes(base64.b64decode(weights["weights"])),
         )
+
+    def test_query_adamw_preserves_frozen_clocks_and_rejects_stale_losses(self):
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        base = self.model()
+        gate = base.query_geometry(c["layer"], c["parameters"], **controls)
+        opt = gate.adamw(0.8, 0.95, 1e-5)
+        self.assertIsInstance(opt, st.nn.QueryGeometryAdamW)
+
+        def loss(o):
+            return o.router().qkv_loss_gradients(c["windows"], [2, 5], labels=c["labels"])
+
+        first = loss(opt)
+        one = opt.step(first, 0.125, 0.0, 0.05, 0.01)
+        self.assertEqual(opt.steps, (0, 0))
+        self.assertEqual(one.steps, (1, 0))
+        self.assertEqual(one.router().qkv_weights, gate.qkv_weights)
+        raw, pin = one.checkpoint_with_id()
+        self.assertEqual(pin, "sha256:" + hashlib.sha256(raw).hexdigest())
+        restored = self.model().restore_query_adamw(raw, pin)
+        self.assertEqual(restored.config, opt.config)
+        self.assertEqual(restored.revision, 1)
+        self.assertEqual(restored.checkpoint_with_id(), (raw, pin))
+
+        def advance(o):
+            return o.step(loss(o), 0.0, 0.25, 0.1, 0.01)
+
+        two = advance(restored)
+        self.assertEqual(two.steps, (1, 1))
+        self.assertEqual(two.revision, 2)
+        self.assertEqual(two.router().parameters, one.router().parameters)
+        self.assertEqual(two.checkpoint_with_id(), advance(one).checkpoint_with_id())
+        for stale in (first, loss(one)):
+            with self.assertRaises(ValueError):
+                restored.step(stale, 0.1, 0.1, 0.0, 0.0)
+        with self.assertRaises(ValueError):
+            base.restore_query_geometry(raw, pin)
+        with self.assertRaises(ValueError):
+            base.restore_query_adamw(raw[:-1], pin)
+        with self.assertRaises(TypeError):
+            gate.adamw(False, 0.9, 1e-5)
+        with self.assertRaises(TypeError):
+            opt.step(first, True, 0.1, 0.0, 0.0)
+        with self.assertRaises(ValueError):
+            opt.step(first, 0.1, 1e-100, 0.0, 0.0)
+
+    def test_fixed_v1_checkpoint_matches_wasm_fixture(self):
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        v = json.loads(
+            FIXTURE.with_name("query_geometry_checkpoint_v1.json").read_text()
+        )
+        raw = base64.b64decode(v["payload_base64"], validate=True)
+        gate = self.model().restore_query_geometry(raw, v["id"])
+        self.assertEqual(gate.score_basis, "signed_poincare")
+        self.assertTrue(gate.uses_innovation_energy)
+        self.assertEqual(gate.parameters, c["parameters"])
+        # Exact dyadic ramp, not the decoder's original projection.
+        self.assertEqual(gate.qkv_weights, [(i - 13) / 16 for i in range(27)])
+        self.assertEqual(gate.checkpoint_with_id(), (raw, v["id"]))
+
+    def test_joint_checkpoint_is_pinned_and_resumes_on_a_fresh_base(self):
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = self.model().query_energy(c["layer"], c["parameters"], **controls)
+        gate = gate.with_score_basis("signed_cosine")
+
+        def update(router):
+            step = router.qkv_loss_gradients(c["windows"], [2, 5], labels=c["labels"])
+            return step.sgd_joint(0.125, 0.25)
+
+        trained = update(gate)
+        state, pin = trained.checkpoint_with_id()
+        self.assertIsInstance(state, bytes)
+        self.assertEqual(pin, "sha256:" + hashlib.sha256(state).hexdigest())
+        base = self.model()
+        restored = base.restore_query_geometry(state, pin)
+        self.assertTrue(restored.uses_innovation_energy)
+        self.assertEqual(restored.score_basis, "signed_cosine")
+        self.assertEqual(restored.qkv_weights, trained.qkv_weights)
+        self.assertEqual(restored.checkpoint_with_id(), (state, pin))
+        self.assertEqual(
+            update(restored).checkpoint_with_id(), update(trained).checkpoint_with_id()
+        )
+        with self.assertRaises(ValueError):
+            base.restore_query_geometry(state, gate.checkpoint_with_id()[1])
+        with self.assertRaises(ValueError):
+            base.restore_query_geometry(state[:-1], pin)
+        with self.assertRaises(ValueError):
+            base.with_readout_accumulator("f64").restore_query_geometry(state, pin)
+        with self.assertRaises(TypeError):
+            base.restore_query_geometry(bytearray(state), pin)
+        with self.assertRaises(TypeError):
+            base.restore_query_geometry(state, 1)
+
+    def test_joint_query_updates_use_the_same_snapshot_and_a_fresh_cache(self):
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = self.model().query_geometry(c["layer"], c["parameters"], **controls)
+        x, y = c["windows"], c["labels"]
+        weights = gate.qkv_weights
+        parent = gate.prefill(x[:2])
+        old = gate.loss_gradients(x, [2, 5], labels=y)
+        step = gate.qkv_loss_gradients(x, [2, 5], labels=y)
+        self.assertIsNone(old.qkv_gradients)
+        self.assertEqual(len(step.qkv_gradients), 27)
+        self.assertEqual(old.gradients, step.gradients)
+        self.assertEqual(step.target_tokens, 5)
+        with self.assertRaises(ValueError):
+            old.sgd_joint(0.1, 0.1)
+        with self.assertRaises(ValueError):
+            step.merge(old)
+        with self.assertRaises(TypeError):
+            step.sgd_joint(0.1, False)
+        with self.assertRaises(ValueError):
+            gate.qkv_loss_gradients(x, [2, 5], labels=[-100] * 10)
+        next_gate = step.sgd_joint(gate_rate=0.5, qkv_rate=0.5)
+        self.assertEqual(gate.qkv_weights, weights)
+        self.assertNotEqual(next_gate.qkv_weights, weights)
+        self.assertEqual(next_gate.parameters, old.sgd(0.5).parameters)
+        for branch, root in [(gate, parent), (next_gate, next_gate.prefill(x[:2]))]:
+            cached = root.with_suffix(x[2:4]).next_logits()
+            full, _ = branch.forward(x[:4], [1, 4], last_only=True)
+            self.assertEqual(len(cached), len(full))
+            for a, b in zip(cached, full):
+                self.assertAlmostEqual(a, b, delta=1e-5)
+
+    def test_merge_weights_active_targets_not_microbatches(self):
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = self.model().query_geometry(c["layer"], c["parameters"], **controls)
+        ids, labels = c["windows"], c["labels"]
+        left = gate.loss_gradients(ids[:5], [1, 5], labels=labels[:5])
+        right = gate.loss_gradients(ids[5:], [1, 5], labels=labels[5:])
+        dense = gate.loss_gradients(ids, [2, 5], labels=labels)
+        joint = left.merge(right)
+        self.assertEqual([left.target_tokens, right.target_tokens, joint.target_tokens], [2, 3, 5])
+        self.assertAlmostEqual(joint.loss, dense.loss, delta=1e-6)
+        for field in ("feature_centers", "feature_variances", "gradients"):
+            for x, y in zip(getattr(joint, field), getattr(dense, field), strict=True):
+                self.assertAlmostEqual(x, y, delta=1e-6)
+        changed = joint.sgd(c["rate"]).loss_gradients(ids, [2, 5])
+        with self.assertRaises(ValueError):
+            left.merge(changed)
+        with self.assertRaises(TypeError):
+            left.merge(right.gradients)
+
+    def test_prefix_features_match_one_active_position_per_row(self):
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = self.model().query_geometry(c["layer"], c["parameters"], **controls)
+        ids = c["windows"][:4] + c["windows"][5:9]
+        rows = gate.prefix_features(ids, [2, 4])
+        self.assertEqual(len(rows), 6)
+        for i in range(2):
+            labels = [-100] * 10
+            labels[i * 5 + 4] = 1
+            loss = gate.loss_gradients(c["windows"], [2, 5], labels=labels)
+            self.assertEqual(rows[3 * i : 3 * i + 3], loss.feature_centers)
+        self.assertEqual(gate.prefix_pivot(ids, [2, 4]), [(x + y) / 2 for x, y in zip(rows, rows[3:])])
+        with self.assertRaises(ValueError):
+            gate.prefix_features(ids, [1, 4])
+        with self.assertRaises(TypeError):
+            gate.prefix_features([False], [1, 1])
+        with self.assertRaises(ValueError):
+            gate.prefix_features([11], [1, 1])
+
+    def test_prefix_only_strata_and_exact_tail(self):
+        model = self.model(one_head=True)
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_energy(c["layer"], [0.0, 1.0], **controls)
+        rows = [c["windows"][:4], c["windows"][5:9]]
+        scores = gate.prefix_energy(rows[0] + rows[1], [2, 4])
+        self.assertEqual(gate.prefix_features(rows[0] + rows[1], [2, 4]), scores)
+        self.assertEqual(len(scores), 2)
+        for row, score in zip(rows, scores):
+            step = gate.loss_gradients(row + [1], [1, 5], labels=[-100] * 4 + [1])
+            self.assertAlmostEqual(step.feature_centers[0], score, places=6)
+        self.assertEqual(gate.prefix_energy([2, 4], [2, 1]), [0.0, 0.0])
+        order = gate.energy_batch_order
+        bins = gate.energy_strata
+        self.assertEqual(bins([0, 1, 4, 5, 3, 2, 0], 3), [0, 0, 2, 2, 1, 1])
+        self.assertEqual(bins([1, 0, 1, 0, 0, -0.0], 3), [2, 0, 2, 0, 1, 1])
+        self.assertEqual(bins([2] * 6 + [1], 2), [])
+        with self.assertRaises(TypeError):
+            bins(scores, True)
+        self.assertEqual(order([0, 1, 4, 5, 3, 2, 0], 3), [0, 2, 4, 1, 3, 5, 6])
+        self.assertEqual(order([2] * 6, 2), list(range(6)))
+        with self.assertRaises(ValueError):
+            gate.prefix_energy([1], [1, 3])
+        with self.assertRaises(TypeError):
+            order(scores, True)
+        with self.assertRaises(TypeError):
+            order([False, 1.0], 2)
+        for values in ([], [1, -1], [0, -1e-50], [0, math.nan], [math.inf], [1e50]):
+            with self.assertRaises(ValueError):
+                bins(values, 2)
+            with self.assertRaises(ValueError):
+                order(values, 2)
+        with self.assertRaises(ValueError):
+            order(scores, 0)
+
+    def test_query_energy_restores_both_independent_choices(self):
+        model = self.model(one_head=True)
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        layer, params = c["layer"], c["parameters"][:2]
+        with self.assertRaises(ValueError):
+            model.query_energy(layer, params * 2, **controls)
+        with self.assertRaises(TypeError):
+            model.query_energy(layer, [True, 0.5], **controls)
+        gate = model.query_energy(layer, params, **controls)
+        self.assertTrue(gate.uses_innovation_energy)
+        self.assertFalse(gate.uses_source_energy)
+        radial = gate.with_signed_source_axis(2).with_signed_source_energy()
+        self.assertIsNone(radial.source_axis)
+        self.assertTrue(radial.uses_source_energy)
+        self.assertFalse(radial.with_signed_source_axis(1).uses_source_energy)
+        ids = c["windows"][:4]
+        base, w = gate.forward(ids, [1, 4])
+        z, wr = radial.forward(ids, [1, 4])
+        self.assertEqual(w, wr)
+        self.assertNotEqual(base, z)
+        step = radial.loss_gradients(c["windows"], [2, 5], labels=c["labels"])
+        self.assertEqual(len(step.gradients), 2)
+        self.assertNotEqual(step.gradients[1], 0.0)
+        self.assertEqual(step.sgd_intercepts(c["rate"]).parameters[1], params[1])
+        trained = step.sgd(c["rate"])
+        self.assertTrue(trained.uses_innovation_energy and trained.uses_source_energy)
+        new = model.query_energy(layer, trained.parameters, **controls)
+        restored = new.with_signed_source_energy()
+        root = restored.prefill(ids[:2], max_cache_values=65)
+        tail = root.with_suffix(ids[2:])
+        self.assertEqual((root.cache_values, tail.cache_values), (39, 65))
+        self.assertEqual(tail.next_logits(), trained.forward(ids, [1, 4])[0])
+        with self.assertRaises(ValueError):
+            restored.prefill(ids, max_cache_values=64)
+
+    def test_query_gate_distance_controls(self):
+        model = self.model(one_head=True)
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_energy(c["layer"], c["parameters"][:2], **controls)
+        gate = gate.with_score_basis("signed_poincare")
+        step = gate.loss_gradients(c["windows"], [2, 5], labels=c["labels"])
+        (variance,) = step.feature_variances
+        self.assertGreater(variance, 0)
+        distance = 1 / 32
+        adaptive = step.step_variance_at_distance(distance, 1 / 64)
+        replay = step.step_variance_at_distance(distance, 1 / 64, reference_variance=variance)
+        self.assertEqual(adaptive.parameters, replay.parameters)
+        self.assertNotEqual(adaptive.parameters, step.step_variance_at_distance(distance, 1 / 64, 1.0).parameters)
+        for new in (adaptive, step.step_at_distance(distance), step.step_centered_at_distance(distance)):
+            self.assertAlmostEqual(math.dist(gate.parameters, new.parameters), distance, places=6)
+            self.assertEqual(new.score_basis, gate.score_basis)
+            self.assertLess(sum(g * (v - p) for g, v, p in zip(step.gradients, new.parameters, gate.parameters)), 0)
+        for args in [(False, 1), (0, True), (0, 1, False)]:
+            with self.assertRaises(TypeError):
+                step.step_variance_at_distance(*args)
+        for args in [(-1, 1), (0, 0), (1, math.nan), (0, 1, -1e-100), (0, 1, math.inf)]:
+            with self.assertRaises(ValueError):
+                step.step_variance_at_distance(*args)
+        self.assertEqual(step.step_variance_at_distance(0, 1).parameters, gate.parameters)
+
+    def test_prefix_pivot_calibrates_and_preserves_log_odds(self):
+        model = self.model(one_head=True)
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_energy(c["layer"], c["parameters"][:2], **controls)
+        gate = gate.with_score_basis("signed_cosine")
+        ids = c["windows"][:4] + c["windows"][5:9]
+        p = gate.prefix_pivot(ids, [2, 4])
+        self.assertEqual(p, [sum(gate.prefix_energy(ids, [2, 4])) / 2])
+        b, w = gate.parameters
+        self.assertEqual(gate.pivot_logits(p), [b + p[0] * w])
+        step = gate.loss_gradients(c["windows"], [2, 5], labels=c["labels"])
+        locked = step.step_pivot_at_distance(1 / 32, p, mobility=0)
+        self.assertEqual(locked.score_basis, "signed_cosine")
+        self.assertAlmostEqual(math.dist(gate.parameters, locked.parameters), 1 / 32)
+        self.assertAlmostEqual(locked.pivot_logits(p)[0], gate.pivot_logits(p)[0])
+        self.assertNotEqual(locked.parameters, step.step_pivot_at_distance(1 / 32, p, 1).parameters)
+        for args in [(False, p, 0), (0, p, True), (0, [True], 1)]:
+            with self.assertRaises(TypeError):
+                step.step_pivot_at_distance(*args)
+        with self.assertRaises(TypeError):
+            gate.pivot_logits(Counter({7: 1}))
+        with self.assertRaises(TypeError):
+            step.step_pivot_at_distance(0, Counter({7: 1}), 0)
+        for bad in ([], p + p, [math.nan], [1e60]):
+            with self.assertRaises(ValueError):
+                gate.pivot_logits(bad)
+            with self.assertRaises(ValueError):
+                step.step_pivot_at_distance(0, bad, 0)
+        for bad in (-0.001, math.nan, 1.1):
+            with self.assertRaises(ValueError):
+                step.step_pivot_at_distance(0, p, bad)
+        with self.assertRaises(ValueError):
+            gate.prefix_pivot(ids, [1, 4])
+
+    def test_signed_pair_score_keys_train_and_restore(self):
+        model = self.model(one_head=True)
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_energy(c["layer"], c["parameters"][:2], **controls)
+        self.assertEqual(gate.score_basis, "metric")
+        for bad in ["axis:3", "axis:02", "cosine", "signed_cosine "]:
+            with self.assertRaises(ValueError):
+                gate.with_score_basis(bad)
+        with self.assertRaises(TypeError):
+            gate.with_score_basis(False)
+        ids = c["windows"][:4]
+        for key in ("signed_cosine", "signed_tangent", "signed_poincare"):
+            chosen = gate.with_score_basis(key)
+            step = chosen.loss_gradients(c["windows"], [2, 5], labels=c["labels"])
+            trained = step.sgd(c["rate"])
+            (mu,) = step.feature_centers
+            self.assertGreater(mu, 0)
+            gb, gw = step.gradients
+            b, w = chosen.parameters
+            dw = gw - mu * gb
+            centered = step.sgd_centered(c["rate"])
+            self.assertEqual(centered.score_basis, key)
+            self.assertAlmostEqual(centered.parameters[0], b - c["rate"] * (gb - mu * dw), places=6)
+            self.assertAlmostEqual(centered.parameters[1], w - c["rate"] * dw, places=6)
+            rebuilt = model.query_energy(c["layer"], centered.parameters, **controls)
+            ctx = rebuilt.with_score_basis(key).prefill(ids[:2], max_cache_values=73)
+            self.assertEqual(ctx.with_suffix(ids[2:]).next_logits(), centered.forward(ids, [1, 4])[0])
+            with self.assertRaises(TypeError):
+                step.sgd_centered(True)
+            for rate in [-1.0, math.inf, math.nan, 1e-200]:
+                with self.assertRaises(ValueError):
+                    step.sgd_centered(rate)
+            self.assertEqual(step.sgd_centered(0.0).parameters, chosen.parameters)
+            self.assertEqual(trained.score_basis, key)
+            self.assertNotEqual(trained.parameters, chosen.parameters)
+            new = model.query_energy(c["layer"], trained.parameters, **controls)
+            restored = new.with_score_basis(trained.score_basis)
+            root = restored.prefill(ids[:2], max_cache_values=73)
+            tail = root.with_suffix(ids[2:])
+            self.assertEqual((root.cache_values, tail.cache_values), (43, 73))
+            self.assertEqual(tail.next_logits(), trained.forward(ids, [1, 4])[0])
+            with self.assertRaises(ValueError):
+                restored.prefill(ids, max_cache_values=72)
+        self.assertEqual(gate.score_basis, "metric")
+
+    def test_signed_source_rebuild_preserves_nonzero_axis(self):
+        model = self.model(one_head=True)
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_geometry(c["layer"], c["parameters"][:4], **controls)
+        signed = gate.with_signed_source_axis(2)
+        self.assertFalse(signed.uses_innovation_energy)
+        step = signed.loss_gradients(c["windows"], [2, 5], labels=c["labels"])
+        trained = step.sgd(c["rate"])
+        self.assertEqual(trained.source_axis, 2)
+        fresh = model.query_geometry(c["layer"], trained.parameters, **controls)
+        restored = fresh.with_signed_source_axis(trained.source_axis)
+        ids = c["windows"][:4]
+        expected = trained.forward(ids, [1, 4])[0]
+        self.assertNotEqual(
+            fresh.with_signed_source_axis(0).forward(ids, [1, 4])[0], expected
+        )
+        child = restored.prefill(ids[:2]).with_suffix(ids[2:])
+        self.assertEqual(child.next_logits(), expected)
+
+    def test_signed_query_sources_keep_history_and_survive_training(self):
+        model = self.model()
+        c = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        controls = {k: c[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_geometry(c["layer"], c["parameters"], **controls)
+        signed = gate.with_signed_source_axis(0)
+        self.assertIsNone(gate.source_axis)
+        self.assertEqual(signed.source_axis, 0)
+        with self.assertRaises(TypeError):
+            gate.with_signed_source_axis(False)
+        with self.assertRaises(ValueError):
+            gate.with_signed_source_axis(1)  # Head dimension is one.
+        prompt = c["windows"][:4]
+        z, w = gate.forward(prompt, [1, 4])
+        logits, weights = signed.forward(prompt, [1, 4])
+        self.assertEqual(weights, w)
+        self.assertNotEqual(logits, z)
+        loss = signed.loss_gradients(c["windows"], [2, 5], labels=c["labels"])
+        self.assertTrue(any(loss.gradients[1::2]))
+        update = loss.sgd(c["rate"])
+        self.assertEqual(update.source_axis, 0)
+        self.assertEqual(loss.sgd_intercepts(c["rate"]).source_axis, 0)
+        self.assertNotEqual(update.parameters, signed.parameters)
+        restored = model.query_geometry(c["layer"], update.parameters, **controls)
+        restored = restored.with_signed_source_axis(update.source_axis)
+        expected = update.forward(prompt, [1, 4])
+        self.assertEqual(restored.forward(prompt, [1, 4]), expected)
+        root = restored.prefill(prompt[:2], max_cache_values=80)
+        self.assertEqual(root.cache_values, 50)
+        child = root.with_suffix(prompt[2:])
+        self.assertEqual(child.cache_values, 80)
+        self.assertEqual(child.next_logits(), expected[0])
+        self.assertEqual(root.cache_values, 50)
+        with self.assertRaises(ValueError):
+            restored.prefill(prompt, max_cache_values=79)
 
     def test_query_geometry_learns_and_continues_from_tokens_alone(self):
         model = self.model()
@@ -81,6 +494,19 @@ class TestProjectedQueryMixture(unittest.TestCase):
         self.assertAlmostEqual(loss.loss, expected / 5, places=6)
         self.assertTrue(any(loss.gradients[1::2]))
         updated = loss.sgd(c["rate"])
+        offsets = loss.sgd_intercepts(c["rate"])
+
+        def f32(value):
+            return struct.unpack("f", struct.pack("f", value))[0]
+
+        expected_offsets = [
+            f32(p - f32(f32(c["rate"]) * g))
+            for p, g in zip(params[::2], loss.gradients[::2])
+        ]
+        self.assertEqual(offsets.parameters[::2], expected_offsets)
+        self.assertEqual(offsets.parameters[1::2], params[1::2])
+        with self.assertRaises(TypeError):
+            loss.sgd_intercepts(True)
         self.assertNotEqual(updated.parameters, params)
         self.assertEqual(loss.sgd(0.0).parameters, params)
         self.assertEqual(gate.parameters, params)
@@ -236,8 +662,10 @@ class TestProjectedQueryMixture(unittest.TestCase):
             "ProjectedQueryMixture",
             "ProjectedQueryGradients",
             "ProjectedQueryAttention",
+            "ProjectedQueryAttentionGradients",
         ):
             self.assertIn(name, st.nn.__all__)
+            self.assertIn(name, INITIAL_NATIVE_EXPORTS)
             self.assertIs(getattr(st.nn, name), getattr(st._rs.nn, name))
         tape = st.nn.ProjectedQueryMixture(
             fixture["shape"], fixture["components"], fixture["projection"]
@@ -396,6 +824,30 @@ class TestProjectedQueryMixture(unittest.TestCase):
             grad.sgd_shared_logits(0)
         self.assertEqual(len(grad.projection), 4)
 
+    def test_joint_read_returns_direct_qkv_and_router_gradients(self):
+        case = json.loads(FIXTURE.read_text(encoding="utf-8"))["causal_read"]
+        mix = st.nn.ProjectedQueryMixture(case["shape"], case["components"], case["projection"])
+        read = mix.causal_attention(case["query"], case["key"], case["value"], 1, 1, 1)
+        first = read.backward([1, 0])
+        self.assertIsInstance(first, st.nn.ProjectedQueryAttentionGradients)
+        self.assertEqual(first.query, [0, 0])
+        self.assertEqual(first.key, [0, 0, 0])
+        self.assertEqual(first.value, [0.5, 0.5, 0])
+        self.assertEqual(first.router.components, case["grad_components"])
+        self.assertEqual(first.router.projection, case["grad_projection"])
+        self.assertEqual(first.router.sgd_shared_logits(0.125), case["next_table"])
+        second = read.backward([0, 1])
+        del read, mix
+        second.query[1] = second.key[0] = second.value[2] = 999
+        self.assertEqual(second.query[0], 0)
+        self.assertAlmostEqual(second.query[1], -40 / 9, delta=1e-6)
+        self.assertAlmostEqual(second.key[0], -20 / 9, delta=1e-6)
+        self.assertEqual(second.key[1:], [-second.key[0], 0])
+        for value in second.value:
+            self.assertAlmostEqual(value, 1 / 3)
+        with self.assertRaises(TypeError):
+            st.nn.ProjectedQueryAttentionGradients()
+
     def test_causal_read_trains_the_router_not_the_qkv(self):
         case = json.loads(FIXTURE.read_text(encoding="utf-8"))["causal_read"]
         make = st.nn.ProjectedQueryMixture
@@ -455,6 +907,8 @@ class TestProjectedQueryMixture(unittest.TestCase):
         for seed in ([], [float("nan")], [1, 1]):
             with self.assertRaises(ValueError):
                 read.backward_router(seed)
+            with self.assertRaises(ValueError):
+                read.backward(seed)
         grad = read.backward_router([1])
         for rate in (-1, float("nan"), 1e-70, 3e38):
             with self.assertRaises(ValueError):

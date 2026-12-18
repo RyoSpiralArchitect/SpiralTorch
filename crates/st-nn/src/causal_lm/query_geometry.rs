@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Learn an innovation gate on the decoder's actual Q rows. The frozen
-//! projection precedes this layer's attention, so its Q never depends on
+//! Learn an innovation gate on the decoder's actual Q rows. The optionally
+//! trainable projection precedes this layer's attention, so Q never depends on
 //! the parameters of this single gate. No second model pass is needed.
+use super::QueryScoreBasis as Source;
 use super::*;
 use crate::query_mixture::{
     bounded_spec, check_read_budget, ProjectedRouter, QuerywiseMixtureSpec, MAX_VALUES,
 };
-use st_kernel_contracts::{poincare::metric_pair_rows, sgd::SgdStep};
+use st_kernel_contracts::sgd::SgdStep;
+
+mod adamw;
+pub use adamw::QueryGeometryAdamW;
+mod batching;
+mod centered;
+mod checkpoint;
+mod joint;
+mod merge;
+mod metric;
+mod pivot;
 
 #[derive(Clone, Copy, Debug)]
 pub struct QueryGeometryConfig {
@@ -59,12 +70,30 @@ impl QueryGeometryConfig {
     }
 }
 
-/// Per-head [intercept, slopes...] for log odds of Poincare vs tangent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Features {
+    Components,
+    Energy,
+}
+
+impl Features {
+    fn width(self, d: usize) -> usize {
+        match self {
+            Self::Components => d,
+            Self::Energy => 1,
+        }
+    }
+}
+
+/// Per-head [intercept, slopes...] for channel 0 vs 1. The gate features
+/// and the two scores it mixes are independent, immutable choices.
 #[derive(Clone, Debug)]
 pub struct QueryGeometryRouter {
     pub(super) model: Arc<NativeCausalLm>,
     pub(super) config: QueryGeometryConfig,
     parameters: Arc<Vec<f32>>,
+    features: Features,
+    source: Source,
 }
 
 #[derive(Debug)]
@@ -78,8 +107,22 @@ pub struct QueryGeometryRead {
 pub struct QueryGeometryLoss {
     pub loss: f32,
     pub target_tokens: usize,
+    // Preserve precision across merges and detect edits to the public views.
+    reduction: (f64, usize),
+    qkv: Option<Vec<f64>>,
     gradients: Vec<f32>,
+    centers: Vec<f32>,
+    variances: Vec<f64>,
+    precise_centers: Vec<f64>,
+    gradient_sums: Vec<f64>,
+    sum_errors: Vec<f64>,
     router: QueryGeometryRouter,
+}
+
+struct GatePullback {
+    gradients: Vec<f32>,
+    gradient_sums: Vec<f64>,
+    sum_errors: Vec<f64>,
 }
 
 impl QueryGeometryLoss {
@@ -89,19 +132,31 @@ impl QueryGeometryLoss {
 
     /// A new immutable snapshot; existing branches keep their original gate.
     pub fn sgd(&self, rate: f64) -> CausalLmResult<QueryGeometryRouter> {
+        self.update(rate, &self.gradients, 1)
+    }
+
+    /// Update only each head's log-odds offset. Starting from zero slopes
+    /// this learns a static mixture; nonzero slopes are preserved, not reset.
+    pub fn sgd_intercepts(&self, rate: f64) -> CausalLmResult<QueryGeometryRouter> {
+        self.update(rate, &self.gradients, 1 + self.router.feature_width())
+    }
+
+    fn update(
+        &self,
+        rate: f64,
+        direction: &[f32],
+        stride: usize,
+    ) -> CausalLmResult<QueryGeometryRouter> {
         let step = SgdStep::new(rate as f32)?;
         if rate != 0. && step.rate() == 0. {
             return Err("query geometry rate underflows f32".into());
         }
         let mut result = self.router.clone();
         if rate != 0. {
-            let next = result
-                .parameters
-                .iter()
-                .zip(&self.gradients)
-                .map(|(&p, &g)| step.candidate(p, g))
-                .collect::<Result<Vec<_>, _>>()?;
-            result.parameters = Arc::new(next);
+            let next = Arc::make_mut(&mut result.parameters);
+            for i in (0..next.len()).step_by(stride) {
+                next[i] = step.candidate(next[i], direction[i])?;
+            }
         }
         Ok(result)
     }
@@ -113,12 +168,24 @@ impl NativeCausalLm {
         &self,
         cfg: QueryGeometryConfig,
     ) -> CausalLmResult<usize> {
+        self.gate_count(cfg, Features::Components)
+    }
+
+    /// Validate before copying energy gate parameters [H,2].
+    pub fn query_energy_parameter_count(&self, cfg: QueryGeometryConfig) -> CausalLmResult<usize> {
+        self.gate_count(cfg, Features::Energy)
+    }
+
+    fn gate_count(&self, cfg: QueryGeometryConfig, features: Features) -> CausalLmResult<usize> {
         cfg.validate()?;
         if cfg.layer >= self.config.layers {
             return Err("invalid query geometry layer".into());
         }
         product(
-            &[self.config.heads, self.config.width / self.config.heads + 1],
+            &[
+                self.config.heads,
+                features.width(self.config.width / self.config.heads) + 1,
+            ],
             MAX_VALUES.min(self.limits.max_parameter_elements),
             "query gate parameters",
         )
@@ -129,20 +196,115 @@ impl NativeCausalLm {
         config: QueryGeometryConfig,
         parameters: Vec<f32>,
     ) -> CausalLmResult<QueryGeometryRouter> {
-        if parameters.len() != self.query_geometry_parameter_count(config)?
+        self.gate(config, parameters, Features::Components)
+    }
+
+    /// Two trainable parameters per head: log odds = b + w * ||u - mean||^2.
+    /// The mean is read before updating. The first query has zero innovation.
+    /// Unlike a fixed vector of slopes this feature is invariant under a
+    /// shared orthogonal change of query coordinates, up to roundoff.
+    pub fn query_energy(
+        &self,
+        config: QueryGeometryConfig,
+        parameters: Vec<f32>,
+    ) -> CausalLmResult<QueryGeometryRouter> {
+        self.gate(config, parameters, Features::Energy)
+    }
+
+    fn gate(
+        &self,
+        config: QueryGeometryConfig,
+        parameters: Vec<f32>,
+        features: Features,
+    ) -> CausalLmResult<QueryGeometryRouter> {
+        if parameters.len() != self.gate_count(config, features)?
             || !parameters.iter().all(|x| x.is_finite())
         {
-            return Err("expected finite [H,1+D] query gate parameters".into());
+            return Err(match features {
+                Features::Components => "expected finite [H,1+D] query gate parameters",
+                Features::Energy => "expected finite [H,2] query energy parameters",
+            }
+            .into());
         }
         Ok(QueryGeometryRouter {
             model: Arc::new(self.clone()),
             config,
             parameters: Arc::new(parameters),
+            features,
+            source: Source::Metric,
         })
     }
 }
 
 impl QueryGeometryRouter {
+    /// Save this alongside the feature kind, config and trained parameters.
+    pub fn score_basis(&self) -> QueryScoreBasis {
+        self.source
+    }
+
+    /// Return a new snapshot; start a fresh cache when switching scores.
+    pub fn with_score_basis(&self, basis: QueryScoreBasis) -> CausalLmResult<Self> {
+        if let Source::Axis(axis) = basis {
+            return self.with_signed_source_axis(axis);
+        }
+        Ok(Self {
+            source: basis,
+            ..self.clone()
+        })
+    }
+
+    pub fn uses_innovation_energy(&self) -> bool {
+        self.features == Features::Energy
+    }
+
+    fn feature_width(&self) -> usize {
+        self.features
+            .width(self.model.config.width / self.model.config.heads)
+    }
+
+    /// Replace both distances by [-g*r, +g*r] where r = ||u_source||^2.
+    /// One scalar per source and head, independent of coordinate orientation.
+    pub fn with_signed_source_energy(&self) -> Self {
+        Self {
+            source: Source::Energy,
+            ..self.clone()
+        }
+    }
+
+    pub fn uses_source_energy(&self) -> bool {
+        self.source == Source::Energy
+    }
+
+    /// Return a new snapshot with the same innovation gate but no distances.
+    /// For every head, score source j with [-g*u_j[axis], +g*u_j[axis]],
+    /// where u is its bounded query, not K, and g = softplus(raw_gain).
+    /// Radius and curvature remain validated but do not affect these scores.
+    /// Start a fresh cache for this gate.
+    pub fn with_signed_source_axis(&self, axis: usize) -> CausalLmResult<Self> {
+        if axis >= self.model.config.width / self.model.config.heads {
+            return Err("source axis must be inside a query head".into());
+        }
+        Ok(Self {
+            source: Source::Axis(axis),
+            ..self.clone()
+        })
+    }
+
+    /// None outside axis mode. Use score_basis() to distinguish other modes.
+    pub fn source_axis(&self) -> Option<usize> {
+        match self.source {
+            Source::Axis(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    pub(super) fn source_width(&self) -> usize {
+        match self.source {
+            Source::Axis(_) | Source::Energy => 1,
+            _ => self.model.config.width / self.model.config.heads,
+        }
+    }
+
     pub fn parameters(&self) -> &[f32] {
         &self.parameters
     }
@@ -205,12 +367,27 @@ impl QueryGeometryRouter {
         windows: [usize; 2],
         labels: Option<&[i64]>,
     ) -> CausalLmResult<QueryGeometryLoss> {
-        self.loss_input_count(windows, labels.is_some())?;
+        self.training_loss(ids, windows, labels, false)
+    }
+
+    fn training_loss(
+        &self,
+        ids: &[usize],
+        windows: [usize; 2],
+        labels: Option<&[i64]>,
+        joint: bool,
+    ) -> CausalLmResult<QueryGeometryLoss> {
+        if joint {
+            self.qkv_loss_input_count(windows, labels.is_some())?;
+        } else {
+            self.loss_input_count(windows, labels.is_some())?;
+        }
         let prepared = self
             .model
             .prepare_objective(ids, windows, labels, Default::default())?;
         let shape = prepared.shape;
         let mut pass = QueryPass::new(self, shape, None, true)?;
+        pass.retain_sources = joint;
         let mut saved = Vec::with_capacity(self.model.config.layers - self.config.layer);
         let hidden = self.model.routed_hidden(
             shape,
@@ -220,38 +397,92 @@ impl QueryGeometryRouter {
             Some(&mut saved),
         )?;
         let route = self.model.router(self.config.layer, pass.tape()?)?;
-        let result = route.finish_loss(prepared, saved, hidden)?;
-        let gradients = pass.pullback(result.gradients.projection())?;
+        let (precise_centers, variances) = pass.moments(prepared.selected_rows.as_deref())?;
+        let mut weight = None;
+        let target = joint.then_some(JointQkv {
+            pass: &pass,
+            weight: &mut weight,
+        });
+        let result = route.finish_routed_loss(prepared, saved, hidden, target)?;
+        let qkv = if joint {
+            let w = self.model.config.width;
+            let derivative = weight.ok_or("missing routed QKV derivative")?;
+            if derivative.shape() != (3 * w, w) || derivative.data().iter().any(|x| !x.is_finite())
+            {
+                return Err("invalid routed QKV derivative".into());
+            }
+            Some(derivative.data().iter().map(|&v| f64::from(v)).collect())
+        } else {
+            None
+        };
+        let GatePullback {
+            gradients,
+            gradient_sums,
+            sum_errors,
+        } = pass.pullback(result.gradients.projection())?;
         Ok(QueryGeometryLoss {
             loss: result.loss,
             target_tokens: result.target_tokens,
+            reduction: (f64::from(result.loss), result.target_tokens),
+            qkv,
             gradients,
+            centers: precise_centers.iter().map(|&m| m as f32).collect(),
+            variances,
+            precise_centers,
+            gradient_sums,
+            sum_errors,
             router: self.clone(),
         })
     }
 }
 
-// [B,H,S,D] ball coordinates and [B,H,D] mean of bounded queries.
+// [B,H,S,D] ball coordinates or raw Q, or [B,H,S,1] signed feature. The mean
+// always keeps all D features, even for a single-axis score.
 #[derive(Clone, Debug, Default)]
 pub(super) struct QueryHistory {
-    coordinates: Vec<f32>,
+    sources: Vec<f32>,
     mean: Vec<f32>,
     steps: usize,
 }
 
 impl QueryHistory {
     pub(super) fn values(&self) -> usize {
-        self.coordinates.len() + self.mean.len()
+        self.sources.len() + self.mean.len()
     }
 }
 
+pub(super) struct JointQkv<'a> {
+    pub(super) pass: &'a QueryPass,
+    pub(super) weight: &'a mut Option<Tensor>,
+}
+
 pub(super) struct QueryPass {
+    retain_sources: bool,
     gate: QueryGeometryRouter,
     spec: QuerywiseMixtureSpec,
     previous: Option<Arc<QueryHistory>>,
     pub(super) next: QueryHistory,
     innovations: Option<Vec<f32>>,
     tape: Option<ProjectedRouter>,
+}
+
+// Seed with the first bounded Q. Both routing and prompt-only profiling
+// must read the previous mean before updating it.
+fn visit_innovation(
+    row: &[f32],
+    mean: &mut [f32],
+    first: bool,
+    decay: f32,
+    mut visit: impl FnMut(usize, f32, f32),
+) {
+    debug_assert_eq!(row.len(), mean.len());
+    let norm = (1. + row.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>()).sqrt();
+    for (j, (&value, m)) in row.iter().zip(mean).enumerate() {
+        let u = (f64::from(value) / norm) as f32;
+        let delta = if first { 0. } else { u - *m };
+        *m = u - decay * delta;
+        visit(j, u, delta);
+    }
 }
 
 impl QueryPass {
@@ -271,6 +502,7 @@ impl QueryPass {
             previous,
             next: QueryHistory::default(),
             innovations: train.then(Vec::new),
+            retain_sources: !train,
             tape: None,
         })
     }
@@ -293,36 +525,59 @@ impl QueryPass {
         }
         let radius = f64::from(cfg.radius) / (-f64::from(cfg.curvature)).sqrt();
         let mut logits = vec![0.; self.spec.router_len()];
-        let mut coordinates = Vec::with_capacity(b * h * s * d);
+        let source_width = self.gate.source_width();
+        let mut sources = Vec::with_capacity(b * h * s * source_width);
         let mut means = vec![0.; b * h * d];
         let start = s - q;
         if let Some(old) = &self.previous {
             means.copy_from_slice(&old.mean);
         }
+        let width = self.gate.feature_width();
         if let Some(features) = &mut self.innovations {
-            features.reserve_exact(query.len());
+            features.reserve_exact(b * h * q * width);
         }
         for (group, rows) in query.chunks_exact(q * d).enumerate() {
             let head = group % h;
-            let params = &self.gate.parameters[head * (d + 1)..(head + 1) * (d + 1)];
+            let params = &self.gate.parameters[head * (width + 1)..(head + 1) * (width + 1)];
             let mean = &mut means[group * d..(group + 1) * d];
             if let Some(old) = &self.previous {
-                coordinates.extend_from_slice(
-                    &old.coordinates[group * start * d..(group + 1) * start * d],
+                sources.extend_from_slice(
+                    &old.sources[group * start * source_width..(group + 1) * start * source_width],
                 );
             }
             for (i, row) in rows.chunks_exact(d).enumerate() {
-                let norm = (1. + row.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>()).sqrt();
                 let mut score = f64::from(params[0]);
-                for (j, &value) in row.iter().enumerate() {
-                    let u = (f64::from(value) / norm) as f32;
-                    coordinates.push((radius * f64::from(u)) as f32);
-                    // Seed each sequence with its own first Q. Read before updating.
-                    let delta = if start + i == 0 { 0. } else { u - mean[j] };
-                    mean[j] = u - cfg.decay * delta;
-                    score += f64::from(delta) * f64::from(params[j + 1]);
+                let mut energy = 0_f64;
+                let mut source_energy = 0_f64;
+                visit_innovation(row, mean, start + i == 0, cfg.decay, |j, u, delta| {
+                    match self.gate.source {
+                        Source::Metric | Source::SignedTangent | Source::SignedPoincare => {
+                            sources.push((radius * f64::from(u)) as f32)
+                        }
+                        Source::SignedCosine => sources.push(row[j]),
+                        Source::Axis(axis) if axis == j => sources.push(u),
+                        Source::Axis(_) => {}
+                        Source::Energy => source_energy += f64::from(u).powi(2),
+                    }
+                    if self.gate.uses_innovation_energy() {
+                        energy += f64::from(delta).powi(2);
+                    } else {
+                        score += f64::from(delta) * f64::from(params[j + 1]);
+                        if let Some(features) = &mut self.innovations {
+                            features.push(delta);
+                        }
+                    }
+                });
+                if self.gate.uses_source_energy() {
+                    // Rounded bounded coordinates can overshoot unit norm by a few ulps.
+                    sources.push(source_energy.min(1.) as f32);
+                }
+                if self.gate.uses_innovation_energy() {
+                    // Use the exact same narrowed feature for scoring and pullback.
+                    let value = energy as f32;
+                    score += f64::from(value) * f64::from(params[1]);
                     if let Some(features) = &mut self.innovations {
-                        features.push(delta);
+                        features.push(value);
                     }
                 }
                 logits[((group / h * q + i) * h + head) * 2] = score as f32;
@@ -330,18 +585,13 @@ impl QueryPass {
         }
         // Treat heads as separate sequences: each uses its own Q coordinates.
         let mut pairs = vec![0.; self.spec.len()];
-        metric_pair_rows(
-            [b * h, s, d],
-            q,
-            cfg.curvature,
-            &coordinates,
-            &[cfg.raw_gain],
-            &mut pairs,
-        )?;
+        self.gate
+            .source
+            .scores([b * h, s, d], q, cfg, &sources, &mut pairs)?;
         self.tape = Some(ProjectedRouter::new(self.spec, &pairs, logits, None)?);
-        if self.innovations.is_none() {
+        if self.retain_sources {
             self.next = QueryHistory {
-                coordinates,
+                sources,
                 mean: means,
                 steps: s,
             };
@@ -349,30 +599,46 @@ impl QueryPass {
         Ok(self.tape()?.mixture().output())
     }
 
-    fn pullback(&self, projection: &[f32]) -> CausalLmResult<Vec<f32>> {
+    fn pullback(&self, projection: &[f32]) -> CausalLmResult<GatePullback> {
         let [_, h, q, _, _] = self.spec.shape();
-        let d = self.gate.model.config.width / h;
+        let d = self.gate.feature_width();
         let features = self
             .innovations
             .as_ref()
             .ok_or("missing query gate features")?;
         let mut sum = vec![0f64; self.gate.parameters.len()];
-        // Projection gradients are [B,Q,H*2], innovations are [B,H,Q,D].
+        let mut absolute = vec![0f64; sum.len()];
+        // Projection gradients are [B,Q,H*2]; features [B,H,Q,D] or [B,H,Q,1].
         for (group, rows) in features.chunks_exact(q * d).enumerate() {
             let head = group % h;
             let grad = &mut sum[head * (d + 1)..(head + 1) * (d + 1)];
+            let magnitudes = &mut absolute[head * (d + 1)..(head + 1) * (d + 1)];
             for (i, row) in rows.chunks_exact(d).enumerate() {
                 let seed = f64::from(projection[((group / h * q + i) * h + head) * 2]);
                 grad[0] += seed;
-                for (g, &x) in grad[1..].iter_mut().zip(row) {
-                    *g += seed * f64::from(x);
+                magnitudes[0] += seed.abs();
+                for ((g, mag), &x) in grad[1..].iter_mut().zip(&mut magnitudes[1..]).zip(row) {
+                    let term = seed * f64::from(x);
+                    *g += term;
+                    *mag += term.abs();
                 }
             }
         }
-        let result: Vec<f32> = sum.into_iter().map(|v| v as f32).collect();
+        let result: Vec<f32> = sum.iter().map(|&v| v as f32).collect();
         if result.iter().any(|x| !x.is_finite()) {
             return Err("query gate gradient overflow".into());
         }
-        Ok(result)
+        // f32 products are exact in f64. Keep legacy sums unchanged and
+        // bound cancellation for normalized projections using all B*Q terms,
+        // including unscored queries. Allow for multiply/subtract at p too.
+        let terms = features.len() / (h * d);
+        for v in &mut absolute {
+            *v *= (terms as f64 + 4.) * f64::EPSILON;
+        }
+        Ok(GatePullback {
+            gradients: result,
+            gradient_sums: sum,
+            sum_errors: absolute,
+        })
     }
 }

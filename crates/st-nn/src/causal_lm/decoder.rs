@@ -345,6 +345,17 @@ impl NativeCausalLm {
         self.run_block_routed(index, input, shape, pass, PairBias::Fixed(pair_bias))
     }
 
+    pub(super) fn normalized_qkv(
+        &self,
+        index: usize,
+        input: &Tensor,
+    ) -> CausalLmResult<(Tensor, Tensor)> {
+        let block = &self.blocks[index];
+        let norm = block.first_norm.forward(input, self.config.norm_epsilon)?;
+        let fused = block.qkv.forward(&norm)?;
+        Ok((norm, fused))
+    }
+
     pub(super) fn run_block_routed(
         &self,
         index: usize,
@@ -358,8 +369,7 @@ impl NativeCausalLm {
         let capture = matches!(pass, BlockPass::BackwardReplay);
         let inference = pass.is_prefill();
         let block = &self.blocks[index];
-        let norm = block.first_norm.forward(&input, self.config.norm_epsilon)?;
-        let mut fused = block.qkv.forward(&norm)?;
+        let (norm, mut fused) = self.normalized_qkv(index, &input)?;
         if let BlockPass::Projection(d) = &pass {
             if let Some(part) = d.spec.site.qkv_part() {
                 fused = d.apply(&norm, &fused, part)?;

@@ -17,7 +17,7 @@ pub use session::{
     NativeCausalLmQkvTrainer,
 };
 
-const MAX_VALUES: usize = 1 << 22;
+pub(super) const MAX_VALUES: usize = 1 << 22;
 const MAX_HEADER: usize = 16384;
 
 #[derive(Clone, Debug)]
@@ -114,7 +114,7 @@ impl NativeCausalLmQkvAdamW {
         super::checkpoint::admit_new(path.as_ref())?;
         super::checkpoint::save(path.as_ref(), self.checkpoint()?)
     }
-    fn size(model: &NativeCausalLm, layer: usize) -> CausalLmResult<usize> {
+    pub(super) fn size(model: &NativeCausalLm, layer: usize) -> CausalLmResult<usize> {
         let w = model.config.width;
         let n = product(
             &[3, w, w],
@@ -460,8 +460,16 @@ impl NativeCausalLmQkvAdamW {
         Ok(())
     }
     fn install(&mut self, weights: Vec<f32>) -> CausalLmResult<()> {
-        let w = self.model.config.width;
-        let dense = &mut self.model.blocks[self.layer].qkv;
+        Self::install_projection(&mut self.model, self.layer, weights)
+    }
+
+    pub(super) fn install_projection(
+        model: &mut NativeCausalLm,
+        layer: usize,
+        weights: Vec<f32>,
+    ) -> CausalLmResult<()> {
+        let w = model.config.width;
+        let dense = &mut model.blocks[layer].qkv;
         let packed = PackedB::from_tensor_transpose(
             &Tensor::from_vec(3 * w, w, weights)?,
             dense.weight.tile(),

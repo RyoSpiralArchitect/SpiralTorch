@@ -2,7 +2,9 @@
 //! the selected mixture is shared only over that query's keys.
 use super::{HeadwiseMixtureForward, HeadwiseMixtureSpec, MixtureError};
 use crate::{
-    attention::{AttentionError, AttentionSpec, ScorePullback},
+    attention::{
+        AttentionError, AttentionGradients, AttentionSpec, ScoreDerivative, ScorePullback,
+    },
     compensated::Sum,
 };
 
@@ -164,7 +166,63 @@ impl QuerywiseMixtureForward {
         upstream: &[f32],
         lag: usize,
     ) -> Result<QuerywiseProjectionVjp, AttentionError> {
-        let [b, h, q, s, k] = self.spec.shape();
+        let (scores, mut local) =
+            self.attention_scores(attention, query, key, value, upstream, lag)?;
+        scores.visit::<true>(self.attention_contract(&mut local))?;
+        Ok(local)
+    }
+
+    /// Direct Q/K/V and routing derivatives from a single score traversal.
+    /// Components and projection logits are independent inputs to this VJP.
+    pub fn backward_attention_joint(
+        &self,
+        attention: AttentionSpec,
+        query: &[f32],
+        key: &[f32],
+        value: &[f32],
+        upstream: &[f32],
+        lag: usize,
+    ) -> Result<(QuerywiseProjectionVjp, AttentionGradients), AttentionError> {
+        let (scores, mut local) =
+            self.attention_scores(attention, query, key, value, upstream, lag)?;
+        let direct = scores.visit_with_qkv(self.attention_contract(&mut local))?;
+        Ok((local, direct))
+    }
+
+    /// As above, retaining the f64 score adjoint in `[B,H,Q,S]` order for
+    /// geometry derived from the query. Masked scores remain exactly zero.
+    pub fn backward_attention_with_scores(
+        &self,
+        attention: AttentionSpec,
+        query: &[f32],
+        key: &[f32],
+        value: &[f32],
+        upstream: &[f32],
+        lag: usize,
+    ) -> Result<(QuerywiseProjectionVjp, AttentionGradients, Vec<f64>), AttentionError> {
+        let (scores, mut local) =
+            self.attention_scores(attention, query, key, value, upstream, lag)?;
+        let mut precise = vec![0.; self.spec.output_len()];
+        let direct = {
+            let mut contract = self.attention_contract(&mut local);
+            scores.visit_with_qkv(|ds| {
+                precise[ds.row * attention.keys() + ds.slot] = ds.derivative;
+                contract(ds)
+            })?
+        };
+        Ok((local, direct, precise))
+    }
+
+    fn attention_scores<'a>(
+        &'a self,
+        attention: AttentionSpec,
+        query: &'a [f32],
+        key: &'a [f32],
+        value: &'a [f32],
+        upstream: &'a [f32],
+        lag: usize,
+    ) -> Result<(ScorePullback<'a>, QuerywiseProjectionVjp), AttentionError> {
+        let [b, h, q, s, _] = self.spec.shape();
         if attention.pair_bias_shape() != [b, h, q, s] {
             return Err(AttentionError::BiasShape);
         }
@@ -178,14 +236,27 @@ impl QuerywiseMixtureForward {
             upstream,
             lag,
         )?;
-        let mut input = vec![0.; self.spec.len()];
-        let mut projection = vec![0.; self.spec.router_len()];
+        Ok((
+            scores,
+            QuerywiseProjectionVjp {
+                input: vec![0.; self.spec.len()],
+                projection: vec![0.; self.spec.router_len()],
+            },
+        ))
+    }
+
+    fn attention_contract<'a>(
+        &'a self,
+        local: &'a mut QuerywiseProjectionVjp,
+    ) -> impl FnMut(ScoreDerivative<'_>) -> Result<(), AttentionError> + 'a {
+        let [_, _, _, s, k] = self.spec.shape();
+        let QuerywiseProjectionVjp { input, projection } = local;
         let mut responses: [Sum; super::MAX_COMPONENTS] = Default::default();
         let mut total = Sum::default();
-        scores.visit::<true>(|ds| {
+        move |ds| {
             let weights = &self.weights()[ds.row * k..(ds.row + 1) * k];
             let first = (ds.row * s + ds.slot) * k;
-            let score_grad = ds.derivative();
+            let score_grad = ds.derivative;
             for (i, &w) in weights.iter().enumerate() {
                 let dx = (score_grad * f64::from(w)) as f32;
                 if !dx.is_finite() {
@@ -218,14 +289,70 @@ impl QuerywiseMixtureForward {
                 }
             }
             Ok(())
-        })?;
-        Ok(QuerywiseProjectionVjp { input, projection })
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joint_read_preserves_both_separate_pullbacks_bit_for_bit() {
+        use crate::attention::{routed_attention_vjp_reference, AttentionMask};
+        let spec = AttentionSpec::new(
+            &[2, 2, 3, 2],
+            &[2, 2, 4, 2],
+            &[2, 2, 4, 2],
+            0.7,
+            AttentionMask::Causal { query_offset: 1 },
+        )
+        .unwrap();
+        let data = |n: usize, stride: usize| {
+            (0..n)
+                .map(|i| ((i * stride % 31) as f32 - 15.) / 11.)
+                .collect::<Vec<_>>()
+        };
+        let (q, k, v, dy) = (data(24, 7), data(32, 13), data(32, 17), data(24, 19));
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for channels in 2..=super::super::MAX_COMPONENTS {
+            let shape = QuerywiseMixtureSpec::new([2, 2, 3, 4, channels]).unwrap();
+            let mix = QuerywiseMixtureForward::from_projection(
+                shape,
+                &data(shape.len(), 3),
+                &data(shape.router_len(), 11),
+            )
+            .unwrap();
+            for lag in [0, 1, 5] {
+                let router = mix.backward_attention(spec, &q, &k, &v, &dy, lag).unwrap();
+                let (direct, expected) =
+                    routed_attention_vjp_reference(spec, &q, &k, &v, mix.output(), &dy, lag)
+                        .unwrap();
+                let (r, g, scores) = mix
+                    .backward_attention_with_scores(spec, &q, &k, &v, &dy, lag)
+                    .unwrap();
+                assert_eq!(scores.len(), expected.len());
+                for (i, (&a, &b)) in scores.iter().zip(&expected).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                    if i % 4 > 1 + (i / 4) % 3 {
+                        assert_eq!(a.to_bits(), 0);
+                    }
+                }
+                for (local, qkv) in [
+                    (r, g),
+                    mix.backward_attention_joint(spec, &q, &k, &v, &dy, lag)
+                        .unwrap(),
+                ] {
+                    assert_eq!(bits(&local.input), bits(&router.input));
+                    assert_eq!(bits(&local.projection), bits(&router.projection));
+                    assert_eq!(bits(&qkv.query), bits(&direct.query));
+                    assert_eq!(bits(&qkv.key), bits(&direct.key));
+                    assert_eq!(bits(&qkv.value), bits(&direct.value));
+                    assert!(qkv.z_bias.is_none() && qkv.pair_bias.is_none());
+                }
+            }
+        }
+    }
 
     #[test]
     fn projected_pullback_preserves_equal_sized_head_and_query_axes() {
