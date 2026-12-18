@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const fixture = require('../../fixtures/projected_query_mixture.json');
 if (!process.argv[2]) throw Error('usage: node query_mixture.cjs path/to/package.js');
-const {ProjectedQueryMixture: Tape, ProjectedQueryGradients, ProjectedQueryAttention, ProjectedQueryAttentionGradients, ProjectedQueryContext, scoreTokenLogitsJsonF32, NativeCausalLm, QueryGeometryRouter} =
+const {ProjectedQueryMixture: Tape, ProjectedQueryGradients, ProjectedQueryAttention, ProjectedQueryAttentionGradients, ProjectedQueryContext, scoreTokenLogitsJsonF32, NativeCausalLm, QueryGeometryRouter, QueryGeometryBlend} =
     require(path.resolve(process.argv[2]));
 const floats = xs => Float32Array.from(xs);
 
@@ -21,6 +21,1312 @@ function queryGeometry() {
         const model = keep(NativeCausalLm.fromGpt2(f.cases[0].config, Buffer.from(f.weights, 'base64')));
         const bind = decay => model.queryGeometry(c.layer, params, c.curvature, c.radius, c.raw_gain, decay);
         const gate = keep(bind(c.decay));
+        {
+            const config = JSON.stringify({...JSON.parse(f.cases[0].config), n_head: 1});
+            const data = Buffer.from(f.weights, 'base64');
+            const makeBlend = m => {
+                const g = keep(m.queryGeometry(0,floats([.25,1.5,-.5,.75]),c.curvature,c.radius,c.raw_gain,c.decay));
+                return keep(g.blend(keep(g.withScoreBasis('signed_cosine')),keep(g.withScoreBasis('odd_past')),
+                    floats([.25,-.5,.25,-.5,.25,-.5])));
+            };
+            const frame = floats([0,-1,0,1,0,0,0,0,1]);
+            const biased = makeBlend(keep(NativeCausalLm.fromGpt2(config,data)));
+            assert.throws(()=>keep(biased.withQueryFrame(frame)));
+            const start = 8 + Number(data.readBigUInt64LE(0));
+            const bias = start + JSON.parse(data.toString('utf8',8,start))['h.0.attn.c_attn.bias'].data_offsets[0];
+            data.fill(0,bias,bias+24);
+            const owner = keep(NativeCausalLm.fromGpt2(config,data));
+            const p = keep(makeBlend(owner).withQueryAxis(1));
+            const rotated = keep(p.withQueryFrame(frame));
+            assert.deepEqual(rotated.queryDirections,floats([-1,0,0]));
+            const state = keep(rotated.checkpoint());
+            const q = keep(owner.restoreQueryBlend(state.payload,state.id));
+            const pairs = Uint32Array.of(0,1,2,3), pos = Uint32Array.of(0,1,2);
+            const inputs = ids.slice(0,4);
+            const probe = keep(p.forwardPairBinding(inputs,1,4,pairs,pos));
+            const ctx = keep(keep(q.prefillPair(inputs.slice(0,2),4096)).withSuffix(inputs.slice(2)));
+            const w = floats([0,1,0,2,3,0,0,0,0]);
+            const moved = p.transportPairBinding(w,frame);
+            assert.deepEqual(moved,floats([3,-2,0,-1,0,0,0,0,0]));
+            const source = floats([1,0,0,0,1,0,1,0]), target = floats([0,1,0,-1,0,0,0,-1]);
+            const partial = keep(p.fitPairAlignment(1,pairs,source,target));
+            assert.deepEqual(partial.ranks,Uint32Array.of(2));
+            assert.equal(partial.frame,undefined);
+            assert.ok(partial.maxRelativeErrors[0]<1e-6);
+            assert.ok(partial.transportPairBinding(w).every((v,i)=>Math.abs(v-moved[i])<1e-6));
+            for(const i of [2,6]) {
+                const bad = w.slice();
+                bad[i] = 1;
+                assert.throws(()=>partial.transportPairBinding(bad));
+            }
+            const third = [0,0,1,0,0,0,0,0];
+            const full = keep(p.fitPairAlignment(2,pairs,floats([...source,...third]),floats([...target,...third])));
+            assert.deepEqual(full.ranks,Uint32Array.of(3));
+            assert.ok(full.frame.every((v,i)=>Math.abs(v-frame[i])<1e-6));
+            for(const bad of [target.slice(1),new Float64Array(8),target.slice().fill(NaN)]) {
+                assert.throws(()=>keep(p.fitPairAlignment(1,pairs,source,bad)));
+            }
+            const before = p.bindingPairLogits(1,probe.logits,pairs,probe.bindingFeatures,w);
+            const after = q.bindingPairLogits(1,ctx.nextLogits(),pairs,ctx.pairBindingFeatures(pairs,pos),moved);
+            assert.ok(before.every((v,i)=>Math.abs(v-after[i])<1e-5));
+            for(const bad of [frame.slice(1),new Float32Array(9),new Float64Array(9),frame.slice().fill(NaN)]) {
+                assert.throws(()=>keep(p.withQueryFrame(bad)));
+                assert.throws(()=>p.transportPairBinding(w,bad));
+            }
+        }
+        {
+            const a = keep(gate.withSignedSourceAxis(0));
+            const b = keep(gate.withScoreBasis('signed_tangent'));
+            const d = keep(gate.withScoreBasis('signed_poincare'));
+            const blend = keep(a.blend(b, d, new Float32Array(18)));
+            const prompt = ids.slice(0,4);
+            const ref = keep(blend.forward(ids, 2, 4, true)).logits;
+            {
+                const active = keep(gate.blend(gate,gate,new Float32Array(18)));
+                const control = keep(active.withoutQueryBias());
+                const state = keep(control.checkpoint());
+                const plain = keep(model.restoreQueryBlend(state.payload,state.id));
+                const expected = model.nextLogits(JSON.stringify([...prompt]));
+                const original = keep(active.forward(prompt,1,4,true)).logits;
+                assert.notDeepEqual(original,expected);
+                for (const z of [keep(plain.forward(prompt,1,4,true)).logits,
+                    keep(control.prefillPair(prompt,4096)).nextLogits()]) {
+                    assert.equal(z.length,expected.length);
+                    assert.ok(z.every((v,i)=>Math.abs(v-expected[i])<1e-6));
+                }
+            }
+            const row = ref.slice(0, ref.length / 2);
+            const train = Uint32Array.of(0,0,5, 0,1,0, 1,2,1, 1,3,7, 2,4,0, 2,5,5, 3,6,7, 3,7,1);
+            const discovered = blend.discoverMassPairs(train, 8, 3, 2);
+            assert.deepEqual(discovered, Uint32Array.of(0,5,1,7));
+            const quartets = Uint32Array.from([[0,5],[7,1],[5,0],[1,7]].flatMap((edge,i) =>
+                [0,1,2,3].flatMap(j => [i,j,edge[j%2]])));
+            const vocabPairs = blend.discoverControlledMassPairs(quartets,16,3,2);
+            assert.deepEqual(vocabPairs, discovered);
+            const changed = quartets.slice();
+            changed[8] = 5;
+            assert.deepEqual(blend.discoverControlledMassPairs(changed,16,3,2), new Uint32Array());
+            assert.throws(() => blend.discoverControlledMassPairs(train,8,3,2));
+            assert.throws(() => blend.discoverControlledMassPairs(quartets.slice(3),15,3,2));
+            assert.deepEqual(blend.discoverMassPairs(train, 8, 3, 3), new Uint32Array());
+            for (const invalid of [1, 2.5, NaN, 2 ** 32 + 2]) {
+                assert.throws(() => blend.discoverMassPairs(train, 8, 3, invalid));
+                assert.throws(() => blend.discoverControlledMassPairs(quartets, 16, 3, invalid));
+            }
+            assert.throws(() => blend.discoverMassPairs(train, 7, 3, 2));
+            assert.throws(() => blend.discoverMassPairs(Uint32Array.of(...train,0,0,0), 9, 3, 2));
+            {
+                const n = row.length;
+                const a = new Float32Array(3*n).fill(-2);
+                const b = a.slice();
+                for (let i=0;i<3;i++) {
+                    a.set([i===1 ? 3 : 1,0], i*n);
+                    b.set([0,i===1 ? 1 : 3], i*n);
+                }
+                b[3*n-1] = 3; // tie elsewhere in the vocabulary
+                const y = Uint32Array.of(1,1,1), alt = new Uint32Array(3);
+                const fit = blend.fitSoftSwitchGate(3,a,b,y,alt,Float64Array.of(.125,1,0));
+                assert.ok(fit instanceof Float64Array && fit.length===2 && fit[0]===.5 && fit[1]>0);
+                const expected = a.slice();
+                expected.set(b.slice(0,n));
+                assert.deepEqual(blend.switchGateLogits(3,a,b,fit[0]),expected);
+                assert.deepEqual(blend.switchGateLogits(3,a,b,.75),a);
+                assert.throws(()=>blend.switchGateLogits(3,a,b,true));
+                assert.throws(()=>blend.switchGateLogits(3,a,b.slice(1),0));
+                assert.throws(()=>blend.fitSoftSwitchGate(3,a,b,y,alt,new Float32Array(3)));
+                assert.throws(()=>blend.fitSoftSwitchGate(3,a,b,y,alt.slice(1),new Float64Array(3)));
+            }
+            const composed = blend.pairMassLogits(row, new Float32Array(row.length), vocabPairs);
+            assert.equal(composed[0], composed[5]);
+            assert.equal(composed[1], composed[7]);
+            assert.deepEqual(composed.slice(2,5), row.slice(2,5));
+            {
+                const left = Uint32Array.of(0,1,2,3);
+                const right = Uint32Array.of(0,2,1,3);
+                const x = ref.slice().reverse();
+                const y = Float32Array.from(ref, (_, i) => i % 5);
+                const teacher = blend.composePairMassLogits(2, ref, x, left, y, right);
+                for (const i of [0, row.length]) {
+                    const part = v => v.slice(i,i+row.length);
+                    const mid = blend.pairMassLogits(part(ref), part(x), left);
+                    assert.deepEqual(part(teacher), blend.pairMassLogits(mid, part(y), right));
+                }
+                const identical = keep(blend.distillLossGradients(ids, 2, 4, ref));
+                assert.equal(identical.loss, 0);
+                assert.ok(identical.gradients.every(g => g === 0));
+                const softLoss = keep(blend.distillLossGradients(ids, 2, 4, teacher));
+                assert.equal(softLoss.targetTokens, 2);
+                assert.ok(softLoss.loss > 0 && softLoss.gradients.some(g => g !== 0));
+                assert.throws(() => blend.composePairMassLogits(2, ref, x, left, y, Uint32Array.of(0,0)));
+                assert.throws(() => blend.composePairMassLogits(2.1, ref, x, left, y, right));
+                assert.throws(() => keep(blend.distillLossGradients(ids, 2, 4, teacher.slice(1))));
+                assert.throws(() => keep(blend.distillLossGradients(ids, 2, 4, teacher.slice().fill(NaN))));
+            }
+            {
+                const pairs = Uint32Array.of(0,1,2,3);
+                const z = new Float32Array(row.length);
+                z.set([2,0,1,-1]);
+                {
+                    const ref = new Float32Array(2*row.length);
+                    const candidate = ref.slice();
+                    for (const i of [0,row.length]) ref.set([4,4],i);
+                    candidate.set([3,3]);
+                    candidate.set([1,1],row.length);
+                    const fit = y => blend.fitMatchedBindingPrior(2,ref,candidate,y,pairs);
+                    const offsets = fit(Uint32Array.of(0,2));
+                    assert.deepEqual(offsets,Float32Array.of(0,2));
+                    assert.deepEqual(fit(Uint32Array.of(2,0)),Float32Array.of(0,0));
+                    const b = candidate.slice(row.length);
+                    const out = blend.bindingPriorLogits(1,b,pairs,offsets);
+                    assert.ok(out[2]>out[0]);
+                    assert.deepEqual(out.slice(4),b.slice(4));
+                    assert.deepEqual(out,blend.bindingPriorLogits(2,candidate,pairs,offsets).slice(row.length));
+                    assert.throws(() => fit(Uint32Array.of(0)));
+                    assert.throws(() => fit(Uint32Array.of(0,1)));
+                    assert.throws(() => blend.fitMatchedBindingPrior(2,ref.slice(1),candidate,Uint32Array.of(0,2),pairs));
+                    for (const bad of [Float64Array.of(0,1), Float32Array.of(1), Float32Array.of(NaN,1), Float32Array.of(0,9)]) {
+                        assert.throws(() => blend.bindingPriorLogits(1,b,pairs,bad));
+                    }
+                }
+                const scaled = blend.pairScaleLogits(1,z,pairs,2,0.5);
+                assert.ok([2,1,0,-1].every((v,i) => Math.abs(scaled[i]-v)<1e-6));
+                assert.deepEqual(scaled.slice(4), z.slice(4));
+                const split = blend.fitPairScales(1,z,scaled,pairs,false);
+                assert.ok(split instanceof Float64Array && split.length === 2);
+                assert.ok(Math.hypot(split[0]-2,split[1]-0.5)<1e-6);
+                const tied = blend.fitPairScales(1,z,scaled,pairs,true);
+                assert.ok(tied[0] === tied[1] && tied[0]>0.5 && tied[0]<2);
+                assert.throws(() => blend.fitPairScales(1,z,scaled,pairs,1));
+                assert.throws(() => blend.fitPairScales(1,z,scaled.slice(1),pairs,false));
+                const axis = keep(blend.withQueryAxis(0));
+                const rows = keep(axis.forwardPairRows(ids,2,4));
+                assert.deepEqual(rows.logits,keep(axis.forward(ids,2,4,true)).logits);
+                assert.equal(rows.signals.length,2);
+                const ordinary = keep(axis.prefill(prompt,4096));
+                assert.equal(ordinary.pairSignal,undefined);
+                assert.throws(() => keep(axis.prefillPair(prompt,ordinary.cacheValues)));
+                const prefix = keep(axis.prefillPair(prompt.slice(0,2),ordinary.cacheValues+1));
+                const tail = keep(prefix.withSuffix(prompt.slice(2)));
+                assert.equal(tail.cacheValues,ordinary.cacheValues+1);
+                assert.ok(Math.abs(tail.pairSignal-rows.signals[0])<1e-6);
+                assert.equal(rows.contrasts.length,0);
+                const evidence = keep(axis.forwardPairEvidence(ids,2,4,pairs));
+                assert.deepEqual(evidence.signals,rows.signals);
+                assert.deepEqual(evidence.logits,rows.logits);
+                assert.equal(evidence.contrasts.length,4);
+                const cached = tail.pairValueContrasts(pairs);
+                {
+                    const head = axis.fitBindingAttention(ids,2,4,Uint32Array.of(0,2),pairs,1);
+                    assert.equal(head.length,axis.bindingAttentionParameterCount());
+                    const full = keep(axis.forwardBindingAttention(ids,2,4,pairs,1,head));
+                    const fromCache = keep(tail.bindingAttention(pairs,1,head));
+                    assert.equal(full.weights.length,8);
+                    assert.equal(fromCache.weights[1],0);
+                    assert.ok(Math.abs(fromCache.weights.reduce((a,b)=>a+b,0)-1)<1e-6);
+                    for (const k of ["weights","logits"]) {
+                        const reference = full[k];
+                        assert.ok(fromCache[k].every((v,i)=>Math.abs(v-reference[i])<1e-5));
+                    }
+                    assert.throws(()=>axis.fitBindingAttention(ids,2,4,Uint32Array.of(1,9),pairs,1));
+                    const matchedIds = Uint32Array.of(2,1,0,3,2,6,0,3);
+                    const fit = (x, y) => axis.fitMatchedBindingAttention(x,2,4,Uint32Array.from(y),pairs,1);
+                    const fitted = fit(matchedIds,[0,2]);
+                    assert.ok(fitted instanceof Float32Array && fitted.length === head.length);
+                    const held = Uint32Array.of(3,1,0,2,3,6,0,2);
+                    const original = fitted.slice();
+                    const calibrate = (y, p) => axis.calibrateMatchedBindingAttention(
+                        held, 2, 4, Uint32Array.from(y), pairs, 1, p);
+                    const trusted = calibrate([0,2],fitted);
+                    assert.ok(trusted instanceof Float32Array);
+                    assert.deepEqual(original,fitted);
+                    assert.deepEqual(trusted.slice(0,-1),fitted.slice(0,-1));
+                    assert.ok(trusted.at(-1)>=0 && trusted.at(-1)<=fitted.at(-1));
+                    const silent = fitted.slice().fill(0,-1);
+                    assert.deepEqual(calibrate([0,2],silent),silent);
+                    assert.throws(()=>calibrate([0,1],silent));
+                    assert.throws(()=>calibrate([0],fitted));
+                    assert.throws(()=>calibrate([0,2],fitted.slice(1)));
+                    assert.throws(()=>calibrate([0,2],Float64Array.from(fitted)));
+                    const reversed = Uint32Array.of(2,6,0,3,2,1,0,3);
+                    assert.deepEqual(fit(reversed,[2,0]),fitted);
+                    const matchRead = keep(axis.forwardBindingAttention(matchedIds,2,4,pairs,1,fitted));
+                    const matchCtx = keep(axis.prefillPair(matchedIds.slice(0,4),4096));
+                    const bundle = keep(axis.calibrateBindingReadout(
+                        held,2,4,Uint32Array.of(0,2),pairs,1,fitted));
+                    assert.deepEqual(bundle.parameters,trusted);
+                    assert.deepEqual(bundle.pairs,pairs);
+                    const pin = keep(bundle.checkpoint());
+                    const loaded = keep(axis.restoreBindingReadout(pin.payload,pin.id));
+                    assert.equal(loaded.usesCueMatch,false);
+                    assert.equal(loaded.itemMassMix,0);
+                    assert.equal(loaded.usesCueExcess,false);
+                    assert.throws(()=>loaded.calibrateExcessItemMass(matchedIds,2,4,Uint32Array.of(0,6),1));
+                    assert.throws(()=>loaded.cueLiftWeights(matchedIds,2,4,1));
+                    assert.throws(()=>loaded.forwardWithCue(matchedIds,2,4,1));
+                    assert.throws(()=>loaded.forwardWithCue(matchedIds,2,4,true));
+                    assert.throws(()=>loaded.calibrateAdaptiveItemMass(matchedIds,2,4,Uint32Array.of(0,6),1));
+                    assert.equal(loaded.hasCueCalibration,false);
+                    const repeatedCue = Uint32Array.of(2,2,0,3,1,1,0,3);
+                    assert.deepEqual([...loaded.mineCueNegatives(repeatedCue,2,4,1)], [1,2]);
+                    for (const bad of [matchedIds, repeatedCue.slice(1), new Uint32Array(8)]) {
+                        assert.throws(()=>loaded.mineCueNegatives(bad,2,4,1));
+                        assert.throws(()=>loaded.calibrateCueContrast(bad,2,4,1));
+                    }
+                    for (const cue of [0,1.5,-1,4]) {
+                        assert.throws(()=>loaded.calibrateCueContrast(repeatedCue,2,4,cue));
+                    }
+                    assert.deepEqual([...loaded.cueMatchScores(matchedIds,2,4,0)], [0,0]);
+                    assert.deepEqual([...loaded.cueMatchLags(matchedIds,2,4,0)], [0,0]);
+                    assert.deepEqual([...loaded.calibratedCueLags], []);
+                    assert.deepEqual([...loaded.cueSwap], []);
+                    for (const bad of [[-1,1],[1.5,1],[false,1],[0,0],[0,2**32-1]]) {
+                        assert.throws(()=>loaded.withCueSwap(...bad));
+                    }
+                    const twin = keep(loaded.withCueSwap(0,1));
+                    assert.deepEqual([...twin.cueSites], []);
+                    assert.equal(twin.cueRouteWeight, undefined);
+                    assert.equal(twin.recordItemOffset, undefined);
+                    assert.equal(twin.recordContrastGain, 0);
+                    assert.equal(twin.recordMassMix, 0);
+                    assert.equal(twin.recordAliasRule, undefined);
+                    assert.equal(twin.recordAliasGain, 0);
+                    assert.equal(twin.recordBoundaryGain, 0);
+                    assert.equal(twin.recordDirectionGain, 0);
+                    assert.equal(twin.usesFusedRecordDirection, false);
+                    assert.deepEqual(twin.recordDirectionPairs, new Uint32Array());
+                    assert.deepEqual(twin.recordDirectionTriples, new Uint32Array());
+                    assert.deepEqual(twin.recordQueryFieldAnchors, new Uint32Array());
+                    assert.deepEqual(twin.recordQueryFieldContrasts, new Uint32Array());
+                    assert.equal(twin.recordQueryFieldRule, undefined);
+                    assert.equal(twin.recordQueryFieldMaxTurn, undefined);
+                    assert.equal(twin.recordQueryFallbackGain, undefined);
+                    assert.throws(() => twin.withRecordQueryFallback(twin), /requires fused references/);
+                    const fitQueryField = (rule,turn=.008,a=Uint32Array.of(1)) =>
+                        twin.calibrateRecordQueryField(matchedIds,2,4,Uint32Array.of(0,6),2,a,Uint32Array.of(2,4,5),turn,rule);
+                    for (const rule of ["ambient","parallel"]) {
+                        assert.throws(() => fitQueryField(rule), /requires a fitted boundary/);
+                    }
+                    assert.throws(() => fitQueryField("raw"), /unknown query field rule/);
+                    assert.throws(() => fitQueryField("parallel",false), /numeric gate control/);
+                    assert.throws(() => fitQueryField("ambient",0,new Uint32Array(257)), /too many query field anchors/);
+                    assert.throws(() => fitQueryField("parallel",0,[]));
+                    const resolveRefs = (s,c) => twin.resolveRecordDirections(s,c);
+                    const srcRefs = Uint32Array.of(1,2,7,3,8), srcContrast = Uint32Array.of(1,4,5);
+                    for (const rule of ["strong_tangent", "cosine", "paired_cosine", "chord_cosine", "tangent_cosine", "tangent_agreement"]) {
+                        assert.throws(() => twin.resolveRecordDirectionsWithRule(srcRefs,srcContrast,rule), /requires a fitted boundary/);
+                    }
+                    assert.throws(() => twin.resolveRecordDirectionsWithRule(srcRefs,srcContrast,"nearest"), /unknown query source rule/);
+                    assert.throws(() => twin.resolveRecordDirectionsWithRule(srcRefs,srcContrast,"x".repeat(128)));
+                    assert.throws(() => twin.resolveRecordDirectionsWithRule([],srcContrast,"cosine"));
+                    const guarded = angle => twin.resolveRecordDirectionsWithDrift(srcRefs,srcContrast,angle);
+                    const fitGuarded = (turn,s=srcRefs,c=srcContrast) => twin.calibrateGuardedRecordDirection(
+                        matchedIds,2,4,Uint32Array.of(0,6),2,s,c,turn);
+                    assert.throws(() => fitGuarded(0.008), /requires a fitted boundary/);
+                    const fitNearby = (turn,c=srcContrast) => twin.calibrateNearbyRecordDirection(
+                        matchedIds,2,4,Uint32Array.of(0,6),2,srcRefs,c,turn);
+                    assert.throws(() => fitNearby(0.008), /requires a fitted boundary/);
+                    assert.throws(() => fitNearby(0,[]));
+                    assert.throws(() => fitNearby(0,new Uint32Array(769)), /too many record direction triples/);
+                    assert.throws(() => fitNearby(false), /numeric gate control/);
+                    assert.throws(() => fitNearby(-0.1), /max_turn/);
+                    const fitTransported = (turn,s=srcRefs) => twin.calibrateTransportedRecordDirection(
+                        matchedIds,2,4,Uint32Array.of(0,6),2,s,srcContrast,turn);
+                    assert.throws(() => fitTransported(0.008), /requires a fitted boundary/);
+                    assert.throws(() => fitTransported(0,[]));
+                    assert.throws(() => fitTransported(0,new Uint32Array(1281)), /too many record direction sources/);
+                    assert.throws(() => fitTransported(true), /numeric gate control/);
+                    assert.throws(() => fitTransported(-0.1), /max_turn/);
+                    assert.throws(() => fitGuarded(0,[]));
+                    assert.throws(() => fitGuarded(0,new Uint32Array(1281)), /too many record direction sources/);
+                    assert.throws(() => fitGuarded(0,srcRefs,new Uint32Array(769)), /too many record direction triples/);
+                    for (const bad of [false,null,undefined,"0.1",-0.1,NaN,Infinity,3.15]) {
+                        assert.throws(() => fitGuarded(bad), /numeric gate control|max_turn/);
+                        assert.throws(() => guarded(bad), /numeric gate control|max_turn/);
+                    }
+                    assert.throws(() => guarded(0.001), /requires a fitted boundary/);
+                    assert.throws(() => twin.resolveRecordDirectionsWithDrift([],srcContrast,0));
+                    assert.throws(() => twin.resolveRecordDirectionsWithDrift(srcRefs,new Uint32Array(769),0), /too many record direction triples/);
+                    assert.throws(() => resolveRefs(srcRefs,srcContrast), /requires a fitted boundary/);
+                    assert.throws(() => resolveRefs(new Uint32Array(1281),srcContrast), /too many record direction sources/);
+                    assert.throws(() => resolveRefs(srcRefs,new Uint32Array(769)), /too many record direction triples/);
+                    assert.throws(() => resolveRefs([1,2,7,3,8],srcContrast));
+                    assert.throws(() => resolveRefs(srcRefs,[1,4,5]));
+                    const fitConsensus = triples => twin.calibrateConsensusRecordDirection(
+                        matchedIds, 2, 4, Uint32Array.of(0,6), 2, triples);
+                    assert.throws(() => fitConsensus(Uint32Array.of(1,2,3)), /requires a fitted boundary/);
+                    assert.throws(() => fitConsensus(new Uint32Array(769)), /too many record direction triples/);
+                    assert.throws(() => fitConsensus([1,2,3]));
+                    for (const method of ["calibrateRecordDirection", "calibrateFusedRecordDirection"]) {
+                        const fitDirection = pairs => twin[method](matchedIds,2,4,Uint32Array.of(0,6),2,pairs);
+                        assert.throws(() => fitDirection(Uint32Array.of(1,2)), /requires a fitted boundary/);
+                        assert.throws(() => fitDirection(new Uint32Array(513)), /too many record direction pairs/);
+                        assert.throws(() => fitDirection([1,2]));
+                    }
+                    assert.equal(twin.recordBoundaryReject, undefined);
+                    assert.equal(twin.recordBoundaryPivot, undefined);
+                    assert.equal(twin.recordBoundaryRule, undefined);
+                    const checkBoundary = rule =>
+                        twin.calibrateRecordBoundary(matchedIds,2,4,Uint32Array.of(0,6),2,6,rule);
+                    // This reader lacks alias calibration. Every valid name must reach Rust's reader check.
+                    const longestRule = "signed_geometric_mobius";
+                    for (const rule of ["uniform", "radial", "reverse", "signed_linear", "signed_mobius", longestRule]) {
+                        assert.throws(() => checkBoundary(rule), /expected cue-conditioned alias reader/);
+                    }
+                    assert.throws(() => checkBoundary("off"), /unknown record boundary rule/);
+                    assert.throws(() => checkBoundary(longestRule + "x"), /record boundary rule exceeds WASM ingress budget/);
+                    assert.throws(() => checkBoundary(null));
+                    assert.throws(()=>twin.calibrateRecordBoundary(matchedIds,2,4,Uint32Array.of(0,6),2,-1,"uniform"));
+                    for (const rule of ["mentioned","pair_first","unknown",null]) {
+                        assert.throws(()=>twin.calibrateRecordAliases(matchedIds,2,4,Uint32Array.of(0,6),2,rule));
+                    }
+                    assert.throws(()=>twin.calibrateRecordAliases(matchedIds,2,4,Uint32Array.of(0),2,"mentioned"));
+                    assert.equal(twin.cueResponse, undefined);
+                    assert.equal(twin.cueResponseMix, 0);
+                    assert.equal(twin.readBatchSize(2,4,2), 2);
+                    for (const bad of [[0,4,2],[true,4,2],[2,4,1],[2,4,4]]) {
+                        assert.throws(()=>twin.readBatchSize(...bad));
+                    }
+                    for (const kind of ["mobius","clipped_linear","unknown",null]) {
+                        assert.throws(()=>twin.calibrateCueResponse(matchedIds,2,4,Uint32Array.of(0,6),2,kind));
+                    }
+                    assert.throws(()=>twin.calibrateRecordMass(matchedIds,2,4,Uint32Array.of(0,6),2));
+                    assert.throws(()=>twin.calibrateRecordMass(matchedIds,2,4,Uint32Array.of(0),2));
+                    for (const bad of [0, true, 0.5, -1, 2**32]) {
+                        assert.throws(()=>twin.calibrateRecordContrast(matchedIds,2,4,Uint32Array.of(0,2),2,bad));
+                    }
+                    const routeArgs = [Uint32Array.from([...matchedIds,...matchedIds,...matchedIds,...matchedIds]),
+                        8,4,Uint32Array.of(1,0,1,0,1,0,1,0),2];
+                    assert.throws(()=>loaded.calibrateCueRoute(...routeArgs));
+                    assert.throws(()=>twin.calibrateCueRoute(...routeArgs));
+                    const three = keep(loaded.withCueSwap(0,3));
+                    assert.deepEqual(three.cueRouteFields,new Uint32Array(0));
+                    const routePin = keep(three.checkpoint());
+                    for(const bad of [[],[0],[1,1],[1,0],[0,3],Array(65).fill(0)]) {
+                        assert.throws(()=>three.calibrateCueRouteFields(new Uint32Array(56).fill(2),
+                            8,7,routeArgs[3],6,Uint32Array.from(bad)));
+                    }
+                    assert.equal(keep(three.checkpoint()).id,routePin.id);
+                    for (const bad of [false,-1,1,1.5,2**32]) {
+                        assert.throws(()=>loaded.withCueSwapSite(0,1,bad));
+                    }
+                    const focused = keep(loaded.withCueSwapSite(1,1,0));
+                    const sitePin = keep(focused.checkpoint());
+                    const restoredSite = keep(axis.restoreBindingReadout(sitePin.payload,sitePin.id));
+                    assert.deepEqual([...restoredSite.cueSites], [1,2]);
+                    assert.deepEqual([...restoredSite.cueSwap], [1,1]);
+                    assert.deepEqual(restoredSite.cueMatchScores(matchedIds,2,4,3),
+                        focused.cueMatchScores(matchedIds,2,4,3));
+                    assert.throws(()=>focused.withCueSwapSite(0,1,0));
+                    const twinPin = keep(twin.checkpoint());
+                    const twinCopy = keep(axis.restoreBindingReadout(twinPin.payload,twinPin.id));
+                    assert.deepEqual([...twinCopy.cueSwap], [0,1]);
+                    const exchanged = Uint32Array.from(matchedIds, (v,i)=>i%4<2 ? matchedIds[i^1] : v);
+                    assert.deepEqual(twin.cueMatchScores(matchedIds,2,4,2),
+                        twinCopy.cueMatchScores(exchanged,2,4,2));
+                    assert.throws(()=>twin.cueMatchScores(matchedIds,2,4,1));
+                    assert.throws(()=>twin.withCueSwap(0,1));
+                    assert.throws(()=>loaded.cueMatchLags(matchedIds.slice(1),2,4,1));
+                    assert.throws(()=>loaded.calibrateLaggedCueContrast(matchedIds,2,4,0));
+                    assert.throws(()=>loaded.calibrateLaggedCueMatch(matchedIds,2,4,Uint32Array.of(0),1));
+                    assert.throws(()=>loaded.calibrateSharedCueContrast(matchedIds,2,4,0));
+                    assert.throws(()=>loaded.calibrateSharedCueMatch(matchedIds,2,4,Uint32Array.of(0),1));
+                    const support = loaded.cueMatchSupport(matchedIds,2,4,Uint32Array.of(0,1),1);
+                    assert.ok(["flat","eligible","inverted"].includes(support.pooled));
+                    assert.equal(support.lags.reduce((n,x)=>n+x.positives,0),1);
+                    assert.equal(support.lags.reduce((n,x)=>n+x.negatives,0),1);
+                    assert.ok(support.lags.every(x=>x.status===(x.lag?"sparse_both":"no_projection")));
+                    assert.throws(()=>loaded.cueContrastSupport(matchedIds,2,4,0));
+                    assert.throws(()=>loaded.cueMatchSupport(matchedIds,2,4,Uint32Array.of(0),1));
+                    assert.throws(()=>loaded.cueMatchScores(matchedIds.slice(1),2,4,1));
+                    for (const labels of [[0],[1,1],[0,2],[0,0]]) {
+                        assert.throws(()=>loaded.calibrateCueMatch(matchedIds,2,4,Uint32Array.from(labels),1));
+                    }
+                    for (const cue of [0,1.5,-1,4]) {
+                        assert.throws(()=>loaded.calibrateCueMatch(matchedIds,2,4,Uint32Array.of(0,1),cue));
+                    }
+                    const guardedMass = flag => loaded.calibrateGuardedItemMass(
+                        matchedIds,2,4,Uint32Array.of(0,6),1,flag);
+                    for (const flag of [false,true]) {
+                        const guarded = keep(guardedMass(flag));
+                        assert.equal(guarded.usesCueMatch,flag && guarded.itemMassGain>0);
+                    }
+                    for (const flag of [1,null,"true",undefined]) assert.throws(()=>guardedMass(flag));
+                    assert.equal(loaded.itemMassGain,0);
+                    const mass = keep(loaded.calibrateItemMass(matchedIds,2,4,Uint32Array.of(0,6),1));
+                    assert.ok(mass.itemMassGain >= 0 && mass.itemMassGain <= 8);
+                    const massPin = keep(mass.checkpoint());
+                    const massCopy = keep(axis.restoreBindingReadout(massPin.payload,massPin.id));
+                    assert.equal(massCopy.itemMassGain,mass.itemMassGain);
+                    const massRow = keep(massCopy.forward(matchedIds.slice(0,4),1,4,1));
+                    const massCache = keep(mass.cached(matchCtx,1));
+                    assert.ok(massCache.logits.every((v,i)=>Math.abs(v-massRow.logits[i])<1e-5));
+                    for (const bad of [Uint32Array.of(0),Uint32Array.of(0,2),
+                            Uint32Array.of(6,6),Uint32Array.of(0,999),Float32Array.of(0,6)]) {
+                        assert.throws(()=>loaded.calibrateItemMass(matchedIds,2,4,bad,1));
+                    }
+                    const direct = keep(loaded.forward(matchedIds,2,4,1));
+                    const replay = keep(loaded.cached(matchCtx,1));
+                    const first = keep(bundle.cached(matchCtx,1));
+                    const raw = keep(matchCtx.bindingAttention(pairs,1,trusted));
+                    assert.deepEqual(replay.logits,axis.bindingPriorLogits(1,raw.logits,pairs,bundle.offsets));
+                    assert.deepEqual(first.logits,replay.logits);
+                    assert.deepEqual(replay.weights,raw.weights);
+                    assert.ok(replay.logits.every((v,i)=>Math.abs(v-direct.logits[i])<1e-5));
+                    assert.throws(()=>blend.restoreBindingReadout(pin.payload,pin.id));
+                    assert.throws(()=>axis.restoreBindingReadout(pin.payload.slice(1),pin.id));
+                    assert.throws(()=>bundle.cached(keep(blend.prefillPair(matchedIds.slice(0,4),4096)),1));
+                    assert.throws(()=>bundle.cached(matchCtx,1.25));
+                    assert.throws(()=>axis.calibrateBindingReadout(held,2,4,Uint32Array.of(0,1),pairs,1,silent));
+                    assert.throws(()=>axis.calibrateBindingReadout(held,2,4,Uint32Array.of(0,2),pairs,1,Float64Array.from(fitted)));
+                    const one = keep(matchCtx.bindingAttention(pairs,1,fitted));
+                    for (const key of ["weights","logits"]) {
+                        assert.ok(one[key].every((v,i)=>Math.abs(v-matchRead[key][i])<1e-5));
+                    }
+                    assert.throws(()=>fit(matchedIds,[0,1]));
+                    assert.throws(()=>fit(matchedIds.slice(1),[0,2]));
+                    assert.throws(()=>fit(matchedIds.slice().fill(4,7),[0,2]));
+                    assert.throws(()=>tail.bindingAttention(pairs,4,head));
+                    assert.throws(()=>tail.bindingAttention(pairs,1,Float64Array.from(head)));
+                }
+                {
+                    const slots = Uint32Array.of(0,1,2);
+                    const probe = keep(axis.forwardPairBinding(ids,2,4,pairs,slots));
+                    assert.deepEqual(probe.logits,evidence.logits);
+                    assert.deepEqual(probe.contrasts,evidence.contrasts);
+                    assert.equal(evidence.bindingFeatures.length,0);
+                    const f = tail.pairBindingFeatures(pairs,slots);
+                    const packed = probe.bindingFeatures;
+                    assert.equal(packed.length,2*f.length);
+                    assert.ok(f.every((x,j)=>Math.abs(x-packed[j])<1e-6));
+                    const tokens = Uint32Array.of(ids[1],ids[2],ids[5],ids[6]);
+                    const align = axis.bindingInputAlignments(2,pairs,tokens,packed);
+                    assert.ok(align instanceof Float64Array && align.length===2);
+                    {
+                        const ids = Uint32Array.of(0,2);
+                        const anchor = f.slice();
+                        anchor.set([1,-1],f.length-2);
+                        const flip = f.slice();
+                        flip.set([-1,1],f.length-2);
+                        const transport = keep(axis.fitBindingInputTransport(1,pairs,ids,anchor));
+                        assert.equal(transport.rank,1);
+                        assert.deepEqual(transport.pairs,pairs);
+                        assert.ok(Math.abs(transport.alignments(1,ids,flip)[0]+1)<1e-6);
+                        assert.deepEqual(transport.orientFeatures(1,ids,flip,.75),anchor);
+                        assert.deepEqual(transport.orientFeatures(1,ids,flip,1),flip);
+                        assert.equal(flip.at(-1),1);
+                        assert.throws(()=>axis.fitBindingInputTransport(1,pairs,Uint32Array.of(2,2),anchor));
+                        assert.throws(()=>transport.alignments(1,ids,Float64Array.from(anchor)));
+                        for(const t of [NaN,true,-1,1.01]){
+                            assert.throws(()=>transport.orientFeatures(1,ids,flip,t));
+                        }
+                    }
+                    assert.equal(align[0],axis.bindingInputAlignments(1,pairs,tokens.slice(0,2),f)[0]);
+                    const reversed = axis.bindingInputAlignments(1,pairs,tokens.slice(0,2).reverse(),f);
+                    assert.ok(Math.abs(align[0]+reversed[0])<1e-12);
+                    assert.equal(axis.bindingInputAlignments(1,pairs,Uint32Array.of(1,1),f)[0],0);
+                    for (const bad of [tokens, Uint32Array.of(0,999), Float32Array.of(0,1)]) {
+                        assert.throws(()=>axis.bindingInputAlignments(1,pairs,bad,f));
+                    }
+                    assert.throws(()=>axis.bindingInputAlignments(1,pairs,tokens.slice(0,2),Float64Array.from(f)));
+                    const spread = axis.bindingItemSpreads(2,pairs,packed);
+                    assert.ok(spread instanceof Float64Array && spread.length===2);
+                    assert.ok(Math.abs(spread[0]-axis.bindingItemSpreads(1,pairs,f)[0])<1e-6);
+                    for(const bad of [Float64Array.from(f),f.slice(1),f.map(()=>NaN),f.map(()=>2)]){
+                        assert.throws(()=>axis.bindingItemSpreads(1,pairs,bad));
+                    }
+                    assert.throws(()=>axis.bindingItemSpreads(1,Uint32Array.of(0,1,2,0),f));
+                    const x = new Float32Array((f.length-2)/2);
+                    x[0] = 1;
+                    const toy = floats(Array(4).fill([...x,...x,1,-1]).flat());
+                    const raw = new Float32Array(row.length*4);
+                    const w = axis.fitPairBinding(4,raw,Uint32Array.of(0,1,1,2),pairs,toy);
+                    const prior = new Float32Array(w.length);
+                    prior[0] = -2;
+                    const tune = (ys,weights) => keep(axis.calibratePairBinding(4,raw,Uint32Array.from(ys),pairs,toy,weights));
+                    const adjusted = tune([0,1,1,2],prior);
+                    assert.ok(Math.abs(adjusted.gain+Math.log(3)/4)<1e-10);
+                    assert.equal(adjusted.informativeRows,4);
+                    assert.ok(adjusted.weights.every((v,i)=>v===w[i]));
+                    const skew = new Float32Array(raw.length*2);
+                    for(let i=4; i<8; i++) skew.set([Math.log(3),Math.log(3)],i*row.length);
+                    const labels = Uint32Array.of(0,0,1,2,0,1,2,3);
+                    const doubled = floats([...toy,...toy]);
+                    const weights = prior.map(v=>-v);
+                    const levels = axis.bindingPairCommitments(8,skew,pairs,doubled);
+                    assert.ok(levels.every((v,i)=>Math.abs(v-(i<4 ? 0 : .5))<1e-7));
+                    const gains = axis.fitPairBindingProfile(8,skew,labels,pairs,doubled,weights);
+                    assert.ok(Math.abs(gains[0]-Math.log(3)/4)<1e-7 && Math.abs(gains[1]+3*Math.log(3)/4)<1e-7);
+                    const apply = g=>axis.profiledBindingLogits(8,skew,pairs,doubled,weights,g);
+                    const conditional = apply(gains);
+                    const ones = Float64Array.of(1,1);
+                    const guarded = axis.guardedBindingLogits(8,skew,pairs,doubled,weights,ones,0);
+                    assert.deepEqual(guarded.slice(0,raw.length),raw);
+                    assert.deepEqual(guarded.slice(raw.length),apply(ones).slice(raw.length));
+                    assert.throws(()=>axis.guardedBindingLogits(8,skew,pairs,doubled,weights,gains,true));
+                    const both = new Float32Array(raw.length);
+                    for (let i=0; i<4; i++) both.set([Math.log(3),Math.log(3)],i*row.length+(i<2?0:2));
+                    const signed = axis.bindingPairConcordances(4,both,pairs,toy,weights);
+                    assert.equal(signed.length,4);
+                    assert.ok(signed.every((v,i)=>Math.abs(v-(i < 2 ? 0.5 : -0.5))<1e-7));
+                    const directional = axis.fitPairBindingConcordance(4,both,Uint32Array.of(0,2,0,2),pairs,toy,weights);
+                    assert.ok(Math.abs(directional[0]-Math.log(3)/2)<1e-7 && Math.abs(directional[1]+Math.log(3)/2)<1e-7);
+                    const adjust = (g,ref)=>axis.concordantBindingLogits(4,both,pairs,toy,weights,g,ref);
+                    const balanced = adjust(directional);
+                    const opposedRows = new Float32Array(raw.length*2);
+                    for(let i=0;i<8;i++) opposedRows.set([Math.log(3),Math.log(3)],i*row.length+(i<4?0:2));
+                    const opposedLabels = Uint32Array.of(0,1,2,3,0,1,0,2);
+                    const fitOpposed = w=>axis.fitPairBindingOpposition(8,opposedRows,opposedLabels,pairs,doubled,w);
+                    const oppose = (w,g)=>axis.oppositionBindingLogits(8,opposedRows,pairs,doubled,w,g);
+                    const endpoint = fitOpposed(weights);
+                    assert.ok(Math.abs(endpoint[0]+endpoint[1]-Math.log(3))<1e-7);
+                    const changed = oppose(weights,endpoint);
+                    const fixed = oppose(weights,Float64Array.of(endpoint[0],endpoint[0]));
+                    assert.deepEqual(changed.slice(0,raw.length),fixed.slice(0,raw.length));
+                    assert.ok(Math.abs(changed[raw.length]-changed[raw.length+2]-Math.log(3))<1e-6);
+                    assert.deepEqual(oppose(prior,fitOpposed(prior)),changed);
+                    assert.throws(()=>oppose(weights,floats([0,1])));
+                    const opposedFull = axis.oppositionBindingLogits(2,probe.logits,pairs,packed,weights,endpoint);
+                    const opposedTail = axis.oppositionBindingLogits(1,tail.nextLogits(),pairs,f,weights,endpoint);
+                    assert.ok(opposedTail.every((v,i)=>Math.abs(v-opposedFull[i])<1e-5));
+                    {
+                        const tied = axis.fitPairBindingCurve(8,opposedRows,opposedLabels,pairs,doubled,weights);
+                        assert.deepEqual(tied,Float64Array.of(...endpoint,endpoint[1]));
+                        assert.deepEqual(axis.curvedBindingLogits(8,opposedRows,pairs,doubled,weights,tied),changed);
+                        const curveRows = new Float32Array(opposedRows.length);
+                        const routedRows = new Float32Array(opposedRows.length);
+                        for(let i=0;i<8;i++){
+                            const gap = i<4 ? 100 : 0;
+                            routedRows.set([0,-gap,Math.log(3),Math.log(3)-gap],i*row.length);
+                        }
+                        const t = axis.bindingSourceAffinities(8,routedRows,pairs);
+                        const crossed = axis.bindingSourceAffinityLogits(1,routedRows.slice(0,row.length),pairs,Float64Array.of(.6));
+                        assert.ok(crossed instanceof Float32Array);
+                        assert.ok(Math.abs(crossed[0]-crossed[1]-Math.log(9))<1e-6);
+                        assert.ok(Math.abs(Math.exp(crossed[2])+Math.exp(crossed[3])-3)<1e-6);
+                        assert.ok(Math.abs(axis.bindingSourceAffinities(1,crossed,pairs)[0]-.6)<1e-6);
+                        for(const bad of [Float64Array.of(0),Float64Array.of(NaN),Float32Array.of(.2),t]){
+                            assert.throws(()=>axis.bindingSourceAffinityLogits(1,crossed,pairs,bad));
+                        }
+                        assert.throws(()=>axis.bindingSourceAffinityLogits(1,new Float32Array(row.length),pairs,Float64Array.of(.2)));
+                        assert.ok(t instanceof Float64Array && t.length===8);
+                        assert.ok(t.every((x,i)=>i<4 ? x>0 && x<1e-20 : x===1));
+                        const reference = Math.log(3)/4;
+                        {
+                            const gains = Float64Array.of(reference,-reference,3*reference);
+                            const lo = new Float64Array(6), hi = new Float64Array(6).fill(1);
+                            const input = new Float32Array(row.length*6);
+                            for(let i=0;i<6;i++) input.fill(Math.log(3),i*row.length+2,i*row.length+4);
+                            const args = [pairs,doubled.slice(0,6*doubled.length/8),weights,gains,gains];
+                            const labels = Uint32Array.of(0,1,0,1,2,3);
+                            const u = axis.fitPairBindingMix(6,input,labels,...args,lo,hi);
+                            assert.ok(Math.abs(u-(1+Math.log(2)/Math.log(3))/2)<1e-7);
+                            const out = axis.mixedBindingLogits(6,input,...args,u,lo,hi);
+                            assert.ok(Math.abs(out[0]-out[2]-Math.log(2))<1e-6);
+                            assert.equal(axis.fitPairBindingMix(6,input,labels,...args),0);
+                            const route = Float64Array.of(0,0,0,1,1,1);
+                            const targets = Uint32Array.of(0,2,3,0,1,2);
+                            const ends = axis.fitPairBindingRouter(6,input,targets,...args,route,lo,hi);
+                            assert.ok(ends instanceof Float64Array && ends.length===2);
+                            assert.ok(Math.abs(ends[0]-(1-u))<1e-7 && Math.abs(ends[1]-u)<1e-7);
+                            const soft = (other,prob) => axis.fitSoftPairBindingRouter(
+                                6,input,new Uint32Array(6),other,prob,...args,route,lo,hi);
+                            const alt = new Uint32Array(6).fill(3);
+                            {
+                                const strengths = Float64Array.of(.5,.5,.5,1,1,1);
+                                const features = args[1].slice();
+                                strengths.forEach((s,i)=>features.set([s,-s],(i+1)*f.length-2));
+                                const x = axis.bindingItemSpreads(6,pairs,features);
+                                assert.deepEqual(x,strengths);
+                                const prob = x.map((s,i)=>1/(1+3**(s*(1-s+2*s*(i < 3 ? .8 : .2))-1)));
+                                const bounds = Float64Array.of(.5,1);
+                                const fit = axis.fitSoftPairBindingSignedPath(
+                                    6,input,new Uint32Array(6),alt,prob,pairs,features,weights,gains,gains,
+                                    lo,hi,x,bounds,lo,hi);
+                                assert.ok(Math.abs(fit[0]-.8)<1e-6 && Math.abs(fit[1]-.2)<1e-6 && fit[2]>0);
+                                const exposed = Float64Array.of(1,.5,1,0,0,0);
+                                const mid = new Float64Array(6).fill(.5);
+                                const prior = [pairs,features,weights,gains,gains,mid];
+                                const target = x.map((s,i)=>1/(1+Math.exp(
+                                    4*s*(gains[0]+.4*exposed[i]*(1-gains[0]))-Math.log(3))));
+                                const lift = axis.fitSoftPairBindingLift(
+                                    6,input,new Uint32Array(6),alt,target,...prior,exposed,lo,hi);
+                                assert.ok(lift instanceof Float64Array && lift.length===2);
+                                assert.ok(Math.abs(lift[0]-.4)<1e-6 && lift[1]>0);
+                                const base = axis.routedBindingMixLogits(
+                                    6,input,...prior,Float64Array.of(0,1),lo,hi);
+                                const read = (e,v)=>axis.liftedBindingMixLogits(6,input,...prior,e,v,lo,hi);
+                                assert.deepEqual(read(exposed,0),base);
+                                const lifted = read(exposed,lift[0]);
+                                assert.ok(lifted[0]>lifted[2] && base[0]<base[2]);
+                                assert.deepEqual(lifted.slice(3*row.length),base.slice(3*row.length));
+                                assert.throws(()=>read(new Float32Array(6),0));
+                                assert.throws(()=>read(exposed.slice(1),0));
+                                assert.throws(()=>read(exposed,true));
+                                assert.throws(()=>read(exposed,NaN));
+                            }
+                            const fit = soft(alt,route.map(x=>(2-x)/3));
+                            assert.ok(fit instanceof Float64Array && fit.length===2);
+                            assert.ok(fit.every((x,i)=>Math.abs(x-ends[i])<1e-8));
+                            const pooled = Float64Array.of(.1,.1), conditional = Float64Array.of(.9,.9);
+                            const retention = levels => axis.fitSoftPairBindingRetention(
+                                6,input,new Uint32Array(6),alt,route.map(x=>(2-x)/3),...args,
+                                lo,pooled,conditional,levels,lo,hi);
+                            const frac = retention(route);
+                            assert.ok(frac instanceof Float64Array && frac.length===2);
+                            assert.ok(frac.every((v,i)=>Math.abs(.1+.8*v-fit[i])<1e-8));
+                            const retained = axis.retainedBindingMixWeights(6,lo,pooled,conditional,route,frac);
+                            assert.ok(retained.every((v,i)=>Math.abs(v-fit[route[i]])<1e-8));
+                            const knots = Float64Array.of(.25,.375,.625,.75);
+                            const calibrateWidth = (t,keep,p,bounds=knots) =>
+                                axis.fitSoftPairBindingWidth(6,input,new Uint32Array(6),alt,p,
+                                    ...args,route,pooled,conditional,t,bounds,keep,lo,hi);
+                            const sourceT = route.map(x=>x ? .53124975 : .46875025);
+                            const widthLabels = route.map(x=>1/(1+3**(x ? .4 : -.4)));
+                            const pathStart = new Float64Array(6).fill(.5);
+                            const fitPath = (a,b) => axis.fitSoftPairBindingPath(
+                                6,input,new Uint32Array(6),alt,widthLabels,...args,a,b,lo,hi);
+                            const pathFit = fitPath(pathStart,route);
+                            assert.ok(pathFit instanceof Float64Array && pathFit.length === 2);
+                            assert.ok(Math.abs(pathFit[0]-.4)<1e-7 && pathFit[1]>0);
+                            assert.deepEqual(fitPath(route,route),Float64Array.of(0,0));
+                            const mixed = axis.bindingPathMixWeights(6,pathStart,route,pathFit[0]);
+                            assert.ok(mixed.every((v,i)=>Math.abs(v-(i < 3 ? .3 : .7))<1e-7));
+                            for(const bad of [new Float32Array(6),route.slice(1),route.map(()=>NaN)]){
+                                assert.throws(()=>fitPath(pathStart,bad));
+                                assert.throws(()=>axis.bindingPathMixWeights(6,bad,route,1));
+                            }
+                            for(const bad of [true,NaN,-.1]){
+                                assert.throws(()=>axis.bindingPathMixWeights(6,pathStart,route,bad));
+                            }
+                            {
+                                const positions = Float64Array.of(.5,.375,.25,.75,.625,.5);
+                                const span = Float64Array.of(.25,.75);
+                                const desired = Float64Array.of(.1,.25,.4,.6,.75,.9);
+                                const prob = desired.map(v=>1/(1+3**(2*v-1)));
+                                const fitRadial = (x,bounds) => axis.fitSoftPairBindingRadialPath(
+                                    6,input,new Uint32Array(6),alt,prob,...args,pathStart,route,x,bounds,lo,hi);
+                                const radial = fitRadial(positions,span);
+                                assert.ok(radial instanceof Float64Array && radial.length===3);
+                                assert.ok(Math.abs(radial[0]-.8)<1e-7 && Math.abs(radial[1]-.2)<1e-7 && radial[2]>0);
+                                const mixRadial = profile =>
+                                    axis.radialBindingPathMixWeights(6,pathStart,route,positions,span,profile);
+                                assert.ok(mixRadial(radial.slice(0,2)).every((v,i)=>Math.abs(v-desired[i])<1e-7));
+                                assert.throws(()=>mixRadial(radial));
+                                assert.throws(()=>fitRadial(positions.slice(1),span));
+                                for(const bad of [new Float32Array(2),span.slice(1),Float64Array.of(.5,.5)]){
+                                    assert.throws(()=>fitRadial(positions,bad));
+                                }
+                            }
+                            {
+                                const sides = route.map(x=>.375+.25*x);
+                                const bounds = Float64Array.of(.25,.75);
+                                const fitSigned = (t,s) => axis.fitSoftPairBindingSignedPath(
+                                    6,input,new Uint32Array(6),alt,widthLabels,...args,lo,hi,t,s,lo,hi);
+                                const signed = fitSigned(sides,bounds);
+                                assert.ok(signed instanceof Float64Array && signed.length===3);
+                                assert.ok(Math.abs(signed[0]-.1)<1e-7 && Math.abs(signed[1]-.9)<1e-7 && signed[2]>0);
+                                const mix = (t,v) => axis.signedBindingPathMixWeights(6,lo,hi,t,bounds,v);
+                                const values = mix(sides,signed.slice(0,2));
+                                assert.ok(values.every((v,i)=>Math.abs(v-(i<3 ? .3 : .7))<1e-7));
+                                assert.deepEqual(mix(sides,bounds),mix(sides.slice().reverse(),bounds.slice().reverse()));
+                                assert.throws(()=>fitSigned(sides.slice(1),bounds));
+                                assert.throws(()=>fitSigned(sides,Float64Array.of(.5,.5)));
+                                assert.throws(()=>mix(sides,new Float32Array(2)));
+                                const focus = (pos,s) => axis.bindingFocusCoordinates(6,pos,bounds,s);
+                                const near = route.map(x=>.4375+.125*x);
+                                const plain = focus(near,1);
+                                const sharp = focus(near,5);
+                                assert.deepEqual(plain,sides);
+                                assert.deepEqual(sharp,route.map(x=>.1875+.625*x));
+                                const [amount,gain] = fitPath(plain,sharp);
+                                assert.ok(Math.abs(amount-.4)<1e-7 && gain>0);
+                                const learned = axis.bindingPathMixWeights(6,plain,sharp,amount);
+                                assert.ok(learned.every((v,i)=>Math.abs(v-(i<3 ? .3 : .7))<1e-7));
+                                for(const bad of [true,.999,NaN,Infinity]) assert.throws(()=>focus(near,bad));
+                                for(const bad of [new Float32Array(6),near.slice(1),near.map(()=>1.01)]){
+                                    assert.throws(()=>focus(bad,2));
+                                }
+                            }
+                            const keepEnds = Float64Array.of(0,1);
+                            const widthFit = calibrateWidth(sourceT,keepEnds,widthLabels);
+                            assert.ok(widthFit instanceof Float64Array && widthFit.length===2);
+                            assert.equal(widthFit[0],.5);
+                            assert.ok(widthFit[1]>0);
+                            assert.deepEqual(calibrateWidth(route,keepEnds,widthLabels),Float64Array.of(1,0));
+                            for(const bad of [new Float32Array(2),keepEnds.slice(1),Float64Array.of(NaN,1)]){
+                                assert.throws(()=>calibrateWidth(sourceT,bad,widthLabels));
+                            }
+                            assert.throws(()=>calibrateWidth(sourceT,keepEnds,widthLabels,knots.slice(1)));
+                            assert.throws(()=>calibrateWidth(sourceT.slice(1),keepEnds,widthLabels));
+                            const positions = Float64Array.of(.2500001,.375,.5,.625,.75,.9);
+                            const anchored = (t,k=knots,keep=frac) =>
+                                axis.anchoredBindingMixWeights(6,route,pooled,conditional,t,k,keep);
+                            const ramp = anchored(positions);
+                            assert.ok(ramp instanceof Float64Array && ramp.length===6);
+                            assert.deepEqual([ramp[0],ramp[4],ramp[5]],[.9,.9,.9]);
+                            assert.deepEqual([ramp[1],ramp[3]],[retained[0],retained[5]]);
+                            assert.ok(Math.abs(ramp[2]-(retained[0]+retained[5])/2)<1e-12);
+                            const transition = (t,width) =>
+                                axis.anchoredBindingMixWeights(6,route,pooled,conditional,t,knots,frac,width);
+                            assert.deepEqual(transition(positions,1),ramp);
+                            const inner = Float64Array.of(.425,.46875,.499999,.5,.53125,.575);
+                            assert.deepEqual(transition(inner,0),retained);
+                            const middle = transition(inner,.5);
+                            assert.deepEqual([middle[0],middle[5]],[retained[0],retained[5]]);
+                            assert.ok(Math.abs(middle[3]-ramp[2])<1e-12);
+                            assert.notEqual(middle[1],retained[0]);
+                            for(const bad of [true,null,-1,1.1,NaN,1e-300]) {
+                                assert.throws(()=>transition(inner,bad));
+                            }
+                            for(const bad of [knots.slice(1),new Float32Array(4),Float64Array.of(0,.5,.5,1)]) {
+                                assert.throws(()=>anchored(positions,bad));
+                            }
+                            assert.throws(()=>anchored(positions.slice(1)));
+                            assert.throws(()=>anchored(positions,knots,Float64Array.of(0,1.1)));
+                            for(const bad of [route.slice(1),new Float32Array(6),route.map(()=>NaN)]) {
+                                assert.throws(()=>retention(bad));
+                            }
+                            assert.throws(()=>axis.retainedBindingMixWeights(6,lo,pooled,conditional,route,hi));
+                            for (const bad of [new Float32Array(6),lo.slice(1),lo.map(()=>NaN),lo.map(()=>1.2)]) {
+                                assert.throws(()=>soft(alt,bad));
+                            }
+                            assert.throws(()=>soft(alt.slice(1),lo));
+                            assert.throws(()=>soft(alt.map(()=>row.length),lo));
+                            const pred = axis.routedBindingMixLogits(6,input,...args,route,ends,lo,hi);
+                            assert.ok(Math.abs(pred[0]-pred[2]+Math.log(2))<1e-6);
+                            const offset = 3*row.length;
+                            assert.ok(Math.abs(pred[offset]-pred[offset+2]-Math.log(2))<1e-6);
+                            const fixed = axis.fitPairBindingRouter(6,input,labels,...args,hi,lo,hi);
+                            assert.deepEqual(fixed,Float64Array.of(u,u));
+                            assert.deepEqual(axis.routedBindingMixLogits(6,input,...args,route,fixed,lo,hi),out);
+                            const bounds = Float64Array.of(.25,.75);
+                            const weightsAt = values => axis.supportedBindingMixWeights(
+                                6,route,fixed,ends,values,bounds);
+                            for (const [level,expected] of [[.25,pred],[.5,out],[.75,pred]]) {
+                                const adjusted = weightsAt(lo.map(()=>level));
+                                assert.ok(adjusted instanceof Float64Array);
+                                assert.deepEqual(axis.routedBindingMixLogits(
+                                    6,input,...args,adjusted,Float64Array.of(0,1),lo,hi),expected);
+                            }
+                            const q = Float64Array.of(.25,.25,.25);
+                            assert.deepEqual(axis.supportedBindingMixWeights(
+                                3,q,Float64Array.of(0,.5),Float64Array.of(1,0),Float64Array.of(.25,.375,.5),bounds),
+                                Float64Array.of(.75,.4375,.125));
+                            for (const bad of [new Float32Array(6),lo.slice(1),lo.map(()=>NaN)]) {
+                                assert.throws(()=>weightsAt(bad));
+                            }
+                            assert.throws(()=>axis.supportedBindingMixWeights(
+                                6,route,fixed,ends,lo,Float64Array.of(.5,.5)));
+                            for(const bad of [new Float32Array(6),route.slice(1),route.map(()=>NaN),route.map(()=>-1)]) {
+                                assert.throws(()=>axis.fitPairBindingRouter(6,input,labels,...args,bad,lo,hi));
+                                assert.throws(()=>axis.routedBindingMixLogits(6,input,...args,bad,ends,lo,hi));
+                            }
+                            for(const bad of [new Float32Array(2),ends.slice(1),Float64Array.of(0,NaN)]) {
+                                assert.throws(()=>axis.routedBindingMixLogits(6,input,...args,lo,bad,lo,hi));
+                            }
+                            assert.throws(()=>axis.fitPairBindingMix(6,input,labels,...args,new Float32Array(6)));
+                            assert.throws(()=>axis.mixedBindingLogits(6,input,...args,true));
+                            assert.throws(()=>axis.mixedBindingLogits(6,input,...args,0,undefined,hi.slice(1)));
+                        }
+                        const routedArgs = [8,routedRows,pairs,doubled,weights];
+                        const routedInfo = axis.bindingCurveFactors(...routedArgs,reference,t);
+                        assert.ok(routedInfo.every((x,i)=>Math.abs(x-Number((i<8)===(i%2===0)))<1e-7));
+                        const labels = Uint32Array.of(0,2,2,2,0,0,0,2);
+                        const trainArgs = [8,routedRows,labels,pairs,doubled,weights];
+                        const g = axis.fitPairBindingCurve(...trainArgs,reference,t);
+                        assert.ok(g.every((x,i)=>Math.abs(x-reference*[1,-1,3][i])<1e-6));
+                        const routed = axis.curvedBindingLogits(...routedArgs,g,t);
+                        for(const i of [0,4]){
+                            const k = i*row.length;
+                            assert.ok(Math.abs(routed[k]-routed[k+2]-(i?1:-1)*Math.log(3))<1e-6);
+                        }
+                        for(const bad of [null,new Float32Array(8),t.slice(1),new Float64Array(8).fill(1.1)]){
+                            assert.throws(()=>axis.bindingCurveFactors(...routedArgs,reference,bad));
+                            assert.throws(()=>axis.fitPairBindingCurve(...trainArgs,undefined,bad));
+                            assert.throws(()=>axis.curvedBindingLogits(...routedArgs,g,bad));
+                        }
+                        assert.throws(()=>axis.bindingSourceAffinities(8,routedRows,pairs.slice(1)));
+                        for(let i=0;i<8;i++) curveRows.fill(Math.log(i<4?3:7),i*row.length+2,i*row.length+4);
+                        const curve = axis.fitPairBindingCurve(8,curveRows,Uint32Array.of(0,1,2,3,0,1,2,3),pairs,doubled,weights);
+                        assert.ok(Math.abs(curve[0]-Math.log(21)/8)<1e-7);
+                        const info = axis.bindingCurveFactors(8,curveRows,pairs,doubled,weights,Math.log(3)/4);
+                        assert.ok(info instanceof Float64Array && info.length===16);
+                        assert.ok(info.slice(0,8).every(v=>Math.abs(v-.5)<1e-7));
+                        const select = QueryGeometryBlend.selectBindingCurveGroups;
+                        assert.deepEqual(select(8,info,4,2,2),Uint32Array.of(0,1));
+                        assert.deepEqual(select(3,Float64Array.of(3,0,3,0,0,2),0,1,2),Uint32Array.of(0,2));
+                        assert.throws(()=>select(8,info,1,2,1));
+                        assert.throws(()=>select(8,new Float32Array(16),4,2,2));
+                        assert.throws(()=>select(7,info,4,2,1));
+                        assert.throws(()=>select(8,info,4,2,true));
+                        const fitArgs = [8,curveRows,Uint32Array.of(0,1,2,3,0,1,2,3),pairs,doubled,weights];
+                        assert.deepEqual(axis.fitPairBindingCurve(...fitArgs,curve[0]),curve);
+                        for(const [method,n] of [["fitPairBindingCurve",3],["fitPairBindingOpposition",2]]){
+                            assert.deepEqual(axis[method](...fitArgs,-0.4),new Float64Array(n).fill(-0.4));
+                            assert.deepEqual(axis[method](...fitArgs,0),new Float64Array(n));
+                            assert.equal(axis[method](...fitArgs,0.4)[0],0.4);
+                            assert.throws(()=>axis[method](...fitArgs,true));
+                            assert.throws(()=>axis[method](...fitArgs,1.1));
+                        }
+                        const curved = g=>axis.curvedBindingLogits(8,curveRows,pairs,doubled,weights,g);
+                        const adjusted = curved(curve);
+                        for(let i=0;i<8;i++) assert.ok(Math.abs(adjusted[i*row.length]-adjusted[i*row.length+2])<1e-6);
+                        assert.throws(()=>curved(endpoint));
+                        assert.throws(()=>curved(floats([0,1,1])));
+                        const curveFull = axis.curvedBindingLogits(2,probe.logits,pairs,packed,weights,curve);
+                        const curveTail = axis.curvedBindingLogits(1,tail.nextLogits(),pairs,f,weights,curve);
+                        assert.ok(curveTail.every((v,i)=>Math.abs(v-curveFull[i])<1e-5));
+                    }
+                    for (let j=0; j<both.length; j+=row.length) assert.ok(Math.abs(balanced[j]-balanced[j+2])<1e-6);
+                    const half = 2*row.length;
+                    assert.deepEqual(adjust(ones,0).slice(0,half),adjust(ones).slice(0,half));
+                    assert.deepEqual(adjust(ones,0).slice(half),both.slice(half));
+                    assert.throws(()=>adjust(ones,false));
+                    assert.throws(()=>adjust(floats([0,1])));
+                    const signedFull = axis.concordantBindingLogits(2,probe.logits,pairs,packed,weights,directional);
+                    const signedTail = axis.concordantBindingLogits(1,tail.nextLogits(),pairs,f,weights,directional);
+                    assert.ok(signedTail.every((v,i)=>Math.abs(v-signedFull[i])<1e-5));
+                    const direct = axis.profiledBindingLogits(2,probe.logits,pairs,packed,weights,gains);
+                    const resumed = axis.profiledBindingLogits(1,tail.nextLogits(),pairs,f,weights,gains);
+                    assert.ok(resumed.every((v,i)=>Math.abs(v-direct[i])<1e-5));
+                    assert.ok(Math.abs(conditional[0]-conditional[2]-Math.log(3))<1e-6);
+                    assert.ok(Math.abs(conditional[7*row.length]-conditional[7*row.length+2])<1e-6);
+                    for(const bad of [gains.slice(1),floats([0,1]),Float64Array.of(0,NaN),Float64Array.of(2,0)]) {
+                        assert.throws(()=>apply(bad));
+                    }
+                    assert.equal(tune([0,1,2,3],prior).gain,0);
+                    assert.equal(tune([0,0,0,0],new Float32Array(w.length)).informativeRows,0);
+                    assert.throws(()=>tune([0,1,2],prior));
+                    assert.throws(()=>tune([0,1,1,2],new Float64Array(w.length)));
+                    assert.ok(Math.abs(w[0]-Math.log(3)/2)<1e-6);
+                    const out = axis.bindingPairLogits(4,raw,pairs,toy,w);
+                    assert.ok(Math.abs(out[0]-out[2]-Math.log(3))<1e-6);
+                    assert.equal(out[0],out[1]);
+                    assert.deepEqual(out.slice(4,row.length),raw.slice(4,row.length));
+                    assert.throws(()=>axis.bindingPairLogits(4,raw,pairs,toy,w.slice(1)));
+                    assert.throws(()=>tail.pairBindingFeatures(pairs,Uint32Array.of(0,0,2)));
+                }
+                assert.ok(cached.every((x,j)=>Math.abs(x-evidence.contrasts[j])<1e-6));
+                const base = new Float32Array(row.length);
+                base[1]=1;
+                const teacher = new Float32Array(row.length);
+                teacher[0]=1;
+                const s = Float32Array.of(0.5), v = Float32Array.of(1,0);
+                const gain = axis.fitPairResidual(1,base,teacher,pairs,s,v);
+                assert.ok(Math.abs(gain-4)<1e-7);
+                const corrected = axis.pairResidualLogits(1,base,pairs,s,v,gain);
+                assert.ok(corrected.every((x,j)=>Math.abs(x-teacher[j])<1e-6));
+                for (const bad of [v.slice(1),[1,0],Float32Array.of(1,Infinity),Float32Array.of(2,0)]) {
+                    assert.throws(()=>axis.fitPairResidual(1,base,teacher,pairs,s,bad));
+                }
+                for (const bad of [true,Infinity,-9]) {
+                    assert.throws(()=>axis.pairResidualLogits(1,base,pairs,s,v,bad));
+                }
+                assert.throws(()=>tail.pairValueContrasts(Uint32Array.of(1,1)));
+                {
+                    const raw = floats([...z,...z,...z,...z]);
+                    const labels = Uint32Array.of(0,0,1,0);
+                    const v = floats([-1,0,1,0,-1,0,1,0]);
+                    const alpha = axis.fitPairTempering(4,raw,labels,pairs,v);
+                    assert.ok(Math.abs(alpha-(1-Math.log(3)/2))<1e-12);
+                    const softened = axis.temperedPairLogits(4,raw,pairs,v,alpha);
+                    assert.ok(Math.abs(softened[0]-softened[1]-Math.log(3))<1e-6);
+                    assert.deepEqual(softened.slice(2,z.length),z.slice(2));
+                    for (const bad of [true,1.1,-.01,NaN]) {
+                        assert.throws(()=>axis.temperedPairLogits(4,raw,pairs,v,bad));
+                    }
+                    assert.throws(()=>axis.fitPairTempering(4,raw,labels.slice(1),pairs,v));
+                    assert.throws(()=>axis.fitPairTempering(4,raw,labels,pairs,v.slice(1)));
+                }
+                {
+                    const raw = new Float32Array(4*z.length);
+                    const labels = Uint32Array.of(0,1,1,0);
+                    const args = [Uint32Array.of(0,1),floats([-.5,.5,-.5,.5]),
+                        floats([-.25,-.25,.25,.25]),floats([1,1,1,1])];
+                    const w = axis.fitPairCoupling(4,raw,labels,...args,true);
+                    assert.ok(w instanceof Float64Array && w.length===4);
+                    assert.ok(Math.abs(w[3]-6.1522410274234245)<1e-10);
+                    assert.deepEqual(axis.fitPairCoupling(4,raw,labels,...args,false),new Float64Array(4));
+                    const out = axis.coupledPairLogits(4,raw,...args,w,true);
+                    labels.forEach((y,i)=>{
+                        const j = i*z.length;
+                        assert.ok(Math.abs(out[j+y]-out[j+1-y]-Math.sqrt(.4)*w[3])<1e-6);
+                    });
+                    assert.throws(()=>axis.fitPairCoupling(4,raw,labels,...args,1));
+                    assert.throws(()=>axis.fitPairCoupling(4,raw,labels.subarray(1),...args,true));
+                    assert.throws(()=>axis.coupledPairLogits(4,raw,...args,floats(w),true));
+                    assert.throws(()=>axis.coupledPairLogits(4,raw,...args,w.slice().fill(3),true));
+                }
+                const input = Float32Array.of(...z,...z);
+                const target = Float32Array.of(...scaled,...z);
+                const signals = Float32Array.of(-1,-0);
+                const fitted = axis.fitRoutedPairScales(2,input,target,pairs,signals);
+                assert.ok(fitted instanceof Float64Array && fitted.length===4);
+                assert.ok([2,0.5,1,1].every((v,i) => Math.abs(fitted[i]-v)<1e-7));
+                const routed = axis.routedPairLogits(2,input,pairs,signals,fitted);
+                assert.ok(target.every((v,i) => Math.abs(routed[i]-v)<1e-6));
+                for (const bad of [[-1,1], signals.slice(1), Float32Array.of(0,1), Float32Array.of(NaN,-1)]) {
+                    assert.throws(() => axis.fitRoutedPairScales(2,input,target,pairs,bad));
+                }
+                for (const bad of [Float32Array.from(fitted), fitted.slice(1), Float64Array.of(1,1,-1,1)]) {
+                    assert.throws(() => axis.routedPairLogits(1,z,pairs,signals.slice(0,1),bad));
+                }
+                const cost = (Math.E-1) / z.reduce((s,x) => s+Math.exp(x),0);
+                const g = blend.pairScaleGradients(1,z,z,pairs,2,0.5);
+                assert.ok(g instanceof Float64Array);
+                assert.equal(g.length,3);
+                for (const [j,v] of [cost,cost,-2*cost].entries()) {
+                    assert.ok(Math.abs(g[j]-v)<1e-7);
+                }
+                for (const bad of [true,-1,Infinity]) {
+                    assert.throws(() => blend.pairScaleLogits(1,z,pairs,bad,1));
+                }
+                assert.throws(() => blend.pairScaleGradients(1,z,z.slice(1),pairs,1,1));
+                z.set([2**30,0,2**30,0,2**30]);
+                assert.throws(() => blend.pairScaleLogits(1,z,pairs,1,0), /preserve/);
+            }
+            const massLoss = keep(blend.pairedMassLossGradients(windows, 2, 5, 0.5, ref, vocabPairs));
+            assert.ok(massLoss.gradients.some(x => x !== 0));
+            assert.equal(massLoss.loss, keep(blend.pairedLossGradients(windows, 2, 5, 0.5)).loss);
+            assert.throws(() => blend.pairMassLogits(row, row, Uint32Array.of(0,5,5,7)));
+            assert.throws(() => keep(blend.pairedMassLossGradients(windows, 2, 5, 0.5, row, vocabPairs)));
+            const tied = keep(blend.forwardTop1(prompt, 1, 4, false));
+            const soft = keep(blend.forward(prompt, 1, 4, false));
+            assert.deepEqual(tied.weights, soft.weights);
+            assert.deepEqual(tied.logits, soft.logits);
+            const top = keep(a.blend(b, d, floats(Array(3).fill([0,0,0.1,0,0,0]).flat())));
+            const chosen = keep(top.forwardTop1(prompt, 1, 4, true));
+            assert.deepEqual(chosen.weights, floats(Array(12).fill([0,1,0]).flat()));
+            assert.deepEqual(chosen.logits, keep(b.forward(prompt, 1, 4, true)).logits);
+            const fork = keep(keep(top.prefillTop1(prompt.slice(0,1), 4096)).withSuffix(prompt.slice(1)));
+            assert.deepEqual(fork.lastWeights, floats(Array(3).fill([0,1,0]).flat()));
+            equal(fork.nextLogits(), chosen.logits);
+            assert.throws(() => keep(top.forwardTop1(prompt, 1, 4, 1)));
+            assert.throws(() => keep(top.forwardTop1(prompt, 2, 4, true)));
+            assert.throws(() => keep(top.prefillTop1(prompt, fork.cacheValues - 1)));
+            const tiedMargin = keep(blend.forwardKeyMargin(prompt, 1, 4, false, 0.5));
+            assert.deepEqual(tiedMargin.weights, soft.weights);
+            assert.deepEqual(tiedMargin.logits, soft.logits);
+            for (const retain of [0.25, 0.5, 1]) {
+                const margin = keep(top.forwardKeyMargin(prompt, 1, 4, true, retain));
+                const root = keep(top.prefillKeyMargin(prompt.slice(0,1), fork.cacheValues, retain));
+                const branch = keep(root.withSuffix(prompt.slice(1)));
+                equal(branch.nextLogits(), margin.logits);
+                assert.deepEqual(branch.lastWeights, margin.weights.filter((_,i) => i % 12 >= 9));
+            }
+            for (const bad of [false, true, 0, -1, 1.1, NaN, Infinity]) {
+                assert.throws(() => keep(top.forwardKeyMargin(prompt, 1, 4, true, bad)));
+                assert.throws(() => keep(top.prefillKeyMargin(prompt, 4096, bad)));
+            }
+            const pairs = Uint32Array.from([...windows, ...windows, ...windows, ...windows]);
+            assert.equal(blend.queryDirections, undefined);
+            const vectors = floats([1, -1, 0]);
+            const dense = keep(blend.withQueryDirections(vectors));
+            assert.equal(dense.featureKind, 'query_directions');
+            assert.deepEqual(dense.queryDirections, vectors);
+            const denseCk = keep(dense.checkpoint());
+            for (const [mode, stride] of [
+                ['signed',4], ['magnitude',4], ['additive',3],
+                ['amplitude',4], ['competition',4], ['square',4],
+                ['radial_odd',5], ['radial_even',5],
+            ]) {
+                const aligned = keep(dense.withValueAlignment(mode));
+                assert.equal(aligned.featureKind, 'query_value_' + mode);
+                assert.deepEqual(aligned.queryDirections, vectors);
+                assert.equal(aligned.parameters.length, 9 * stride);
+                const round = keep(keep(aligned.withoutValueAlignment()).checkpoint());
+                assert.deepEqual(round.payload, denseCk.payload);
+                const state = keep(aligned.checkpoint());
+                if (mode.startsWith('radial_')) {
+                    const parent = keep(dense.withValueAlignment('amplitude'));
+                    assert.throws(() => keep(parent.withAmplitudeInteraction(0)));
+                    const branch = keep(parent.withAmplitudeInteraction(mode === 'radial_even'));
+                    assert.deepEqual(keep(branch.checkpoint()).payload, state.payload);
+                    const grad = keep(branch.pairedLossGradients(windows, 2, 5, 0.5));
+                    assert.equal(grad.featureGram.length, 75);
+                    assert.throws(() => keep(grad.stepAmplitudeInteractionAtDistance(false)));
+                    const changed = keep(grad.stepAmplitudeInteractionAtDistance(0.125));
+                    assert.notDeepEqual(keep(changed.checkpoint()).payload, state.payload);
+                    const restored = keep(changed.withoutAmplitudeInteraction());
+                    assert.deepEqual(keep(restored.checkpoint()).payload, keep(parent.checkpoint()).payload);
+                }
+                if (mode === 'amplitude') {
+                    const proxy = keep(aligned.withAmplitudeProxy(1, -8));
+                    assert.equal(proxy.featureKind, 'query_value_square');
+                    assert.throws(() => keep(aligned.withAmplitudeProxy(NaN, 0)));
+                } else {
+                    assert.throws(() => keep(aligned.withAmplitudeProxy(1, -8)));
+                }
+                const resumed = keep(model.restoreQueryBlend(state.payload, state.id));
+                assert.deepEqual(keep(resumed.checkpoint()).payload, state.payload);
+                assert.throws(() => keep(aligned.withValueAlignment(mode)));
+            }
+            assert.throws(() => keep(blend.withValueAlignment('signed')));
+            assert.throws(() => keep(dense.withValueAlignment('unknown')));
+            assert.deepEqual(keep(model.restoreQueryBlend(denseCk.payload, denseCk.id)).queryDirections, vectors);
+            assert.throws(() => keep(blend.fitQueryDirections(pairs, 8, 5, 0.5)));
+            for (const bad of [floats([1]), floats([0, 0, 0]), floats([1, 1, 2]), floats([NaN, 1, 1])]) {
+                assert.throws(() => keep(blend.withQueryDirections(bad)));
+            }
+            const calibration = keep(blend.calibratePairs(pairs, 8, 5, 0.5));
+            assert.equal(calibration.features.length, 24);
+            assert(calibration.risks instanceof Float64Array);
+            assert.equal(calibration.risks.length, 12);
+            assert.equal(calibration.choices.length, 6);
+            assert(calibration.choices.every(v => v === calibration.bestExpert));
+            const calibrated = keep(calibration.selector(false));
+            assert.deepEqual(calibrated.parameters, keep(calibration.selector(true)).parameters);
+            assert.throws(() => keep(calibration.selector(1)));
+            assert.throws(() => keep(calibration.blockStability(1)));
+            const bigger = keep(blend.calibratePairs(Uint32Array.from([...pairs,...pairs]), 16, 5, 0.5));
+            const stable = keep(bigger.blockStability(2));
+            assert.equal(stable.blocks, 4);
+            assert.deepEqual(stable.agreements, Uint32Array.of(4,4,4));
+            assert.deepEqual(stable.choices, bigger.choices);
+            assert.deepEqual(keep(stable.selector(true)).parameters, calibrated.parameters);
+            assert.throws(() => keep(stable.selector(1)));
+            for (const size of [true, 1.5, 0, -1, 3, 8, 2**32+2, NaN]) {
+                assert.throws(() => keep(bigger.blockStability(size)));
+            }
+            assert.throws(() => keep(blend.calibratePairs(pairs, 8, 5, true)));
+            assert.throws(() => keep(blend.calibratePairs(pairs.subarray(1), 8, 5, 0.5)));
+            assert.throws(() => keep(blend.calibratePairs(windows, 2, 5, 0.5)));
+            const ce = keep(blend.lossGradients(windows, 2, 5, labels));
+            assert.equal(ce.targetTokens, 5);
+            assert.equal(ce.gradients.length, 18);
+            const fixed = keep(ce.stepAtDistance(0.125, true));
+            assert(fixed.parameters.every((v, i) => i % 2 === 0 || v === 0));
+            assert.notDeepEqual(fixed.parameters, blend.parameters);
+            const loss = keep(blend.pairedLossGradients(windows, 2, 5, 0.5));
+            assert.equal(loss.expertPairRisks, undefined);
+            const block = Uint32Array.from([...windows, 1,3,2,4,5, 6,3,2,4,7]);
+            const probe = keep(blend.calibratePairs(Uint32Array.from([...block,...block]), 8, 5, 0.5));
+            const teacher = keep(blend.withKeyResidual(floats(Array(3).fill([0.2,0.1,-0.3]).flat()), false));
+            const zeros = new Float32Array(9);
+            assert.throws(() => keep(blend.withQuadraticResidual(zeros, false)));
+            assert.throws(() => keep(teacher.withQuadraticResidual(zeros, 1)));
+            assert.throws(() => keep(teacher.withQuadraticResidual(zeros.slice(1), true)));
+            assert.throws(() => keep(teacher.withQuadraticResidual(new Float32Array(9).fill(NaN), false)));
+            for (const square of [false, true]) {
+                const branch = keep(teacher.withQuadraticResidual(zeros, square));
+                assert.equal(branch.featureKind, square ? 'radial_key_radius_squared' : 'radial_key_interaction');
+                const fit = keep(branch.pairedLossGradients(windows, 2, 5, 0.5));
+                assert.equal(fit.gradients.length, 36);
+                assert.equal(fit.featureMeanSquares.length, 9);
+                const matrix = fit.featureGram;
+                assert(matrix instanceof Float64Array);
+                assert.equal(matrix.length, 48);
+                for (let h = 0; h < 3; h++) {
+                    assert.equal(matrix[h*16], 1);
+                    for (let i = 1; i < 4; i++) {
+                        assert.equal(matrix[h*16+i*5], fit.featureMeanSquares[h*3+i-1]);
+                    }
+                }
+                const shaped = keep(fit.stepGramAtDistance(0.125, 1/256));
+                assert.notDeepEqual(shaped.parameters, keep(fit.stepRmsAtDistance(0.125, 1/256)).parameters);
+                assert(Math.abs(Math.hypot(...shaped.parameters.map((x, i) => x - branch.parameters[i])) - 0.125) < 1e-6);
+                for (const bad of [false, 0, 1e-12, NaN, Infinity]) {
+                    assert.throws(() => keep(fit.stepGramAtDistance(0.125, bad)));
+                }
+                assert.throws(() => keep(fit.stepGramAtDistance(true, 1/256)));
+                assert.throws(() => keep(fit.stepQuadraticResidualAtDistance(false)));
+                const next = keep(fit.stepQuadraticResidualAtDistance(0.125));
+                assert.notDeepEqual(next.parameters, branch.parameters);
+                assert.deepEqual(keep(next.withoutQuadraticResidual()).parameters, teacher.parameters);
+            }
+            const teach = (data, mix) => keep(teacher.expertContrastGradients(data, 4, 5, 0.5, mix));
+            const relative = (data, offset) => keep(teacher.expertLogRiskGradients(data, 4, 5, 0.5, 0.5, offset));
+            const logFit = relative(block, 1/256);
+            const rawFit = teach(block, 0.5);
+            assert.deepEqual(logFit.expertPairRisks, rawFit.expertPairRisks);
+            assert.deepEqual(logFit.featureGram, rawFit.featureGram);
+            assert.notDeepEqual(logFit.gradients, rawFit.gradients);
+            assert.notDeepEqual(keep(logFit.stepRmsAtDistance(0.125, 1/256)).parameters, teacher.parameters);
+            for (const bad of [true, 0, -1, 1e-50, 1e50, NaN, Infinity]) assert.throws(() => relative(block, bad));
+            assert.throws(() => relative(block.slice(1), 1/256));
+            for (const mix of [0, 0.5, 1]) {
+                const fit = teach(block, mix);
+                assert.equal(fit.targetTokens, 4);
+                assert.deepEqual(fit.expertPairRisks, probe.risks.slice(0,6));
+                assert.equal(fit.gradients.length, 27);
+                if (mix === 1) assert(fit.gradients.every((v,i) => i % 3 === 2 || v === 0));
+            }
+            assert.notDeepEqual(keep(teach(block, 0.5).stepAtDistance(0.125,false)).parameters, teacher.parameters);
+            for (const bad of [true, -0.5, 1.5, NaN]) assert.throws(() => teach(block,bad));
+            assert.throws(() => teach(block.slice(1),0.5));
+            const mismatch = block.slice();
+            mismatch[19] = 4;
+            assert.throws(() => teach(mismatch,0.5));
+            const fit = keep(loss.stepAtDistance(0.125, false));
+            assert(fit.parameters.some((v, i) => i % 2 === 1 && v !== 0));
+            const pin = keep(fit.checkpoint());
+            const restored = keep(model.restoreQueryBlend(pin.payload, pin.id));
+            assert.deepEqual(keep(restored.checkpoint()).payload, pin.payload);
+            const read = keep(restored.forward(ids.slice(0, 4), 1, 4, true));
+            const cached = keep(keep(restored.prefill(ids.slice(0, 2), 4096)).withSuffix(ids.slice(2, 4)));
+            assert.equal(cached.tokenCount, 4);
+            assert.equal(cached.lastWeights.length, 9);
+            equal(cached.nextLogits(), read.logits);
+            const tilt = keep(restored.withKeyTilt());
+            assert.equal(restored.queryAxis, undefined);
+            const axisBlend = keep(tilt.withQueryAxis(0));
+            assert.equal(axisBlend.featureKind, 'query_axis');
+            assert.equal(axisBlend.usesKeyTilt, false);
+            assert.deepEqual(axisBlend.parameters, restored.parameters);
+            const axisState = keep(axisBlend.checkpoint());
+            const axisCopy = keep(model.restoreQueryBlend(axisState.payload, axisState.id));
+            assert.equal(axisCopy.queryAxis, 0);
+            assert.equal(keep(axisCopy.prefill(ids.slice(0,4),4096)).cacheValues, cached.cacheValues + 1);
+            for (const bad of [1, -1, 0.5, false, '0', NaN]) {
+                assert.throws(() => keep(axisBlend.withQueryAxis(bad)));
+            }
+            assert.equal(restored.usesKeyTilt, false);
+            assert.equal(tilt.usesKeyTilt, true);
+            assert.equal(tilt.featureKind, 'key_tilt');
+            assert.throws(() => keep(restored.withoutKeyResidual()));
+            assert.throws(() => keep(tilt.withoutKeyResidual()));
+            assert.throws(() => keep(loss.stepKeyResidualAtDistance(0.125)));
+            for (const magnitude of [false, true]) {
+                const dual = keep(restored.withKeyResidual(new Float32Array(9), magnitude));
+                assert.equal(dual.featureKind, magnitude ? 'radial_key_magnitude' : 'radial_key_tilt');
+                const zero = keep(dual.forward(ids.slice(0, 4), 1, 4, true));
+                assert.deepEqual(zero.weights, read.weights);
+                assert.deepEqual(zero.logits, read.logits);
+                const grad = keep(dual.pairedLossGradients(windows, 2, 5, 0.5));
+                assert.equal(grad.gradients.length, 27);
+                const updated = keep(grad.stepAtDistance(0.125, false));
+                assert(grad.featureMeanSquares instanceof Float64Array);
+                assert.equal(grad.featureMeanSquares.length, 6);
+                assert(grad.featureMeanSquares.every(v => v >= 0 && v <= 1));
+                const rms = keep(grad.stepRmsAtDistance(0.125, 1/256));
+                assert.equal(rms.featureKind, dual.featureKind);
+                assert.notDeepEqual(rms.parameters, updated.parameters);
+                const start = dual.parameters;
+                const adapted = keep(grad.stepKeyResidualAtDistance(0.125));
+                assert.equal(adapted.featureKind, dual.featureKind);
+                assert(Math.abs(Math.hypot(...adapted.parameters.map((v, i) => v - start[i])) - 0.125) < 1e-6);
+                const saved = keep(adapted.checkpoint());
+                const reloaded = keep(model.restoreQueryBlend(saved.payload, saved.id));
+                const anchor = keep(keep(reloaded.withoutKeyResidual()).checkpoint());
+                assert.equal(anchor.id, pin.id);
+                assert.deepEqual(anchor.payload, pin.payload);
+                for (const bad of [false, true, -1, Infinity, NaN]) {
+                    assert.throws(() => keep(grad.stepKeyResidualAtDistance(bad)));
+                }
+                assert(Math.abs(Math.hypot(...rms.parameters.map((v, i) => v - start[i])) - 0.125) < 1e-6);
+                const slopes = keep(grad.stepSlopeRmsAtDistance(0.125, 1/256));
+                assert.equal(slopes.featureKind, dual.featureKind);
+                assert.notDeepEqual(slopes.parameters, updated.parameters);
+                const intercepts = xs => xs.filter((_, i) => i % 3 === 0);
+                assert.deepEqual(intercepts(slopes.parameters), intercepts(updated.parameters));
+                for (let h = 0; h < 3; h++) {
+                    const travel = xs => Math.hypot(...xs.slice(h*9, h*9+9).map((v, i) => v - start[h*9+i]));
+                    assert(Math.abs(travel(slopes.parameters) - travel(updated.parameters)) < 1e-6);
+                }
+                for (const bad of [false, true, 0, -1, Infinity, NaN]) {
+                    assert.throws(() => keep(grad.stepRmsAtDistance(0.125, bad)));
+                    assert.throws(() => keep(grad.stepSlopeRmsAtDistance(0.125, bad)));
+                }
+                assert(updated.parameters.some((v, i) => i % 3 === 2 && v !== 0));
+                const state = keep(updated.checkpoint());
+                const resumed = keep(model.restoreQueryBlend(state.payload, state.id));
+                assert.equal(resumed.featureKind, dual.featureKind);
+                assert.deepEqual(resumed.parameters, updated.parameters);
+                assert.throws(() => keep(dual.calibratePairs(pairs, 8, 5, 0.5)));
+                assert.throws(() => keep(dual.withKeyResidual(new Float32Array(9), false)));
+            }
+            assert.throws(() => keep(tilt.withKeyResidual(new Float32Array(9), false)));
+            assert.throws(() => keep(restored.withKeyResidual(new Float32Array(8), false)));
+            assert.throws(() => keep(restored.withKeyResidual(new Float32Array(9), 1)));
+            assert.throws(() => keep(restored.withKeyResidual(new Float32Array(9).fill(NaN), true)));
+            assert.deepEqual(tilt.parameters, restored.parameters);
+            const saved = keep(tilt.checkpoint());
+            assert.notEqual(saved.id, pin.id);
+            assert.deepEqual(saved.payload.slice(8), pin.payload.slice(8));
+            assert.throws(() => keep(model.restoreQueryBlend(saved.payload, pin.id)));
+            const loaded = keep(model.restoreQueryBlend(saved.payload, saved.id));
+            assert.equal(loaded.usesKeyTilt, true);
+            const tilted = keep(loaded.forward(ids.slice(0, 4), 1, 4, true));
+            const tail = keep(keep(loaded.prefill(ids.slice(0, 1), 4096)).withSuffix(ids.slice(1, 4)));
+            assert.equal(tail.cacheValues, cached.cacheValues + 4 * 3);
+            assert.notDeepEqual(tilted.weights, read.weights);
+            equal(tail.nextLogits(), tilted.logits);
+            assert.throws(() => keep(model.restoreQueryBlend(pin.payload.slice(1), pin.id)));
+            assert.throws(() => keep(a.blend(b, d, new Float32Array(17))));
+            assert.throws(() => keep(blend.pairedLossGradients(windows, 2, 5, false)));
+            assert.throws(() => keep(loss.stepAtDistance(0.1, 1)));
+        }
+        {
+            const last = new Int32Array(10).fill(-100);
+            last[4] = windows[4];
+            last[9] = windows[9];
+            const ce = keep(gate.lossGradients(windows, 2, 5, last));
+            const paired = mix => keep(gate.pairedLossGradients(windows, 2, 5, mix));
+            const zero = paired(0), pair = paired(1), mixed = paired(0.5);
+            assert.equal(gate.rawGain, c.raw_gain);
+            assert.equal(ce.rawGainGradient, zero.rawGainGradient);
+            assert.equal(keep(mixed.stepAtDistance(0.125)).rawGain, gate.rawGain);
+            const learned = keep(mixed.stepWithGainAtDistance(0.125));
+            const delta = learned.rawGain - gate.rawGain;
+            assert(delta * mixed.rawGainGradient < 0);
+            const old = gate.parameters;
+            assert.equal(gate.selfBias, 0);
+            assert.equal(learned.selfBias, 0);
+            const biased = keep(gate.withSelfBias(-0.25));
+            const objective = keep(biased.pairedLossGradients(windows, 2, 5, 0.5));
+            assert.equal(keep(objective.stepWithGainAtDistance(0.125)).selfBias, -0.25);
+            assert.throws(() => keep(mixed.merge(objective)));
+            const next = keep(objective.stepWithGainAndSelfAtDistance(0.125));
+            assert((next.selfBias + 0.25) * objective.selfBiasGradient < 0);
+            assert(Math.abs(Math.hypot(next.selfBias + 0.25, next.rawGain - gate.rawGain,
+                ...Array.from(next.parameters, (p, i) => p - old[i])) - 0.125) < 1e-6);
+            assert.deepEqual(next.qkvWeights, gate.qkvWeights);
+            const snapshot = keep(next.checkpoint());
+            assert.equal(keep(model.restoreQueryGeometry(snapshot.payload, snapshot.id)).selfBias, next.selfBias);
+            assert(Math.abs(Math.hypot(delta, ...Array.from(learned.parameters, (p, i) => p - old[i])) - 0.125) < 1e-6);
+            assert.deepEqual(learned.qkvWeights, gate.qkvWeights);
+            const split = (d, share) => keep(mixed.stepSplitGainAtDistance(d, share));
+            const portion = split(0.125, 0.25);
+            const dr = portion.rawGain - gate.rawGain;
+            assert(Math.abs(Math.abs(dr) - 0.0625) < 1e-6 && dr * mixed.rawGainGradient < 0);
+            const moved = Array.from(portion.parameters, (p, i) => p - old[i]);
+            assert(Math.abs(Math.hypot(...moved) - 0.125 * Math.sqrt(0.75)) < 1e-6);
+            assert.deepEqual(portion.qkvWeights, gate.qkvWeights);
+            assert.deepEqual(split(0.125, 1).parameters, old);
+            assert.deepEqual(split(0.125, 0).parameters, keep(mixed.stepAtDistance(0.125)).parameters);
+            assert.equal(split(0, 0.5).rawGain, gate.rawGain);
+            for (const bad of [false, '0', -1e-20, 1.01, NaN, Infinity, null]) {
+                assert.throws(() => split(0.125, bad));
+            }
+            assert.throws(() => split(true, 0.5));
+            const control = keep(gate.withRawGain(learned.rawGain));
+            assert.deepEqual(control.parameters, old);
+            const different = keep(control.pairedLossGradients(windows, 2, 5, 0.5));
+            assert.throws(() => keep(mixed.merge(different)));
+            for (const bad of [false, '0', 1e-100, Infinity, NaN, null]) {
+                assert.throws(() => keep(gate.withRawGain(bad)));
+                assert.throws(() => keep(gate.withSelfBias(bad)));
+            }
+            for (const bad of [false, -1, NaN]) {
+                assert.throws(() => keep(mixed.stepWithGainAtDistance(bad)));
+                assert.throws(() => keep(mixed.stepWithGainAndSelfAtDistance(bad)));
+            }
+            assert.equal(ce.loss, zero.loss);
+            assert.deepEqual(ce.gradients, zero.gradients);
+            assert.equal(mixed.targetTokens, 2);
+            assert.equal(mixed.qkvGradients, undefined);
+            assert(Math.abs(mixed.loss - (ce.loss + pair.loss) / 2) < 2e-7);
+            assert.notDeepEqual(ce.gradients, pair.gradients);
+            const a = ce.gradients, b = pair.gradients;
+            mixed.gradients.forEach((g, i) => assert(Math.abs(g - (a[i] + b[i]) / 2) < 1e-6));
+            for (const bad of [false, '0', -1e-100, 1.01, NaN, Infinity, null]) {
+                assert.throws(() => paired(bad));
+            }
+            assert.throws(() => keep(gate.pairedLossGradients(windows.slice(0, 5), 1, 5, 0.5)));
+            const same = windows.slice();
+            same[9] = same[4];
+            assert.throws(() => keep(gate.pairedLossGradients(same, 2, 5, 0.5)));
+        }
         {
             const opt = keep(gate.adamw(0.8, 0.95, 1e-5));
             const loss = o => keep(keep(o.router()).qkvLossGradients(windows, 2, 5, labels));
@@ -216,7 +1522,7 @@ function queryGeometry() {
             assert.throws(() => keep(compact.withScoreBasis(bad)));
         }
         assert.throws(() => keep(compact.withScoreBasis('x'.repeat(65536))), /score basis/);
-        for (const key of ['signed_cosine','signed_tangent','signed_poincare']) {
+        for (const key of ['signed_cosine','signed_tangent','signed_poincare','odd_poincare','odd_past']) {
             const choice = keep(compact.withScoreBasis(key));
             const step = keep(choice.lossGradients(windows,2,5,labels));
             const fit = keep(step.sgd(c.rate));

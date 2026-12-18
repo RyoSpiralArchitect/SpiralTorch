@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
 use crate::channel_affine::sequence;
+mod blend;
+pub(super) use blend::PyBlend;
 use st_nn::causal_lm::{
     NativeCausalLmContext, QueryGeometryAdamW, QueryGeometryConfig, QueryGeometryContext,
     QueryGeometryLoss, QueryGeometryRouter,
@@ -16,6 +18,7 @@ struct PyContext(QueryGeometryContext);
 pub(super) struct PyQueryAdamW(pub(super) QueryGeometryAdamW);
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    blend::register(module)?;
     module.add_class::<PyGate>()?;
     module.add_class::<PyQueryAdamW>()?;
     module.add_class::<PyLoss>()?;
@@ -171,6 +174,21 @@ impl PyQueryAdamW {
 
 #[pymethods]
 impl PyGate {
+    /// Ordered experts, with [head, expert, (intercept, slope)] selector rows.
+    fn blend(
+        &self,
+        py: Python<'_>,
+        second: &PyGate,
+        third: &PyGate,
+        parameters: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBlend> {
+        let n = self.0.blend_parameter_count().map_err(error)?;
+        let params = sequence(parameters, n, n)?;
+        py.detach(|| self.0.blend(&second.0, &third.0, params))
+            .map(PyBlend)
+            .map_err(error)
+    }
+
     fn adamw(
         &self,
         py: Python<'_>,
@@ -211,7 +229,8 @@ impl PyGate {
         self.0.score_basis().key()
     }
 
-    /// Select metric, axis:<index>, energy, signed_cosine, signed_tangent or signed_poincare.
+    /// Select metric, axis:<index>, energy, signed_cosine, signed_tangent, signed_poincare,
+    /// odd_poincare or odd_past. The latter leaves the self QK score unbiased.
     fn with_score_basis(&self, basis: &str) -> PyResult<Self> {
         self.0
             .with_score_basis(basis.parse().map_err(error)?)
@@ -251,6 +270,33 @@ impl PyGate {
     #[getter]
     fn parameters(&self) -> Vec<f32> {
         self.0.parameters().to_vec()
+    }
+
+    #[getter]
+    fn raw_gain(&self) -> f32 {
+        self.0.config().raw_gain
+    }
+
+    #[getter]
+    fn self_bias(&self) -> f32 {
+        self.0.self_bias()
+    }
+
+    /// Offset the current attention slot after mixing, leaving prefix gaps unchanged.
+    fn with_self_bias(&self, bias: &Bound<'_, PyAny>) -> PyResult<Self> {
+        reject_bool(bias)?;
+        self.0
+            .with_self_bias(bias.extract()?)
+            .map(Self)
+            .map_err(error)
+    }
+
+    fn with_raw_gain(&self, raw_gain: &Bound<'_, PyAny>) -> PyResult<Self> {
+        reject_bool(raw_gain)?;
+        self.0
+            .with_raw_gain(raw_gain.extract()?)
+            .map(Self)
+            .map_err(error)
     }
 
     /// Last-query innovation energy per unpadded prompt. Exclude answer tokens.
@@ -358,6 +404,25 @@ impl PyGate {
         self.training_loss(py, windows, shape, labels, false)
     }
 
+    /// Train on adjacent pairs. Only the distinct final IDs are answers;
+    /// pair_mix ranges from ordinary CE (0) to weakest-lane binary CE (1).
+    #[pyo3(signature=(windows,shape,*,pair_mix))]
+    fn paired_loss_gradients(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        pair_mix: &Bound<'_, PyAny>,
+    ) -> PyResult<PyLoss> {
+        let shape = super::shape(shape)?;
+        let mix = control(pair_mix)?;
+        let count = self.0.paired_loss_input_count(shape, mix).map_err(error)?;
+        let ids = tokens(windows, count)?;
+        py.detach(|| self.0.paired_loss_gradients(&ids, shape, mix))
+            .map(PyLoss)
+            .map_err(error)
+    }
+
     #[pyo3(signature=(prompt_ids,*,max_cache_values=None))]
     fn prefill(
         &self,
@@ -430,6 +495,47 @@ impl PyLoss {
     #[getter]
     fn feature_variances(&self) -> Vec<f64> {
         self.0.feature_variances().to_vec()
+    }
+
+    #[getter]
+    fn raw_gain_gradient(&self) -> f64 {
+        self.0.raw_gain_gradient()
+    }
+
+    #[getter]
+    fn self_bias_gradient(&self) -> f64 {
+        self.0.self_bias_gradient()
+    }
+
+    /// One normalized step over the gate, raw gain and self bias. QKV stays frozen.
+    fn step_with_gain_and_self_at_distance(&self, distance: &Bound<'_, PyAny>) -> PyResult<PyGate> {
+        reject_bool(distance)?;
+        self.0
+            .step_with_gain_and_self_at_distance(distance.extract()?)
+            .map(PyGate)
+            .map_err(error)
+    }
+
+    fn step_with_gain_at_distance(&self, distance: &Bound<'_, PyAny>) -> PyResult<PyGate> {
+        reject_bool(distance)?;
+        self.0
+            .step_with_gain_at_distance(distance.extract()?)
+            .map(PyGate)
+            .map_err(error)
+    }
+
+    /// Reserve gain_share of squared distance for the raw gain. QKV stays frozen.
+    fn step_split_gain_at_distance(
+        &self,
+        distance: &Bound<'_, PyAny>,
+        gain_share: &Bound<'_, PyAny>,
+    ) -> PyResult<PyGate> {
+        reject_bool(distance)?;
+        reject_bool(gain_share)?;
+        self.0
+            .step_split_gain_at_distance(distance.extract()?, gain_share.extract()?)
+            .map(PyGate)
+            .map_err(error)
     }
 
     fn step_at_distance(&self, distance: &Bound<'_, PyAny>) -> PyResult<PyGate> {

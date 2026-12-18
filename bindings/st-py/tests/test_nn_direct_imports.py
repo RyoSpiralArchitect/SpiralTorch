@@ -29,6 +29,15 @@ from spiraltorch.nn import (
     MetricPairParameters,
     ProjectedQueryMixture,
     QueryGeometryAdamW,
+    QueryGeometryBlend,
+    QueryGeometryBlendContext,
+    QueryGeometryBlendLoss,
+    QueryGeometryCalibration,
+    QueryGeometryStability,
+    QueryFrameAlignment,
+    QueryBindingCalibration,
+    QueryBindingReadout,
+    QueryBindingTransport,
     QueryGeometryContext,
     QueryGeometryLoss,
     QueryGeometryRouter,
@@ -50,6 +59,37 @@ if TYPE_CHECKING:
             0, [0.0, 0.1], curvature=-1.0, radius=0.8, raw_gain=0.0, decay=0.5
         )
         assert_type(gate, QueryGeometryRouter)
+        blend = gate.blend(gate, gate, [0.0] * 6)
+        assert_type(blend, QueryGeometryBlend)
+        aligned = blend.fit_pair_alignment(1, [0, 1], [1., 0., 0.], [-1., 0., 0.])
+        assert_type(aligned, QueryFrameAlignment)
+        assert_type(aligned.frame, list[float] | None)
+        assert_type(aligned.transport_pair_binding([1.]), list[float])
+        adjusted = blend.calibrate_pair_binding(1, [0., 0.], [0], [0, 1], [1., 0., 0.], [1.])
+        assert_type(adjusted, QueryBindingCalibration)
+        readout = blend.calibrate_binding_readout([0,1,2,0,3,2], [2,3], [0,2], [0,1,2,3], 1, [0.]*5)
+        assert_type(readout, QueryBindingReadout)
+        assert_type(blend.restore_binding_readout(*readout.checkpoint_with_id()), QueryBindingReadout)
+        transport = blend.fit_binding_input_transport(1, [0, 1, 2, 3], [0, 1], [1., 0., 1., -1.])
+        assert_type(transport, QueryBindingTransport)
+        assert_type(transport.orient_features(1, [0, 1], [1., 0., 1., -1.], .75), list[float])
+        assert_type(adjusted.gain, float)
+        assert_type(adjusted.informative_rows, int)
+        assert_type(adjusted.weights, list[float])
+        assert_type(blend.binding_pair_commitments(1, [0., 0.], [0, 1], [1., 0., 0.]), list[float])
+        gains = blend.fit_pair_binding_profile(1, [0., 0.], [0], [0, 1], [1., 0., 0.], [1.])
+        assert_type(gains, tuple[float, float])
+        assert_type(blend.profiled_binding_logits(1, [0., 0.], [0, 1], [1., 0., 0.], [1.], gains), list[float])
+        assert_type(blend.guarded_binding_logits(1, [0., 0.], [0, 1], [1., 0., 0.], [1.], gains, 0.), list[float])
+        fitted = blend.calibrate_pairs([1, 2, 1, 3] * 8, [16, 2], pair_mix=0.5)
+        assert_type(fitted, QueryGeometryCalibration)
+        assert_type(fitted.selector(), QueryGeometryBlend)
+        stable = fitted.block_stability(2)
+        assert_type(stable, QueryGeometryStability)
+        assert_type(stable.agreements, list[int])
+        assert_type(stable.selector(swapped=True), QueryGeometryBlend)
+        assert_type(blend.prefill([1]), QueryGeometryBlendContext)
+        assert_type(blend.loss_gradients([1, 2], [1, 2]), QueryGeometryBlendLoss)
         gated = enc.with_query_policy(gate)
         assert_type(gated.without_query_policy(), MetricEncoder)
         pair = gated.product(enc)
@@ -152,6 +192,15 @@ class TestNnDirectImports(unittest.TestCase):
             MetricPairParameters,
             ProjectedQueryMixture,
             QueryGeometryRouter,
+            QueryGeometryBlend,
+            QueryGeometryBlendContext,
+            QueryGeometryBlendLoss,
+            QueryGeometryCalibration,
+            QueryGeometryStability,
+            QueryFrameAlignment,
+            QueryBindingCalibration,
+            QueryBindingReadout,
+            QueryBindingTransport,
             QueryGeometryContext,
             QueryGeometryLoss,
             QueryGeometryAdamW,
