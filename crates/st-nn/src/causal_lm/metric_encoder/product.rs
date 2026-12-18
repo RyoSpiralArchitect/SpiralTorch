@@ -31,7 +31,7 @@ pub use selection::ProjectivePlaneChoice;
 pub use tracker::ProductMetricTracker;
 
 /// The left encoder owns the decoder and query policy. Channel order is
-/// [left metric, right metric], defaulting to two Poincare distances.
+/// `[left metric, right metric]`, defaulting to two Poincare distances.
 #[derive(Clone, Debug)]
 pub struct MetricProduct {
     left: MetricEncoder,

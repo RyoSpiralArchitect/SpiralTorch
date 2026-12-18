@@ -38,6 +38,13 @@ FIXTURE = (
 )
 
 
+def equal_columns(*columns):
+    """Match zip(strict=True) for the sized fixture arrays on Python 3.8."""
+    if len({len(column) for column in columns}) > 1:
+        raise ValueError("fixture columns differ in length")
+    return zip(*columns)
+
+
 class TestProjectedQueryMixture(unittest.TestCase):
     def test_initial_nn_exports_include_query_optimizer(self):
         self.assertIn("QueryGeometryAdamW", INITIAL_NN_EXPORTS)
@@ -196,7 +203,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
         self.assertEqual([left.target_tokens, right.target_tokens, joint.target_tokens], [2, 3, 5])
         self.assertAlmostEqual(joint.loss, dense.loss, delta=1e-6)
         for field in ("feature_centers", "feature_variances", "gradients"):
-            for x, y in zip(getattr(joint, field), getattr(dense, field), strict=True):
+            for x, y in equal_columns(getattr(joint, field), getattr(dense, field)):
                 self.assertAlmostEqual(x, y, delta=1e-6)
         changed = joint.sgd(c["rate"]).loss_gradients(ids, [2, 5])
         with self.assertRaises(ValueError):
@@ -525,7 +532,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
             self.assertEqual(
                 branch.last_weights, [weights[i + j] for i in last for j in range(2)]
             )
-            for got, want in zip(branch.next_logits(), full, strict=True):
+            for got, want in equal_columns(branch.next_logits(), full):
                 self.assertAlmostEqual(got, want, delta=2e-6)
         with self.assertRaises(ValueError):
             child.with_suffix([5])
@@ -617,7 +624,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
         prefix = updated.prefill(ids[:2])
         child = prefix.with_suffix(ids[2:])
         expected = updated.logits(ids, [1, 4])
-        for a, b in zip(child.next_logits(), expected, strict=True):
+        for a, b in equal_columns(child.next_logits(), expected):
             self.assertAlmostEqual(a, b, delta=2e-6)
         with self.assertRaises(ValueError):
             updated.prefill(ids, max_cache_values=child.cache_values - 1)
@@ -788,7 +795,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
             picked = result.encoder
             del result
             self.assertEqual(picked.product_metric, keys[index])
-            for got, expected in zip((a, b), fresh[index], strict=True):
+            for got, expected in equal_columns((a, b), fresh[index]):
                 self.assertEqual(got.gradients, expected.gradients)
                 self.assertEqual(got.policy_gradients, expected.policy_gradients)
                 self.assertEqual(got.curvature_gradient, expected.curvature_gradient)
@@ -798,7 +805,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
             next_pair = updated[0].product(updated[1])
             ids = c["transfer"]
             cached = next_pair.prefill(ids[:2]).with_suffix(ids[2:]).next_logits()
-            for x, y in zip(cached, next_pair.forward(ids, [1, 4])[0], strict=True):
+            for x, y in equal_columns(cached, next_pair.forward(ids, [1, 4])[0]):
                 self.assertAlmostEqual(x, y, delta=2e-6)
         for invalid in [True, -1, 2, "0", 0.5]:
             with self.assertRaises((ValueError, TypeError, OverflowError)):
@@ -851,7 +858,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
             winner = encoders[0].product(encoders[1])
             ids = c["transfer"]
             cached = winner.prefill(ids[:2]).with_suffix(ids[2:]).next_logits()
-            for x, y in zip(cached, winner.forward(ids, [1, 4])[0], strict=True):
+            for x, y in equal_columns(cached, winner.forward(ids, [1, 4])[0]):
                 self.assertAlmostEqual(x, y, delta=2e-6)
         self.assertEqual(left.policy_parameters, q["parameters"])
         for bad in (0, 9, True, 1.5, "1", 2**32):
@@ -1096,7 +1103,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
             self.assertEqual(winner.loss_gradients(*args, labels=q["labels"])[0].loss, loss)
             ids = c["transfer"]
             cached = winner.prefill(ids[:2]).with_suffix(ids[2:]).next_logits()
-            for x, y in zip(cached, winner.forward(ids, [1, 4])[0], strict=True):
+            for x, y in equal_columns(cached, winner.forward(ids, [1, 4])[0]):
                 self.assertAlmostEqual(x, y, delta=2e-6)
         self.assertEqual(left.policy_parameters, q["parameters"])
         for bad in (0, 2, 25, True, 3.5, "3", 2**32):
@@ -1187,7 +1194,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
             tail = root.with_suffix(ids[2:])
             self.assertEqual(tail.last_weights, w[6:8] + w[14:16] + w[22:])
             self.assertEqual(root.token_count, 2)
-            for x, y in zip(z, tail.next_logits(), strict=True):
+            for x, y in equal_columns(z, tail.next_logits()):
                 self.assertAlmostEqual(x, y, delta=2e-6)
             with self.assertRaises(ValueError):
                 current.prefill(ids, max_cache_values=tail.cache_values - 1)
@@ -1275,7 +1282,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
                 tail = prefix.with_suffix(ids[2:])
                 self.assertEqual(tail.last_weights, w[6:8] + w[14:16] + w[22:])
                 self.assertEqual(prefix.token_count, 2)
-                for a, b in zip(tail.next_logits(), z, strict=True):
+                for a, b in equal_columns(tail.next_logits(), z):
                     self.assertAlmostEqual(a, b, delta=2e-6)
                 with self.assertRaises(ValueError):
                     snapshot.prefill(ids, max_cache_values=tail.cache_values - 1)
@@ -1326,7 +1333,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
         for prefix, expect in [(root, reference), (updated.prefill(ids[:2]), logits)]:
             tail = prefix.with_suffix(ids[2:])
             self.assertEqual((prefix.token_count, tail.token_count), (2, 4))
-            for a, b in zip(tail.next_logits(), expect, strict=True):
+            for a, b in equal_columns(tail.next_logits(), expect):
                 self.assertAlmostEqual(a, b, delta=2e-6)
             with self.assertRaises(ValueError):
                 enc.prefill(ids, max_cache_values=tail.cache_values - 1)
@@ -1382,7 +1389,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
             )
             root = model.router_prefill(layer, prefix, ids[:2], max_cache_values=68)
             tail = root.with_metric_suffix(ids[2:-1], p.coordinates[2:], projection[12:])
-            for a, b in zip(tail.next_logits(), logits, strict=True):
+            for a, b in equal_columns(tail.next_logits(), logits):
                 self.assertAlmostEqual(a, b, delta=2e-6)
         self.assertEqual(model.router_logits(layer, route, ids[:-1]), original)
 
@@ -1464,7 +1471,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
                 branch.last_weights,
                 [updated.weights[i] for i in (6, 7, 14, 15, 22, 23)],
             )
-            for got, want in zip(branch.next_logits(), expected, strict=True):
+            for got, want in equal_columns(branch.next_logits(), expected):
                 self.assertAlmostEqual(got, want, delta=2e-6)
         with self.assertRaises(ValueError):
             child.with_metric_suffix([5], [0.0], p[:6])
@@ -1488,14 +1495,14 @@ class TestProjectedQueryMixture(unittest.TestCase):
         self.assertTrue(
             any(
                 abs(a - b) > 2e-6
-                for a, b in zip(reference, original[-11:], strict=True)
+                for a, b in equal_columns(reference, original[-11:])
             )
         )
         self.assertEqual(
             tail.last_weights,
             [full.weights[12 * h + 9 + k] for h in range(3) for k in range(3)],
         )
-        for got, want in zip(tail.next_logits(), reference, strict=True):
+        for got, want in equal_columns(tail.next_logits(), reference):
             self.assertAlmostEqual(got, want, delta=2e-6)
         self.assertEqual(model.forward(context, [1, 4]).values(), original)
         self.assertEqual(model.router_loss_gradients(layer, router, ids)[1], 4)

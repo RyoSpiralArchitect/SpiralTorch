@@ -99,7 +99,7 @@ impl NativeCausalLm {
         })
     }
 
-    /// Bind [B,H,T,T,K] scores to this model's own scaling, mask and key lag.
+    /// Bind `[B,H,T,T,K]` scores to this model's own scaling, mask and key lag.
     /// No score offsets are installed on the base model or its serving caches.
     pub fn router<'a>(
         &'a self,
@@ -154,14 +154,14 @@ impl CausalLmRouter<'_> {
         )
     }
 
-    /// Read [B*T,V] or [B,V] logits from a flat [B,T] context.
+    /// Read `[B*T,V]` or `[B,V]` logits from a flat `[B,T]` context.
     pub fn logits(&self, ids: &[usize], last_only: bool) -> CausalLmResult<Tensor> {
         self.input_count(last_only)?;
         self.model
             .logits_from_hidden(self.hidden(ids, None)?, self.shape, last_only)
     }
 
-    /// Mean next-token CE for [B,T+1] windows. The final token in each row
+    /// Mean next-token CE for `[B,T+1]` windows. The final token in each row
     /// is a target only. Optional labels are unshifted; -100 skips loss only.
     /// Base weights and attached adapters remain frozen.
     pub fn loss_gradients(

@@ -78,7 +78,7 @@ impl QueryGeometryAdamW {
     pub fn config(&self) -> AdamWConfig {
         self.config
     }
-    /// Accepted nonzero-rate steps in [gate,QKV] order.
+    /// Accepted nonzero-rate steps in `[gate,QKV]` order.
     pub fn steps(&self) -> [u32; 2] {
         [self.gate.steps, self.qkv.steps]
     }
