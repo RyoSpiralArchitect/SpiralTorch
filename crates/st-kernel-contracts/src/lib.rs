@@ -28,6 +28,7 @@ pub mod mixture;
 pub mod momentum;
 pub mod normalization;
 mod pair_bias;
+pub use pair_bias::softplus_gain;
 pub mod poincare;
 pub mod pointwise;
 pub mod projective;

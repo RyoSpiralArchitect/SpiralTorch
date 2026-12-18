@@ -18,6 +18,7 @@ impl QueryGeometryRouter {
         // Four scalars, optional signed source, optional energy gate flag,
         // parameters and [H,2] last probabilities. Preserve legacy budgets.
         4 + usize::from(self.score_basis() != QueryScoreBasis::Metric)
+            + usize::from(self.self_bias() != 0.)
             + usize::from(self.uses_innovation_energy())
             + self.parameters().len()
             + 2 * self.model.config.heads

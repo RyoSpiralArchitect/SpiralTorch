@@ -6,7 +6,8 @@ use thiserror::Error;
 mod exact;
 mod querywise;
 pub use querywise::{
-    QuerywiseMixtureForward, QuerywiseMixtureSpec, QuerywiseMixtureVjp, QuerywiseProjectionVjp,
+    KeyMargin, QuerywiseMixtureForward, QuerywiseMixtureSpec, QuerywiseMixtureVjp,
+    QuerywiseProjectionVjp, QuerywiseSelection,
 };
 
 pub const MAX_COMPONENTS: usize = 8;

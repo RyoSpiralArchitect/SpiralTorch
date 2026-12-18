@@ -12,15 +12,25 @@ use st_kernel_contracts::sgd::SgdStep;
 mod adamw;
 pub use adamw::QueryGeometryAdamW;
 mod batching;
+pub(super) mod blend;
+pub use blend::{
+    BlendMode as QueryBlendMode, QueryBindingCalibration, QueryBindingReadout,
+    QueryBindingTransport, QueryCueLagSupport, QueryCueResponse, QueryCueStatus, QueryCueSupport,
+    QueryFieldRule, QueryFrameAlignment, QueryGeometryBlend, QueryGeometryBlendLoss,
+    QueryGeometryCalibration, QueryGeometryStability, QueryRecordAlias, QueryRecordBoundary,
+    QuerySourceRule, QueryValueAlignment,
+};
 mod centered;
 mod checkpoint;
 mod encoded;
+mod gain;
 mod joint;
 mod merge;
 mod metric;
+mod paired;
 mod pivot;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QueryGeometryConfig {
     pub layer: usize,
     pub curvature: f32,
@@ -95,12 +105,15 @@ pub struct QueryGeometryRouter {
     parameters: Arc<Vec<f32>>,
     features: Features,
     source: Source,
+    self_bias: f32,
 }
 
 #[derive(Debug)]
 pub struct QueryGeometryRead {
     pub logits: Tensor,
-    /// [B,H,T,2], including all positions even on last-only reads.
+    /// Binding-attention reads return [B,T] position probabilities. For
+    /// decoder routes this is [B,H,T,K] even on last-only reads: two
+    /// channels per gate, or three experts per blend.
     pub weights: Vec<f32>,
 }
 
@@ -110,6 +123,8 @@ pub struct QueryGeometryLoss {
     pub target_tokens: usize,
     // Preserve precision across merges and detect edits to the public views.
     reduction: (f64, usize),
+    gain: gain::ScalarGradient,
+    self_bias: gain::ScalarGradient,
     qkv: Option<Vec<f64>>,
     gradients: Vec<f32>,
     centers: Vec<f32>,
@@ -120,6 +135,7 @@ pub struct QueryGeometryLoss {
     router: QueryGeometryRouter,
 }
 
+#[derive(Debug)]
 struct GatePullback {
     gradients: Vec<f32>,
     gradient_sums: Vec<f64>,
@@ -263,6 +279,7 @@ impl NativeCausalLm {
             parameters: Arc::new(parameters),
             features,
             source: Source::Metric,
+            self_bias: 0.,
         })
     }
 }
@@ -391,7 +408,7 @@ impl QueryGeometryRouter {
     }
 
     /// Mean shifted CE, with optional unshifted labels (-100 ignores a target).
-    /// Only shared gate parameters receive gradients. No optimizer state changes.
+    /// Gate, shared score gain and self bias receive gradients. No optimizer state changes.
     pub fn loss_gradients(
         &self,
         ids: &[usize],
@@ -416,6 +433,15 @@ impl QueryGeometryRouter {
         let prepared = self
             .model
             .prepare_objective(ids, windows, labels, Default::default())?;
+        self.backward(prepared, joint, 0.)
+    }
+
+    fn backward(
+        &self,
+        prepared: PreparedCausalWindow,
+        joint: bool,
+        pair_mix: f64,
+    ) -> CausalLmResult<QueryGeometryLoss> {
         let shape = prepared.shape;
         let mut pass = QueryPass::new(self, shape, None, true)?;
         pass.retain_sources = joint;
@@ -430,11 +456,24 @@ impl QueryGeometryRouter {
         let route = self.model.router(self.config.layer, pass.tape()?)?;
         let (precise_centers, variances) = pass.moments(prepared.selected_rows.as_deref())?;
         let mut weight = None;
-        let target = joint.then_some(JointQkv {
-            pass: &pass,
-            weight: &mut weight,
+        let mut controls = [0.; 2];
+        let target = Some(if joint {
+            QueryTarget::Joint {
+                pass: &pass,
+                weight: &mut weight,
+                controls: &mut controls,
+            }
+        } else {
+            QueryTarget::Gate(&mut controls)
         });
-        let result = route.finish_routed_loss(prepared, saved, hidden, target)?;
+        let result = if pair_mix == 0. {
+            route.finish_routed_loss(prepared, saved, hidden, target)?
+        } else {
+            let primal = self.model.routed_primal(&prepared, saved, hidden)?;
+            route.finish_primal_with(&prepared, primal, target, |logits| {
+                paired::loss_seed(logits, &prepared.labels, pair_mix)
+            })?
+        };
         let qkv = if joint {
             let w = self.model.config.width;
             let derivative = weight.ok_or("missing routed QKV derivative")?;
@@ -455,6 +494,8 @@ impl QueryGeometryRouter {
             loss: result.loss,
             target_tokens: result.target_tokens,
             reduction: (f64::from(result.loss), result.target_tokens),
+            gain: gain::ScalarGradient::from_scale(self.config.raw_gain, controls[0])?,
+            self_bias: gain::ScalarGradient::new(controls[1])?,
             qkv,
             gradients,
             centers: precise_centers.iter().map(|&m| m as f32).collect(),
@@ -482,9 +523,13 @@ impl QueryHistory {
     }
 }
 
-pub(super) struct JointQkv<'a> {
-    pub(super) pass: &'a QueryPass,
-    pub(super) weight: &'a mut Option<Tensor>,
+pub(super) enum QueryTarget<'a> {
+    Gate(&'a mut [f64; 2]),
+    Joint {
+        pass: &'a QueryPass,
+        weight: &'a mut Option<Tensor>,
+        controls: &'a mut [f64; 2],
+    },
 }
 
 enum EncodedScores {
@@ -596,7 +641,11 @@ impl QueryPass {
                 visit_innovation(row, mean, start + i == 0, cfg.decay, |j, u, delta| {
                     if source_width != 0 {
                         match self.gate.source {
-                            Source::Metric | Source::SignedTangent | Source::SignedPoincare => {
+                            Source::Metric
+                            | Source::SignedTangent
+                            | Source::SignedPoincare
+                            | Source::OddPoincare
+                            | Source::OddPoincarePast => {
                                 sources.push((radius * f64::from(u)) as f32)
                             }
                             Source::SignedCosine => sources.push(row[j]),
@@ -640,7 +689,7 @@ impl QueryPass {
                 self.gate
                     .source
                     .scores([b * h, s, d], q, cfg, &sources, &mut pairs)?;
-                ProjectedRouter::new(self.spec, &pairs, logits, None)?
+                ProjectedRouter::with_self_bias(self.spec, &pairs, &logits, self.gate.self_bias)?
             }
         });
         if self.retain_sources {

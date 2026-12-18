@@ -21,6 +21,8 @@ struct Header {
     basis: String,
     // Avoid decimal conversion of configuration floats across targets.
     controls: [u32; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    self_bias: Option<u32>,
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {
@@ -41,6 +43,15 @@ impl QueryGeometryRouter {
 
     pub(super) fn checkpoint_bytes(&self) -> CausalLmResult<Vec<u8>> {
         let weights = self.qkv_weights()?;
+        let mut bytes = self.policy_bytes()?;
+        bytes.reserve_exact(4 * weights.len());
+        for &v in weights {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn policy_bytes(&self) -> CausalLmResult<Vec<u8>> {
         let m = &self.model;
         let c = self.config;
         let header = serde_json::to_vec(&Header {
@@ -55,15 +66,15 @@ impl QueryGeometryRouter {
             energy: self.uses_innovation_energy(),
             basis: self.score_basis().key(),
             controls: [c.curvature, c.radius, c.raw_gain, c.decay].map(f32::to_bits),
+            self_bias: (self.self_bias != 0.).then(|| self.self_bias.to_bits()),
         })?;
         if header.len() > MAX_HEADER {
             return Err("query geometry checkpoint header exceeds limit".into());
         }
-        let mut bytes =
-            Vec::with_capacity(4 + header.len() + 4 * (self.parameters.len() + weights.len()));
+        let mut bytes = Vec::with_capacity(4 + header.len() + 4 * self.parameters.len());
         bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&header);
-        for &v in self.parameters.iter().chain(weights) {
+        for &v in self.parameters.iter() {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         Ok(bytes)
@@ -91,6 +102,14 @@ impl NativeCausalLm {
     pub(super) fn decode_query_geometry(
         &self,
         bytes: &[u8],
+    ) -> CausalLmResult<QueryGeometryRouter> {
+        self.decode_query_policy(bytes, true)
+    }
+
+    pub(super) fn decode_query_policy(
+        &self,
+        bytes: &[u8],
+        packed_qkv: bool,
     ) -> CausalLmResult<QueryGeometryRouter> {
         if !(4..=QueryGeometryRouter::MAX_CHECKPOINT_BYTES).contains(&bytes.len()) {
             return Err("invalid embedded query geometry size".into());
@@ -127,7 +146,11 @@ impl NativeCausalLm {
         };
         let basis: Source = h.basis.parse()?;
         let params = self.gate_count(cfg, features)?;
-        let weights = NativeCausalLmQkvAdamW::size(self, cfg.layer)?;
+        let weights = if packed_qkv {
+            NativeCausalLmQkvAdamW::size(self, cfg.layer)?
+        } else {
+            0
+        };
         let data = &bytes[4 + n..];
         if data.len() != 4 * (params + weights) {
             return Err("wrong query geometry checkpoint payload length".into());
@@ -147,11 +170,20 @@ impl NativeCausalLm {
         let mut router = self
             .gate(cfg, decode(params)?, features)?
             .with_score_basis(basis)?;
-        NativeCausalLmQkvAdamW::install_projection(
-            Arc::make_mut(&mut router.model),
-            cfg.layer,
-            decode(weights)?,
-        )?;
+        if let Some(bits) = h.self_bias {
+            let bias = f32::from_bits(bits);
+            if bias == 0. {
+                return Err("zero query self bias must be omitted".into());
+            }
+            router = router.with_self_bias(f64::from(bias))?;
+        }
+        if packed_qkv {
+            NativeCausalLmQkvAdamW::install_projection(
+                Arc::make_mut(&mut router.model),
+                cfg.layer,
+                decode(weights)?,
+            )?;
+        }
         Ok(router)
     }
 }

@@ -8,8 +8,10 @@ use crate::query_mixture::{
 };
 use st_kernel_contracts::poincare::metric_pair_rows;
 
+mod blend;
 mod encoded;
 mod query;
+pub use blend::QueryGeometryBlendContext;
 pub use query::QueryGeometryContext;
 
 impl NativeCausalLmContext {
@@ -49,9 +51,13 @@ pub struct CausalLmRouterSuffix<'a> {
 }
 
 fn last_weights(mix: &QuerywiseMixtureForward) -> Vec<f32> {
-    let [_, heads, queries, _, k] = mix.spec().shape();
+    last_weights_from(mix.spec(), mix.weights())
+}
+
+fn last_weights_from(spec: QuerywiseMixtureSpec, weights: &[f32]) -> Vec<f32> {
+    let [_, heads, queries, _, k] = spec.shape();
     let mut last = Vec::with_capacity(heads * k);
-    for head in mix.weights().chunks_exact(queries * k) {
+    for head in weights.chunks_exact(queries * k) {
         last.extend_from_slice(&head[head.len() - k..]);
     }
     last

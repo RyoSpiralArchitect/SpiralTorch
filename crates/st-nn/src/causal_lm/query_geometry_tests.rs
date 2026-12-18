@@ -4,6 +4,8 @@ use crate::geometry_artifact::AttentionValueRoute;
 
 #[path = "query_geometry/batch_tests.rs"]
 mod batches;
+#[path = "query_geometry/blend_tests.rs"]
+mod blend;
 #[path = "query_geometry/joint_tests.rs"]
 mod joint;
 
@@ -13,6 +15,8 @@ mod centered;
 mod energy;
 #[path = "query_geometry/metric_tests.rs"]
 mod metric;
+#[path = "query_geometry/paired_tests.rs"]
+mod paired;
 #[path = "query_geometry/pivot_tests.rs"]
 mod pivot;
 

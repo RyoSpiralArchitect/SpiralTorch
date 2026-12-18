@@ -220,7 +220,7 @@ fn validate_inputs(
     Ok(())
 }
 
-fn score(
+pub(crate) fn score(
     spec: AttentionSpec,
     query: &[f32],
     key: &[f32],

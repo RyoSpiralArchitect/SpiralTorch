@@ -10,7 +10,10 @@ use st_kernel_contracts::attention::attention_key_lag_reference;
 mod chunked;
 mod router;
 pub use chunked::{CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan};
-pub use router::{CausalLmRouterSuffix, NativeCausalLmRouterContext, QueryGeometryContext};
+pub use router::{
+    CausalLmRouterSuffix, NativeCausalLmRouterContext, QueryGeometryBlendContext,
+    QueryGeometryContext,
+};
 mod keyed_readout;
 pub use keyed_readout::{
     admit_paired_role_bank, prepare_paired_bound_role_origin,
@@ -46,7 +49,7 @@ enum LastBlockWork<'a> {
     },
     Query {
         layer: usize,
-        pass: &'a mut query_geometry::QueryPass,
+        pass: &'a mut dyn decoder::QueryRoute,
     },
     LastQuery,
     KvOnly,
@@ -58,7 +61,7 @@ impl LastBlockWork<'_> {
             Self::Routed { layer, scores } if index == *layer => {
                 decoder::PairBias::Fixed(Some(scores))
             }
-            Self::Query { layer, pass } if index == *layer => decoder::PairBias::Query(pass),
+            Self::Query { layer, pass } if index == *layer => decoder::PairBias::Query(*pass),
             _ => decoder::PairBias::Fixed(None),
         }
     }
@@ -734,14 +737,21 @@ impl NativeCausalLmContext {
             let spec = model.attention_suffix_spec(index, queries, steps)?;
             #[cfg(all(test, not(target_arch = "wasm32")))]
             decoder::work_counts::cached_attention(queries);
+            let lag = model.key_lag_at(index);
             let attended = attention_key_lag_reference(
                 spec,
                 &query,
                 &key,
                 &value,
                 None,
-                work.bias(index).scores(&query)?,
-                model.key_lag_at(index),
+                work.bias(index).scores(decoder::QueryInput {
+                    query: &query,
+                    key: &key,
+                    value: &value,
+                    spec,
+                    lag,
+                })?,
+                lag,
             )?;
             let attention_input = model.merge_heads([attended.as_slice()], shape)?;
             let attention = model.project_attention_output(index, &attention_input)?;

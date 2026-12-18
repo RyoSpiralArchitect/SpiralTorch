@@ -202,19 +202,19 @@ impl CausalLmRouter<'_> {
         prepared: PreparedCausalWindow,
         checkpoints: Vec<Tensor>,
         hidden: Tensor,
-        joint: Option<query_geometry::JointQkv<'_>>,
+        query: Option<query_geometry::QueryTarget<'_>>,
     ) -> CausalLmResult<CausalLmRouterLoss> {
         let primal = self.model.routed_primal(&prepared, checkpoints, hidden)?;
-        self.finish_primal(&prepared, primal, joint)
+        self.finish_primal(&prepared, primal, query)
     }
 
     pub(super) fn finish_primal(
         &self,
         prepared: &PreparedCausalWindow,
         primal: learning::TrainingPrimal,
-        joint: Option<query_geometry::JointQkv<'_>>,
+        query: Option<query_geometry::QueryTarget<'_>>,
     ) -> CausalLmResult<CausalLmRouterLoss> {
-        self.finish_primal_with(prepared, primal, joint, |logits| {
+        self.finish_primal_with(prepared, primal, query, |logits| {
             learning::ordinary_loss_seed(
                 logits,
                 &prepared.labels,
@@ -229,7 +229,7 @@ impl CausalLmRouter<'_> {
         &self,
         prepared: &PreparedCausalWindow,
         primal: learning::TrainingPrimal,
-        joint: Option<query_geometry::JointQkv<'_>>,
+        query: Option<query_geometry::QueryTarget<'_>>,
         objective: impl FnOnce(&Tensor) -> CausalLmResult<(f32, Tensor)>,
     ) -> CausalLmResult<CausalLmRouterLoss> {
         let m = self.model;
@@ -259,7 +259,7 @@ impl CausalLmRouter<'_> {
             prepared.selected_rows.as_deref(),
             d_normalized,
             self.layer,
-            learning::DecoderTarget::Router(self.router, &mut gradients, joint),
+            learning::DecoderTarget::Router(self.router, &mut gradients, query),
             None,
         )?;
         Ok(CausalLmRouterLoss {

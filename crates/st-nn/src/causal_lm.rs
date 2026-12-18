@@ -33,7 +33,10 @@ mod lm_router;
 mod metric_encoder;
 mod query_geometry;
 mod query_score_basis;
-pub use context::{CausalLmRouterSuffix, NativeCausalLmRouterContext, QueryGeometryContext};
+pub use context::{
+    CausalLmRouterSuffix, NativeCausalLmRouterContext, QueryGeometryBlendContext,
+    QueryGeometryContext,
+};
 pub use lm_router::{CausalLmRouter, CausalLmRouterLoss};
 pub use metric_encoder::{
     MetricEncoder, MetricEncoderConfig, MetricEncoderContext, MetricEncoderLoss, MetricProduct,
@@ -44,8 +47,12 @@ pub use metric_encoder::{
     RankedChartUpdate, RecallSource,
 };
 pub use query_geometry::{
-    QueryGeometryAdamW, QueryGeometryConfig, QueryGeometryLoss, QueryGeometryRead,
-    QueryGeometryRouter,
+    QueryBindingCalibration, QueryBindingReadout, QueryBindingTransport, QueryBlendMode,
+    QueryCueLagSupport, QueryCueResponse, QueryCueStatus, QueryCueSupport, QueryFieldRule,
+    QueryFrameAlignment, QueryGeometryAdamW, QueryGeometryBlend, QueryGeometryBlendLoss,
+    QueryGeometryCalibration, QueryGeometryConfig, QueryGeometryLoss, QueryGeometryRead,
+    QueryGeometryRouter, QueryGeometryStability, QueryRecordAlias, QueryRecordBoundary,
+    QuerySourceRule, QueryValueAlignment,
 };
 pub use query_score_basis::QueryScoreBasis;
 mod embedding;

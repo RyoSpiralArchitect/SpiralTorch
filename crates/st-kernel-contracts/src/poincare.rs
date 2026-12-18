@@ -9,6 +9,7 @@ use thiserror::Error;
 mod encoder;
 pub use encoder::{BallEncoderSpec, BallEncoderVjp};
 mod metric_pair;
+mod odd;
 pub use metric_pair::{metric_pair_vjp, poincare_vjp, MetricPairVjp};
 
 #[derive(Debug, Error, PartialEq)]
@@ -129,6 +130,11 @@ fn margin_with_scratch(row: &[f32], curvature_magnitude: f64, partials: &mut Vec
 // Also return v and the radial derivative factor used by the full pullback.
 fn pair_terms(square: f64, c: f64, a: f64, d: f64) -> (f64, f64, f64) {
     let v = c * square / (a * d);
+    let (angle, kernel) = radial_terms(v);
+    (4. * angle * angle / c, v, kernel)
+}
+
+fn radial_terms(v: f64) -> (f64, f64) {
     let root = v.sqrt();
     let angle = root.asinh();
     let kernel = if v == 0. {
@@ -136,7 +142,7 @@ fn pair_terms(square: f64, c: f64, a: f64, d: f64) -> (f64, f64, f64) {
     } else {
         angle / (root * (1. + v).sqrt())
     };
-    (4. * angle * angle / c, v, kernel)
+    (angle, kernel)
 }
 
 /// Ungained squared ball distance, before attention's f32 cast.
@@ -187,13 +193,19 @@ pub fn metric_pair_rows(
     )
 }
 
-/// The legacy pair mixes two attractive scores. Signed pairs mix a single
-/// attractive score with its negative; the gate can reverse the ordering.
+/// The legacy pair mixes two attractive scores. Other pairs mix one
+/// score with its negative; the gate can reverse the ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetricChannels {
     Attractive,
     SignedPoincare,
     SignedTangent,
+    /// Half the squared distance to the antipode minus half the ordinary
+    /// squared distance. Unlike the other channels, self scores can be nonzero.
+    OddPoincare,
+    /// Same contrast as OddPoincare for earlier positions. Both channels
+    /// are zero on the diagonal; self attention remains eligible.
+    OddPoincarePast,
 }
 
 /// As in [`metric_pair_rows`], with explicit channels. The same open-ball
@@ -261,6 +273,8 @@ fn write_metric_rows(
             .ok_or(PoincareError::Overflow)
     };
     let stride = if channels.is_some() { 2 } else { 1 };
+    let past_only = channels == Some(MetricChannels::OddPoincarePast);
+    let odd = past_only || channels == Some(MetricChannels::OddPoincare);
     if coordinates.len() != count(&[batch, steps, dim])?
         || output.len() != count(&[batch, heads, queries, steps, stride])?
     {
@@ -271,6 +285,7 @@ fn write_metric_rows(
     }
     let c = -f64::from(curvature);
     let gains: Vec<_> = raw_gain.iter().map(|&r| gain(r).0).collect();
+    let mut dot = crate::compensated::Sum::default();
     let mut margins = Vec::with_capacity(steps);
     let mut scratch = Vec::new();
     for (b, points) in coordinates.chunks_exact(steps * dim).enumerate() {
@@ -285,19 +300,27 @@ fn write_metric_rows(
         for local in 0..queries {
             let q = steps - queries + local;
             let query = &points[q * dim..(q + 1) * dim];
-            for (k, key) in points.chunks_exact(dim).take(q + 1).enumerate() {
-                let square: f64 = query
-                    .iter()
-                    .zip(key)
-                    .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
-                    .sum();
-                let first = match channels {
-                    Some(MetricChannels::SignedTangent) => 4. * square,
-                    _ => pair_terms(square, c, margins[q], margins[k]).0,
+            // Use the absolute query position even on a cached suffix.
+            let end = q + usize::from(!past_only);
+            for (k, key) in points.chunks_exact(dim).take(end).enumerate() {
+                let (first, square) = if odd {
+                    let pair = odd::Pair::new(query, key, c, margins[q], margins[k], &mut dot);
+                    (pair.score(), 0.)
+                } else {
+                    let square = query
+                        .iter()
+                        .zip(key)
+                        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+                        .sum();
+                    let cost = match channels {
+                        Some(MetricChannels::SignedTangent) => 4. * square,
+                        _ => pair_terms(square, c, margins[q], margins[k]).0,
+                    };
+                    (-cost, square)
                 };
                 for (h, &g) in gains.iter().enumerate() {
                     let i = ((b * heads + h) * queries + local) * steps + k;
-                    let score = narrow(-g * first)?;
+                    let score = narrow(g * first)?;
                     output[stride * i] = score;
                     if let Some(pair) = channels {
                         output[stride * i + 1] = match pair {
@@ -309,7 +332,7 @@ fn write_metric_rows(
             }
             for h in 0..heads {
                 let start = ((b * heads + h) * queries + local) * steps;
-                output[stride * (start + q + 1)..stride * (start + steps)].fill(0.);
+                output[stride * (start + end)..stride * (start + steps)].fill(0.);
             }
         }
     }
@@ -474,6 +497,7 @@ pub fn metric_channel_vjp(
     let gain = gain(raw_gain).0;
     let mut out = vec![0.; coordinates.len()];
     let mut endpoints = vec![crate::compensated::Sum::default(); steps * d];
+    let mut dot = crate::compensated::Sum::default();
     let mut margins = Vec::with_capacity(steps);
     let mut scratch = Vec::new();
     for (group, points) in coordinates.chunks_exact(steps * d).enumerate() {
@@ -487,7 +511,8 @@ pub fn metric_channel_vjp(
         }
         for q in 0..steps {
             let qi = (group * steps + q) * d;
-            for k in 0..q {
+            // Only the inclusive odd score has a nonconstant diagonal.
+            for k in 0..q + usize::from(channels == MetricChannels::OddPoincare) {
                 let ki = (group * steps + k) * d;
                 let i = ((group * steps + q) * steps + k) * 2;
                 let (s, t) = (seed[i], seed[i + 1]);
@@ -495,6 +520,21 @@ pub fn metric_channel_vjp(
                     MetricChannels::Attractive => (s, t),
                     MetricChannels::SignedPoincare => (s - t, 0.),
                     MetricChannels::SignedTangent => (0., s - t),
+                    MetricChannels::OddPoincare | MetricChannels::OddPoincarePast => {
+                        if s != t {
+                            let x = &coordinates[qi..qi + d];
+                            let y = &coordinates[ki..ki + d];
+                            let pair = odd::Pair::new(x, y, c, margins[q], margins[k], &mut dot);
+                            let [xx, yy, xy] = pair.partials();
+                            let weight = gain * (s - t);
+                            for j in 0..d {
+                                let (u, v) = (f64::from(x[j]), f64::from(y[j]));
+                                endpoints[q * d + j].add(weight * (xx * u + xy * v));
+                                endpoints[k * d + j].add(weight * (yy * v + xy * u));
+                            }
+                        }
+                        continue;
+                    }
                 };
                 if geo == 0. && tangent == 0. {
                     continue;

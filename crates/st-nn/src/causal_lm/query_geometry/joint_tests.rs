@@ -4,15 +4,20 @@ use super::*;
 #[path = "adamw_tests.rs"]
 mod optimizer;
 
+#[path = "self_bias_tests.rs"]
+mod self_channel;
+
 const WINDOWS: [usize; 10] = [2, 4, 1, 8, 6, 1, 5, 2, 3, 7];
 const LABELS: [i64; 10] = [-100, -100, -100, -100, 6, -100, 5, -100, 3, 7];
-const BASES: [QueryScoreBasis; 6] = [
+const BASES: [QueryScoreBasis; 8] = [
     QueryScoreBasis::Metric,
     QueryScoreBasis::SignedCosine,
     QueryScoreBasis::SignedPoincare,
     QueryScoreBasis::SignedTangent,
     QueryScoreBasis::Axis(1),
     QueryScoreBasis::Energy,
+    QueryScoreBasis::OddPoincare,
+    QueryScoreBasis::OddPoincarePast,
 ];
 
 fn objective(gate: &QueryGeometryRouter) -> f64 {
@@ -61,6 +66,20 @@ fn joint_vjp_matches_every_output_major_weight_and_preserves_gate_loss() {
                 assert_eq!(joint.target_tokens, 4);
                 assert_eq!(joint.loss, old.loss);
                 assert_eq!(joint.gradients(), old.gradients());
+                assert_eq!(joint.raw_gain_gradient(), old.raw_gain_gradient());
+                let at = |delta| {
+                    objective(
+                        &gate
+                            .with_raw_gain(f64::from(cfg(layer).raw_gain) + delta)
+                            .unwrap(),
+                    )
+                };
+                let numeric = (at(0.01) - at(-0.01)) / 0.02;
+                let analytic = joint.raw_gain_gradient();
+                assert!(
+                    (numeric - analytic).abs() < 1e-5 + 0.003 * numeric.abs(),
+                    "{basis:?} energy={energy} gain {analytic} vs {numeric}"
+                );
                 assert!((objective(&gate) - f64::from(joint.loss)).abs() < 5e-7);
                 let weights = gate.qkv_weights().unwrap();
                 let g = joint.qkv_gradients().unwrap();

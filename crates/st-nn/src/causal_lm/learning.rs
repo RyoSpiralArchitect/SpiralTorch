@@ -161,7 +161,7 @@ pub(super) enum DecoderTarget<'a> {
     Router(
         &'a ProjectedRouter,
         &'a mut Option<RouterGradients>,
-        Option<query_geometry::JointQkv<'a>>,
+        Option<query_geometry::QueryTarget<'a>>,
     ),
 }
 
@@ -209,6 +209,19 @@ fn geometry_pullback(
 }
 
 impl NativeCausalLm {
+    /// Adjoint of the attention displacement, including active or frozen LoRA.
+    pub(super) fn attention_output_pullback(
+        &self,
+        index: usize,
+        upstream: &Tensor,
+    ) -> CausalLmResult<Tensor> {
+        let base = self.blocks[index].output.backward_input(upstream)?;
+        match self.output_lora_at(index) {
+            Some(adapter) => adapter.add_input_vjp(upstream, base),
+            None => Ok(base),
+        }
+    }
+
     pub(super) fn vocabulary_head_pullback(&self, seed: &Tensor) -> CausalLmResult<Tensor> {
         self.vocabulary_head_pullback_as(seed, self.readout_accumulator.backward_precision())
     }
@@ -779,7 +792,8 @@ impl NativeCausalLm {
         let reach_values = index > first_layer
             || matches!(
                 target,
-                DecoderTarget::QkvWeight(_) | DecoderTarget::Router(_, _, Some(_))
+                DecoderTarget::QkvWeight(_)
+                    | DecoderTarget::Router(_, _, Some(query_geometry::QueryTarget::Joint { .. }))
             )
             || matches!(target,DecoderTarget::Projection(p) if p.site()!=CausalLmProjectionSite::Output);
         // The attention-valued side read depends on the score router. A
@@ -847,10 +861,7 @@ impl NativeCausalLm {
                 return Ok(None);
             }
         }
-        let mut d_merge = block.output.backward_input(&attention)?;
-        if let Some(adapter) = self.output_lora_at(index) {
-            d_merge = adapter.add_input_vjp(&attention, d_merge)?;
-        }
+        let mut d_merge = self.attention_output_pullback(index, &attention)?;
         if let Some((crate::geometry_artifact::AttentionValueRoute::Attention, extra)) = &value_side
         {
             d_merge = d_merge.add_with_backend(extra, TensorUtilBackend::Cpu)?;
@@ -860,19 +871,33 @@ impl NativeCausalLm {
         let lag = self.key_lag_at(index);
         let [query, key, value] = &cache.qkv;
         let mut d_qkv = match target {
-            DecoderTarget::Router(router, result, joint) if index == first_layer => {
+            DecoderTarget::Router(router, result, path) if index == first_layer => {
+                use query_geometry::QueryTarget;
                 let mix = router.mixture();
-                let Some(joint) = joint else {
-                    let local = mix.backward_attention(spec, query, key, value, &d_heads, lag)?;
-                    **result = Some(router.gradients(local));
-                    return Ok(None);
+                let (pass, controls) = match path {
+                    None => {
+                        let local =
+                            mix.backward_attention(spec, query, key, value, &d_heads, lag)?;
+                        **result = Some(router.gradients(local));
+                        return Ok(None);
+                    }
+                    Some(QueryTarget::Gate(controls)) => {
+                        let (local, ds) = mix.backward_attention_and_controls(
+                            spec, query, key, value, &d_heads, lag,
+                        )?;
+                        **controls = ds;
+                        **result = Some(router.gradients(local));
+                        return Ok(None);
+                    }
+                    Some(QueryTarget::Joint { pass, controls, .. }) => (pass, controls),
                 };
-                let (local, mut direct, scores) =
-                    mix.backward_attention_with_scores(spec, query, key, value, &d_heads, lag)?;
+                let (local, mut direct, scores, ds) = mix
+                    .backward_attention_with_scores_and_controls(
+                        spec, query, key, value, &d_heads, lag,
+                    )?;
+                **controls = ds;
                 let gradient = router.gradients(local);
-                joint
-                    .pass
-                    .add_query_vjp(query, &gradient, scores, &mut direct.query)?;
+                pass.add_query_vjp(query, &gradient, scores, &mut direct.query)?;
                 **result = Some(gradient);
                 direct
             }
@@ -917,8 +942,11 @@ impl NativeCausalLm {
             shape,
         )?;
         if let DecoderTarget::QkvWeight(slot)
-        | DecoderTarget::Router(_, _, Some(query_geometry::JointQkv { weight: slot, .. })) =
-            target
+        | DecoderTarget::Router(
+            _,
+            _,
+            Some(query_geometry::QueryTarget::Joint { weight: slot, .. }),
+        ) = target
         {
             if index == first_layer {
                 let source = block.first_norm.forward(input, c.norm_epsilon)?;

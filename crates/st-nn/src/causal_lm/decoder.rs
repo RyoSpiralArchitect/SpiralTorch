@@ -4,16 +4,35 @@ use super::*;
 use crate::geometry_runtime::NativeGeometryBatch;
 use st_kernel_contracts::attention::{attention_key_lag_reference, AttentionMask, AttentionSpec};
 
+#[derive(Clone, Copy)]
+pub(super) struct QueryInput<'a> {
+    pub query: &'a [f32],
+    pub key: &'a [f32],
+    pub value: &'a [f32],
+    pub spec: AttentionSpec,
+    pub lag: usize,
+}
+
+pub(super) trait QueryRoute {
+    fn scores(&mut self, input: QueryInput<'_>) -> CausalLmResult<&[f32]>;
+}
+
+impl QueryRoute for query_geometry::QueryPass {
+    fn scores(&mut self, input: QueryInput<'_>) -> CausalLmResult<&[f32]> {
+        self.route(input.query)
+    }
+}
+
 pub(super) enum PairBias<'a> {
     Fixed(Option<&'a [f32]>),
-    Query(&'a mut query_geometry::QueryPass),
+    Query(&'a mut dyn QueryRoute),
 }
 
 impl<'a> PairBias<'a> {
-    pub(super) fn scores(self, query: &[f32]) -> CausalLmResult<Option<&'a [f32]>> {
+    pub(super) fn scores(self, input: QueryInput<'_>) -> CausalLmResult<Option<&'a [f32]>> {
         match self {
             Self::Fixed(scores) => Ok(scores),
-            Self::Query(pass) => pass.route(query).map(Some),
+            Self::Query(pass) => pass.scores(input).map(Some),
         }
     }
 }
@@ -389,14 +408,21 @@ impl NativeCausalLm {
         if inference {
             work_counts::cached_attention(shape[1]);
         }
+        let lag = self.key_lag_at(index);
         let attended = attention_key_lag_reference(
             spec,
             &qkv[0],
             &qkv[1],
             &qkv[2],
             None,
-            pair_bias.scores(&qkv[0])?,
-            self.key_lag_at(index),
+            pair_bias.scores(QueryInput {
+                query: &qkv[0],
+                key: &qkv[1],
+                value: &qkv[2],
+                spec,
+                lag,
+            })?,
+            lag,
         )?;
         let attention_input = self.merge_heads([attended.as_slice()], shape)?;
         let mut attention = self.project_attention_output(index, &attention_input)?;

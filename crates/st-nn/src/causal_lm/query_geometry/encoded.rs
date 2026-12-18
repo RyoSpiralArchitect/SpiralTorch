@@ -34,6 +34,7 @@ impl QueryGeometryRouter {
         // rows. The donor's score controls never enter either metric.
         Ok(Self {
             model: model.clone(),
+            self_bias: 0.,
             ..self.clone()
         })
     }
