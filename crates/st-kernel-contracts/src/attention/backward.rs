@@ -42,68 +42,78 @@ pub fn attention_key_lag_vjp_reference(
     lag: usize,
 ) -> Result<AttentionGradients, AttentionError> {
     let scores = ScorePullback::new(spec, query, key, value, z_bias, pair_bias, upstream, lag)?;
-    let mut dq = vec![0.0_f64; query.len()];
-    let mut dk = vec![0.0_f64; key.len()];
-    let mut dv = vec![0.0_f64; value.len()];
-    let mut dz = z_bias.map(|v| vec![0.0_f64; v.len()]);
+    // Each key/value can receive many query rows. Retain the low part
+    // of their sum without allocating an expansion per output element.
+    #[derive(Clone, Copy, Default)]
+    struct Acc(f64, f64);
+    impl Acc {
+        fn add(&mut self, term: f64) {
+            let sum = self.0 + term;
+            self.1 += if self.0.abs() >= term.abs() {
+                (self.0 - sum) + term
+            } else {
+                (term - sum) + self.0
+            };
+            self.0 = sum;
+        }
+    }
+    let mut dq = vec![0.0_f32; query.len()];
+    let mut dk = vec![Acc::default(); key.len()];
+    let mut dv = vec![Acc::default(); value.len()];
+    let mut dz = z_bias.map(|v| vec![Acc::default(); v.len()]);
     let mut dpair = pair_bias.map(|v| vec![0.0_f32; v.len()]);
     let d = spec.head_dim();
     let mut row_query = Vec::<Sum>::new();
     let mut repeated_key = Sum::default();
-    scores.visit::<false>(|s| {
+    scores.visit::<true>(|s| {
         let ds = s.derivative();
         let source = s.key_row - s.slot.min(lag);
         let scale = f64::from(spec.scale());
-        if s.expanded {
-            // Every slot contributes to one query. Dividing each contribution
-            // separately can leave a large false dQ when identical keys cancel.
-            if row_query.is_empty() {
-                row_query.resize_with(d, Sum::default);
-            }
-            for (i, acc) in row_query.iter_mut().enumerate() {
-                acc.add_scaled(s.numerator, f64::from(key[source * d + i]));
-                if s.last_visible {
-                    dq[s.row * d + i] = scale * acc.total() / s.denominator;
-                    acc.clear();
-                }
-            }
-            // With lag, slots 0..=lag all contribute to key zero.
-            let dk_score = if lag != 0 && s.slot <= lag {
-                repeated_key.add_scaled(s.numerator, 1.);
-                if s.slot == lag || s.last_visible {
-                    let reduced = repeated_key.total() / s.denominator;
-                    repeated_key.clear();
-                    reduced
-                } else {
-                    0.
-                }
-            } else {
-                ds
-            };
-            for i in 0..d {
-                dk[source * d + i] += scale * dk_score * f64::from(query[s.row * d + i]);
-                dv[s.key_row * d + i] += s.probability * f64::from(upstream[s.row * d + i]);
-            }
-        } else {
-            for i in 0..d {
-                dq[s.row * d + i] += scale * ds * f64::from(key[source * d + i]);
-                dk[source * d + i] += scale * ds * f64::from(query[s.row * d + i]);
-                dv[s.key_row * d + i] += s.probability * f64::from(upstream[s.row * d + i]);
+        // Every slot contributes to one query. Dividing each contribution
+        // separately can leave a large false dQ when identical keys cancel.
+        if row_query.is_empty() {
+            row_query.resize_with(d, Sum::default);
+        }
+        for (i, acc) in row_query.iter_mut().enumerate() {
+            acc.add_scaled(s.numerator, f64::from(key[source * d + i]));
+            if s.last_visible {
+                dq[s.row * d + i] = finite((scale * acc.total() / s.denominator) as f32)?;
+                acc.clear();
             }
         }
+        // With lag, slots 0..=lag all contribute to key zero.
+        let dk_score = if lag != 0 && s.slot <= lag {
+            repeated_key.add_scaled(s.numerator, 1.);
+            if s.slot == lag || s.last_visible {
+                let reduced = repeated_key.total() / s.denominator;
+                repeated_key.clear();
+                reduced
+            } else {
+                0.
+            }
+        } else {
+            ds
+        };
+        for i in 0..d {
+            dk[source * d + i].add(scale * dk_score * f64::from(query[s.row * d + i]));
+            dv[s.key_row * d + i].add(s.probability * f64::from(upstream[s.row * d + i]));
+        }
         if let Some(values) = &mut dz {
-            values[s.key_row] += ds;
+            values[s.key_row].add(ds);
         }
         if let Some(values) = &mut dpair {
             values[s.row * spec.keys() + s.slot] = finite(ds as f32)?;
         }
         Ok(())
     })?;
-    fn narrow(values: Vec<f64>) -> Result<Vec<f32>, AttentionError> {
-        values.into_iter().map(|v| finite(v as f32)).collect()
+    fn narrow(values: Vec<Acc>) -> Result<Vec<f32>, AttentionError> {
+        values
+            .into_iter()
+            .map(|v| finite((v.0 + v.1) as f32))
+            .collect()
     }
     Ok(AttentionGradients {
-        query: narrow(dq)?,
+        query: dq,
         key: narrow(dk)?,
         value: narrow(dv)?,
         z_bias: dz.map(narrow).transpose()?,
@@ -160,7 +170,6 @@ pub(crate) struct ScoreDerivative<'a> {
     pub last_visible: bool,
     key_row: usize,
     probability: f64,
-    expanded: bool,
     pub numerator: &'a Sum,
     pub denominator: f64,
 }
@@ -308,7 +317,6 @@ impl<'a> ScorePullback<'a> {
                                 last_visible: k + 1 == visible,
                                 key_row: slot_start + k,
                                 probability,
-                                expanded: false,
                                 numerator: &numerator,
                                 denominator: 1.,
                             })?;
@@ -343,7 +351,6 @@ impl<'a> ScorePullback<'a> {
                         last_visible: k + 1 == visible,
                         key_row: slot_start + k,
                         probability: e / total,
-                        expanded: true,
                         numerator: &numerator,
                         denominator,
                     })?;

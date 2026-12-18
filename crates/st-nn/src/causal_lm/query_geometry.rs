@@ -190,6 +190,8 @@ impl QueryGeometryRouter {
     pub fn loss_input_count(&self, windows: [usize; 2], has_labels: bool) -> CausalLmResult<usize> {
         let count = self.model.loss_objective_input_count(windows, has_labels)?;
         let shape = [windows[0], windows[1] - 1];
+        // The quadratic router tape has its own cap in spec(). The
+        // checkpoint budget covers replay states plus one innovation.
         self.spec(shape, shape[1])?;
         self.model.router_checkpoints(self.config.layer, shape, 1)?;
         Ok(count)

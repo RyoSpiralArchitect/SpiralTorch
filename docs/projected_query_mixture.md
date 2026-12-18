@@ -110,7 +110,9 @@ order. Keep the unmodified projection separate. A zero rate validates the
 gradient but preserves the saved table. A finite candidate is not a guarantee
 of a lower loss or of finite logits with a different projection.
 
-Adding the same bias to every visible key does not change the read. The
+In real arithmetic, adding the same bias to every visible key does not
+change the read. A large common shift can erase differences when the
+forward scores are rounded to f32; keep the bias scale moderate. The
 host attention pullback keeps the numerator of each score derivative as
 a compensated sum. For the router gradient, `backward_router` contracts
 these sums over visible keys before dividing by the common denominator.
@@ -345,7 +347,11 @@ features do not depend on this gate, so the gradient terminates at the
 selected layer. A proposed SGD step is not guaranteed to improve held-out loss.
 
 Training uses `[B,T+1]` windows; labels are unshifted and -100 only masks
-loss. Reads take `[B,T]`. Last-only limits logits to `[B,V]` but always
+loss. The model checkpoint limit counts hidden-state replay and innovation,
+not the separate router tape. Its two components, mixed scores and weights
+retain `3*B*H*T*T + 2*B*H*T` elements, with the largest component buffer
+independently limited to `2*B*H*T*T <= 1,048,576`.
+Reads take `[B,T]`. Last-only limits logits to `[B,V]` but always
 returns the full `[B,H,T,2]` mixture probabilities, not key weights.
 The single-sequence cache retains K/V and adapter history plus
 `(S+1)*H*D + H*(D+1) + 2*H + 4` f32 values (coordinates, means, parameters,

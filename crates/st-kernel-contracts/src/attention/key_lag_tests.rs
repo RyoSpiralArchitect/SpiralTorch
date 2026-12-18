@@ -93,6 +93,57 @@ fn lag_matches_materialized_keys_and_their_scatter_adjoint() {
 }
 
 #[test]
+fn common_key_components_cancel_independently_of_order() {
+    let spec = AttentionSpec::new(
+        &[1, 1, 1, 2],
+        &[1, 1, 3, 2],
+        &[1, 1, 3, 2],
+        1.,
+        AttentionMask::None,
+    )
+    .unwrap();
+    let m = 2f32.powi(100);
+    for (a, b) in [(0., 0.), (0., 1.), (1., 0.)] {
+        let g = attention_vjp_reference(
+            spec,
+            &[0.; 2],
+            &[m, 0., m, a, m, b],
+            &[1., 0., 0., 0., 0., 0.],
+            None,
+            None,
+            &[1., 0.],
+        )
+        .unwrap();
+        assert_eq!(g.query, [0., -(a + b) / 9.]);
+    }
+}
+
+#[test]
+fn value_pullback_preserves_small_terms_across_query_rows() {
+    let shape = [1, 1, 3, 1];
+    let spec = AttentionSpec::new(
+        &shape,
+        &shape,
+        &shape,
+        1.,
+        AttentionMask::Causal { query_offset: 0 },
+    )
+    .unwrap();
+    let m = 2f32.powi(60);
+    let g = attention_vjp_reference(
+        spec,
+        &[0.; 3],
+        &[0.; 3],
+        &[0.; 3],
+        None,
+        None,
+        &[m, 2., -3. * m],
+    )
+    .unwrap();
+    assert_eq!(g.value[0], 1.);
+}
+
+#[test]
 fn cancellation_across_slots_precedes_division_for_the_query_and_reused_key() {
     let spec = AttentionSpec::new(
         &[1, 1, 1, 1],

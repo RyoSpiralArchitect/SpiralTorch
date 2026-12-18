@@ -1,5 +1,5 @@
 //! Token transport only; model loading, execution, loss and geometry stay in Rust.
-use crate::channel_affine::{dimension, reject_bool};
+use crate::channel_affine::{dimension, reject_bool, sequence_len};
 use crate::geometry_artifact::PyGeometryAdapterArtifact;
 use crate::geometry_runtime::{adamw_step, PyNativeGeometryAdamW};
 use crate::nn::query_mixture::{PyGradients, PyMixture};
@@ -105,7 +105,7 @@ fn checkpoint_error(e: Box<dyn std::error::Error + Send + Sync>) -> PyErr {
 }
 
 fn shape(value: &Bound<'_, PyAny>) -> PyResult<[usize; 2]> {
-    if value.len()? != 2 {
+    if sequence_len(value)? != 2 {
         return Err(error("native causal LM shape must be [batch, sequence]"));
     }
     Ok([
@@ -115,7 +115,7 @@ fn shape(value: &Bound<'_, PyAny>) -> PyResult<[usize; 2]> {
 }
 
 fn tokens(value: &Bound<'_, PyAny>, count: usize) -> PyResult<Vec<usize>> {
-    if value.len()? != count {
+    if sequence_len(value)? != count {
         return Err(error("token ID count differs from shape"));
     }
     let mut result = Vec::new();
@@ -182,7 +182,7 @@ fn loss_objective(
 
 fn loss_labels(value: Option<&Bound<'_, PyAny>>, count: usize) -> PyResult<Option<Vec<i64>>> {
     let Some(value) = value else { return Ok(None) };
-    if value.len()? != count {
+    if sequence_len(value)? != count {
         return Err(error("label count differs from window shape"));
     }
     let mut result = Vec::new();

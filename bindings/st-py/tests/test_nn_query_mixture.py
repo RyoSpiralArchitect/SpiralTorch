@@ -53,6 +53,13 @@ class TestProjectedQueryMixture(unittest.TestCase):
         ids = windows[:4] + windows[5:9]
         gate = model.query_geometry(c["layer"], params, **controls)
         self.assertIsInstance(gate, st.nn.QueryGeometryRouter)
+        mapped = Counter(str(i) for i in range(len(windows)))
+        with self.assertRaises(TypeError):
+            gate.forward(ids, {0: 2, 1: 4})
+        with self.assertRaises(TypeError):
+            gate.loss_gradients(mapped, [2, 5], labels=labels)
+        with self.assertRaises(TypeError):
+            gate.loss_gradients(windows, [2, 5], labels=mapped)
         base = model.forward(ids, [2, 4]).values()
         logits, probs = gate.forward(ids, [2, 4], last_only=False)
         self.assertEqual((len(logits), len(probs)), (88, 48))
@@ -126,6 +133,11 @@ class TestProjectedQueryMixture(unittest.TestCase):
         factory = st.nn.ProjectedQueryMixture.from_metric_pair
         router = factory(*args)
         self.assertEqual(router.shape, [1, 3, 4, 4, 2])
+        mapped = Counter(str(i) for i in range(len(ids)))
+        with self.assertRaises(TypeError):
+            model.router_loss_gradients(layer, router, mapped, labels=labels)
+        with self.assertRaises(TypeError):
+            model.router_loss_gradients(layer, router, ids, labels=mapped)
         original = model.forward(context, [1, 4]).values()
         logits = model.router_logits(layer, router, context, last_only=False)
         self.assertEqual(len(logits), 44)
