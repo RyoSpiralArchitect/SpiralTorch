@@ -15,8 +15,8 @@ pub enum CosineError {
     NonFinite,
 }
 
-/// Fill [groups, queries, steps, 2] for the final queries of each group.
-/// Channels are [+g*cos, -g*cos], g=softplus(raw_gain). A zero vector is
+/// Fill `[groups, queries, steps, 2]` for the final queries of each group.
+/// Channels are `[+g*cos, -g*cos]`, g=softplus(raw_gain). A zero vector is
 /// neutral even against itself. Future slots are zero, not a causal mask.
 /// All inputs are validated before writing. Finite f32 squares, including
 /// those of subnormals, are representable in f64.

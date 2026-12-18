@@ -3,7 +3,7 @@
 use super::*;
 
 /// A proposal for just the probed factor. No gradients or decoder history
-/// are retained. The losses correspond to [-radius, 0, +radius].
+/// are retained. The losses correspond to `[-radius, 0, +radius]`.
 #[derive(Clone, Debug)]
 pub struct ProjectivePlaneProbe {
     pub encoder: MetricEncoder,

@@ -157,7 +157,7 @@ fn measure(
     ))
 }
 
-/// Causal scores for just the last `queries` rows, laid out [B,H,Q,T].
+/// Causal scores for just the last `queries` rows, laid out `[B,H,Q,T]`.
 /// Normalize all keys but do not allocate a training tape or visit prior
 /// query rows. Shares the close-pair treatment with the full pullback.
 pub fn fisher_rao_rows(

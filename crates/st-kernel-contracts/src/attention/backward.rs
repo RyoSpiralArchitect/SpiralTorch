@@ -270,8 +270,8 @@ impl<'a> ScorePullback<'a> {
         })
     }
 
-    /// With unnormalized masses e, Z=sum(e), and t[k]=seed dot V[k],
-    /// ds[k] = e[k] * (Z*t[k] - sum(e*t)) / Z^2. Keep the numerator
+    /// With unnormalized masses e, `Z=sum(e)`, and `t[k]=seed dot V[k]`,
+    /// `ds[k] = e[k] * (Z*t[k] - sum(e*t)) / Z^2`. Keep the numerator
     /// expanded through cancellation. A consumer can contract a whole row
     /// before dividing, without storing a quadratic table of expansions.
     pub(crate) fn visit<const CONTRACT_KEYS: bool>(
