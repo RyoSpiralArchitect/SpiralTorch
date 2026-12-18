@@ -54,7 +54,7 @@ impl QueryGeometryBlend {
             .apply(gain)
     }
 
-    /// Fit one shared gain in [-8,8] to detached full-vocabulary teacher
+    /// Fit one shared gain in `[-8,8]` to detached full-vocabulary teacher
     /// probabilities. No mutation of model weights or KV histories.
     pub fn fit_pair_residual(
         &self,

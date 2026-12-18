@@ -117,7 +117,7 @@ impl QueryGeometryBlend {
     }
 
     /// Return per-row weights for routed_binding_mix_logits with endpoints
-    /// [0, 1]. Both the original route and retention level are label-free.
+    /// `[0, 1]`. Both the original route and retention level are label-free.
     pub fn retained_binding_mix_weights(
         &self,
         rows: usize,
@@ -136,7 +136,7 @@ impl QueryGeometryBlend {
     /// At the two inner calibration knots use the fitted low/high fractions.
     /// Each row interpolates independently between the four plateaus (radius
     /// 1e-6). Pass pre-binding coordinates, not the binary calibration labels.
-    /// Use the result as a route with identity endpoints [0, 1].
+    /// Use the result as a route with identity endpoints `[0, 1]`.
     pub fn anchored_binding_mix_weights(
         &self,
         rows: usize,

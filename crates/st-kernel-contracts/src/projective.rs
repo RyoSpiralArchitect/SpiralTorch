@@ -262,7 +262,7 @@ impl Chart {
     }
 }
 
-/// Causal scores [B,H,Q,T] for the last Q chart rows. All keys participate
+/// Causal scores `[B,H,Q,T]` for the last Q chart rows. All keys participate
 /// but the preceding queries are neither evaluated nor stored.
 pub fn projective_rows(
     shape: [usize; 3],

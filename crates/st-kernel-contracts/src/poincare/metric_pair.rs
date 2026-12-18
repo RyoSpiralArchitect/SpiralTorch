@@ -35,7 +35,7 @@ pub fn metric_pair_vjp(
     pullback::<true>(spec, coordinates, raw_gain, seed)
 }
 
-/// Pull back just the attractive ball score, with a full [B,H,T,T] seed.
+/// Pull back just the attractive ball score, with a full `[B,H,T,T]` seed.
 /// Equivalent to a zero flat-channel seed without allocating that channel.
 pub fn poincare_vjp(
     spec: PoincareBiasSpec,

@@ -45,7 +45,7 @@ fn validate_anchors(rows: usize, anchors: &[f32]) -> CausalLmResult<()> {
 }
 
 impl QueryGeometryBlend {
-    /// Learn [intercept, last, anchor, interaction or radial energy] from
+    /// Learn `[intercept, last, anchor, interaction or radial energy]` from
     /// next-token labels. Each label must belong to one supplied pair.
     #[allow(clippy::too_many_arguments)]
     pub fn fit_pair_coupling(

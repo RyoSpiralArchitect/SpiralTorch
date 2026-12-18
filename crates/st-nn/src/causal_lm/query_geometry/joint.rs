@@ -10,7 +10,7 @@ use st_kernel_contracts::{
 };
 
 impl QueryGeometryRouter {
-    /// As for QKV AdamW, bound the packed [3*width,width] matrix and
+    /// As for QKV AdamW, bound the packed `[3*width,width]` matrix and
     /// the contraction work before copying client windows.
     pub fn qkv_loss_input_count(
         &self,
@@ -47,7 +47,7 @@ impl QueryGeometryRouter {
 }
 
 impl QueryGeometryLoss {
-    /// Output-major [3*width,width], absent for gate-only training.
+    /// Output-major `[3*width,width]`, absent for gate-only training.
     pub fn qkv_gradients(&self) -> Option<Vec<f32>> {
         self.qkv
             .as_ref()

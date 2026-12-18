@@ -16,11 +16,11 @@ pub struct QueryGeometryCalibration {
 }
 
 impl QueryGeometryCalibration {
-    /// Final prompt selector features, [rows, heads], before seeing the target.
+    /// Final prompt selector features, `[rows, heads]`, before seeing the target.
     pub fn features(&self) -> &[f32] {
         &self.features
     }
-    /// Per-pair costs, [rows/2, 3], in the original expert order.
+    /// Per-pair costs, `[rows/2, 3]`, in the original expert order.
     pub fn risks(&self) -> &[f64] {
         &self.risks
     }

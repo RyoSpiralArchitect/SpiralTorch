@@ -27,7 +27,7 @@ impl QueryGeometryBlend {
 
     /// Fit two fractions on separate calibration rows. Positions are
     /// label-free pre-binding coordinates, not probabilities of the target.
-    /// Returns [center, edge, mean CE saved vs start in nats]. Retain the
+    /// Returns `[center, edge, mean CE saved vs start in nats]`. Retain the
     /// scalar fit if the radius is uninformative or saves <= 1e-12 extra.
     #[allow(clippy::too_many_arguments)]
     pub fn fit_soft_pair_binding_radial_path(

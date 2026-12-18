@@ -15,7 +15,7 @@ pub enum SignedSourceError {
     Domain,
 }
 
-/// Fill [groups, queries, steps, 2] with [-g*u, +g*u] from [groups, steps].
+/// Fill `[groups, queries, steps, 2]` with `[-g*u, +g*u]` from `[groups, steps]`.
 /// Each group is one sequence and head. The query rows are the last
 /// `queries` positions. Future scores are zero-filled, not a causal mask.
 /// Validate before writing; |u| <= 1 keeps both channels finite.

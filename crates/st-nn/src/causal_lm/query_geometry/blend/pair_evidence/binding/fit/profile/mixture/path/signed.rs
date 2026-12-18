@@ -3,7 +3,7 @@
 use super::*;
 
 impl QueryGeometryBlend {
-    /// Interpolate [low, high] fractions from left to right across the span.
+    /// Interpolate `[low, high]` fractions from left to right across the span.
     /// A position outside the span uses the nearest endpoint fraction.
     pub fn signed_binding_path_mix_weights(
         &self,
@@ -27,7 +27,7 @@ impl QueryGeometryBlend {
 
     /// Fit two fractions on separate calibration rows. Positions are
     /// label-free pre-binding coordinates, not probabilities of the target.
-    /// Returns [low, high, mean CE saved vs start in nats]. Retain the
+    /// Returns `[low, high, mean CE saved vs start in nats]`. Retain the
     /// scalar fit if the signed position is uninformative or saves <= 1e-12 extra.
     #[allow(clippy::too_many_arguments)]
     pub fn fit_soft_pair_binding_signed_path(

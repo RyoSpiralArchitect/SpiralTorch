@@ -18,7 +18,7 @@ fn center(v: &mut [f64]) {
 
 impl QueryGeometryBlend {
     /// Centered cosine between token-embedding and projected V support over
-    /// answer pairs. Supply flat [left_token, right_token] IDs per row in the
+    /// answer pairs. Supply flat `[left_token, right_token]` IDs per row in the
     /// same slot order as the features, NOT positions or answer labels.
     /// Zero for a constant view (including one pair). No decoder call.
     /// A positive score means agreement, not that either view is correct.

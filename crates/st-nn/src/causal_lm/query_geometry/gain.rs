@@ -128,14 +128,14 @@ impl QueryGeometryLoss {
             .with_raw_gain(f64::from(raw[0]))
     }
 
-    /// Take one L2-normalized step over [gate parameters..., raw gain].
+    /// Take one L2-normalized step over `[gate parameters..., raw gain]`.
     /// The projection stays frozen, even for a QKV loss. Other optimizers
     /// retain their original gate-only or gate/QKV parameterization.
     pub fn step_with_gain_at_distance(&self, distance: f64) -> CausalLmResult<QueryGeometryRouter> {
         self.score_step(distance, false)
     }
 
-    /// Spend one L2 distance across [gate..., raw gain, self bias].
+    /// Spend one L2 distance across `[gate..., raw gain, self bias]`.
     /// Freeze QKV. All earlier update methods keep the self bias fixed.
     pub fn step_with_gain_and_self_at_distance(
         &self,

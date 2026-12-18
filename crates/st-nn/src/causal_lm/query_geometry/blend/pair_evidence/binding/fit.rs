@@ -135,7 +135,7 @@ impl QueryGeometryBlend {
         )
     }
 
-    /// Apply [global gain, full-opposition gain] to the original unscaled
+    /// Apply `[global gain, full-opposition gain]` to the original unscaled
     /// map. Neutral and agreeing rows retain the global readout exactly.
     /// A zero global gain leaves every row unchanged.
     pub fn opposition_binding_logits(
@@ -156,7 +156,7 @@ impl QueryGeometryBlend {
         )
     }
 
-    /// Apply [reference, weak, strong] from fit_pair_binding_curve.
+    /// Apply `[reference, weak, strong]` from fit_pair_binding_curve.
     /// Tying weak and strong exactly recovers opposition_binding_logits.
     pub fn curved_binding_logits(
         &self,

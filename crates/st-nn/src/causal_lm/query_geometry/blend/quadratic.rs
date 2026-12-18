@@ -12,7 +12,7 @@ impl QueryGeometryBlend {
         Ok(self.experts[0].selector_count(&Selector::RadialInteraction)? / 4)
     }
 
-    /// Append one coefficient per [head, expert] for radius * signed tilt.
+    /// Append one coefficient per `[head, expert]` for radius * signed tilt.
     /// The matched control replaces only this term with radius squared.
     pub fn with_quadratic_residual(
         &self,

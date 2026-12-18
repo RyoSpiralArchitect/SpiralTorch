@@ -245,7 +245,7 @@ impl QueryGeometryBlend {
         control
     }
 
-    /// Replace the scalar selector input by Q[axis] / sqrt(1 + ||Q||^2)
+    /// Replace the scalar selector input by Q`[axis]` / sqrt(1 + ||Q||^2)
     /// within each head. The axis is shared; slopes and intercepts are
     /// independent per head and expert. No expert or coefficient changes.
     pub fn with_query_axis(&self, axis: usize) -> CausalLmResult<Self> {
@@ -305,7 +305,7 @@ impl QueryGeometryBlend {
         Ok(self.experts[0].selector_count(&Selector::RadialTilt)? / 3)
     }
 
-    /// Append one slope per [head, expert]. Zero preserves the radial function.
+    /// Append one slope per `[head, expert]`. Zero preserves the radial function.
     /// The matched magnitude-only control uses abs(tilt) instead of tilt.
     pub fn with_key_residual(&self, slopes: &[f32], magnitude_only: bool) -> CausalLmResult<Self> {
         if slopes.len() != self.key_residual_count()? || !slopes.iter().all(|v| v.is_finite()) {
@@ -446,8 +446,28 @@ impl QueryGeometryBlend {
         ))
     }
 
+    fn check_feature_tape(&self, [batch, steps]: [usize; 2]) -> CausalLmResult<()> {
+        let first = &self.experts[0];
+        let c = &first.model.config;
+        // Replay saves layer inputs plus the last hidden state. Selector
+        // features need not span the same width as one decoder state.
+        let replay = (c.layers - first.config.layer + 1).checked_mul(c.width);
+        let per_token = c
+            .heads
+            .checked_mul(self.selector.stride() - 1)
+            .and_then(|n| replay?.checked_add(n))
+            .ok_or("blend checkpoint size overflow")?;
+        product(
+            &[batch, steps, per_token],
+            first.model.limits.max_training_checkpoint_elements,
+            "blend training checkpoints",
+        )?;
+        Ok(())
+    }
+
     pub fn loss_input_count(&self, shape: [usize; 2], labeled: bool) -> CausalLmResult<usize> {
         let n = self.experts[0].loss_input_count(shape, labeled)?;
+        self.check_feature_tape([shape[0], shape[1] - 1])?;
         self.spec([shape[0], shape[1] - 1], shape[1] - 1)?;
         Ok(n)
     }
@@ -473,6 +493,7 @@ impl QueryGeometryBlend {
         pair_mix: f64,
     ) -> CausalLmResult<usize> {
         let n = self.experts[0].paired_loss_input_count(shape, pair_mix)?;
+        self.check_feature_tape([shape[0], shape[1] - 1])?;
         self.spec([shape[0], shape[1] - 1], shape[1] - 1)?;
         Ok(n)
     }
@@ -542,7 +563,7 @@ impl QueryGeometryBlend {
 }
 
 impl QueryGeometryBlendLoss {
-    /// Costs of the frozen experts in [pairs, 3] order, only for direct
+    /// Costs of the frozen experts in `[pairs, 3]` order, only for direct
     /// expert teaching. Ordinary language losses do not run these probes.
     pub fn expert_pair_risks(&self) -> Option<&[f64]> {
         self.expert_pair_risks.as_deref()

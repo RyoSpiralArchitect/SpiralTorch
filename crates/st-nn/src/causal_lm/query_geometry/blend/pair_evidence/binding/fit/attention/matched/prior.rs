@@ -8,7 +8,7 @@ const LIMIT: f32 = 8.;
 impl QueryGeometryBlend {
     /// Estimate one offset per item on trusted matched calibration rows.
     /// Reference (before the head) and candidate (after the head) must be
-    /// aligned [rows, vocab] reads; adjacent prompts must differ only at the
+    /// aligned `[rows, vocab]` reads; adjacent prompts must differ only at the
     /// cue. Detached logits cannot establish prompt identity or provenance.
     /// Returns zero offsets if the candidate did not improve both objectives
     /// or if the rounded correction did not further improve token CE.
