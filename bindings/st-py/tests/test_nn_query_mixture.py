@@ -37,6 +37,13 @@ FIXTURE = (
 )
 
 
+def equal_columns(*columns):
+    """Match zip(strict=True) for the sized fixture arrays on Python 3.8."""
+    if len({len(column) for column in columns}) > 1:
+        raise ValueError("fixture columns differ in length")
+    return zip(*columns)
+
+
 class TestProjectedQueryMixture(unittest.TestCase):
     def test_initial_nn_exports_include_query_optimizer(self):
         self.assertIn("QueryGeometryAdamW", INITIAL_NN_EXPORTS)
@@ -195,7 +202,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
         self.assertEqual([left.target_tokens, right.target_tokens, joint.target_tokens], [2, 3, 5])
         self.assertAlmostEqual(joint.loss, dense.loss, delta=1e-6)
         for field in ("feature_centers", "feature_variances", "gradients"):
-            for x, y in zip(getattr(joint, field), getattr(dense, field), strict=True):
+            for x, y in equal_columns(getattr(joint, field), getattr(dense, field)):
                 self.assertAlmostEqual(x, y, delta=1e-6)
         changed = joint.sgd(c["rate"]).loss_gradients(ids, [2, 5])
         with self.assertRaises(ValueError):
@@ -524,7 +531,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
             self.assertEqual(
                 branch.last_weights, [weights[i + j] for i in last for j in range(2)]
             )
-            for got, want in zip(branch.next_logits(), full, strict=True):
+            for got, want in equal_columns(branch.next_logits(), full):
                 self.assertAlmostEqual(got, want, delta=2e-6)
         with self.assertRaises(ValueError):
             child.with_suffix([5])
@@ -612,7 +619,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
                 branch.last_weights,
                 [updated.weights[i] for i in (6, 7, 14, 15, 22, 23)],
             )
-            for got, want in zip(branch.next_logits(), expected, strict=True):
+            for got, want in equal_columns(branch.next_logits(), expected):
                 self.assertAlmostEqual(got, want, delta=2e-6)
         with self.assertRaises(ValueError):
             child.with_metric_suffix([5], [0.0], p[:6])
@@ -636,14 +643,14 @@ class TestProjectedQueryMixture(unittest.TestCase):
         self.assertTrue(
             any(
                 abs(a - b) > 2e-6
-                for a, b in zip(reference, original[-11:], strict=True)
+                for a, b in equal_columns(reference, original[-11:])
             )
         )
         self.assertEqual(
             tail.last_weights,
             [full.weights[12 * h + 9 + k] for h in range(3) for k in range(3)],
         )
-        for got, want in zip(tail.next_logits(), reference, strict=True):
+        for got, want in equal_columns(tail.next_logits(), reference):
             self.assertAlmostEqual(got, want, delta=2e-6)
         self.assertEqual(model.forward(context, [1, 4]).values(), original)
         self.assertEqual(model.router_loss_gradients(layer, router, ids)[1], 4)
