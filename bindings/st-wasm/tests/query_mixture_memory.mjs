@@ -99,3 +99,46 @@ try {
     gate.free();
     model.free();
 }
+
+// Leave less than one 256-row source vector of free memory. The readout has no
+// boundary, so the *same* domain error as for host views must survive growth.
+async function directionGrowth(label, invoke) {
+    const D = await import(glue.href + '?' + label);
+    const raw = await D.default({
+        module_or_path: readFileSync(new URL(glue.href.replace(/\.js$/, '_bg.wasm'))),
+    });
+    const owned = [], blocks = [];
+    const keep = handle => { owned.push(handle); return handle; };
+    const storage = raw.__wbindgen_malloc(13 * 4, 4);
+    try {
+        const lm = keep(D.NativeCausalLm.fromGpt2(fixture.cases[0].config, Buffer.from(fixture.weights, 'base64')));
+        const g = keep(lm.queryGeometry(c.layer, Float32Array.from(c.parameters),
+            c.curvature, c.radius, c.raw_gain, c.decay));
+        const axis = keep(keep(g.blend(g, g, new Float32Array(18))).withQueryAxis(0));
+        const pairs = Uint32Array.of(0,1,2,3);
+        const ids = Uint32Array.of(2,1,0,3,2,6,0,3);
+        const fitted = axis.fitMatchedBindingAttention(ids, 2, 4, Uint32Array.of(0,2), pairs, 1);
+        const readout = keep(axis.calibrateBindingReadout(
+            Uint32Array.of(3,1,0,2,3,6,0,2), 2, 4, Uint32Array.of(0,2), pairs, 1, fitted));
+        const sources = Uint32Array.from({length: 5 * 256}, (_, i) => [1,2,7,3,8][i % 5]);
+        const host = Uint32Array.of(...ids, 0,6, 1,4,5);
+        const run = view => invoke(readout, sources, view.subarray(0,8), view.subarray(8,10), view.subarray(10));
+        assert.throws(() => run(host), /requires a fitted boundary/);
+        while (blocks.length < 1024) {
+            const block = raw.__wbindgen_malloc(2048, 4);
+            blocks.push(block);
+            if (raw.memory.buffer.byteLength - block - 2048 < 3072) break;
+        }
+        const view = new Uint32Array(raw.memory.buffer, storage, host.length);
+        view.set(host);
+        assert.throws(() => run(view), /requires a fitted boundary/);
+        assert.equal(view.byteLength, 0, 'expected memory growth during ' + label);
+    } finally {
+        for (const block of blocks.reverse()) raw.__wbindgen_free(block, 2048, 4);
+        raw.__wbindgen_free(storage, 13 * 4, 4);
+        for (const h of owned.reverse()) h.free();
+    }
+}
+await directionGrowth('resolve', (r, s, ids, y, contrast) => r.resolveRecordDirections(s, contrast));
+await directionGrowth('calibrate', (r, s, ids, y, contrast) =>
+    r.calibrateNearbyRecordDirection(ids, 2, 4, y, 2, s, contrast, 0));
