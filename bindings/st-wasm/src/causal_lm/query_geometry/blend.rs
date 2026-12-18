@@ -29,25 +29,27 @@ export interface QueryCueSupport {
 }
 "#;
 
-enum MassMethod {
+// Keep direction views on the JS side until fit_mass has pinned IDs and targets.
+// Both Vec allocation and copying a rule string can grow the module's memory.
+enum MassMethod<'a> {
     Original,
     Guarded(bool),
     Adaptive,
     Excess,
     Record,
-    CueResponse(core_lm::QueryCueResponse),
-    Alias(core_lm::QueryRecordAlias),
-    Boundary(usize, core_lm::QueryRecordBoundary),
-    AdditiveDirection(Vec<usize>),
-    FusedDirection(Vec<usize>),
-    ConsensusDirection(Vec<usize>),
-    GuardedDirection(Vec<usize>, Vec<usize>, f64),
-    NearbyDirection(Vec<usize>, Vec<usize>, f64),
-    TransportedDirection(Vec<usize>, Vec<usize>, f64),
-    QueryField(Vec<usize>, Vec<usize>, f64, core_lm::QueryFieldRule),
+    CueResponse(&'a JsString),
+    Alias(&'a JsString),
+    Boundary(usize, &'a JsString),
+    AdditiveDirection(Uint32Array),
+    FusedDirection(Uint32Array),
+    ConsensusDirection(Uint32Array),
+    GuardedDirection(Uint32Array, Uint32Array, f64),
+    NearbyDirection(Uint32Array, Uint32Array, f64),
+    TransportedDirection(Uint32Array, Uint32Array, f64),
+    QueryField(Uint32Array, Uint32Array, f64, &'a JsString),
 }
 
-fn direction_ids(pairs: &Uint32Array, width: usize) -> Result<Vec<usize>, JsValue> {
+fn direction_ids(pairs: &Uint32Array, width: usize) -> Result<Uint32Array, JsValue> {
     let (pairs, n) = pinned(pairs)?;
     if n > width * core_lm::QueryBindingReadout::MAX_RECORD_DIRECTIONS {
         return Err(js_error(match width {
@@ -57,7 +59,7 @@ fn direction_ids(pairs: &Uint32Array, width: usize) -> Result<Vec<usize>, JsValu
             _ => "too many record direction pairs",
         }));
     }
-    Ok(snapshot_ids(pairs))
+    Ok(pairs)
 }
 
 impl QueryBindingReadout {
@@ -65,13 +67,25 @@ impl QueryBindingReadout {
         &self,
         sources: &Uint32Array,
         contrasts: &Uint32Array,
-        rule: core_lm::QuerySourceRule,
+        rule: Option<&JsString>,
     ) -> Result<Vec<u32>, JsValue> {
         let sources = direction_ids(sources, 5)?;
         let contrasts = direction_ids(contrasts, 3)?;
+        let rule = if let Some(rule) = rule {
+            let longest = core_lm::QuerySourceRule::TangentAgreement.name();
+            let label =
+                bounded_json_string_from_js(rule, longest.len() as u64, "query source rule")?;
+            core_lm::QuerySourceRule::from_name(&label).map_err(js_error)?
+        } else {
+            core_lm::QuerySourceRule::StrongTangent
+        };
         let pairs = self
             .0
-            .resolve_record_directions_with_rule(&sources, &contrasts, rule)
+            .resolve_record_directions_with_rule(
+                &snapshot_ids(sources),
+                &snapshot_ids(contrasts),
+                rule,
+            )
             .map_err(js_error)?;
         Ok(pairs.into_iter().map(|v| v as u32).collect())
     }
@@ -137,7 +151,7 @@ impl QueryBindingReadout {
         steps: &JsValue,
         targets: &Uint32Array,
         cue: &JsValue,
-        method: MassMethod,
+        method: MassMethod<'_>,
     ) -> Result<Self, JsValue> {
         let shape = dimensions(batch, steps)?;
         let cue = js_u32(cue, "cue")? as usize;
@@ -157,42 +171,92 @@ impl QueryBindingReadout {
                 .0
                 .calibrate_adaptive_item_mass(&ids, shape, &targets, cue),
             MassMethod::Record => self.0.calibrate_record_mass(&ids, shape, &targets, cue),
-            MassMethod::CueResponse(kind) => self
-                .0
-                .calibrate_cue_response(&ids, shape, &targets, cue, kind),
-            MassMethod::Alias(rule) => self
-                .0
-                .calibrate_record_aliases(&ids, shape, &targets, cue, rule),
-            MassMethod::Boundary(reject, rule) => self
-                .0
-                .calibrate_record_boundary(&ids, shape, &targets, cue, reject, rule),
-            MassMethod::AdditiveDirection(pairs) => self
-                .0
-                .calibrate_record_direction(&ids, shape, &targets, cue, &pairs),
-            MassMethod::FusedDirection(pairs) => self
-                .0
-                .calibrate_fused_record_direction(&ids, shape, &targets, cue, &pairs),
-            MassMethod::ConsensusDirection(triples) => self
-                .0
-                .calibrate_consensus_record_direction(&ids, shape, &targets, cue, &triples),
+            MassMethod::CueResponse(kind) => {
+                let label = bounded_json_string_from_js(kind, 14, "cue response")?;
+                let kind = core_lm::QueryCueResponse::from_name(&label).map_err(js_error)?;
+                self.0
+                    .calibrate_cue_response(&ids, shape, &targets, cue, kind)
+            }
+            MassMethod::Alias(rule) => {
+                let label = bounded_json_string_from_js(rule, 10, "record alias rule")?;
+                let rule = core_lm::QueryRecordAlias::from_name(&label).map_err(js_error)?;
+                self.0
+                    .calibrate_record_aliases(&ids, shape, &targets, cue, rule)
+            }
+            MassMethod::Boundary(reject, rule) => {
+                let longest = core_lm::QueryRecordBoundary::SignedGeometricMobius.name();
+                let label = bounded_json_string_from_js(
+                    rule,
+                    longest.len() as u64,
+                    "record boundary rule",
+                )?;
+                let rule = core_lm::QueryRecordBoundary::from_name(&label).map_err(js_error)?;
+                self.0
+                    .calibrate_record_boundary(&ids, shape, &targets, cue, reject, rule)
+            }
+            MassMethod::AdditiveDirection(pairs) => {
+                self.0
+                    .calibrate_record_direction(&ids, shape, &targets, cue, &snapshot_ids(pairs))
+            }
+            MassMethod::FusedDirection(pairs) => self.0.calibrate_fused_record_direction(
+                &ids,
+                shape,
+                &targets,
+                cue,
+                &snapshot_ids(pairs),
+            ),
+            MassMethod::ConsensusDirection(triples) => self.0.calibrate_consensus_record_direction(
+                &ids,
+                shape,
+                &targets,
+                cue,
+                &snapshot_ids(triples),
+            ),
             MassMethod::QueryField(anchors, contrasts, turn, rule) => {
+                let name = bounded_json_string_from_js(rule, 8, "query field rule")?;
+                let rule = core_lm::QueryFieldRule::from_name(&name).map_err(js_error)?;
                 self.0.calibrate_record_query_field(
-                    &ids, shape, &targets, cue, &anchors, &contrasts, turn, rule,
+                    &ids,
+                    shape,
+                    &targets,
+                    cue,
+                    &snapshot_ids(anchors),
+                    &snapshot_ids(contrasts),
+                    turn,
+                    rule,
                 )
             }
             MassMethod::TransportedDirection(sources, contrasts, turn) => {
                 self.0.calibrate_transported_record_direction(
-                    &ids, shape, &targets, cue, &sources, &contrasts, turn,
+                    &ids,
+                    shape,
+                    &targets,
+                    cue,
+                    &snapshot_ids(sources),
+                    &snapshot_ids(contrasts),
+                    turn,
                 )
             }
             MassMethod::NearbyDirection(sources, contrasts, turn) => {
                 self.0.calibrate_nearby_record_direction(
-                    &ids, shape, &targets, cue, &sources, &contrasts, turn,
+                    &ids,
+                    shape,
+                    &targets,
+                    cue,
+                    &snapshot_ids(sources),
+                    &snapshot_ids(contrasts),
+                    turn,
                 )
             }
             MassMethod::GuardedDirection(sources, contrasts, turn) => {
                 self.0.calibrate_guarded_record_direction(
-                    &ids, shape, &targets, cue, &sources, &contrasts, turn,
+                    &ids,
+                    shape,
+                    &targets,
+                    cue,
+                    &snapshot_ids(sources),
+                    &snapshot_ids(contrasts),
+                    turn,
                 )
             }
             MassMethod::Excess => self
@@ -613,8 +677,6 @@ impl QueryBindingReadout {
         #[wasm_bindgen(unchecked_param_type = "number")] cue: &JsValue,
         #[wasm_bindgen(unchecked_param_type = "'mentioned' | 'pair_first'")] rule: &JsString,
     ) -> Result<QueryBindingReadout, JsValue> {
-        let label = bounded_json_string_from_js(rule, 10, "record alias rule")?;
-        let rule = core_lm::QueryRecordAlias::from_name(&label).map_err(js_error)?;
         self.fit_mass(ids, batch, steps, targets, cue, MassMethod::Alias(rule))
     }
 
@@ -722,7 +784,7 @@ impl QueryBindingReadout {
         sources: &Uint32Array,
         contrasts: &Uint32Array,
     ) -> Result<Vec<u32>, JsValue> {
-        self.select_sources(sources, contrasts, core_lm::QuerySourceRule::StrongTangent)
+        self.select_sources(sources, contrasts, None)
     }
 
     /// Change the support vote only, leaving the deployed readout untouched.
@@ -736,10 +798,7 @@ impl QueryBindingReadout {
         )]
         rule: &JsString,
     ) -> Result<Vec<u32>, JsValue> {
-        let longest = core_lm::QuerySourceRule::TangentAgreement.name();
-        let label = bounded_json_string_from_js(rule, longest.len() as u64, "query source rule")?;
-        let rule = core_lm::QuerySourceRule::from_name(&label).map_err(js_error)?;
-        self.select_sources(sources, contrasts, rule)
+        self.select_sources(sources, contrasts, Some(rule))
     }
 
     /// Require both tangent preferences to survive max_turn radians of relative drift.
@@ -755,7 +814,11 @@ impl QueryBindingReadout {
         let contrasts = direction_ids(contrasts, 3)?;
         let pairs = self
             .0
-            .resolve_record_directions_with_drift(&sources, &contrasts, angle)
+            .resolve_record_directions_with_drift(
+                &snapshot_ids(sources),
+                &snapshot_ids(contrasts),
+                angle,
+            )
             .map_err(js_error)?;
         Ok(pairs.into_iter().map(|v| v as u32).collect())
     }
@@ -905,8 +968,6 @@ impl QueryBindingReadout {
         #[wasm_bindgen(unchecked_param_type = "'ambient' | 'parallel'")] rule: &JsString,
     ) -> Result<QueryBindingReadout, JsValue> {
         let turn = number(max_turn)?;
-        let name = bounded_json_string_from_js(rule, 8, "query field rule")?;
-        let rule = core_lm::QueryFieldRule::from_name(&name).map_err(js_error)?;
         self.fit_mass(
             ids,
             batch,
@@ -958,10 +1019,6 @@ impl QueryBindingReadout {
         )]
         rule: &JsString,
     ) -> Result<QueryBindingReadout, JsValue> {
-        let longest = core_lm::QueryRecordBoundary::SignedGeometricMobius.name();
-        let label =
-            bounded_json_string_from_js(rule, longest.len() as u64, "record boundary rule")?;
-        let rule = core_lm::QueryRecordBoundary::from_name(&label).map_err(js_error)?;
         let reject = js_u32(reject, "rejection token")? as usize;
         self.fit_mass(
             ids,
@@ -1013,8 +1070,6 @@ impl QueryBindingReadout {
         #[wasm_bindgen(unchecked_param_type = "number")] cue: &JsValue,
         #[wasm_bindgen(unchecked_param_type = "'mobius' | 'clipped_linear'")] kind: &JsString,
     ) -> Result<QueryBindingReadout, JsValue> {
-        let label = bounded_json_string_from_js(kind, 14, "cue response")?;
-        let kind = core_lm::QueryCueResponse::from_name(&label).map_err(js_error)?;
         self.fit_mass(
             ids,
             batch,
