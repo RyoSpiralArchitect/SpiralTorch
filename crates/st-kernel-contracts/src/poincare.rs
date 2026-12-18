@@ -164,7 +164,7 @@ pub fn chart_squared_distance(x: &[f32], y: &[f32], curvature: f32) -> Result<f6
     Ok(pair_terms(square, c, a, b).0)
 }
 
-/// Frozen [Poincare, tangent Euclidean] scores for the final Q queries
+/// Frozen `[Poincare, tangent Euclidean]` scores for the final Q queries
 /// against all S slots. Coordinates are `[B,S,D]`, raw gains `[H]`, output
 /// `[B,H,Q,S,2]`. The mask remains the attention operator's responsibility.
 /// No square position tape is built. Discard the output on error.
@@ -218,7 +218,7 @@ pub fn metric_channel_rows(
     )
 }
 
-/// Only the attractive ball score in [batch, heads, queries, steps] order.
+/// Only the attractive ball score in `[batch, heads, queries, steps]` order.
 /// The queries are the final rows of the supplied history. Future keys are zero.
 pub fn poincare_rows(
     shape: [usize; 3],

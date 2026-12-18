@@ -82,7 +82,7 @@ impl QueryGeometryRouter {
 impl QueryGeometryLoss {
     /// Take a fixed-distance step in stored coordinates after scaling only
     /// the intercept gradient in coordinates (a = b + w.p, w). Mobility in
-    /// [0,1]; zero preserves log odds at p up to f32 parameter rounding.
+    /// `[0,1]`; zero preserves log odds at p up to f32 parameter rounding.
     /// No pivot state is retained by the returned gate.
     pub fn step_pivot_at_distance(
         &self,

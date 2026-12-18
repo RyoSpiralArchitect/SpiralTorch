@@ -27,7 +27,7 @@ impl QueryGeometryRouter {
         Ok(n)
     }
 
-    /// Final query features for each unpadded prompt in flat [B,H,F]
+    /// Final query features for each unpadded prompt in flat `[B,H,F]`
     /// order. F is head width for components, one for squared energy.
     /// Neither the gate's parameters nor the score basis enter this pass.
     pub fn prefix_features(&self, ids: &[usize], shape: [usize; 2]) -> CausalLmResult<Vec<f32>> {
