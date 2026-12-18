@@ -15,8 +15,8 @@ pub struct QueryGeometryAdamW(core_lm::QueryGeometryAdamW);
 
 #[wasm_bindgen]
 pub struct QueryGeometryCheckpoint {
-    bytes: Vec<u8>,
-    pin: String,
+    pub(super) bytes: Vec<u8>,
+    pub(super) pin: String,
 }
 
 #[wasm_bindgen]

@@ -139,6 +139,22 @@ pub struct ProductMetricRefinement(lm::ProductMetricRefinement);
 
 #[wasm_bindgen]
 impl ProductMetricRefinement {
+    #[wasm_bindgen(getter, js_name=initialLoss)]
+    pub fn initial_loss(&self) -> f32 {
+        self.0.initial_loss
+    }
+    #[wasm_bindgen(getter, js_name=finalLoss)]
+    pub fn final_loss(&self) -> f32 {
+        self.0.final_loss()
+    }
+    #[wasm_bindgen(getter, js_name=appliedSteps)]
+    pub fn applied_steps(&self) -> usize {
+        self.0.applied_steps
+    }
+    #[wasm_bindgen(getter, js_name=committedMargin)]
+    pub fn committed_margin(&self) -> Option<f64> {
+        self.0.committed_margin
+    }
     #[wasm_bindgen(getter)]
     pub fn bank(&self) -> ProductMetricBank {
         ProductMetricBank(self.0.bank.clone())
@@ -168,8 +184,184 @@ impl ProductMetricRefinement {
         self.0.anchor_drift
     }
     #[wasm_bindgen(getter)]
+    pub fn trials(&self) -> usize {
+        self.0.trials
+    }
+    #[wasm_bindgen(getter, js_name=radiiTried)]
+    pub fn radii_tried(&self) -> usize {
+        self.0.radii_tried
+    }
+    #[wasm_bindgen(getter, js_name=appliedMarginScope, unchecked_return_type="'mean' | 'per_prompt' | undefined")]
+    pub fn applied_margin_scope(&self) -> Option<String> {
+        self.0.applied_margin_scope.map(str::to_owned)
+    }
+    #[wasm_bindgen(getter, js_name=appliedRadius)]
+    pub fn applied_radius(&self) -> f64 {
+        self.0.applied_radius
+    }
+    #[wasm_bindgen(getter, js_name=rankRejections)]
+    pub fn rank_rejections(&self) -> usize {
+        self.0.rank_rejections
+    }
+    #[wasm_bindgen(getter, js_name=retainedMargin)]
+    pub fn retained_margin(&self) -> Option<f64> {
+        self.0.retained_margin
+    }
+    #[wasm_bindgen(getter, js_name=referenceRank)]
+    pub fn reference_rank(&self) -> Option<usize> {
+        self.0.reference_rank
+    }
+    #[wasm_bindgen(getter, js_name=visibleFraction)]
+    pub fn visible_fraction(&self) -> Option<f64> {
+        self.0.visible_fraction
+    }
+    #[wasm_bindgen(getter, js_name=unseenNorm)]
+    pub fn unseen_norm(&self) -> Option<f64> {
+        self.0.unseen_norm
+    }
+    #[wasm_bindgen(getter, js_name=visibilityRejections)]
+    pub fn visibility_rejections(&self) -> usize {
+        self.0.visibility_rejections
+    }
+    #[wasm_bindgen(getter, js_name=marginGradientNorm)]
+    pub fn margin_gradient_norm(&self) -> Option<f64> {
+        self.0.margin_gradient_norm
+    }
+    #[wasm_bindgen(getter, js_name=marginCosine)]
+    pub fn margin_cosine(&self) -> Option<f64> {
+        self.0.margin_cosine
+    }
+    #[wasm_bindgen(getter, js_name=marginConflicts)]
+    pub fn margin_conflicts(&self) -> Option<usize> {
+        self.0.margin_conflicts
+    }
+    #[wasm_bindgen(getter)]
     pub fn applied(&self) -> bool {
         self.0.applied
+    }
+}
+
+struct RankViews {
+    prompts: Uint32Array,
+    refs: [usize; 2],
+    anchors: Option<Uint32Array>,
+    dims: Option<[usize; 2]>,
+    r: usize,
+    k: usize,
+    step: lm::RankedChartUpdate,
+}
+
+impl RankViews {
+    #[allow(clippy::too_many_arguments)]
+    fn pin(
+        prompts: &Uint32Array,
+        prompt_batch: &JsValue,
+        prompt_length: &JsValue,
+        radius: &JsValue,
+        retain: &JsValue,
+        anchors: &JsValue,
+        anchor_batch: &JsValue,
+        anchor_length: &JsValue,
+        max_unseen_norm: &JsValue,
+        margin_steering: &JsValue,
+        margin_scope: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let refs = dimensions(prompt_batch, prompt_length)?;
+        let step = lm::RankedChartStep {
+            radius: number(radius)?,
+            retain: number(retain)?,
+            max_unseen_norm: if max_unseen_norm.is_undefined() {
+                None
+            } else {
+                Some(number(max_unseen_norm)?)
+            },
+            margin_steering: if margin_steering.is_undefined() {
+                0.0
+            } else {
+                number(margin_steering)?
+            },
+        };
+        let r = id_count(prompts, lm::ProductMetricBank::MAX_RANK_TOKENS)?;
+        let prompts = stable_ids(prompts, r, &wasm_bindgen::memory())?;
+        let (anchors, dims, k) = if !anchors.is_undefined() && !anchors.is_null() {
+            use wasm_bindgen::JsCast;
+            let dims = dimensions(anchor_batch, anchor_length)?;
+            // id_count checks the intrinsic typed-array brand across realms.
+            let a = anchors.unchecked_ref::<Uint32Array>();
+            let k = id_count(a, lm::ProductMetricBank::MAX_ALIGNMENT_TOKENS)?;
+            let a = stable_ids(a, k, &wasm_bindgen::memory())?;
+            (Some(a), Some(dims), k)
+        } else {
+            if !anchor_batch.is_undefined() || !anchor_length.is_undefined() {
+                return Err(js_error("anchor dimensions require anchors"));
+            }
+            (None, None, 0)
+        };
+        // Convert strings only after pinning all input views.
+        let step = if margin_scope.is_undefined() {
+            step.into()
+        } else {
+            use wasm_bindgen::JsCast;
+            let key = bounded_json_string_from_js(
+                margin_scope.unchecked_ref::<JsString>(),
+                10,
+                "margin scope",
+            )?;
+            step.with_margin_scope(&key).map_err(js_error)?
+        };
+        Ok(Self {
+            prompts,
+            refs,
+            anchors,
+            dims,
+            r,
+            k,
+            step,
+        })
+    }
+}
+
+/// Each branch and each returned bank or report is an independent handle.
+#[wasm_bindgen]
+pub struct RankedChartSession(lm::RankedChartSession);
+
+#[wasm_bindgen]
+impl RankedChartSession {
+    #[wasm_bindgen(getter)]
+    pub fn bank(&self) -> ProductMetricBank {
+        ProductMetricBank(self.0.bank().clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn last(&self) -> Option<ProductMetricRefinement> {
+        self.0.last().cloned().map(ProductMetricRefinement)
+    }
+    #[wasm_bindgen(getter, js_name=appliedSteps)]
+    pub fn applied_steps(&self) -> usize {
+        self.0.applied_steps()
+    }
+    #[wasm_bindgen(getter, js_name=remainingSteps)]
+    pub fn remaining_steps(&self) -> usize {
+        self.0.remaining_steps()
+    }
+    #[wasm_bindgen(getter, js_name=committedMargin)]
+    pub fn committed_margin(&self) -> f64 {
+        self.0.committed_margin()
+    }
+    pub fn advance(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+    ) -> Result<RankedChartSession, JsValue> {
+        let shape = dimensions(batch, window_length)?;
+        let (windows, n) = pinned(windows)?;
+        if n != self.0.batch_input_count(shape).map_err(js_error)? {
+            return Err(js_error("wrong ranked session window length"));
+        }
+        self.0
+            .advance(&snapshot_ids(windows), shape)
+            .map(Self)
+            .map_err(js_error)
     }
 }
 
@@ -179,6 +371,27 @@ pub struct ProductMetricBank(lm::ProductMetricBank);
 
 #[wasm_bindgen]
 impl ProductMetricBank {
+    /// The caller owns the checkpoint handle and each payload copy.
+    #[wasm_bindgen]
+    pub fn checkpoint(&self) -> Result<QueryGeometryCheckpoint, JsValue> {
+        let (bytes, pin) = self.0.checkpoint().map_err(js_error)?;
+        Ok(QueryGeometryCheckpoint { bytes, pin })
+    }
+
+    #[wasm_bindgen(js_name = restoreCheckpoint)]
+    pub fn restore_checkpoint(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] payload: &JsValue,
+        expected_id: &JsString,
+    ) -> Result<ProductMetricBank, JsValue> {
+        let raw = archive_snapshot(payload, lm::ProductMetricBank::MAX_CHECKPOINT_BYTES)?;
+        let pin = bounded_json_string_from_js(expected_id, 71, "metric bank checkpoint ID")?;
+        self.0
+            .restore_checkpoint(&raw.to_vec(), &pin)
+            .map(ProductMetricBank)
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(getter)]
     pub fn factor(&self) -> usize {
         self.0.factor()
@@ -231,6 +444,21 @@ impl ProductMetricBank {
         self.0
             .recall(&snapshot_ids(prompt))
             .map(|(a, b)| js_sys::Array::of2(&MetricEncoder(a).into(), &MetricEncoder(b).into()))
+            .map_err(js_error)
+    }
+
+    /// Cache one recalled expert. The snapshot does not reroute on append.
+    pub fn prefill(
+        &self,
+        prompt: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_cache_values: &JsValue,
+    ) -> Result<MetricProductContext, JsValue> {
+        let budget = cache_value_limit(max_cache_values)?;
+        let (prompt, n) = pinned(prompt)?;
+        self.0.prefill_count(n, budget).map_err(js_error)?;
+        self.0
+            .prefill(snapshot_ids(prompt), budget)
+            .map(MetricProductContext)
             .map_err(js_error)
     }
 
@@ -350,6 +578,138 @@ impl ProductMetricBank {
                 &snapshot_ids(anchors),
                 anchor_shape,
                 radius,
+            )
+            .map(ProductMetricRefinement)
+            .map_err(js_error)
+    }
+
+    /// Pin original rank gaps across changing batches on one registered expert.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name=rankedChartSession)]
+    pub fn ranked_chart_session(
+        &self,
+        prompts: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] prompt_batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] prompt_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] radius: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] retain: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "Uint32Array | null")] anchors: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] anchor_batch: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] anchor_length: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] max_unseen_norm: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] margin_steering: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "'mean' | 'per_prompt' | 'paired'")]
+        margin_scope: &JsValue,
+    ) -> Result<RankedChartSession, JsValue> {
+        let RankViews {
+            prompts,
+            refs,
+            anchors,
+            dims,
+            r,
+            k,
+            step,
+        } = RankViews::pin(
+            prompts,
+            prompt_batch,
+            prompt_length,
+            radius,
+            retain,
+            anchors,
+            anchor_batch,
+            anchor_length,
+            max_unseen_norm,
+            margin_steering,
+            margin_scope,
+        )?;
+        if [r, k]
+            != self
+                .0
+                .ranked_session_counts(refs, dims, step)
+                .map_err(js_error)?
+        {
+            return Err(js_error("wrong rank reference or anchor length"));
+        }
+        let anchors = anchors.map(snapshot_ids);
+        self.0
+            .ranked_chart_session(
+                (&snapshot_ids(prompts), refs),
+                anchors.as_deref().zip(dims),
+                step,
+            )
+            .map(RankedChartSession)
+            .map_err(js_error)
+    }
+
+    /// Constrain decisions on unlabeled prompts; optional anchors constrain coordinates too.
+    /// Hold the initial winning gaps fixed for up to maxSteps (default 1).
+    /// The optional unseen limit bounds individual steps, not the series.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name=refineChartRanked)]
+    pub fn refine_chart_ranked(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        prompts: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] prompt_batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] prompt_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] radius: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] retain: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "Uint32Array | null")] anchors: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] anchor_batch: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] anchor_length: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] max_unseen_norm: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] margin_steering: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "'mean' | 'per_prompt' | 'paired'")]
+        margin_scope: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] max_steps: &JsValue,
+    ) -> Result<ProductMetricRefinement, JsValue> {
+        let max_steps = if max_steps.is_undefined() {
+            1
+        } else {
+            js_u32(max_steps, "maxSteps")? as usize
+        };
+        let shape = dimensions(batch, window_length)?;
+        // Stabilize windows before the shared parser can allocate a Rust string.
+        let (windows, n) = pinned(windows)?;
+        let RankViews {
+            prompts,
+            refs,
+            anchors,
+            dims,
+            r,
+            k,
+            step,
+        } = RankViews::pin(
+            prompts,
+            prompt_batch,
+            prompt_length,
+            radius,
+            retain,
+            anchors,
+            anchor_batch,
+            anchor_length,
+            max_unseen_norm,
+            margin_steering,
+            margin_scope,
+        )?;
+        let counts = self
+            .0
+            .ranked_series_counts(shape, refs, dims, step, max_steps)
+            .map_err(js_error)?;
+        if [n, r, k] != counts {
+            return Err(js_error("wrong training, rank reference or anchor length"));
+        }
+        let anchors = anchors.map(snapshot_ids);
+        self.0
+            .refine_chart_ranked_steps(
+                &snapshot_ids(windows),
+                shape,
+                (&snapshot_ids(prompts), refs),
+                anchors.as_deref().zip(dims),
+                step,
+                max_steps,
             )
             .map(ProductMetricRefinement)
             .map_err(js_error)

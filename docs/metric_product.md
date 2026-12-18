@@ -651,6 +651,592 @@ guarantee that the winner stays the same.
   Those 8 losses repeat one role pair in two orders, two cues and two
   families. They are not independent samples or evidence on natural text.
 
+### Preserve a next-token decision during training
+
+Use this when keeping an existing prediction matters more than keeping
+a coordinate fixed. Choose **training-time reference prompts** before
+the update. Do not include an answer ID or use evaluation examples.
+With `trained` from [exact recall](#recall-a-route-before-learning-the-answer):
+
+```python
+refs = [8, 2, 3, 4]
+fit = trained.refine_chart_ranked(
+    q["windows"], [2, 5], refs, [1, 4], radius=0.125, retain=0.5,
+)
+print(fit.trials, fit.rank_rejections, fit.applied_radius, fit.retained_margin)
+next_bank = fit.bank
+left, right = next_bank.recall(refs)
+logits, _ = left.product(right).forward(refs, [1, 4], last_only=True)
+```
+
+In Rust use
+`trained.refine_chart_ranked(&windows, [2, 5], (&refs, [1, 4]), None, 0.125, 0.5)?`.
+In WASM use
+`trained.refineChartRanked(windows, 2, 5, refs, 1, 4, 0.125, 0.5)`
+with `Uint32Array` inputs. Read `trials`, `rankRejections`, `appliedRadius`
+and `retainedMargin`. Free the result and the returned bank independently.
+To also project the gradient, pass `anchors=ids, anchor_shape=[n, t]`
+in Python, replace `None` with `Some((&ids, [n, t]))` in Rust, or append
+`ids, n, t` in WASM. The coordinate and decision constraints are separate.
+
+1. Each prompt must already select the updated distance by exact suffix.
+   The batch contains 1 to 128 **tokens** in total. For each row, let
+   `w` be the original unique winner and `gap(z) = z[w] - max(z[j], j != w)`
+   for full-vocabulary next-token logits. An initial tie is an error.
+2. By default, compute one slope gradient. Try up to five radii from the same
+   starting point: `r`, `r/2`, `r/4`, `r/8`, `r/16`. Keep the first
+   rounded proposal that improves training CE beyond the usual tolerance
+   and has a strictly positive gap of at least `retain * original_gap`
+   on **every** row. The strongest rival can change. Use `retain=0` for
+   a strict win alone, or `retain=1` for no shrinkage. Errors propagate.
+3. If no proposal qualifies, the returned bank keeps its weights and
+   `applied_radius` is zero. `proposal`, `anchor_drift` and `retained_margin`
+   describe the **last trial**, not necessarily the returned weights.
+   The margin is the minimum signed gap ratio over rows, absent when no
+   ranked trial ran. `rank_rejections` counts all trials violating the
+   rank rule, even if CE also failed. The default costs two initial forward
+   passes plus two per trial. A fully projected-out gradient skips trials.
+
+This preserves a decision, not its correctness. It can preserve a mistake.
+The check is on that batch's full forward at this update only, not a
+certificate for other prompts, cache arithmetic, sampling, nearby routes
+or subsequent training. Use a fresh cache after changing a chart.
+
+### When a rank guard misses a change
+
+The rank check chooses a **length**, not a new slope direction. Test
+those two effects separately using a fresh synthetic 66-ID decoder:
+
+```sh
+python -ISB bindings/st-py/tests/test_metric_product_boundary.py
+python -ISB bindings/st-py/tests/metric_product_boundary.py --plan
+python -I -B bindings/st-py/tests/metric_product_boundary.py --run --record ../boundary-check
+python -ISB bindings/st-py/tests/metric_product_boundary.py --run --replay ../boundary-check
+```
+
+Add `--wasm PATH` for each matching Node module when recording. Use an
+unused output directory. Replay needs no model or Node. It checks the
+minimum gap ratio against all vocabulary rivals at each visited radius,
+the first eligible endpoint and equality of its parameters, full reads
+and cached reads. Each direct trial must improve training CE to witness
+its proposed logits; the original bank is not a rejected trial's readout.
+
+The two directions are ordinary and coordinate-projected. For each,
+compare five direct steps (`1/16` to `1/256`) to rank guards with either
+linked or orthogonal reference features. Each guard starts at `1/16`
+with `retain=0.6`. Both reference batches end in exact key 7. The
+separate probes use new value symbols and nearby lookup on cues 14 and
+15. They deliberately reuse feature directions, not independent samples.
+All value IDs still participate in the tied output vocabulary.
+
+| Local synthetic check | Chosen radius | Worst reference gap ratio | Correct / 48 | Gained | Lost | Probe CE |
+|---|---:|---:|---:|---:|---:|---:|
+| Frozen | 0 | n/a | 40 | 0 | 0 | 0.3712 |
+| Ordinary, orthogonal references | 1/16 | 1.000 | 34 | 2 | 8 | 0.4321 |
+| Ordinary, linked references | 1/128 | 0.783 | 40 | 0 | 0 | 0.3767 |
+| Projected, orthogonal references | 1/16 | 1.000 | 36 | 2 | 6 | 0.3931 |
+| Projected, linked references | 1/16 | 0.653 | 36 | 2 | 6 | 0.3931 |
+
+Why does projecting make the linked guard *less* sensitive here?
+Write `t` for a training axis and `u` for the extra axis in its
+coordinate anchor `-.6t + .8u`. At equal parameter length, projecting
+a unit step along `t` and renormalizing yields `.8t + .6u`. Only the
+components below contribute to a change in the affine chart input;
+each symbol also has its own untouched residual:
+
+| Feature | Ordinary | Projected |
+|---|---:|---:|
+| Linked reference: `-.6t + .6u` | -0.60 | -0.12 |
+| Near probe: `-.6t + .5u` | -0.60 | -0.18 |
+| Far probe: `-.6t` | -0.60 | -0.48 |
+
+These are signed projections, not probabilities or bounds on logits.
+The linked references passed at full projected radius while two near
+and four far prompts lost their original correct answer. In hindsight
+the direct projected `1/64` recovered two with no losses, but neither
+guard chose it and its probe CE (0.3749) was still above frozen.
+Do not tune the guard on these probes or count this as an improvement
+on the earlier 60-ID study.
+
+### Limit motion outside the reference span
+
+The rank test observes decisions, not every direction the chart can
+move in. For example, a one-token prompt has no competing attention
+keys. Its winner can stay fixed while an update changes longer reads.
+Use a **preselected absolute budget** in slope units to limit such
+motion. With `pair` and `q` from [Train and branch](#train-and-branch):
+
+```python
+short = pair.policy_bank(1, suffix_len=1, separate_gates=True).step(
+    q["windows"], [2, 5], intercept_rate=0.25, slope_rate=2,
+)
+limited = short.refine_chart_ranked(
+    q["windows"], [2, 5], [4], [1, 1],
+    radius=0.125, retain=1, max_unseen_norm=0.04,
+)
+print(limited.reference_rank, limited.visible_fraction, limited.unseen_norm)
+print(limited.visibility_rejections, limited.applied_radius)
+if limited.applied:
+    assert limited.unseen_norm <= 0.04
+```
+
+In Rust use `short.refine_chart_ranked_with_limit(&windows, [2, 5],
+(&[4], [1, 1]), None, 0.125, 1., Some(0.04))?`. In WASM use
+`short.refineChartRanked(windows, 2, 5, Uint32Array.of(4), 1, 1, 0.125, 1,
+undefined, undefined, undefined, 0.04)`. The three optional slots before
+the limit are still for anchors. Read `referenceRank`, `visibleFraction`,
+`unseenNorm` and `visibilityRejections`. Omit the limit for the original
+rank-only cost and behavior (no span measurements, zero rejections by
+this rule). A supplied limit must be finite and nonnegative.
+
+Let P project onto the span of **all rank prompt feature rows** for the
+selected chart, using its source, mask and positions starting at zero per
+prompt. This is not the optional anchor span. The numerical rank is
+`reference_rank`; duplicates do not add directions. For each trial, D is
+the difference between the rounded f32 slopes and the starting slopes,
+excluding the intercept. Rust measures in f64:
+
+- `visible_fraction = ||D P||_F / ||D||_F`, absent for zero displacement.
+- `unseen_norm = ||D (I - P)||_F`, evaluated as a residual, not by
+  subtracting squared norms. It equals the full step norm for an empty
+  span and zero for full rank.
+
+Halving a step can reduce the absolute norm without changing the fraction.
+Accept only if the residual is at most the limit **and** both the CE
+and rank tests pass. A zero limit tests for a numerically zero residual;
+use a positive tolerance to allow roundoff. No extra decoder runs are
+needed. Each rejection counter is independent. The measurements describe
+the accepted endpoint or, on failure, the last rejected trial. They
+are absent if no trial ran.
+
+Coverage is geometric, not a sensitivity estimate. Full rank alone says
+nothing about conditioning, downstream logits or correctness on new text.
+
+### Does the limit beat a fixed half step?
+
+In this synthetic check, **no**. The limit recovered two predictions
+relative to the full projected step for one reference set, but the
+fixed half step recovered exactly the same two. The other reference
+set kept the full step and both losses.
+
+```sh
+python -ISB bindings/st-py/tests/test_metric_product_visibility.py
+python -ISB bindings/st-py/tests/metric_product_visibility.py --plan
+python -I -B bindings/st-py/tests/metric_product_visibility.py --run --record ../visibility-check
+python -ISB bindings/st-py/tests/metric_product_visibility.py --run --replay ../visibility-check
+```
+
+Use an unused recording directory. Add `--wasm PATH` once per Node
+package when recording, not on replay. The 72-symbol tied decoder uses
+separate symbols for training, anchors, two rank sets and five probe
+families. The six value roles deliberately share features. All 18
+refinements start from the same registered bank, before any probe reads.
+
+Why do the reference sets disagree? Let t denote a training direction
+and u an orthogonal auxiliary direction. Protecting the coordinate
+`-.8t + .6u` rotates the unit step from t to `.6t + .8u`. The two
+reference sets contain `.6t + .7u` and `.6t - .7u`, each completed to
+unit length with its own orthogonal residual. Both see .60 of the
+original step. After projection the signed components are .92 and
+-.20. With radius 1/16, the residual norms are .02449 and .06124.
+Only the latter exceeds the fixed limit 1/32. All rank-only calls
+accept the full radius at gap retention .5.
+
+| Nearby reads | Radius | Correct / 60 | Gained | Lost | Probe CE | Train CE |
+|---|---:|---:|---:|---:|---:|---:|
+| Frozen | 0 | 50 | 0 | 0 | .4194 | .9154 |
+| Ordinary, rank only | 1/16 | 50 | 4 | 4 | .4466 | .3599 |
+| Ordinary, either limit or fixed half | 1/32 | 50 | 4 | 4 | .4271 | .5970 |
+| Projected, rank only or limited plus | 1/16 | 46 | 2 | 6 | .4592 | .5423 |
+| Projected, limited minus or fixed half | 1/32 | 48 | 2 | 4 | .4330 | .7161 |
+
+Gains and losses are relative to frozen. Inspect `paired` for changes
+relative to the rank-only and fixed half controls as well. The extra
+two wins are the **same pair in both orders**, not independent evidence:
+on prompts `[51,49,17]` and `[49,51,17]`, the margin of the requested
+symbol 49 went from +.417 frozen to -.009 at full length and +.203
+at half length. Neither projected endpoint beats frozen.
+
+`interaction` measures how the effect of adding the limit differs
+between plus and minus references after projection, minus the same
+difference before projection. For odd requests the mean log ratio of
+the target and rival raw logits changed by +.0570 on aligned values,
+-.0498 on opposed, -.0115 on reversed and less than 1e-6 in magnitude
+on screened and orthogonal values. Norm alone cannot distinguish
+helpful from harmful signs. The harness checks every selected endpoint
+against direct steps, including the read from the cache. It also checks
+all vocabulary rivals at unvisited steps using this fixture's tied
+embeddings. These are engineering checks, not a natural-language result.
+
+### Steer a step before shortening it
+
+Instead of shrinking the entire step, try removing the part of its
+direction that would reduce the mean winning gap. Start both branches
+from **the same bank**, with the same radius and retention rule.
+With `model`, `gate`, `q` and `c` from [Train and branch](#train-and-branch):
+
+```python
+chart = model.metric_encoder(
+    0, 2, c["parameters"], c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+)
+combined = chart.with_query_policy(gate).product(chart.with_chart_source("token"))
+bank = combined.policy_bank(1, suffix_len=3, separate_gates=True)
+bank = bank.step(q["windows"], [2, 5], intercept_rate=0.25, slope_rate=2)
+refs = [8, 2, 3, 4]
+for strength in (0.0, 0.5):
+    fit = bank.refine_chart_ranked(
+        q["windows"], [2, 5], refs, [1, 4], radius=0.125, retain=0,
+        margin_steering=strength,
+    )
+    print(fit.applied_radius, fit.retained_margin, fit.margin_cosine, fit.margin_gradient_norm)
+```
+
+In Rust pass `RankedChartStep { radius: 0.125, retain: 0.0,
+max_unseen_norm: None, margin_steering: 0.5 }` as `step` to
+`bank.refine_chart_ranked_step(&windows, [2, 5], (&refs, [1, 4]), None, step)?`.
+In WASM the last optional argument follows the unseen norm limit:
+`bank.refineChartRanked(windows, 2, 5, refs, 1, 4, 0.125, 0,
+undefined, undefined, undefined, undefined, 0.5)`.
+Read `marginCosine` and `marginGradientNorm` before freeing the result.
+
+Let `g` be the training CE gradient and `h` the gradient of the **negative
+mean raw gap** across the unlabeled prompts, both restricted to the
+selected chart's slopes and projected off any anchors. Freeze each
+original winner; split the derivative equally across tied strongest
+rivals. If `dot(g,h) < 0`, replace `g` by
+`g - strength * dot(g,h) / dot(h,h) * h` **before** normalizing the step.
+Otherwise keep it. Strength is in [0, 1]. Zero or omission costs no
+extra passes and leaves both optional diagnostics absent. A positive
+strength adds one reference forward and backward, not one per trial.
+
+`margin_gradient_norm` measures the allowed reference gradient. The
+cosine is measured before correction and absent if either gradient
+vanishes. `gradient_norm` is measured after correction. A zero reference
+gradient leaves training alone; a numerically cancelled training direction
+skips the trials. Partial correction cannot rotate a collinear direction.
+Even full correction controls only a first-order mean for the selected
+subgradient, not each prompt or a finite step. The ordinary per-prompt
+rank, training CE and optional unseen norm checks still decide acceptance.
+Compare actual radii before attributing a difference to direction.
+
+### Separate opposing reference prompts
+
+The mean can hide conflicts. For example, take training slopes `(3, 4)`
+and negative-gap gradients `(2, 0)` and `(-1, 0)`. Their mean agrees
+with training, but descent shrinks the second gap. At full strength the
+per-prompt projection keeps `(0, 4)` before normalization. It does not
+give the first constraint twice the vote because its norm is twice as large.
+
+Continue from the same `bank` above. Compare like-sized accepted steps,
+not just the requested radius:
+
+```python
+prompts = [8, 2, 3, 4, 1, 2, 3, 4]
+fits = {}
+for scope in ("mean", "per_prompt"):
+    result = bank.refine_chart_ranked(
+        q["windows"], [2, 5], prompts, [2, 4], radius=0.125, retain=0,
+        margin_steering=0.5, margin_scope=scope,
+    )
+    fits[scope] = result
+    print(scope, result.margin_conflicts, result.margin_cosine,
+          result.applied_radius, result.retained_margin, result.proposal)
+```
+
+In Rust use `RankedChartUpdate::PerPrompt(step)` in place of `step`
+for both `ranked_step_counts` and `refine_chart_ranked_step`.
+In WASM use `bank.refineChartRanked(windows, 2, 5, prompts, 2, 4,
+0.125, 0, undefined, undefined, undefined, undefined, 0.5, "per_prompt")`
+with typed arrays. Read `marginConflicts` before freeing the result.
+Omitting the scope selects `"mean"`, and zero strength skips steering
+in either scope.
+
+With positive per-prompt steering, `margin_conflicts` counts reference
+rows with negative cosine before correction, including duplicates. It is
+absent otherwise. `margin_cosine` gives the smallest defined cosine and
+`margin_gradient_norm` the norm of that row (largest norm for ties or
+if no cosine is defined). Null gradients impose no constraint.
+
+Rust runs one batched reference backward, splitting the chart gradient
+by prompt before summing over shared parameters. For allowed training
+gradient `g` and allowed negative-gap gradients `h_i`, find the closest
+vector `p` to `g` satisfying `dot(p, h_i) >= 0` for all rows. Blend
+`g + strength * (p - g)` before normalization. Only full strength
+targets all these first-order constraints. Even then, a tied rival,
+curvature or rounding can still change a finite step. The per-row
+retention test is not replaced, and protecting a winner does not prove
+it correct.
+
+For `n` prompts and `s` slope parameters, the work check bounds `n*n*s`
+in addition to the chart, anchor and reference limits. Storage includes
+one gradient per prompt and the active orthogonal basis. The QR solver
+allows up to `3*n` axis constructions, including replacements; unresolved
+directions, a failed numerical check or exhausted work return an error
+instead of silently switching back to the mean.
+
+Two synthetic checks illustrate why this is opt-in:
+
+- In the example above **both** rows conflict. At strength 0.5 and
+  radius 0.125, the minimum retained ratio was about 0.99422 for the
+  mean and 0.99414 per prompt, with the same reported training CE.
+  Correcting individual slopes does not necessarily improve the worst
+  finite gap, especially after renormalizing a partial correction.
+- In the Rust test
+  `mirrored_poincare_keys_expose_a_conflict_hidden_by_the_mean`,
+  two keys lie on opposite sides of the query. Repeating the aligned
+  prompt hides a conflict in the mean. At full strength the per-prompt
+  update keeps a larger minimum ratio at the same radius (1/64), and
+  repeating that prompt does not change the returned weights.
+
+These are different fixtures and strengths, not an accuracy comparison
+or a rule for choosing a steering strength.
+
+### Compare finite steps before committing
+
+Use `margin_scope="paired"` when you can afford to check both
+directions on the **training-time** references. Continue with the same
+`bank` and `prompts` from [the two-row example](#separate-opposing-reference-prompts).
+Do not pass evaluation prompts: these logits influence the update.
+
+```python
+paired = bank.refine_chart_ranked(
+    q["windows"], [2, 5], prompts, [2, 4], radius=0.125, retain=0,
+    margin_steering=0.5, margin_scope="paired",
+)
+print(paired.applied_margin_scope, paired.radii_tried, paired.trials)
+print(paired.retained_margin, paired.proposal)
+next_bank = paired.bank
+```
+
+In Rust use `RankedChartUpdate::Paired(step)` for admission and execution.
+In WASM use `"paired"` as the scope argument to `refineChartRanked`;
+read `appliedMarginScope` and `radiiTried`. As before, free the result and
+the returned bank separately.
+
+1. Starting at the requested radius, score the two rounded charts from
+   the **same** initial weights. Skip null directions and score bitwise
+   identical endpoints only once per radius. The usual minimum training
+   CE improvement, per-row rank rule and optional unseen norm bound
+   apply independently to each endpoint.
+2. Among admissible candidates prefer the larger minimum retained ratio,
+   then lower training CE, then the mean direction. This prioritizes
+   retention over extra loss reduction. Only halve the radius if neither
+   qualifies. No comparison across different radii is made.
+3. `trials` counts scored endpoints (up to ten), `radii_tried` counts
+   tested radii (up to five). Rejection counts cover both directions.
+   The selected scope is `"mean"` or `"per_prompt"`, never `"paired"`.
+   It is absent if no step was applied or steering was off. The bank
+   records one refinement. Endpoint diagnostics describe the winner,
+   or the final rejected proposal if all failed.
+
+With multiple rows and positive steering, the shared training gradient
+and starting logits save work. The two reference pullbacks reuse their
+prefix but keep separate seeds: averaging already rounded gradients
+need not match the direct mean call. The cost is **four initial forwards
+plus two per scored endpoint**, and three backwards total. On this example
+the mean wins in eight forwards rather than ten for two separate calls.
+One reference row uses the mean path only, and zero strength uses the
+ordinary unsteered path. Admission includes both scopes; invalid input
+or a failed projection returns an error, not a single-scope fallback.
+
+### Keep the original gap across several updates
+
+Two calls with `retain=0.995` can each pass while retaining less than
+99.5% of the starting gap: the second call measures against the first
+call's bank. Use one bounded series on the **same training windows and
+reference prompts** instead. This does not evaluate held-out quality.
+
+```python
+prompt = prompts[:4]
+old = bank.prefill(prompt)
+series = bank.refine_chart_ranked(
+    q["windows"], [2, 5], prompts, [2, 4], radius=0.125, retain=0.995,
+    margin_steering=0.5, margin_scope="paired", max_steps=2,
+)
+print(series.applied_steps, series.initial_loss, series.final_loss)
+print(series.committed_margin, series.bank.forward_passes - bank.forward_passes)
+fresh = series.bank.prefill(prompt)
+print(old.next_logits(), fresh.next_logits())
+continued = fresh.with_suffix([7])
+```
+
+`max_steps` is 1 by default, at most 16. The initial winners and their
+individual gaps are captured once. At every update the current gradients
+and strongest challengers are recomputed. The radius search starts over
+at the requested radius. Every accepted endpoint must improve the current
+training loss and preserve each **initial** winner and gap fraction.
+Anchor drift and the optional unseen norm limit are per step, not cumulative.
+The first unsuccessful search ends the series. Invalid input or a numerical
+error returns no partial result; the input bank is immutable.
+
+The comparison uses each runtime's own logits. Even one float32 rounding
+step in the runner-up can matter when the initial gap is small: a change
+of `2.98e-8` divided by a gap of `0.0129` changes the ratio by about
+`2.31e-6`. Do not assume identical decisions across targets near the
+threshold. To investigate a discrepancy, compare both winning and rival
+logits before and after the update, not just the ratios.
+
+Read `applied_steps`, `final_loss` and `committed_margin` for the **returned
+bank**. The last is the minimum ratio across prompts at that endpoint,
+not the minimum across time. It is 1 if no ranked step was accepted and
+absent for unranked calls. Other diagnostics, including `applied`, `before`,
+`proposal`, `retained_margin` and `trials`, refer to the **last attempt**.
+For example, `applied=False` with `applied_steps=1` means the first update
+is kept and the second failed. The difference in bank `refinements` counts
+attempts. For paired steering with multiple rows, budget one initial
+reference forward, three forwards per attempt and two per scored trial.
+
+In Rust use `ranked_series_counts` and `refine_chart_ranked_steps` with
+the same arguments as the single-step methods plus a final step limit.
+In WASM pass the limit after the scope, e.g.
+`bank.refineChartRanked(windows, 2, 5, prompts, 2, 4, 0.125, 0.995,
+undefined, undefined, undefined, undefined, 0.5, "paired", 2)`.
+Read `appliedSteps`, `initialLoss`, `finalLoss`, and `committedMargin`.
+
+`bank.prefill` uses exact suffix recall, not nearby search. An unknown
+suffix gets the base product. Before copying IDs, the cache budget and
+prompt must admit the base and every registered metric. The cache keeps
+that one product even when appended IDs would recall another expert.
+Prefill again on a new bank to use its weights. The rank constraint is
+checked on the original full prompts, not on subsequent generated tokens.
+Rust and WASM require a cache budget in values, e.g. `bank.prefill(ids, 512)`
+for this fixture. Free each WASM bank, result and context separately.
+
+### Change training batches without resetting the gap floor
+
+Use a ranked session when successive batches have different tokens, row
+counts or lengths. The reference prompts still influence training: use
+training data only. This example continues from the two-row example above.
+
+```python
+from spiraltorch.nn import RankedChartSession
+
+root = bank.ranked_chart_session(
+    prompts, [2, 4], radius=0.125, retain=0.995,
+    margin_steering=0.5, margin_scope="paired",
+)
+assert isinstance(root, RankedChartSession) and root.last is None
+first = root.advance(q["windows"], [2, 5])
+if first.remaining_steps:
+    # The observed suffix is [2, 3, 4]; the final 5 is only the target.
+    changed = first.advance([2, 1, 2, 3, 4, 5], [1, 6])
+    report = changed.last
+    print(report.applied, report.initial_loss, report.final_loss)
+    print(changed.applied_steps, changed.committed_margin)
+    fresh = changed.bank.prefill(prompts[:4])
+```
+
+The root charges one reference forward and freezes the expert's initial
+winners, gaps, controls and feature spans. Each `advance` attempts one
+update on the new batch. All rows in that batch must share one suffix.
+Different batches may use different registered suffixes **only if they
+recall the same expert**. Unknown suffixes are errors, not fallback reads.
+The bank's routes and gates never change. Optional anchors and the unseen
+limit have the same per-update semantics as the fixed series.
+
+The session is immutable: assign the returned branch to continue. Calling
+`first.advance(...)` again makes a sibling, not a third update. A child
+keeps the fixed constraints, its current bank and the last batch report,
+not the earlier training windows or parent handles. A failed search keeps
+the previous committed margin and weights and closes that branch.
+An invalid batch raises an error and leaves the parent usable. Stop when
+`remaining_steps` reaches zero (first rejection or 16 accepted batches).
+Starting a new session intentionally captures a new baseline.
+
+Compare `last.initial_loss` and `last.final_loss` **within one batch**.
+The report's `applied_steps` is 0 or 1. The session's `applied_steps` is
+cumulative, and its `committed_margin` is relative to the original root.
+The latter is 1 before the first update. Reference retention is not a
+claim about loss on previous batches, held-out quality, or generated text.
+
+In Rust use `bank.ranked_chart_session((refs, [2, 4]), None, update)?`
+then `root.advance(windows, [2, 5])?`; `last()` borrows the last report.
+In WASM use `bank.rankedChartSession(refs, 2, 4, 0.125, 0.995,
+undefined, undefined, undefined, undefined, 0.5, "paired")` and
+`root.advance(windows, 2, 5)`. Read `appliedSteps`, `committedMargin`,
+`remainingSteps` and `last` (initially undefined). Free each returned
+WASM session, report, bank and cache separately.
+
+### Save learned routes and reuse them on another host
+
+Use the same frozen model, charts and policy configuration on the receiver.
+Starting with `combined` and `q` from [Steer a step](#steer-a-step-before-shortening-it):
+
+```python
+empty = combined.policy_bank(1, suffix_len=3, separate_gates=True)
+trained = empty.step(q["windows"], [2, 5], intercept_rate=0.25, slope_rate=2)
+payload, expected_id = trained.checkpoint_with_id()
+# Keep the trusted ID separately from the bytes.
+loaded = empty.restore_checkpoint(payload, expected_id)
+cache = loaded.prefill([8, 2, 3, 4])
+assert cache.next_logits() == trained.prefill([8, 2, 3, 4]).next_logits()
+next_bank = loaded.step(q["windows"], [2, 5], intercept_rate=0.25, slope_rate=2)
+```
+
+In Rust use `let (bytes, id) = trained.checkpoint()?` and
+`empty.restore_checkpoint(&bytes, &id)?`. In WASM, `trained.checkpoint()`
+returns a handle with `payload` (a Uint8Array copy) and `id`. Call
+`empty.restoreCheckpoint(bytes, expectedId)` and free the handle and
+the new bank separately. None of these operations mutate the template.
+
+The v1 payload includes **suffix token IDs** (potentially sensitive),
+all learned gates, specialized chart weights, the last trial and counts.
+The template supplies the original charts, gains, masks and feature sources.
+Initial gate weights are replaced. The decoder, adapters, chart configuration,
+factor, suffix length, gate mode and host math policies must match.
+A digest checks integrity against a trusted ID; it does not authenticate
+the producer or prove the training history. Use a new cache after loading.
+
+Saving `session.bank` saves its committed bank, **not** a ranked session.
+Starting another session captures new reference gaps and a new step budget.
+Keep the original session for updates subject to its original constraints.
+
+### Compare ranked updates across native Python and WASM
+
+A one-ULP difference in a runner-up logit can grow when the winning gap
+is small and divided by its original value. For a matched host comparison,
+build both clients with `portable-host-lm`. This opt-in Cargo feature on
+`st-nn` bundles `portable-host-attention-exp` and `portable-host-gelu`.
+Both binding features enable `nn` and forward the choice to Rust. The
+attention reference and its backward pass use `libm::exp` (the forward
+recurrence stays f32); host GELU and its derivative use `libm::tanhf`.
+Defaults, the vocabulary readout policy and GPU shaders are unchanged.
+
+From the repository root, with an active Python virtual environment,
+the Rust WASM target and a matching wasm-bindgen CLI:
+
+```sh
+maturin develop --manifest-path bindings/st-py/Cargo.toml \
+  --no-default-features --features python-default,portable-host-lm
+cargo build -p spiraltorch-wasm --target wasm32-unknown-unknown \
+  --no-default-features --features nn,portable-host-lm
+work=$(mktemp -d)
+wasm-bindgen --target nodejs --out-dir "$work/node" \
+  "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/debug/spiraltorch_wasm.wasm"
+python -I bindings/st-wasm/tests/ranked_chart_portable.py > "$work/python.json"
+node bindings/st-wasm/tests/ranked_chart_portable.cjs \
+  "$work/node/spiraltorch_wasm.js" "$work/python.json" "$work/return.json"
+python -I bindings/st-wasm/tests/ranked_chart_portable.py \
+  --verify-return "$work/python.json" "$work/return.json"
+```
+
+The scripts check the actual model properties (`host_attention_exp`,
+`host_gelu_tanh`; JS: `hostAttentionExp`, `hostGeluTanh`) before training.
+Using only the tiny checked-in fixtures, they compare the first update
+and both second steps above. Scope, step count, radius, trials and forward
+counts must agree exactly. Losses, both gap ratios, the retained minimum,
+chart parameters, prompt logits and cached continuation logits must agree
+within `2e-6` absolute. The transfer check additionally requires identical
+fixed-bank bytes, one matching subsequent policy step from those bytes
+in WASM, and exact checkpoint identity, gate parameters and next logits on
+return to Python. Both clients branch from that same fixed bank with zero
+rates as a control: the route, candidate losses and chart must agree, but
+the gate and next logits must differ on this fixture. Python also checks
+the learned gate against a direct policy SGD step with last-token labels.
+Run without Python optimization flags so the checks cannot be disabled.
+This tests those host paths, not bitwise portability of arbitrary models,
+or WebGPU execution.
+
 ## Transfer a route to an unseen suffix
 
 `recall_nearby` is an opt-in inference read. Training and `recall` still use

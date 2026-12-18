@@ -40,7 +40,8 @@ pub use metric_encoder::{
     MetricProductContext, ProductMetric, ProductMetricAlignment, ProductMetricBank,
     ProductMetricBudget, ProductMetricChoice, ProductMetricFit, ProductMetricRace,
     ProductMetricRecall, ProductMetricRefinement, ProductMetricTracker, ProjectivePlaneChoice,
-    ProjectivePlaneProbe, ProjectiveTangentStep, RecallSource,
+    ProjectivePlaneProbe, ProjectiveTangentStep, RankedChartSession, RankedChartStep,
+    RankedChartUpdate, RecallSource,
 };
 pub use query_geometry::{
     QueryGeometryAdamW, QueryGeometryConfig, QueryGeometryLoss, QueryGeometryRead,

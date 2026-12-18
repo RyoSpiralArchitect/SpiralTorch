@@ -19,7 +19,7 @@ mod selection;
 mod tracker;
 pub use bank::{
     ProductMetricAlignment, ProductMetricBank, ProductMetricRecall, ProductMetricRefinement,
-    RecallSource,
+    RankedChartSession, RankedChartStep, RankedChartUpdate, RecallSource,
 };
 pub use bend::ProjectivePlaneProbe;
 pub use budget::ProductMetricBudget;

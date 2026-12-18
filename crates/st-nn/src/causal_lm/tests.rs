@@ -33,6 +33,8 @@ mod key_lag_cases;
 mod lm_router_cases;
 #[path = "metric_encoder_tests.rs"]
 mod metric_encoder_cases;
+#[path = "metric_encoder_tests/product/series.rs"]
+mod metric_series;
 #[path = "qkv_causal_tests.rs"]
 mod qkv_causal_cases;
 #[path = "qkv_document_tests.rs"]
@@ -51,6 +53,15 @@ fn config() -> serde_json::Value {
 }
 
 fn parameters() -> BTreeMap<String, (Vec<usize>, Vec<f32>)> {
+    decoder_parameters(4, |i, offset| {
+        ((i * 7 + offset * 3) as f32 * 0.23).sin() * 0.15
+    })
+}
+
+fn decoder_parameters(
+    width: usize,
+    value: impl Fn(usize, usize) -> f32,
+) -> BTreeMap<String, (Vec<usize>, Vec<f32>)> {
     let mut weights = BTreeMap::new();
     let mut add = |name: String, shape: Vec<usize>| {
         let count = shape.iter().product();
@@ -60,32 +71,32 @@ fn parameters() -> BTreeMap<String, (Vec<usize>, Vec<f32>)> {
                 if name.contains("ln_") && name.ends_with("weight") {
                     1.
                 } else {
-                    ((i * 7 + offset * 3) as f32 * 0.23).sin() * 0.15
+                    value(i, offset)
                 }
             })
             .collect();
         weights.insert(name, (shape, values));
     };
-    add("wte.weight".into(), vec![11, 4]);
-    add("wpe.weight".into(), vec![8, 4]);
+    add("wte.weight".into(), vec![11, width]);
+    add("wpe.weight".into(), vec![8, width]);
     for i in 0..2 {
         for norm in ["ln_1", "ln_2"] {
             for suffix in ["weight", "bias"] {
-                add(format!("h.{i}.{norm}.{suffix}"), vec![4]);
+                add(format!("h.{i}.{norm}.{suffix}"), vec![width]);
             }
         }
         for (name, input, output) in [
-            ("attn.c_attn", 4, 12),
-            ("attn.c_proj", 4, 4),
-            ("mlp.c_fc", 4, 16),
-            ("mlp.c_proj", 16, 4),
+            ("attn.c_attn", width, 3 * width),
+            ("attn.c_proj", width, width),
+            ("mlp.c_fc", width, 4 * width),
+            ("mlp.c_proj", 4 * width, width),
         ] {
             add(format!("h.{i}.{name}.weight"), vec![input, output]);
             add(format!("h.{i}.{name}.bias"), vec![output]);
         }
     }
-    add("ln_f.weight".into(), vec![4]);
-    add("ln_f.bias".into(), vec![4]);
+    add("ln_f.weight".into(), vec![width]);
+    add("ln_f.bias".into(), vec![width]);
     weights
 }
 

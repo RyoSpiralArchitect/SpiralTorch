@@ -863,7 +863,7 @@ class TestProjectedQueryMixture(unittest.TestCase):
         with self.assertRaises(ValueError):
             pair.fit_metric_policy(*args, 0, 1, intercept_rate=1, slope_rate=0, labels=[-100] * 10)
 
-    def test_metric_bank_recalls_observed_suffix_and_owns_returned_pair(self):
+    def metric_bank_inputs(self):
         c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
         q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
         model = self.model()
@@ -874,6 +874,372 @@ class TestProjectedQueryMixture(unittest.TestCase):
         )
         pair = chart.with_query_policy(gate).product(chart.with_chart_source("token"))
         args = (q["windows"], [2, 5])
+        return pair, args, chart, q
+
+    def test_metric_bank_steers_at_fixed_radius(self):
+        pair, args, _, _ = self.metric_bank_inputs()
+        prompt = [8, 2, 3, 4]
+        bank = pair.policy_bank(1, suffix_len=3, separate_gates=True)
+        bank = bank.step(*args, intercept_rate=0.25, slope_rate=2)
+
+        def fit(**options):
+            return bank.refine_chart_ranked(
+                *args, prompt, [1, 4], radius=0.125, retain=0, **options
+            )
+
+        def weights(state):
+            return state.recall(prompt)[1].parameters
+
+        plain, zero, guided = fit(), fit(margin_steering=0), fit(margin_steering=0.5)
+        self.assertEqual(weights(plain.bank), weights(zero.bank))
+        for result in (plain, zero):
+            self.assertIsNone(result.margin_cosine)
+            self.assertIsNone(result.margin_gradient_norm)
+            self.assertEqual(result.bank.forward_passes - bank.forward_passes, 4)
+        self.assertEqual(guided.bank.forward_passes - bank.forward_passes, 5)
+        self.assertTrue(-1 < guided.margin_cosine < 0)
+        self.assertGreater(guided.margin_gradient_norm, 0)
+        self.assertAlmostEqual(
+            guided.gradient_norm,
+            plain.gradient_norm * math.sqrt(1 - 0.75 * guided.margin_cosine**2),
+            places=12,
+        )
+        self.assertNotEqual(weights(plain.bank), weights(guided.bank))
+        for result in (plain, guided):
+            self.assertEqual(result.applied_radius, 0.125)
+            self.assertAlmostEqual(math.dist(weights(bank), weights(result.bank)), 0.125, places=6)
+            self.assertLess(result.proposal, result.before)
+        self.assertGreater(guided.retained_margin, plain.retained_margin)
+        for bad in (True, math.nan, math.inf, -1, 1.01, "1"):
+            with self.assertRaises((ValueError, TypeError)):
+                fit(margin_steering=bad)
+
+    def test_metric_bank_per_prompt_steering(self):
+        pair, args, _, _ = self.metric_bank_inputs()
+        bank = pair.policy_bank(1, suffix_len=3, separate_gates=True)
+        bank = bank.step(*args, intercept_rate=0.25, slope_rate=2)
+        a = [8, 2, 3, 4]
+        b = [1, 2, 3, 4]
+
+        def fit(refs, scope, strength=0.5):
+            return bank.refine_chart_ranked(
+                *args, refs, [len(refs) // 4, 4], radius=0.125, retain=0,
+                margin_steering=strength, margin_scope=scope,
+            )
+
+        def weights(result):
+            return result.bank.recall(a)[1].parameters
+
+        singles = [fit(ref, "mean") for ref in (a, b)]
+        worst = min(singles, key=lambda x: x.margin_cosine)
+        self.assertIsNone(worst.margin_conflicts)
+        self.assertLess(worst.margin_cosine, 0)
+        batch = fit(a + b, "per_prompt")
+        self.assertEqual(batch.margin_conflicts, sum(r.margin_cosine < 0 for r in singles))
+        self.assertAlmostEqual(batch.margin_cosine, worst.margin_cosine, places=6)
+        self.assertAlmostEqual(batch.margin_gradient_norm, worst.margin_gradient_norm, places=9)
+        self.assertEqual(batch.bank.forward_passes - bank.forward_passes, 3 + 2 * batch.trials)
+        self.assertTrue(batch.applied)
+        self.assertEqual(weights(batch), weights(fit(b + a, "per_prompt")))
+        repeated = fit(a + a, "per_prompt")
+        self.assertEqual(repeated.margin_conflicts, 2)
+        self.assertEqual(weights(repeated), weights(singles[0]))
+        off = fit(a + b, "per_prompt", 0)
+        self.assertIsNone(off.margin_conflicts)
+        self.assertEqual(off.bank.forward_passes - bank.forward_passes, 2 + 2 * off.trials)
+        for bad in ("", "MEAN", "per_prompt ", None, True, 1):
+            with self.assertRaises((ValueError, TypeError)):
+                fit(a + b, bad, 0)
+
+    def test_metric_bank_checkpoint_is_template_bound(self):
+        pair, args, _, _ = self.metric_bank_inputs()
+        empty = pair.policy_bank(1, suffix_len=3, separate_gates=True)
+        bank = empty.step(*args, intercept_rate=0.25, slope_rate=2)
+        payload, pin = bank.checkpoint_with_id()
+        self.assertIsInstance(payload, bytes)
+        self.assertEqual(pin, "sha256:" + hashlib.sha256(payload).hexdigest())
+        restored = empty.restore_checkpoint(payload, pin)
+        self.assertEqual(restored.checkpoint_with_id(), (payload, pin))
+        self.assertEqual(restored.losses, bank.losses)
+        self.assertEqual(restored.metrics, bank.metrics)
+        self.assertEqual(restored.prefill([8, 2, 3, 4]).next_logits(),
+                         bank.prefill([8, 2, 3, 4]).next_logits())
+        for bad in (bank, pair.policy_bank(0, suffix_len=3, separate_gates=True)):
+            with self.assertRaises(ValueError):
+                bad.restore_checkpoint(payload, pin)
+        with self.assertRaises(ValueError):
+            empty.restore_checkpoint(payload[:-1], pin)
+        with self.assertRaises(TypeError):
+            empty.restore_checkpoint(bytearray(payload), pin)
+        self.assertEqual(empty.contexts, 0)
+
+    def test_metric_bank_pairs_finite_endpoints(self):
+        pair, args, _, _ = self.metric_bank_inputs()
+        bank = pair.policy_bank(1, suffix_len=3, separate_gates=True)
+        bank = bank.step(*args, intercept_rate=0.25, slope_rate=2)
+        refs = [8, 2, 3, 4, 1, 2, 3, 4]
+
+        def fit(scope, retain=0, prompts=refs, **options):
+            return bank.refine_chart_ranked(
+                *args, prompts, [len(prompts) // 4, 4], radius=0.125, retain=retain,
+                margin_steering=0.5, margin_scope=scope, **options
+            )
+
+        def weights(state):
+            return state.recall(refs[:4])[1].parameters
+
+        mean, per, chosen = fit("mean"), fit("per_prompt"), fit("paired")
+        self.assertGreater(mean.retained_margin, per.retained_margin)
+        self.assertNotEqual(weights(mean.bank), weights(per.bank))
+        self.assertEqual(chosen.applied_margin_scope, "mean")
+        self.assertEqual((chosen.radii_tried, chosen.trials), (1, 2))
+        self.assertEqual(chosen.bank.forward_passes - bank.forward_passes, 8)
+        self.assertEqual(chosen.bank.refinements, bank.refinements + 1)
+        self.assertEqual(weights(chosen.bank), weights(mean.bank))
+        for field in ("proposal", "retained_margin", "gradient_norm", "margin_cosine",
+                      "margin_gradient_norm", "margin_conflicts", "applied_radius"):
+            self.assertEqual(getattr(chosen, field), getattr(mean, field))
+        # A later rejected endpoint must not replace the first valid endpoint.
+        between = (mean.retained_margin + per.retained_margin) / 2
+        one = fit("paired", between)
+        self.assertEqual((one.applied_margin_scope, one.rank_rejections), ("mean", 1))
+        self.assertEqual(weights(one.bank), weights(mean.bank))
+        half = fit("paired", 0.995)
+        self.assertEqual((half.applied_radius, half.radii_tried, half.trials), (0.0625, 2, 4))
+        self.assertEqual(weights(half.bank), weights(fit(half.applied_margin_scope, 0.995).bank))
+        stopped = fit("paired", 1)
+        self.assertEqual((stopped.applied_margin_scope, stopped.applied_radius), (None, 0))
+        self.assertEqual((stopped.trials, stopped.radii_tried, stopped.rank_rejections), (10, 5, 10))
+        self.assertEqual(stopped.bank.forward_passes - bank.forward_passes, 24)
+        self.assertEqual(weights(stopped.bank), weights(bank))
+        same = fit("paired", prompts=refs[:4] * 2)
+        self.assertEqual((same.applied_margin_scope, same.trials), ("mean", 1))
+        blocked = fit("paired", anchors=args[0], anchor_shape=args[1])
+        self.assertEqual((blocked.applied_margin_scope, blocked.radii_tried, blocked.trials),
+                         (None, 0, 0))
+
+    def test_ranked_session_across_batches(self):
+        pair, args, _, _ = self.metric_bank_inputs()
+        bank = pair.policy_bank(1, suffix_len=3, separate_gates=True)
+        bank = bank.step(*args, intercept_rate=0.25, slope_rate=2)
+        self.assertIn("RankedChartSession", INITIAL_NN_EXPORTS)
+        refs = [8, 2, 3, 4, 1, 2, 3, 4]
+        opts = dict(radius=0.125, retain=0.995, margin_steering=0.5, margin_scope="paired")
+        source = refs.copy()
+        root = bank.ranked_chart_session(source, [2, 4], **opts)
+        source[:] = [0] * len(source)
+        self.assertIsInstance(root, st.nn.RankedChartSession)
+        self.assertIsNone(root.last)
+        self.assertEqual(root.bank.forward_passes - bank.forward_passes, 1)
+        self.assertEqual((root.remaining_steps, root.committed_margin), (16, 1))
+        first = root.advance(*args)
+        fork = first.advance(*args)
+        fixed = bank.refine_chart_ranked(*args, refs, [2, 4], max_steps=2, **opts)
+        self.assertEqual(fork.bank.forward_passes, fixed.bank.forward_passes)
+        self.assertEqual(fork.committed_margin, fixed.committed_margin)
+        self.assertEqual(fork.bank.prefill(refs[:4]).next_logits(), fixed.bank.prefill(refs[:4]).next_logits())
+        branch = first.advance([2, 1, 2, 3, 4, 5], [1, 6])
+        self.assertEqual((branch.applied_steps, branch.remaining_steps), (2, 14))
+        self.assertIsInstance(branch.last, st.nn.ProductMetricRefinement)
+        self.assertLess(branch.last.final_loss, branch.last.initial_loss)
+        self.assertGreaterEqual(branch.committed_margin, opts["retain"])
+        self.assertNotEqual(branch.last.before, fork.last.before)
+        self.assertEqual(first.applied_steps, 1)
+        self.assertEqual(root.applied_steps, 0)
+        self.assertEqual(first.remaining_steps, 15)
+        with self.assertRaises(ValueError):
+            first.advance([1, 2, 3, 5, 4], [1, 5])
+        with self.assertRaises(ValueError):
+            bank.ranked_chart_session(refs, [2, 4], anchors=[1], **opts)
+        with self.assertRaises(ValueError):
+            bank.ranked_chart_session(refs, [2, 4], **{**opts, "margin_scope": "other"})
+        strict = bank.ranked_chart_session(refs, [2, 4], **{**opts, "retain": 1})
+        stopped = strict.advance(*args)
+        self.assertEqual((stopped.applied_steps, stopped.remaining_steps), (0, 0))
+        self.assertEqual(stopped.committed_margin, 1)
+        self.assertLess(stopped.last.retained_margin, stopped.committed_margin)
+        with self.assertRaisesRegex(ValueError, "closed"):
+            stopped.advance(*args)
+
+    def test_ranked_series_pins_original_margins_and_prefill_pins_the_bank(self):
+        pair, args, _, _ = self.metric_bank_inputs()
+        bank = pair.policy_bank(1, suffix_len=3, separate_gates=True)
+        bank = bank.step(*args, intercept_rate=0.25, slope_rate=2)
+        prompt = [8, 2, 3, 4]
+        refs = prompt + [1, 2, 3, 4]
+
+        def fit(state, retain=0.995, **kwargs):
+            return state.refine_chart_ranked(
+                *args, refs, [2, 4], radius=0.125, retain=retain,
+                margin_steering=0.5, margin_scope="paired", **kwargs
+            )
+
+        def ratio(state):
+            ratios = []
+            for ids in (refs[:4], refs[4:]):
+                base, now = (b.prefill(ids).next_logits() for b in (bank, state))
+                winner = base.index(max(base))
+
+                def gap(row):
+                    return row[winner] - max(row[:winner] + row[winner + 1:])
+
+                ratios.append(gap(now) / gap(base))
+            return min(ratios)
+
+        old = bank.prefill(prompt)
+        first = fit(bank)
+        rolling = fit(first.bank)
+        self.assertLess(ratio(rolling.bank), 0.995)
+        series = fit(bank, max_steps=2)
+        self.assertEqual(series.applied_steps, 2)
+        self.assertGreaterEqual(series.committed_margin, 0.995)
+        self.assertAlmostEqual(series.committed_margin, ratio(series.bank), places=6)
+        self.assertEqual(series.initial_loss, first.before)
+        self.assertLess(series.final_loss, first.final_loss)
+        self.assertLess(series.applied_radius, rolling.applied_radius)
+        self.assertEqual(series.bank.forward_passes - bank.forward_passes,
+                         7 + 2 * (first.trials + series.trials))
+        fresh = series.bank.prefill(prompt, max_cache_values=512)
+        self.assertNotEqual(old.next_logits(), fresh.next_logits())
+        for state, snapshot in ((bank, old), (series.bank, fresh)):
+            a, b = state.recall(prompt)
+            direct = a.product(b).prefill(prompt)
+            self.assertEqual(snapshot.next_logits(), direct.next_logits())
+            self.assertEqual(snapshot.with_suffix([7]).next_logits(), direct.with_suffix([7]).next_logits())
+
+        floor = fit(bank, 0).committed_margin
+        stopped = fit(bank, floor, max_steps=16)
+        self.assertFalse(stopped.applied)
+        self.assertEqual((stopped.applied_steps, stopped.bank.refinements), (1, 2))
+        self.assertLess(stopped.retained_margin, floor)
+        self.assertEqual(stopped.committed_margin, floor)
+        self.assertEqual(stopped.final_loss, stopped.before)
+        for bad in (0, 17, -1, True, 1.5, "2", 2**65):
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                fit(bank, max_steps=bad)
+        with self.assertRaises(ValueError):
+            bank.prefill(prompt, max_cache_values=1)
+
+    def test_metric_bank_ranked_refinement(self):
+        pair, args, _, _ = self.metric_bank_inputs()
+        prompt = [8, 2, 3, 4]
+        bank = pair.policy_bank(1, suffix_len=3, separate_gates=True)
+        bank = bank.step(*args, intercept_rate=0.25, slope_rate=2)
+
+        def logits(state):
+            left, right = state.recall(prompt)
+            return left.product(right).forward(prompt, [1, 4], last_only=True)[0]
+
+        base = logits(bank)
+        top = base.index(max(base))
+
+        def gap(z):
+            return z[top] - max(z[:top] + z[top + 1 :])
+
+        self.assertGreater(gap(base), 0)
+        for options in ({}, dict(anchors=[1], anchor_shape=[1, 1])):
+            fit = bank.refine_chart_ranked(
+                *args, prompt, [1, 4], radius=0.0625, retain=0.5, **options
+            )
+            after = logits(fit.bank)
+            self.assertEqual(fit.protected_rank, int(bool(options)))
+            self.assertIn(fit.trials, range(1, 6))
+            self.assertLessEqual(fit.rank_rejections, fit.trials)
+            self.assertEqual(fit.bank.forward_passes - bank.forward_passes, 2 + 2 * fit.trials)
+            self.assertGreaterEqual(gap(after), 0.5 * gap(base))
+            if fit.applied:
+                self.assertEqual(fit.applied_radius, 0.0625 / 2 ** (fit.trials - 1))
+                self.assertEqual(fit.retained_margin, gap(after) / gap(base))
+                self.assertLess(fit.proposal, fit.before)
+            else:
+                self.assertEqual((fit.applied_radius, after), (0, base))
+        # Full radius loses more than 0.18% of the gap; half stays inside.
+        fit = bank.refine_chart_ranked(*args, prompt, [1, 4], radius=0.125, retain=0.9982)
+        self.assertEqual((fit.applied_radius, fit.trials, fit.rank_rejections), (0.0625, 2, 1))
+        self.assertEqual(fit.retained_margin, gap(logits(fit.bank)) / gap(base))
+        self.assertGreaterEqual(fit.retained_margin, 0.9982)
+        self.assertLess(fit.proposal, fit.before)
+        refused = bank.refine_chart_ranked(*args, prompt, [1, 4], radius=0.125, retain=1)
+        self.assertEqual((refused.applied_radius, refused.trials, refused.rank_rejections), (0, 5, 5))
+        self.assertEqual(logits(refused.bank), base)
+        blocked = bank.refine_chart_ranked(
+            *args, prompt, [1, 4], radius=0.125, retain=1, anchors=args[0], anchor_shape=args[1]
+        )
+        self.assertEqual((blocked.trials, blocked.retained_margin, blocked.applied), (0, None, False))
+        self.assertEqual(bank.refinements, 0)
+        for options in (
+            dict(anchors=[1]),
+            dict(anchor_shape=[1, 1]),
+            dict(anchors=[], anchor_shape=[1, 1]),
+        ):
+            with self.assertRaises((ValueError, TypeError)):
+                bank.refine_chart_ranked(*args, prompt, [1, 4], radius=0.125, retain=0, **options)
+        for bad in (True, math.nan, math.inf, -1, 1.01):
+            with self.assertRaises((ValueError, TypeError)):
+                bank.refine_chart_ranked(*args, prompt, [1, 4], radius=0.125, retain=bad)
+        for refs in ([2, 3], [8, 2, 3, 5], [True, 2, 3, 4]):
+            with self.assertRaises((ValueError, TypeError)):
+                bank.refine_chart_ranked(*args, refs, [1, 4], radius=0.125, retain=0)
+
+    def test_metric_bank_ranked_slope_limit(self):
+        pair, args, _, _ = self.metric_bank_inputs()
+        bank = pair.policy_bank(1, suffix_len=1, separate_gates=True)
+        bank = bank.step(*args, intercept_rate=0.25, slope_rate=2)
+
+        def fit(limit=None, radius=0.125):
+            return bank.refine_chart_ranked(
+                *args, [4], [1, 1], radius=radius, retain=1, max_unseen_norm=limit
+            )
+
+        def slopes(state):
+            return state.recall([4])[1].parameters
+
+        plain = fit()
+        self.assertIsNone(plain.reference_rank)
+        self.assertIsNone(plain.visible_fraction)
+        self.assertIsNone(plain.unseen_norm)
+        self.assertEqual(plain.visibility_rejections, 0)
+        measured = fit(2)
+        self.assertEqual(slopes(plain.bank), slopes(measured.bank))
+        self.assertEqual((measured.reference_rank, measured.trials), (1, 1))
+        self.assertGreater(measured.unseen_norm, 0)
+        self.assertTrue(0 <= measured.visible_fraction < 1)
+
+        # Independent rank-one projection on the raw token-4 embedding.
+        fixture = FIXTURE.parents[1] / "st-wasm/tests/native_causal_lm_cache_fixture.json"
+        data = base64.b64decode(json.loads(fixture.read_text())["weights"])
+        header = 8 + struct.unpack_from("<Q", data)[0]
+        token = json.loads(data[8:header])["wte.weight"]
+        self.assertEqual((token["dtype"], token["shape"][1]), ("F32", 3))
+        x = struct.unpack_from("<3f", data, header + token["data_offsets"][0] + 4 * 3 * 4)
+        delta = [b - a for a, b in zip(slopes(bank), slopes(measured.bank), strict=True)]
+        self.assertEqual(delta[::4], [0, 0])
+        seen = total = 0.0
+        for offset in (1, 5):
+            row = delta[offset : offset + 3]
+            dot = sum(a * b for a, b in zip(row, x, strict=True))
+            seen += dot**2 / sum(a**2 for a in x)
+            total += sum(a**2 for a in row)
+        self.assertAlmostEqual(measured.unseen_norm, math.sqrt(total - seen), places=12)
+        self.assertAlmostEqual(measured.visible_fraction, math.sqrt(seen / total), places=12)
+        self.assertEqual(fit(measured.unseen_norm).applied_radius, 0.125)
+        limit = 0.75 * measured.unseen_norm
+        half = fit(limit)
+        self.assertEqual((half.applied_radius, half.trials), (0.0625, 2))
+        self.assertEqual((half.visibility_rejections, half.rank_rejections), (1, 0))
+        self.assertLessEqual(half.unseen_norm, limit)
+        self.assertEqual(half.retained_margin, 1)
+        self.assertEqual(slopes(half.bank), slopes(fit(radius=0.0625).bank))
+        blocked = fit(0)
+        self.assertEqual((blocked.applied, blocked.visibility_rejections), (False, 5))
+        self.assertEqual(slopes(blocked.bank), slopes(bank))
+        self.assertGreater(blocked.unseen_norm, 0)
+        for bad in (True, math.nan, math.inf, -1, "0"):
+            with self.assertRaises((ValueError, TypeError)):
+                fit(bad)
+
+    def test_metric_bank_recalls_observed_suffix_and_owns_returned_pair(self):
+        pair, args, chart, q = self.metric_bank_inputs()
         options = dict(intercept_rate=0.25, slope_rate=2)
         self.assertIn("ProductMetricBank", INITIAL_NN_EXPORTS)
         self.assertIn("ProductMetricRecall", INITIAL_NN_EXPORTS)

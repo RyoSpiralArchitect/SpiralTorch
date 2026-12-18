@@ -154,9 +154,61 @@ try {
             assert.equal(memoryGuard[field], referenceGuard[field]);
         }
         assert.deepEqual(fitChart(memoryGuard), fitChart(referenceGuard));
+        const rankReference = keep(ordinary.refineChartRanked(
+            Uint32Array.from(c.windows), 1, 5, fitPrompt, 1, 4, 0.125, 0.5, fitPrompt.slice(0, 2), 1, 2, 0.04, 0.5, 'per_prompt'));
+        const rankIds = new Uint32Array(wasm.memory.buffer, offset + 4, 5);
+        rankIds.set(c.windows);
+        const rankMemory = keep(learned.refineChartRanked(
+            rankIds, 1, 5, rankIds.subarray(0, 4), 1, 4, 0.125, 0.5, rankIds.subarray(0, 2), 1, 2, 0.04, 0.5, 'per_prompt'));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        assert.ok(rankMemory.referenceRank > 0);
+        assert.ok(rankMemory.marginGradientNorm >= 0);
+        assert.ok(Number.isInteger(rankMemory.marginConflicts));
+        for (const field of ['trials', 'radiiTried', 'appliedMarginScope', 'rankRejections', 'retainedMargin', 'appliedRadius',
+            'marginGradientNorm', 'marginCosine', 'marginConflicts',
+            'referenceRank', 'visibleFraction', 'unseenNorm', 'visibilityRejections',
+            'gradientNorm', 'protectedRank', 'anchorDrift', 'applied', 'proposal']) {
+            assert.equal(rankMemory[field], rankReference[field]);
+        }
+        assert.deepEqual(fitChart(rankMemory), fitChart(rankReference));
+        // The anchors alias the reference prompt. Overwrite both before the
+        // training batch and release the parent before reading the child.
+        const sharedRefs = new Uint32Array(wasm.memory.buffer, offset + 4, 4);
+        sharedRefs.set(fitPrompt);
+        const root = learned.rankedChartSession(sharedRefs, 1, 4, 0.125, 0.5,
+            sharedRefs.subarray(0, 2), 1, 2, 0.04, 0.5, 'per_prompt');
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        const training = new Uint32Array(wasm.memory.buffer, offset + 24, 5);
+        training.set(c.windows);
+        const advanced = keep(root.advance(training, 1, 5));
+        root.free();
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        const last = keep(advanced.last);
+        assert.deepEqual(fitChart(last), fitChart(rankReference));
+        for (const key of ['proposal', 'protectedRank', 'anchorDrift', 'gradientNorm',
+            'retainedMargin', 'applied', 'trials', 'unseenNorm', 'committedMargin']) {
+            assert.equal(last[key], rankReference[key]);
+        }
+        const paired = (ids, refs) => keep(learned.refineChartRanked(
+            ids, 1, 5, refs, 2, 4, 0.125, 0.5, ids.subarray(0, 2), 1, 2, 0.04, 0.5, 'paired', 2));
+        const baseline = paired(Uint32Array.from(c.windows), Uint32Array.from([...fitPrompt, ...fitPrompt]));
+        const pairedIds = new Uint32Array(wasm.memory.buffer, offset + 4, 9);
+        pairedIds.set([...fitPrompt, ...c.windows]);
+        const aliased = paired(pairedIds.subarray(4), pairedIds.subarray(0, 8));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        for (const field of ['trials', 'radiiTried', 'appliedMarginScope', 'proposal', 'retainedMargin',
+            'appliedSteps', 'initialLoss', 'finalLoss', 'committedMargin']) {
+            assert.equal(aliased[field], baseline[field]);
+        }
+        assert.deepEqual(fitChart(aliased), fitChart(baseline));
         const prompt = new Uint32Array(wasm.memory.buffer, offset + 4, 4);
         prompt.set(fitPrompt);
         const recalled = learned.recall(prompt).map(keep);
+        const view = new Uint32Array(wasm.memory.buffer, offset + 4, 4);
+        view.set(fitPrompt);
+        const cache = keep(learned.prefill(view, 512));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        assert.deepEqual(cache.nextLogits(), keep(ordinary.prefill(Uint32Array.from(fitPrompt), 512)).nextLogits());
         const searchIds = new Uint32Array(wasm.memory.buffer, offset + 4, 4);
         searchIds.set(c.windows.slice(0, 4));
         searchIds[3] = searchIds[3] ? 0 : 1;

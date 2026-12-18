@@ -11057,6 +11057,7 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
             "ProductMetricRecall",
             "ProductMetricAlignment",
             "ProductMetricRefinement",
+            "RankedChartSession",
             "ProjectivePlaneProbe",
             "ProjectivePlaneChoice",
             "ProjectiveTangentStep",

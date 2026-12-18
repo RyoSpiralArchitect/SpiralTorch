@@ -214,6 +214,24 @@ impl CausalLmRouter<'_> {
         primal: learning::TrainingPrimal,
         joint: Option<query_geometry::JointQkv<'_>>,
     ) -> CausalLmResult<CausalLmRouterLoss> {
+        self.finish_primal_with(prepared, primal, joint, |logits| {
+            learning::ordinary_loss_seed(
+                logits,
+                &prepared.labels,
+                prepared.objective.kernel_config(),
+            )
+        })
+    }
+
+    /// Alternate selected-logit objectives reuse the same vocabulary and
+    /// decoder pullback. The seed must cover exactly the selected rows.
+    pub(super) fn finish_primal_with(
+        &self,
+        prepared: &PreparedCausalWindow,
+        primal: learning::TrainingPrimal,
+        joint: Option<query_geometry::JointQkv<'_>>,
+        objective: impl FnOnce(&Tensor) -> CausalLmResult<(f32, Tensor)>,
+    ) -> CausalLmResult<CausalLmRouterLoss> {
         let m = self.model;
         let learning::TrainingPrimal {
             checkpoints,
@@ -222,11 +240,10 @@ impl CausalLmRouter<'_> {
             logits,
         } = primal;
         let (loss, d_normalized) = {
-            let (loss, seed) = learning::ordinary_loss_seed(
-                &logits,
-                &prepared.labels,
-                prepared.objective.kernel_config(),
-            )?;
+            let (loss, seed) = objective(&logits)?;
+            if seed.shape() != logits.shape() {
+                return Err("wrong router objective seed shape".into());
+            }
             if !loss.is_finite() {
                 return Err("nonfinite router training loss".into());
             }

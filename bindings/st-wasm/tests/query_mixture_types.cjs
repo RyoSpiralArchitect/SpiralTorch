@@ -58,6 +58,14 @@ pickedRight.free();
 product.selectMetricGradients(Uint32Array.of(1,2),1,2);
 const bank: ProductMetricBank = product.policyBank(0, 1, true);
 const trainedBank: ProductMetricBank = bank.step(Uint32Array.of(1,2),1,2,0,1);
+const checkpointBank = trainedBank.checkpoint();
+const restoredBank: ProductMetricBank = bank.restoreCheckpoint(checkpointBank.payload, checkpointBank.id);
+// @ts-expect-error a separately held ID is required
+bank.restoreCheckpoint(checkpointBank.payload);
+// @ts-expect-error checkpoint bytes are not a token buffer
+bank.restoreCheckpoint(Uint32Array.of(1), checkpointBank.id);
+restoredBank.free();
+checkpointBank.free();
 const bankWork: number[] = [bank.factor, bank.suffixLen, bank.contexts, bank.selected, bank.steps, bank.forwardPasses];
 const separate: boolean = bank.separateGates;
 const distancesInBank: string[] = bank.metrics;
@@ -69,6 +77,56 @@ const protectedFit: ProductMetricRefinement = trainedBank.refineChartProtected(
     Uint32Array.of(1,2), 1, 2, Uint32Array.of(3), 1, 1, 0.125);
 const protectedStats: number[] = [protectedFit.protectedRank, protectedFit.anchorDrift];
 protectedFit.free();
+const ranked: ProductMetricRefinement = trainedBank.refineChartRanked(
+    Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125, 0.5);
+const rankStats: number[] = [ranked.appliedRadius, ranked.rankRejections, ranked.trials];
+const session = trainedBank.rankedChartSession(Uint32Array.of(1), 1, 1, 0.125, 0.995,
+    null, undefined, undefined, undefined, 0.5, 'paired');
+const advanced: typeof session = session.advance(Uint32Array.of(1,2), 1, 2);
+const lastAttempt: ProductMetricRefinement | undefined = advanced.last;
+const sessionBank: ProductMetricBank = advanced.bank;
+const sessionCounts: number[] = [advanced.appliedSteps, advanced.remainingSteps, advanced.committedMargin];
+lastAttempt?.free();
+sessionBank.free();
+advanced.free();
+session.free();
+// @ts-expect-error a reference batch must be a Uint32Array
+trainedBank.rankedChartSession(new Float32Array(2), 1, 2, 0.125, 0.995);
+const retained: number | undefined = ranked.retainedMargin;
+const coverage: (number | undefined)[] = [ranked.referenceRank, ranked.visibleFraction, ranked.unseenNorm];
+const rejected: number = ranked.visibilityRejections;
+const direction: (number | undefined)[] = [ranked.marginGradientNorm, ranked.marginCosine];
+const conflicts: number | undefined = ranked.marginConflicts;
+const chosenScope: 'mean' | 'per_prompt' | undefined = ranked.appliedMarginScope;
+const radii: number = ranked.radiiTried;
+const seriesStats: number[] = [ranked.appliedSteps, ranked.initialLoss, ranked.finalLoss];
+const committed: number | undefined = ranked.committedMargin;
+const snapshotLogits: Float32Array = trainedBank.prefill(Uint32Array.of(1), 512).nextLogits();
+ranked.free();
+trainedBank.refineChartRanked(
+    Uint32Array.of(1,2), 1, 2, Uint32Array.of(1,1), 2, 1, 0.125, 0, null, undefined, undefined, 0.04, 0.5, 'paired', 2).free();
+// @ts-expect-error a step count must be numeric
+trainedBank.refineChartRanked(Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125, 0, null, undefined, undefined, 0.04, 0.5, 'paired', true);
+trainedBank.refineChartRanked(
+    Uint32Array.of(1,2), 1, 2, Uint32Array.of(1,1), 2, 1, 0.125, 0, null, undefined, undefined, 0.04, 0.5, 'paired').free();
+trainedBank.refineChartRanked(
+    Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125, 0, null, undefined, undefined, 0.04, 0.5, 'per_prompt').free();
+// @ts-expect-error unknown margin scopes cannot fall back to mean
+trainedBank.refineChartRanked(Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125, 0, null, undefined, undefined, 0.04, 0.5, 'other');
+trainedBank.refineChartRanked(
+    Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125, 0, undefined, undefined, undefined, 0.04, 0.5).free();
+// @ts-expect-error a steering strength must be numeric
+trainedBank.refineChartRanked(Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125, 0, null, undefined, undefined, 0.04, true);
+trainedBank.refineChartRanked(
+    Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125, 0, undefined, undefined, undefined, 0.04).free();
+// @ts-expect-error a supplied unseen slope limit must be numeric
+trainedBank.refineChartRanked(Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125, 0, null, undefined, undefined, "1");
+trainedBank.refineChartRanked(
+    Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125, 0, Uint32Array.of(3), 1, 1).free();
+// @ts-expect-error a numeric margin fraction is required
+trainedBank.refineChartRanked(Uint32Array.of(1,2), 1, 2, Uint32Array.of(1), 1, 1, 0.125);
+// @ts-expect-error references are token IDs
+trainedBank.refineChartRanked(Uint32Array.of(1,2), 1, 2, new Float32Array(1), 1, 1, 0.125, 0);
 // @ts-expect-error both anchor dimensions are required
 trainedBank.refineChartProtected(Uint32Array.of(1,2), 1, 2, Uint32Array.of(3), 1, 0.125);
 fitChart.free();
