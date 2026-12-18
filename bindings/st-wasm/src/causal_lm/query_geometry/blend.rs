@@ -2006,9 +2006,8 @@ impl QueryGeometryBlend {
         let n = self.0.pair_mass_logit_count(rows).map_err(js_error)?;
         let memory = wasm_bindgen::memory();
         let logits = crate::query_mixture::stable(logits, n, &memory)?;
-        let (pairs, _) = pinned(pairs)?;
-        let offsets =
-            crate::query_mixture::stable(offsets, pairs.len() / 2, &wasm_bindgen::memory())?;
+        let (pairs, count) = pinned(pairs)?;
+        let offsets = crate::query_mixture::stable(offsets, count / 2, &memory)?;
         let pairs = self.mass_pairs(&pairs)?;
         self.0
             .binding_prior_logits(rows, &logits.to_vec(), &pairs, &offsets.to_vec())
