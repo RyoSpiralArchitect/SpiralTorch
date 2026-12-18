@@ -87,7 +87,7 @@ pub(super) fn direction<T: Copy + Into<f64>>(
 
 impl QueryGeometryLoss {
     /// Mean gate features over queries with a non-ignored shifted target.
-    /// Head-major [H,D] for components or [H,1] for energy. This is distinct
+    /// Head-major `[H,D]` for components or `[H,1]` for energy. This is distinct
     /// from the causal running mean used to construct each innovation.
     pub fn feature_centers(&self) -> &[f32] {
         &self.centers

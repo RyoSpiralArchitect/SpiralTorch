@@ -134,9 +134,9 @@ fn pair_terms(square: f64, c: f64, a: f64, d: f64) -> (f64, f64, f64) {
     (4. * angle * angle / c, v, kernel)
 }
 
-/// Frozen [Poincare, tangent Euclidean] scores for the final Q queries
-/// against all S slots. Coordinates are [B,S,D], raw gains [H], output
-/// [B,H,Q,S,2]. The mask remains the attention operator's responsibility.
+/// Frozen `[Poincare, tangent Euclidean]` scores for the final Q queries
+/// against all S slots. Coordinates are `[B,S,D]`, raw gains `[H]`, output
+/// `[B,H,Q,S,2]`. The mask remains the attention operator's responsibility.
 /// No square position tape is built. Discard the output on error.
 pub fn metric_pair_rows(
     shape: [usize; 3],

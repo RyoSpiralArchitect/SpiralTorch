@@ -31,8 +31,8 @@ pub fn bounded_spec(shape: [usize; 5]) -> Result<QuerywiseMixtureSpec, &'static 
     Ok(spec)
 }
 
-/// Route with an optional shared [H,K] logit table. As in the byte decoder's
-/// query graph, add it to each packed [B,Q,H*K] row *before* the softmax.
+/// Route with an optional shared `[H,K]` logit table. As in the byte decoder's
+/// query graph, add it to each packed `[B,Q,H*K]` row *before* the softmax.
 /// Consume the client's projection copy so the broadcast needs no extra buffer.
 pub fn projected_mixture(
     spec: QuerywiseMixtureSpec,
@@ -56,7 +56,7 @@ pub fn projected_mixture(
     QuerywiseMixtureForward::from_projection(spec, components, &projection)
 }
 
-/// Pull back the additive table from [B,Q,H*K] to [H,K]. Use the same
+/// Pull back the additive table from `[B,Q,H*K]` to `[H,K]`. Use the same
 /// reduction tree as the resident pointwise add, not a sequential sum or mean.
 /// Also valid at a zero table when no shared logits were supplied.
 pub fn sum_for_shared_logits(
