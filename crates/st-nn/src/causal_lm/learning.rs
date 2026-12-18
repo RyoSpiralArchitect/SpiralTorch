@@ -3,6 +3,7 @@
 use super::*;
 use crate::geometry_artifact::GeometryAdapterTensorRole;
 use crate::geometry_runtime::{NativeGeometryBatch, ParameterGradients as Parameters};
+use crate::query_mixture::{ProjectedRouter, RouterGradients};
 use st_kernel_contracts::attention::attention_key_lag_vjp_reference;
 use std::collections::BTreeMap;
 
@@ -157,6 +158,7 @@ pub(super) enum DecoderTarget<'a> {
     Joint,
     Projection(&'a mut dyn projection_probe::ProjectionCapture),
     QkvWeight(&'a mut Option<Tensor>),
+    Router(&'a ProjectedRouter, &'a mut Option<RouterGradients>),
 }
 
 fn geometry_pullback(
@@ -173,7 +175,10 @@ fn geometry_pullback(
     if let Some(batch) = owned.as_ref().or(tape.as_ref()) {
         if matches!(
             target,
-            DecoderTarget::Lora | DecoderTarget::Projection(_) | DecoderTarget::QkvWeight(_)
+            DecoderTarget::Lora
+                | DecoderTarget::Projection(_)
+                | DecoderTarget::QkvWeight(_)
+                | DecoderTarget::Router(..)
         ) {
             let input = batch.vjp_input(upstream.data())?;
             if let Some(t) = trace {
@@ -697,12 +702,19 @@ impl NativeCausalLm {
         let mut parameters = std::array::from_fn(|_| BTreeMap::new());
         for index in (first_layer..self.config.layers).rev() {
             let input = checkpoints.pop().unwrap();
+            let pair_bias = match &target {
+                DecoderTarget::Router(router, _) if index == first_layer => {
+                    Some(router.mixture().output())
+                }
+                _ => None,
+            };
             let mut cache = self
-                .run_block(
+                .run_block_with_bias(
                     index,
                     input.clone(),
                     shape,
                     decoder::BlockPass::BackwardReplay,
+                    pair_bias,
                 )?
                 .cache
                 .unwrap();
@@ -763,11 +775,16 @@ impl NativeCausalLm {
         let reach_values = index > first_layer
             || matches!(target, DecoderTarget::QkvWeight(_))
             || matches!(target,DecoderTarget::Projection(p) if p.site()!=CausalLmProjectionSite::Output);
-        let value_side = if reach_values {
+        // The attention-valued side read depends on the score router. A
+        // fixed or uniform read only depends on V, which stays frozen here.
+        let value_side = if reach_values || matches!(target, DecoderTarget::Router(..)) {
             cache
                 .mlp_geometry
                 .as_ref()
                 .and_then(|b| b.value_read_route().map(|r| (b, r)))
+                .filter(|(_, r)| {
+                    reach_values || *r == crate::geometry_artifact::AttentionValueRoute::Attention
+                })
                 .map(|(b, r)| b.vjp_value_source(residual.data()).map(|g| (r, g)))
                 .transpose()?
         } else {
@@ -832,6 +849,20 @@ impl NativeCausalLm {
             d_merge = d_merge.add_with_backend(extra, TensorUtilBackend::Cpu)?;
         }
         let [d_heads] = self.split_heads::<1>(&d_merge, shape)?;
+        if let DecoderTarget::Router(router, result) = target {
+            if index == first_layer {
+                let local = router.mixture().backward_attention(
+                    self.attention_spec(index, shape)?,
+                    &cache.qkv[0],
+                    &cache.qkv[1],
+                    &cache.qkv[2],
+                    &d_heads,
+                    self.key_lag_at(index),
+                )?;
+                **result = Some(router.gradients(local));
+                return Ok(None);
+            }
+        }
         let mut d_qkv = attention_key_lag_vjp_reference(
             self.attention_spec(index, shape)?,
             &cache.qkv[0],

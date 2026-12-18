@@ -5,7 +5,9 @@ use thiserror::Error;
 
 mod exact;
 mod querywise;
-pub use querywise::{QuerywiseMixtureForward, QuerywiseMixtureSpec, QuerywiseMixtureVjp};
+pub use querywise::{
+    QuerywiseMixtureForward, QuerywiseMixtureSpec, QuerywiseMixtureVjp, QuerywiseProjectionVjp,
+};
 
 pub const MAX_COMPONENTS: usize = 8;
 
@@ -91,16 +93,24 @@ impl HeadwiseMixtureForward {
         input: &[f32],
         logits: &[f32],
     ) -> Result<Self, MixtureError> {
+        Self::from_rows(spec, input, logits, |h| h)
+    }
+
+    fn from_rows(
+        spec: HeadwiseMixtureSpec,
+        input: &[f32],
+        logits: &[f32],
+        source_row: impl Fn(usize) -> usize,
+    ) -> Result<Self, MixtureError> {
         spec.validate_lengths(input.len(), logits.len())?;
         for &v in input.iter().chain(logits) {
             finite(v)?;
         }
         let [_, heads, positions, components] = spec.shape;
         let mut weights = vec![0.; logits.len()];
-        for (row, weight) in logits
-            .chunks_exact(components)
-            .zip(weights.chunks_exact_mut(components))
-        {
+        for (h, weight) in weights.chunks_exact_mut(components).enumerate() {
+            let start = source_row(h) * components;
+            let row = &logits[start..start + components];
             let maximum = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut total = 0.;
             for (w, &v) in weight.iter_mut().zip(row) {
@@ -140,37 +150,57 @@ impl HeadwiseMixtureForward {
     /// rounding once to f32 after all component, position and batch cancellation.
     /// This does not make the softmax weights themselves exact real numbers.
     pub fn backward(&self, seed: &[f32]) -> Result<HeadwiseMixtureVjp, MixtureError> {
+        self.backward_rows(seed, |h| h)
+    }
+
+    fn backward_rows(
+        &self,
+        seed: &[f32],
+        destination_row: impl Fn(usize) -> usize,
+    ) -> Result<HeadwiseMixtureVjp, MixtureError> {
         if seed.len() != self.spec.output_len() {
             return Err(MixtureError::Length);
         }
         for &s in seed {
             finite(s)?;
         }
-        let [_, heads, positions, components] = self.spec.shape;
+        let [batch, heads, positions, components] = self.spec.shape;
         let mut input = vec![0.; self.spec.len];
-        let mut reduced = vec![exact::RouterSum::default(); self.spec.router_len()];
-        for (i, &s) in seed.iter().enumerate() {
-            let h = i / positions % heads;
-            let row = &self.input[i * components..(i + 1) * components];
+        let mut logits = vec![0.; self.spec.router_len()];
+        // A query-local router can have B*H*Q groups. Finish one at a time,
+        // keeping every batch and position in the same exact sum until then.
+        for h in 0..heads {
+            let mut reduced: [exact::RouterSum; MAX_COMPONENTS] = Default::default();
             let weights = &self.weights[h * components..(h + 1) * components];
-            for k in 0..components {
-                input[i * components + k] = finite(s * weights[k])?;
-                // Retain primitive products across both component and position
-                // cancellation, including the final router weight before rounding.
-                for (j, (&x, &w)) in row.iter().zip(weights).enumerate() {
-                    if j == k {
-                        continue;
+            for b in 0..batch {
+                let start = (b * heads + h) * positions;
+                for (p, &s) in seed[start..start + positions].iter().enumerate() {
+                    let offset = (start + p) * components;
+                    let row = &self.input[offset..offset + components];
+                    for (k, &wk) in weights.iter().enumerate() {
+                        input[offset + k] = finite(s * wk)?;
+                        if s == 0. || wk == 0. {
+                            continue;
+                        }
+                        // Each unordered pair contributes +/- s*wk*wj*(xk-xj).
+                        // Keep the two products separate: xk-xj can overflow f32.
+                        let (previous, current) = reduced.split_at_mut(k);
+                        for (j, other) in previous.iter_mut().enumerate() {
+                            let wj = weights[j];
+                            if wj == 0. || row[k] == row[j] {
+                                continue;
+                            }
+                            current[0].exchange(other, [s, wk, wj, row[k]]);
+                            other.exchange(&mut current[0], [s, wk, wj, row[j]]);
+                        }
                     }
-                    let total = &mut reduced[h * components + k];
-                    total.product([s, weights[k], w, row[k]], false);
-                    total.product([s, weights[k], w, x], true);
                 }
             }
+            let start = destination_row(h) * components;
+            for (k, total) in reduced[..components].iter().enumerate() {
+                logits[start + k] = finite(total.total())?;
+            }
         }
-        let logits = reduced
-            .iter()
-            .map(|g| finite(g.total()))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(HeadwiseMixtureVjp { input, logits })
     }
 }
@@ -178,6 +208,60 @@ impl HeadwiseMixtureForward {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_router_matches_closed_form_for_every_channel_count() {
+        for k in 2..=MAX_COMPONENTS {
+            let spec = HeadwiseMixtureSpec::new([2, 1, 2, k]).unwrap();
+            let scores: Vec<_> = (0..k).map(|i| (i % 3) as f32 - 1.).collect();
+            let f = HeadwiseMixtureForward::new(spec, &scores.repeat(4), &vec![0.; k]).unwrap();
+            let large = 2f32.powi(120);
+            let g = f.backward(&[large, -0., 1., -large]).unwrap();
+            // The seeds sum to 1. For constant weight w the derivative is
+            // w^2 (k*x_i - sum(x)); the small integer factor fits exactly in f64
+            // even after multiplying two stored binary32 weights.
+            let w = f64::from(1.0f32 / k as f32);
+            let sum = scores.iter().sum::<f32>();
+            for (&x, &logit) in scores.iter().zip(&g.logits) {
+                let expected = (w * w * f64::from(k as f32 * x - sum)) as f32;
+                assert_eq!(logit.to_bits(), expected.to_bits(), "k={k}");
+            }
+            assert!(g.input[k..2 * k]
+                .iter()
+                .all(|x| x.to_bits() == (-0.0f32).to_bits()));
+        }
+    }
+
+    #[test]
+    fn opposite_logits_do_not_round_component_differences_early() {
+        let spec = HeadwiseMixtureSpec::new([1, 2, 1, 2]).unwrap();
+        let tape =
+            HeadwiseMixtureForward::new(spec, &[f32::MAX, -f32::MAX, 0., 1.], &[0.; 4]).unwrap();
+        let g = tape.backward(&[1., f32::from_bits(1)]).unwrap();
+        assert_eq!(g.logits[..2], [f32::MAX / 2., -f32::MAX / 2.]);
+        assert_eq!(g.logits[2].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(g.logits[3].to_bits(), 0);
+    }
+
+    #[test]
+    fn exact_scratch_is_local_to_a_head_not_a_batch_or_position() {
+        let spec = HeadwiseMixtureSpec::new([3, 2, 2, 2]).unwrap();
+        let x = [0., 2., 1., 5., 4., 0., 9., 1.].repeat(3);
+        let large = 2f32.powi(120);
+        let seed = [
+            large, large, -large, large, 2., 3., -1., 4., -large, -large, large, -large,
+        ];
+        let f = HeadwiseMixtureForward::new(spec, &x, &[0.; 4]).unwrap();
+        let g = f.backward(&seed).unwrap();
+        assert_eq!(g.logits, [-4., 4., 7., -7.]);
+        let (rows, remainder) = g.input.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        assert_eq!(rows.len(), seed.len());
+        for (&row, s) in rows.iter().zip(seed) {
+            assert_eq!(row, [s * 0.5; 2]);
+        }
+        assert_eq!(f.backward(&[0.; 12]).unwrap().logits, [0.; 4]);
+    }
 
     #[test]
     fn nested_cancellation_retains_a_finite_router_gradient() {

@@ -2,6 +2,7 @@
 use crate::channel_affine::{dimension, reject_bool};
 use crate::geometry_artifact::PyGeometryAdapterArtifact;
 use crate::geometry_runtime::{adamw_step, PyNativeGeometryAdamW};
+use crate::nn::query_mixture::{PyGradients, PyMixture};
 use crate::weights::{PyNdTensor, PySafeTensorArchive};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -31,6 +32,9 @@ mod prefix_metric;
 mod projection_probe;
 mod qkv;
 mod qkv_session;
+pub(crate) mod query_geometry;
+mod router_cache;
+pub(crate) use router_cache::PyRouterContext;
 mod scalar_output;
 mod session;
 mod session_input;
@@ -2454,6 +2458,90 @@ impl PyNativeCausalLm {
                 .next_token_loss_with_objective(&windows, shape, labels.as_deref(), objective)
         })
         .map_err(error)
+    }
+
+    /// Bind [heads,1+head_dim] innovation parameters to this model snapshot.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (layer, parameters, *, curvature, radius, raw_gain, decay))]
+    fn query_geometry(
+        &self,
+        layer: &Bound<'_, PyAny>,
+        parameters: &Bound<'_, PyAny>,
+        curvature: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+        raw_gain: &Bound<'_, PyAny>,
+        decay: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyGate> {
+        query_geometry::bind(
+            &self.inner,
+            layer,
+            parameters,
+            curvature,
+            radius,
+            raw_gain,
+            decay,
+        )
+    }
+
+    /// Start one routed sequence. Budget includes persistent router state.
+    #[pyo3(signature = (layer, router, prompt_ids, *, max_cache_values=None))]
+    fn router_prefill(
+        &self,
+        py: Python<'_>,
+        layer: &Bound<'_, PyAny>,
+        router: &PyMixture,
+        prompt_ids: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRouterContext> {
+        PyRouterContext::prefill(&self.inner, py, layer, router, prompt_ids, max_cache_values)
+    }
+
+    /// Read [B,V] or [B*T,V] flat logits without installing the route on the model.
+    #[pyo3(signature = (layer, router, input_ids, *, last_only=true))]
+    fn router_logits(
+        &self,
+        py: Python<'_>,
+        layer: &Bound<'_, PyAny>,
+        router: &PyMixture,
+        input_ids: &Bound<'_, PyAny>,
+        last_only: bool,
+    ) -> PyResult<Vec<f32>> {
+        let plan = self
+            .inner
+            .router(dimension(layer)?, &router.inner)
+            .map_err(error)?;
+        let ids = tokens(input_ids, plan.input_count(last_only).map_err(error)?)?;
+        py.detach(|| plan.logits(&ids, last_only).map(|x| x.data().to_vec()))
+            .map_err(error)
+    }
+
+    /// Return (mean CE, selected token count, router gradients) for [B,T+1] IDs.
+    #[pyo3(signature = (layer, router, windows, *, labels=None))]
+    fn router_loss_gradients(
+        &self,
+        py: Python<'_>,
+        layer: &Bound<'_, PyAny>,
+        router: &PyMixture,
+        windows: &Bound<'_, PyAny>,
+        labels: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(f32, usize, PyGradients)> {
+        let plan = self
+            .inner
+            .router(dimension(layer)?, &router.inner)
+            .map_err(error)?;
+        let count = plan.loss_input_count(labels.is_some()).map_err(error)?;
+        let ids = tokens(windows, count)?;
+        let labels = loss_labels(labels, count)?;
+        let result = py
+            .detach(|| plan.loss_gradients(&ids, labels.as_deref()))
+            .map_err(error)?;
+        Ok((
+            result.loss,
+            result.target_tokens,
+            PyGradients {
+                inner: result.gradients,
+            },
+        ))
     }
 }
 

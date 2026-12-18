@@ -86,9 +86,14 @@ fn narrow(v: f64) -> Result<f32, PoincareError> {
 }
 
 fn ball_margin(row: &[f32], curvature_magnitude: f64) -> f64 {
+    margin_with_scratch(row, curvature_magnitude, &mut Vec::new())
+}
+
+fn margin_with_scratch(row: &[f32], curvature_magnitude: f64, partials: &mut Vec<f64>) -> f64 {
     // f32 squares are exact in f64. Preserve the residual of multiplying by
     // curvature, then sum signed terms before narrowing the tiny ball margin.
-    let mut partials = vec![1f64];
+    partials.clear();
+    partials.push(1.);
     for &x in row {
         let square = f64::from(x) * f64::from(x);
         let product = curvature_magnitude * square;
@@ -113,6 +118,90 @@ fn ball_margin(row: &[f32], curvature_magnitude: f64) -> f64 {
         }
     }
     partials.iter().sum()
+}
+
+// Keep the forward distance identical for the training tape and cached rows.
+// Also return v and the radial derivative factor used by the full pullback.
+fn pair_terms(square: f64, c: f64, a: f64, d: f64) -> (f64, f64, f64) {
+    let v = c * square / (a * d);
+    let root = v.sqrt();
+    let angle = root.asinh();
+    let kernel = if v == 0. {
+        1.
+    } else {
+        angle / (root * (1. + v).sqrt())
+    };
+    (4. * angle * angle / c, v, kernel)
+}
+
+/// Frozen [Poincare, tangent Euclidean] scores for the final Q queries
+/// against all S slots. Coordinates are [B,S,D], raw gains [H], output
+/// [B,H,Q,S,2]. The mask remains the attention operator's responsibility.
+/// No square position tape is built. Discard the output on error.
+pub fn metric_pair_rows(
+    [batch, steps, dim]: [usize; 3],
+    queries: usize,
+    curvature: f32,
+    coordinates: &[f32],
+    raw_gain: &[f32],
+    output: &mut [f32],
+) -> Result<(), PoincareError> {
+    let heads = raw_gain.len();
+    if [batch, steps, dim, queries, heads].contains(&0) || queries > steps {
+        return Err(PoincareError::Shape);
+    }
+    if !curvature.is_finite() || curvature >= 0. {
+        return Err(PoincareError::Curvature);
+    }
+    let count = |dims: &[usize]| {
+        dims.iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
+            .ok_or(PoincareError::Overflow)
+    };
+    if coordinates.len() != count(&[batch, steps, dim])?
+        || output.len() != count(&[batch, heads, queries, steps, 2])?
+    {
+        return Err(PoincareError::Length);
+    }
+    if coordinates.iter().chain(raw_gain).any(|x| !x.is_finite()) {
+        return Err(PoincareError::NonFinite);
+    }
+    let c = -f64::from(curvature);
+    let gains: Vec<_> = raw_gain.iter().map(|&r| gain(r).0).collect();
+    let mut margins = Vec::with_capacity(steps);
+    let mut scratch = Vec::new();
+    for (b, points) in coordinates.chunks_exact(steps * dim).enumerate() {
+        margins.clear();
+        for row in points.chunks_exact(dim) {
+            let margin = margin_with_scratch(row, c, &mut scratch);
+            if margin <= 0. {
+                return Err(PoincareError::Domain);
+            }
+            margins.push(margin);
+        }
+        for local in 0..queries {
+            let q = steps - queries + local;
+            let query = &points[q * dim..(q + 1) * dim];
+            for (k, key) in points.chunks_exact(dim).take(q + 1).enumerate() {
+                let square: f64 = query
+                    .iter()
+                    .zip(key)
+                    .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+                    .sum();
+                let distance = pair_terms(square, c, margins[q], margins[k]).0;
+                for (h, &g) in gains.iter().enumerate() {
+                    let i = ((b * heads + h) * queries + local) * steps + k;
+                    output[2 * i] = narrow(-g * distance)?;
+                    output[2 * i + 1] = narrow(-g * (4. * square))?;
+                }
+            }
+            for h in 0..heads {
+                let start = ((b * heads + h) * queries + local) * steps;
+                output[2 * (start + q + 1)..2 * (start + steps)].fill(0.);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -165,15 +254,7 @@ impl PoincareBiasForward {
                         .zip(&coordinates[ki..ki + cols])
                         .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
                         .sum();
-                    let v = c * square / (a * d);
-                    let root = v.sqrt();
-                    let angle = root.asinh();
-                    let kernel = if v == 0. {
-                        1.
-                    } else {
-                        angle / (root * (1. + v).sqrt())
-                    };
-                    let distance = 4. * angle * angle / c;
+                    let (distance, v, kernel) = pair_terms(square, c, a, d);
                     pairs[(b * time + q) * time + k] = [
                         distance,
                         8. * kernel / (a * d),

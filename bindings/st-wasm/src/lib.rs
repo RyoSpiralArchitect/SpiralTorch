@@ -22,6 +22,8 @@ mod imaginary_time_schrodinger;
 #[cfg(all(target_arch = "wasm32", feature = "nn"))]
 mod language_supervision;
 mod periodicity;
+#[cfg(all(target_arch = "wasm32", feature = "nn"))]
+mod query_mixture;
 mod rank_adaptation;
 mod rank_plan;
 mod repetition_unlikelihood;
@@ -73,6 +75,8 @@ mod utils;
 mod wave_gate_learning;
 #[cfg(all(target_arch = "wasm32", feature = "nn"))]
 pub use nn_resident::*;
+#[cfg(all(target_arch = "wasm32", feature = "nn"))]
+pub use query_mixture::*;
 #[cfg(all(target_arch = "wasm32", feature = "nn"))]
 pub use wave_gate_learning::*;
 #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]

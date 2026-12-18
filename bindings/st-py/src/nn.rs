@@ -1,5 +1,8 @@
 use pyo3::prelude::*;
 #[cfg(feature = "nn")]
+pub(crate) mod query_mixture;
+
+#[cfg(feature = "nn")]
 use pyo3::types::PyAny;
 #[cfg(feature = "nn")]
 use pyo3::types::PyDict;
@@ -10948,6 +10951,7 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
     let module = PyModule::new(py, "nn")?;
     module.add("__doc__", "SpiralTorch neural network primitives")?;
     crate::nn_resident::register(&module)?;
+    query_mixture::register(&module)?;
     module.add_class::<PyIdentity>()?;
     module.add_class::<PyLinear>()?;
     module.add_class::<PyLoraLinear>()?;
@@ -11034,6 +11038,13 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
         "__all__",
         vec![
             "InferencePlan",
+            "ProjectedQueryMixture",
+            "ProjectedQueryAttention",
+            "ProjectedQueryGradients",
+            "ProjectedQueryContext",
+            "QueryGeometryRouter",
+            "QueryGeometryLoss",
+            "QueryGeometryContext",
             "AttentionInferencePlan",
             "ResidentAttentionTraining",
             "AttentionForward",

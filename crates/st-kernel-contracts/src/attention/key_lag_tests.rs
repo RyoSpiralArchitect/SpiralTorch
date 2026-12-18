@@ -45,6 +45,9 @@ fn lag_matches_materialized_keys_and_their_scatter_adjoint() {
         assert_eq!(actual.value, refg.value);
         assert_eq!(actual.z_bias, refg.z_bias);
         assert_eq!(actual.pair_bias, refg.pair_bias);
+        let pair =
+            attention_key_lag_pair_vjp_reference(spec, &q, &k, &v, Some(&z), &p, &up, lag).unwrap();
+        assert_eq!(Some(pair), actual.pair_bias);
         let mut scatter = vec![0f64; 32];
         for c in 0..4 {
             for j in 0usize..4 {
@@ -86,6 +89,109 @@ fn lag_matches_materialized_keys_and_their_scatter_adjoint() {
     assert_eq!(
         attention_key_lag_vjp_reference(noncausal, &q, &k, &v, None, None, &up, 1).unwrap_err(),
         AttentionError::KeyLagMask
+    );
+}
+
+#[test]
+fn cancellation_across_slots_precedes_division_for_the_query_and_reused_key() {
+    let spec = AttentionSpec::new(
+        &[1, 1, 1, 1],
+        &[1, 1, 5, 1],
+        &[1, 1, 5, 1],
+        1.,
+        AttentionMask::Causal { query_offset: 4 },
+    )
+    .unwrap();
+    let big = 2f32.powi(100);
+    let values = [1., 2., -3., 0., 0.];
+    let g = attention_vjp_reference(spec, &[0.], &[big; 5], &values, None, None, &[big]).unwrap();
+    assert_eq!(g.query, [0.]);
+    let g = attention_key_lag_vjp_reference(spec, &[big], &[0.; 5], &values, None, None, &[big], 4)
+        .unwrap();
+    assert_eq!(g.key, [0.; 5]);
+}
+
+#[test]
+fn subtracting_a_large_peak_value_must_not_erase_a_unit_contrast() {
+    let spec = AttentionSpec::new(
+        &[1, 1, 1, 2],
+        &[1, 1, 2, 2],
+        &[1, 1, 2, 2],
+        1.,
+        AttentionMask::None,
+    )
+    .unwrap();
+    let big = 2f32.powi(60);
+    let v = [big, -big, 1., 0.];
+    let p = [0.; 2];
+    for (gap, scale) in [(0., 1.), (40., big)] {
+        let seed = [scale; 2];
+        let q = [1., 0.];
+        let k = [gap, 0., 0., 0.];
+        let full = attention_vjp_reference(spec, &q, &k, &v, None, Some(&p), &seed).unwrap();
+        let pair =
+            attention_key_lag_pair_vjp_reference(spec, &q, &k, &v, None, &p, &seed, 0).unwrap();
+        let e = adjoint_exp(-f64::from(gap));
+        let expected = (f64::from(scale) * e / (1. + e).powi(2)) as f32;
+        assert_eq!(pair, [-expected, expected]);
+        assert_eq!(full.pair_bias.unwrap(), pair);
+    }
+}
+
+#[test]
+fn dominant_key_retains_the_opposite_of_the_tail_even_with_a_common_value() {
+    let spec = AttentionSpec::new(
+        &[1, 1, 1, 2],
+        &[1, 1, 2, 2],
+        &[1, 1, 2, 2],
+        1.,
+        AttentionMask::Causal { query_offset: 1 },
+    )
+    .unwrap();
+    for peak in [0, 1] {
+        let q = [1., 0.];
+        let mut k = [0.; 4];
+        k[peak * 2] = 40.;
+        let v = [1e25, 1., 1e25, 0.];
+        let seed = [1., 1e18];
+        let p = [0.; 2];
+        let full =
+            attention_key_lag_vjp_reference(spec, &q, &k, &v, None, Some(&p), &seed, 0).unwrap();
+        let pair =
+            attention_key_lag_pair_vjp_reference(spec, &q, &k, &v, None, &p, &seed, 0).unwrap();
+        let e = adjoint_exp(-40.);
+        let expected = (f64::from(seed[1]) * e / (1. + e).powi(2)) as f32;
+        assert!(expected > 4.);
+        assert_eq!(pair, [expected, -expected]);
+        assert_eq!(full.pair_bias.unwrap(), pair);
+        assert_eq!(full.key, [expected, 0., -expected, 0.]);
+    }
+}
+
+#[test]
+fn frozen_inputs_do_not_require_representable_input_gradients() {
+    let spec = AttentionSpec::new(
+        &[1, 1, 1, 1],
+        &[1, 1, 2, 1],
+        &[1, 1, 2, 1],
+        1.,
+        AttentionMask::Causal { query_offset: 1 },
+    )
+    .unwrap();
+    let (q, k, v, p) = ([0.], [f32::MAX, -f32::MAX], [0., 4.], [0.; 2]);
+    // Equal scores, ds = [-1, 1] but dq = -2 * MAX.
+    assert_eq!(
+        attention_key_lag_vjp_reference(spec, &q, &k, &v, None, Some(&p), &[1.], 0).unwrap_err(),
+        AttentionError::NonFinite
+    );
+    let pair =
+        |seed: &[f32]| attention_key_lag_pair_vjp_reference(spec, &q, &k, &v, None, &p, seed, 0);
+    assert_eq!(pair(&[1.]).unwrap(), [-1., 1.]);
+    assert_eq!(pair(&[]), Err(AttentionError::Length));
+    assert_eq!(pair(&[f32::NAN]), Err(AttentionError::NonFinite));
+    assert_eq!(
+        attention_key_lag_pair_vjp_reference(spec, &q, &k, &[0., 8.], None, &p, &[f32::MAX], 0),
+        Err(AttentionError::NonFinite)
     );
 }
 
