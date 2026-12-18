@@ -103,7 +103,9 @@ impl MetricProduct {
             self.left
                 .model
                 .prepare_objective(ids, windows, labels, Default::default())?;
-        self.plane_trials(&prepared, factor, axes, radius, None)
+        let window = self.product_window(&prepared, false)?;
+        let center = window.trial_loss()?;
+        Ok(self.plane_trials(window, factor, axes, radius, center)?.1)
     }
 
     /// Return partials for a single joint update, probing only when the linear
@@ -129,46 +131,31 @@ impl MetricProduct {
         Ok((a, b, choice.probe))
     }
 
-    pub(super) fn projective_trial_loss(
+    /// Each endpoint is rotated from the same original, not from its predecessor.
+    /// Return the workspace for the next plane; it is parked at the plus endpoint.
+    pub(super) fn plane_trials<'a>(
         &self,
-        prepared: &PreparedCausalWindow,
-    ) -> CausalLmResult<f32> {
-        // Drop the policy tape before projecting the selected rows.
-        let (hidden, _) = self.read_hidden(&prepared.input, prepared.shape)?;
-        let (_, loss) = self.left.model.causal_readout(hidden, prepared)?;
-        if !loss.is_finite() {
-            return Err("nonfinite projective probe loss".into());
-        }
-        Ok(loss)
-    }
-
-    pub(super) fn plane_trials(
-        &self,
-        prepared: &PreparedCausalWindow,
+        window: primal::ProductWindow<'a>,
         factor: usize,
         axes: [usize; 2],
         radius: f64,
-        center: Option<f32>,
-    ) -> CausalLmResult<ProjectivePlaneProbe> {
+        center: f32,
+    ) -> CausalLmResult<(primal::ProductWindow<'a>, ProjectivePlaneProbe)> {
         let original = self.factor(factor)?;
-        let trial = |angle| -> CausalLmResult<f32> {
-            let rotated = original.rotated_projective_plane(axes[0], axes[1], angle)?;
-            self.replacing(factor, rotated)
-                .projective_trial_loss(prepared)
-        };
-        let center = match center {
-            Some(loss) => loss,
-            None => self.projective_trial_loss(prepared)?,
-        };
-        let losses = [trial(-radius)?, center, trial(radius)?];
+        let turn = |angle| original.rotated_projective_plane(axes[0], axes[1], angle);
+        let window = window.trial_parameters(factor, turn(-radius)?.parameters)?;
+        let minus = window.trial_loss()?;
+        let window = window.trial_parameters(factor, turn(radius)?.parameters)?;
+        let losses = [minus, center, window.trial_loss()?];
         let (angular_curvature, angle) = decision(losses, radius, axes)?;
-        Ok(ProjectivePlaneProbe {
-            encoder: original.rotated_projective_plane(axes[0], axes[1], angle)?,
+        let probe = ProjectivePlaneProbe {
+            encoder: turn(angle)?,
             losses,
-            target_tokens: prepared.target_tokens,
+            target_tokens: window.target_tokens(),
             angular_curvature,
             angle,
-        })
+        };
+        Ok((window, probe))
     }
 }
 

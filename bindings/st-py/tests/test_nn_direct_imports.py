@@ -12,6 +12,15 @@ from spiraltorch.nn import (
     MetricEncoderLoss,
     MetricProduct,
     MetricProductContext,
+    ProductMetricChoice,
+    ProductMetricFit,
+    ProductMetricRace,
+    ProductMetricBudget,
+    ProductMetricTracker,
+    ProductMetricBank,
+    ProductMetricRecall,
+    ProductMetricAlignment,
+    ProductMetricRefinement,
     ProjectivePlaneChoice,
     ProjectiveTangentStep,
     ProjectivePlaneProbe,
@@ -45,6 +54,44 @@ if TYPE_CHECKING:
         pair = gated.product(enc)
         assert_type(pair, MetricProduct)
         assert_type(pair.prefill([1]), MetricProductContext)
+        _, _, distance = pair.select_metric_gradients([1, 2], [1, 2], 1)
+        assert_type(distance, ProductMetricChoice)
+        assert_type(distance.encoder, MetricEncoder)
+        assert_type(distance.losses, list[float])
+        assert_type(distance.forward_passes, int)
+        fitted = pair.fit_metric_policy([1, 2], [1, 2], 1, 2, intercept_rate=0, slope_rate=1)
+        assert_type(fitted, ProductMetricFit)
+        assert_type(fitted.left.product(fitted.right), MetricProduct)
+        assert_type(fitted.trace, list[float])
+        assert_type(fitted.backward_passes, int)
+        race = pair.race_metric_policy([1, 2], [1, 2], 1, 2, intercept_rate=0, slope_rate=1)
+        assert_type(race, ProductMetricRace)
+        run = pair.budget_metric_policy([1, 2], [1, 2], 1, 16, intercept_rate=0, slope_rate=1)
+        assert_type(run, ProductMetricBudget)
+        assert_type(run.search, ProductMetricRace)
+        tracker = pair.track_metric_policy(1, switch_cost=0.25)
+        assert_type(tracker, ProductMetricTracker)
+        bank = pair.policy_bank(1, suffix_len=1, separate_gates=True)
+        assert_type(bank, ProductMetricBank)
+        assert_type(bank.recall([1]), tuple[MetricEncoder, MetricEncoder])
+        recalled = bank.recall_nearby([1], enc, max_squared=0.1, min_gap=0.05)
+        assert_type(recalled, ProductMetricRecall)
+        alignment = bank.align_chart(enc, [2], [1], ridge=0.1)
+        assert_type(alignment, ProductMetricAlignment)
+        refinement = bank.refine_chart([1, 2], [1, 2], radius=0.0625)
+        assert_type(refinement, ProductMetricRefinement)
+        assert_type(refinement.bank, ProductMetricBank)
+        assert_type(refinement.gradient_norm, float)
+        assert_type(alignment.chart, MetricEncoder)
+        assert_type(alignment.applied, bool)
+        assert_type(recalled.left, MetricEncoder)
+        assert_type(recalled.nearest_squared, float | None)
+        assert_type(bank.step([1, 2], [1, 2], intercept_rate=0, slope_rate=1), ProductMetricBank)
+        assert_type(tracker.credit, list[float])
+        assert_type(tracker.step([1, 2], [1, 2], intercept_rate=0, slope_rate=1), ProductMetricTracker)
+        assert_type(race.left.product(race.right), MetricProduct)
+        assert_type(race.updates, list[int])
+        assert_type(race.trace, list[float])
         probe = pair.probe_projective_plane([1, 2], [1, 2], 1, 1, 3, 0.25)
         assert_type(probe, ProjectivePlaneProbe)
         assert_type(probe.encoder, MetricEncoder)
@@ -83,6 +130,15 @@ class TestNnDirectImports(unittest.TestCase):
             MetricEncoderLoss,
             MetricProduct,
             MetricProductContext,
+            ProductMetricChoice,
+            ProductMetricFit,
+            ProductMetricRace,
+            ProductMetricBudget,
+            ProductMetricTracker,
+            ProductMetricBank,
+            ProductMetricRecall,
+            ProductMetricAlignment,
+            ProductMetricRefinement,
             ProjectivePlaneChoice,
             ProjectiveTangentStep,
             ProjectivePlaneProbe,

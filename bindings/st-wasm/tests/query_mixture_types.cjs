@@ -15,6 +15,7 @@ if (packages.length === 1 && packages[0] === '--handwritten-only') {
 function contract(moduleName) {
     return `
 import {MetricPairGradients, MetricPairParameters, ProjectedQueryMixture, ProjectedQueryGradients, ProjectedQueryAttention, ProjectedQueryAttentionGradients, NativeCausalLm, CausalLmRouterLoss, ProjectedQueryContext, QueryGeometryRouter} from ${JSON.stringify(moduleName)};
+import type {ProductMetricRace, ProductMetricBudget, ProductMetricTracker, ProductMetricBank, ProductMetricRecall, ProductMetricAlignment, ProductMetricRefinement} from ${JSON.stringify(moduleName)};
 const shape = [1, 1, 1, 1, 2] as const;
 const pair = Float32Array.of(1, 3);
 declare const lm: NativeCausalLm;
@@ -43,6 +44,123 @@ const auto = lm.queryGeometry(0, pair, -1, 0.9, 0, 0.5);
 const policyEncoder = encoder.withQueryPolicy(auto);
 const product = policyEncoder.product(encoder.withChartSource('token'));
 const [left, right] = product.lossGradients(Uint32Array.of(1,2),1,2);
+const [pickedLeft, pickedRight, distance] = product.selectMetricGradients(Uint32Array.of(1,2),1,2,1);
+const names: string[] = distance.metrics;
+const candidateLosses: Float32Array = distance.losses;
+const decision: number[] = [distance.selected, distance.targetTokens, distance.forwardPasses];
+// @ts-expect-error a selection is immutable
+distance.selected = 0;
+distance.encoder.free();
+distance.free();
+pickedLeft.free();
+pickedRight.free();
+// @ts-expect-error the selected side is required
+product.selectMetricGradients(Uint32Array.of(1,2),1,2);
+const bank: ProductMetricBank = product.policyBank(0, 1, true);
+const trainedBank: ProductMetricBank = bank.step(Uint32Array.of(1,2),1,2,0,1);
+const bankWork: number[] = [bank.factor, bank.suffixLen, bank.contexts, bank.selected, bank.steps, bank.forwardPasses];
+const separate: boolean = bank.separateGates;
+const distancesInBank: string[] = bank.metrics;
+const bankLosses: Float32Array = bank.losses;
+const fitChart: ProductMetricRefinement = trainedBank.refineChart(Uint32Array.of(1,2), 1, 2, 0.125);
+const tuned: ProductMetricBank = fitChart.bank;
+const chartStats: number[] = [fitChart.before, fitChart.proposal, fitChart.gradientNorm, tuned.refinements];
+const protectedFit: ProductMetricRefinement = trainedBank.refineChartProtected(
+    Uint32Array.of(1,2), 1, 2, Uint32Array.of(3), 1, 1, 0.125);
+const protectedStats: number[] = [protectedFit.protectedRank, protectedFit.anchorDrift];
+protectedFit.free();
+// @ts-expect-error both anchor dimensions are required
+trainedBank.refineChartProtected(Uint32Array.of(1,2), 1, 2, Uint32Array.of(3), 1, 0.125);
+fitChart.free();
+tuned.free();
+// @ts-expect-error a numeric radius is required
+trainedBank.refineChart(Uint32Array.of(1,2), 1, 2);
+const [recalledLeft, recalledRight] = trainedBank.recall(Uint32Array.of(1));
+const alignment: ProductMetricAlignment = trainedBank.alignChart(recalledRight, Uint32Array.of(2), Uint32Array.of(1), 0.25);
+const alignmentStats: number[] = [alignment.pairedTokens, alignment.protectedRank, alignment.beforeSquared, alignment.proposalSquared, alignment.anchorDrift];
+const applied: boolean = alignment.applied;
+alignment.chart.free();
+alignment.free();
+// @ts-expect-error a positive ridge is required
+trainedBank.alignChart(recalledRight, Uint32Array.of(2), Uint32Array.of(1));
+const views: ProductMetricAlignment = trainedBank.alignViews(recalledRight, Uint32Array.of(2), Uint32Array.of(3), 0.25);
+views.chart.free();
+views.free();
+// @ts-expect-error a positive ridge is required
+trainedBank.alignViews(recalledRight, Uint32Array.of(2), Uint32Array.of(3));
+const near: ProductMetricRecall = trainedBank.recallNearby(Uint32Array.of(2), recalledRight, 1, 0.1);
+const origin: string = near.source;
+const searchDistances: (number | undefined)[] = [near.nearestSquared, near.rivalSquared];
+near.left.free();
+near.right.free();
+near.free();
+// @ts-expect-error a gap threshold is required
+bank.recallNearby(Uint32Array.of(2), recalledRight, 1);
+// @ts-expect-error a boolean is required
+product.policyBank(0, 1, 1);
+// @ts-expect-error no label override in the last-token objective
+bank.step(Uint32Array.of(1,2),1,2,0,1,Int32Array.of(-100,2));
+bank.free();
+trainedBank.free();
+recalledLeft.product(recalledRight).free();
+recalledLeft.free();
+recalledRight.free();
+const tracker: ProductMetricTracker = product.trackMetricPolicy(1, 0.25);
+const tracked: ProductMetricTracker = tracker.step(Uint32Array.of(1,2),1,2,0,1);
+tracker.free();
+const evidence: Float64Array = tracked.credit;
+const trackedLoss: Float32Array = tracked.losses;
+const trackedNames: string[] = tracked.metrics;
+const trackedWork: number[] = [tracked.steps, tracked.switches, tracked.factor, tracked.selected,
+    tracked.switchCost, tracked.forwardPasses, tracked.targetTokens];
+const trackedLeft = tracked.left, trackedRight = tracked.right;
+// @ts-expect-error both rates are required
+tracked.step(Uint32Array.of(1,2),1,2,1);
+// @ts-expect-error cost is required
+product.trackMetricPolicy(1);
+tracked.free();
+trackedLeft.product(trackedRight).free();
+trackedLeft.free();
+trackedRight.free();
+const budget: ProductMetricBudget = product.budgetMetricPolicy(Uint32Array.of(1,2),1,2,1,16,0,1);
+const horizons: Uint32Array = budget.horizons;
+const tail: Float32Array = budget.continuation;
+const reused: boolean = budget.reusedEndpoint;
+const work: number[] = [budget.forwardPasses, budget.backwardPasses];
+const budgetDecision: ProductMetricRace = budget.search;
+const finalLeft = budget.left, finalRight = budget.right;
+budget.free();
+budgetDecision.free();
+finalLeft.product(finalRight).free();
+finalLeft.free();
+finalRight.free();
+// @ts-expect-error both rates are required
+product.budgetMetricPolicy(Uint32Array.of(1,2),1,2,1,16,0);
+const race = product.raceMetricPolicy(Uint32Array.of(1,2),1,2,1,3,0,1);
+const raceUpdates: Uint32Array = race.updates;
+const raceTrace: Float32Array = race.trace;
+const raceWork: number[] = [race.selected, race.targetTokens, race.forwardPasses, race.backwardPasses];
+const raceNames: string[] = race.metrics;
+const raceLeft = race.left, raceRight = race.right;
+race.free();
+raceLeft.product(raceRight).free();
+raceLeft.free();
+raceRight.free();
+// @ts-expect-error both rates are required
+product.raceMetricPolicy(Uint32Array.of(1,2),1,2,1,3,0);
+const policyFit = product.fitMetricPolicy(Uint32Array.of(1,2),1,2,1,3,0,1);
+const fitLosses: Float32Array[] = [policyFit.losses, policyFit.trace];
+const fitWork: number[] = [policyFit.selected, policyFit.steps, policyFit.targetTokens, policyFit.forwardPasses, policyFit.backwardPasses];
+const fitNames: string[] = policyFit.metrics;
+const fitLeft = policyFit.left, fitRight = policyFit.right;
+policyFit.free();
+fitLeft.product(fitRight).free();
+fitLeft.free();
+fitRight.free();
+// @ts-expect-error both rates are required
+product.fitMetricPolicy(Uint32Array.of(1,2),1,2,1,3,0);
+// @ts-expect-error the selected candidate is immutable
+policyFit.selected = 2;
 const planeSlope: number = right.projectivePlaneGradient(1, 3);
 const tangentSlopes: Float32Array = right.projectiveTangentGradients();
 const [rayLeft, rayRight, ray] = product.searchProjectiveTangent(Uint32Array.of(1,2),1,2,1,0.25);

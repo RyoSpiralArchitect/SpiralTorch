@@ -155,6 +155,695 @@ them. In training Q = T and T excludes the final target. Cost is D for
 Poincare and Fisher inference, D squared for the worst-case close Fisher
 pullback and for projective wedges in both directions.
 
+## Select a distance on the current training batch
+
+Keep the charts, gains, mask and policy fixed for the comparison. Select
+the distance on factor 0 (left) or 1 (right). The returned gradients
+already belong to the selected pair. No optimizer step has been taken.
+
+```python
+da, db, distance = pair.select_metric_gradients(
+    q["windows"], [2, 5], 0, labels=q["labels"]
+)
+assert distance.metrics[0] == "poincare"
+assert distance.metrics[distance.selected] == distance.encoder.product_metric
+assert da.loss == db.loss == distance.losses[distance.selected]
+chosen = distance.encoder.product(right)  # left factor was selected
+trained = da.sgd_joint(8, 1, 1, 16).product(db.sgd(8, 1, 1))
+trained_branch = trained.prefill(ids[:2]).with_suffix(ids[2:])
+```
+
+In Rust use `pair.select_metric_gradients(&windows, [2, 5], Some(&labels), 0)?`.
+In WASM use `pair.selectMetricGradients(windows, 2, 5, 0, labels)`.
+Free the two losses, the `ProductMetricChoice` and every retrieved
+`encoder` handle independently. For a right-side decision compose
+`left.product(distance.encoder)` before any updates. Rebuild KV prefixes
+for the new pair; the old product and its caches do not change.
+
+The incumbent comes first. The rest follow in order: Poincare,
+Fisher-Rao (at least two coordinates), complex projective (even width),
+without duplicates. A one-coordinate chart therefore has only one choice.
+Admission checks the backward budget of **every** compatible candidate
+before decoding. Among masked training losses, exact ties keep the first
+minimum. A switch requires a drop from the incumbent greater than eight
+f32 epsilons times max(1, absolute incumbent loss). The discrete switch
+is not differentiated. This compares scores at the given gains; it does
+not calibrate different distance scales or establish a better geometry.
+
+The decoder prefix and both coordinate tables run once. The fixed distance
+is scored once. With K candidates there are K suffix forwards and just one
+backward. An earlier winner needs one extra suffix forward; the last
+candidate reuses its tape. See `forward_passes()` in Rust, `forward_passes`
+in Python and `forwardPasses` in WASM.
+
+To compare three fixed right-side distances against selecting on step
+one or on every step, run the two synthetic controls below. Add
+`--wasm /path/to/spiraltorch_wasm.js` for the Node peer or replace
+`--run` with `--plan` to inspect the split and schedule.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_choice.py --run
+python -I -B bindings/st-py/tests/metric_product_choice.py --run --projective
+```
+
+The two layouts use different fixed gains and slope rates. Within each
+layout only the query slope is trained, for 16 updates on the same 24
+training windows. Each run scores 12 previously used prompts. Compare
+within a layout, not across layouts. Passing checks selection, cached
+reads and control agreement, not improved accuracy or equal compute.
+
+## Fit a separate gate for each distance
+
+To choose by **trainability** instead of immediate loss, give each compatible
+distance the same short run. Only the query policy changes. This is a
+proposal on the supplied training windows, not a held-out evaluation.
+
+```python
+fit = pair.fit_metric_policy(
+    q["windows"], [2, 5], 0, 3,
+    intercept_rate=0.25, slope_rate=2, labels=q["labels"],
+)
+assert fit.left.product_metric == fit.metrics[fit.selected]
+assert fit.losses == fit.trace[fit.steps::fit.steps + 1]
+assert (fit.forward_passes, fit.backward_passes) == (12, 9)
+continued = fit.left.product(fit.right)
+fit_prefix = continued.prefill(ids[:2])
+next_a, next_b = continued.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+assert next_a.loss == next_b.loss == fit.losses[fit.selected]
+```
+
+In Rust: `pair.fit_metric_policy(&windows, [2, 5], Some(&labels), 0, 3, [0.25, 2.])?`.
+In WASM: `pair.fitMetricPolicy(windows, 2, 5, 0, 3, 0.25, 2, labels)`.
+Free the fit and each retrieved encoder handle independently.
+
+For K distances and H steps (1 through 8), every branch starts from
+the original gate, applies H full-batch SGD updates, then scores the
+endpoint. Rates are intercept first, slope second; zero freezes that
+part. Trace is candidate-major, with H pre-update losses and the final
+loss for each distance. The candidate order and switch threshold are
+the same as for `select_metric_gradients`, applied to **final** losses.
+An endpoint can be worse than the starting point; there is no extra
+no-update candidate. Invalid branches fail the whole fit.
+
+The fit shares the decoder prefix and frozen chart scores across policy
+steps. It uses K(H+1) suffix forwards and KH backwards. The winning
+H steps are already present in the returned pair; do not apply them
+twice. **Use both encoders**, even for a right-side search: the gate
+is always on the left. The original pair and prefixes are unchanged.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_fit.py --run
+python -I -B bindings/st-py/tests/metric_product_fit.py --run --projective
+```
+
+Use the same `--plan` and `--wasm` options as above. The synthetic study
+checks H = 1 through 5 against independent fixed-distance trajectories.
+`retained_H` keeps 16 steps on the winner (16 + 2H backwards total).
+`budget_H` spends 16 backwards total, leaving 16 - 2H on the winner.
+Both use three extra endpoint forwards. Equal backward counts do not
+imply equal time. The 12 probes were used before; this is a control for
+learning dynamics and client parity, not a generalization test.
+
+## Spend fewer updates on uncompetitive distances
+
+`race_metric_policy` is an opt-in alternative to a full policy fit.
+Give it the same inputs and horizon H (1 through 8). Every candidate
+gets at least one update. **Only candidates reaching H can win.**
+The left gate has already taken H steps, not the sum of all steps.
+
+```python
+race = pair.race_metric_policy(
+    q["windows"], [2, 5], 0, 3,
+    intercept_rate=0.25, slope_rate=2, labels=q["labels"],
+)
+assert race.updates[race.selected] == 3
+assert race.backward_passes == sum(race.updates)
+assert race.forward_passes == race.backward_passes + len(race.metrics)
+offset = 0
+for name, n in zip(race.metrics, race.updates, strict=True):
+    history = race.trace[offset:offset + n + 1]
+    assert len(history) == n + 1
+    offset += len(history)
+raced = race.left.product(race.right)
+race_prefix = raced.prefill(ids[:2])
+```
+
+Rust: `pair.race_metric_policy(&windows, [2, 5], Some(&labels), 0, 3, [0.25, 2.])?`.
+WASM: `pair.raceMetricPolicy(windows, 2, 5, 0, 3, 0.25, 2, labels)`.
+As with the full fit, both returned encoders are independently owned.
+In WASM, free each handle separately.
+
+After t updates, score the previous round's leader **at t** first.
+Freeze that reference CE for this round. A challenger survives if
+
+```text
+loss[t] - reference <= (H - t) * max(0, loss[t-1] - loss[t]) + tolerance
+```
+
+Tolerance is eight f32 epsilons times max(1, absolute reference).
+The leader always advances. Re-rank survivors in original order after
+the round using the same loss guard as full fitting, with the first
+survivor as incumbent. After H updates, rank the remaining measured
+endpoints directly. H = 1 is exhaustive. The trace is candidate-major
+and includes each last measured loss, not an extrapolation. Do not rank
+the last entries of short and full trajectories against each other.
+
+This is a heuristic: a late acceleration can be missed. Use the full
+fit when the cost of a missed winner matters more than saved updates.
+One shared prefix is followed by one suffix forward per recorded CE.
+A stopped candidate consumes no backward at its stopping score. Changing
+the active distance can recompute its score rows. Pass counts are not
+a wall-time or memory guarantee.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_race.py --run
+python -I -B bindings/st-py/tests/metric_product_race.py --run --projective
+```
+
+Use `--scale 0.5` or `--scale 2` to change only the slope rate within
+a layout. The same `--plan` and `--wasm` options apply. For H = 1..5
+the study gives both searches 16 backwards and 19 suffix forwards;
+updates saved on discarded candidates continue the winner. Compare
+`race_H` with `budget_H` (full search) and `budget_1` (choose after
+one update). Fixed trajectories check the selected state independently.
+`search_regret` is the winning branch's CE at H minus the minimum CE
+at H over all fixed controls. This diagnostic uses training windows,
+not answers. A miss does not fail the parity check.
+
+## Share one update budget across distances
+
+Use `budget_metric_policy` when you know the total number of policy
+backwards B, not the best horizon to try. B must be between the number
+of compatible distances K and 24, inclusive. The returned encoders
+include **all** continuation steps. Rebuild the cache from that pair:
+
+```python
+allocation = pair.budget_metric_policy(
+    q["windows"], [2, 5], 0, budget=16,
+    intercept_rate=0.25, slope_rate=2, labels=q["labels"],
+)
+decision = allocation.search
+assert allocation.backward_passes == 16
+assert sum(decision.updates) + len(allocation.continuation) == 16
+kept = decision.updates[decision.selected] + len(allocation.continuation)
+assert kept <= 16
+budget_prefix = allocation.left.product(allocation.right).prefill(ids[:2])
+```
+
+Rust: `pair.budget_metric_policy(&windows, [2, 5], Some(&labels), 0, 16, [0.25, 2.])?`
+returns a proposal with `left` and `right()`. In WASM call
+`pair.budgetMetricPolicy(windows, 2, 5, 0, 16, 0.25, 2, labels)`.
+Free the returned proposal, search and any encoder handles separately.
+
+Before each round t, choose `H = min(8, t + floor((B - spent) / live))`.
+Use the race rule above for the entire round. Savings affect the next
+round only. For example, with three distances and B=16, H starts at 5.
+If one drops after one update and the two survivors reach t=2, five
+updates have been spent. H becomes 7. If both reach 7, one remaining
+update goes to the winner: it retains 8 steps, not 16.
+
+`horizons` includes round zero and the decision round. `search` is the
+snapshot when just one candidate remains or t reaches H. For K=1 this
+is the original gate at t=0. `continuation` records pre-update training
+CE for winner-only steps, not a final evaluation. When the protected
+leader survives alone before H, its scoring pass also starts continuation
+(`reused_endpoint`, WASM `reusedEndpoint`). The total number of suffix
+forwards is B + K minus one in this case, B + K otherwise. Counts exclude
+the shared prefix. Neither late improvements nor lower latency are guaranteed.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_budget.py --run --projective --scale 0.5
+```
+
+The same options as the race study apply. Compare `dynamic` against
+`race_5` and `budget_5` at 16 backwards. Independent fixed trajectories
+check each measured prefix and the final continued model. The synthetic
+probes were used in designing this comparison; they are not a held-out test.
+
+## Track a changing stream of batches
+
+The budget above spends many updates **on one batch**. A tracker takes
+one gate update **per incoming batch** and remembers which alternatives
+have been consistently better. Keep the returned tracker for the next step.
+You can fork it without changing either the original pair or the prior state.
+
+```python
+stream = pair.track_metric_policy(0, switch_cost=0.25)
+for start in (0, 5):
+    stream = stream.step(
+        q["windows"][start:start + 5], [1, 5],
+        intercept_rate=0.25, slope_rate=2, labels=q["labels"][start:start + 5],
+    )
+assert stream.steps == 2
+active_distance = stream.metrics[stream.selected]
+stream_prefix = stream.left.product(stream.right).prefill(ids[:2])
+```
+
+In Rust use `let next = tracker.step(&ids, shape, Some(&labels), [0.25, 2.])?;`
+after `let tracker = pair.track_metric_policy(0, 0.25)?;`. In WASM use
+`pair.trackMetricPolicy(0, 0.25)` and
+`tracker.step(windows, batch, length, 0.25, 2, labels)`. Free each tracker
+and encoder handle independently. Rebuild the inference cache after a step.
+
+Each step measures the compatible distances using the **same incoming
+policy**. The first entry in `metrics` is the incumbent before that step.
+`losses` contains masked mean training CE in that order. Each challenger
+accumulates `max(0, credit + (incumbent_ce - its_ce - tolerance))` using
+the same f32 tolerance as selection. Each batch contributes one mean, not a
+sum over tokens. Switch to the largest credit strictly above the cost;
+exact ties prefer the first challenger. Reset all credits on switching.
+Zero cost gives the same choice as `select_metric_gradients` and stores
+no credit. Only the selected policy gets a backward. Chart parameters,
+gains and decoder weights do not change. The next batch starts with the
+updated gate even if the distance changed. Reconstructing a tracker from
+the two encoders alone resets its evidence and counters.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_tracker.py --run
+python -I -B bindings/st-py/tests/metric_product_tracker.py --run --projective
+```
+
+The synthetic study varies the order, not the frequency, of the two cues.
+Compare `carry` with `reset` (same cost and learned gate; discard evidence
+between batches), `greedy` (zero cost), `patient` (higher cost) and three
+fixed distances. `before` measures predictions **before** learning from
+each batch; `after` scores the same probes immediately after the update.
+They count repeated observations, not independent test examples. Compare
+only within a chart layout. Work counts exclude probes and independent
+verification. Fixed distances do not pay for candidate comparisons.
+
+## Recall a route before learning the answer
+
+`policy_bank` remembers a distance by the **exact token suffix** of an
+observed prompt. It does not infer semantic similarity. Use a bank for
+repeated instruction endings; use the tracker above for a single changing
+stream. Both start from your current gate, not necessarily a zero gate.
+
+```python
+bank = pair.policy_bank(0, suffix_len=3, separate_gates=True)
+prompt = q["windows"][:4]
+left0, right0 = bank.recall(prompt)
+before_logits = left0.product(right0).prefill(prompt).next_logits()
+# Two [prompt, answer] rows. Their prompts both end in [2, 3, 4].
+trained = bank.step(
+    q["windows"], [2, 5], intercept_rate=0.25, slope_rate=2,
+)
+assert bank.contexts == 0 and trained.contexts == 1
+left1, right1 = trained.recall([8, 2, 3, 4])
+assert left1.product_metric == trained.metrics[trained.selected]
+recalled_prefix = left1.product(right1).prefill([8, 2, 3, 4])
+```
+
+In Rust use `pair.policy_bank(0, 3, true)?`, then
+`bank.step(&windows, [2, 5], [0.25, 2.])?` and `trained.recall(&prompt)?`.
+In WASM use `pair.policyBank(0, 3, true)`, then
+`bank.step(windows, 2, 5, 0.25, 2)` and `trained.recall(prompt)`.
+Free the two returned encoder handles and each bank separately.
+
+- A suffix has 0 to 8 token IDs. Zero means one global route. Unknown
+  suffixes use the starting distance and its current gate. The bank retains
+  the suffix IDs in memory (including IDs masked from chart coordinates).
+  It rejects a 257th distinct key rather than silently evicting an old one.
+- A training row is a nonempty prompt followed by **one** answer ID. All
+  rows must have the same prompt suffix. Only the last ID is supervised;
+  it never enters the lookup key. There is no padding inference.
+- `separate_gates=True` stores a policy per compatible distance, not per
+  prompt. Each trial uses its own most recently learned gate. With false,
+  all candidates share the incoming gate. Rank measured training CE with
+  the recalled incumbent first and the same tolerance as greedy selection.
+  Update only the winning policy once and remember its distance for the key.
+- `recall` does no training or decoder work. Use the pair to score the
+  **next** token. Rebuild the cache on route or weight changes. Extending
+  an existing prefix does not reconsult the bank or change its fixed pair.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_bank.py --run
+python -I -B bindings/st-py/tests/metric_product_bank.py --run --projective
+```
+
+The same synthetic streams, prompts and before/after scores as the tracker
+study are used. Compare `global_shared` to `cue_shared` for context alone;
+compare `cue_shared` to `cue_split` for per-distance policy storage with
+recall. The fourth arm, `global_split`, separates the two changes. A
+switch here means replacing a key's incumbent, not looking up a different
+key. There is no requirement for better accuracy to pass parity checks.
+
+### Refine a registered attention chart
+
+A route can select the intended distance and still rank the wrong token
+first. To test the geometry rather than change the route, continue with
+the bank above:
+
+```python
+fit = trained.refine_chart(q["windows"], [2, 5], radius=0.0625)
+print(fit.metric, fit.gradient_norm, fit.before, fit.proposal, fit.applied)
+updated = fit.bank
+assert updated.steps == trained.steps
+assert updated.refinements == trained.refinements + 1
+left2, right2 = updated.recall(prompt)
+after_logits = left2.product(right2).prefill(prompt).next_logits()
+```
+
+In Rust use `trained.refine_chart(&windows, [2, 5], 0.0625)?`.
+In WASM use `trained.refineChart(windows, 2, 5, 0.0625)`; read
+`gradientNorm` and keep the returned `bank` handle before freeing the
+result. Free each bank separately. None of these calls mutates the input
+bank. Rebuild any prefix cache that should see the new parameters.
+
+- Use one **already registered exact suffix** per batch. Only the last ID
+  of each window is scored. No key is created, and no search is performed.
+- On the factor chosen by `policy_bank`, move only the chart slopes along
+  the normalized negative gradient. The radius in `(0, 1]` is the L2 step
+  length before rounding to f32, not a learning rate. Intercepts, gains,
+  curvature, the gate, decoder weights and the search chart stay fixed.
+- With a nonzero slope gradient, try one proposal. Keep it only if the
+  training CE drops by more than `8 * f32::EPSILON * max(1, abs(before))`.
+  Otherwise the new bank retains the old weights. A zero gradient skips
+  the trial and reports `proposal == before`. Each call counts as one
+  refinement and costs one forward plus one more if a trial is made.
+  Selection history still describes `step`, not these trials.
+- Specialization is **per distance**, not per key, even with a shared
+  gate. All keys selecting that distance, including successful nearby
+  lookups, use its refined chart. Subsequent `step` competitions use the
+  specialized candidates too. Unknown exact keys and abstentions still
+  fall back to the original chart with the current base policy.
+
+The following synthetic check holds the search chart fixed and compares
+no update, each distance alone, and both. It reuses the paired-view
+prompts, so recovered errors diagnose a mechanism, not generalization.
+Use a new private directory to record; replay does not train.
+
+```sh
+python -ISB bindings/st-py/tests/metric_product_refinement.py --plan
+python -I -B bindings/st-py/tests/metric_product_refinement.py --run --record ../refinement-check
+python -ISB bindings/st-py/tests/metric_product_refinement.py --run --replay ../refinement-check
+```
+
+### Test which symbols inherit an update
+
+The previous comparison withholds ordered pairs, not individual values.
+To separate a new ID from a new embedding direction, use:
+
+```sh
+python -ISB bindings/st-py/tests/test_metric_product_overlap.py
+python -ISB bindings/st-py/tests/metric_product_overlap.py --plan
+python -I -B bindings/st-py/tests/metric_product_overlap.py --run --record ../overlap-check
+python -ISB bindings/st-py/tests/metric_product_overlap.py --run --replay ../overlap-check
+```
+
+In this 42-ID fixture each new value has embedding
+`rho * training_value + sqrt(1 - rho^2) * private_value`. The two
+directions are orthogonal with equal norm. Private slopes compensate for
+the initial overlap, so the three groups start with matched attention
+contrasts. No new ID occurs in an update window, even as a label. All
+18 are still competitors in the tied output vocabulary.
+
+The ordinary slope update cannot touch private directions. Its change
+to the affine chart input therefore scales with the **signed** overlap:
+positive, zero or negative. A lower training loss can coexist with worse
+predictions on the negative group. Compare `groups` within each client,
+not only pooled accuracy. `odd_contrast_delta` is the mean change in the
+log ratio of two positive **raw logits** on odd requests, not a probability
+ratio. That identity with the attention contrast is specific to this
+orthogonal two-value decoder. Compare CE to the same group's frozen arm;
+other vocabulary logits need not be matched. The 72 prompts per group
+reuse six ordered pairs, not 72 independent draws.
+
+### Protect coordinates during one update
+
+If some features must stay put, choose **unlabeled** reference contexts
+before training, independently of any evaluation split. For example, to
+protect the first position of a reference sequence while refining the
+registered distance above:
+
+```python
+anchors = [8]
+guarded = trained.refine_chart_protected(
+    q["windows"], [2, 5], anchors, [1, 1], radius=0.0625,
+)
+print(guarded.protected_rank, guarded.gradient_norm, guarded.anchor_drift)
+updated = guarded.bank
+```
+
+In Rust use
+`trained.refine_chart_protected(&windows, [2, 5], &anchors, [1, 1], 0.0625)?`.
+In WASM use
+`trained.refineChartProtected(windows, 2, 5, anchors, 1, 1, 0.0625)`
+with two `Uint32Array` inputs. Read `protectedRank` and `anchorDrift`;
+free the result and the returned bank independently.
+
+- Provide 1 to 128 anchor IDs in rectangular contexts. Positions start
+  at zero in each row. This uses the selected factor's actual input
+  source and token mask. Anchor IDs do not register or select a route.
+- Rust removes each slope gradient's component in the span of those
+  features **before** normalizing. The rank counts independent directions,
+  not IDs. The usable norm is reported as zero if projection leaves at
+  most `8 * f32::EPSILON` times the original norm. No trial is made then.
+- A trial must still improve training CE. The rounded proposal is also
+  re-encoded on the anchors: the call errors if any coordinate changes
+  by more than `8 * f32::EPSILON * max(1, abs(old_coordinate))`.
+  The drift field describes the trial even when CE rejects it.
+- The constraint is local to this step on this expert. Supply anchors
+  again on future updates. It does **not** freeze logits on unprotected
+  contexts, future routing decisions, or a full model's behavior.
+
+### Check transfer beyond protected coordinates
+
+Does a projected update protect other symbols, or just act like a smaller
+step? Compare two disjoint sets of unlabeled anchors against two families
+of probe symbols. Run from the repository root with a matching extension;
+add `--wasm PATH` once per Node module to the recording command. Replay
+scores the saved observations without running a model.
+
+```sh
+python -ISB bindings/st-py/tests/test_metric_product_shield.py
+python -ISB bindings/st-py/tests/metric_product_shield.py --plan
+python -I -B bindings/st-py/tests/metric_product_shield.py --run --record ../shield-check
+python -ISB bindings/st-py/tests/metric_product_shield.py --run --replay ../shield-check
+```
+
+In this 60-ID fixture, write `t` for one training direction. For each
+role the two anchors are `-.6t + .8u` and `-.6t + .8v`. The two opposed
+probes are `-.6t + .6u + sqrt(.28)e_A` and `-.6t + .6v + sqrt(.28)e_B`.
+All named directions are orthogonal with equal norm. Probes have their
+own IDs and residual directions, but deliberately share features. They
+are neither update inputs nor references; all IDs still compete in the
+tied output vocabulary. Aligned and orthogonal probes serve as controls.
+
+Each arm starts from the same registered bank. The plain and protected
+steps have radius `1/16`. The unprotected controls `short` and
+`joint_short` multiply this by `0.8` and `0.8/sqrt(1 + 0.6^2)` respectively.
+They match the step **along training directions**, not the full length.
+Protecting A requires `-.6 dt + .8 du = 0` for each slope, where `dt` and
+`du` are changes along those axes. The A probe then sees `-.15 dt` rather
+than `-.6 dt` before the chart nonlinearity. The B probe still sees
+`-.6 dt` unless B is also protected. This predicts attenuation, not a
+guarantee that the winner stays the same.
+
+- `matched_shield_effect` averages the own-anchor minus other-anchor
+  difference in `odd_contrast_delta` over the two opposed families.
+- `joint_minus_short` compares joint protection to its matched control
+  separately in each group. Check the aligned and orthogonal groups too.
+- Read `recovered`, `lost` and full-vocabulary CE against `frozen` together.
+  In a local synthetic check, joint protection lost 8 previously correct
+  prompts rather than 16 for its matched control. Both recovered 4.
+  CE improved over frozen, but top-1 still fell from 80 to 76 of 96.
+  Those 8 losses repeat one role pair in two orders, two cues and two
+  families. They are not independent samples or evidence on natural text.
+
+## Transfer a route to an unseen suffix
+
+`recall_nearby` is an opt-in inference read. Training and `recall` still use
+exact IDs. Supply a separate search chart if the attention charts hide
+the cue, or if you want to compare search metrics on the same trained bank.
+The search chart uses **its own** embeddings, feature source, mask and
+product metric, not its policy or head gains. It needs the same vocabulary
+size and token meanings (the latter cannot be checked). Suffix positions
+start at zero, even when the prompt contains a longer prefix.
+
+```python
+search = position.with_chart_source("token").with_product_metric("fisher_rao")
+prompt = [8, 2, 3, 5]  # 2, 3, 5 was not registered
+hit = trained.recall_nearby(prompt, search, max_squared=0.25, min_gap=0.01)
+assert hit.nearest_squared is not None and hit.rival_squared is None
+prediction = hit.left.product(hit.right).prefill(prompt).next_logits()
+assert trained.contexts == 1
+```
+
+In Rust use `trained.recall_nearby(&prompt, &search, 0.25, 0.01)?`.
+In WASM use `trained.recallNearby(prompt, search, 0.25, 0.01)`; free the
+result and each encoder handle independently. The distance properties are
+`nearestSquared` and `rivalSquared` in JS.
+
+1. An exact match wins without a search (`exact`); an empty bank returns
+   the original distance with its current gate (`empty`). Both omit distances.
+2. Compare corresponding suffix positions by mean squared Poincare or
+   Fisher-Rao distance, or mean squared chord on anchored complex rays.
+   The closest key supplies the proposed metric. A rival is the nearest
+   key prescribing **another metric**, not just the second key. If none
+   exists only the radius test applies, even for a collapsed chart.
+3. Use the proposed metric and its current gate (`neighbor`) only if
+   `nearest_squared <= max_squared` and the rival gap strictly exceeds
+   both `min_gap` and eight f32 epsilons times the rival distance. Otherwise
+   return the original distance with its current gate (`distant` or
+   `ambiguous`, in that order). Thresholds must be finite and nonnegative.
+   They are **not** calibrated across different chart scales.
+
+This re-encodes the bounded key set on a miss, without a decoder pass,
+cache reuse or new memory entry. It does not learn a similarity map.
+For a synthetic test with four unseen IDs, identical gates per comparison,
+a masked map and a deliberately misleading map, run:
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_nearby.py --run
+python -I -B bindings/st-py/tests/metric_product_nearby.py --run --projective
+```
+
+The cue sign is built into these embeddings. This tests the effect of
+retrieval on next-token predictions, not natural-language generalization.
+
+## Calibrate a search chart with paired suffixes
+
+Distances alone cannot distinguish a useful map from a reflection that
+exchanges the meanings of two commands. If you have independent examples of
+equivalent instructions, use `align_chart` on a trained bank. Only the
+**search map** is fitted. The decoder, gates and registered keys stay put.
+
+```python
+# Three independent protected rows span this tiny search chart.
+fit = trained.align_chart(search, [2, 3, 5], [2, 3, 4], ridge=0.125)
+assert fit.paired_tokens == 3 and fit.protected_rank == 3 and not fit.applied
+
+# Protect just the final cue. Pair an alias with the registered key,
+# not with a next-token answer.
+single = pair.policy_bank(0, suffix_len=1, separate_gates=True).step(
+    q["windows"], [2, 5], intercept_rate=0.25, slope_rate=2,
+)
+fit = single.align_chart(search, [8], [4], ridge=0.125)
+assert fit.applied and fit.proposal_squared < fit.before_squared
+# A separate query, not one of the calibration suffixes:
+read = single.recall_nearby([1, 2, 3, 6], fit.chart, max_squared=0.25, min_gap=0.01)
+calibrated = read.left.product(read.right).prefill([1, 2, 3, 6]).next_logits()
+assert single.contexts == 1
+```
+
+In Rust use `single.align_chart(&search, &aliases, &anchors, 0.125)?`.
+In WASM use `single.alignChart(search, aliases, anchors, 0.125)` with two
+`Uint32Array` inputs. Free the result and each retrieved chart separately.
+Pass equally long, flat arrays of complete suffixes, with at most 128
+tokens per array. Alias keys must be distinct and unregistered; every
+anchor must be registered. A global or empty bank cannot be calibrated.
+The same vocabulary and suffix-relative positions as in retrieval apply.
+
+The fit pairs corresponding positions. Let X be the alias feature rows,
+Y the matched anchor rows, W the old chart slopes and Z the part of X
+orthogonal to **all** stored feature rows. The intercept stays fixed.
+With n paired tokens and positive ridge r the slope change is
+
+```text
+delta W = ((Y - X) W^T)^T (Z Z^T + n r I)^(-1) Z
+```
+
+Rust solves this small system in f64, then evaluates the rounded f32
+proposal using the actual search distance (not the affine objective).
+`protected_rank` counts independent protected directions. `anchor_drift`
+is the largest absolute coordinate change on stored keys. A component
+moving more than eight f32 epsilons times max(1, its original magnitude)
+is an error. If mean squared calibration distance does not strictly
+decrease, `applied` is false and `chart` returns the unmodified map.
+This includes masks or a protected span leaving no usable direction.
+Use separate validation pairs: a lower calibration loss can also mean
+that a **wrong** correspondence was fitted successfully.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_alignment.py --check
+python -I -B bindings/st-py/tests/metric_product_alignment.py --run
+python -I -B bindings/st-py/tests/metric_product_alignment.py --run --projective
+```
+
+`--check` exercises the signed-pair ridge solution on a separate ten-ID
+fixture with zero learning rates and no evaluation prompts. The full
+synthetic comparison keeps bank keys, calibration IDs and probe IDs
+disjoint. It varies a distracting feature on the probes and includes a
+wrong pairing, an untouched map and a separately trained fixed baseline.
+
+### Learn invariance without a target key
+
+If you know two unseen suffixes express the same instruction but do not
+know which stored key to use, align the views to each other. For a bank
+with one-token keys 6 and 7, and unregistered tokens 8 through 11:
+
+```python
+fit = bank.align_views(search, [8, 9], [10, 11], ridge=1 / 16)
+hit = bank.recall_nearby([12], fit.chart, max_squared=0.25, min_gap=0.01)
+```
+
+In Rust use `bank.align_views(&search, &first, &second, ridge)?`; in WASM
+use `bank.alignViews(search, first, second, ridge)` with two `Uint32Array`
+inputs. The result has the same fields and ownership as `alignChart`.
+Each side contains at most 128 tokens in complete suffixes, paired in
+order. All suffixes across both sides must be distinct and unregistered.
+The bank, its gates, and the original search chart are unchanged.
+
+Both views move. With feature rows X and Y, let D = X - Y and let Z be
+the projection of **D** off the stored feature span. The update is
+
+```text
+delta W = - (D W^T)^T (Z Z^T + n r I)^(-1) Z
+```
+
+Exchanging the two views negates both D and Z, leaving the solution
+unchanged. Differences confined to protected directions cannot be
+removed. The rounded proposal must still reduce mean squared distance
+in the selected geometry. This is supervision about equivalence, not
+proof that the views represent the same intent. A bad pair can hide a
+useful signal outside the protected span.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_views.py --plan
+python -I -B bindings/st-py/tests/metric_product_views.py --run --record ../paired-views
+python -ISB bindings/st-py/tests/metric_product_views.py --run --replay ../paired-views
+```
+
+This artificial 24-ID test separates registration, paired views and
+probes. Only the search chart is fitted; policy learning rates are zero.
+Compare `frozen/shared/poincare` with `unchanged`, `clean`, `reverse` and
+`crossed` under the same, absent and opposite nuisance. `competing`
+counts prompts where the two stored keys select different metrics;
+`matched` counts transfers to the intended metric among those. Compare
+these separately with strict next-token wins (`correct`) and mean CE.
+Shared and split gates are controls, not independent samples. The cue
+direction is constructed explicitly, not discovered in natural text.
+
+### Save observations before checking them
+
+The selector and product comparison scripts accept an optional new local
+directory. For example, from the repository root:
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_alignment.py --check --record ../alias-check
+python -ISB bindings/st-py/tests/metric_product_alignment.py --check --replay ../alias-check
+```
+
+For a full comparison use `--run` in both commands, with the same study
+flags. Add repeated `--wasm` paths only when recording. Replay rebuilds the
+synthetic inputs with the standard library, checks the study, ordered plan,
+weight digest and output hashes, and runs the current scorer. It does not
+load the native extension, execute Node or fill in missing peers.
+
+Recording refuses existing directories. It saves the native return value
+before scoring and each successful peer's stdout before parsing, in argument
+order. A peer that times out or exits unsuccessfully may leave a diagnostic
+`.partial` file, never a score. A hard interruption can leave raw files
+without a finished manifest; replay refuses such directories. Keep records
+private: they include evaluation labels and logits. The hashes check local
+integrity, not authenticity or the identity of a particular build.
+
+After a scorer exception, a fixed scorer can recheck available observations.
+Read `replay.complete` separately from `replay.rescored_passed`: the latter
+only covers recorded outputs. An original error or failed comparison still
+reports `passed: false` and exits nonzero, even if rescoring succeeds.
+
 ## Learn how the real axes form complex components
 
 The projective chord depends on the real **and** imaginary parts of the
@@ -537,7 +1226,11 @@ Insufficient budgets are errors, never a partial scan.
 
 For N candidates, the first update costs one forward and one backward
 when no trials are needed. Trials add 2N forwards. Acceptance adds one
-more forward and backward. This selects a coordinate direction, not an
+more forward and backward. Only the routed suffix and readout repeat:
+all candidates reuse the decoder prefix, both feature lookups and the
+fixed factor's scores. Each endpoint rotates the original chart, never
+the preceding trial. Standalone probes need no backward checkpoints.
+This selects a coordinate direction, not an
 arbitrary subspace or a global optimum.
 
 ```sh

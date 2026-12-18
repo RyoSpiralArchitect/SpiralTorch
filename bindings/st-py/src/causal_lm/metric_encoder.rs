@@ -20,6 +20,15 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyLoss>()?;
     module.add_class::<product::PyProduct>()?;
     module.add_class::<product::PyProductContext>()?;
+    module.add_class::<product::PyMetricChoice>()?;
+    module.add_class::<product::PyMetricFit>()?;
+    module.add_class::<product::PyMetricRace>()?;
+    module.add_class::<product::PyMetricBudget>()?;
+    module.add_class::<product::PyMetricTracker>()?;
+    module.add_class::<product::PyMetricBank>()?;
+    module.add_class::<product::PyMetricRecall>()?;
+    module.add_class::<product::PyMetricAlignment>()?;
+    module.add_class::<product::PyMetricRefinement>()?;
     module.add_class::<product::PyPlaneProbe>()?;
     module.add_class::<product::PyPlaneChoice>()?;
     module.add_class::<product::PyTangentStep>()?;

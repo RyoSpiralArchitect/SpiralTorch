@@ -6,12 +6,593 @@ use st_nn::causal_lm::{MetricProduct, MetricProductContext};
 pub(super) struct PyProduct(pub(super) MetricProduct);
 #[pyclass(name = "MetricProductContext", module = "spiraltorch.nn", frozen)]
 pub(super) struct PyProductContext(MetricProductContext);
+#[pyclass(name = "ProductMetricChoice", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyMetricChoice(st_nn::causal_lm::ProductMetricChoice);
+#[pyclass(name = "ProductMetricFit", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyMetricFit(st_nn::causal_lm::ProductMetricFit);
 #[pyclass(name = "ProjectivePlaneProbe", module = "spiraltorch.nn", frozen)]
 pub(super) struct PyPlaneProbe(st_nn::causal_lm::ProjectivePlaneProbe);
 #[pyclass(name = "ProjectivePlaneChoice", module = "spiraltorch.nn", frozen)]
 pub(super) struct PyPlaneChoice(st_nn::causal_lm::ProjectivePlaneChoice);
 #[pyclass(name = "ProjectiveTangentStep", module = "spiraltorch.nn", frozen)]
 pub(super) struct PyTangentStep(st_nn::causal_lm::ProjectiveTangentStep);
+
+struct PolicyInputs {
+    ids: Vec<usize>,
+    shape: [usize; 2],
+    labels: Option<Vec<i64>>,
+    factor: usize,
+    steps: usize,
+    rates: [f64; 2],
+}
+
+impl PyProduct {
+    #[allow(clippy::too_many_arguments)]
+    fn policy_inputs(
+        &self,
+        budgeted: bool,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        factor: &Bound<'_, PyAny>,
+        steps: &Bound<'_, PyAny>,
+        intercept_rate: &Bound<'_, PyAny>,
+        slope_rate: &Bound<'_, PyAny>,
+        labels: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PolicyInputs> {
+        let shape = super::shape(shape)?;
+        let (factor, steps) = (dimension(factor)?, dimension(steps)?);
+        let rates = [number(intercept_rate)?, number(slope_rate)?];
+        let admit = if budgeted {
+            MetricProduct::metric_budget_input_count
+        } else {
+            MetricProduct::metric_fit_input_count
+        };
+        let n = admit(&self.0, shape, labels.is_some(), factor, steps, rates).map_err(error)?;
+        let ids = tokens(windows, n)?;
+        let labels = loss_labels(labels, n)?;
+        Ok(PolicyInputs {
+            ids,
+            shape,
+            labels,
+            factor,
+            steps,
+            rates,
+        })
+    }
+}
+
+#[pyclass(name = "ProductMetricAlignment", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyMetricAlignment(st_nn::causal_lm::ProductMetricAlignment);
+
+#[pymethods]
+impl PyMetricAlignment {
+    #[getter]
+    fn chart(&self) -> PyEncoder {
+        PyEncoder(self.0.chart.clone())
+    }
+    #[getter]
+    fn applied(&self) -> bool {
+        self.0.applied
+    }
+    #[getter]
+    fn protected_rank(&self) -> usize {
+        self.0.protected_rank
+    }
+    #[getter]
+    fn paired_tokens(&self) -> usize {
+        self.0.paired_tokens
+    }
+    #[getter]
+    fn before_squared(&self) -> f64 {
+        self.0.before_squared
+    }
+    #[getter]
+    fn proposal_squared(&self) -> f64 {
+        self.0.proposal_squared
+    }
+    #[getter]
+    fn anchor_drift(&self) -> f64 {
+        self.0.anchor_drift
+    }
+}
+
+#[pyclass(name = "ProductMetricRecall", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyMetricRecall(st_nn::causal_lm::ProductMetricRecall);
+
+#[pymethods]
+impl PyMetricRecall {
+    #[getter]
+    fn left(&self) -> PyEncoder {
+        PyEncoder(self.0.left.clone())
+    }
+    #[getter]
+    fn right(&self) -> PyEncoder {
+        PyEncoder(self.0.right.clone())
+    }
+    #[getter]
+    fn source(&self) -> &'static str {
+        self.0.source.key()
+    }
+    #[getter]
+    fn nearest_squared(&self) -> Option<f64> {
+        self.0.nearest_squared
+    }
+    #[getter]
+    fn rival_squared(&self) -> Option<f64> {
+        self.0.rival_squared
+    }
+}
+
+#[pyclass(name = "ProductMetricRefinement", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyMetricRefinement(st_nn::causal_lm::ProductMetricRefinement);
+
+#[pymethods]
+impl PyMetricRefinement {
+    #[getter]
+    fn bank(&self) -> PyMetricBank {
+        PyMetricBank(self.0.bank.clone())
+    }
+    #[getter]
+    fn metric(&self) -> &'static str {
+        self.0.metric.key()
+    }
+    #[getter]
+    fn before(&self) -> f32 {
+        self.0.before
+    }
+    #[getter]
+    fn proposal(&self) -> f32 {
+        self.0.proposal
+    }
+    #[getter]
+    fn gradient_norm(&self) -> f64 {
+        self.0.gradient_norm
+    }
+    #[getter]
+    fn protected_rank(&self) -> usize {
+        self.0.protected_rank
+    }
+    #[getter]
+    fn anchor_drift(&self) -> f64 {
+        self.0.anchor_drift
+    }
+    #[getter]
+    fn applied(&self) -> bool {
+        self.0.applied
+    }
+}
+
+#[pyclass(name = "ProductMetricBank", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyMetricBank(st_nn::causal_lm::ProductMetricBank);
+
+#[pymethods]
+impl PyMetricBank {
+    #[getter]
+    fn factor(&self) -> usize {
+        self.0.factor()
+    }
+    #[getter]
+    fn suffix_len(&self) -> usize {
+        self.0.suffix_len()
+    }
+    #[getter]
+    fn separate_gates(&self) -> bool {
+        self.0.separate_gates()
+    }
+    #[getter]
+    fn contexts(&self) -> usize {
+        self.0.contexts()
+    }
+    #[getter]
+    fn refinements(&self) -> usize {
+        self.0.refinements()
+    }
+    #[getter]
+    fn steps(&self) -> usize {
+        self.0.steps()
+    }
+    #[getter]
+    fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[getter]
+    fn metrics(&self) -> Vec<&'static str> {
+        self.0.metrics().iter().map(|m| m.key()).collect()
+    }
+    #[getter]
+    fn losses(&self) -> Vec<f32> {
+        self.0.losses().to_vec()
+    }
+    #[getter]
+    fn selected(&self) -> usize {
+        self.0.selected()
+    }
+
+    /// Return the two encoders for the observed prompt, without a training label.
+    fn recall(&self, prompt_ids: &Bound<'_, PyAny>) -> PyResult<(PyEncoder, PyEncoder)> {
+        let n = self
+            .0
+            .prompt_input_count(prompt_ids.len()?)
+            .map_err(error)?;
+        self.0
+            .recall(&tokens(prompt_ids, n)?)
+            .map(|(a, b)| (PyEncoder(a), PyEncoder(b)))
+            .map_err(error)
+    }
+
+    /// Align flat alias suffixes with registered keys without updating the bank or decoder.
+    #[pyo3(signature=(chart,aliases,anchors,*,ridge))]
+    fn align_chart(
+        &self,
+        py: Python<'_>,
+        chart: &PyEncoder,
+        aliases: &Bound<'_, PyAny>,
+        anchors: &Bound<'_, PyAny>,
+        ridge: &Bound<'_, PyAny>,
+    ) -> PyResult<PyMetricAlignment> {
+        let ridge = number(ridge)?;
+        let n = aliases.len()?;
+        self.0.check_alignment(&chart.0, n, ridge).map_err(error)?;
+        if anchors.len()? != n {
+            return Err(error("alias and anchor lengths must match"));
+        }
+        let a = tokens(aliases, n)?;
+        let b = tokens(anchors, n)?;
+        py.detach(|| self.0.align_chart(&chart.0, &a, &b, ridge))
+            .map(PyMetricAlignment)
+            .map_err(error)
+    }
+
+    /// Align two disjoint sets of unseen suffixes without naming a target key.
+    #[pyo3(signature=(chart,first,second,*,ridge))]
+    fn align_views(
+        &self,
+        py: Python<'_>,
+        chart: &PyEncoder,
+        first: &Bound<'_, PyAny>,
+        second: &Bound<'_, PyAny>,
+        ridge: &Bound<'_, PyAny>,
+    ) -> PyResult<PyMetricAlignment> {
+        let ridge = number(ridge)?;
+        let n = first.len()?;
+        self.0
+            .check_view_alignment(&chart.0, n, ridge)
+            .map_err(error)?;
+        if second.len()? != n {
+            return Err(error("view lengths must match"));
+        }
+        let a = tokens(first, n)?;
+        let b = tokens(second, n)?;
+        py.detach(|| self.0.align_views(&chart.0, &a, &b, ridge))
+            .map(PyMetricAlignment)
+            .map_err(error)
+    }
+
+    /// Search an explicit chart on an exact miss. Both thresholds use mean squared units.
+    #[pyo3(signature=(prompt_ids,chart,*,max_squared,min_gap))]
+    fn recall_nearby(
+        &self,
+        py: Python<'_>,
+        prompt_ids: &Bound<'_, PyAny>,
+        chart: &PyEncoder,
+        max_squared: &Bound<'_, PyAny>,
+        min_gap: &Bound<'_, PyAny>,
+    ) -> PyResult<PyMetricRecall> {
+        let n = self
+            .0
+            .prompt_input_count(prompt_ids.len()?)
+            .map_err(error)?;
+        let ids = tokens(prompt_ids, n)?;
+        let (limit, gap) = (number(max_squared)?, number(min_gap)?);
+        py.detach(|| self.0.recall_nearby(&ids, &chart.0, limit, gap))
+            .map(PyMetricRecall)
+            .map_err(error)
+    }
+
+    /// Train the registered metric's attention slopes at a frozen gate.
+    #[pyo3(signature=(windows,shape,*,radius))]
+    fn refine_chart(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+    ) -> PyResult<PyMetricRefinement> {
+        let shape = super::shape(shape)?;
+        let radius = number(radius)?;
+        let n = self
+            .0
+            .refinement_input_count(shape, radius)
+            .map_err(error)?;
+        let ids = tokens(windows, n)?;
+        py.detach(|| self.0.refine_chart(&ids, shape, radius))
+            .map(PyMetricRefinement)
+            .map_err(error)
+    }
+
+    /// Project out the current expert's feature rows on the unlabeled anchors.
+    #[pyo3(signature=(windows,shape,anchors,anchor_shape,*,radius))]
+    fn refine_chart_protected(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        anchors: &Bound<'_, PyAny>,
+        anchor_shape: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+    ) -> PyResult<PyMetricRefinement> {
+        let shape = super::shape(shape)?;
+        let anchor_shape = super::shape(anchor_shape)?;
+        let radius = number(radius)?;
+        let [n, k] = self
+            .0
+            .protected_refinement_counts(shape, anchor_shape, radius)
+            .map_err(error)?;
+        if windows.len()? != n || anchors.len()? != k {
+            return Err(error("wrong training or protected chart length"));
+        }
+        let ids = tokens(windows, n)?;
+        let anchors = tokens(anchors, k)?;
+        py.detach(|| {
+            self.0
+                .refine_chart_protected(&ids, shape, &anchors, anchor_shape, radius)
+        })
+        .map(PyMetricRefinement)
+        .map_err(error)
+    }
+
+    /// Score only the last token of each row. Group prompts by suffix.
+    #[pyo3(signature=(windows,shape,*,intercept_rate,slope_rate))]
+    fn step(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        intercept_rate: &Bound<'_, PyAny>,
+        slope_rate: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let shape = super::shape(shape)?;
+        let rates = [number(intercept_rate)?, number(slope_rate)?];
+        let n = self.0.step_input_count(shape, rates).map_err(error)?;
+        let ids = tokens(windows, n)?;
+        py.detach(|| self.0.step(&ids, shape, rates))
+            .map(Self)
+            .map_err(error)
+    }
+}
+
+#[pyclass(name = "ProductMetricTracker", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyMetricTracker(st_nn::causal_lm::ProductMetricTracker);
+
+#[pymethods]
+impl PyMetricTracker {
+    #[getter]
+    fn left(&self) -> PyEncoder {
+        PyEncoder(self.0.left().clone())
+    }
+    #[getter]
+    fn right(&self) -> PyEncoder {
+        PyEncoder(self.0.right().clone())
+    }
+    #[getter]
+    fn factor(&self) -> usize {
+        self.0.factor()
+    }
+    #[getter]
+    fn switch_cost(&self) -> f64 {
+        self.0.switch_cost()
+    }
+    #[getter]
+    fn metrics(&self) -> Vec<&'static str> {
+        self.0.metrics().iter().map(|m| m.key()).collect()
+    }
+    #[getter]
+    fn losses(&self) -> Vec<f32> {
+        self.0.losses().to_vec()
+    }
+    #[getter]
+    fn credit(&self) -> Vec<f64> {
+        self.0.credit().to_vec()
+    }
+    #[getter]
+    fn selected(&self) -> usize {
+        self.0.selected()
+    }
+    #[getter]
+    fn steps(&self) -> usize {
+        self.0.steps()
+    }
+    #[getter]
+    fn switches(&self) -> usize {
+        self.0.switches()
+    }
+    #[getter]
+    fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[getter]
+    fn target_tokens(&self) -> usize {
+        self.0.target_tokens()
+    }
+
+    /// Compare at the incoming gate and train the selected policy once.
+    #[pyo3(signature=(windows,shape,*,intercept_rate,slope_rate,labels=None))]
+    fn step(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        intercept_rate: &Bound<'_, PyAny>,
+        slope_rate: &Bound<'_, PyAny>,
+        labels: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let shape = super::shape(shape)?;
+        let rates = [number(intercept_rate)?, number(slope_rate)?];
+        let n = self
+            .0
+            .step_input_count(shape, labels.is_some(), rates)
+            .map_err(error)?;
+        let ids = tokens(windows, n)?;
+        let labels = loss_labels(labels, n)?;
+        py.detach(|| self.0.step(&ids, shape, labels.as_deref(), rates))
+            .map(Self)
+            .map_err(error)
+    }
+}
+
+#[pyclass(name = "ProductMetricBudget", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyMetricBudget(st_nn::causal_lm::ProductMetricBudget);
+
+#[pymethods]
+impl PyMetricBudget {
+    #[getter]
+    fn search(&self) -> PyMetricRace {
+        PyMetricRace(self.0.search.clone())
+    }
+    #[getter]
+    fn left(&self) -> PyEncoder {
+        PyEncoder(self.0.left.clone())
+    }
+    #[getter]
+    fn right(&self) -> PyEncoder {
+        PyEncoder(self.0.right().clone())
+    }
+    #[getter]
+    fn horizons(&self) -> Vec<usize> {
+        self.0.horizons.clone()
+    }
+    #[getter]
+    fn continuation(&self) -> Vec<f32> {
+        self.0.continuation.clone()
+    }
+    #[getter]
+    fn reused_endpoint(&self) -> bool {
+        self.0.reused_endpoint
+    }
+    #[getter]
+    fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[getter]
+    fn backward_passes(&self) -> usize {
+        self.0.backward_passes()
+    }
+}
+
+#[pyclass(name = "ProductMetricRace", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyMetricRace(st_nn::causal_lm::ProductMetricRace);
+
+#[pymethods]
+impl PyMetricRace {
+    #[getter]
+    fn left(&self) -> PyEncoder {
+        PyEncoder(self.0.left.clone())
+    }
+    #[getter]
+    fn right(&self) -> PyEncoder {
+        PyEncoder(self.0.right.clone())
+    }
+    #[getter]
+    fn metrics(&self) -> Vec<&'static str> {
+        self.0.metrics.iter().map(|m| m.key()).collect()
+    }
+    #[getter]
+    fn updates(&self) -> Vec<usize> {
+        self.0.updates.clone()
+    }
+    #[getter]
+    fn trace(&self) -> Vec<f32> {
+        self.0.trace.clone()
+    }
+    #[getter]
+    fn selected(&self) -> usize {
+        self.0.selected
+    }
+    #[getter]
+    fn target_tokens(&self) -> usize {
+        self.0.target_tokens
+    }
+    #[getter]
+    fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[getter]
+    fn backward_passes(&self) -> usize {
+        self.0.backward_passes()
+    }
+}
+
+#[pymethods]
+impl PyMetricFit {
+    #[getter]
+    fn left(&self) -> PyEncoder {
+        PyEncoder(self.0.left.clone())
+    }
+    #[getter]
+    fn right(&self) -> PyEncoder {
+        PyEncoder(self.0.right.clone())
+    }
+    #[getter]
+    fn metrics(&self) -> Vec<&'static str> {
+        self.0.metrics.iter().map(|m| m.key()).collect()
+    }
+    #[getter]
+    fn trace(&self) -> Vec<f32> {
+        self.0.trace.clone()
+    }
+    #[getter]
+    fn losses(&self) -> Vec<f32> {
+        self.0.losses.clone()
+    }
+    #[getter]
+    fn selected(&self) -> usize {
+        self.0.selected
+    }
+    #[getter]
+    fn steps(&self) -> usize {
+        self.0.steps
+    }
+    #[getter]
+    fn target_tokens(&self) -> usize {
+        self.0.target_tokens
+    }
+    #[getter]
+    fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[getter]
+    fn backward_passes(&self) -> usize {
+        self.0.backward_passes()
+    }
+}
+
+#[pymethods]
+impl PyMetricChoice {
+    #[getter]
+    fn encoder(&self) -> PyEncoder {
+        PyEncoder(self.0.encoder.clone())
+    }
+    #[getter]
+    fn metrics(&self) -> Vec<&'static str> {
+        self.0.metrics.iter().map(|m| m.key()).collect()
+    }
+    #[getter]
+    fn losses(&self) -> Vec<f32> {
+        self.0.losses.clone()
+    }
+    #[getter]
+    fn selected(&self) -> usize {
+        self.0.selected
+    }
+    #[getter]
+    fn target_tokens(&self) -> usize {
+        self.0.target_tokens
+    }
+    #[getter]
+    fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+}
 
 #[pymethods]
 impl PyTangentStep {
@@ -132,6 +713,175 @@ impl PyProduct {
         py.detach(|| self.0.loss_gradients(&ids, shape, labels.as_deref()))
             .map(|(a, b)| (PyLoss(a), PyLoss(b)))
             .map_err(error)
+    }
+
+    /// Select a compatible distance on this batch. Both partials are for
+    /// the winner. No SGD update or derivative through the discrete choice.
+    #[pyo3(signature=(windows,shape,factor,*,labels=None))]
+    fn select_metric_gradients(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        factor: &Bound<'_, PyAny>,
+        labels: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(PyLoss, PyLoss, PyMetricChoice)> {
+        let shape = super::shape(shape)?;
+        let factor = dimension(factor)?;
+        let n = self
+            .0
+            .metric_selection_input_count(shape, labels.is_some(), factor)
+            .map_err(error)?;
+        let ids = tokens(windows, n)?;
+        let labels = loss_labels(labels, n)?;
+        py.detach(|| {
+            self.0
+                .select_metric_gradients(&ids, shape, labels.as_deref(), factor)
+        })
+        .map(|(a, b, c)| (PyLoss(a), PyLoss(b), PyMetricChoice(c)))
+        .map_err(error)
+    }
+
+    /// Train independent query policies on the same batch. Return both
+    /// encoders after the winning steps; the original pair stays unchanged.
+    #[pyo3(signature=(windows,shape,factor,steps,*,intercept_rate,slope_rate,labels=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn fit_metric_policy(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        factor: &Bound<'_, PyAny>,
+        steps: &Bound<'_, PyAny>,
+        intercept_rate: &Bound<'_, PyAny>,
+        slope_rate: &Bound<'_, PyAny>,
+        labels: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyMetricFit> {
+        let p = self.policy_inputs(
+            false,
+            windows,
+            shape,
+            factor,
+            steps,
+            intercept_rate,
+            slope_rate,
+            labels,
+        )?;
+        py.detach(|| {
+            self.0.fit_metric_policy(
+                &p.ids,
+                p.shape,
+                p.labels.as_deref(),
+                p.factor,
+                p.steps,
+                p.rates,
+            )
+        })
+        .map(PyMetricFit)
+        .map_err(error)
+    }
+
+    /// Begin exact suffix recall with shared or per-distance policies.
+    fn policy_bank(
+        &self,
+        factor: &Bound<'_, PyAny>,
+        suffix_len: &Bound<'_, PyAny>,
+        separate_gates: bool,
+    ) -> PyResult<PyMetricBank> {
+        self.0
+            .policy_bank(dimension(factor)?, dimension(suffix_len)?, separate_gates)
+            .map(PyMetricBank)
+            .map_err(error)
+    }
+
+    /// Begin a forkable stream with a nonnegative batch-mean CE switching cost.
+    fn track_metric_policy(
+        &self,
+        factor: &Bound<'_, PyAny>,
+        switch_cost: &Bound<'_, PyAny>,
+    ) -> PyResult<PyMetricTracker> {
+        self.0
+            .track_metric_policy(dimension(factor)?, number(switch_cost)?)
+            .map(PyMetricTracker)
+            .map_err(error)
+    }
+
+    /// Share a total of K..=24 policy updates across K candidate distances.
+    /// Search holds the decision snapshot. Left and right give the final model.
+    #[pyo3(signature=(windows,shape,factor,budget,*,intercept_rate,slope_rate,labels=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn budget_metric_policy(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        factor: &Bound<'_, PyAny>,
+        budget: &Bound<'_, PyAny>,
+        intercept_rate: &Bound<'_, PyAny>,
+        slope_rate: &Bound<'_, PyAny>,
+        labels: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyMetricBudget> {
+        let p = self.policy_inputs(
+            true,
+            windows,
+            shape,
+            factor,
+            budget,
+            intercept_rate,
+            slope_rate,
+            labels,
+        )?;
+        py.detach(|| {
+            self.0.budget_metric_policy(
+                &p.ids,
+                p.shape,
+                p.labels.as_deref(),
+                p.factor,
+                p.steps,
+                p.rates,
+            )
+        })
+        .map(PyMetricBudget)
+        .map_err(error)
+    }
+
+    /// Drop uncompetitive policies before backward. Read updates for actual
+    /// step counts; trace has updates[i] + 1 losses per candidate.
+    #[pyo3(signature=(windows,shape,factor,steps,*,intercept_rate,slope_rate,labels=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn race_metric_policy(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        factor: &Bound<'_, PyAny>,
+        steps: &Bound<'_, PyAny>,
+        intercept_rate: &Bound<'_, PyAny>,
+        slope_rate: &Bound<'_, PyAny>,
+        labels: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyMetricRace> {
+        let p = self.policy_inputs(
+            false,
+            windows,
+            shape,
+            factor,
+            steps,
+            intercept_rate,
+            slope_rate,
+            labels,
+        )?;
+        py.detach(|| {
+            self.0.race_metric_policy(
+                &p.ids,
+                p.shape,
+                p.labels.as_deref(),
+                p.factor,
+                p.steps,
+                p.rates,
+            )
+        })
+        .map(PyMetricRace)
+        .map_err(error)
     }
 
     /// Three forward scores, no gradients. Factor 0 is left, 1 is right.

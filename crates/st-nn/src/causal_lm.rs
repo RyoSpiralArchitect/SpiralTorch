@@ -37,8 +37,10 @@ pub use context::{CausalLmRouterSuffix, NativeCausalLmRouterContext, QueryGeomet
 pub use lm_router::{CausalLmRouter, CausalLmRouterLoss};
 pub use metric_encoder::{
     MetricEncoder, MetricEncoderConfig, MetricEncoderContext, MetricEncoderLoss, MetricProduct,
-    MetricProductContext, ProductMetric, ProjectivePlaneChoice, ProjectivePlaneProbe,
-    ProjectiveTangentStep,
+    MetricProductContext, ProductMetric, ProductMetricAlignment, ProductMetricBank,
+    ProductMetricBudget, ProductMetricChoice, ProductMetricFit, ProductMetricRace,
+    ProductMetricRecall, ProductMetricRefinement, ProductMetricTracker, ProjectivePlaneChoice,
+    ProjectivePlaneProbe, ProjectiveTangentStep, RecallSource,
 };
 pub use query_geometry::{
     QueryGeometryAdamW, QueryGeometryConfig, QueryGeometryLoss, QueryGeometryRead,

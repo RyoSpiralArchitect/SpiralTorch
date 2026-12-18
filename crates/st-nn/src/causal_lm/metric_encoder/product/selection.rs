@@ -73,7 +73,13 @@ impl MetricProduct {
         if !(1..=MAX_PLANES).contains(&planes.len()) {
             return Err("invalid projective plane count".into());
         }
-        let (left, right) = self.loss_gradients(ids, windows, labels)?;
+        self.loss_input_count(windows, labels.is_some())?;
+        let prepared =
+            self.left
+                .model
+                .prepare_objective(ids, windows, labels, Default::default())?;
+        let mut window = self.training_window(&prepared)?;
+        let (left, right) = window.primal()?.backward()?;
         let partial = if factor == 0 { &left } else { &right };
         let mut slopes = [0.; MAX_PLANES];
         let mut best = 0;
@@ -96,26 +102,21 @@ impl MetricProduct {
 
         let center = partial.loss;
         let mut selected_loss = center;
-        {
-            let prepared =
-                self.left
-                    .model
-                    .prepare_objective(ids, windows, labels, Default::default())?;
-            for (i, &axes) in planes.iter().enumerate() {
-                let trial = self.plane_trials(&prepared, factor, axes, radius, Some(center))?;
-                if trial.angle == 0. {
-                    if i == best && choice.probe.is_none() {
-                        choice.probe = Some(trial);
-                    }
-                    continue;
-                }
-                let loss = trial.losses[if trial.angle < 0. { 0 } else { 2 }];
-                if loss < selected_loss {
-                    selected_loss = loss;
-                    choice.axes = axes;
-                    choice.initial_gradient = slopes[i];
+        for (i, &axes) in planes.iter().enumerate() {
+            let (next, trial) = self.plane_trials(window, factor, axes, radius, center)?;
+            window = next;
+            if trial.angle == 0. {
+                if i == best && choice.probe.is_none() {
                     choice.probe = Some(trial);
                 }
+                continue;
+            }
+            let loss = trial.losses[if trial.angle < 0. { 0 } else { 2 }];
+            if loss < selected_loss {
+                selected_loss = loss;
+                choice.axes = axes;
+                choice.initial_gradient = slopes[i];
+                choice.probe = Some(trial);
             }
         }
         if selected_loss == center {
@@ -123,8 +124,8 @@ impl MetricProduct {
         }
         drop((left, right));
         let probe = choice.probe.as_ref().ok_or("missing selected endpoint")?;
-        let next = self.replacing(factor, probe.encoder.clone());
-        let (a, b) = next.loss_gradients(ids, windows, labels)?;
+        let next = window.replacing_parameters(factor, probe.encoder.parameters.clone())?;
+        let (a, b) = next.primal()?.backward()?;
         if a.loss != selected_loss || a.target_tokens != probe.target_tokens {
             return Err("projective trial and training objective disagree".into());
         }

@@ -76,6 +76,124 @@ try {
     assert.equal(loss.targetTokens, 2);
     assert(before.some(x => x !== 0));
     assert.deepEqual(loss.gradients, before);
+    const q = fixture('../../fixtures/query_geometry.json');
+    const owned = [];
+    const keep = obj => { owned.push(obj); return obj; };
+    try {
+        const gate = keep(model.queryGeometry(0, Float32Array.from(q.parameters),
+            q.curvature, q.radius, q.raw_gain, q.decay));
+        const left = keep(encoder.withQueryPolicy(gate));
+        const pair = keep(left.product(keep(encoder.withChartSource('token'))));
+        const ref = keep(pair.fitMetricPolicy(Uint32Array.from(c.windows), 1, 5, 1, 2, 0, 1,
+            Int32Array.from(c.labels)));
+        const x = new Uint32Array(wasm.memory.buffer, offset + 4, 5);
+        const y = new Int32Array(wasm.memory.buffer, offset + 24, 5);
+        x.set(c.windows);
+        y.set(c.labels);
+        const fit = keep(pair.fitMetricPolicy(x, 1, 5, 1, 2, 0, 1, y));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        assert.deepEqual(fit.trace, ref.trace);
+        assert.deepEqual(keep(fit.left).policyParameters, keep(ref.left).policyParameters);
+        const race = keep(pair.raceMetricPolicy(Uint32Array.from(c.windows), 1, 5, 1, 3, 0, 1,
+            Int32Array.from(c.labels)));
+        const xs = new Uint32Array(wasm.memory.buffer, offset + 4, 5);
+        const ys = new Int32Array(wasm.memory.buffer, offset + 24, 5);
+        xs.set(c.windows);
+        ys.set(c.labels);
+        const sharedRace = keep(pair.raceMetricPolicy(xs, 1, 5, 1, 3, 0, 1, ys));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        assert.deepEqual(sharedRace.trace, race.trace);
+        assert.deepEqual(sharedRace.updates, race.updates);
+        assert.deepEqual(keep(sharedRace.left).policyParameters, keep(race.left).policyParameters);
+        const budget = keep(pair.budgetMetricPolicy(Uint32Array.from(c.windows), 1, 5, 1, 16, 0, 1,
+            Int32Array.from(c.labels)));
+        const xb = new Uint32Array(wasm.memory.buffer, offset + 4, 5);
+        const yb = new Int32Array(wasm.memory.buffer, offset + 24, 5);
+        xb.set(c.windows);
+        yb.set(c.labels);
+        const shared = keep(pair.budgetMetricPolicy(xb, 1, 5, 1, 16, 0, 1, yb));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        assert.deepEqual(shared.continuation, budget.continuation);
+        assert.deepEqual(keep(shared.search).trace, keep(budget.search).trace);
+        assert.deepEqual(keep(shared.left).policyParameters, keep(budget.left).policyParameters);
+        const tracker = keep(pair.trackMetricPolicy(1, 0.5));
+        const control = keep(tracker.step(Uint32Array.from(c.windows), 1, 5, 0, 1, Int32Array.from(c.labels)));
+        const xt = new Uint32Array(wasm.memory.buffer, offset + 4, 5);
+        const yt = new Int32Array(wasm.memory.buffer, offset + 24, 5);
+        xt.set(c.windows);
+        yt.set(c.labels);
+        const tracked = keep(tracker.step(xt, 1, 5, 0, 1, yt));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        assert.deepEqual(tracked.losses, control.losses);
+        assert.deepEqual(tracked.credit, control.credit);
+        assert.deepEqual(keep(tracked.left).policyParameters, keep(control.left).policyParameters);
+        const bank = keep(pair.policyBank(1, 1, true));
+        const ordinary = keep(bank.step(Uint32Array.from(c.windows), 1, 5, 0, 1));
+        const xk = new Uint32Array(wasm.memory.buffer, offset + 4, 5);
+        xk.set(c.windows);
+        const learned = keep(bank.step(xk, 1, 5, 0, 1));
+        const fitReference = keep(ordinary.refineChart(Uint32Array.from(c.windows), 1, 5, 0.125));
+        const fitIds = new Uint32Array(wasm.memory.buffer, offset + 4, 5);
+        fitIds.set(c.windows);
+        const fitBranch = keep(learned.refineChart(fitIds, 1, 5, 0.125));
+        new Uint32Array(wasm.memory.buffer, offset + 4, 5).fill(0);
+        assert.equal(fitBranch.before, fitReference.before);
+        assert.equal(fitBranch.proposal, fitReference.proposal);
+        assert.equal(fitBranch.gradientNorm, fitReference.gradientNorm);
+        const fitPrompt = Uint32Array.from(c.windows.slice(0,4));
+        const fitChart = result => keep(result.bank).recall(fitPrompt).map(keep)[1].parameters;
+        assert.deepEqual(fitChart(fitBranch), fitChart(fitReference));
+        const referenceGuard = keep(ordinary.refineChartProtected(
+            Uint32Array.from(c.windows), 1, 5, fitPrompt.slice(0, 2), 1, 2, 0.125));
+        const memoryIds = new Uint32Array(wasm.memory.buffer, offset + 4, 5);
+        memoryIds.set(c.windows);
+        const memoryGuard = keep(learned.refineChartProtected(
+            memoryIds, 1, 5, memoryIds.subarray(0, 2), 1, 2, 0.125));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        for (const field of ['protectedRank', 'anchorDrift', 'gradientNorm', 'applied', 'proposal']) {
+            assert.equal(memoryGuard[field], referenceGuard[field]);
+        }
+        assert.deepEqual(fitChart(memoryGuard), fitChart(referenceGuard));
+        const prompt = new Uint32Array(wasm.memory.buffer, offset + 4, 4);
+        prompt.set(fitPrompt);
+        const recalled = learned.recall(prompt).map(keep);
+        const searchIds = new Uint32Array(wasm.memory.buffer, offset + 4, 4);
+        searchIds.set(c.windows.slice(0, 4));
+        searchIds[3] = searchIds[3] ? 0 : 1;
+        const searched = keep(learned.recallNearby(searchIds, recalled[1], 1000, 0));
+        const key = c.windows[3];
+        const alias = key ? 0 : 1;
+        const reference = keep(ordinary.alignChart(recalled[1], Uint32Array.of(alias), Uint32Array.of(key), 0.1));
+        const aIds = new Uint32Array(wasm.memory.buffer, offset + 4, 1);
+        const bIds = new Uint32Array(wasm.memory.buffer, offset + 12, 1);
+        aIds[0] = alias;
+        bIds[0] = key;
+        const aligned = keep(learned.alignChart(recalled[1], aIds, bIds, 0.1));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        assert.deepEqual(keep(aligned.chart).parameters, keep(reference.chart).parameters);
+        assert.equal(aligned.beforeSquared, reference.beforeSquared);
+        assert.equal(aligned.proposalSquared, reference.proposalSquared);
+        const second = [0, 1, 2].find(x => x !== key && x !== alias);
+        const refViews = keep(ordinary.alignViews(recalled[1], Uint32Array.of(alias), Uint32Array.of(second), 0.1));
+        const firstView = new Uint32Array(wasm.memory.buffer, offset + 4, 1);
+        const secondView = new Uint32Array(wasm.memory.buffer, offset + 12, 1);
+        firstView[0] = alias;
+        secondView[0] = second;
+        const views = keep(learned.alignViews(recalled[1], firstView, secondView, 0.1));
+        new Uint8Array(wasm.memory.buffer, offset, 48).fill(0);
+        assert.deepEqual(keep(views.chart).parameters, keep(refViews.chart).parameters);
+        assert.equal(views.beforeSquared, refViews.beforeSquared);
+        assert.equal(views.proposalSquared, refViews.proposalSquared);
+        assert.equal(searched.source, 'neighbor');
+        assert.ok(Number.isFinite(searched.nearestSquared));
+        assert.deepEqual(keep(searched.left).policyParameters, recalled[0].policyParameters);
+        const expectedPair = ordinary.recall(Uint32Array.from(c.windows.slice(0, 4))).map(keep);
+        assert.deepEqual(learned.losses, ordinary.losses);
+        assert.deepEqual(recalled[0].policyParameters, expectedPair[0].policyParameters);
+        assert.equal(recalled[1].productMetric, expectedPair[1].productMetric);
+    } finally {
+        for (const obj of owned.reverse()) obj.free();
+    }
 } finally {
     loss?.free();
     encoder?.free();

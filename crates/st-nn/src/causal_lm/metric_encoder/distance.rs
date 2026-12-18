@@ -58,6 +58,16 @@ pub enum ProductMetric {
 impl ProductMetric {
     pub const MAX_KEY_BYTES: usize = "complex_projective".len();
 
+    pub(super) fn check_dimension(self, dimension: usize) -> CausalLmResult<()> {
+        if self == Self::FisherRao && dimension < 2 {
+            return Err("Fisher-Rao needs at least two chart logits".into());
+        }
+        if self == Self::ComplexProjective && !dimension.is_multiple_of(2) {
+            return Err("complex projective factors need real/imaginary pairs".into());
+        }
+        Ok(())
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::Poincare => "poincare",
@@ -84,12 +94,7 @@ impl MetricEncoder {
     /// Set this factor's distance in a MetricProduct. Standalone reads keep
     /// their original Poincare/flat pair. SGD proposals retain this choice.
     pub fn with_product_metric(&self, metric: ProductMetric) -> CausalLmResult<Self> {
-        if metric == ProductMetric::FisherRao && self.config.dimension < 2 {
-            return Err("Fisher-Rao needs at least two chart logits".into());
-        }
-        if metric == ProductMetric::ComplexProjective && !self.config.dimension.is_multiple_of(2) {
-            return Err("complex projective factors need real/imaginary pairs".into());
-        }
+        metric.check_dimension(self.config.dimension)?;
         Ok(Self {
             product_metric: metric,
             ..self.clone()
@@ -149,27 +154,32 @@ impl MetricEncoder {
                     &self.raw_gain,
                 )?))
             }
-            (metric, _) => {
+            _ => {
                 let mut rows = vec![0.; spec.len() / 2];
-                match metric {
-                    ProductMetric::Poincare => poincare_rows(
-                        shape,
-                        q,
-                        self.config.curvature,
-                        coords,
-                        &self.raw_gain,
-                        &mut rows,
-                    )?,
-                    ProductMetric::FisherRao => {
-                        fisher_rao_rows(shape, q, coords, &self.raw_gain, &mut rows)?
-                    }
-                    ProductMetric::ComplexProjective => {
-                        projective_rows(shape, q, coords, &self.raw_gain, &mut rows)?
-                    }
-                }
+                self.distance_rows(shape, q, coords, &self.raw_gain, &mut rows)?;
                 Ok(FactorTape::Rows(rows))
             }
         }
+    }
+
+    pub(super) fn distance_rows(
+        &self,
+        shape: [usize; 3],
+        queries: usize,
+        coords: &[f32],
+        gains: &[f32],
+        rows: &mut [f32],
+    ) -> CausalLmResult<()> {
+        match self.product_metric {
+            ProductMetric::Poincare => {
+                poincare_rows(shape, queries, self.config.curvature, coords, gains, rows)?
+            }
+            ProductMetric::FisherRao => fisher_rao_rows(shape, queries, coords, gains, rows)?,
+            ProductMetric::ComplexProjective => {
+                projective_rows(shape, queries, coords, gains, rows)?
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn product_pullback(
