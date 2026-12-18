@@ -91,6 +91,21 @@ impl std::str::FromStr for ProductMetric {
 }
 
 impl MetricEncoder {
+    pub(in crate::causal_lm) fn chart_squared_distance(
+        &self,
+        x: &[f32],
+        y: &[f32],
+    ) -> CausalLmResult<f64> {
+        use st_kernel_contracts::{fisher_rao, poincare, projective};
+        Ok(match self.product_metric {
+            ProductMetric::Poincare => {
+                poincare::chart_squared_distance(x, y, self.config.curvature)?
+            }
+            ProductMetric::FisherRao => fisher_rao::chart_squared_distance(x, y)?,
+            ProductMetric::ComplexProjective => projective::chart_squared_distance(x, y)?,
+        })
+    }
+
     /// Set this factor's distance in a MetricProduct. Standalone reads keep
     /// their original Poincare/flat pair. SGD proposals retain this choice.
     pub fn with_product_metric(&self, metric: ProductMetric) -> CausalLmResult<Self> {

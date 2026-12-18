@@ -1275,6 +1275,11 @@ fn nearby_recall_uses_position_aligned_squared_distances_without_gains() {
     use RecallSource::*;
     let (m, neutral, p, gate) = turn_at(1., 1);
     let chart = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let projective = chart.with_product_metric(ComplexProjective).unwrap();
+    let squared = projective
+        .chart_squared_distance(&[1., 0., 0., 0.], &[-1., 0., 0., 0.])
+        .unwrap();
+    assert_eq!(squared, 1.);
     let pair = neutral
         .with_query_policy(&gate)
         .unwrap()

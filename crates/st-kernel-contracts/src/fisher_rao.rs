@@ -114,6 +114,20 @@ pub struct FisherRaoBiasVjp {
     pub raw_gain: Vec<f32>,
 }
 
+/// Ungained squared Fisher-Rao distance between two logit rows.
+pub fn chart_squared_distance(x: &[f32], y: &[f32]) -> Result<f64, FisherRaoError> {
+    if x.len() != y.len() || x.len() < 2 {
+        return Err(FisherRaoError::Shape);
+    }
+    if x.iter().chain(y).any(|v| !v.is_finite()) {
+        return Err(FisherRaoError::NonFinite);
+    }
+    let logits = [x, y].concat();
+    let roots = normalized_roots(&logits, x.len());
+    let ((distance, _), _) = measure(&logits, &roots, x.len(), 0, x.len())?;
+    Ok(distance)
+}
+
 fn normalized_roots(logits: &[f32], cols: usize) -> Vec<f64> {
     let mut roots = Vec::with_capacity(logits.len());
     for row in logits.chunks_exact(cols) {

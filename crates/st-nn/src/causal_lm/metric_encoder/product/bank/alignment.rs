@@ -65,6 +65,7 @@ impl ProductMetricBank {
         let scratch = MAX_VALUES.min(limits.max_activation_elements);
         chart.coordinate_input_count([rows / self.suffix_len, self.suffix_len])?;
         product(&[rows, w], scratch, "alignment features")?;
+        product(&[chart.config.dimension, w], scratch, "alignment slopes")?;
         product(
             &[2, tokens, chart.config.dimension],
             scratch,
@@ -186,19 +187,12 @@ impl ProductMetricBank {
         // Check the rounded proposal in the actual retrieval geometry, not
         // just the affine least-squares surrogate used for the solve.
         let measure = |coords: &[f32]| -> CausalLmResult<f64> {
-            let mut pairs = Vec::with_capacity(2 * n * d);
+            let row = |i: usize| &coords[i * d..(i + 1) * d];
+            let mut total = 0.;
             for (i, &j) in targets.iter().enumerate() {
-                pairs.extend_from_slice(&coords[j * d..(j + 1) * d]);
-                pairs.extend_from_slice(&coords[(k + i) * d..(k + i + 1) * d]);
+                total += chart.chart_squared_distance(row(k + i), row(j))?;
             }
-            let mut scores = vec![0.; 2 * n];
-            chart.distance_rows([n, 2, d], 1, &pairs, &[0.], &mut scores)?;
-            Ok(scores
-                .iter()
-                .step_by(2)
-                .map(|&v| -f64::from(v))
-                .sum::<f64>()
-                / (n as f64 * std::f64::consts::LN_2))
+            Ok(total / n as f64)
         };
         let before_squared = measure(&before)?;
         let proposal_squared = measure(&after)?;
@@ -308,14 +302,16 @@ fn fit(
         }
         gram[(i, i)] += penalty;
     }
-    let rhs = DMatrix::from_fn(n, d, |i, j| {
-        let offset = j * (w + 1) + 1;
-        chart.parameters()[offset..offset + w]
-            .iter()
-            .zip(row(targets[i]).iter().zip(row(keys + i)))
-            .map(|(&v, (&a, &b))| f64::from(v) * (f64::from(a) - f64::from(b)))
-            .sum::<f64>()
-    });
+    let mut rhs = DMatrix::zeros(n, d);
+    for (j, block) in chart.parameters().chunks_exact(w + 1).enumerate() {
+        for (i, &target) in targets.iter().enumerate() {
+            rhs[(i, j)] = st_kernel_contracts::poincare::BallEncoderSpec::slope_contrast(
+                &block[1..],
+                row(target),
+                row(keys + i),
+            )?;
+        }
+    }
     let dual = gram
         .cholesky()
         .ok_or("singular alignment system")?

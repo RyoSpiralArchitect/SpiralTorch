@@ -114,22 +114,12 @@ impl ProductMetricBank {
         let ids: Vec<_> = self.routes.keys().flatten().chain(key).copied().collect();
         let coords = chart.coordinates(&ids, [n, t])?;
         let mut sums = vec![0.; n - 1];
-        let mut column = Vec::with_capacity(n * d);
-        let mut scores = vec![0.; n];
-        // One final query against all stored keys per aligned position.
-        // Raw gain zero gives softplus(0) = ln(2), independent of heads.
-        for pos in 0..t {
-            column.clear();
-            for suffix in coords.chunks_exact(t * d) {
-                column.extend_from_slice(&suffix[pos * d..(pos + 1) * d]);
+        let (stored, query) = coords.split_at((n - 1) * t * d);
+        for (sum, suffix) in sums.iter_mut().zip(stored.chunks_exact(t * d)) {
+            for (x, y) in query.chunks_exact(d).zip(suffix.chunks_exact(d)) {
+                *sum += chart.chart_squared_distance(x, y)?;
             }
-            chart.distance_rows([1, n, d], 1, &column, &[0.], &mut scores)?;
-            for (sum, &score) in sums.iter_mut().zip(&scores) {
-                *sum -= f64::from(score);
-            }
-        }
-        for sum in &mut sums {
-            *sum /= t as f64 * std::f64::consts::LN_2;
+            *sum /= t as f64;
         }
         Ok(sums)
     }

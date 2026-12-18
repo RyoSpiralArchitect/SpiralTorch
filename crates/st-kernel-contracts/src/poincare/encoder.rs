@@ -37,6 +37,23 @@ fn buffer<T>(n: usize) -> Result<Vec<T>, PoincareError> {
 }
 
 impl BallEncoderSpec {
+    /// Evaluate a shared affine row on two features and subtract before
+    /// rounding. The intercept cancels identically.
+    pub fn slope_contrast(weights: &[f32], a: &[f32], b: &[f32]) -> Result<f64, PoincareError> {
+        if weights.len() != a.len() || a.len() != b.len() || a.is_empty() {
+            return Err(PoincareError::Length);
+        }
+        let mut sum = Sum::default();
+        for ((&w, &l), &r) in weights.iter().zip(a).zip(b) {
+            if !(w.is_finite() && l.is_finite() && r.is_finite()) {
+                return Err(PoincareError::NonFinite);
+            }
+            sum.add(f64::from(w) * f64::from(l));
+            sum.add(-f64::from(w) * f64::from(r));
+        }
+        Ok(sum.total())
+    }
+
     pub fn new(
         width: usize,
         dimension: usize,

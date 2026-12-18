@@ -47,6 +47,13 @@ fn saturation_keeps_the_radial_derivative_and_points_inside() {
 }
 
 #[test]
+fn slope_contrast_preserves_cancellation() {
+    let m = 2f32.powi(60);
+    let diff = BallEncoderSpec::slope_contrast(&[m, 1., -m], &[1.; 3], &[0.; 3]).unwrap();
+    assert_eq!(diff, 1.);
+}
+
+#[test]
 fn zero_rows_overflow_and_nonfinite_or_misaligned_inputs_are_rejected() {
     let oversized = isize::MAX as usize / size_of::<f32>() + 1;
     assert_eq!(

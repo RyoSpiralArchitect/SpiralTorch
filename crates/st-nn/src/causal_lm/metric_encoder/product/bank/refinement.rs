@@ -34,7 +34,14 @@ impl ProductMetricBank {
             self.others.len() + 1,
             size.saturating_mul(self.metrics.len()),
         )?;
-        self.step_input_count(windows, [0.; 2])
+        if windows[1] <= self.suffix_len {
+            return Err("metric bank window must cover the suffix and next token".into());
+        }
+        // The selected route is not known until IDs are available. Validate
+        // the decoder now, and the actual expert before constructing its tape.
+        let model = &self.base.left.model;
+        model.logit_count(windows[0])?;
+        model.loss_objective_input_count(windows, true)
     }
 
     /// Take one normalized slope step on the registered metric of a single
@@ -114,6 +121,7 @@ impl ProductMetricBank {
             .get(key)
             .ok_or("chart refinement needs an exact registered suffix")?;
         let pair = self.expert(metric)?;
+        pair.loss_input_count(windows, true)?;
         let window = pair.training_window(&prepared)?;
         let (left, right) = window.primal()?.backward()?;
         let loss = if self.factor == 0 { left } else { right };
