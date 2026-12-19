@@ -128,11 +128,145 @@ declare module "spiraltorch-wasm" {
         private constructor();
         forward(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
         lossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss];
+        selectMetricGradients(windows: Uint32Array, batch: number, windowLength: number, factor: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProductMetricChoice];
+        fitMetricPolicy(windows: Uint32Array, batch: number, windowLength: number, factor: number, steps: number, interceptRate: number, slopeRate: number, labels?: Int32Array | null): ProductMetricFit;
+        raceMetricPolicy(windows: Uint32Array, batch: number, windowLength: number, factor: number, steps: number, interceptRate: number, slopeRate: number, labels?: Int32Array | null): ProductMetricRace;
+        budgetMetricPolicy(windows: Uint32Array, batch: number, windowLength: number, factor: number, budget: number, interceptRate: number, slopeRate: number, labels?: Int32Array | null): ProductMetricBudget;
+        trackMetricPolicy(factor: number, switchCost: number): ProductMetricTracker;
+        policyBank(factor: number, suffixLen: number, separateGates: boolean): ProductMetricBank;
         probeProjectivePlane(windows: Uint32Array, batch: number, windowLength: number, factor: number, a: number, b: number, radius: number, labels?: Int32Array | null): ProjectivePlaneProbe;
         adaptiveProjectiveGradients(windows: Uint32Array, batch: number, windowLength: number, factor: number, a: number, b: number, radius: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProjectivePlaneProbe | null];
         selectProjectiveGradients(windows: Uint32Array, batch: number, windowLength: number, factor: number, radius: number, maxPlanes: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProjectivePlaneChoice];
         searchProjectiveTangent(windows: Uint32Array, batch: number, windowLength: number, factor: number, radius: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProjectiveTangentStep];
         prefill(prompt: Uint32Array, maxCacheValues: number): MetricProductContext;
+        free(): void;
+    }
+    /** The chart getter returns a separately owned handle. */
+    export class ProductMetricAlignment {
+        private constructor();
+        readonly chart: MetricEncoder;
+        readonly applied: boolean;
+        readonly protectedRank: number;
+        readonly pairedTokens: number;
+        readonly beforeSquared: number;
+        readonly proposalSquared: number;
+        readonly anchorDrift: number;
+        free(): void;
+    }
+    /** Each encoder getter returns a separately owned handle. */
+    export class ProductMetricRecall {
+        private constructor();
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly source: string;
+        readonly nearestSquared: number | undefined;
+        readonly rivalSquared: number | undefined;
+        free(): void;
+    }
+    /** The bank getter returns an independently owned handle. */
+    export class ProductMetricRefinement {
+        private constructor();
+        readonly bank: ProductMetricBank;
+        readonly metric: string;
+        readonly before: number;
+        readonly proposal: number;
+        readonly gradientNorm: number;
+        readonly protectedRank: number;
+        readonly anchorDrift: number;
+        readonly applied: boolean;
+        free(): void;
+    }
+    /** Free both recalled encoders separately from each bank. */
+    export class ProductMetricBank {
+        private constructor();
+        readonly factor: number;
+        readonly suffixLen: number;
+        readonly separateGates: boolean;
+        readonly refinements: number;
+        readonly contexts: number;
+        readonly steps: number;
+        readonly forwardPasses: number;
+        readonly metrics: string[];
+        readonly losses: Float32Array;
+        readonly selected: number;
+        recall(prompt: Uint32Array): [MetricEncoder, MetricEncoder];
+        refineChart(windows: Uint32Array, batch: number, windowLength: number, radius: number): ProductMetricRefinement;
+        refineChartProtected(windows: Uint32Array, batch: number, windowLength: number, anchors: Uint32Array, anchorBatch: number, anchorLength: number, radius: number): ProductMetricRefinement;
+        alignChart(chart: MetricEncoder, aliases: Uint32Array, anchors: Uint32Array, ridge: number): ProductMetricAlignment;
+        alignViews(chart: MetricEncoder, first: Uint32Array, second: Uint32Array, ridge: number): ProductMetricAlignment;
+        recallNearby(prompt: Uint32Array, chart: MetricEncoder, maxSquared: number, minGap: number): ProductMetricRecall;
+        step(windows: Uint32Array, batch: number, windowLength: number, interceptRate: number, slopeRate: number): ProductMetricBank;
+        free(): void;
+    }
+    /** A step creates a new tracker. Free all handles separately. */
+    export class ProductMetricTracker {
+        private constructor();
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly factor: number;
+        readonly switchCost: number;
+        readonly metrics: string[];
+        readonly losses: Float32Array;
+        readonly credit: Float64Array;
+        readonly selected: number;
+        readonly steps: number;
+        readonly switches: number;
+        readonly forwardPasses: number;
+        readonly targetTokens: number;
+        step(windows: Uint32Array, batch: number, windowLength: number, interceptRate: number, slopeRate: number, labels?: Int32Array | null): ProductMetricTracker;
+        free(): void;
+    }
+    /** Free the search and each returned encoder independently of the budget. */
+    export class ProductMetricBudget {
+        private constructor();
+        readonly search: ProductMetricRace;
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly horizons: Uint32Array;
+        readonly continuation: Float32Array;
+        readonly reusedEndpoint: boolean;
+        readonly forwardPasses: number;
+        readonly backwardPasses: number;
+        free(): void;
+    }
+    /** Per-candidate updates and concatenated losses. Free each encoder separately. */
+    export class ProductMetricRace {
+        private constructor();
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly metrics: string[];
+        readonly updates: Uint32Array;
+        readonly trace: Float32Array;
+        readonly selected: number;
+        readonly targetTokens: number;
+        readonly forwardPasses: number;
+        readonly backwardPasses: number;
+        free(): void;
+    }
+    /** Free both encoder handles independently of the fit. */
+    export class ProductMetricFit {
+        private constructor();
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly metrics: string[];
+        readonly trace: Float32Array;
+        readonly losses: Float32Array;
+        readonly selected: number;
+        readonly steps: number;
+        readonly targetTokens: number;
+        readonly forwardPasses: number;
+        readonly backwardPasses: number;
+        free(): void;
+    }
+    export class ProductMetricChoice {
+        private constructor();
+        /** Free the returned handle independently. */
+        readonly encoder: MetricEncoder;
+        readonly metrics: string[];
+        readonly losses: Float32Array;
+        readonly selected: number;
+        readonly targetTokens: number;
+        readonly forwardPasses: number;
         free(): void;
     }
     export class ProjectiveTangentStep {

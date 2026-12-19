@@ -1,22 +1,27 @@
 """A constructed two-slot retrieval test. No pretrained weights or tokenizer."""
 
 import argparse
-import base64
 import hashlib
 import itertools
 import json
 import math
 from pathlib import Path
+import runpy
 import struct
-import subprocess
+
+comparison = runpy.run_path(str(Path(__file__).with_name("metric_comparison.py")))
+comparison_args = comparison["comparison_args"]
+compare = comparison["compare"]
+error = comparison["error"]
 
 D = 18
 VOCAB = 8
-TOL = 1e-5
+TOL = comparison["TOL"]
 
 
-def weights():
-    """Minimal tied GPT-2 archive. Only V carries values; only Q sees the cue."""
+def weights(*, cue_variants=(), distractors=None, value_views=(), value_links=None):
+    """Minimal tied decoder. Each optional (overlap, roles) adds six value IDs."""
+    width = D + 12 * len(value_views)
     header = {}
     data = bytearray()
 
@@ -28,22 +33,49 @@ def weights():
         header[name] = dict(dtype="F32", shape=shape, data_offsets=[start, len(data)])
 
     def pair(row, axis, x):
-        i = row * D + axis
+        i = row * width + axis
         return [(i, x), (i + 1, -x)]
 
     tokens = [e for i in range(6) for e in pair(i, 2 * i, 1)]
-    tensor("wte.weight", [VOCAB, D], tokens + pair(6, 12, -1) + pair(7, 12, 1))
-    tensor("wpe.weight", [4, D], pair(0, 14, 1) + pair(1, 14, -1) + pair(2, 16, 1))
-    for ln, width in [("h.0.ln_1", D), ("h.0.ln_2", D), ("ln_f", 12)]:
-        tensor(ln + ".weight", [D], [(i, 1) for i in range(width)])
-        tensor(ln + ".bias", [D])
-    q = [(12 * 3 * D, 1)]
-    v = [(i * 3 * D + 2 * D + i, 1) for i in range(12)]
-    tensor("h.0.attn.c_attn.weight", [D, 3 * D], q + v)
-    tensor("h.0.attn.c_attn.bias", [3 * D])
-    tensor("h.0.attn.c_proj.weight", [D, D], [(i * D + i, 2) for i in range(12)])
-    tensor("h.0.attn.c_proj.bias", [D])
-    for name, a, b in [("c_fc", D, 4 * D), ("c_proj", 4 * D, D)]:
+    cues = pair(6, 12, -1) + pair(7, 12, 1)
+    if distractors is None:
+        distractors = [v / 2 for v in cue_variants]
+    for i, (amplitude, extra) in enumerate(zip(cue_variants, distractors, strict=True), VOCAB):
+        cues.extend(pair(i, 12, amplitude) + pair(i, 16, extra))
+    size = VOCAB + len(cue_variants)
+    links = dict(value_links or {})
+    for group, (rho, roles) in enumerate(value_views):
+        if not -1 < rho < 1 or sorted(roles) != list(range(6)):
+            raise ValueError("need a proper overlap and a permutation of six roles")
+        # A linked view also shares one earlier group's role-matched axis.
+        source, share = links.pop(group, (None, 0.0))
+        if source is not None and (type(source) is not int or not 0 <= source < group):
+            raise ValueError("value links must refer to an earlier group")
+        if not rho**2 + share**2 < 1 or (source is None and share):
+            raise ValueError("linked value needs a private residual")
+        for offset, role in enumerate(roles):
+            slot = group * 6 + offset
+            tokens.extend(pair(size + slot, 2 * role, rho))
+            if source is not None:
+                match = source * 6 + value_views[source][1].index(role)
+                tokens.extend(pair(size + slot, D + 2 * match, share))
+            tokens.extend(pair(size + slot, D + 2 * slot, math.sqrt(1 - rho**2 - share**2)))
+    if links:
+        raise ValueError("unknown linked value group")
+    tensor("wte.weight", [size + 6 * len(value_views), width], tokens + cues)
+    tensor("wpe.weight", [4, width], pair(0, 14, 1) + pair(1, 14, -1) + pair(2, 16, 1))
+    values = [*range(12), *range(D, width)]
+    for ln in ("h.0.ln_1", "h.0.ln_2", "ln_f"):
+        axes = values if ln == "ln_f" else range(width)
+        tensor(ln + ".weight", [width], [(i, 1) for i in axes])
+        tensor(ln + ".bias", [width])
+    q = [(12 * 3 * width, 1)]
+    v = [(i * 3 * width + 2 * width + i, 1) for i in values]
+    tensor("h.0.attn.c_attn.weight", [width, 3 * width], q + v)
+    tensor("h.0.attn.c_attn.bias", [3 * width])
+    tensor("h.0.attn.c_proj.weight", [width, width], [(i * width + i, 2) for i in values])
+    tensor("h.0.attn.c_proj.bias", [width])
+    for name, a, b in [("c_fc", width, 4 * width), ("c_proj", 4 * width, width)]:
         tensor(f"h.0.mlp.{name}.weight", [a, b])
         tensor(f"h.0.mlp.{name}.bias", [b])
     raw = json.dumps(header, separators=(",", ":")).encode()
@@ -162,12 +194,6 @@ def native(p, archive):
     return results
 
 
-def error(left, right):
-    if not all(map(math.isfinite, left + right)):
-        raise ValueError("nonfinite observation")
-    return max(abs(a - b) for a, b in zip(left, right, strict=True))
-
-
 def predictions(p, z):
     if len(z) != VOCAB * len(p["answers"]) or not all(map(math.isfinite, z)):
         raise ValueError("invalid last logits")
@@ -255,46 +281,13 @@ def main():
     parser.add_argument(
         "--learn-chart", action="store_true", help="compare chart and gate learning"
     )
-    parser.add_argument("--wasm", type=Path, action="append", default=[])
-    args = parser.parse_args()
+    args = comparison_args(parser, __file__)
     archive = weights()
     p = plan(archive, args.learn_chart)
     if args.plan:
-        if args.wasm:
-            parser.error("--wasm requires --run")
         print(json.dumps(p))
         return
-    compare(p, archive, args.wasm, native, evaluate, "metric_policy_selector.cjs")
-
-
-def compare(p, archive, paths, train, summarize, script):
-    results = train(p, archive)
-    report = dict(plan=p, native=summarize(p, results), wasm=[])
-    passed = report["native"]["passed"]
-    for path in paths:
-        peer = Path(__file__).resolve().parents[2] / "st-wasm/tests" / script
-        inputs = {k: v for k, v in p.items() if k != "answers"}
-        inputs["weights"] = base64.b64encode(archive).decode()
-        out = subprocess.run(
-            ["node", str(peer), str(path.resolve())],
-            input=json.dumps(inputs),
-            text=True,
-            stdout=subprocess.PIPE,
-            check=True,
-            timeout=60,
-        )
-        other = json.loads(out.stdout)
-        delta = max(
-            error(row[key], other[mode][key])
-            for mode, row in results.items()
-            for key in row
-        )
-        observed = summarize(p, other)
-        report["wasm"].append(dict(max_error=delta, **observed))
-        passed &= observed["passed"] and delta <= TOL
-    print(json.dumps(dict(passed=passed, **report), allow_nan=False))
-    if not passed:
-        raise SystemExit(1)
+    args.compare(p, archive, args.wasm, native, evaluate, "metric_policy_selector.cjs")
 
 
 if __name__ == "__main__":

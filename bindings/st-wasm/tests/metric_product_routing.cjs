@@ -47,11 +47,52 @@ function train(mode, [chart, offset, slope]) {
         const trial = p.probes?.[mode];
         const adaptive = p.adaptive?.[mode];
         const search = p.search?.[mode];
+        const selectSteps = p.metric_search?.[mode] ?? 0;
+        const decisions = [];
+        let rightMetric = selectSteps ? right.productMetric : null;
+        const raceSteps = p.metric_races?.[mode] ?? 0;
+        const horizon = raceSteps || p.metric_fits?.[mode] || 0;
+        let limit = p.update_limits?.[mode] ?? p.steps;
+        let fit, allocation;
+        const budget = p.policy_budgets?.[mode];
+        if (budget) {
+            const run = keep(keep(left.product(right)).budgetMetricPolicy(
+                windows, batch, 4, 1, budget, offset, slope, labels));
+            const decision = keep(run.search);
+            assert.deepEqual(decision.metrics, p.metrics);
+            assert.equal(decision.targetTokens, batch);
+            left = keep(run.left);
+            right = keep(run.right);
+            const i = decision.selected, updates = decision.updates;
+            rightMetric = decision.metrics[i];
+            const start = updates.slice(0, i).reduce((s,n) => s+n+1, 0);
+            trace.push(...decision.trace.slice(start, start + updates[i]), ...run.continuation);
+            allocation = [i, run.forwardPasses, run.backwardPasses, Number(run.reusedEndpoint),
+                ...updates, ...run.horizons, ...decision.trace, ...run.continuation];
+            limit = 0; // Rust already continued training the winner.
+        } else if (horizon) {
+            const method = raceSteps ? 'raceMetricPolicy' : 'fitMetricPolicy';
+            fit = keep(keep(left.product(right))[method](
+                windows, batch, 4, 1, horizon, offset, slope, labels));
+            assert.deepEqual(fit.metrics, p.metrics);
+            const updates = raceSteps ? fit.updates : fit.metrics.map(() => fit.steps);
+            assert.equal(updates[fit.selected], horizon);
+            assert.equal(fit.targetTokens, batch);
+            if (raceSteps) {
+                limit -= fit.backwardPasses - horizon;
+                assert(limit >= horizon);
+            }
+            left = keep(fit.left);
+            right = keep(fit.right);
+            rightMetric = fit.metrics[fit.selected];
+            const start = updates.slice(0, fit.selected).reduce((s,n) => s+n+1, 0);
+            trace.push(...fit.trace.slice(start, start + horizon));
+        }
         let axes = p.axes, selected;
         const attempts = [];
         let spent = false;
         let probe;
-        for (let i = 0; i < p.steps; ++i) {
+        for (let i = horizon; i < limit; ++i) {
             if (trial && trial.step === i + 1) {
                 probe = keep(keep(left.product(right)).probeProjectivePlane(
                     windows, batch, 4, 1, ...trial.axes, trial.radius, labels));
@@ -59,7 +100,17 @@ function train(mode, [chart, offset, slope]) {
             }
             const pair = keep(left.product(right));
             let a, b, proposal = null;
-            if (ray) {
+            if (i < selectSteps) {
+                let choice;
+                [a, b, choice] = pair.selectMetricGradients(windows, batch, 4, 1, labels).map(keep);
+                const keys = choice.metrics, losses = choice.losses;
+                assert.equal(keys[0], rightMetric);
+                assert.equal(choice.targetTokens, batch);
+                rightMetric = keys[choice.selected];
+                right = keep(choice.encoder);
+                decisions.push(p.metrics.indexOf(rightMetric), choice.forwardPasses,
+                    ...p.metrics.map(name => losses[keys.indexOf(name)]));
+            } else if (ray) {
                 let lengths, losses, index, norm;
                 if (ray.search) {
                     let result;
@@ -156,7 +207,7 @@ function train(mode, [chart, offset, slope]) {
         const reset = keep(keep(left.withQueryPolicy(gate)).product(right));
         if (distances) {
             for (const [i, encoder] of [left, right].entries()) {
-                assert.equal(encoder.productMetric, distances[i][0]);
+                assert.equal(encoder.productMetric, i === 1 && rightMetric !== null ? rightMetric : distances[i][0]);
                 assert.deepEqual([...encoder.rawGain], [distances[i][1]]);
                 assert.deepEqual([...encoder.maskedChartTokens], masked);
             }
@@ -169,6 +220,10 @@ function train(mode, [chart, offset, slope]) {
         if (trial) charts.probe = [...probe.losses, probe.angle, probe.angularCurvature, probe.targetTokens];
         if (adaptive) charts.attempts = attempts;
         if (selected) charts.selected = selected;
+        if (decisions.length) charts.decisions = decisions;
+        if (allocation) charts.allocation = allocation;
+        if (raceSteps) charts.race = [fit.selected, fit.forwardPasses, fit.backwardPasses, ...fit.updates, ...fit.trace];
+        else if (fit) charts.fit = [fit.selected, fit.forwardPasses, fit.backwardPasses, ...fit.losses, ...fit.trace];
         if (ray) Object.assign(charts, {rays, slopes});
         if (ray?.search) charts.passes = passes;
         if (rotation) charts.slopes = slopes;

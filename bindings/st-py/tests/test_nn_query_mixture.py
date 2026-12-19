@@ -760,6 +760,363 @@ class TestProjectedQueryMixture(unittest.TestCase):
             with self.assertRaises((ValueError, TypeError)):
                 b.sgd_projective_plane(1, 3, bad)
 
+    def test_product_metric_choice_owns_the_winning_distance_and_both_gradients(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        model = self.model()
+        controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_geometry(0, q["parameters"], **controls)
+        chart = model.metric_encoder(
+            0, 2, c["parameters"], c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+        )
+        left = chart.with_chart_source("position").with_query_policy(gate)
+        right = chart.with_chart_source("token").with_product_metric("complex_projective")
+        pair = left.product(right)
+        args = (q["windows"], [2, 5])
+        self.assertIn("ProductMetricChoice", INITIAL_NN_EXPORTS)
+        for side in [0, 1]:
+            a, b, result = pair.select_metric_gradients(*args, side, labels=q["labels"])
+            self.assertIsInstance(result, st.nn.ProductMetricChoice)
+            result.metrics.clear()
+            result.losses.clear()
+            keys = result.metrics
+            self.assertEqual(keys[0], (left, right)[side].product_metric)
+            self.assertCountEqual(keys, ["poincare", "fisher_rao", "complex_projective"])
+            fresh = []
+            for key in keys:
+                alt = left.product(right.with_product_metric(key)) if side else left.with_product_metric(key).product(right)
+                fresh.append(alt.loss_gradients(*args, labels=q["labels"]))
+            self.assertEqual(result.losses, [x.loss for x, _ in fresh])
+            self.assertEqual(result.forward_passes, 3 if result.selected == 2 else 4)
+            self.assertEqual(result.target_tokens, 5)
+            self.assertEqual(a.loss, result.losses[result.selected])
+            self.assertLessEqual(a.loss, result.losses[0])
+            index = result.selected
+            picked = result.encoder
+            del result
+            self.assertEqual(picked.product_metric, keys[index])
+            for got, expected in equal_columns((a, b), fresh[index]):
+                self.assertEqual(got.gradients, expected.gradients)
+                self.assertEqual(got.policy_gradients, expected.policy_gradients)
+                self.assertEqual(got.curvature_gradient, expected.curvature_gradient)
+                self.assertEqual(got.raw_gain_gradients, expected.raw_gain_gradients)
+            updated = (a.sgd_joint(8, 1, 1, 16), b.sgd(8, 1, 1))
+            self.assertEqual(updated[side].product_metric, keys[index])
+            next_pair = updated[0].product(updated[1])
+            ids = c["transfer"]
+            cached = next_pair.prefill(ids[:2]).with_suffix(ids[2:]).next_logits()
+            for x, y in equal_columns(cached, next_pair.forward(ids, [1, 4])[0]):
+                self.assertAlmostEqual(x, y, delta=2e-6)
+        for invalid in [True, -1, 2, "0", 0.5]:
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                pair.select_metric_gradients(*args, invalid)
+        with self.assertRaises(ValueError):
+            pair.select_metric_gradients(*args, 0, labels=[-100] * 10)
+
+    def test_metric_fit_reuses_the_trained_winner_and_keeps_the_input_gate(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        model = self.model()
+        controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_geometry(0, q["parameters"], **controls)
+        chart = model.metric_encoder(
+            0, 2, c["parameters"], c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+        )
+        left = chart.with_chart_source("position").with_query_policy(gate)
+        right = chart.with_chart_source("token").with_product_metric("complex_projective")
+        pair = left.product(right)
+        args = (q["windows"], [2, 5])
+        self.assertIn("ProductMetricFit", INITIAL_NN_EXPORTS)
+        for side in [0, 1]:
+            result = pair.fit_metric_policy(
+                *args, side, 2, intercept_rate=0.25, slope_rate=2, labels=q["labels"]
+            )
+            self.assertIsInstance(result, st.nn.ProductMetricFit)
+            self.assertEqual((result.steps, result.target_tokens), (2, 5))
+            self.assertEqual((result.forward_passes, result.backward_passes), (9, 6))
+            result.trace.clear()
+            result.losses.clear()
+            result.metrics.clear()
+            self.assertEqual(result.metrics[0], (left, right)[side].product_metric)
+            policies, trace = [], []
+            for key in result.metrics:
+                a = left if side else left.with_product_metric(key)
+                b = right.with_product_metric(key) if side else right
+                for step in range(3):
+                    loss, _ = a.product(b).loss_gradients(*args, labels=q["labels"])
+                    trace.append(loss.loss)
+                    if step < 2:
+                        a = loss.sgd_policy(0.25, 2)
+                policies.append(a.policy_parameters)
+            self.assertEqual(result.trace, trace)
+            self.assertEqual(result.losses, trace[2::3])
+            self.assertLessEqual(result.losses[result.selected], result.losses[0])
+            encoders = (result.left, result.right)
+            self.assertEqual(encoders[side].product_metric, result.metrics[result.selected])
+            self.assertEqual(result.left.policy_parameters, policies[result.selected])
+            del result
+            winner = encoders[0].product(encoders[1])
+            ids = c["transfer"]
+            cached = winner.prefill(ids[:2]).with_suffix(ids[2:]).next_logits()
+            for x, y in equal_columns(cached, winner.forward(ids, [1, 4])[0]):
+                self.assertAlmostEqual(x, y, delta=2e-6)
+        self.assertEqual(left.policy_parameters, q["parameters"])
+        for bad in (0, 9, True, 1.5, "1", 2**32):
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                pair.fit_metric_policy(*args, 1, bad, intercept_rate=0, slope_rate=1)
+        for bad in (True, math.nan, -1, 1e-100, "2"):
+            with self.assertRaises((ValueError, TypeError)):
+                pair.fit_metric_policy(*args, 1, 2, intercept_rate=0, slope_rate=bad)
+        with self.assertRaises(ValueError):
+            pair.fit_metric_policy(*args, 0, 1, intercept_rate=1, slope_rate=0, labels=[-100] * 10)
+
+    def test_metric_bank_recalls_observed_suffix_and_owns_returned_pair(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        model = self.model()
+        controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_geometry(0, q["parameters"], **controls)
+        chart = model.metric_encoder(
+            0, 2, c["parameters"], c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+        )
+        pair = chart.with_query_policy(gate).product(chart.with_chart_source("token"))
+        args = (q["windows"], [2, 5])
+        options = dict(intercept_rate=0.25, slope_rate=2)
+        self.assertIn("ProductMetricBank", INITIAL_NN_EXPORTS)
+        self.assertIn("ProductMetricRecall", INITIAL_NN_EXPORTS)
+        self.assertIn("ProductMetricAlignment", INITIAL_NN_EXPORTS)
+        self.assertIn("ProductMetricRefinement", INITIAL_NN_EXPORTS)
+        labels = [-100] * 4 + [5] + [-100] * 4 + [7]
+        for side in [0, 1]:
+            bank = pair.policy_bank(side, suffix_len=3, separate_gates=True)
+            self.assertIsInstance(bank, st.nn.ProductMetricBank)
+            self.assertEqual((bank.factor, bank.suffix_len, bank.separate_gates), (side, 3, True))
+            self.assertEqual(bank.losses, [])
+            a, _, choice = pair.select_metric_gradients(*args, side, labels=labels)
+            run = bank.step(*args, **options)
+            run.metrics.clear()
+            run.losses.clear()
+            self.assertEqual((run.contexts, run.steps, bank.steps), (1, 1, 0))
+            self.assertEqual((run.metrics, run.losses), (choice.metrics, choice.losses))
+            self.assertEqual(run.forward_passes, choice.forward_passes)
+            self.assertEqual(run.selected, choice.selected)
+            learned = run.recall([8, 2, 3, 4])
+            fit_chart = run.refine_chart(*args, radius=0.0625)
+            self.assertIsInstance(fit_chart, st.nn.ProductMetricRefinement)
+            self.assertEqual(fit_chart.metric, learned[side].product_metric)
+            self.assertGreaterEqual(fit_chart.gradient_norm, 0)
+            if fit_chart.applied:
+                self.assertLess(fit_chart.proposal, fit_chart.before)
+            tuned = fit_chart.bank
+            self.assertEqual((fit_chart.protected_rank, fit_chart.anchor_drift), (0, 0))
+            del fit_chart
+            self.assertEqual((run.refinements, tuned.refinements, tuned.steps), (0, 1, 1))
+            frozen = run.refine_chart_protected(*args, *args, radius=0.0625)
+            self.assertGreater(frozen.protected_rank, 0)
+            self.assertFalse(frozen.applied)
+            self.assertEqual((frozen.gradient_norm, frozen.anchor_drift), (0, 0))
+            self.assertEqual(frozen.bank.forward_passes, run.forward_passes + 1)
+            anchor = q["windows"][:1]
+            guarded = run.refine_chart_protected(*args, anchor, [1, 1], radius=0.0625)
+            self.assertEqual(guarded.protected_rank, 1)
+            after = guarded.bank.recall([2, 3, 4])[side]
+            before_coord = learned[side].coordinates(anchor, [1, 1])
+            after_coord = after.coordinates(anchor, [1, 1])
+            self.assertEqual(
+                max(abs(a - b) for a, b in zip(before_coord, after_coord)),
+                guarded.anchor_drift if guarded.applied else 0,
+            )
+            for ids, dims in (([], [1, 1]), ([True], [1, 1]), ([0] * 129, [129, 1])):
+                with self.assertRaises((ValueError, TypeError)):
+                    run.refine_chart_protected(*args, ids, dims, radius=0.125)
+            self.assertEqual(tuned.recall([2, 3, 4])[0].policy_parameters, learned[0].policy_parameters)
+            with self.assertRaises(ValueError):
+                bank.refine_chart(*args, radius=0.125)
+            for bad in (True, "1", math.nan, math.inf, 0, -1, 1.01):
+                with self.assertRaises((ValueError, TypeError)):
+                    run.refine_chart(*args, radius=bad)
+            limits = dict(max_squared=0, min_gap=0)
+            self.assertEqual(bank.recall_nearby([2, 3, 4], chart, **limits).source, "empty")
+            hit = run.recall_nearby([8, 2, 3, 4], chart, **limits)
+            self.assertIsInstance(hit, st.nn.ProductMetricRecall)
+            self.assertEqual((hit.source, hit.nearest_squared, hit.rival_squared), ("exact", None, None))
+            nearby = run.recall_nearby([8, 3, 4], chart.with_chart_source("position"), **limits)
+            self.assertEqual((nearby.source, nearby.nearest_squared, nearby.rival_squared), ("neighbor", 0, None))
+            position = chart.with_chart_source("position")
+            fit = run.align_chart(position, [8, 3, 4], [2, 3, 4], ridge=0.25)
+            self.assertIsInstance(fit, st.nn.ProductMetricAlignment)
+            self.assertFalse(fit.applied)
+            self.assertEqual((fit.paired_tokens, fit.before_squared, fit.proposal_squared), (3, 0, 0))
+            self.assertLessEqual(fit.protected_rank, 3)
+            self.assertEqual(fit.anchor_drift, 0)
+            fitted = fit.chart
+            del fit
+            self.assertEqual(fitted.parameters, position.parameters)
+            views = run.align_views(position, [8, 3, 4], [7, 3, 4], ridge=0.25)
+            self.assertIsInstance(views, st.nn.ProductMetricAlignment)
+            self.assertEqual((views.applied, views.paired_tokens, views.before_squared), (False, 3, 0))
+            self.assertEqual(views.chart.parameters, position.parameters)
+            for other in ([2, 3, 4], [8, 3, 4], [7], [7, 3, 99]):
+                with self.assertRaises(ValueError):
+                    run.align_views(chart, [8, 3, 4], other, ridge=1)
+            for bad in (False, "1", math.nan, math.inf, 0, -1):
+                with self.assertRaises((ValueError, TypeError)):
+                    run.align_views(chart, [8, 3, 4], [7, 3, 4], ridge=bad)
+                with self.assertRaises((ValueError, TypeError)):
+                    run.align_chart(chart, [8, 3, 4], [2, 3, 4], ridge=bad)
+            with self.assertRaises(ValueError):
+                run.align_chart(chart, [8, 3, 4], [2, 3], ridge=1)
+            with self.assertRaises(ValueError):
+                run.align_chart(chart, [2, 3, 4], [2, 3, 4], ridge=1)
+            with self.assertRaises(ValueError):
+                run.align_chart(chart, [8, 3, 4] * 43, [2, 3, 4] * 43, ridge=1)
+            for bad in (True, "1", math.nan, math.inf, -1):
+                with self.assertRaises((ValueError, TypeError)):
+                    run.recall_nearby([2, 3, 4], chart, max_squared=bad, min_gap=0)
+                with self.assertRaises((ValueError, TypeError)):
+                    run.recall_nearby([2, 3, 4], chart, max_squared=1, min_gap=bad)
+            del run
+            self.assertEqual(nearby.left.policy_parameters, learned[0].policy_parameters)
+            self.assertEqual(nearby.right.product_metric, learned[1].product_metric)
+            self.assertEqual(learned[side].product_metric, choice.encoder.product_metric)
+            self.assertEqual(learned[0].policy_parameters, a.sgd_policy(0.25, 2).policy_parameters)
+            self.assertEqual(bank.recall([2, 3, 4])[0].policy_parameters, q["parameters"])
+            with self.assertRaises(ValueError):
+                bank.recall([3, 4])
+            with self.assertRaises(ValueError):
+                bank.step([1, 2, 3, 4, 5, 6, 2, 3, 5, 7], [2, 5], **options)
+            with self.assertRaises(ValueError):
+                bank.step(*args, intercept_rate=-1, slope_rate=1)
+        for bad in (True, 1.5, 9, -1):
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                pair.policy_bank(0, bad, True)
+        with self.assertRaises(TypeError):
+            pair.policy_bank(0, 1, "false")
+
+    def test_metric_tracker_owns_policy_and_forks_without_mutation(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        model = self.model()
+        controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_geometry(0, q["parameters"], **controls)
+        chart = model.metric_encoder(
+            0, 2, c["parameters"], c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+        )
+        pair = chart.with_query_policy(gate).product(chart.with_chart_source("token"))
+        args = (q["windows"], [2, 5])
+        options = dict(intercept_rate=0.25, slope_rate=2, labels=q["labels"])
+        self.assertIn("ProductMetricTracker", INITIAL_NN_EXPORTS)
+        for side in [0, 1]:
+            start = pair.track_metric_policy(side, switch_cost=0)
+            self.assertIsInstance(start, st.nn.ProductMetricTracker)
+            self.assertEqual((start.factor, start.steps, start.switches), (side, 0, 0))
+            self.assertEqual(start.losses, [])
+            a, _, choice = pair.select_metric_gradients(*args, side, labels=q["labels"])
+            tracked = start.step(*args, **options)
+            tracked.losses.clear()
+            tracked.credit.clear()
+            tracked.metrics.clear()
+            self.assertEqual(tracked.losses, choice.losses)
+            self.assertEqual(tracked.metrics, choice.metrics)
+            self.assertEqual(tracked.selected, choice.selected)
+            self.assertEqual(tracked.forward_passes, choice.forward_passes)
+            self.assertEqual(tracked.target_tokens, choice.target_tokens)
+            self.assertEqual(tracked.credit, [0.0] * len(choice.metrics))
+            self.assertEqual(tracked.left.policy_parameters, a.sgd_policy(0.25, 2).policy_parameters)
+            self.assertEqual(tracked.steps, 1)
+            with self.assertRaises(ValueError):
+                start.step(*args, intercept_rate=-1, slope_rate=0)
+            with self.assertRaises(ValueError):
+                start.step(*args, intercept_rate=0, slope_rate=1, labels=[-100] * 10)
+            self.assertEqual(start.step(*args, **options).losses, tracked.losses)
+            self.assertEqual(start.steps, 0)
+            self.assertEqual(start.left.policy_parameters, q["parameters"])
+            held = pair.track_metric_policy(side, 1000)
+            fork = held.step(*args, **options)
+            self.assertEqual((fork.switch_cost, fork.selected), (1000, 0))
+            self.assertEqual(fork.step(*args, **options).steps, 2)
+        for bad in (True, -1, "1", float("inf"), float("nan")):
+            with self.assertRaises((ValueError, TypeError)):
+                pair.track_metric_policy(1, bad)
+        with self.assertRaises(ValueError):
+            pair.track_metric_policy(2, 0)
+
+    def test_metric_race_keeps_real_prefixes_and_owns_both_endpoints(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        model = self.model()
+        controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_geometry(0, q["parameters"], **controls)
+        chart = model.metric_encoder(
+            0, 2, c["parameters"], c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+        )
+        left = chart.with_chart_source("position").with_query_policy(gate)
+        right = chart.with_chart_source("token").with_product_metric("complex_projective")
+        pair = left.product(right)
+        args = (q["windows"], [2, 5])
+        options = dict(intercept_rate=0.25, slope_rate=2, labels=q["labels"])
+        self.assertIn("ProductMetricRace", INITIAL_NN_EXPORTS)
+        self.assertIn("ProductMetricBudget", INITIAL_NN_EXPORTS)
+        for side in [0, 1]:
+            run = pair.budget_metric_policy(*args, side, budget=16, **options)
+            self.assertIsInstance(run, st.nn.ProductMetricBudget)
+            run.horizons.clear()
+            run.continuation.clear()
+            decision = run.search
+            self.assertIsInstance(decision, st.nn.ProductMetricRace)
+            n = decision.updates[decision.selected]
+            self.assertEqual(len(run.horizons), n+1)
+            self.assertEqual(run.horizons[0], 5)
+            self.assertEqual(run.reused_endpoint, n < run.horizons[-1])
+            self.assertEqual(run.backward_passes, 16)
+            self.assertEqual(run.forward_passes, 19 - int(run.reused_endpoint))
+            self.assertEqual(len(run.continuation), 16 - sum(decision.updates))
+            final, frozen, tail = run.left, run.right, run.continuation
+            del run
+            control = decision.left
+            for ce in tail:
+                loss = control.product(frozen).loss_gradients(*args, labels=q["labels"])[0]
+                self.assertEqual(loss.loss, ce)
+                control = loss.sgd_policy(0.25, 2)
+            self.assertEqual(control.policy_parameters, final.policy_parameters)
+            full = pair.fit_metric_policy(*args, side, 4, **options)
+            race = pair.race_metric_policy(*args, side, 4, **options)
+            self.assertIsInstance(race, st.nn.ProductMetricRace)
+            race.metrics.clear()
+            race.updates.clear()
+            race.trace.clear()
+            self.assertEqual(race.metrics, full.metrics)
+            self.assertEqual(race.target_tokens, full.target_tokens)
+            self.assertEqual(race.updates[race.selected], 4)
+            self.assertEqual(race.backward_passes, sum(race.updates))
+            self.assertEqual(race.forward_passes, race.backward_passes + len(race.metrics))
+            expected = []
+            for i, n in enumerate(race.updates):
+                self.assertIn(n, range(1, 5))
+                expected.extend(full.trace[5*i:5*i+n+1])
+            self.assertEqual(race.trace, expected)
+            learned = race.left, race.right
+            self.assertEqual(learned[side].product_metric, full.metrics[race.selected])
+            loss = full.losses[race.selected]
+            del race
+            winner = learned[0].product(learned[1])
+            self.assertEqual(winner.loss_gradients(*args, labels=q["labels"])[0].loss, loss)
+            ids = c["transfer"]
+            cached = winner.prefill(ids[:2]).with_suffix(ids[2:]).next_logits()
+            for x, y in equal_columns(cached, winner.forward(ids, [1, 4])[0]):
+                self.assertAlmostEqual(x, y, delta=2e-6)
+        self.assertEqual(left.policy_parameters, q["parameters"])
+        for bad in (0, 2, 25, True, 3.5, "3", 2**32):
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                pair.budget_metric_policy(*args, 1, bad, **options)
+        for bad in (0, 9, True, 1.5, "1", 2**32):
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                pair.race_metric_policy(*args, 1, bad, **options)
+        with self.assertRaises(ValueError):
+            pair.race_metric_policy(*args, 1, 3, intercept_rate=-1, slope_rate=1)
+        with self.assertRaises(ValueError):
+            pair.race_metric_policy(*args, 0, 3, intercept_rate=0, slope_rate=1, labels=[-100]*10)
+
     def test_metric_product_has_one_objective_two_partials_and_forked_cache(self):
         c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
         q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())

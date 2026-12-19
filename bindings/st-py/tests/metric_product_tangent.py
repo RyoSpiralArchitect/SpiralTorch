@@ -233,15 +233,12 @@ if __name__ == "__main__":
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--plan", action="store_true")
     action.add_argument("--run", action="store_true")
-    parser.add_argument("--wasm", type=Path, action="append", default=[])
-    args = parser.parse_args()
+    args = fixture["comparison_args"](parser, __file__)
     archive = fixture["weights"]()
     p = plan(archive)
     if args.plan:
-        if args.wasm:
-            parser.error("--wasm requires --run")
         print(json.dumps(p))
     else:
-        fixture["compare"](
+        args.compare(
             p, archive, args.wasm, study["routing"]["native"], evaluate, "metric_product_routing.cjs"
         )

@@ -118,10 +118,51 @@ def native(p, archive):
         trial = p.get("probes", {}).get(mode)
         adaptive = p.get("adaptive", {}).get(mode)
         search = p.get("search", {}).get(mode)
+        select_steps = p.get("metric_search", {}).get(mode, 0)
+        decisions = []
+        right_metric = right.product_metric if select_steps else None
+        race_steps = p.get("metric_races", {}).get(mode, 0)
+        horizon = race_steps or p.get("metric_fits", {}).get(mode, 0)
+        limit = p.get("update_limits", {}).get(mode, p["steps"])
+        budget = p.get("policy_budgets", {}).get(mode, 0)
+        if budget:
+            proposal = left.product(right).budget_metric_policy(
+                p["windows"], [batch, 4], 1, budget, intercept_rate=offset,
+                slope_rate=slope, labels=p["labels"],
+            )
+            decision = proposal.search
+            if decision.metrics != p["metrics"] or decision.target_tokens != batch:
+                raise ValueError("unexpected budget candidates or target count")
+            left, right = proposal.left, proposal.right
+            i = decision.selected
+            right_metric = decision.metrics[i]
+            start = sum(n + 1 for n in decision.updates[:i])
+            trace.extend(decision.trace[start:start + decision.updates[i]])
+            trace.extend(proposal.continuation)
+            limit = 0  # Rust already continued training the winner.
+        elif horizon:
+            pair = left.product(right)
+            run = pair.race_metric_policy if race_steps else pair.fit_metric_policy
+            fit = run(
+                p["windows"], [batch, 4], 1, horizon, intercept_rate=offset,
+                slope_rate=slope, labels=p["labels"],
+            )
+            updates = fit.updates if race_steps else [fit.steps] * len(fit.metrics)
+            if fit.metrics != p["metrics"] or updates[fit.selected] != horizon or fit.target_tokens != batch:
+                raise ValueError("unexpected policy fit plan")
+            if race_steps:
+                # Count discarded updates too. Never repeat the winner's steps.
+                limit -= fit.backward_passes - horizon
+                if limit < horizon:
+                    raise ValueError("policy race exceeded update budget")
+            left, right = fit.left, fit.right
+            right_metric = fit.metrics[fit.selected]
+            start = sum(n + 1 for n in updates[:fit.selected])
+            trace.extend(fit.trace[start:start + horizon])
         selected = []
         attempts = []
         spent = False
-        for step in range(1, p["steps"] + 1):
+        for step in range(horizon + 1, limit + 1):
             if trial and step == trial["step"]:
                 probe = left.product(right).probe_projective_plane(
                     p["windows"], [batch, 4], 1, *trial["axes"], trial["radius"],
@@ -130,7 +171,20 @@ def native(p, archive):
                 if trial["apply"]:
                     right = probe.encoder
             pair = left.product(right)
-            if ray:
+            if step <= select_steps:
+                a, b, choice = pair.select_metric_gradients(
+                    p["windows"], [batch, 4], 1, labels=p["labels"]
+                )
+                keys, losses = choice.metrics, choice.losses
+                if keys[0] != right_metric or choice.target_tokens != batch:
+                    raise ValueError("unexpected incumbent or target count")
+                right_metric = keys[choice.selected]
+                right = choice.encoder
+                decisions.extend([
+                    p["metrics"].index(right_metric), choice.forward_passes,
+                    *(losses[keys.index(name)] for name in p["metrics"]),
+                ])
+            elif ray:
                 # All arms evaluate the policy derivative AFTER the chart update.
                 args = (p["windows"], [batch, 4])
                 if ray["search"]:
@@ -237,6 +291,22 @@ def native(p, archive):
         )
         if selected:
             results[mode]["selected"] = selected
+        if decisions:
+            results[mode]["decisions"] = decisions
+        if budget:
+            results[mode]["allocation"] = [
+                decision.selected, proposal.forward_passes, proposal.backward_passes,
+                int(proposal.reused_endpoint), *decision.updates, *proposal.horizons,
+                *decision.trace, *proposal.continuation,
+            ]
+        if race_steps:
+            results[mode]["race"] = [
+                fit.selected, fit.forward_passes, fit.backward_passes, *fit.updates, *fit.trace,
+            ]
+        elif horizon:
+            results[mode]["fit"] = [
+                fit.selected, fit.forward_passes, fit.backward_passes, *fit.losses, *fit.trace,
+            ]
         if ray:
             results[mode].update(rays=rays, slopes=slopes)
             if ray["search"]:
@@ -268,7 +338,8 @@ def native(p, archive):
                 y = factor("token", b_spec, "regrouped")
                 rz, rw = x.product(y).forward(ids, shape)
                 results[mode].update(regrouped=rz, regrouped_mix=rw)
-            for encoder, (name, gain) in zip((left, right), distances, strict=True):
+            expected = distances if right_metric is None else (a_spec, (right_metric, b_spec[1]))
+            for encoder, (name, gain) in zip((left, right), expected, strict=True):
                 if (
                     encoder.product_metric != name
                     or encoder.masked_chart_tokens != masked
@@ -367,16 +438,13 @@ def main():
         action="store_true",
         help="hide both instructions from the trainable token chart only",
     )
-    parser.add_argument("--wasm", type=Path, action="append", default=[])
-    args = parser.parse_args()
+    args = fixture["comparison_args"](parser, __file__)
     archive = fixture["weights"]()
     p = plan(archive, args.mask_cues)
     if args.plan:
-        if args.wasm:
-            parser.error("--wasm requires --run")
         print(json.dumps(p))
         return
-    fixture["compare"](
+    args.compare(
         p, archive, args.wasm, native, evaluate, "metric_product_routing.cjs"
     )
 

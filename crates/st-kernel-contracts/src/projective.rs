@@ -149,6 +149,18 @@ fn chart_pair(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
     (n / (a * b), a, b)
 }
 
+/// Squared chord for two chart rows with the same implicit unit anchor.
+pub fn chart_squared_distance(x: &[f32], y: &[f32]) -> Result<f64, ProjectiveError> {
+    if x.len() != y.len() || x.is_empty() || !x.len().is_multiple_of(2) {
+        return Err(ProjectiveError::Shape);
+    }
+    if x.iter().chain(y).any(|v| !v.is_finite()) {
+        return Err(ProjectiveError::NonFinite);
+    }
+    let lift = |row: &[f32]| row.iter().copied().map(f64::from).collect::<Vec<_>>();
+    Ok(chart_pair(&lift(x), &lift(y)).0)
+}
+
 fn chart_derivative(x: &[f64], y: &[f64], a: f64, b: f64, out: &mut [f64], seed: f64) {
     let mut dot = [Sum::default(), Sum::default()];
     for j in (0..x.len()).step_by(2) {

@@ -6,6 +6,629 @@ pub struct MetricProduct(pub(super) lm::MetricProduct);
 #[wasm_bindgen]
 pub struct MetricProductContext(lm::MetricProductContext);
 
+fn paired_suffixes(
+    first: &Uint32Array,
+    second: &Uint32Array,
+) -> Result<(Uint32Array, usize), JsValue> {
+    let limit = lm::ProductMetricBank::MAX_ALIGNMENT_TOKENS;
+    let n = id_count(first, limit)?;
+    if id_count(second, limit)? != n {
+        return Err(js_error("paired suffix lengths must match"));
+    }
+    // Snapshot both views together before Rust allocations can detach either.
+    Ok((menu_snapshot(first, n, second, n)?, n))
+}
+
+struct PolicyInputs {
+    ids: Vec<usize>,
+    shape: [usize; 2],
+    labels: Option<Vec<i64>>,
+    factor: usize,
+    steps: usize,
+    rates: [f64; 2],
+}
+
+impl MetricProduct {
+    #[allow(clippy::too_many_arguments)]
+    fn policy_inputs(
+        &self,
+        budgeted: bool,
+        windows: &Uint32Array,
+        batch: &JsValue,
+        window_length: &JsValue,
+        factor: &JsValue,
+        steps: &JsValue,
+        intercept_rate: &JsValue,
+        slope_rate: &JsValue,
+        labels: &JsValue,
+    ) -> Result<PolicyInputs, JsValue> {
+        let shape = dimensions(batch, window_length)?;
+        let factor = js_u32(factor, "factor")? as usize;
+        let steps = js_u32(steps, if budgeted { "budget" } else { "steps" })? as usize;
+        let rates = [number(intercept_rate)?, number(slope_rate)?];
+        let (windows, n) = pinned(windows)?;
+        let labeled = !labels.is_null() && !labels.is_undefined();
+        let labels = labeled.then(|| label_snapshot(labels, n)).transpose()?;
+        let admit = if budgeted {
+            lm::MetricProduct::metric_budget_input_count
+        } else {
+            lm::MetricProduct::metric_fit_input_count
+        };
+        if admit(&self.0, shape, labeled, factor, steps, rates).map_err(js_error)? != n {
+            return Err(js_error("wrong encoder window length"));
+        }
+        let labels = labels.map(|v| v.to_vec().into_iter().map(i64::from).collect::<Vec<_>>());
+        Ok(PolicyInputs {
+            ids: snapshot_ids(windows),
+            shape,
+            labels,
+            factor,
+            steps,
+            rates,
+        })
+    }
+}
+
+/// The returned chart is owned independently of this alignment result.
+#[wasm_bindgen]
+pub struct ProductMetricAlignment(lm::ProductMetricAlignment);
+
+#[wasm_bindgen]
+impl ProductMetricAlignment {
+    #[wasm_bindgen(getter)]
+    pub fn chart(&self) -> MetricEncoder {
+        MetricEncoder(self.0.chart.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn applied(&self) -> bool {
+        self.0.applied
+    }
+    #[wasm_bindgen(getter, js_name=protectedRank)]
+    pub fn protected_rank(&self) -> usize {
+        self.0.protected_rank
+    }
+    #[wasm_bindgen(getter, js_name=pairedTokens)]
+    pub fn paired_tokens(&self) -> usize {
+        self.0.paired_tokens
+    }
+    #[wasm_bindgen(getter, js_name=beforeSquared)]
+    pub fn before_squared(&self) -> f64 {
+        self.0.before_squared
+    }
+    #[wasm_bindgen(getter, js_name=proposalSquared)]
+    pub fn proposal_squared(&self) -> f64 {
+        self.0.proposal_squared
+    }
+    #[wasm_bindgen(getter, js_name=anchorDrift)]
+    pub fn anchor_drift(&self) -> f64 {
+        self.0.anchor_drift
+    }
+}
+
+/// Free this result and each encoder obtained from it independently.
+#[wasm_bindgen]
+pub struct ProductMetricRecall(lm::ProductMetricRecall);
+
+#[wasm_bindgen]
+impl ProductMetricRecall {
+    #[wasm_bindgen(getter)]
+    pub fn left(&self) -> MetricEncoder {
+        MetricEncoder(self.0.left.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn right(&self) -> MetricEncoder {
+        MetricEncoder(self.0.right.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn source(&self) -> String {
+        self.0.source.key().to_owned()
+    }
+    #[wasm_bindgen(getter, js_name=nearestSquared)]
+    pub fn nearest_squared(&self) -> Option<f64> {
+        self.0.nearest_squared
+    }
+    #[wasm_bindgen(getter, js_name=rivalSquared)]
+    pub fn rival_squared(&self) -> Option<f64> {
+        self.0.rival_squared
+    }
+}
+
+/// Free this result and each bank obtained from it independently.
+#[wasm_bindgen]
+pub struct ProductMetricRefinement(lm::ProductMetricRefinement);
+
+#[wasm_bindgen]
+impl ProductMetricRefinement {
+    #[wasm_bindgen(getter)]
+    pub fn bank(&self) -> ProductMetricBank {
+        ProductMetricBank(self.0.bank.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn metric(&self) -> String {
+        self.0.metric.key().to_owned()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn before(&self) -> f32 {
+        self.0.before
+    }
+    #[wasm_bindgen(getter)]
+    pub fn proposal(&self) -> f32 {
+        self.0.proposal
+    }
+    #[wasm_bindgen(getter, js_name=gradientNorm)]
+    pub fn gradient_norm(&self) -> f64 {
+        self.0.gradient_norm
+    }
+    #[wasm_bindgen(getter, js_name=protectedRank)]
+    pub fn protected_rank(&self) -> usize {
+        self.0.protected_rank
+    }
+    #[wasm_bindgen(getter, js_name=anchorDrift)]
+    pub fn anchor_drift(&self) -> f64 {
+        self.0.anchor_drift
+    }
+    #[wasm_bindgen(getter)]
+    pub fn applied(&self) -> bool {
+        self.0.applied
+    }
+}
+
+/// Free the returned encoders and each bank independently.
+#[wasm_bindgen]
+pub struct ProductMetricBank(lm::ProductMetricBank);
+
+#[wasm_bindgen]
+impl ProductMetricBank {
+    #[wasm_bindgen(getter)]
+    pub fn factor(&self) -> usize {
+        self.0.factor()
+    }
+    #[wasm_bindgen(getter, js_name=suffixLen)]
+    pub fn suffix_len(&self) -> usize {
+        self.0.suffix_len()
+    }
+    #[wasm_bindgen(getter, js_name=separateGates)]
+    pub fn separate_gates(&self) -> bool {
+        self.0.separate_gates()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn contexts(&self) -> usize {
+        self.0.contexts()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn refinements(&self) -> usize {
+        self.0.refinements()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn steps(&self) -> usize {
+        self.0.steps()
+    }
+    #[wasm_bindgen(getter, js_name=forwardPasses)]
+    pub fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn metrics(&self) -> Vec<String> {
+        self.0
+            .metrics()
+            .iter()
+            .map(|m| m.key().to_owned())
+            .collect()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn losses(&self) -> Vec<f32> {
+        self.0.losses().to_vec()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn selected(&self) -> usize {
+        self.0.selected()
+    }
+
+    #[wasm_bindgen(unchecked_return_type = "[MetricEncoder, MetricEncoder]")]
+    pub fn recall(&self, prompt: &Uint32Array) -> Result<js_sys::Array, JsValue> {
+        let (prompt, n) = pinned(prompt)?;
+        self.0.prompt_input_count(n).map_err(js_error)?;
+        self.0
+            .recall(&snapshot_ids(prompt))
+            .map(|(a, b)| js_sys::Array::of2(&MetricEncoder(a).into(), &MetricEncoder(b).into()))
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=alignChart)]
+    pub fn align_chart(
+        &self,
+        chart: &MetricEncoder,
+        aliases: &Uint32Array,
+        anchors: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] ridge: &JsValue,
+    ) -> Result<ProductMetricAlignment, JsValue> {
+        let ridge = number(ridge)?;
+        let (both, n) = paired_suffixes(aliases, anchors)?;
+        self.0
+            .check_alignment(&chart.0, n, ridge)
+            .map_err(js_error)?;
+        let ids = snapshot_ids(both);
+        self.0
+            .align_chart(&chart.0, &ids[..n], &ids[n..], ridge)
+            .map(ProductMetricAlignment)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=alignViews)]
+    pub fn align_views(
+        &self,
+        chart: &MetricEncoder,
+        first: &Uint32Array,
+        second: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] ridge: &JsValue,
+    ) -> Result<ProductMetricAlignment, JsValue> {
+        let ridge = number(ridge)?;
+        let (both, n) = paired_suffixes(first, second)?;
+        self.0
+            .check_view_alignment(&chart.0, n, ridge)
+            .map_err(js_error)?;
+        let ids = snapshot_ids(both);
+        self.0
+            .align_views(&chart.0, &ids[..n], &ids[n..], ridge)
+            .map(ProductMetricAlignment)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=recallNearby)]
+    pub fn recall_nearby(
+        &self,
+        prompt: &Uint32Array,
+        chart: &MetricEncoder,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_squared: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_gap: &JsValue,
+    ) -> Result<ProductMetricRecall, JsValue> {
+        let limits = (number(max_squared)?, number(min_gap)?);
+        let (prompt, n) = pinned(prompt)?;
+        self.0.prompt_input_count(n).map_err(js_error)?;
+        self.0
+            .recall_nearby(&snapshot_ids(prompt), &chart.0, limits.0, limits.1)
+            .map(ProductMetricRecall)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=refineChart)]
+    pub fn refine_chart(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] radius: &JsValue,
+    ) -> Result<ProductMetricRefinement, JsValue> {
+        let shape = dimensions(batch, window_length)?;
+        let radius = number(radius)?;
+        let (windows, n) = pinned(windows)?;
+        if self
+            .0
+            .refinement_input_count(shape, radius)
+            .map_err(js_error)?
+            != n
+        {
+            return Err(js_error("wrong chart refinement window length"));
+        }
+        self.0
+            .refine_chart(&snapshot_ids(windows), shape, radius)
+            .map(ProductMetricRefinement)
+            .map_err(js_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name=refineChartProtected)]
+    pub fn refine_chart_protected(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        anchors: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] anchor_batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] anchor_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] radius: &JsValue,
+    ) -> Result<ProductMetricRefinement, JsValue> {
+        let shape = dimensions(batch, window_length)?;
+        let anchor_shape = dimensions(anchor_batch, anchor_length)?;
+        let radius = number(radius)?;
+        // Candidate admission can itself grow linear memory. Stabilize both
+        // bounded views in JS first; fixed host arrays need no early copy.
+        let (windows, n) = pinned(windows)?;
+        let k = id_count(anchors, lm::ProductMetricBank::MAX_ALIGNMENT_TOKENS)?;
+        let anchors = stable_ids(anchors, k, &wasm_bindgen::memory())?;
+        let expected = self
+            .0
+            .protected_refinement_counts(shape, anchor_shape, radius)
+            .map_err(js_error)?;
+        if [n, k] != expected {
+            return Err(js_error("wrong training or protected chart length"));
+        }
+        self.0
+            .refine_chart_protected(
+                &snapshot_ids(windows),
+                shape,
+                &snapshot_ids(anchors),
+                anchor_shape,
+                radius,
+            )
+            .map(ProductMetricRefinement)
+            .map_err(js_error)
+    }
+
+    pub fn step(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] intercept_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] slope_rate: &JsValue,
+    ) -> Result<ProductMetricBank, JsValue> {
+        let shape = dimensions(batch, window_length)?;
+        let rates = [number(intercept_rate)?, number(slope_rate)?];
+        let (windows, n) = pinned(windows)?;
+        if self.0.step_input_count(shape, rates).map_err(js_error)? != n {
+            return Err(js_error("wrong metric bank window length"));
+        }
+        self.0
+            .step(&snapshot_ids(windows), shape, rates)
+            .map(Self)
+            .map_err(js_error)
+    }
+}
+
+/// Each step returns a new handle. Free trackers and encoders independently.
+#[wasm_bindgen]
+pub struct ProductMetricTracker(lm::ProductMetricTracker);
+
+#[wasm_bindgen]
+impl ProductMetricTracker {
+    #[wasm_bindgen(getter)]
+    pub fn left(&self) -> MetricEncoder {
+        MetricEncoder(self.0.left().clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn right(&self) -> MetricEncoder {
+        MetricEncoder(self.0.right().clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn factor(&self) -> usize {
+        self.0.factor()
+    }
+    #[wasm_bindgen(getter, js_name=switchCost)]
+    pub fn switch_cost(&self) -> f64 {
+        self.0.switch_cost()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn metrics(&self) -> Vec<String> {
+        self.0
+            .metrics()
+            .iter()
+            .map(|m| m.key().to_owned())
+            .collect()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn losses(&self) -> Vec<f32> {
+        self.0.losses().to_vec()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn credit(&self) -> Vec<f64> {
+        self.0.credit().to_vec()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn selected(&self) -> usize {
+        self.0.selected()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn steps(&self) -> usize {
+        self.0.steps()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn switches(&self) -> usize {
+        self.0.switches()
+    }
+    #[wasm_bindgen(getter, js_name=forwardPasses)]
+    pub fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[wasm_bindgen(getter, js_name=targetTokens)]
+    pub fn target_tokens(&self) -> usize {
+        self.0.target_tokens()
+    }
+
+    pub fn step(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] intercept_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] slope_rate: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "Int32Array | null")] labels: &JsValue,
+    ) -> Result<ProductMetricTracker, JsValue> {
+        let shape = dimensions(batch, window_length)?;
+        let rates = [number(intercept_rate)?, number(slope_rate)?];
+        let (windows, n) = pinned(windows)?;
+        let labeled = !labels.is_null() && !labels.is_undefined();
+        let labels = labeled.then(|| label_snapshot(labels, n)).transpose()?;
+        if self
+            .0
+            .step_input_count(shape, labeled, rates)
+            .map_err(js_error)?
+            != n
+        {
+            return Err(js_error("wrong encoder window length"));
+        }
+        let labels = labels.map(|v| v.to_vec().into_iter().map(i64::from).collect::<Vec<_>>());
+        self.0
+            .step(&snapshot_ids(windows), shape, labels.as_deref(), rates)
+            .map(Self)
+            .map_err(js_error)
+    }
+}
+
+/// The search and both encoders are independently owned handles.
+#[wasm_bindgen]
+pub struct ProductMetricBudget(lm::ProductMetricBudget);
+
+#[wasm_bindgen]
+impl ProductMetricBudget {
+    #[wasm_bindgen(getter)]
+    pub fn search(&self) -> ProductMetricRace {
+        ProductMetricRace(self.0.search.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn left(&self) -> MetricEncoder {
+        MetricEncoder(self.0.left.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn right(&self) -> MetricEncoder {
+        MetricEncoder(self.0.right().clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn horizons(&self) -> Vec<u32> {
+        self.0.horizons.iter().map(|&n| n as u32).collect()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn continuation(&self) -> Vec<f32> {
+        self.0.continuation.clone()
+    }
+    #[wasm_bindgen(getter, js_name=reusedEndpoint)]
+    pub fn reused_endpoint(&self) -> bool {
+        self.0.reused_endpoint
+    }
+    #[wasm_bindgen(getter, js_name=forwardPasses)]
+    pub fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[wasm_bindgen(getter, js_name=backwardPasses)]
+    pub fn backward_passes(&self) -> usize {
+        self.0.backward_passes()
+    }
+}
+
+/// Free each returned encoder separately from the race.
+#[wasm_bindgen]
+pub struct ProductMetricRace(lm::ProductMetricRace);
+
+#[wasm_bindgen]
+impl ProductMetricRace {
+    #[wasm_bindgen(getter)]
+    pub fn left(&self) -> MetricEncoder {
+        MetricEncoder(self.0.left.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn right(&self) -> MetricEncoder {
+        MetricEncoder(self.0.right.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn metrics(&self) -> Vec<String> {
+        self.0.metrics.iter().map(|m| m.key().to_owned()).collect()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn updates(&self) -> Vec<u32> {
+        self.0.updates.iter().map(|&n| n as u32).collect()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn trace(&self) -> Vec<f32> {
+        self.0.trace.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn selected(&self) -> usize {
+        self.0.selected
+    }
+    #[wasm_bindgen(getter, js_name=targetTokens)]
+    pub fn target_tokens(&self) -> usize {
+        self.0.target_tokens
+    }
+    #[wasm_bindgen(getter, js_name=forwardPasses)]
+    pub fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[wasm_bindgen(getter, js_name=backwardPasses)]
+    pub fn backward_passes(&self) -> usize {
+        self.0.backward_passes()
+    }
+}
+
+/// Free each returned encoder separately from the fit.
+#[wasm_bindgen]
+pub struct ProductMetricFit(lm::ProductMetricFit);
+
+#[wasm_bindgen]
+impl ProductMetricFit {
+    #[wasm_bindgen(getter)]
+    pub fn left(&self) -> MetricEncoder {
+        MetricEncoder(self.0.left.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn right(&self) -> MetricEncoder {
+        MetricEncoder(self.0.right.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn metrics(&self) -> Vec<String> {
+        self.0.metrics.iter().map(|m| m.key().to_owned()).collect()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn trace(&self) -> Vec<f32> {
+        self.0.trace.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn losses(&self) -> Vec<f32> {
+        self.0.losses.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn selected(&self) -> usize {
+        self.0.selected
+    }
+    #[wasm_bindgen(getter)]
+    pub fn steps(&self) -> usize {
+        self.0.steps
+    }
+    #[wasm_bindgen(getter, js_name=targetTokens)]
+    pub fn target_tokens(&self) -> usize {
+        self.0.target_tokens
+    }
+    #[wasm_bindgen(getter, js_name=forwardPasses)]
+    pub fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+    #[wasm_bindgen(getter, js_name=backwardPasses)]
+    pub fn backward_passes(&self) -> usize {
+        self.0.backward_passes()
+    }
+}
+
+#[wasm_bindgen]
+pub struct ProductMetricChoice(lm::ProductMetricChoice);
+
+#[wasm_bindgen]
+impl ProductMetricChoice {
+    /// Each access returns a handle owned independently of the choice.
+    #[wasm_bindgen(getter)]
+    pub fn encoder(&self) -> MetricEncoder {
+        MetricEncoder(self.0.encoder.clone())
+    }
+    #[wasm_bindgen(getter)]
+    pub fn metrics(&self) -> Vec<String> {
+        self.0.metrics.iter().map(|m| m.key().to_owned()).collect()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn losses(&self) -> Vec<f32> {
+        self.0.losses.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn selected(&self) -> usize {
+        self.0.selected
+    }
+    #[wasm_bindgen(getter, js_name=targetTokens)]
+    pub fn target_tokens(&self) -> usize {
+        self.0.target_tokens
+    }
+    #[wasm_bindgen(getter, js_name=forwardPasses)]
+    pub fn forward_passes(&self) -> usize {
+        self.0.forward_passes()
+    }
+}
+
 #[wasm_bindgen]
 pub struct ProjectivePlaneProbe(lm::ProjectivePlaneProbe);
 
@@ -153,6 +776,192 @@ impl MetricProduct {
             .loss_gradients(&snapshot_ids(windows), shape, labels.as_deref())
             .map(|(a, b)| {
                 js_sys::Array::of2(&MetricEncoderLoss(a).into(), &MetricEncoderLoss(b).into())
+            })
+            .map_err(js_error)
+    }
+
+    /// Train each distance's policy independently. The selected encoders
+    /// already include the winning branch's updates.
+    #[wasm_bindgen(js_name=fitMetricPolicy)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_metric_policy(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] factor: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] steps: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] intercept_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] slope_rate: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "Int32Array | null")] labels: &JsValue,
+    ) -> Result<ProductMetricFit, JsValue> {
+        let p = self.policy_inputs(
+            false,
+            windows,
+            batch,
+            window_length,
+            factor,
+            steps,
+            intercept_rate,
+            slope_rate,
+            labels,
+        )?;
+        self.0
+            .fit_metric_policy(
+                &p.ids,
+                p.shape,
+                p.labels.as_deref(),
+                p.factor,
+                p.steps,
+                p.rates,
+            )
+            .map(ProductMetricFit)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=policyBank)]
+    pub fn policy_bank(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] factor: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] suffix_len: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "boolean")] separate_gates: &JsValue,
+    ) -> Result<ProductMetricBank, JsValue> {
+        let separate = separate_gates
+            .as_bool()
+            .ok_or_else(|| js_error("expected boolean separateGates"))?;
+        self.0
+            .policy_bank(
+                js_u32(factor, "factor")? as usize,
+                js_u32(suffix_len, "suffixLen")? as usize,
+                separate,
+            )
+            .map(ProductMetricBank)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name=trackMetricPolicy)]
+    pub fn track_metric_policy(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] factor: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] switch_cost: &JsValue,
+    ) -> Result<ProductMetricTracker, JsValue> {
+        self.0
+            .track_metric_policy(js_u32(factor, "factor")? as usize, number(switch_cost)?)
+            .map(ProductMetricTracker)
+            .map_err(js_error)
+    }
+
+    /// Share a total of K..=24 policy updates across K candidate distances.
+    /// Search holds the decision snapshot. Left and right give the final model.
+    #[wasm_bindgen(js_name=budgetMetricPolicy)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn budget_metric_policy(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] factor: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] budget: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] intercept_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] slope_rate: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "Int32Array | null")] labels: &JsValue,
+    ) -> Result<ProductMetricBudget, JsValue> {
+        let p = self.policy_inputs(
+            true,
+            windows,
+            batch,
+            window_length,
+            factor,
+            budget,
+            intercept_rate,
+            slope_rate,
+            labels,
+        )?;
+        self.0
+            .budget_metric_policy(
+                &p.ids,
+                p.shape,
+                p.labels.as_deref(),
+                p.factor,
+                p.steps,
+                p.rates,
+            )
+            .map(ProductMetricBudget)
+            .map_err(js_error)
+    }
+
+    /// Drop uncompetitive policies before backward. Read updates for actual
+    /// step counts; trace has updates[i] + 1 losses per candidate.
+    #[wasm_bindgen(js_name=raceMetricPolicy)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn race_metric_policy(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] factor: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] steps: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] intercept_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] slope_rate: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "Int32Array | null")] labels: &JsValue,
+    ) -> Result<ProductMetricRace, JsValue> {
+        let p = self.policy_inputs(
+            false,
+            windows,
+            batch,
+            window_length,
+            factor,
+            steps,
+            intercept_rate,
+            slope_rate,
+            labels,
+        )?;
+        self.0
+            .race_metric_policy(
+                &p.ids,
+                p.shape,
+                p.labels.as_deref(),
+                p.factor,
+                p.steps,
+                p.rates,
+            )
+            .map(ProductMetricRace)
+            .map_err(js_error)
+    }
+
+    /// Compare compatible distances and return both partials at the winner.
+    /// No optimizer step. Free all three handles independently.
+    #[wasm_bindgen(js_name=selectMetricGradients, unchecked_return_type="[MetricEncoderLoss, MetricEncoderLoss, ProductMetricChoice]")]
+    pub fn select_metric_gradients(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] factor: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "Int32Array | null")] labels: &JsValue,
+    ) -> Result<js_sys::Array, JsValue> {
+        let shape = dimensions(batch, window_length)?;
+        let factor = js_u32(factor, "factor")? as usize;
+        let (windows, n) = pinned(windows)?;
+        let labeled = !labels.is_null() && !labels.is_undefined();
+        let labels = labeled.then(|| label_snapshot(labels, n)).transpose()?;
+        if self
+            .0
+            .metric_selection_input_count(shape, labeled, factor)
+            .map_err(js_error)?
+            != n
+        {
+            return Err(js_error("wrong encoder window length"));
+        }
+        let labels = labels.map(|v| v.to_vec().into_iter().map(i64::from).collect::<Vec<_>>());
+        self.0
+            .select_metric_gradients(&snapshot_ids(windows), shape, labels.as_deref(), factor)
+            .map(|(a, b, choice)| {
+                js_sys::Array::of3(
+                    &MetricEncoderLoss(a).into(),
+                    &MetricEncoderLoss(b).into(),
+                    &ProductMetricChoice(choice).into(),
+                )
             })
             .map_err(js_error)
     }

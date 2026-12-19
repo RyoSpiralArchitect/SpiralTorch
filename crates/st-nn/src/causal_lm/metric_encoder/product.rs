@@ -7,13 +7,28 @@ use crate::query_mixture::{bounded_spec, QuerywiseMixtureSpec};
 use query_geometry::QueryPass;
 use st_kernel_contracts::poincare::MetricPairVjp;
 
+mod bank;
 mod bend;
+mod budget;
+mod choice;
+mod fit;
 mod primal;
+mod race;
 mod ray;
 mod selection;
+mod tracker;
+pub use bank::{
+    ProductMetricAlignment, ProductMetricBank, ProductMetricRecall, ProductMetricRefinement,
+    RecallSource,
+};
 pub use bend::ProjectivePlaneProbe;
+pub use budget::ProductMetricBudget;
+pub use choice::ProductMetricChoice;
+pub use fit::ProductMetricFit;
+pub use race::ProductMetricRace;
 pub use ray::ProjectiveTangentStep;
 pub use selection::ProjectivePlaneChoice;
+pub use tracker::ProductMetricTracker;
 
 /// The left encoder owns the decoder and query policy. Channel order is
 /// `[left metric, right metric]`, defaulting to two Poincare distances.
@@ -44,15 +59,7 @@ impl MetricEncoder {
         {
             return Err("right chart mask exceeds local vocabulary".into());
         }
-        let params = self.parameters.len()
-            + right.parameters.len()
-            + self.masked_chart_tokens().len()
-            + right.masked_chart_tokens().len()
-            + 2 * (c.heads + 1)
-            + self.policy_parameters().map_or(0, <[f32]>::len);
-        if params > MAX_VALUES.min(self.model.limits.max_parameter_elements) {
-            return Err("metric product exceeds parameter budget".into());
-        }
+        self.check_product_parameters(right, 1, 0)?;
         Ok(MetricProduct {
             left: self.clone(),
             right: MetricEncoder {
@@ -60,6 +67,29 @@ impl MetricEncoder {
                 ..right.clone()
             },
         })
+    }
+
+    fn check_product_parameters(
+        &self,
+        right: &Self,
+        policies: usize,
+        extra: usize,
+    ) -> CausalLmResult<()> {
+        let charts = self.parameters.len()
+            + right.parameters.len()
+            + self.masked_chart_tokens().len()
+            + right.masked_chart_tokens().len()
+            + 2 * (self.model.config.heads + 1);
+        let params = self
+            .policy_parameters()
+            .map_or(0, <[f32]>::len)
+            .saturating_mul(policies)
+            .saturating_add(charts)
+            .saturating_add(extra);
+        if params > MAX_VALUES.min(self.model.limits.max_parameter_elements) {
+            return Err("metric product exceeds parameter budget".into());
+        }
+        Ok(())
     }
 
     fn product_vjp(

@@ -835,6 +835,273 @@ function decoderMetricPolicy() {
             const [a, b] = pair.lossGradients(windows, 2, 5, labels).map(keep);
             assert.equal(a.loss, b.loss);
             assert.equal(a.targetTokens, 5);
+            const [bestA, bestB, choice] = pair.selectMetricGradients(windows, 2, 5, 0, labels);
+            keep(bestA);
+            keep(bestB);
+            let picked;
+            try {
+                choice.metrics.length = 0;
+                choice.losses.fill(NaN);
+                assert.deepEqual(choice.metrics, ['poincare', 'fisher_rao', 'complex_projective']);
+                assert.deepEqual([...choice.losses], [a.loss, fa.loss, pa.loss]);
+                assert.equal(choice.targetTokens, 5);
+                assert.equal(choice.forwardPasses, choice.selected === 2 ? 3 : 4);
+                assert.equal(bestA.loss, choice.losses[choice.selected]);
+                assert(bestA.loss <= a.loss);
+                picked = keep(choice.encoder);
+                assert.equal(picked.productMetric, choice.metrics[choice.selected]);
+                const [x,y] = [[a,b], [fa,fb], [pa,pb]][choice.selected];
+                equal(bestA.gradients, x.gradients);
+                equal(bestB.gradients, y.gradients);
+                equal(bestA.policyGradients, x.policyGradients);
+            } finally {
+                choice.free();
+            }
+            const fit = pair.fitMetricPolicy(windows, 2, 5, 0, 2, 0.25, 2, labels);
+            let fittedLeft, fittedRight;
+            try {
+                fit.trace.fill(NaN);
+                fit.losses.fill(NaN);
+                fit.metrics.length = 0;
+                assert.deepEqual(fit.metrics, ['poincare', 'fisher_rao', 'complex_projective']);
+                assert.deepEqual([fit.steps, fit.targetTokens, fit.forwardPasses, fit.backwardPasses],
+                    [2, 5, 9, 6]);
+                const trace = [], policies = [];
+                for (const encoder of [position, fisher, rays]) {
+                    let current = encoder;
+                    for (let step = 0; step <= 2; ++step) {
+                        const [loss] = keep(current.product(token)).lossGradients(windows, 2, 5, labels).map(keep);
+                        trace.push(loss.loss);
+                        if (step < 2) current = keep(loss.sgdPolicy(0.25, 2));
+                    }
+                    policies.push(current.policyParameters);
+                }
+                assert.deepEqual([...fit.trace], trace);
+                assert.deepEqual([...fit.losses], [trace[2], trace[5], trace[8]]);
+                assert(fit.losses[fit.selected] <= fit.losses[0]);
+                fittedLeft = keep(fit.left);
+                fittedRight = keep(fit.right);
+                assert.equal(fittedLeft.productMetric, fit.metrics[fit.selected]);
+                assert.deepEqual(fittedLeft.policyParameters, policies[fit.selected]);
+            } finally {
+                fit.free();
+            }
+            const trainedProduct = keep(fittedLeft.product(fittedRight));
+            const bank = keep(pair.policyBank(0, 3, true));
+            const bankLabels = Int32Array.of(-100,-100,-100,-100,5,-100,-100,-100,-100,7);
+            const [bankGrad, , bankChoice] = pair.selectMetricGradients(windows, 2, 5, 0, bankLabels).map(keep);
+            assert.equal(bank.factor, 0);
+            assert.equal(bank.suffixLen, 3);
+            assert.equal(bank.separateGates, true);
+            const learnedBank = bank.step(windows, 2, 5, 0.25, 2);
+            let recalled;
+            try {
+                learnedBank.metrics.length = 0;
+                learnedBank.losses.fill(NaN);
+                assert.equal(learnedBank.contexts, 1);
+                assert.equal(learnedBank.steps, 1);
+                const fitChart = learnedBank.refineChart(windows, 2, 5, 0.0625);
+                assert.equal(fitChart.metric, learnedBank.metrics[learnedBank.selected]);
+                assert.ok(Number.isFinite(fitChart.gradientNorm));
+                if (fitChart.applied) assert.ok(fitChart.proposal < fitChart.before);
+                const tuned = keep(fitChart.bank);
+                assert.equal(fitChart.protectedRank, 0);
+                assert.equal(fitChart.anchorDrift, 0);
+                fitChart.free();
+                const blocked = learnedBank.refineChartProtected(windows, 2, 5, windows, 2, 5, 0.0625);
+                assert.ok(blocked.protectedRank > 0);
+                assert.equal(blocked.gradientNorm, 0);
+                assert.equal(blocked.applied, false);
+                assert.equal(blocked.anchorDrift, 0);
+                const blockedBank = keep(blocked.bank);
+                blocked.free();
+                assert.equal(blockedBank.forwardPasses, learnedBank.forwardPasses + 1);
+                assert.throws(() => learnedBank.refineChartProtected(windows, 2, 5, windows, 1, 5, 0.125));
+                assert.throws(() => learnedBank.refineChartProtected(windows, 2, 5, new Uint32Array(129), 129, 1, 0.125));
+                assert.throws(() => learnedBank.refineChartProtected(windows, 2, 5, new Float32Array(1), 1, 1, 0.125));
+                assert.throws(() => learnedBank.refineChartProtected(windows, 2, 5, windows, 2, 5, true));
+                assert.equal(tuned.refinements, 1);
+                assert.equal(tuned.steps, 1);
+                assert.equal(learnedBank.refinements, 0);
+                assert.throws(() => bank.refineChart(windows, 2, 5, 0.125));
+                assert.throws(() => learnedBank.refineChart(windows.slice(1), 2, 5, 0.125));
+                for (const bad of [true, '1', NaN, Infinity, 0, -1, 1.001]) {
+                    assert.throws(() => learnedBank.refineChart(windows, 2, 5, bad));
+                }
+                assert.deepEqual(learnedBank.metrics, bankChoice.metrics);
+                assert.deepEqual(learnedBank.losses, bankChoice.losses);
+                assert.equal(learnedBank.selected, bankChoice.selected);
+                assert.equal(learnedBank.forwardPasses, bankChoice.forwardPasses);
+                recalled = learnedBank.recall(Uint32Array.of(8,2,3,4)).map(keep);
+                const match = keep(learnedBank.recallNearby(Uint32Array.of(2,3,4), recalled[1], 0, 0));
+                assert.equal(match.source, 'exact');
+                assert.equal(match.nearestSquared, undefined);
+                const byPosition = keep(recalled[1].withChartSource('position'));
+                const trainingAlias = Uint32Array.of(8,3,4), anchor = Uint32Array.of(2,3,4);
+                const alignment = learnedBank.alignChart(byPosition, trainingAlias, anchor, 0.25);
+                assert.equal(alignment.applied, false);
+                assert.equal(alignment.beforeSquared, 0);
+                assert.equal(alignment.proposalSquared, 0);
+                assert.equal(alignment.anchorDrift, 0);
+                assert.equal(alignment.pairedTokens, 3);
+                assert.ok(alignment.protectedRank <= 3);
+                const restoredChart = keep(alignment.chart);
+                alignment.free();
+                assert.deepEqual(restoredChart.parameters, byPosition.parameters);
+                for (const bad of [false, '1', NaN, Infinity, 0, -1]) {
+                    assert.throws(() => learnedBank.alignChart(byPosition, trainingAlias, anchor, bad));
+                }
+                assert.throws(() => learnedBank.alignChart(byPosition, anchor, anchor, 1));
+                assert.throws(() => learnedBank.alignChart(byPosition, trainingAlias, anchor.slice(1), 1));
+                assert.throws(() => learnedBank.alignChart(byPosition, trainingAlias, new Int32Array(anchor), 1));
+                assert.throws(() => learnedBank.alignChart(byPosition, new Uint32Array(129), new Uint32Array(129), 1));
+                const otherView = Uint32Array.of(7,3,4);
+                const views = learnedBank.alignViews(byPosition, trainingAlias, otherView, 0.25);
+                assert.equal(views.applied, false);
+                assert.equal(views.pairedTokens, 3);
+                const viewChart = keep(views.chart);
+                views.free();
+                assert.deepEqual(viewChart.parameters, byPosition.parameters);
+                for (const bad of [anchor, trainingAlias, otherView.slice(1), new Int32Array(otherView)]) {
+                    assert.throws(() => learnedBank.alignViews(byPosition, trainingAlias, bad, 1));
+                }
+                assert.throws(() => learnedBank.alignViews(byPosition, trainingAlias, otherView, 0));
+                const near = learnedBank.recallNearby(Uint32Array.of(8,3,4), byPosition, 0, 0);
+                const inherited = keep(near.left);
+                assert.equal(near.source, 'neighbor');
+                assert.equal(near.nearestSquared, 0);
+                assert.equal(near.rivalSquared, undefined);
+                near.free();
+                assert.deepEqual(inherited.policyParameters, recalled[0].policyParameters);
+                for (const bad of [false, '1', NaN, Infinity, -1]) {
+                    assert.throws(() => learnedBank.recallNearby(Uint32Array.of(2,3,4), byPosition, bad, 0));
+                    assert.throws(() => learnedBank.recallNearby(Uint32Array.of(2,3,4), byPosition, 1, bad));
+                }
+            } finally {
+                learnedBank.free();
+            }
+            assert.equal(recalled[0].productMetric, bankChoice.metrics[bankChoice.selected]);
+            assert.deepEqual(recalled[0].policyParameters, keep(bankGrad.sgdPolicy(0.25, 2)).policyParameters);
+            assert.equal(bank.contexts, 0);
+            assert.throws(() => bank.recall(Uint32Array.of(2,3)));
+            assert.throws(() => bank.step(Uint32Array.of(1,2,3,4,5,6,2,3,5,7), 2, 5, 0.25, 2));
+            assert.throws(() => bank.step(windows, 2, 5, 0.25, -1));
+            assert.throws(() => pair.policyBank(0, 1, 'false'));
+            assert.throws(() => pair.policyBank(0, 9, false));
+            const tracker = pair.trackMetricPolicy(0, 0);
+            let tracked;
+            try {
+                assert.equal(tracker.steps, 0);
+                assert.equal(tracker.factor, 0);
+                assert.equal(tracker.switchCost, 0);
+                assert.deepEqual([...tracker.losses], []);
+                tracked = keep(tracker.step(windows, 2, 5, 0.25, 2, labels));
+                assert.throws(() => tracker.step(windows, 2, 5, -1, 0, labels));
+                assert.throws(() => tracker.step(windows, 2, 5, 0, 1, windows));
+                const fork = keep(tracker.step(windows, 2, 5, 0.25, 2, labels));
+                assert.deepEqual(fork.losses, tracked.losses);
+                assert.equal(tracker.steps, 0);
+            } finally {
+                tracker.free();
+            }
+            tracked.credit.fill(NaN);
+            tracked.losses.fill(NaN);
+            tracked.metrics.length = 0;
+            assert.deepEqual([...tracked.losses], [a.loss, fa.loss, pa.loss]);
+            assert.deepEqual([...tracked.credit], [0,0,0]);
+            assert.equal(tracked.metrics[tracked.selected], picked.productMetric);
+            assert.equal(tracked.steps, 1);
+            assert.equal(tracked.switches, Number(tracked.selected !== 0));
+            assert.equal(tracked.targetTokens, a.targetTokens);
+            assert.equal(tracked.forwardPasses, tracked.selected === 2 ? 3 : 4);
+            assert.deepEqual(keep(tracked.left).policyParameters, keep(bestA.sgdPolicy(0.25, 2)).policyParameters);
+            const locked = keep(pair.trackMetricPolicy(0, 1000));
+            assert.equal(keep(locked.step(windows, 2, 5, 0.25, 2, labels)).selected, 0);
+            for (const bad of [true, -1, NaN, Infinity, '0']) {
+                assert.throws(() => pair.trackMetricPolicy(0, bad));
+            }
+            const budget = pair.budgetMetricPolicy(windows, 2, 5, 0, 16, 0.25, 2, labels);
+            let decision, finalGate, frozen, tail;
+            try {
+                decision = keep(budget.search);
+                finalGate = keep(budget.left);
+                frozen = keep(budget.right);
+                budget.continuation.fill(NaN);
+                budget.horizons.fill(0);
+                tail = budget.continuation;
+                const n = decision.updates[decision.selected];
+                assert.equal(budget.horizons.length, n + 1);
+                assert.equal(budget.horizons[0], 5);
+                assert.equal(budget.reusedEndpoint, n < budget.horizons[n]);
+                assert.equal(budget.forwardPasses, 19 - Number(budget.reusedEndpoint));
+                assert.equal(budget.backwardPasses, 16);
+                assert.equal(tail.length + decision.backwardPasses, 16);
+            } finally {
+                budget.free();
+            }
+            let controlGate = keep(decision.left);
+            for (const ce of tail) {
+                const model = keep(controlGate.product(frozen));
+                const loss = model.lossGradients(windows, 2, 5, labels).map(keep)[0];
+                assert.equal(loss.loss, ce);
+                controlGate = keep(loss.sgdPolicy(0.25, 2));
+            }
+            assert.deepEqual(finalGate.policyParameters, controlGate.policyParameters);
+            for (const bad of [true, 0, 2, 25, 3.5, '3', 2**32]) {
+                assert.throws(() => pair.budgetMetricPolicy(windows, 2, 5, 0, bad, 0, 1, labels));
+            }
+            const referenceFit = keep(pair.fitMetricPolicy(windows, 2, 5, 0, 4, 0.25, 2, labels));
+            const race = pair.raceMetricPolicy(windows, 2, 5, 0, 4, 0.25, 2, labels);
+            let raceLeft, raceRight, raceLoss;
+            try {
+                race.metrics.length = 0;
+                race.trace.fill(NaN);
+                race.updates.fill(0);
+                assert.deepEqual(race.metrics, referenceFit.metrics);
+                assert.equal(race.targetTokens, referenceFit.targetTokens);
+                assert.equal(race.updates[race.selected], 4);
+                assert.equal(race.backwardPasses, race.updates.reduce((s,n) => s+n, 0));
+                assert.equal(race.forwardPasses, race.backwardPasses + race.metrics.length);
+                const expectedTrace = [];
+                race.updates.forEach((n, i) => {
+                    assert(n >= 1 && n <= 4);
+                    expectedTrace.push(...referenceFit.trace.slice(5*i, 5*i+n+1));
+                });
+                assert.deepEqual([...race.trace], expectedTrace);
+                raceLoss = referenceFit.losses[race.selected];
+                raceLeft = keep(race.left);
+                raceRight = keep(race.right);
+                assert.equal(raceLeft.productMetric, race.metrics[race.selected]);
+            } finally {
+                race.free();
+            }
+            const raced = keep(raceLeft.product(raceRight));
+            assert.equal(raced.lossGradients(windows, 2, 5, labels).map(keep)[0].loss, raceLoss);
+            const singleRace = keep(pair.raceMetricPolicy(windows, 2, 5, 1, 3, 0, 1));
+            assert.deepEqual([...singleRace.updates], [3]);
+            assert.throws(() => pair.raceMetricPolicy(windows, 2, 5, 0, 3, 0, 1, windows));
+            const frozenFit = keep(pair.fitMetricPolicy(windows, 2, 5, 1, 1, 0, 0));
+            assert.deepEqual(frozenFit.metrics, ['poincare']);
+            assert.equal(frozenFit.trace[0], frozenFit.trace[1]);
+            for (const bad of [true, -1, 0, 9, 0.5, '2', 2**32]) {
+                assert.throws(() => pair.fitMetricPolicy(windows, 2, 5, 0, bad, 0, 1, labels));
+                assert.throws(() => pair.raceMetricPolicy(windows, 2, 5, 0, bad, 0, 1, labels));
+            }
+            for (const bad of [true, -1, Infinity, NaN, 1e-100, '1']) {
+                assert.throws(() => pair.fitMetricPolicy(windows, 2, 5, 0, 2, bad, 1, labels));
+                assert.throws(() => pair.raceMetricPolicy(windows, 2, 5, 0, 2, bad, 1, labels));
+            }
+            assert.throws(() => pair.fitMetricPolicy(windows, 2, 5, 0, 2, 0, 1, windows));
+            const chosenEncoder = keep(bestA.sgdJoint(8, 1, 1, 16));
+            assert.equal(chosenEncoder.productMetric, picked.productMetric);
+            const chosenProduct = keep(chosenEncoder.product(keep(bestB.sgd(8, 1, 1))));
+            const [, , only] = pair.selectMetricGradients(windows, 2, 5, 1).map(keep);
+            assert.deepEqual(only.metrics, ['poincare']);
+            assert.equal(only.forwardPasses, 1);
+            for (const bad of [true, -1, 2, 0.5, '0', 2**32]) {
+                assert.throws(() => pair.selectMetricGradients(windows, 2, 5, bad, labels));
+            }
+            assert.throws(() => pair.selectMetricGradients(windows, 2, 5, 0, windows));
             assert.equal(b.targetTokens, 5);
             assert(a.policyGradients.some(x => x !== 0));
             assert.equal(b.policyGradients, undefined);
@@ -842,7 +1109,7 @@ function decoderMetricPolicy() {
             assert.equal(b.gradients.length, 4);
             const updatedPair = keep(keep(a.sgdJoint(8, 1, 1, 16)).product(keep(b.sgd(8, 1, 1))));
             equal(read(pair).logits, original.logits);
-            for (const current of [pair, updatedPair, mixed, keep(nextLeft.product(nextRight)),
+            for (const current of [pair, updatedPair, chosenProduct, trainedProduct, raced, mixed, keep(nextLeft.product(nextRight)),
                 projected, nextProjected]) {
                 const {logits, weights} = read(current);
                 const prefix = keep(current.prefill(ids.slice(0,2), 256));

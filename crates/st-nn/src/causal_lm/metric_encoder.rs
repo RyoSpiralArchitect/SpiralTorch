@@ -15,8 +15,10 @@ mod product;
 pub use distance::ProductMetric;
 use input::ChartInput;
 pub use product::{
-    MetricProduct, MetricProductContext, ProjectivePlaneChoice, ProjectivePlaneProbe,
-    ProjectiveTangentStep,
+    MetricProduct, MetricProductContext, ProductMetricAlignment, ProductMetricBank,
+    ProductMetricBudget, ProductMetricChoice, ProductMetricFit, ProductMetricRace,
+    ProductMetricRecall, ProductMetricRefinement, ProductMetricTracker, ProjectivePlaneChoice,
+    ProjectivePlaneProbe, ProjectiveTangentStep, RecallSource,
 };
 
 #[derive(Clone, Copy, Debug)]

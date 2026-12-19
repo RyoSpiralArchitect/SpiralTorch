@@ -124,15 +124,12 @@ if __name__ == "__main__":
     action.add_argument("--run", action="store_true")
     parser.add_argument("--once", action="store_true",
                         help="adaptive arms only; switch to ordinary SGD after the first actual probe")
-    parser.add_argument("--wasm", type=Path, action="append", default=[])
-    args = parser.parse_args()
+    args = fixture["comparison_args"](parser, __file__)
     archive = fixture["weights"]()
     p = plan(archive, args.once)
     if args.plan:
-        if args.wasm:
-            parser.error("--wasm requires --run")
         print(json.dumps(p))
     else:
-        fixture["compare"](
+        args.compare(
             p, archive, args.wasm, study["routing"]["native"], evaluate, "metric_product_routing.cjs"
         )

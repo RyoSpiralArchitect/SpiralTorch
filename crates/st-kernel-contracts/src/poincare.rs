@@ -139,6 +139,31 @@ fn pair_terms(square: f64, c: f64, a: f64, d: f64) -> (f64, f64, f64) {
     (4. * angle * angle / c, v, kernel)
 }
 
+/// Ungained squared ball distance, before attention's f32 cast.
+pub fn chart_squared_distance(x: &[f32], y: &[f32], curvature: f32) -> Result<f64, PoincareError> {
+    if x.len() != y.len() || x.is_empty() {
+        return Err(PoincareError::Shape);
+    }
+    if !curvature.is_finite() || curvature >= 0. {
+        return Err(PoincareError::Curvature);
+    }
+    if x.iter().chain(y).any(|v| !v.is_finite()) {
+        return Err(PoincareError::NonFinite);
+    }
+    let c = -f64::from(curvature);
+    let a = ball_margin(x, c);
+    let b = ball_margin(y, c);
+    if a <= 0. || b <= 0. {
+        return Err(PoincareError::Domain);
+    }
+    let square = x
+        .iter()
+        .zip(y)
+        .map(|(&l, &r)| (f64::from(l) - f64::from(r)).powi(2))
+        .sum();
+    Ok(pair_terms(square, c, a, b).0)
+}
+
 /// Frozen `[Poincare, tangent Euclidean]` scores for the final Q queries
 /// against all S slots. Coordinates are `[B,S,D]`, raw gains `[H]`, output
 /// `[B,H,Q,S,2]`. The mask remains the attention operator's responsibility.

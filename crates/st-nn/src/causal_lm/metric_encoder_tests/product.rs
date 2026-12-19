@@ -371,6 +371,14 @@ fn turn_at(
     value_scale: f32,
     layer: usize,
 ) -> (NativeCausalLm, MetricEncoder, Vec<f32>, QueryGeometryRouter) {
+    turn_with_anchor(value_scale, layer, [0.; 4])
+}
+
+fn turn_with_anchor(
+    value_scale: f32,
+    layer: usize,
+    anchor: [f32; 4],
+) -> (NativeCausalLm, MetricEncoder, Vec<f32>, QueryGeometryRouter) {
     // Token 0 alone contributes a value, token 1 requests it. With zero
     // imaginary rows, rotating either way increases their chord overlap.
     let mut weights = parameters();
@@ -381,6 +389,7 @@ fn turn_at(
     }
     weights.get_mut("wte.weight").unwrap().1[..8]
         .copy_from_slice(&[1., -1., 0., 0., 0., 0., 1., -1.]);
+    weights.get_mut("wte.weight").unwrap().1[8..12].copy_from_slice(&anchor);
     for block in 0..=layer {
         let scale = if block == layer { value_scale } else { 0.125 };
         for i in 0..2 {
@@ -488,6 +497,1232 @@ fn tangent_reuses_only_the_prefix_and_fixed_column_not_its_gradient() {
             }
         }
     }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn plane_search_shares_prefix_across_trials_and_refreshes_only_the_winner() {
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let left = neutral.with_query_policy(&gate).unwrap();
+    let moving = complex_factor(&m, &neutral, &p);
+    let pair = left.product(&moving).unwrap();
+    let ids = [0, 1, 0];
+    let labels = Some(&[-100, -100, 0][..]);
+    decoder::work_counts::take();
+    MetricEncoder::take_training_columns();
+    let probe = pair
+        .probe_projective_plane(&ids, [1, 3], labels, 1, [1, 2], 0.25)
+        .unwrap();
+    assert_eq!(decoder::work_counts::take(), [4, 0, 3]);
+    assert_eq!(MetricEncoder::take_training_columns(), [0, 0]);
+    let (a, b, choice) = pair
+        .select_projective_gradients(&ids, [1, 3], labels, 1, 0.25, 2)
+        .unwrap();
+    assert_eq!(choice.axes, [1, 2]);
+    assert_ne!(probe.angle, 0.);
+    assert_eq!(choice.probe.unwrap().losses, probe.losses);
+    // One prefix, center + four endpoints + winner, two suffix pullbacks.
+    assert_eq!(decoder::work_counts::take(), [7, 2, 6]);
+    assert_eq!(MetricEncoder::take_training_columns(), [1, 2]);
+    let (x, y) = left
+        .product(&probe.encoder)
+        .unwrap()
+        .loss_gradients(&ids, [1, 3], labels)
+        .unwrap();
+    assert_eq!(a.policy_gradients(), x.policy_gradients());
+    assert_eq!(b.gradients(), y.gradients());
+    let mut inference = m;
+    inference.limits.max_training_checkpoint_elements = 0;
+    let e = inference
+        .metric_encoder(
+            neutral.config(),
+            neutral.parameters().to_vec(),
+            neutral.raw_gain().to_vec(),
+        )
+        .unwrap();
+    let no_tape = e
+        .with_query_policy(&gate)
+        .unwrap()
+        .product(&moving)
+        .unwrap();
+    assert!(no_tape.loss_input_count([1, 3], true).is_err());
+    assert_eq!(
+        no_tape
+            .probe_projective_plane(&ids, [1, 3], labels, 1, [1, 2], 0.25)
+            .unwrap()
+            .losses,
+        probe.losses
+    );
+}
+
+#[test]
+fn metric_choice_matches_independent_distances_and_full_winner_pullback() {
+    use ProductMetric::*;
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let ids = [0, 1, 0, 0, 1, 2];
+    let mut winners = [false; 3];
+    for metric in [Poincare, FisherRao, ComplexProjective] {
+        let moving = complex_factor(&m, &neutral, &p)
+            .with_product_metric(metric)
+            .unwrap()
+            .with_chart_source(CausalEmbeddingSource::Token)
+            .with_masked_chart_tokens(vec![2])
+            .unwrap();
+        let fixed = neutral.with_product_metric(FisherRao).unwrap();
+        for side in [0, 1] {
+            let pair = |e: &MetricEncoder| {
+                let (l, r) = if side == 0 { (e, &fixed) } else { (&fixed, e) };
+                l.with_query_policy(&gate).unwrap().product(r).unwrap()
+            };
+            for label in [0, 2] {
+                let targets = [-100, -100, label, -100, 1, -100];
+                let labels = Some(&targets[..]);
+                let original = pair(&moving);
+                #[cfg(not(target_arch = "wasm32"))]
+                decoder::work_counts::take();
+                let (a, b, choice) = original
+                    .select_metric_gradients(&ids, [2, 3], labels, side)
+                    .unwrap();
+                let f = choice.forward_passes();
+                #[cfg(not(target_arch = "wasm32"))]
+                assert_eq!(decoder::work_counts::take(), [1 + f, 1, f]);
+                assert_eq!(f, if choice.selected == 2 { 3 } else { 4 });
+                winners[choice.selected] = true;
+                let expected = std::iter::once(metric)
+                    .chain(
+                        [Poincare, FisherRao, ComplexProjective]
+                            .into_iter()
+                            .filter(|&x| x != metric),
+                    )
+                    .collect::<Vec<_>>();
+                assert_eq!(choice.metrics, expected);
+                assert_eq!(choice.target_tokens, 2);
+                assert_eq!(choice.encoder.parameters(), moving.parameters());
+                assert_eq!(choice.encoder.masked_chart_tokens(), [2]);
+                assert_eq!(choice.encoder.product_metric(), expected[choice.selected]);
+                assert_eq!(choice.encoder.policy_parameters().is_some(), side == 0);
+                let mut fresh = Vec::new();
+                for candidate in expected {
+                    let alt = pair(&moving.with_product_metric(candidate).unwrap());
+                    fresh.push(alt.loss_gradients(&ids, [2, 3], labels).unwrap());
+                }
+                assert_eq!(
+                    choice.losses,
+                    fresh.iter().map(|x| x.0.loss).collect::<Vec<_>>()
+                );
+                let best = fresh
+                    .iter()
+                    .position(|v| fresh.iter().all(|other| v.0.loss <= other.0.loss))
+                    .unwrap();
+                assert_eq!(choice.selected, best);
+                let (x, y) = &fresh[best];
+                for (got, want) in [(&a, x), (&b, y)] {
+                    assert_eq!(got.loss, want.loss);
+                    assert_eq!(got.gradients(), want.gradients());
+                    assert_eq!(got.policy_gradients(), want.policy_gradients());
+                    assert_eq!(got.raw_gain_gradients(), want.raw_gain_gradients());
+                    assert_eq!(got.curvature_gradient(), want.curvature_gradient());
+                    assert_eq!(
+                        got.sgd(0., 0., 0.).unwrap().product_metric(),
+                        want.sgd(0., 0., 0.).unwrap().product_metric()
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        winners[0] && winners[2],
+        "must test both replay and direct use: {winners:?}"
+    );
+}
+
+#[test]
+fn metric_fit_shares_one_prefix_but_never_a_learned_policy() {
+    use ProductMetric::*;
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let moving = complex_factor(&m, &neutral, &p)
+        .with_chart_source(CausalEmbeddingSource::Token)
+        .with_masked_chart_tokens(vec![2])
+        .unwrap();
+    let ids = [0, 1, 0, 0, 1, 2];
+    let labels = Some(&[-100, -100, 0, -100, 1, -100][..]);
+    for side in [0, 1] {
+        let (l, r) = if side == 0 {
+            (&moving, &neutral)
+        } else {
+            (&neutral, &moving)
+        };
+        let left = l.with_query_policy(&gate).unwrap();
+        let original = left.product(r).unwrap();
+        let before = original.forward(&ids, [2, 3], false).unwrap();
+        let rates = [0.125, 0.5];
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            decoder::work_counts::take();
+            MetricEncoder::take_training_columns();
+        }
+        let fit = original
+            .fit_metric_policy(&ids, [2, 3], labels, side, 3, rates)
+            .unwrap();
+        assert_eq!(fit.metrics, [ComplexProjective, Poincare, FisherRao]);
+        assert_eq!((fit.steps, fit.target_tokens), (3, 2));
+        assert_eq!((fit.forward_passes(), fit.backward_passes()), (12, 9));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(decoder::work_counts::take(), [13, 9, 12]);
+            assert_eq!(MetricEncoder::take_training_columns(), [0; 2]);
+        }
+        let mut policies = Vec::new();
+        for (i, &metric) in fit.metrics.iter().enumerate() {
+            let candidate = moving.with_product_metric(metric).unwrap();
+            let (mut a, b) = if side == 0 {
+                (candidate.with_query_policy(&gate).unwrap(), &neutral)
+            } else {
+                (left.clone(), &candidate)
+            };
+            for step in 0..=3 {
+                let (loss, _) = a
+                    .product(b)
+                    .unwrap()
+                    .loss_gradients(&ids, [2, 3], labels)
+                    .unwrap();
+                assert_eq!(fit.trace[i * 4 + step], loss.loss);
+                if step != 3 {
+                    a = loss.sgd_policy(rates[0], rates[1]).unwrap();
+                } else {
+                    assert_eq!(fit.losses[i], loss.loss);
+                }
+            }
+            policies.push(a.policy_parameters().unwrap().to_vec());
+        }
+        assert!(policies.windows(2).any(|p| p[0] != p[1]));
+        let expected = fit
+            .losses
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(fit.selected, expected);
+        assert_eq!(
+            fit.left.policy_parameters(),
+            Some(policies[expected].as_slice())
+        );
+        assert!(fit.right.policy_parameters().is_none());
+        for (i, (out, input)) in [(&fit.left, &left), (&fit.right, r)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(out.parameters(), input.parameters());
+            assert_eq!(out.masked_chart_tokens(), input.masked_chart_tokens());
+            assert_eq!(out.raw_gain(), input.raw_gain());
+            assert_eq!(
+                out.product_metric(),
+                if i == side {
+                    fit.metrics[expected]
+                } else {
+                    input.product_metric()
+                }
+            );
+        }
+        let winner = fit.left.product(&fit.right).unwrap();
+        assert_eq!(
+            winner.loss_gradients(&ids, [2, 3], labels).unwrap().0.loss,
+            fit.losses[expected]
+        );
+        let after = original.forward(&ids, [2, 3], false).unwrap();
+        assert_eq!(before.logits.data(), after.logits.data());
+        assert_eq!(before.weights, after.weights);
+    }
+}
+
+#[test]
+fn metric_race_measures_only_live_prefixes_and_keeps_the_selected_gate() {
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let moving = complex_factor(&m, &neutral, &p)
+        .with_chart_source(CausalEmbeddingSource::Token)
+        .with_masked_chart_tokens(vec![2])
+        .unwrap();
+    let ids = [0, 1, 0, 0, 1, 2];
+    let mut pruned = false;
+    for side in [0, 1] {
+        let (l, r) = if side == 0 {
+            (&moving, &neutral)
+        } else {
+            (&neutral, &moving)
+        };
+        let left = l.with_query_policy(&gate).unwrap();
+        let original = left.product(r).unwrap();
+        let before = original.forward(&ids, [2, 3], false).unwrap();
+        for (h, rates) in [(1, [0., 1.]), (4, [0.125, 0.5]), (8, [0., 0.])] {
+            for y in [0, 2] {
+                let targets = [-100, -100, y, -100, 1, -100];
+                let labels = Some(&targets[..]);
+                let full = original
+                    .fit_metric_policy(&ids, [2, 3], labels, side, h, rates)
+                    .unwrap();
+                #[cfg(not(target_arch = "wasm32"))]
+                decoder::work_counts::take();
+                let race = original
+                    .race_metric_policy(&ids, [2, 3], labels, side, h, rates)
+                    .unwrap();
+                let f = race.forward_passes();
+                let b = race.backward_passes();
+                #[cfg(not(target_arch = "wasm32"))]
+                assert_eq!(decoder::work_counts::take(), [1 + f, b, f]);
+                assert_eq!(f, b + full.metrics.len());
+                assert_eq!(race.target_tokens, 2);
+                assert_eq!(race.metrics, full.metrics);
+                assert_eq!(race.updates.len(), full.metrics.len());
+                assert_eq!(race.updates[race.selected], h);
+                let mut offset = 0;
+                for (i, &n) in race.updates.iter().enumerate() {
+                    assert!((1..=h).contains(&n));
+                    let start = i * (h + 1);
+                    assert_eq!(
+                        &race.trace[offset..=offset + n],
+                        &full.trace[start..=start + n]
+                    );
+                    offset += n + 1;
+                }
+                assert_eq!(offset, race.trace.len());
+                pruned |= b < full.backward_passes();
+                if h == 1 || rates == [0.; 2] {
+                    assert_eq!(race.selected, full.selected);
+                    assert_eq!(race.left.policy_parameters(), full.left.policy_parameters());
+                }
+                let winner = race.left.product(&race.right).unwrap();
+                assert_eq!(
+                    winner.loss_gradients(&ids, [2, 3], labels).unwrap().0.loss,
+                    full.losses[race.selected]
+                );
+                let metric = race.metrics[race.selected];
+                assert_eq!([&race.left, &race.right][side].product_metric(), metric);
+                let (fixed_l, fixed_r) = if side == 0 {
+                    (left.with_product_metric(metric).unwrap(), r.clone())
+                } else {
+                    (left.clone(), r.with_product_metric(metric).unwrap())
+                };
+                let mut control = fixed_l;
+                for _ in 0..h {
+                    let loss = control
+                        .product(&fixed_r)
+                        .unwrap()
+                        .loss_gradients(&ids, [2, 3], labels)
+                        .unwrap()
+                        .0;
+                    control = loss.sgd_policy(rates[0], rates[1]).unwrap();
+                }
+                assert_eq!(race.left.policy_parameters(), control.policy_parameters());
+            }
+        }
+        let after = original.forward(&ids, [2, 3], false).unwrap();
+        assert_eq!(before.logits.data(), after.logits.data());
+        assert_eq!(before.weights, after.weights);
+    }
+    assert!(pruned, "exercise an actual elimination");
+}
+
+#[test]
+fn bank_scores_the_right_gate_and_recalls_without_reading_a_target() {
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let moving = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let rates = [0.125, 0.5];
+    let mut switched = false;
+    for (side, l, r) in [(0, &moving, &neutral), (1, &neutral, &moving)] {
+        let left = l.with_query_policy(&gate).unwrap();
+        let pair = left.product(r).unwrap();
+        for separate in [false, true] {
+            for suffix in [0, 1] {
+                let mut bank = pair.policy_bank(side, suffix, separate).unwrap();
+                let initial = bank.clone();
+                let all = bank.metrics().to_vec();
+                let mut gates = vec![left.clone(); all.len()];
+                let mut routes = [0; 4];
+                for (cue, y) in [(1, 0), (2, 2), (1, 2), (2, 0), (1, 0), (3, 2), (1, 2)] {
+                    let ids = [0, cue, y, 0, cue, y];
+                    let labels = [-100, -100, y as i64, -100, -100, y as i64];
+                    let key = if suffix == 0 { 0 } else { cue };
+                    let (a, b) = bank.recall(&[0, cue]).unwrap();
+                    assert_eq!([&a, &b][side].product_metric(), all[routes[key]]);
+                    assert_eq!(
+                        a.policy_parameters(),
+                        gates[routes[key]].policy_parameters()
+                    );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        decoder::work_counts::take();
+                        MetricEncoder::take_training_columns();
+                    }
+                    let next = bank.step(&ids, [2, 3], rates).unwrap();
+                    let work = next.metrics().len() + usize::from(next.selected() + 1 != all.len());
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        assert_eq!(decoder::work_counts::take(), [1 + work, 1, work]);
+                        assert_eq!(MetricEncoder::take_training_columns(), [0; 2]);
+                    }
+                    assert_eq!(next.metrics()[0], all[routes[key]]);
+                    assert_eq!(next.forward_passes(), bank.forward_passes() + work);
+                    assert_eq!(next.steps(), bank.steps() + 1);
+                    let mut proposals = Vec::new();
+                    for (&metric, &ce) in next.metrics().iter().zip(next.losses()) {
+                        let slot = all.iter().position(|&m| m == metric).unwrap();
+                        let a = &gates[slot];
+                        let fixed = if side == 0 {
+                            a.with_product_metric(metric).unwrap().product(r)
+                        } else {
+                            a.product(&r.with_product_metric(metric).unwrap())
+                        }
+                        .unwrap();
+                        let loss = fixed.loss_gradients(&ids, [2, 3], Some(&labels)).unwrap().0;
+                        assert_eq!(loss.loss, ce);
+                        proposals.push(loss.sgd_policy(rates[0], rates[1]).unwrap());
+                    }
+                    let metric = next.metrics()[next.selected()];
+                    let slot = all.iter().position(|&m| m == metric).unwrap();
+                    switched |= routes[key] != slot;
+                    routes[key] = slot;
+                    if separate {
+                        gates[slot] = proposals[next.selected()].clone();
+                    } else {
+                        gates.fill(proposals[next.selected()].clone());
+                    }
+                    let (a, b) = next.recall(&[2, cue]).unwrap();
+                    assert_eq!([&a, &b][side].product_metric(), metric);
+                    assert_eq!(a.policy_parameters(), gates[slot].policy_parameters());
+                    bank = next;
+                }
+                assert_eq!(bank.contexts(), if suffix == 0 { 1 } else { 3 });
+                assert_eq!(initial.contexts(), 0);
+                assert_eq!(
+                    initial.recall(&[0, 1]).unwrap().0.policy_parameters(),
+                    left.policy_parameters()
+                );
+            }
+        }
+    }
+    assert!(switched);
+}
+
+#[test]
+fn refine_registered_metric_and_compare_specialized_candidates() {
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let moving = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let ids = [0, 1, 0];
+    for (side, l, r) in [(0, &moving, &neutral), (1, &neutral, &moving)] {
+        let pair = l.with_query_policy(&gate).unwrap().product(r).unwrap();
+        for separate in [false, true] {
+            let start = pair.policy_bank(side, 1, separate).unwrap();
+            assert!(start.refine_chart(&ids, [1, 3], 0.1).is_err());
+            let bank = start.step(&ids, [1, 3], [0.; 2]).unwrap();
+            let original = bank.recall(&[1]).unwrap();
+            let trained = original.0.product(&original.1).unwrap();
+            let partials = trained
+                .loss_gradients(&ids, [1, 3], Some(&[-100, -100, 0]))
+                .unwrap();
+            let grad = [&partials.0, &partials.1][side].gradients();
+            let norm = grad
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 5 != 0)
+                .map(|(_, x)| f64::from(*x).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            assert!(norm > 0.);
+            #[cfg(not(target_arch = "wasm32"))]
+            decoder::work_counts::take();
+            let fit = bank.refine_chart(&ids, [1, 3], 0.0625).unwrap();
+            #[cfg(not(target_arch = "wasm32"))]
+            assert_eq!(decoder::work_counts::take(), [3, 1, 2]);
+            assert_eq!(fit.gradient_norm, norm);
+            assert_eq!(fit.before, partials.0.loss);
+            assert!(fit.applied && fit.proposal < fit.before);
+            let after = fit.bank.recall(&[1]).unwrap();
+            let pre = [&original.0, &original.1][side];
+            let post = [&after.0, &after.1][side];
+            assert_eq!(fit.metric, pre.product_metric());
+            assert_eq!(post.product_metric(), fit.metric);
+            assert_eq!(after.0.policy_parameters(), original.0.policy_parameters());
+            assert_eq!(post.raw_gain(), pre.raw_gain());
+            assert_eq!(post.config().curvature, pre.config().curvature);
+            for (i, (&value, &g)) in pre.parameters().iter().zip(grad).enumerate() {
+                let expected = if i % 5 == 0 {
+                    value
+                } else {
+                    (f64::from(value) - 0.0625 * (f64::from(g) / norm)) as f32
+                };
+                assert_eq!(post.parameters()[i], expected);
+            }
+            assert_eq!(fit.bank.forward_passes(), bank.forward_passes() + 2);
+            assert_eq!(
+                (
+                    fit.bank.refinements(),
+                    fit.bank.steps(),
+                    fit.bank.contexts()
+                ),
+                (1, 1, 1)
+            );
+            let fallback = fit.bank.recall(&[2]).unwrap();
+            assert_eq!(
+                [&fallback.0, &fallback.1][side].parameters(),
+                moving.parameters()
+            );
+            for cue in [1, 2] {
+                let batch = [0, cue, 0];
+                let next = fit.bank.step(&batch, [1, 3], [0.; 2]).unwrap();
+                for (&metric, &loss) in next.metrics().iter().zip(next.losses()) {
+                    let chart = if metric == fit.metric { post } else { &moving };
+                    let chart = chart.with_product_metric(metric).unwrap();
+                    let check = if side == 0 {
+                        chart.with_query_policy(&gate).unwrap().product(&neutral)
+                    } else {
+                        neutral.with_query_policy(&gate).unwrap().product(&chart)
+                    }
+                    .unwrap();
+                    let reference = check
+                        .loss_gradients(&batch, [1, 3], Some(&[-100, -100, 0]))
+                        .unwrap();
+                    assert_eq!(loss, reference.0.loss);
+                    if cue == 1 && metric == fit.metric {
+                        assert_eq!(loss, fit.proposal);
+                    }
+                }
+            }
+            let tiny = fit.bank.refine_chart(&ids, [1, 3], 1e-30).unwrap();
+            assert!(!tiny.applied);
+            assert_eq!(tiny.before, fit.proposal);
+            let kept = tiny.bank.recall(&[1]).unwrap();
+            assert_eq!([&kept.0, &kept.1][side].parameters(), post.parameters());
+            assert_eq!(bank.refinements(), 0);
+            for radius in [f64::NAN, f64::INFINITY, 0., -1., 1.001] {
+                assert!(bank.refinement_input_count([1, 3], radius).is_err());
+            }
+            assert!(bank.refine_chart(&[0, 2, 1], [1, 3], 0.1).is_err());
+            assert!(bank.refine_chart(&[0, 1, 0, 0, 2, 1], [2, 3], 0.1).is_err());
+            assert!(bank.refine_chart(&ids, [1, 2], 0.1).is_err());
+        }
+    }
+}
+
+#[test]
+fn protected_refinement_projects_before_normalizing_on_either_factor() {
+    let anchor = [-0.6, 0.6, 0.8, 0.8];
+    let (m, neutral, p, gate) = turn_with_anchor(1., 1, anchor);
+    let moving = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let ids = [0, 1, 0];
+    for (side, left, right) in [(0, &moving, &neutral), (1, &neutral, &moving)] {
+        let bank = left
+            .with_query_policy(&gate)
+            .unwrap()
+            .product(right)
+            .unwrap()
+            .policy_bank(side, 1, true)
+            .unwrap()
+            .step(&ids, [1, 3], [0.; 2])
+            .unwrap();
+        let (a, b) = bank.recall(&[1]).unwrap();
+        let before = [&a, &b][side];
+        let partials = a
+            .product(&b)
+            .unwrap()
+            .loss_gradients(&ids, [1, 3], Some(&[-100, -100, 0]))
+            .unwrap();
+        let grad = [&partials.0, &partials.1][side].gradients();
+        let v = anchor.map(f64::from);
+        let mut free = Vec::new();
+        for row in grad.as_chunks::<5>().0 {
+            let dot = row[1..]
+                .iter()
+                .zip(v)
+                .map(|(&g, x)| f64::from(g) * x)
+                .sum::<f64>();
+            let scale = dot / v.iter().map(|x| x * x).sum::<f64>();
+            free.extend(
+                row[1..]
+                    .iter()
+                    .zip(v)
+                    .map(|(&g, x)| f64::from(g) - scale * x),
+            );
+        }
+        let norm = free.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let plain = bank.refine_chart(&ids, [1, 3], 0.0625).unwrap();
+        assert!(norm > 0. && norm < plain.gradient_norm);
+        let fit = bank
+            .refine_chart_protected(&ids, [1, 3], &[2, 2], [2, 1], 0.0625)
+            .unwrap();
+        assert!(fit.applied && fit.proposal < fit.before);
+        assert_eq!(fit.protected_rank, 1);
+        assert!((fit.gradient_norm - norm).abs() < 1e-10);
+        assert_eq!(fit.bank.forward_passes(), bank.forward_passes() + 2);
+        let (l, r) = fit.bank.recall(&[1]).unwrap();
+        let after = [&l, &r][side];
+        let projected = after.parameters().as_chunks::<5>().0.iter();
+        for ((new, old), g) in projected
+            .zip(before.parameters().as_chunks::<5>().0)
+            .zip(free.as_chunks::<4>().0)
+        {
+            assert_eq!(new[0], old[0]);
+            for ((x, y), z) in new[1..].iter().zip(&old[1..]).zip(g) {
+                let expected = (f64::from(*y) - 0.0625 * z / norm) as f32;
+                assert!((*x - expected).abs() < 1e-7);
+            }
+        }
+        let at = |c: &MetricEncoder| c.coordinates(&[2], [1, 1]).unwrap();
+        let drift = at(after)
+            .iter()
+            .zip(at(before))
+            .map(|(&x, y)| (f64::from(x) - f64::from(y)).abs())
+            .fold(0., f64::max);
+        assert_eq!(fit.anchor_drift, drift);
+        assert!(drift <= 8. * f64::from(f32::EPSILON));
+        let (l, r) = plain.bank.recall(&[1]).unwrap();
+        assert_ne!(at([&l, &r][side]), at(before));
+
+        let blocked = bank
+            .refine_chart_protected(&ids, [1, 3], &[0, 1], [1, 2], 0.0625)
+            .unwrap();
+        assert_eq!(
+            (
+                blocked.protected_rank,
+                blocked.gradient_norm,
+                blocked.applied
+            ),
+            (2, 0., false)
+        );
+        assert_eq!(blocked.before, blocked.proposal);
+        assert_eq!(blocked.bank.forward_passes(), bank.forward_passes() + 1);
+        assert_eq!(blocked.bank.refinements(), 1);
+        assert_eq!(bank.refinements(), 0);
+        assert!(bank
+            .protected_refinement_counts([1, 3], [129, 1], 0.1)
+            .is_err());
+        assert!(bank
+            .protected_refinement_counts([1, 3], [0, 1], 0.1)
+            .is_err());
+        assert!(bank
+            .refine_chart_protected(&ids, [1, 3], &[0], [1, 2], 0.1)
+            .is_err());
+        assert!(bank
+            .refine_chart_protected(&ids, [1, 3], &[usize::MAX], [1, 1], 0.1)
+            .is_err());
+    }
+}
+
+#[test]
+fn masked_anchors_preserve_the_unconstrained_update() {
+    let (m, neutral, p, gate) = turn_with_anchor(1., 1, [1., -1., 0., 0.]);
+    let moving = complex_factor(&m, &neutral, &p)
+        .with_chart_source(CausalEmbeddingSource::Token)
+        .with_masked_chart_tokens(vec![2])
+        .unwrap();
+    let ids = [0, 1, 0];
+    let bank = neutral
+        .with_query_policy(&gate)
+        .unwrap()
+        .product(&moving)
+        .unwrap()
+        .policy_bank(1, 1, false)
+        .unwrap()
+        .step(&ids, [1, 3], [0.; 2])
+        .unwrap();
+    let plain = bank.refine_chart(&ids, [1, 3], 0.0625).unwrap();
+    let fit = bank
+        .refine_chart_protected(&ids, [1, 3], &[2], [1, 1], 0.0625)
+        .unwrap();
+    assert_eq!((fit.protected_rank, fit.anchor_drift), (0, 0.));
+    assert_eq!(fit.gradient_norm, plain.gradient_norm);
+    assert_eq!(fit.proposal, plain.proposal);
+    assert!(fit.applied);
+    assert_eq!(
+        fit.bank.recall(&[1]).unwrap().1.parameters(),
+        plain.bank.recall(&[1]).unwrap().1.parameters()
+    );
+}
+
+#[test]
+fn alignment_preserves_the_bank_and_solves_the_projected_ridge_problem() {
+    let mut weights = parameters();
+    weights.get_mut("wte.weight").unwrap().1[..32].copy_from_slice(&[
+        1., 0., 0., 0., -1., 0., 0., 0., 1., 1., 0., 0., -1., -1., 0., 0., 0., 0., 1., 0., 1., 1.,
+        1., 0., 1., -1., 0., 0., -1., 1., 0., 0.,
+    ]);
+    let m = NativeCausalLm::from_gpt2_json(
+        &serde_json::to_vec(&config()).unwrap(),
+        &archive(&weights),
+        Default::default(),
+    )
+    .unwrap();
+    let (a, b) = factors(&m, &[&PARAMS[..], &TOKEN, &GATE].concat());
+    let pair = a.product(&b).unwrap();
+    let bank = pair
+        .policy_bank(0, 2, true)
+        .unwrap()
+        .step(&[0, 1, 1], [1, 3], [0.25, 0.125])
+        .unwrap()
+        .step(&[4, 4, 0], [1, 3], [0.25, 0.125])
+        .unwrap();
+    let params = [
+        0.125, 0.5, -1., 0.25, 0., -0.25, -0.5, 1., -0.25, 0., 1., 2., -1.,
+    ];
+    let search = bind(&m, &params).with_chart_source(CausalEmbeddingSource::Token);
+    let saved = bank.recall(&[0, 1]).unwrap().0;
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    for metric in [
+        ProductMetric::Poincare,
+        ProductMetric::FisherRao,
+        ProductMetric::ComplexProjective,
+    ] {
+        let c = search.with_product_metric(metric).unwrap();
+        let fit = bank.align_chart(&c, &[2, 3], &[0, 1], 0.25).unwrap();
+        assert!(fit.applied && fit.proposal_squared < fit.before_squared);
+        assert_eq!(
+            (fit.protected_rank, fit.paired_tokens, fit.anchor_drift),
+            (2, 2, 0.)
+        );
+        // Only feature one is free and present. Mean ridge shrinks its
+        // coefficient from +/-1 to +/-(1 - 1/(1+0.25)).
+        let mut expected = params[..10].to_vec();
+        expected[2] = -0.2;
+        expected[7] = 0.2;
+        assert_eq!(fit.chart.parameters(), expected);
+        assert_eq!(fit.chart.raw_gain(), c.raw_gain());
+        assert_eq!(fit.chart.product_metric(), metric);
+        let read = bank.recall_nearby(&[2, 3], &fit.chart, 100., 0.).unwrap();
+        assert_eq!(read.source, RecallSource::Neighbor);
+        assert_eq!(read.nearest_squared, Some(fit.proposal_squared));
+        assert_eq!(read.left.policy_parameters(), saved.policy_parameters());
+        assert_eq!(c.parameters(), &params[..10]);
+
+        // The views disagree by +/-2 along the free axis. No registered
+        // target is supplied; both endpoints move. Ridge 1 leaves 1/5.
+        let views = bank.align_views(&c, &[2, 3], &[6, 7], 1.).unwrap();
+        let reverse = bank.align_views(&c, &[6, 7], &[2, 3], 1.).unwrap();
+        assert!(views.applied && views.proposal_squared < views.before_squared);
+        assert_eq!(views.chart.parameters(), expected);
+        assert_eq!(views.chart.parameters(), reverse.chart.parameters());
+        assert_eq!(views.anchor_drift, 0.);
+        assert_eq!(views.protected_rank, 2);
+        assert_eq!(views.paired_tokens, 2);
+        // Incorrect pairing differs only along the protected cue axis.
+        let crossed = bank.align_views(&c, &[2, 3], &[7, 6], 1.).unwrap();
+        assert!(!crossed.applied && crossed.before_squared > 0.);
+        assert_eq!(crossed.chart.parameters(), c.parameters());
+        assert_eq!(crossed.before_squared, crossed.proposal_squared);
+    }
+    // Key [4,4] is never a target. Its axis must stay fixed even when
+    // present in the training alias.
+    let fit = bank.align_chart(&search, &[5, 3], &[0, 1], 0.25).unwrap();
+    assert!(fit.applied);
+    assert_eq!(fit.chart.parameters()[3], 0.25);
+    assert_eq!(fit.chart.parameters()[2], -0.3);
+    let masked = search.with_masked_chart_tokens(vec![2, 3]).unwrap();
+    let idle = bank.align_chart(&masked, &[2, 3], &[0, 1], 1e-300).unwrap();
+    assert!(!idle.applied && idle.before_squared > 0.);
+    assert_eq!(idle.chart.parameters(), masked.parameters());
+    assert_eq!(idle.chart.masked_chart_tokens(), &[2, 3]);
+    assert_eq!((bank.steps(), bank.contexts()), (2, 2));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0; 3]);
+}
+
+#[test]
+fn alignment_rejects_bad_pairs_before_fitting() {
+    let (a, b) = factors(&load(), &[&PARAMS[..], &TOKEN, &GATE].concat());
+    let pair = a.product(&b).unwrap();
+    let empty = pair.policy_bank(0, 2, false).unwrap();
+    let global = pair
+        .policy_bank(0, 0, false)
+        .unwrap()
+        .step(&[0, 1], [1, 2], [0.; 2])
+        .unwrap();
+    assert!(empty.check_alignment(&a, 2, 0.5).is_err());
+    assert!(global.check_alignment(&a, 2, 0.5).is_err());
+    let bank = empty.step(&[0, 1, 2], [1, 3], [0.; 2]).unwrap();
+    for n in [0, 1, 3, 129, 130, usize::MAX] {
+        assert!(bank.check_alignment(&a, n, 1.).is_err());
+    }
+    for bad in [0., -1., f64::NAN, f64::INFINITY, f64::MAX] {
+        assert!(bank.check_alignment(&a, 2, bad).is_err());
+    }
+    assert!(bank.align_chart(&a, &[0, 1], &[0, 1], 1.).is_err());
+    assert!(bank.align_chart(&a, &[2, 3], &[1, 0], 1.).is_err());
+    assert!(bank.align_chart(&a, &[2, 3], &[0], 1.).is_err());
+    assert!(bank
+        .align_chart(&a, &[2, 3, 2, 3], &[0, 1, 0, 1], 1.)
+        .is_err());
+    assert!(bank.align_chart(&a, &[11, 0], &[0, 1], 1.).is_err());
+    for (first, second) in [
+        (&[0, 1][..], &[2, 3][..]),
+        (&[2, 3], &[0, 1]),
+        (&[2, 3], &[2, 3]),
+        (&[2, 3], &[4]),
+        (&[2, 3], &[4, 11]),
+        (&[2, 3, 4, 5], &[6, 7, 6, 7]),
+        (&[2, 3, 4, 5], &[4, 5, 6, 7]),
+    ] {
+        assert!(bank.align_views(&a, first, second, 1.).is_err());
+    }
+    for n in [0, 1, 3, 129, usize::MAX] {
+        assert!(bank.check_view_alignment(&a, n, 1.).is_err());
+    }
+    assert!(bank.check_view_alignment(&a, 2, f64::NAN).is_err());
+}
+
+#[test]
+fn nearby_recall_uses_position_aligned_squared_distances_without_gains() {
+    use ProductMetric::*;
+    use RecallSource::*;
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let chart = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let projective = chart.with_product_metric(ComplexProjective).unwrap();
+    let squared = projective
+        .chart_squared_distance(&[1., 0., 0., 0.], &[-1., 0., 0., 0.])
+        .unwrap();
+    assert_eq!(squared, 1.);
+    let pair = neutral
+        .with_query_policy(&gate)
+        .unwrap()
+        .product(&chart)
+        .unwrap();
+    let bank = pair.policy_bank(1, 2, true).unwrap();
+    let read = bank.recall_nearby(&[0, 1], &chart, 0., 0.).unwrap();
+    assert_eq!(
+        (read.source, read.nearest_squared, read.rival_squared),
+        (Empty, None, None)
+    );
+    let bank = bank.step(&[0, 1, 0], [1, 3], [0.125, 0.5]).unwrap();
+    let exact = bank.recall_nearby(&[2, 0, 1], &chart, 0., 0.).unwrap();
+    assert_eq!((exact.source, exact.nearest_squared), (Exact, None));
+    let coords = chart.coordinates(&[1, 2], [1, 2]).unwrap();
+    assert!(coords[0] > 0. && coords[1..].iter().all(|&x| x == 0.));
+    let x = f64::from(coords[0]);
+    let overlap = ((x * 0.5).exp() + 3.) / (2. * (x.exp() + 3.).sqrt());
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    for (metric, square) in [
+        (Poincare, (2. * x.atanh()).powi(2)),
+        (FisherRao, (2. * overlap.acos()).powi(2)),
+        (ComplexProjective, x * x / (1. + x * x)),
+    ] {
+        let c = chart.with_product_metric(metric).unwrap();
+        let read = bank.recall_nearby(&[9, 0, 2], &c, 100., 0.).unwrap();
+        assert_eq!((read.source, read.rival_squared), (Neighbor, None));
+        let d = read.nearest_squared.unwrap();
+        assert!((d - 0.5 * square).abs() < 1e-6 * square);
+        assert_eq!(read.right.product_metric(), exact.right.product_metric());
+        assert_eq!(
+            read.left.policy_parameters(),
+            exact.left.policy_parameters()
+        );
+        let at = bank.recall_nearby(&[0, 2], &c, d, 0.).unwrap();
+        assert_eq!(at.source, Neighbor);
+        let far = bank.recall_nearby(&[0, 2], &c, d * 0.99, 0.).unwrap();
+        assert_eq!(far.source, Distant);
+        assert_eq!(far.right.product_metric(), chart.product_metric());
+        assert_eq!(
+            far.left.policy_parameters(),
+            bank.recall(&[0, 2]).unwrap().0.policy_parameters()
+        );
+    }
+    for invalid in [f64::NAN, f64::INFINITY, -0.5] {
+        assert!(bank.recall_nearby(&[0, 1], &chart, invalid, 0.).is_err());
+        assert!(bank.recall_nearby(&[0, 1], &chart, 0., invalid).is_err());
+    }
+    assert!(bank.recall_nearby(&[11, 0, 1], &chart, 0., 0.).is_err());
+    assert!(bank.recall_nearby(&[1], &chart, 0., 0.).is_err());
+    assert_eq!((bank.steps(), bank.contexts()), (1, 1));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0; 3]);
+}
+
+#[test]
+fn nearby_recall_competes_between_metrics_not_duplicate_votes() {
+    use RecallSource::*;
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let chart = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    for side in [0, 1] {
+        let (a, b) = if side == 0 {
+            (&chart, &neutral)
+        } else {
+            (&neutral, &chart)
+        };
+        let pair = a.with_query_policy(&gate).unwrap().product(b).unwrap();
+        let mut bank = pair.policy_bank(side, 1, true).unwrap();
+        for ids in [[0, 1, 0], [0, 2, 2], [0, 3, 2]] {
+            bank = bank.step(&ids, [1, 3], [0.125, 0.5]).unwrap();
+        }
+        let metric = |r: &ProductMetricRecall| [&r.left, &r.right][side].product_metric();
+        let get = |id, c: &MetricEncoder, gap| bank.recall_nearby(&[id], c, 100., gap).unwrap();
+        let one = get(1, &chart, 0.);
+        let two = get(2, &chart, 0.);
+        assert_ne!(metric(&one), metric(&two));
+        assert_eq!(metric(&two), metric(&get(3, &chart, 0.)));
+        let accepted = get(4, &chart, 0.);
+        assert_eq!(
+            (accepted.source, accepted.nearest_squared),
+            (Neighbor, Some(0.))
+        );
+        assert_eq!(metric(&accepted), metric(&two));
+        assert_eq!(
+            accepted.left.policy_parameters(),
+            two.left.policy_parameters()
+        );
+        let gap = accepted.rival_squared.unwrap();
+        assert!(gap > 0.);
+        assert_eq!(get(4, &chart, gap).source, Ambiguous);
+        let masked = chart.with_masked_chart_tokens(vec![1]).unwrap();
+        let tied = get(4, &masked, 0.);
+        assert_eq!((tied.source, tied.rival_squared), (Ambiguous, Some(0.)));
+        assert_eq!(metric(&tied), chart.product_metric());
+        assert_eq!(get(1, &masked, gap).source, Exact);
+    }
+}
+
+#[test]
+fn bank_admits_one_context_per_batch_and_never_evicts_silently() {
+    let m = load();
+    let (left, right) = factors(&m, &[&PARAMS[..], &TOKEN, &ENERGY].concat());
+    let pair = left.product(&right).unwrap();
+    assert!(pair.policy_bank(2, 1, true).is_err());
+    assert!(pair.policy_bank(0, 9, true).is_err());
+    let mut bank = pair.policy_bank(1, 3, true).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    assert!(bank.step(&IDS, [2, 5], [0.; 2]).is_err());
+    assert!(bank.step(&[0, 1, 2], [1, 3], [0.; 2]).is_err());
+    assert!(bank.step(&[], [0, 4], [0.; 2]).is_err());
+    assert!(bank.step(&[0, 1, 2, usize::MAX], [1, 4], [0.; 2]).is_err());
+    assert!(bank.step(&[0, 1, 2, 3], [1, 4], [-1., 0.]).is_err());
+    assert!(bank.recall(&[0, 1]).is_err());
+    assert!(bank.recall(&[usize::MAX, 0, 1, 2]).is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0; 3]);
+    for i in 0..256 {
+        let ids = [i / 100, (i / 10) % 10, i % 10, 0];
+        bank = bank.step(&ids, [1, 4], [0.; 2]).unwrap();
+    }
+    assert_eq!(bank.contexts(), 256);
+    assert!(bank.step(&[2, 5, 6, 0], [1, 4], [0.; 2]).is_err());
+    let again = bank.step(&[0, 0, 0, 1], [1, 4], [0.; 2]).unwrap();
+    assert_eq!(again.contexts(), 256);
+    assert_eq!(again.steps(), 257);
+    assert_eq!(again.forward_passes(), 257);
+}
+
+#[test]
+fn tracking_uses_one_policy_pullback_and_the_incoming_gate_on_both_sides() {
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let moving = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let ids = [0, 1, 0, 0, 1, 2];
+    let rates = [0.125, 0.5];
+    let mut switched = false;
+    for (side, l, r) in [(0, &moving, &neutral), (1, &neutral, &moving)] {
+        let pair = l.with_query_policy(&gate).unwrap().product(r).unwrap();
+        let initial = pair.track_metric_policy(side, 0.).unwrap();
+        for cost in [0., 0.02, 1e6] {
+            let mut state = pair.track_metric_policy(side, cost).unwrap();
+            let mut count = 0;
+            for y in [0, 2, 2, 0, 0, 2] {
+                let targets = [-100, -100, y, -100, -100, y];
+                let labels = Some(&targets[..]);
+                let old = state.left().product(state.right()).unwrap();
+                let (a, _, choice) = old
+                    .select_metric_gradients(&ids, [2, 3], labels, side)
+                    .unwrap();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    decoder::work_counts::take();
+                    MetricEncoder::take_training_columns();
+                }
+                let next = state.step(&ids, [2, 3], labels, rates).unwrap();
+                let n = next.metrics().len();
+                let selected = next.selected();
+                let work = n + usize::from(selected + 1 != n);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    assert_eq!(decoder::work_counts::take(), [1 + work, 1, work]);
+                    assert_eq!(MetricEncoder::take_training_columns(), [0; 2]);
+                }
+                assert_eq!(next.forward_passes(), state.forward_passes() + work);
+                assert_eq!(next.steps(), state.steps() + 1);
+                assert_eq!(next.target_tokens(), 2);
+                assert_eq!(next.losses(), choice.losses);
+                assert_eq!(next.metrics(), choice.metrics);
+                if cost == 0. {
+                    assert_eq!(selected, choice.selected);
+                    assert_eq!(
+                        next.left().policy_parameters(),
+                        a.sgd_policy(rates[0], rates[1])
+                            .unwrap()
+                            .policy_parameters()
+                    );
+                } else if cost > 100. {
+                    assert_eq!(selected, 0);
+                }
+                if selected != 0 {
+                    switched = true;
+                    count += 1;
+                    assert_eq!(next.credit(), vec![0.; n]);
+                }
+                assert_eq!(next.switches(), count);
+                let metric = choice.metrics[selected];
+                let fixed = if side == 0 {
+                    state
+                        .left()
+                        .with_product_metric(metric)
+                        .unwrap()
+                        .product(state.right())
+                } else {
+                    state
+                        .left()
+                        .product(&state.right().with_product_metric(metric).unwrap())
+                }
+                .unwrap();
+                let loss = fixed.loss_gradients(&ids, [2, 3], labels).unwrap().0;
+                let expected = loss.sgd_policy(rates[0], rates[1]).unwrap();
+                assert_eq!(
+                    next.left().policy_parameters(),
+                    expected.policy_parameters()
+                );
+                assert_eq!([next.left(), next.right()][side].product_metric(), metric);
+                state = next;
+            }
+        }
+        assert_eq!(initial.steps(), 0);
+        assert!(initial.losses().is_empty());
+        assert_eq!(
+            initial.left().policy_parameters(),
+            l.with_query_policy(&gate).unwrap().policy_parameters()
+        );
+    }
+    assert!(switched);
+}
+
+#[test]
+fn tracking_rejects_bad_inputs_before_decoder_work_and_keeps_single_candidate() {
+    let m = load();
+    let (left, right) = factors(&m, &[&PARAMS[..], &TOKEN, &ENERGY].concat());
+    let pair = left.product(&right).unwrap();
+    for cost in [-1., f64::INFINITY, f64::NAN] {
+        assert!(pair.track_metric_policy(1, cost).is_err());
+    }
+    assert!(pair.track_metric_policy(2, 0.).is_err());
+    let t = pair.track_metric_policy(1, 1.).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    for rates in [[-1., 0.], [0., f64::NAN], [0., 1e-100]] {
+        assert!(t.step_input_count([2, 5], false, rates).is_err());
+        assert!(t.step(&IDS, [2, 5], None, rates).is_err());
+    }
+    assert!(t.step(&IDS, [2, 5], Some(&[-100; 10]), [0.; 2]).is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0; 3]);
+    let next = t.step(&IDS, [2, 5], None, [0.; 2]).unwrap();
+    assert_eq!(next.metrics(), [ProductMetric::Poincare]);
+    assert_eq!(next.forward_passes(), 1);
+    assert_eq!(next.credit(), [0.]);
+    assert_eq!(next.switches(), 0);
+}
+
+#[test]
+fn metric_budget_matches_direct_training_at_decision_and_final_updates() {
+    let (m, neutral, p, gate) = turn_at(1., 1);
+    let moving = complex_factor(&m, &neutral, &p)
+        .with_chart_source(CausalEmbeddingSource::Token)
+        .with_masked_chart_tokens(vec![2])
+        .unwrap();
+    let ids = [0, 1, 0, 0, 1, 2];
+    let targets = [-100, -100, 2, -100, 1, -100];
+    let labels = Some(&targets[..]);
+    let rates = [0.125, 0.5];
+    for (side, l, r) in [(0, &moving, &neutral), (1, &neutral, &moving)] {
+        let left = l.with_query_policy(&gate).unwrap();
+        let pair = left.product(r).unwrap();
+        for budget in [3, 4, 8, 16, 24] {
+            #[cfg(not(target_arch = "wasm32"))]
+            decoder::work_counts::take();
+            let run = pair
+                .budget_metric_policy(&ids, [2, 3], labels, side, budget, rates)
+                .unwrap();
+            let search = &run.search;
+            let f = run.forward_passes();
+            #[cfg(not(target_arch = "wasm32"))]
+            assert_eq!(decoder::work_counts::take(), [1 + f, budget, f]);
+            assert_eq!(run.backward_passes(), budget);
+            assert_eq!(f, budget + 3 - usize::from(run.reused_endpoint));
+            let n = search.updates[search.selected];
+            assert_eq!(run.horizons.len(), n + 1);
+            assert_eq!(run.horizons[0], budget / 3);
+            assert_eq!(run.reused_endpoint, n < run.horizons[n]);
+            assert!(run.horizons.windows(2).all(|p| p[0] <= p[1] && p[1] <= 8));
+            let metric = search.metrics[search.selected];
+            let (mut control, right) = if side == 0 {
+                (left.with_product_metric(metric).unwrap(), r.clone())
+            } else {
+                (left.clone(), r.with_product_metric(metric).unwrap())
+            };
+            assert_eq!(run.right().product_metric(), right.product_metric());
+            let start = search.updates[..search.selected].iter().sum::<usize>() + search.selected;
+            if let Some(&first) = run.continuation.first() {
+                assert_eq!(first, search.trace[start + n]);
+            }
+            for (step, &ce) in search.trace[start..start + n]
+                .iter()
+                .chain(&run.continuation)
+                .enumerate()
+            {
+                if step == n {
+                    assert_eq!(search.left.policy_parameters(), control.policy_parameters());
+                }
+                let loss = control
+                    .product(&right)
+                    .unwrap()
+                    .loss_gradients(&ids, [2, 3], labels)
+                    .unwrap()
+                    .0;
+                assert_eq!(loss.loss, ce);
+                control = loss.sgd_policy(rates[0], rates[1]).unwrap();
+            }
+            assert_eq!(run.left.policy_parameters(), control.policy_parameters());
+            if budget == 3 {
+                assert!(run.continuation.is_empty());
+                assert_eq!(search.left.policy_parameters(), control.policy_parameters());
+            }
+        }
+    }
+}
+
+#[test]
+fn metric_fit_accepts_frozen_energy_and_rejects_bad_plans_before_decoding() {
+    let m = load();
+    let (left, right) = factors(&m, &[&PARAMS[..], &TOKEN, &ENERGY].concat());
+    let pair = left.product(&right).unwrap();
+    let fit = pair
+        .fit_metric_policy(&IDS, [2, 5], None, 1, 8, [0.; 2])
+        .unwrap();
+    assert_eq!(fit.metrics, [ProductMetric::Poincare]);
+    assert_eq!(fit.selected, 0);
+    assert_eq!(fit.trace, vec![fit.losses[0]; 9]);
+    assert_eq!(fit.left.policy_parameters(), left.policy_parameters());
+    let initial = pair
+        .select_metric_gradients(&IDS, [2, 5], None, 0)
+        .unwrap()
+        .2;
+    let frozen = pair
+        .fit_metric_policy(&IDS, [2, 5], None, 0, 1, [0.; 2])
+        .unwrap();
+    assert_eq!(frozen.losses, initial.losses);
+    assert_eq!(frozen.selected, initial.selected);
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    for (side, steps, rates) in [
+        (2, 1, [0.; 2]),
+        (1, 0, [0.; 2]),
+        (0, 9, [0.; 2]),
+        (0, usize::MAX, [0.; 2]),
+        (1, 1, [-1., 0.]),
+        (1, 1, [0., f64::NAN]),
+        (0, 1, [f64::MAX, 1.]),
+        (1, 2, [0., 1e-100]),
+    ] {
+        assert!(pair
+            .metric_fit_input_count([2, 5], false, side, steps, rates)
+            .is_err());
+        assert!(pair
+            .fit_metric_policy(&IDS, [2, 5], None, side, steps, rates)
+            .is_err());
+        assert!(pair
+            .race_metric_policy(&IDS, [2, 5], None, side, steps, rates)
+            .is_err());
+    }
+    assert!(pair
+        .fit_metric_policy(&IDS, [2, 5], Some(&[-100; 10]), 0, 1, [0., 1.])
+        .is_err());
+    for (side, budget, rates) in [
+        (0, 2, [0.; 2]),
+        (1, 0, [0.; 2]),
+        (1, 25, [0.; 2]),
+        (0, usize::MAX, [0.; 2]),
+        (0, 3, [0., -1.]),
+    ] {
+        assert!(pair
+            .metric_budget_input_count([2, 5], false, side, budget, rates)
+            .is_err());
+        assert!(pair
+            .budget_metric_policy(&IDS, [2, 5], None, side, budget, rates)
+            .is_err());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0; 3]);
+}
+
+#[test]
+fn metric_choice_filters_only_by_dimension_and_preflights_every_backward() {
+    use ProductMetric::*;
+    let m = load();
+    let (left, _) = factors(&m, &[&PARAMS[..], &TOKEN, &GATE].concat());
+    let pair = |dimension| {
+        let right = m
+            .metric_encoder(
+                MetricEncoderConfig {
+                    dimension,
+                    ..left.config()
+                },
+                vec![0.; dimension * 5],
+                vec![0.; 2],
+            )
+            .unwrap();
+        left.product(&right).unwrap()
+    };
+    for (d, expected) in [(1, vec![Poincare]), (3, vec![Poincare, FisherRao])] {
+        let (a, b, c) = pair(d)
+            .select_metric_gradients(&IDS, [2, 5], None, 1)
+            .unwrap();
+        assert_eq!(c.metrics, expected);
+        assert_eq!(c.selected, 0);
+        assert_eq!(c.losses, vec![a.loss; c.metrics.len()]);
+        assert_eq!(b.loss, a.loss);
+        let race = pair(d)
+            .race_metric_policy(&IDS, [2, 5], None, 1, 3, [0.; 2])
+            .unwrap();
+        assert_eq!(race.metrics, expected);
+        assert_eq!(race.updates, vec![3; expected.len()]);
+        assert_eq!(race.trace, vec![a.loss; 4 * expected.len()]);
+        assert_eq!(race.selected, 0);
+        for b in expected.len()..=24 {
+            let run = pair(d)
+                .budget_metric_policy(&IDS, [2, 5], None, 1, b, [0.; 2])
+                .unwrap();
+            let h = (b / expected.len()).min(8);
+            let n = if d == 1 { 0 } else { h };
+            assert_eq!(run.search.updates, vec![n; expected.len()]);
+            assert_eq!(run.horizons, vec![h; n + 1]);
+            assert_eq!(run.search.selected, 0);
+            assert_eq!(run.reused_endpoint, d == 1);
+            assert_eq!(run.continuation, vec![a.loss; b - n * expected.len()]);
+            assert_eq!(run.backward_passes(), b);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    let large = pair(1024);
+    assert!(large.loss_input_count([2, 5], true).is_ok());
+    assert!(large.metric_selection_input_count([2, 5], true, 1).is_err());
+    assert!(large
+        .metric_fit_input_count([2, 5], true, 1, 2, [0., 1.])
+        .is_err());
+    assert!(large
+        .select_metric_gradients(&IDS, [2, 5], Some(&LABELS), 1)
+        .is_err());
+    assert!(pair(2)
+        .select_metric_gradients(&IDS, [2, 5], None, 2)
+        .is_err());
+    assert!(pair(2)
+        .select_metric_gradients(&IDS, [2, 5], Some(&[-100; 10]), 1)
+        .is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0; 3]);
 }
 
 #[test]
