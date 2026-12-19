@@ -24,7 +24,7 @@ impl Prediction {
     }
 }
 
-fn predict<const V: usize>(
+pub(super) fn predict<const V: usize>(
     raw: &[f32],
     target: usize,
     channel_zero: Option<f64>,

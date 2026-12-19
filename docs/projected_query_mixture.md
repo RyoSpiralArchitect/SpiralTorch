@@ -579,7 +579,8 @@ Reads take `[B,T]`. Last-only limits logits to `[B,V]` but always
 returns the full `[B,H,T,2]` mixture probabilities, not key weights.
 The single-sequence cache retains K/V and adapter history plus
 `(S+1)*H*D + H*(D+1) + 2*H + 4` f32 values (coordinates, means, parameters,
-last probabilities, controls). An append computes only Q new rows against S
+last probabilities, controls) for the default gate. A nonzero self bias
+costs one extra value per gate. An append computes only Q new rows against S
 keys but may copy prefix storage. A new gate requires a new prefill.
 
 Rust: `model.query_geometry(config, parameters)?` returns `QueryGeometryRouter`;
@@ -673,16 +674,89 @@ Python: `gate.with_score_basis("signed_cosine")`. WASM:
 | `signed_cosine` | +cos(Q[i],Q[j]), -cos(Q[i],Q[j]) |
 | `signed_tangent` | -4d^2, +4d^2 |
 | `signed_poincare` | -D^2, +D^2 |
+| `odd_poincare` | +S, -S |
+| `odd_past` | +S, -S for j < i; zero on the diagonal |
 
 D and d are respectively geodesic and Euclidean distances between
 the two ball coordinates. Cosine uses raw query rows, not keys, and
 returns zero if either is zero. Like axis and energy, it ignores
-curvature and radius after config validation. The three signed pair
+curvature and radius after config validation. The five signed pair
 modes retain S*H*D source values (raw Q for cosine, ball coordinates
 otherwise) and one more control word than metric. At equal gate weights
 their bias is zero. Adjusting the mixture can reverse a preference,
-not just change its strength. This trains the gate, not the Q projection.
+not just change its strength. Gate-only updates leave the Q projection fixed.
 See the [equal-radius control](query_geometry_cue.md#equal-radius-control).
+
+For `QueryScoreBasis::OddPoincare`, let q and s be the projected read
+and source in the ball. Use the part of the negative squared distance
+that changes sign when reflecting the source through the origin:
+
+```text
+S(q,s) = (D(q,-s)^2 - D(q,s)^2) / 2
+```
+
+This preserves the score gap between s and -s and gives zero geometric
+bias to an orthogonal cue, **not** zero attention. It does not subtract
+the diagonal: `S(q,q) = D(q,-q)^2 / 2`. Joint QKV training differentiates
+both arguments, including both contributions on the diagonal. See the
+[antipodal comparison](query_geometry_cue.md#antipodal-contrast).
+
+To keep ordinary QK on the diagonal while applying S only to earlier
+tokens, use `gate.with_score_basis(QueryScoreBasis::OddPoincarePast)?`.
+This is **not** a self-attention mask. It removes only the geometric
+self score and its pullback, not the current token's value or the
+gradient through ordinary attention. Two identical vectors at different
+positions still interact. Cached suffixes use absolute token positions.
+See the [diagonal comparison](query_geometry_cue.md#isolate-the-diagonal).
+
+Python: `gate.with_score_basis("odd_past")`. WASM:
+`gate.withScoreBasis("odd_past")`. Substitute `"odd_poincare"` for
+the inclusive version. Start a fresh cache when switching bases. The
+default is still `metric`. Older readers need an upgrade to load either
+key; exhaustive Rust matches on `QueryScoreBasis` or `MetricChannels`
+need arms for `OddPoincare` and `OddPoincarePast`.
+
+## Separate current and past attention
+
+Use `odd_past` to select between earlier items and a signed scalar to
+control how much the current value competes with them. The scalar also
+works with other score bases, **in addition to** any diagonal they supply.
+For Q queries appended to S-Q cached keys, the attention score is
+
+```text
+ordinary_QK(i,j) + mixed_geometry(i,j) + self_bias * [j == S-Q+i]
+```
+
+At fixed gate, QKV and gain, this changes the odds of the current slot
+against every earlier slot by the same factor `exp(self_bias)`. It cannot
+reorder the earlier slots. It is not a mask or a change to the gate logits.
+The scalar is shared across heads at the routed layer, not chosen per token.
+
+```python
+# Each pair of rows ends with two distinct answer IDs.
+past = gate.with_score_basis("odd_past").with_self_bias(0.0)
+loss = past.paired_loss_gradients(windows, [2, 5], pair_mix=0.5)
+learned = loss.step_with_gain_and_self_at_distance(0.125)
+print(loss.self_bias_gradient, learned.self_bias)
+reset = learned.with_self_bias(0.0)  # same learned gate and gain, no refit
+```
+
+Rust uses `with_self_bias(bias)?`, `self_bias()`, `self_bias_gradient()` and
+`step_with_gain_and_self_at_distance(distance)?`. WASM uses `withSelfBias`,
+`selfBias`, `selfBiasGradient` and `stepWithGainAndSelfAtDistance`.
+The pullback sums the current-slot score derivatives before f32 narrowing.
+It excludes this offset from the component multiplier derivative. The new
+step normalizes **one** vector containing gate, raw gain and self bias,
+leaving QKV fixed. Other steps keep the self bias fixed. Losses from
+different biases cannot be merged.
+
+Zero is the default and is omitted from the checkpoint, preserving old
+bytes. Nonzero values require an updated reader and cost one extra cache
+value per affected expert, including in a blend. Start a fresh prefill
+after changing a gate. A metric encoder importing only the gate policy
+does not import the donor's score bias. Use `--paired-self` with the
+[two-way transfer test](#transfer-a-trained-router) or see the
+[controlled payload example](query_geometry_cue.md#learn-a-separate-current-slot-score).
 
 ## Centered gate updates
 
@@ -785,7 +859,7 @@ then `step.sgd_joint(gate_rate, qkv_rate)?`. WASM:
 * Q, K and V weights of **one** routed block are trainable. The bias,
   layer norms, other projections, adapters, score controls and all other
   blocks stay fixed. The gate sees both component and energy features
-  through their existing, separate constructors. All six score bases work.
+  through their existing, separate constructors. All eight score bases work.
 * The ordinary attention pullback uses the routed bias. Q additionally
   receives gradients from both endpoints of each geometry score and
   through the running mean, even at earlier positions without a scored
@@ -864,7 +938,7 @@ package with `nn`. From the repository root:
 python bindings/st-py/tests/query_geometry_transfer.py /path/to/spiraltorch_wasm.js
 ```
 
-This checks all six score bases with both feature modes, including
+This checks all eight score bases with both feature modes, including
 reserialization, the next SGD update and full versus cached reads.
 
 ## Resume joint AdamW
@@ -908,6 +982,1474 @@ after restore. You still own the schedule, data position and random state.
 For a two-way transfer test with different gate and QKV clocks, append
 `--adamw` to the command above. Exact re-export of the saved bytes does
 not imply bitwise-identical floating-point updates on different targets.
+
+## Learn to switch between two answers
+
+Full-vocabulary CE can improve by putting more probability on **both**
+mentioned items without selecting the right one when the question changes.
+Use adjacent windows for two questions about the same assignment. Their
+last IDs are distinct one-token answers; the caller owns the semantic
+pairing. No alternate labels, padding or answer positions are inferred.
+
+```python
+# Two prefixes of length four followed by their answers (IDs 5 and 7).
+windows = [1, 2, 3, 4, 5, 6, 2, 3, 4, 7]
+loss = gate.paired_loss_gradients(windows, [2, 5], pair_mix=0.5)
+next_gate = loss.step_at_distance(0.125)
+```
+
+In Rust use `gate.paired_loss_gradients(&windows, [2, 5], 0.5)?`.
+In WASM use `gate.pairedLossGradients(Uint32Array.from(windows), 2, 5, 0.5)`
+and free the loss and any new gate when done. QKV remains frozen.
+The step above keeps the shared score gain fixed.
+
+For each pair let a and b be each row's correct logit minus the logit
+of the **other** row's answer. With m = `pair_mix` in [0,1], the loss is
+
+```text
+(1 - m) * mean_rows(full vocabulary CE) + m * mean_pairs(softplus(-min(a, b)))
+```
+
+Both predictions beat their rival only if min(a,b) > 0. The native
+`WeakestLane` objective shares the pair derivative equally at an exact tie.
+At m = 0 this is ordinary CE with every label except the final one masked.
+At m = 1 there is no penalty for a third token outranking both answers;
+evaluate full-vocabulary CE and accuracy separately. Each window contributes
+one target to `target_tokens`. Keep pairs intact through shuffling and
+microbatching; merging two losses cannot form a missing pair. The mix and
+the dataset order are training inputs, not checkpoint state.
+
+Append `--paired` to the transfer test above for two-way continuation with
+a 50% mixture and frozen QKV. This synthetic check concerns the gradient
+and continuation contract, not retrieval quality on a pretrained model.
+
+## Learn an expert's score gain
+
+The two-channel gate can change the sign of a signed score, but not
+exceed the amplitude of its components. When that ceiling is too low
+to counter QK, train the gain alongside the gate. Use the same loss
+snapshot for a fixed-gain control:
+
+```python
+loss = gate.paired_loss_gradients(windows, [2, 5], pair_mix=0.5)
+fixed = loss.step_at_distance(0.125)
+learned = loss.step_with_gain_at_distance(0.125)
+print(gate.raw_gain, loss.raw_gain_gradient, learned.raw_gain)
+
+# Change amplitude alone on the control, without changing its gate or QKV.
+transplant = fixed.with_raw_gain(learned.raw_gain)
+```
+
+In Rust use `gate.config().raw_gain`, `loss.raw_gain_gradient()`,
+`loss.step_with_gain_at_distance(0.125)?` and
+`fixed.with_raw_gain(f64::from(learned.config().raw_gain))?`.
+In WASM use `gate.rawGain`, `loss.rawGainGradient`,
+`loss.stepWithGainAtDistance(0.125)` and `fixed.withRawGain(learned.rawGain)`.
+
+There is **one** raw gain r per router, shared across heads. It scales
+both geometry channels by g = softplus(r), not the QK term or the gate
+logits. The attention pullback differentiates a common multiplier at 1
+on the stored components, before rounding their adjoints to f32. Multiply
+this derivative by sigmoid(r)/g to obtain the raw-gain derivative; an
+underflowed zero gain contributes zero. Equal weights on opposite channels
+give zero gain gradient, even if the gate gradient is nonzero.
+
+The new step normalizes the entire vector of gate derivatives plus this
+one raw derivative **once**. Distance is in stored parameter coordinates,
+not effective score units. CE, paired and QKV losses expose the derivative;
+this step never updates QKV. Ordinary gate steps, joint SGD and AdamW
+do not update the gain. Merge only losses from the same snapshot, including
+the raw gain. Existing checkpoints already store its exact bits. Start a
+fresh cache when changing it. Use `--paired-gain` in the transfer test to
+check both directions. See the [fixed-selector comparison](query_geometry_cue.md#learn-the-amplitude-of-each-expert).
+
+### Reserve separate gate and gain travel
+
+The joint step lets the relative gradient norms decide how far each
+block moves. To control this directly, reserve a fraction `s` of the
+**squared** distance for the raw gain. For example:
+
+```python
+# On an initially neutral signed gate, take one gate-only step.
+first = gate.paired_loss_gradients(windows, [2, 5], pair_mix=0.5)
+warm = first.step_at_distance(0.125)
+loss = warm.paired_loss_gradients(next_windows, [2, 5], pair_mix=0.5)
+split = loss.step_split_gain_at_distance(0.125, gain_share=0.25)
+```
+
+In Rust use `loss.step_split_gain_at_distance(0.125, 0.25)?`, in WASM
+`loss.stepSplitGainAtDistance(0.125, 0.25)`. For total distance `d`,
+the gate moves along its negative gradient by `d sqrt(1-s)`, the raw
+gain by `d sqrt(s)` against its gradient sign. At `s=0` only the gate
+moves; at `s=1` only the gain moves. The example reserves 0.0625 of raw
+gain travel, not 0.03125. QKV stays frozen even for a QKV loss.
+
+Both gradients come from the same snapshot. For positive distance each
+funded block must have a nonzero, resolvable descent direction and realize
+its own step after rounding. Otherwise the call fails without moving
+either block; it never reallocates the budget. This is not a noise filter:
+a small resolved scalar gradient can still take the entire allocated step.
+Use `--paired-split` in the transfer test. An equal split did **not**
+improve [small-radius Poincare transfer](query_geometry_cue.md#split-the-step-budget).
+
+## Blend three frozen query policies
+
+When no single geometry covers every query, try a second, small selector.
+It combines three **attention score biases**, not three sets of vocabulary
+logits. The ordered experts see the same causal queries. The decoder runs
+one attention read at that layer, but computes all three score fields.
+Use the three-head fixture from [the query gate example](#route-from-the-decoders-own-queries):
+
+```python
+axis = gate.with_signed_source_axis(0)
+tangent = gate.with_score_basis("signed_tangent")
+ball = gate.with_score_basis("signed_poincare")
+blend = axis.blend(tangent, ball, [0.0] * (3 * 6))
+loss = blend.paired_loss_gradients(case["windows"], [2, 5], pair_mix=0.5)
+updated = loss.step_at_distance(0.125)
+static_control = loss.step_at_distance(0.125, intercepts_only=True)
+payload, digest = updated.checkpoint_with_id()
+restored = model.restore_query_blend(payload, digest)
+prompt = case["windows"][:4]
+logits, weights = restored.forward(prompt, [1, 4], last_only=True)
+tail = restored.prefill(prompt[:2], max_cache_values=4096).with_suffix(prompt[2:])
+assert len(weights) == 3 * 4 * 3 and len(tail.last_weights) == 3 * 3
+assert max(abs(a - b) for a, b in zip(logits, tail.next_logits(), strict=True)) < 1e-5
+```
+
+In Rust use `axis.blend(&tangent, &ball, vec![0.; axis.blend_parameter_count()?])?`,
+`loss.step_at_distance(0.125, false)?`, `updated.checkpoint()?` and
+`model.restore_query_blend(&payload, &digest)?`. In WASM use
+`axis.blend(tangent, ball, new Float32Array(6 * heads))`,
+`pairedLossGradients`, `stepAtDistance(0.125, false)`, `checkpoint` and
+`restoreQueryBlend`. Free WASM handles after use. For a Python to Node
+and back training check, run
+`python bindings/st-py/tests/query_blend_transfer.py /path/to/spiraltorch_wasm.js`
+against matching Python and Node builds.
+
+The initial blend uses flat `[head, expert, (intercept, slope)]` in call order.
+By default, for raw query q in that head, set x = (dot(q,q) - 1) / (dot(q,q) + 1).
+The weights are softmax over the three logits b + w*x. All-zero parameters
+mean equal mixing, **not** ordinary attention. Weights cover every query
+in `[batch, heads, steps, 3]` order even when only the last logits are
+requested. The cache keeps one KV prefix and three query histories.
+
+Only the selector learns, using ordinary `loss_gradients`, the paired
+objective above, or [expert teaching](#teach-relative-expert-costs).
+Intercepts-only updates preserve the current
+slopes; start at zero for an input-independent control. Keep the same
+decoder, adapters, projection, accumulation mode and layer across experts.
+The checkpoint stores the ordered policies, one shared QKV projection and
+the selector. Pin its digest separately when crossing a trust boundary.
+See the [controlled comparison](query_geometry_cue.md#does-the-selector-learn-when-to-switch)
+for a case where a learned selector barely changes with the input.
+
+### Route on a signed query coordinate
+
+Two instructions can have identical query norms but opposite signs.
+For a known direction, replace the radial selector input by
+`Q[axis] / sqrt(1 + dot(Q,Q))` **at the current position**. This is not
+`gate.with_signed_source_axis`, which scores each source inside an expert.
+
+```python
+signed = blend.with_query_axis(0)
+assert signed.feature_kind == "query_axis" and signed.query_axis == 0
+loss = signed.paired_loss_gradients(case["windows"], [2, 5], pair_mix=0.5)
+fitted = loss.step_at_distance(0.125)
+```
+
+Rust: `blend.with_query_axis(0)?`, `signed.query_axis() == Some(0)`.
+WASM: `blend.withQueryAxis(0)`, `signed.queryAxis === 0`. Other selectors
+report `None` (Rust/Python) or `undefined` (JS). Choose a zero-based index
+below the per-head width, shared across heads. Each head keeps its own
+coefficients. Start with a radial, key-tilt or signed scalar blend; remove
+residual columns first. Changing the axis preserves coefficients, **not**
+the function. Refit or recalibrate rather than reusing a radial slope.
+
+Full reads, cached suffixes, training and calibration use the same input.
+The cache accounts for one extra word, not a new per-token key history.
+`STQBLD07` adds a little-endian u32 axis after the three policy lengths;
+the checkpoint digest covers the axis. Existing formats are unchanged.
+See the [paired switch control](query_geometry_cue.md#switch-the-bit-source-in-one-decoder)
+for a matched irrelevant-axis comparison.
+
+### Fit a direction from training pairs
+
+If the relevant signal spans coordinates, use a **training-only** batch
+of 4 to 2,048 adjacent pairs with distinct answers. Each row contains a
+prompt followed by its target token. Start from a scalar blend. This is
+supervised feature fitting; keep evaluation rows out of both stages.
+
+```python
+# windows: flat token IDs, shape: [even_number_of_rows, tokens_per_row]
+projected = blend.fit_query_directions(windows, shape, pair_mix=0.5)
+assert projected.feature_kind == "query_directions"
+directions = projected.query_directions  # flat [heads, head_width]
+loss = projected.paired_loss_gradients(windows, shape, pair_mix=0.5)
+trained = loss.step_at_distance(0.125)
+```
+
+Rust: `blend.fit_query_directions(&windows, shape, 0.5)?` and
+`projected.query_directions()`. WASM: `blend.fitQueryDirections(ids, rows,
+windowLength, 0.5)` with a `Uint32Array`, then `projected.queryDirections`.
+Release WASM handles after use.
+
+The fit scores each prompt once per frozen expert, capturing final prompt
+queries before the target. For each head, average the two bounded queries
+`q / sqrt(1 + dot(q,q))` within each pair. Center these vectors and each
+of the three pairwise differences in expert costs across pairs. Sum the
+products of centered vectors and centered differences. Take the vector
+with the largest resolved norm (first on ties) and normalize it. A head
+with no resolved contrast gets a zero vector; an entirely unresolved fit
+returns an error. Whole-expert losses are a proxy, not a head attribution.
+
+The fitted blend starts with **zero** intercepts and slopes, hence uniform
+mixing. Train those coefficients normally. Each head uses the dot product
+of its fixed direction and the current bounded query. To supply directions
+instead, `with_query_directions` (JS `withQueryDirections`, Float32Array)
+preserves the coefficients. Use one unit vector or zero per head with at
+least one active head. `STQBLD08` stores the head-major f32 vectors after
+the policy lengths, before the policies. They count against the parameter
+budget and add one decoder width to cache storage, independent of length.
+See the [rotated control](query_geometry_cue.md#recover-a-rotated-direction).
+
+### Condition the switch on value agreement
+
+An instruction may request the current value, but a second part of the
+answer can still depend on an earlier token. If the values already agree,
+overweighting the current position can make that other part harder to read.
+Give the selector a causal signal from V, without changing the experts:
+
+```python
+# projected is the scalar direction blend from the preceding example.
+aligned = projected.with_value_alignment("signed")
+loss = aligned.paired_loss_gradients(windows, shape, pair_mix=0.5)
+trained = loss.step_at_distance(0.125)
+ablation = trained.without_value_alignment()
+```
+
+Rust: `projected.with_value_alignment(QueryValueAlignment::Signed)?`.
+WASM: `projected.withValueAlignment("signed")` and
+`trained.withoutValueAlignment()`. The input must have one fixed query
+direction per head. The new coefficients start at zero. Removing them
+keeps the *current* intercepts and direction slopes, not their initial
+values. To fit directions or calibrate a scalar, do so before expansion.
+
+At position i, x is the bounded query projection. In the same batch row
+and head compute `v = cosine(V[i], sum(V[j] for j < i))`, or zero for
+an empty prefix or either zero vector. No label, future value, attention
+weight or key lag enters this calculation. A high cosine does not by
+itself imply semantic agreement.
+
+|Mode|Per-expert logit|Checkpoint|
+|---|---|---|
+|`signed`|b + w x + u v + z x v|`STQBLD09`|
+|`magnitude`|b + w x + u abs(v) + z x abs(v)|`STQBLD10`|
+|`additive`|b + w x + u v|`STQBLD11`|
+|`amplitude`|b + w x + u v + z r|`STQBLD12`|
+|`competition`|b + w x + u v + z c|`STQBLD13`|
+|`square`|b + w x + u v + z x^2|`STQBLD14`|
+|`radial_odd`|b + w x + u v + z r + t x r|`STQBLD15`|
+|`radial_even`|b + w x + u v + z r + t abs(x) r|`STQBLD16`|
+
+The modes from `amplitude` onward keep the signed cosine but replace the interaction.
+The amplitude control uses the existing bounded query radius
+`r = (dot(Q,Q) - 1) / (dot(Q,Q) + 1)`. Competition compares raw key
+scores **before** geometry or any self bias, independently for each head:
+
+```text
+K'[j] = K[max(0, j - lag)]
+g = max over j < i of scale * dot(Q[i], K'[j] - K'[i])
+c = g / sqrt(1 + g*g)
+```
+
+Set c to zero with no past key. A positive c means the strongest past
+key outscores self, not that the past is the correct source. The selector
+learns the sign of each expert's response. This is not key tilt: no
+expectation over source radii is involved. In Rust choose
+`QueryValueAlignment::Competition` or `::Amplitude`, in Python use
+`projected.with_value_alignment("competition")`, in WASM use
+`projected.withValueAlignment("competition")`.
+
+All eight tags use the direction layout with the indicated coefficient
+columns. Training only changes these coefficients. Full reads scan V
+once. A suffix rebuilds the running sum from the existing KV cache in
+the same order: no extra persistent history, but a prefix scan per
+suffix call. Competition additionally scans past K for each queried row:
+O(T^2 D) extra work per head for T positions of width D, O(T D) for
+one cached token. See [value agreement](query_geometry_cue.md#value-agreement)
+and [key competition](query_geometry_cue.md#key-competition).
+
+### Separate projection curvature from query radius
+
+```python
+square = projected.with_value_alignment("square")  # fit from zero auxiliary slopes
+amplitude = projected.with_value_alignment("amplitude")
+trained = amplitude.paired_loss_gradients(windows, shape, pair_mix=0.5).step_at_distance(0.125)
+proxy = trained.with_amplitude_proxy(offset=1.0, slope=-8.0)  # fixture-specific relation
+```
+
+Rust uses `QueryValueAlignment::Square` and
+`trained.with_amplitude_proxy(1., -8.)?`; WASM uses
+`withValueAlignment("square")` and `trained.withAmplitudeProxy(1, -8)`.
+The conversion only accepts an amplitude blend. It substitutes
+`r = offset + slope * x^2` in each expert logit and saves a regular
+square selector with coefficients `[b + z*offset, w, u, z*slope]`.
+It neither estimates that relation nor changes the parent. Nonfinite inputs
+and overflow are rejected. No extra checkpoint metadata or optimizer state
+is needed; record the parent and map separately for provenance.
+
+The example constants follow from `abs(dot(Q,d)) = 0.5` on the training
+reads of the [fixed-projection experiment](query_geometry_cue.md#fixed-projection).
+They are not defaults. Two queries with the same projection can have
+different radii. Even where the relation holds, independently training
+the square selector need not reproduce the converted coefficients.
+
+### Learn a direction-dependent radius response
+
+Start from either a projected selector (`with_value_alignment("radial_odd")`)
+or a trained amplitude blend:
+
+```python
+branch = trained.with_amplitude_interaction()  # trained has mode "amplitude"
+control = trained.with_amplitude_interaction(magnitude_only=True)
+loss = branch.paired_loss_gradients(windows, shape, pair_mix=0.5)
+tuned = loss.step_amplitude_interaction_at_distance(0.125)
+assert tuned.without_amplitude_interaction().checkpoint_with_id() == trained.checkpoint_with_id()
+```
+
+The last slope starts at zero. The default uses x*r. The matched control
+uses abs(x)*r, **not** abs(x*r): r may be negative. Both keep signed x,
+v and r. Only the last column changes in the restricted step. After a
+joint `step_at_distance`, removing the interaction keeps the four **current**
+coefficients, so it is an ablation, not a rollback. Rebuild caches after
+changing a selector. The amplitude proxy requires stripping the interaction first.
+
+In Rust use `with_amplitude_interaction(false)?`,
+`step_amplitude_interaction_at_distance(0.125)?` and
+`without_amplitude_interaction()?`. The WASM equivalents are
+`withAmplitudeInteraction(false)`, `stepAmplitudeInteractionAtDistance(0.125)`
+and `withoutAmplitudeInteraction()`. See the [matched comparison](query_geometry_cue.md#radial-parity).
+
+### Preserve vocabulary pair mass
+
+Use this when two token IDs represent variants of one underlying choice.
+The frozen reference controls how much probability each pair receives;
+the adapted blend controls the odds **within** the pair. For candidate
+logits z, reference logits r and a disjoint pair G, the result for i in G
+is `logsumexp(r[G]) + log_softmax(z[G])[i]`. Other logits are copied
+from r. This preserves the reference partition function and group masses
+up to f32 rounding. It does not guarantee the top token stays the same.
+
+The vocabulary map and the adjacent training-row pairs are distinct.
+Fix the map from a schema or training contrasts before reading any probe
+answers. Use the same vocabulary and prompt order for both models. With the
+[synthetic output schema](query_geometry_cue.md#pair-mass-transfer):
+
+```python
+pairs = [0, 4, 1, 5, 2, 6, 3, 7]  # flat disjoint token-ID pairs
+batch, width = shape  # flat windows, even batch, last token is the answer
+prompts = [t for i, t in enumerate(windows) if (i + 1) % width]
+reference, _ = trained.forward(prompts, [batch, width - 1], last_only=True)
+branch = trained.with_amplitude_interaction()
+loss = branch.paired_mass_loss_gradients(
+    windows, shape, pair_mix=0.5, reference=reference, pairs=pairs
+)
+tuned = loss.step_amplitude_interaction_at_distance(1 / 64)
+
+base, _ = trained.forward(prompt, [1, len(prompt)], last_only=True)
+raw, _ = tuned.forward(prompt, [1, len(prompt)], last_only=True)
+logits = tuned.pair_mass_logits(base, raw, pairs)
+```
+
+The loss takes detached reference logits (flat batch by vocabulary).
+The decoder backward pass receives the derivative through each two-way
+log-softmax, zero elsewhere. The inference function consumes just **one**
+row per model. For cached reads, pass the two contexts' `next_logits()`
+and advance both with the same tokens. Store the reference checkpoint ID
+and pair map with the candidate: the ordinary blend checkpoint and
+`forward` alone do not apply this readout. Budget for the extra reference
+forward or store precomputed logits for fixed training prompts.
+
+Rust: `paired_mass_loss_gradients(&ids, shape, mix, &reference, &pairs)?`
+and `pair_mass_logits(&base, &raw, &pairs)?`. WASM:
+`pairedMassLossGradients(ids, batch, width, mix, reference, pairs)`
+and `pairMassLogits(base, raw, pairs)` with Uint32Array IDs and pairs,
+Float32Array logits.
+
+### Compose and distill pair distributions
+
+Keep the reference mass of each pair but take its within-pair odds from
+the first candidate. Then do the same on **that result** with the second
+map and candidate. Each flat map must contain disjoint token-ID pairs.
+Maps may overlap one another, so their order matters. Unpaired entries
+are untouched at each stage. The three inputs are finite, flat
+`[batch, vocabulary]` raw logits for the **same** prompts and vocabulary.
+
+```python
+# P, X, Y are last-only logits. No answer column in prompts.
+teacher = trained.compose_pair_mass_logits(batch, P, X, pairs_a, Y, pairs_c)
+student = trained.with_amplitude_interaction()  # amplitude parent
+loss = student.distill_loss_gradients(prompts, [batch, steps], teacher)
+updated = loss.step_amplitude_interaction_at_distance(1 / 64)
+raw, _ = updated.forward(prompts, [batch, steps], last_only=True)
+```
+
+Distillation also accepts detached logits from other sources. Use token
+IDs of shape `[batch, steps]` including the last prompt token. The objective
+is mean KL(teacher || student) over the full vocabulary at the last position
+of each prompt, at temperature one. Only selector parameters receive
+gradients. The maps and teacher are not part of the student checkpoint.
+The single-pass student is an approximation, not a guarantee of either
+pair-mass constraint. See the [synthetic comparison](query_geometry_cue.md#single-blend-distillation).
+
+Rust: `compose_pair_mass_logits(batch, &p, &x, &a, &y, &c)?` and
+`distill_loss_gradients(&prompts, [batch, steps], &teacher)?`.
+WASM: `composePairMassLogits(batch, p, x, a, y, c)` and
+`distillLossGradients(prompts, batch, steps, teacher)` with Uint32Array
+IDs and pair maps, Float32Array logits.
+
+### Calibrate two factors from a single read
+
+When pairs represent two possible sources for the same symbol, changing
+attention to the current token can sharpen source selection while hurting
+symbol selection. Instead of running three decoders at inference, calibrate
+two nonnegative inverse temperatures on detached logits. With raw pair log
+masses `m[k] = logsumexp(z[i], z[j])` and total `M = logsumexp(m)`, the
+new logit of token i in pair k is
+
+```text
+M + log_softmax(between * m)[k] + log_softmax(within * [z[i], z[j]])[0]
+```
+
+The first scale changes which pair wins; the second changes the odds
+inside each pair. The total mass of the covered tokens stays fixed up to
+rounding. Unpaired logits are unchanged, (1, 1) is the identity, and zero
+flattens the corresponding distribution. The readout and gradient calls reject nonfinite
+inputs, overlapping pairs and unrepresentable outputs (L1 probability
+error over the selected tokens greater than 1e-5 relative to their original
+total mass). Neither scale can change the
+ranking **within its own factor** to a different strict winner. A new
+pair map changes the meaning of the two axes.
+
+```python
+# Use only training prompts when fitting. Both inputs are flat [batch, vocab].
+raw, _ = student.forward(prompts, [batch, steps], last_only=True)
+between, within = 1.0, 1.0
+loss, db, dw = student.pair_scale_gradients(batch, raw, teacher, pairs, between, within)
+between = max(0.0, between - 0.1 * db)
+within = max(0.0, within - 0.1 * dw)
+
+# Only one student read is needed at inference, including cached reads.
+logits = student.pair_scale_logits(1, context.next_logits(), pairs, between, within)
+```
+
+The derivatives are for mean full-vocabulary KL(teacher || scaled student)
+with respect to the two scales, not the decoder or selector. Store the map,
+scales and vocabulary identity separately. This does not reproduce an
+arbitrary composed teacher or guarantee quality improvements.
+
+For a frozen student, replace the gradient step above with a full-batch
+fit on the entire calibration split. Supply the same prompts in the same
+order on both sides, **not** evaluation rows. Do not average per-batch
+optima.
+
+```python
+between, within = student.fit_pair_scales(batch, raw, teacher, pairs, tied=False)
+# Control: one inverse temperature shared by both conditional distributions.
+shared, _ = student.fit_pair_scales(batch, raw, teacher, pairs, tied=True)
+```
+
+The Rust solver bisects the derivatives of the continuous KL objective
+on [0, 4], weighting each conditional term by the teacher's probability
+mass. A flat direction keeps scale 1. The tied control uses the sum of
+the derivatives and returns the same value twice. The solver checks that
+the result can be applied to the supplied rows in f32. It does not update
+the blend, the checkpoint or any cache. Apply the returned values explicitly
+with `pair_scale_logits`. See the [synthetic comparison](query_geometry_cue.md#split-versus-tied-calibration).
+
+Rust: `fit_pair_scales(batch, &raw, &teacher, &pairs, false)?` returns
+`[f64; 2]`. WASM: `fitPairScales(batch, raw, teacher, pairs, false)` returns
+a Float64Array in the same [between, within] order.
+
+Rust: `pair_scale_logits(batch, &raw, &pairs, [between, within])?` and
+`pair_scale_gradients(batch, &raw, &teacher, &pairs, [between, within])?`.
+WASM: `pairScaleLogits(batch, raw, pairs, between, within)` and
+`pairScaleGradients(batch, raw, teacher, pairs, between, within)`.
+Use Float32Array logits and Uint32Array pairs; the gradient call returns
+Float64Array in [loss, between derivative, within derivative] order.
+
+### Route the scales with the last query
+
+When a single pair of temperatures is too restrictive, split the same
+calibration objective at zero on the blend's **first selector feature**.
+`forward_pair_rows` returns the last raw logits and one scalar per prompt
+in the same soft pass. This is the head mean at the last query, including
+inactive heads. For an axis, direction or value-aligned selector, the
+coordinate is the signed bounded Q projection. For tilt alone it is key
+tilt; for the remaining selectors it is bounded query radius. It is not a
+label or a probability. Opposing heads may cancel.
+
+```python
+# Calibration: teacher is a detached, aligned [batch, vocab] logit buffer.
+raw, signals = student.forward_pair_rows(prompts, [batch, steps])
+scales = student.fit_routed_pair_scales(batch, raw, teacher, pairs, signals)
+
+# Inference: no teacher, no answer IDs, no second decoder pass.
+context = student.prefill_pair(prompt_ids)
+context = context.with_suffix(suffix_ids)
+next_logits = student.routed_pair_logits(
+    1, context.next_logits(), pairs, [context.pair_signal], scales
+)
+```
+
+Batch inference can pass `raw` and `signals` directly to
+`routed_pair_logits(batch, raw, pairs, signals, scales)`. The four f64
+values are [negative between, negative within, nonnegative between,
+nonnegative within], each in [0, 4]. Both sides need calibration examples;
+zero, including negative zero, goes to the nonnegative side. Preserve
+the four values with the blend ID, vocabulary and map. The detached calls
+cannot check that a supplied signal came from the matching row.
+
+Rust uses the same method names. In WASM, `forwardPairRows(ids, batch, steps)`
+returns an owned `QueryPairRows` with Float32Array getters `logits` and
+`signals`; call `free()` after extracting them. Pass the Float64Array
+from `fitRoutedPairScales` to `routedPairLogits`. Only `prefillPair`
+retains `pairSignal` (one extra cache value, replaced on each fork).
+Ordinary caches have no signal. This changes confidence, **not** which
+member of a pair can strictly beat its partner. See the
+[controlled comparison](query_geometry_cue.md#query-routed-pair-scales).
+
+### Correct the odds with a signed value residual
+
+A nonnegative scale cannot turn a negative logit gap into a positive
+one. To permit that change, give each disjoint ordered pair `(i,j)` a
+local value contrast `v` and add `gain * signal * v` to its logit gap.
+The two logits are recentered to keep their log-sum-exp fixed. Unpaired
+tokens are unchanged. This adjusts **which member** gets the pair's
+probability, not how much mass the pair receives.
+
+```python
+# Training rows only. pairs is flat: [i0, j0, i1, j1, ...].
+raw, s, v = student.forward_pair_evidence(prompts, [batch, steps], pairs)
+gain = student.fit_pair_residual(batch, raw, teacher, pairs, s, v)
+
+# New prefix, same student, vocabulary, base readout and ordered pairs.
+ctx = student.prefill_pair(prompt_ids)
+logits = student.pair_residual_logits(
+    1, ctx.next_logits(), pairs, [ctx.pair_signal],
+    ctx.pair_value_contrasts(pairs), gain,
+)
+```
+
+The soft pass returns last logits [batch, vocab], the first selector
+feature averaged over heads [batch], and contrasts [batch, pair count],
+all flattened in Python. At the selected layer let
+`d(x) = dot(H_i - H_j, W_O x)`, where H denotes output token rows and
+W_O is the attention output projection including any active LoRA delta
+but no bias. With `sat(t) = t / sqrt(1 + t*t)`, use half the difference
+between `sat(d(V_last))` and `sat(d(mean(V_strict_prefix)))`. Empty
+history gives zero. This is a local read, not a reconstruction through
+the remaining decoder or layer norms. Cache reads scan the existing
+values without replaying the decoder or extending the KV history.
+
+Rust fits one scalar in [-8, 8] by bisecting the derivative of detached
+full-vocabulary teacher KL. It checks the f32 result can represent each
+requested conditional distribution (L1 error at most 1e-5 relative to
+the original pair mass). Save the gain separately: neither the checkpoint
+nor the cache changes. If you calibrate on scaled logits, apply exactly
+the same scaling before correction at inference. The detached calls
+cannot verify row alignment. A radius-only selector has no sign switch.
+
+Rust uses the same method names; the forward result is a tensor and two
+vectors. WASM exposes `forwardPairEvidence(ids, batch, steps, pairs)`,
+`fitPairResidual`, `pairResidualLogits`, and `ctx.pairValueContrasts(pairs)`.
+Read `logits`, `signals` and `contrasts` from the returned `QueryPairRows`
+before calling `free()`. See the [synthetic test and its limits](query_geometry_cue.md#signed-value-residual).
+
+### Learn a prefix-dependent source rule
+
+`fit_pair_coupling` uses next-token labels instead of teacher logits.
+It trains four readout coefficients, not QKV, the selector, the experts,
+or the output vocabulary matrix. Each label must be a member of one
+of the ordered, disjoint pairs. No labels are needed after fitting.
+
+```python
+# Training: anchors[b] comes from an earlier causal prefix of prompts[b].
+anchors = [student.prefill_pair(p).pair_signal for p in prefixes]
+raw, s, v = student.forward_pair_evidence(prompts, [batch, steps], pairs)
+w = student.fit_pair_coupling(batch, raw, targets, pairs, s, anchors, v, True)
+
+# Keep the prefix scalar when branching the cache. Use it with later signals.
+prefix = student.prefill_pair(prefix_ids)
+tail = prefix.with_suffix(suffix_ids)
+next_logits = student.coupled_pair_logits(
+    1, tail.next_logits(), pairs, [tail.pair_signal], [prefix.pair_signal],
+    tail.pair_value_contrasts(pairs), w, True,
+)
+```
+
+With `lift(s) = s / sqrt(0.25^2 + s^2)`, set x = lift(last) and
+y = lift(anchor). The four features are [1, x, y, x y] when the last
+argument is true, or [1, x, y, (x^2 + y^2)/2] for the additive control.
+The head is a dot product of these features and the four coefficients.
+Its output times the local V contrast is added to each within-pair logit
+gap; the same recentering and f32 checks apply as for the signed residual.
+Because pair mass stays fixed, the derivative of full-vocabulary token
+cross-entropy is exactly that of the binary loss inside the target pair.
+The Rust implementation takes 128 full-batch projected gradient steps
+of size one from zero, constraining the sum of absolute coefficients to
+at most eight. This is a fixed budget, **not** a convergence guarantee.
+
+Store the four f64 values with the interaction flag, anchor rule, pair
+ordering, base readout and parent ID. The detached API cannot establish
+that the prefix was causal or belonged to that example. The scalar must
+be captured before advancing the cache. Zeroing all anchors makes the
+control a last-only fit. Rust uses the same methods; WASM exposes
+`fitPairCoupling` (Uint32Array targets, Float64Array coefficients)
+and `coupledPairLogits`. In particular a wrong source gap larger than
+eight times the absolute contrast cannot be reversed by this head.
+See the [controlled test](query_geometry_cue.md#two-instruction-source-switch).
+
+### Temper the prior before learning a source rule
+
+When the original source gap is too large for a bounded correction,
+use a separate, optional calibration **before** the coupled head. For
+each ordered pair with log odds d and signed contrast v, retain
+`(1 - alpha * v^2) * d`. Recenter to preserve that pair's log-sum-exp;
+all unpaired IDs stay untouched. Large differences soften the prior,
+not the V evidence used by the head. This cannot reverse a decision
+on its own. Zero contrast or zero strength leaves the pair unchanged.
+The f32 conversion checks probability L1 error relative to each pair's
+original mass (limit 1e-5), even when the pair itself is rare.
+
+```python
+# Use training prefixes only. One label per row, in the supplied pair map.
+anchors = [student.prefill_pair(p).pair_signal for p in prefixes]
+raw, s, v = student.forward_pair_evidence(prompts, [batch, steps], pairs)
+alpha = student.fit_pair_tempering(batch, raw, targets, pairs, v)
+base = student.tempered_pair_logits(batch, raw, pairs, v, alpha)
+w = student.fit_pair_coupling(batch, base, targets, pairs, s, anchors, v, True)
+
+# At inference, restore alpha and w. Never refit on the continuation.
+prefix = student.prefill_pair(prefix_ids)
+tail = prefix.with_suffix(suffix_ids)
+contrast = tail.pair_value_contrasts(pairs)
+base = student.tempered_pair_logits(1, tail.next_logits(), pairs, contrast, alpha)
+next_logits = student.coupled_pair_logits(
+    1, base, pairs, [tail.pair_signal], [prefix.pair_signal], contrast, w, True,
+)
+```
+
+Rust fits one shared f64 strength in [0,1] by bisecting the derivative
+of token cross-entropy, **not** jointly with the four coefficients. For
+correct-minus-alternative margin m and e = v squared, the derivative
+per row is `e*m / (1 + exp((1-alpha*e)*m))`. It is nondecreasing. Flat
+evidence returns zero. This uses the same Rust methods from Python;
+WASM has `fitPairTempering` and `temperedPairLogits`, using Uint32Array
+targets/pairs, Float32Array logits/contrasts, and a numeric strength.
+For a matched uniform control, pass ones instead of contrasts to **both**
+tempering calls at training and inference, but pass the actual signed
+contrasts to the coupled head. Store that choice with the head's
+coefficients and parent ID. See the [synthetic comparison](query_geometry_cue.md#tempering-the-source-prior).
+
+### Bind a cue to two candidate slots
+
+Source correction cannot rescue an item with too little mass. If each
+vocabulary pair encodes one item from two possible sources, use a second
+readout **between** pairs. It requires a known cue position and two
+candidate positions, not token IDs for the answer or a winning slot.
+
+```python
+# Flat IDs, three distinct zero-based positions shared by the batch.
+positions = [1, 2, 3]
+z, s, v, features = student.forward_pair_binding(ids, [batch, steps], pairs, positions)
+# Optionally apply a frozen source head to z here and at inference.
+weights = student.fit_pair_binding(batch, z, targets, pairs, features)
+
+# A new prompt. Reuse an existing context, including a branched suffix.
+tail = student.prefill_pair(prompt[:2]).with_suffix(prompt[2:])
+f = tail.pair_binding_features(pairs, positions)
+out = student.binding_pair_logits(1, tail.next_logits(), pairs, f, weights)
+```
+
+The first three outputs match `forward_pair_evidence`. The fourth packs
+each row as `[x, y, e]` of length twice the model width plus the number
+of pairs. Use the first expert that retains full Q coordinates (not an
+axis or energy scalar). Normalize its cue vector x and its left-minus-right
+vector y separately across all heads, retaining exact zeros. These are
+the expert's stored coordinates, not necessarily raw Q. For each pair,
+project the left-minus-right V through the attention output weights
+(including output LoRA, no bias) and dot with the two vocabulary rows'
+centroid. The support e is this dot d divided by sqrt(1 + d²).
+
+For each head learn a matrix B. Multiply each e by the sum of
+`x_h^T B_h y_h` over heads. Add this shift to both logits of its pair
+and renormalize across the paired subset only. Swapping the two slots
+negates both y and e, not the result. Unpaired logits are untouched.
+The f32 read rejects unrepresentable shifts rather than silently losing
+the within-pair log odds. This is a local read, not a decoder replay.
+
+The fit takes a single negative token-CE gradient direction at zero,
+with the evidence for the target pair centered by the predicted mean
+over pairs. A bounded scalar line search along it sets the map's
+Frobenius norm (maximum 8). Cancellation or flat data yields the identity.
+This is not a full matrix optimum. Keep the flat f32 map in
+`[heads, head_width, head_width]` order with the parent ID, expert order,
+positions, pair order and any source head. It is not in the parent
+checkpoint. Fitting and applying use bounded batches; chunk inference
+but do not average independently fitted maps.
+
+WASM: `forwardPairBinding` returns `QueryPairRows.bindingFeatures`;
+`pairBindingFeatures` reads a context. Use `fitPairBinding` and
+`bindingPairLogits` with Uint32Array IDs/positions and Float32Array
+logits, features and weights. See the [synthetic test](query_geometry_cue.md#binding-items-after-source-correction).
+
+### Change the query frame
+
+When two representations differ by a **known** orthogonal frame R,
+carry the fitted map along with the decoder instead of fitting it again.
+Supply one row-major square block per head, concatenated in head order,
+with the convention `x_new = R x_old` for column vectors.
+
+```python
+# One 2-dimensional head, 90-degree turn. Use a matching block per head.
+frame = [0., -1., 1., 0.]
+rotated = student.with_query_frame(frame)
+moved = student.transport_pair_binding(weights, frame)
+payload, pin = rotated.checkpoint_with_id()
+restored = model.restore_query_blend(payload, pin)
+tail = restored.prefill_pair(prompt[:2]).with_suffix(prompt[2:])
+features = tail.pair_binding_features(pairs, positions)
+out = restored.binding_pair_logits(1, tail.next_logits(), pairs, features, moved)
+```
+
+In Rust use `with_query_frame`, `transport_pair_binding` and `checkpoint`;
+in WASM use `withQueryFrame` and `transportPairBinding` with Float32Array
+arguments. This is a new immutable blend, not a feature-only transform.
+It rotates the selected layer's packed Q and K output rows, the experts'
+component slopes, and the selector directions. V, intercepts and energy
+coefficients are unchanged. A moved selector axis becomes a direction.
+The continuous QK scores, distances and selector inputs are invariant
+in exact arithmetic; f32 rounding can still change a near tie.
+
+The map moves separately as `R B R^T` per head. This keeps the bilinear
+score because both the cue and the slot difference move by R. Store
+the transported map with the new checkpoint ID and start a fresh cache.
+Neither method infers a frame from examples or migrates optimizer state.
+An independent map conversion alone does not establish model compatibility.
+
+Each frame block must have Frobenius error at most 1e-6 from identity
+for its row Gram matrix. A blend conversion rejects a moved expert
+source axis or a change to the frozen Q/K biases (the checkpoint stores
+weights but not new biases). Work and parameter limits apply before the
+matrix products. See the [synthetic frame test](query_geometry_cue.md#transporting-the-item-map).
+
+### Align a readout from paired queries
+
+When the rotation is **unknown**, collect matched observations from
+both blends. Use identical prompt rows, token semantics, cue/left/right
+positions, head order, width and pair order. Keep the two sets of
+features separate. Only Q (cue and left minus right) participates in
+alignment. The V columns are checked for valid input but not fitted.
+
+```python
+_, _, _, source = student.forward_pair_binding(ids, [batch, length], pairs, positions)
+_, _, _, target = other.forward_pair_binding(ids, [batch, length], pairs, positions)
+alignment = student.fit_pair_alignment(batch, pairs, source, target)
+print(alignment.ranks, alignment.max_relative_errors)
+moved = alignment.transport_pair_binding(weights)
+# Use moved with the target blend and its own features.
+```
+
+Rust uses the same method names and accessors `ranks()`,
+`max_relative_errors()` and `frame()`. WASM uses `fitPairAlignment`
+with a Uint32Array of token pairs and two Float32Arrays of features.
+The result has `ranks`, `maxRelativeErrors`, `frame` and
+`transportPairBinding(weights)`. Free the WASM result when done.
+
+For each head, form the cross moment of matched vectors, target times
+source transpose. Take its SVD in f64 and retain singular values strictly
+above 1e-6 times the largest. The partial isometry T = U_r V_r^T does
+not invent a basis for unseen directions. Reject an entirely empty
+alignment or any vector whose residual exceeds 1e-4 times the larger
+of its source and target norms. The full frame is absent (Python
+`None`, JS `undefined`) unless every head has full rank.
+
+Even without a full frame, T B T^T can be identified if both sides of
+B are supported. Transport checks the actual f32 round trip per head:
+the Frobenius error of T^T (T B T^T) T must not exceed 1e-5 times the
+norm of B. A zero-rank head therefore requires a zero map.
+
+**Correspondence is an input, not a conclusion.** A consistent swap
+of the two cue identities can fit perfectly but reverse the answer.
+Validate the pairing independently before using the transported map;
+the solver cannot infer prompt identity, head permutations, source
+odds or model compatibility from these feature buffers. See the
+[matched and swapped controls](query_geometry_cue.md#recovering-only-the-observed-directions).
+
+### Calibrate a transferred binding
+
+A low alignment residual cannot rule out a consistent reversal of
+the cue. With independent labeled **training** rows in the destination
+frame, learn just the sign and strength of an existing map:
+
+```python
+fit = other.calibrate_pair_binding(n, train_logits, targets, pairs, train_features, moved)
+print(fit.gain, fit.informative_rows)
+out = other.binding_pair_logits(batch, logits, pairs, features, fit.weights)
+```
+
+Use the target blend's pre-binding logits and packed features for
+each split, including the same upstream source corrections. A negative
+gain reverses the association; zero disables it. The gain is shared
+across heads, so it cannot fix a reversal confined to one head.
+Rust and Python return `QueryBindingCalibration`; WASM exposes
+`calibratePairBinding`, `gain`, `informativeRows` and `weights`.
+See the [objective, controls and synthetic results](query_binding_orientation.md).
+
+### Vary the gain per input
+
+Instead of trusting the same correction everywhere, fit a low and high
+gain on the same labels. The frozen decoder's distribution over the
+answer pairs and their signed V support determine where each input sits
+between those endpoints. This is a measure of **commitment**, not a
+probability of correctness.
+
+```python
+baseline = other.calibrate_pair_binding(n, train_logits, targets, pairs, train_features, moved)
+gains = other.fit_pair_binding_profile(n, train_logits, targets, pairs, train_features, moved)
+x = other.binding_pair_commitments(batch, logits, pairs, features)
+out = other.guarded_binding_logits(batch, logits, pairs, features, moved, gains, baseline.gain)
+```
+
+Pass the **original** map, not the already scaled `baseline.weights`.
+The guard keeps the constant-gain readout's top token, including ties,
+but can change other probabilities. Use `profiled_binding_logits` without
+the last argument to let the winner change too. Both paths accept
+the same cached features. See [training, limits and the failed unguarded
+comparison](query_binding_commitment.md).
+
+### Distinguish opposition from agreement
+
+The same strength can mean that the frozen decoder favors the item
+suggested by the map, or that it favors the other item. To distinguish
+these cases, train the two endpoints on a **signed** coordinate:
+
+```python
+ends = other.fit_pair_binding_concordance(n, train_logits, targets, pairs, train_features, moved)
+c = other.binding_pair_concordances(batch, logits, pairs, features, moved)
+out = other.concordant_binding_logits(batch, logits, pairs, features, moved, ends)
+safe = other.concordant_binding_logits(
+    batch, logits, pairs, features, moved, ends, reference_gain=baseline.gain
+)
+```
+
+The endpoints are ordered **opposition, agreement**, not low and high
+absolute commitment. Do not mix the two fits. A negative coordinate
+describes the initial disagreement; it does not prescribe a negative
+gain. The last call retains the scalar reference's entire top-token set,
+including wrong answers. See [derivation and comparison](query_binding_concordance.md).
+
+### Change only opposing rows
+
+The signed fit can lower the probability of a correct answer even when
+the map already agrees with the decoder. To keep the calibrated scalar
+readout on those rows, fit a reference and an opposition endpoint:
+
+```python
+gains = other.fit_pair_binding_opposition(n, train_logits, targets, pairs, train_features, moved)
+out = other.opposition_binding_logits(batch, logits, pairs, features, moved, gains)
+```
+
+Save both gains with the **unscaled** map. The first is the fitted
+scalar, the second is used at full opposition. A negative scalar
+reverses the interpretation of agreement. A zero scalar abstains.
+Unlike the winner guard, this can correct a wrong top token.
+See [one-sided calibration](query_binding_opposition.md).
+
+If training examples cover a range of opposition strengths, test a
+[curved response](query_binding_curve.md) instead of a single endpoint:
+
+```python
+curve = other.fit_pair_binding_curve(n, train_logits, targets, pairs, train_features, moved)
+out = other.curved_binding_logits(batch, logits, pairs, features, moved, curve)
+```
+
+Keep all three gains with the same unscaled map. This is opt-in: a
+better fit on training rows does not guarantee better calibration on
+another distribution.
+
+For a limited labeling budget, [select complete groups](query_binding_design.md)
+using pre-binding logits before adapting the controls at a fixed reference.
+If equal opposition hides different source distributions, try a separate
+[control coordinate](query_binding_coordinates.md) for design, fitting and inference.
+To test this independently of item evidence, [vary only the within-pair
+source odds](query_binding_crossed.md).
+With two frozen curves and separate calibration labels, you can also
+[learn their mixing weight](query_binding_mixture.md) without a new decoder pass.
+To condition that weight on a separate input feature, compare against
+the [two-endpoint router](query_binding_router.md) and its null control.
+For uncertain labels, [fit directly from two target probabilities](query_binding_soft_targets.md)
+without replicating the decoder outputs.
+For a comparison of pooled and conditional fits under shifted coordinates,
+see the [two-anchor support experiment](query_binding_support.md). Its
+missed repair threshold is why attenuation remains opt-in.
+With separate calibration labels, [fit the retained fraction](query_binding_retention.md)
+instead of fixing it by distance.
+For shifts between two known source modes, [anchor the correction](query_binding_anchored.md)
+to keep unchanged rows on the original conditional router.
+
+### Discover answer pairs
+
+When training data varies one input token at a time, try discovering
+the map instead of specifying it by hand. Use the full contrast set, not
+the current minibatch. The last column is the supervised answer.
+
+```python
+pairs = trained.discover_mass_pairs(train_ids, [rows, width], min_contexts=8)
+if not pairs:
+    raise ValueError("no unique matching supported by the training contrasts")
+# Reuse pairs for paired_mass_loss_gradients and pair_mass_logits above.
+```
+
+Rust: `blend.discover_mass_pairs(&train_ids, [rows, width], 8)?`. WASM:
+`blend.discoverMassPairs(trainIds, rows, width, 8)` takes and returns a
+Uint32Array. All three scan the same Rust implementation. No model forward
+or weight update occurs. Windows must fit the model's prompt positions
+and vocabulary. The minimum is two contexts. At most 65,536 IDs and
+4,194,304 IDs times prompt positions are accepted.
+
+Identical prompts count once; contradictory answers are errors. For each
+prompt position, group prompts by all the other positions. Constant groups
+give no evidence. A group with more than two answers disqualifies the site,
+as do conflicting partners, uncovered observed labels or insufficient
+distinct groups per edge. Choose the matching covering the most unique
+prompts in two-answer groups. Return sorted flat pairs or an empty array
+for no eligible site or a tie between different winning maps.
+
+This discovers an association, not its meaning. Even a unique winner can
+pair the wrong attributes when contrasts are missing. See the
+[agreement-only counterexample](query_geometry_cue.md#pair-mass-transfer).
+Validate the factor on controlled training contrasts and store the map
+with the checkpoints; never refit it on evaluation inputs.
+
+### Discover pairs with a negative control
+
+If the training design identifies a switch and a nuisance factor, supply
+this information rather than asking the largest contrast to pick the task.
+Put four **labeled training windows** next to each other, in this order:
+
+| Row | Switch | Nuisance | Required answer |
+| --- | --- | --- | --- |
+| 0 | off | A | a |
+| 1 | on  | A | b |
+| 2 | off | B | a |
+| 3 | on  | B | b |
+
+The four treatments must be distinct token IDs at one common prompt
+position. All other prompt tokens match within a quartet. Reusing a
+treatment requires consistent switch and nuisance neighbors. The answer
+is the last column, not part of the prompt. The treatment IDs and answer
+IDs need not have a particular numeric ordering.
+
+```python
+# Two independent contexts (0 and 1); the switch direction can reverse.
+rows = [
+    [0, 0, 2], [0, 1, 7], [0, 2, 2], [0, 3, 7],
+    [1, 0, 7], [1, 1, 2], [1, 2, 7], [1, 3, 2],
+]
+flat = [token for row in rows for token in row]
+pairs = trained.discover_controlled_mass_pairs(flat, [8, 3], min_contexts=2)
+if not pairs:
+    raise ValueError("intervention evidence is insufficient")
+assert pairs == [2, 7]
+```
+
+Rust: `blend.discover_controlled_mass_pairs(&flat, [8, 3], 2)?`. WASM:
+`blend.discoverControlledMassPairs(Uint32Array.from(flat), 8, 3, 2)`.
+Input bounds and output format are the same as for ordinary discovery.
+The batch dimension counts **rows**, not quartets. The model must have
+the indicated IDs. Reorder for discovery only; preserve the intended
+adjacent training pairs when computing gradients.
+
+Malformed quartets or contradictory prompt labels are errors. A constant
+response (a = b) contributes no vote, even if another quartet's constant
+differs. Each outside prompt votes at most once. A nuisance effect, over
+two answers per outside prompt, incomplete label coverage, inconsistent
+partners or too few contexts yields an empty result. Stop before fitting;
+do not substitute the uncontrolled map. The routine checks contrasts,
+not the meaning of the treatment: a consistently mislabeled experiment
+can still test the wrong attribute.
+
+### Select one expert at inference
+
+Use the **same checkpoint** to test whether a correct expert is losing
+influence in the mixture. The selection is inside attention, not a vote
+on vocabulary logits.
+
+```python
+logits, routes = restored.forward_top1(prompt, [1, 4], last_only=True)
+prefix = restored.prefill_top1(prompt[:2], max_cache_values=4096)
+tail = prefix.with_suffix(prompt[2:])
+assert max(abs(a - b) for a, b in zip(logits, tail.next_logits(), strict=True)) < 1e-5
+```
+
+In Rust use `forward_top1(&prompt, [1, 4], true)?` and
+`prefill_top1(prompt[..2].to_vec(), 4096)?`. In WASM use
+`forwardTop1(ids, 1, 4, true)` and `prefillTop1(ids.slice(0, 2), 4096)`.
+The result reports **effective** weights in [batch, head, query, expert]
+order, even with last-only logits. A unique largest f32 weight becomes
+one, with the others zero. A tie, including one caused by rounding, keeps
+the entire original soft distribution rather than favoring expert zero.
+This works with all six selector modes.
+
+Each suffix inherits the mode of its prefix. To switch modes, prefill
+again: downstream blocks may have cached different keys and values.
+After restoring weights, choose the inference method again. Decoder
+losses still use the soft mixture; no loss differentiates through top-1.
+All three experts still compute scores. This is a decision rule, not a
+sparse execution speedup. See the [fixed-weight replay](query_geometry_cue.md#select-or-mix-at-fixed-weights).
+
+### Retain an attention margin without always picking one expert
+
+When a soft blend buries the leading key of the selected expert, move
+the blend toward that expert only as far as needed to protect its lead.
+Use the same checkpoint and any of the six selectors:
+
+```python
+logits, effective = restored.forward_key_margin(prompt, [1, 4], retain=0.5, last_only=True)
+prefix = restored.prefill_key_margin(prompt[:2], retain=0.5, max_cache_values=4096)
+tail = prefix.with_suffix(prompt[2:])
+assert max(abs(a - b) for a, b in zip(logits, tail.next_logits(), strict=True)) < 1e-5
+```
+
+In Rust, set `let mode = st_nn::causal_lm::QueryBlendMode::key_margin(0.5)?;`
+and use `restored.forward_with_mode(&prompt, [1, 4], true, mode)?` or
+`restored.prefill_with_mode(prompt[..2].to_vec(), 4096, mode)?`. In WASM use
+`restored.forwardKeyMargin(ids, 1, 4, true, 0.5)` or
+`restored.prefillKeyMargin(ids.slice(0, 2), 4096, 0.5)`.
+The effective weights and cache inheritance follow the top-1 API above.
+
+`retain` must be finite in (0, 1]. It specifies a **score gap**, not
+a router weight. For each query and head, compare the soft scores S
+and the unique winning expert's scores H, both including scaled QK and
+key lag. Among visible slots let a be the leader under H. Set T to
+`retain` times its lead over the runner-up. For every other slot j with
+`s = S[a] - S[j] < T`, the required pull toward the winner is at least
+`(T - s) / (H[a] - H[j] - s)`. Use the largest such bound, or zero
+if none. A tied router, tied leading slots or a single slot stays soft.
+Even at 1 the original mixture may already suffice.
+
+The kernel rechecks the gap after f32 rounding, increasing the pull
+slightly or falling back to the winner if needed. This costs an extra
+visible QK pass and scratch space linear in key count. It changes neither
+training nor checkpoint format. Protecting a slot does **not** guarantee
+an answer; see the [one-head replay](query_geometry_cue.md#can-a-mixture-keep-the-selected-key).
+
+### Read key strength relative to source radius
+
+Two prompts can have identical final queries but different assignments
+of strong keys to earlier source slots. To condition on this relation
+instead of the current query radius, start with the same six coefficients
+per head and change just the feature:
+
+```python
+tilt = blend.with_key_tilt()
+assert tilt.uses_key_tilt and not blend.uses_key_tilt
+loss = tilt.paired_loss_gradients(case["windows"], [2, 5], pair_mix=0.5)
+trained = loss.step_at_distance(0.125)
+payload, digest = trained.checkpoint_with_id()
+assert model.restore_query_blend(payload, digest).uses_key_tilt
+```
+
+In Rust use `blend.with_key_tilt()` and `tilt.uses_key_tilt()`. In WASM use
+`blend.withKeyTilt()` and the read-only `tilt.usesKeyTilt` property.
+This returns a new blend and **does not refit** existing slopes. Train from
+zero or use `tilt.calibrate_pairs(...)` on a separate calibration set.
+Calibrated and stability-filtered selectors keep the feature. Radial
+checkpoints keep their original bytes (`STQBLD01`). Key tilt uses
+`STQBLD02`, so older readers reject it rather than silently using radius.
+
+For position i, use only slots j < i in the same example and head.
+Let r[j] be the default radial feature of the source query Q[j], and
+s[j] = scale * dot(Q[i], K[max(0, j - lag)]), before any geometric bias.
+The selector input is:
+
+```text
+x = (dot(softmax(2*s), r) - dot(softmax(s), r)) / 2
+```
+
+Positive x means sharpening the read favors larger-radius sources.
+Fewer than two prior slots, equal scores or equal radii give zero.
+This diagnostic read does **not** double the actual attention scores.
+It adds a pass over prior keys (f64 dot products, one row of scratch
+scores), not another decoder or value read. Cached decoding reuses keys
+and charges one extra scalar per head and source slot. Experts and QKV
+stay frozen. The [fixed-query test](../crates/st-nn/examples/query_geometry_cue/paired/blend/assignment.rs)
+checks source-strength discrimination, not an improvement in answer quality.
+
+### Keep radius and add a key residual
+
+To keep a trained radial policy while adding information about the keys,
+start from a **radial** blend. Supply one finite extra slope per head and
+expert in the same order. Zero slopes preserve the starting mixture, not
+its compute cost. Both variants still make the extra key pass above.
+
+```python
+extra = [0.0] * (3 * 3)  # three heads, three experts
+joint = updated.with_key_residual(extra)
+control = updated.with_key_residual(extra, magnitude_only=True)
+assert joint.feature_kind == "radial_key_tilt"
+assert control.feature_kind == "radial_key_magnitude"
+fit = joint.paired_loss_gradients(case["windows"], [2, 5], pair_mix=0.5)
+next_blend = fit.step_at_distance(0.125)
+payload, digest = next_blend.checkpoint_with_id()
+assert model.restore_query_blend(payload, digest).feature_kind == joint.feature_kind
+```
+
+In Rust use `updated.with_key_residual(&extra, false)?` with
+`updated.key_residual_count()?` values. In WASM use
+`updated.withKeyResidual(new Float32Array(3 * heads), false)`. The boolean
+selects magnitude only when true. Read `feature_kind()` in Rust or
+`featureKind` in WASM to distinguish the modes. The older boolean
+`uses_key_tilt` is true for every key-aware mode; calling
+`with_key_tilt()` on those modes does not replace the selector.
+
+Parameters and gradients now contain nine values per head. Each expert
+has a triplet `[b, u, v]` with logit `b + u * radius + v * tilt` or
+`b + u * radius + v * abs(tilt)`. The magnitude control keeps the same
+parameter count but removes the sign of the tilt feature. Intercepts-only
+updates lock both slopes. The one-dimensional calibration below must run
+**before** adding a residual; the two-feature selector rejects it. The
+signed and magnitude checkpoint tags are `STQBLD03` and `STQBLD04`,
+respectively. The cache shares the tilt pass's radii. See the
+[paired comparison](query_geometry_cue.md#keep-radius-and-test-the-sign)
+for a case where lower loss did not change which pairs were solved.
+
+### Train only the key residual
+
+Use the same loss as above to take a different step. This keeps the
+learned radial policy recoverable, even across save and restore:
+
+```python
+adapted = fit.step_key_residual_at_distance(0.125)
+payload, digest = adapted.checkpoint_with_id()
+resumed = model.restore_query_blend(payload, digest)
+radial = resumed.without_key_residual()
+assert radial.checkpoint_with_id() == updated.checkpoint_with_id()
+```
+
+In Rust use `fit.step_key_residual_at_distance(0.125)?` and
+`resumed.without_key_residual()?`. In WASM use
+`fit.stepKeyResidualAtDistance(0.125)` and `resumed.withoutKeyResidual()`.
+Both operations return new objects and require a signed or magnitude
+residual. Rebuild the inference cache for the resulting blend.
+
+The update keeps only the gradient of `v` in each triplet, then normalizes
+once across all heads and experts. A key component within its reduction
+error is treated as zero. If none remain, a positive step fails; distance
+zero is a no-op. Use this method for **each** update intended to keep the
+anchor fixed. Removing the key column retains the **current** `b` and `u`;
+it cannot undo joint training. See the [matched continuation example](query_geometry_cue.md#branch-from-a-trained-radial-selector).
+
+### Let radius modulate the key response
+
+Start from the **signed** radial-plus-tilt blend `joint`, not the
+magnitude control. Let r be the bounded query feature
+`(norm(q)^2 - 1) / (norm(q)^2 + 1)` and t the signed key tilt.
+Each expert in a head now has four coefficients, in this order:
+
+|Mode|Selector logit|Checkpoint|
+|---|---|---|
+|`radial_key_interaction`|`b + u*r + v*t + w*r*t`|`STQBLD05`|
+|`radial_key_radius_squared`|`b + u*r + v*t + w*r*r`|`STQBLD06`|
+
+In the first mode the effective key slope is `v + w*r`, so it can
+change sign with radius. At unit query norm the new term vanishes.
+The second mode adds the same number of coefficients but keeps the key
+slope constant. Zero initialization preserves the signed mixture.
+
+```python
+interaction = joint.with_quadratic_residual(extra)
+square = joint.with_quadratic_residual(extra, radius_squared=True)
+loss = interaction.paired_loss_gradients(case["windows"], [2, 5], pair_mix=0.5)
+adapted = loss.step_quadratic_residual_at_distance(0.125)
+saved = model.restore_query_blend(*adapted.checkpoint_with_id())
+assert saved.without_quadratic_residual().checkpoint_with_id() == joint.checkpoint_with_id()
+```
+
+In Rust use `joint.with_quadratic_residual(&extra, false)?`, with
+`joint.quadratic_residual_count()?` finite values, one per head and expert.
+Use `loss.step_quadratic_residual_at_distance(0.125)?` and
+`saved.without_quadratic_residual()?`. In WASM use
+`joint.withQuadraticResidual(new Float32Array(3 * heads), false)`,
+`loss.stepQuadraticResidualAtDistance(0.125)` and
+`saved.withoutQuadraticResidual()`. Pass true for the squared-radius control.
+
+The dedicated step changes only w. Positive distance requires a resolved
+nonzero gradient on that column. Ordinary steps train all four columns;
+removing w then keeps the **current** b, u and v. Remove w first to use
+the two-feature key-only step or strip the key column. Rebuild the cache
+for a changed blend. Both forms also support relative-cost teaching,
+top-1 inference and cached suffixes. See the [matched experiment](query_geometry_cue.md#does-radius-change-the-key-response).
+
+### Teach relative expert costs
+
+Instead of backpropagating the mixed decoder loss, use the three frozen
+experts as teachers. Pack each matched change as four windows in the order
+`A0, A1, B0, B1`. Each window ends in an answer. The two answers must
+differ within a pair and agree across the change, in order. The caller
+must ensure the contexts really are matched. Supply 1 to 1,024 blocks,
+each row at least two tokens long.
+
+```python
+# Two questions per context. Here B exchanges the positions of tokens 2 and 3.
+windows = [1, 2, 3, 4, 5, 6, 2, 3, 4, 7,
+           1, 3, 2, 4, 5, 6, 3, 2, 4, 7]
+teach = joint.expert_contrast_gradients(
+    windows, [4, 5], pair_mix=0.5, contrast_mix=0.5,
+)
+print(teach.expert_pair_risks)  # two triples in blend order
+trained = teach.step_at_distance(0.125)
+```
+
+In Rust use `joint.expert_contrast_gradients(&windows, [4, 5], 0.5, 0.5)?`
+and `teach.expert_pair_risks()`. In WASM use
+`joint.expertContrastGradients(Uint32Array.from(windows), 4, 5, 0.5, 0.5)`
+and `teach.expertPairRisks`. Risks are flat f64 values of shape
+`[rows / 2, 3]`, absent on ordinary losses (None or undefined).
+
+For each expert, risk R mixes mean full-vocabulary CE with the binary
+loss of the weaker answer margin, weighted by `pair_mix`. Each head gets
+the same whole-expert risks, not an estimate of that head's causal effect.
+For each cue, head and unordered expert pair (i, j), the selector logits
+z should satisfy `z_i - z_j = R_j - R_i`. Let e be left minus right.
+Average the following over blocks, cues, heads and expert pairs:
+
+```text
+(1 - c) * (e_A^2 + e_B^2) / 4 + c * (e_A - e_B)^2 / 2
+```
+
+Both mixes are in [0, 1]. At `c = contrast_mix = 1` the intercept and
+any unchanged features cancel exactly. No positive-length step is possible
+if the entire gradient vanishes. This is a regression loss, **not NLL**.
+It requires three separate expert passes per batch and differentiates only
+the selector. Inference and checkpoint formats do not change. See the
+[matched comparison](query_geometry_cue.md#teach-the-selector-on-matched-changes)
+for a case where teaching increased error.
+
+### Teach risk ratios instead of differences
+
+When risks vary substantially across contexts, an absolute gap of one
+can mean either a small or a large relative improvement. On the same
+matched rows, change only the target for each expert logit gap:
+
+```python
+relative = joint.expert_log_risk_gradients(
+    windows, [4, 5], pair_mix=0.5, contrast_mix=0.5, offset=1/256,
+)
+assert relative.expert_pair_risks == teach.expert_pair_risks
+trained = relative.step_at_distance(0.125)
+```
+
+In Rust use `joint.expert_log_risk_gradients(&windows, [4, 5], 0.5, 0.5, 1. / 256.)?`.
+In WASM use `joint.expertLogRiskGradients(Uint32Array.from(windows), 4, 5, 0.5, 0.5, 1/256)`.
+
+The target for `z_i - z_j` is now `log((R_j + offset) / (R_i + offset))`.
+Apply the offset **after** mixing the two costs, before taking the
+contrast across contexts. It keeps zero risk finite and limits sensitivity
+to small risks. Use a finite offset in `[f32::MIN_POSITIVE, f32::MAX]`.
+Multiplying both risks and the offset by the same positive factor preserves
+the target; multiplying only the risks generally does not. This option
+does not change raw risk observations, checkpoint formats, or inference.
+Measure soft and selected reads separately: in the [synthetic comparison](query_geometry_cue.md#does-relative-risk-change-the-midpoint)
+the same change helped one and hurt the other.
+
+### Inspect the scale of the selector inputs
+
+The default step uses the raw gradient. To test whether a small feature is
+limiting the response, compare two directions from the **same** loss:
+
+```python
+print(fit.feature_mean_squares)  # [radius^2, tilt^2] averaged per head
+plain = fit.step_at_distance(0.125)
+scaled = fit.step_rms_at_distance(0.125, damping=1/256)
+```
+
+In Rust use `fit.feature_mean_squares()` and
+`fit.step_rms_at_distance(0.125, 1. / 256.)?`. In WASM use
+`fit.featureMeanSquares` (a Float64Array) and
+`fit.stepRmsAtDistance(0.125, 1/256)`. This works for all six feature
+kinds. The flat array has one value per slope per head, **not** per expert.
+Only queries with a supervised shifted label contribute to these uncentered
+second moments. Paired training uses the last prompt position in each row.
+The gradient still includes indirect paths through earlier queries.
+
+The step divides each slope gradient by `mean(x*x) + damping` and the
+intercept gradient by `1 + damping`. This is a diagonal change of
+coordinates: dividing the feature by a damped RMS contributes one factor
+and mapping the step back contributes another. Damping must be positive
+and in the normal f32 range. The direction is then normalized across all
+heads to the requested L2 distance in **stored coefficients**, not logits.
+The optimizer uses the current batch, with no running state or inference
+transform. Resume with the same batching and damping.
+
+This is an experimental control, not a recommended replacement for the
+default step. It can shift most of the update away from the intercepts.
+See the [matched comparison](query_geometry_cue.md#does-rescaling-help-routing).
+
+### Account for correlated selector inputs
+
+Compare diagonal scaling with a full feature metric on the same batch:
+
+```python
+loss = interaction.paired_loss_gradients(case["windows"], [2, 5], pair_mix=0.5)
+print(loss.feature_gram[:16])  # first head, [1, r, t, r*t] on both axes
+diagonal = loss.step_rms_at_distance(0.125, damping=1/256)
+full = loss.step_gram_at_distance(0.125, damping=1/256)
+```
+
+In Rust use `loss.feature_gram()` and
+`loss.step_gram_at_distance(0.125, 1. / 256.)?`. In WASM use
+`loss.featureGram` (Float64Array) and `loss.stepGramAtDistance(0.125, 1/256)`.
+All modes return a flat, row-major matrix per head, with one row and
+column per coefficient of **one** expert, including the intercept.
+The radial odd and even selectors use 5 by 5 matrices.
+The diagonal after the intercept is exactly `feature_mean_squares`.
+
+For each head, G is the uncentered mean of `x x^T` over the supervised
+queries above. Expert teaching uses the final prompt query in each row,
+not differences between matched rows. This is neither a Fisher matrix
+nor the decoder Hessian. Solve `(G + damping I) d = gradient` for each
+expert with one Cholesky factor per head. The negative direction is
+normalized once across all heads and experts to the requested distance.
+Use finite damping in `[f32::EPSILON, f32::MAX]`, even for one-row batches.
+
+Correlations can move a coefficient whose raw gradient was zero, including
+the intercept under pure contrast. Do not use this step to freeze a column.
+It returns a new blend with no running state. Rebuild any KV cache for
+the changed blend. See the [fixed-distance comparison](query_geometry_cue.md#does-the-full-feature-metric-help).
+
+### Preserve the slope budget
+
+To redistribute the ordinary step among slopes without taking
+distance from the intercepts, compare proposals on the **same** loss:
+
+```python
+plain = fit.step_at_distance(0.125)
+balanced = fit.step_slope_rms_at_distance(0.125, damping=1/256)
+assert balanced.parameters[::3] == plain.parameters[::3]  # dual-feature blend
+```
+
+In Rust use `fit.step_slope_rms_at_distance(0.125, 1. / 256.)?`; in WASM
+use `fit.stepSlopeRmsAtDistance(0.125, 1/256)`. For each head, let g
+contain all slope gradients across the three experts (six for a dual
+blend, nine for a quadratic blend). Divide them by
+their respective damped second moments as above to obtain v. Replace g
+with `v * (norm(g) / norm(v))`, leaving the three intercepts alone.
+Normalize the whole step with the **original** gradient norm. This keeps
+each head's slope travel before f32 rounding and the stored intercepts
+of the plain proposal. A zero block or a nonzero slope within the
+reduction error bound leaves the head unchanged. A one-feature selector
+takes the ordinary step; it needs no redistribution.
+
+The constraint is local. Different slope updates can change subsequent
+gradients, including those of the intercepts. The
+[slope comparison](query_geometry_cue.md#preserve-intercepts-per-step)
+shows why the final intercepts need not agree. This method does not
+freeze parameters or require a second optimizer checkpoint.
+
+### Calibrate on separate question pairs
+
+Use a disjoint calibration set if the learned selector barely moves. No
+answer tokens, routing hints or group IDs are needed at inference. The
+following **interface example** uses the three-head fixture above. Its
+made-up tokens do not constitute a language benchmark.
+
+```python
+# Eight adjacent pairs; each question ends with its own one-token answer.
+windows = [t for i in range(8) for t in (1, 2, 3, i, i, 6, 2, 3, i, i + 1)]
+fit = blend.calibrate_pairs(windows, [16, 5], pair_mix=0.5)
+assert len(fit.features) == 16 * 3 and len(fit.risks) == 8 * 3
+best_single = (axis, tangent, ball)[fit.best_expert]
+selected = fit.selector()
+swapped = fit.selector(swapped=True)
+payload, digest = selected.checkpoint_with_id()
+deployed = model.restore_query_blend(payload, digest)
+```
+
+In Rust use `let fit = blend.calibrate_pairs(&windows, [16, 5], 0.5)?;`
+and `fit.selector(false)`. WASM exposes `calibratePairs(ids, 16, 5, 0.5)`,
+`bestExpert`, `features`, `risks`, `choices` and `selector(false)`. Free
+both the calibration handle and the selectors. Calibration replaces the
+outer selector, ignoring its previous coefficients. It never updates the
+experts. The checkpoint stores the resulting blend, not any labeled data.
+
+- Provide 4 to 2,048 intact pairs in one rectangular batch (also subject
+  to the decoder's existing limits). Adjacent targets must differ. All
+  three experts score every prefix independently. Each target is stripped
+  before running the decoder. Flat `features[rows, heads]` contains x at
+  the last prompt position. Flat `risks[pairs, 3]` contains f64 costs
+  using the same CE/weakest-lane mixture as the paired training objective.
+- For each head, group questions by **pair-mean** x at the nearest gap
+  to the median. Do not separate ties; retain at least two pairs and at
+  least one quarter of all pairs per group. Choose the lowest-cost expert
+  per side, breaking ties in call order. Flat `choices[heads, 2]` lists
+  the low and high IDs. The split uses whole-expert costs as a proxy;
+  it does not measure a head's isolated effect.
+- Without a distinct, improving split, or if the two feature means differ
+  by less than 1/4096, use the best single on both sides (constant logits
+  +6 for that expert and -6 otherwise, not an exact one-hot routing).
+  Otherwise the low and high logits cross at the gap midpoint with slopes
+  of opposite sign and magnitude log(9) divided by the group-mean span.
+  The remaining logit is -6. Swapping exchanges the two chosen experts.
+- At inference each head uses its own query and, for key tilt, its
+  strict prefix. No paired prompt or lookahead is required. Judge the soft
+  selector against the actual best calibration single, learned selector
+  and swapped control on a third, untouched split. A better calibration
+  objective does not establish better held-out predictions.
+
+### Keep only switches that survive every block omission
+
+When related questions share a story, put them in consecutive blocks
+**before** calibration. For example, two questions about an assignment
+and two questions about its reversal form a single block of two pairs.
+Choose the block layout before looking at the results. Using the eight
+pairs in the API example above:
+
+```python
+support = fit.block_stability(pairs_per_block=2)
+assert support.blocks == 4
+print(support.agreements)  # matching refits per head, out of four
+print(support.choices)     # effective low/high expert IDs
+guarded = support.selector()
+control = support.selector(swapped=True)
+payload, digest = guarded.checkpoint_with_id()
+deployed = model.restore_query_blend(payload, digest)
+```
+
+In Rust use `let support = fit.block_stability(2)?;` and
+`support.selector(false)`. WASM exposes `fit.blockStability(2)`,
+`support.blocks`, `support.agreements`, `support.choices` and
+`support.selector(false)`. Free the stability handle and each returned
+selector independently. The original `fit.selector()` is unchanged.
+
+Rust reuses the saved features and risks, not another decoder pass.
+For each omitted block it refits both the best single and each head's
+cut. A head keeps its **full-data** switch and coefficients only when
+every refit chooses the same ordered low/high IDs as the original.
+Otherwise it uses the full-data best single with the constant logits
+above. Swapping affects only surviving switches. The returned blend
+supports the usual training, prefill and checkpoint paths; neither
+omission counts nor calibration labels are needed for inference.
+Further training can change those coefficients.
+
+Block size is in **pairs**, not rows. It must be positive, divide the
+pair count evenly and leave at least four pairs after each omission.
+The work limit is `pairs * blocks * heads <= 2^24`. The agreement count
+measures ID stability, not stability of the cut or accuracy. Compare
+the guarded blend, original blend and best single on separate inputs.
 
 ## Accumulate query gradients across microbatches
 

@@ -25,11 +25,22 @@ pub const DIRECTION_CUES: [usize; 4] = [18, 19, 49, 50];
 pub const OBLIQUE_VOCAB: usize = DIRECTION_VOCAB + 6;
 pub const OBLIQUE_AXES: [[f32; 2]; 3] = [[1., 0.], [0.8, 0.6], [0.8, -0.6]];
 pub const INNER: usize = 18;
-const OUTER: usize = 19;
+pub const OUTER: usize = 19;
 pub const READ: usize = 20;
+// In the assignment control each read radius is a token of the same decoder.
+pub const ASSIGNMENT_Q: [f32; 12] = [
+    0.60, 0.90, 1.30, 0.62, 0.74, 0.85, 0.96, 1.10, 1.26, 0.68, 0.93, 1.15,
+];
+pub const KEY_OFFSETS: [f32; 6] = [-1., 0., -0.5, 1., 0., 0.5];
+pub const ASSIGNMENT_VOCAB: usize = READ + ASSIGNMENT_Q.len();
+pub const PRESSURE_Q: [f32; 5] = [0.70, 1.30, 0.80, 1.00, 1.20];
+pub const PRESSURE_LEVELS: usize = 4;
+pub const PRESSURE_CUE: usize = 6 + 2 * PRESSURE_LEVELS * 12;
+pub const PRESSURE_READ: usize = PRESSURE_CUE + 2;
+pub const PRESSURE_VOCAB: usize = PRESSURE_READ + PRESSURE_Q.len();
 pub type Row = [usize; 5];
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 pub struct Order {
     pub seed: u64,
     pub indices: Vec<usize>,
@@ -72,7 +83,41 @@ pub fn build_with_seeds(seeds: [u64; 3]) -> CausalLmResult<(NativeCausalLm, Fixt
 }
 
 pub fn decoder(rotated: bool) -> CausalLmResult<(NativeCausalLm, serde_json::Value, String)> {
-    configured_decoder(Projection::Distance { rotated })
+    configured_decoder(Projection::Distance { rotated, read: 0.9 })
+}
+
+pub fn radial_decoder(read: f32) -> CausalLmResult<(NativeCausalLm, serde_json::Value, String)> {
+    configured_decoder(Projection::Distance {
+        rotated: false,
+        read,
+    })
+}
+
+pub fn assignment_decoder() -> CausalLmResult<(NativeCausalLm, serde_json::Value, String)> {
+    configured_decoder(Projection::Assignment)
+}
+
+pub fn pressure_decoder() -> CausalLmResult<(NativeCausalLm, serde_json::Value, String)> {
+    configured_decoder(Projection::Pressure)
+}
+
+pub fn compass_decoder(
+    radius: f32,
+    quarter: bool,
+) -> CausalLmResult<(NativeCausalLm, serde_json::Value, String)> {
+    configured_decoder(Projection::Compass { radius, quarter })
+}
+
+pub fn compass_training_archive() -> CausalLmResult<Vec<u8>> {
+    archive(Projection::Compass {
+        radius: 1.,
+        quarter: false,
+    })
+}
+
+pub fn pressure_token(symbol: usize, outer: bool, level: usize, strong: bool) -> usize {
+    let band = 2 * (level - 1) + usize::from(strong);
+    6 + 12 * band + 6 * usize::from(outer) + symbol
 }
 
 pub fn angle_decoder(
@@ -123,7 +168,10 @@ pub fn oblique_decoder(
 
 #[derive(Clone, Copy)]
 enum Projection {
-    Distance { rotated: bool },
+    Distance { rotated: bool, read: f32 },
+    Assignment,
+    Pressure,
+    Compass { radius: f32, quarter: bool },
     Angle { transfer: bool },
     Balance { transfer: bool },
     Strata { transfer: bool },
@@ -145,6 +193,8 @@ impl Projection {
     fn vocab(self) -> usize {
         match self {
             Self::Distance { .. } => VOCAB,
+            Self::Assignment => ASSIGNMENT_VOCAB,
+            Self::Pressure | Self::Compass { .. } => PRESSURE_VOCAB,
             Self::Angle { .. } => ANGLE_VOCAB,
             Self::Balance { .. } => BALANCE_VOCAB,
             Self::Strata { .. } => STRATA_VOCAB,
@@ -160,12 +210,18 @@ impl Projection {
 fn configured_decoder(
     projection: Projection,
 ) -> CausalLmResult<(NativeCausalLm, serde_json::Value, String)> {
+    load_decoder(projection.vocab(), archive(projection)?)
+}
+
+pub(crate) fn load_decoder(
+    vocab: usize,
+    bytes: Vec<u8>,
+) -> CausalLmResult<(NativeCausalLm, serde_json::Value, String)> {
     let config = json!({
-        "model_type":"gpt2", "vocab_size":projection.vocab(), "n_positions":8,
+        "model_type":"gpt2", "vocab_size":vocab, "n_positions":8,
         "n_embd":WIDTH, "n_head":1, "n_layer":1, "n_inner":WIDTH,
         "tie_word_embeddings":false, "layer_norm_epsilon":1.0/12.0
     });
-    let bytes = archive(projection)?;
     let archive_sha256 = format!("{:x}", Sha256::digest(&bytes));
     let weights = SafeTensorArchive::from_owned_bytes(bytes, Default::default())?;
     let model = NativeCausalLm::from_gpt2_json(
@@ -199,29 +255,62 @@ pub fn rows() -> (Vec<Row>, Vec<Row>) {
     (train, test)
 }
 
-fn archive(projection: Projection) -> CausalLmResult<Vec<u8>> {
-    let vocab = projection.vocab();
-    let mut tensors = BTreeMap::new();
-    let mut add = |name: &str, shape: Vec<usize>, values: Vec<f32>| {
-        let bytes: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
-        tensors.insert(name.to_owned(), (shape, bytes));
+// Preserve embedding norm while crossing symbol, role and key strength.
+// Pair 3 carries only the key offset. Pair 11 fills the remaining norm.
+fn pressure_embeddings(embeddings: &mut [f32]) {
+    let mut put = |id: usize, pair: usize, x: f32| {
+        let k = id * WIDTH + 2 * pair;
+        embeddings[k..k + 2].copy_from_slice(&[x, -x]);
     };
-    // Two active +/- pairs per input: role and symbol (or neutral pair 11).
-    // Variance 4/24 plus epsilon 1/12 gives LN scale 2.
-    let mut embeddings = vec![0.; vocab * WIDTH];
-    let mut head = vec![0.; vocab * WIDTH];
-    for token in 6..VOCAB {
-        let (role, symbol) = match token {
-            6..=11 => (0, token - 6 + 5),
-            12..=17 => (1, token - 12 + 5),
-            _ => (token - INNER + 2, 11),
-        };
-        for pair in [role, symbol] {
-            let k = token * WIDTH + 2 * pair;
-            embeddings[k..k + 2].copy_from_slice(&[1., -1.]);
+    for level in 1..=PRESSURE_LEVELS {
+        for strong in [false, true] {
+            let offset = level as f32 * if strong { 0.125 } else { -0.125 };
+            for outer in [false, true] {
+                for symbol in 0..6 {
+                    let id = pressure_token(symbol, outer, level, strong);
+                    put(id, usize::from(outer), 1.);
+                    put(id, 5 + symbol, 0.5);
+                    put(id, 3, offset);
+                    put(id, 11, (0.75 - offset * offset).sqrt());
+                }
+            }
         }
     }
+    for (i, sign) in [1., -1.].into_iter().enumerate() {
+        put(PRESSURE_CUE + i, 2, sign);
+        put(PRESSURE_CUE + i, 11, 1.);
+    }
+    for (i, &q) in PRESSURE_Q.iter().enumerate() {
+        put(PRESSURE_READ + i, 4, q);
+        put(PRESSURE_READ + i, 11, (2. - q * q).sqrt());
+    }
+}
 
+fn archive(projection: Projection) -> CausalLmResult<Vec<u8>> {
+    let vocab = projection.vocab();
+    // Squared norm 4 with opposite channel pairs gives LN scale 2
+    // (variance 4/24 plus epsilon 1/12).
+    let mut embeddings = vec![0.; vocab * WIDTH];
+    let mut head = vec![0.; vocab * WIDTH];
+    let pressure = matches!(
+        projection,
+        Projection::Pressure | Projection::Compass { .. }
+    );
+    if pressure {
+        pressure_embeddings(&mut embeddings);
+    } else {
+        for token in 6..VOCAB {
+            let (role, symbol) = match token {
+                6..=11 => (0, token - 6 + 5),
+                12..=17 => (1, token - 12 + 5),
+                _ => (token - INNER + 2, 11),
+            };
+            for pair in [role, symbol] {
+                let k = token * WIDTH + 2 * pair;
+                embeddings[k..k + 2].copy_from_slice(&[1., -1.]);
+            }
+        }
+    }
     // Conv1D layout [input, Q | K | V]. Cues carry no value. Only
     // the tilted read has a component along the cue axis.
     let mut qkv = vec![0.; WIDTH * 3 * WIDTH];
@@ -310,15 +399,49 @@ fn archive(projection: Projection) -> CausalLmResult<Vec<u8>> {
             qkv[row(pair) + WIDTH + 3] = 24.;
         }
     } else {
-        for (pair, q) in [(0, 0.25), (1, 2.5), (4, 0.9)] {
+        let (rotated, read) = match projection {
+            Projection::Distance { rotated, read } => (rotated, read),
+            Projection::Pressure | Projection::Compass { .. } => (false, 1.),
+            Projection::Assignment => {
+                for (i, &q) in ASSIGNMENT_Q.iter().enumerate() {
+                    // Fixed embedding norm and LN scale; only pair 4 contributes to Q.
+                    let k = (READ + i) * WIDTH;
+                    let neutral = (2. - q * q).sqrt();
+                    embeddings[k + 8..k + 10].copy_from_slice(&[q, -q]);
+                    embeddings[k + 22..k + 24].copy_from_slice(&[neutral, -neutral]);
+                }
+                for (i, &offset) in KEY_OFFSETS.iter().enumerate() {
+                    qkv[row(5 + i) + WIDTH] = offset / 2.;
+                }
+                (false, 1.)
+            }
+            _ => unreachable!(),
+        };
+        let (first, second) = match projection {
+            Projection::Compass { radius, .. } => (radius, -radius),
+            _ => (0.25, 2.5),
+        };
+        for (pair, q) in [(0, first), (1, second), (4, read)] {
             qkv[row(pair)] = q / 2.;
         }
         qkv[row(2) + 1] = 2.;
-        qkv[row(3) + 1] = -2.;
+        if pressure {
+            qkv[row(3) + WIDTH] = 4.;
+        } else {
+            qkv[row(3) + 1] = -2.;
+        }
         for pair in [0, 1] {
             qkv[row(pair) + WIDTH] = 16.;
         }
-        if matches!(projection, Projection::Distance { rotated: true }) {
+        if matches!(projection, Projection::Compass { quarter: true, .. }) {
+            // Rotate the role and read direction together. Leave cue e1 and V alone.
+            for row in qkv.chunks_exact_mut(3 * WIDTH) {
+                for base in [0, WIDTH] {
+                    (row[base], row[base + 2]) = (-row[base + 2], row[base]);
+                }
+            }
+        }
+        if rotated {
             // Givens rotations in planes (0,2) and (1,3). Change Q and K
             // in the frozen projection, never V or the learned parameters.
             for row in qkv.chunks_exact_mut(3 * WIDTH) {
@@ -335,10 +458,26 @@ fn archive(projection: Projection) -> CausalLmResult<Vec<u8>> {
     for symbol in 0..6 {
         let k = 2 * (5 + symbol);
         let v = row(5 + symbol) + 2 * WIDTH + k;
-        qkv[v..v + 2].copy_from_slice(&[0.5, -0.5]);
+        let gain = if pressure { 1. } else { 0.5 };
+        qkv[v..v + 2].copy_from_slice(&[gain, -gain]);
         let h = symbol * WIDTH + k;
         head[h..h + 2].copy_from_slice(&[2., -2.]);
     }
+    pack_decoder(vocab, embeddings, qkv, head)
+}
+
+/// One attention block with identity output projection, zero MLP and untied head.
+pub(crate) fn pack_decoder(
+    vocab: usize,
+    embeddings: Vec<f32>,
+    qkv: Vec<f32>,
+    head: Vec<f32>,
+) -> CausalLmResult<Vec<u8>> {
+    let mut tensors = BTreeMap::new();
+    let mut add = |name: &str, shape: Vec<usize>, values: Vec<f32>| {
+        let bytes: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+        tensors.insert(name.to_owned(), (shape, bytes));
+    };
     add("wte.weight", vec![vocab, WIDTH], embeddings);
     add("wpe.weight", vec![8, WIDTH], vec![0.; 8 * WIDTH]);
     add("lm_head.weight", vec![vocab, WIDTH], head);
@@ -373,6 +512,26 @@ fn archive(projection: Projection) -> CausalLmResult<Vec<u8>> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn pressure_is_independent_of_role_and_symbol() -> CausalLmResult<()> {
+        check_projection(Projection::Pressure, false, &[])
+    }
+
+    #[test]
+    fn compass_preserves_cue_keys_and_values_in_the_rotated_frame() -> CausalLmResult<()> {
+        for radius in [1., 0.25, 2.5] {
+            for quarter in [false, true] {
+                check_projection(Projection::Compass { radius, quarter }, false, &[])?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn assignment_read_tokens_change_q_without_supplying_keys_or_values() -> CausalLmResult<()> {
+        check_projection(Projection::Assignment, false, &[])
+    }
 
     #[test]
     fn angle_archive_has_unit_queries_and_tied_candidate_keys() -> CausalLmResult<()> {
@@ -465,6 +624,59 @@ mod tests {
             out
         };
         let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        if matches!(
+            projection,
+            Projection::Pressure | Projection::Compass { .. }
+        ) {
+            let (axis, positive, negative) = match projection {
+                Projection::Compass { radius, quarter } => {
+                    (if quarter { 2 } else { 0 }, radius, -radius)
+                }
+                _ => (0, 0.25, 2.5),
+            };
+            for id in 6..PRESSURE_VOCAB {
+                let mut expected = vec![0.; 3 * WIDTH];
+                if id < PRESSURE_CUE {
+                    let band = (id - 6) / 12;
+                    let level = (band / 2 + 1) as f32;
+                    expected[axis] = if (id - 6) % 12 < 6 {
+                        positive
+                    } else {
+                        negative
+                    };
+                    expected[WIDTH + axis] = 32. + if band % 2 == 0 { -level } else { level };
+                    let k = 2 * WIDTH + 2 * (5 + (id - 6) % 6);
+                    expected[k..k + 2].copy_from_slice(&[1., -1.]);
+                } else if id < PRESSURE_READ {
+                    expected[1] = if id == PRESSURE_CUE { 4. } else { -4. };
+                } else {
+                    expected[axis] = PRESSURE_Q[id - PRESSURE_READ];
+                }
+                assert!(
+                    project(id)
+                        .iter()
+                        .zip(expected)
+                        .all(|(&x, y)| (x - y).abs() < 1e-5),
+                    "id {id}"
+                );
+            }
+            return Ok(());
+        }
+        if matches!(projection, Projection::Assignment) {
+            for (i, &q) in ASSIGNMENT_Q.iter().enumerate() {
+                let z = project(READ + i);
+                assert!((z[0] - q).abs() < 1e-6);
+                assert!(z[1..].iter().all(|&v| v == 0.));
+            }
+            for (i, &bias) in KEY_OFFSETS.iter().enumerate() {
+                for (id, q) in [(6 + i, 0.25), (12 + i, 2.5)] {
+                    let z = project(id);
+                    assert_eq!(z[0], q);
+                    assert_eq!(z[WIDTH], 32. + bias);
+                }
+            }
+            return Ok(());
+        }
         if matches!(projection, Projection::Directions { .. }) {
             for (i, token) in DIRECTION_CUES.into_iter().enumerate() {
                 let z = project(token);
