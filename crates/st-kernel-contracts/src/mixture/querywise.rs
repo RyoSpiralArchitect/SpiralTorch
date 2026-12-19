@@ -1,6 +1,10 @@
 //! Query-local convex routing. Each batch/head/query has its own logits;
 //! the selected mixture is shared only over that query's keys.
 use super::{HeadwiseMixtureForward, HeadwiseMixtureSpec, MixtureError};
+use crate::{
+    attention::{AttentionError, AttentionSpec, ScorePullback},
+    compensated::Sum,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuerywiseMixtureSpec {
@@ -28,6 +32,24 @@ impl QuerywiseMixtureSpec {
     pub fn shape(self) -> [usize; 5] {
         self.shape
     }
+    /// Attention-local weights or logits in logical order.
+    pub fn logits_shape(self) -> [usize; 4] {
+        let [b, h, q, _, k] = self.shape;
+        [b, h, q, k]
+    }
+    /// Output of the tokenwise router, with the head and component axes fused.
+    pub fn projection_shape(self) -> [usize; 3] {
+        let [b, h, q, _, k] = self.shape;
+        [b, q, h * k]
+    }
+    // Map a logical [batch,head,query] group to a contiguous projection row.
+    // Nonzero axes and the full product were checked by new().
+    fn projection_row(self, group: usize) -> usize {
+        let [_, heads, queries, _, _] = self.shape;
+        let bh = group / queries;
+        let query = group % queries;
+        (bh / heads * queries + query) * heads + bh % heads
+    }
     /// Equivalent contiguous `[1,B*H*Q,S,K]` contract; no numerical reinterpretation.
     pub fn grouped_spec(self) -> HeadwiseMixtureSpec {
         self.grouped
@@ -51,6 +73,7 @@ impl QuerywiseMixtureSpec {
 
 #[derive(Clone, Debug)]
 pub struct QuerywiseMixtureForward {
+    spec: QuerywiseMixtureSpec,
     inner: HeadwiseMixtureForward,
 }
 
@@ -60,6 +83,14 @@ pub struct QuerywiseMixtureVjp {
     pub logits: Vec<f32>,
 }
 
+#[derive(Debug)]
+pub struct QuerywiseProjectionVjp {
+    /// Component gradient in `[B,H,Q,S,K]` order.
+    pub input: Vec<f32>,
+    /// Tokenwise linear output gradient in `[B,Q,H*K]` order.
+    pub projection: Vec<f32>,
+}
+
 impl QuerywiseMixtureForward {
     pub fn new(
         spec: QuerywiseMixtureSpec,
@@ -67,8 +98,29 @@ impl QuerywiseMixtureForward {
         logits: &[f32],
     ) -> Result<Self, MixtureError> {
         Ok(Self {
+            spec,
             inner: HeadwiseMixtureForward::new(spec.grouped_spec(), input, logits)?,
         })
+    }
+    /// Read `[B,Q,H*K]` without allocating a transposed copy. As with
+    /// `new`, weights remain `[B,H,Q,K]` and outputs remain `[B,H,Q,S]`.
+    pub fn from_projection(
+        spec: QuerywiseMixtureSpec,
+        input: &[f32],
+        projection: &[f32],
+    ) -> Result<Self, MixtureError> {
+        Ok(Self {
+            spec,
+            inner: HeadwiseMixtureForward::from_rows(
+                spec.grouped_spec(),
+                input,
+                projection,
+                |g| spec.projection_row(g),
+            )?,
+        })
+    }
+    pub fn spec(&self) -> QuerywiseMixtureSpec {
+        self.spec
     }
     pub fn output(&self) -> &[f32] {
         self.inner.output()
@@ -85,11 +137,181 @@ impl QuerywiseMixtureForward {
             logits: g.logits,
         })
     }
+
+    /// Return the derivative in projection order, regardless of which
+    /// constructor supplied the logits. No intermediate logit transpose.
+    pub fn backward_projection(
+        &self,
+        seed: &[f32],
+    ) -> Result<QuerywiseProjectionVjp, MixtureError> {
+        let g = self
+            .inner
+            .backward_rows(seed, |h| self.spec.projection_row(h))?;
+        Ok(QuerywiseProjectionVjp {
+            input: g.input,
+            projection: g.logits,
+        })
+    }
+    /// Frozen-QKV read pullback. Accumulate each component's response over
+    /// visible keys *before* narrowing. A shared key-independent bias cannot
+    /// drive the router, even when the rounded pair gradients do not sum to zero.
+    pub fn backward_attention(
+        &self,
+        attention: AttentionSpec,
+        query: &[f32],
+        key: &[f32],
+        value: &[f32],
+        upstream: &[f32],
+        lag: usize,
+    ) -> Result<QuerywiseProjectionVjp, AttentionError> {
+        let [b, h, q, s, k] = self.spec.shape();
+        if attention.pair_bias_shape() != [b, h, q, s] {
+            return Err(AttentionError::BiasShape);
+        }
+        let scores = ScorePullback::new(
+            attention,
+            query,
+            key,
+            value,
+            None,
+            Some(self.output()),
+            upstream,
+            lag,
+        )?;
+        let mut input = vec![0.; self.spec.len()];
+        let mut projection = vec![0.; self.spec.router_len()];
+        let mut responses: [Sum; super::MAX_COMPONENTS] = Default::default();
+        let mut total = Sum::default();
+        scores.visit::<true>(|ds| {
+            let weights = &self.weights()[ds.row * k..(ds.row + 1) * k];
+            let first = (ds.row * s + ds.slot) * k;
+            let score_grad = ds.derivative();
+            for (i, &w) in weights.iter().enumerate() {
+                let dx = (score_grad * f64::from(w)) as f32;
+                if !dx.is_finite() {
+                    return Err(AttentionError::NonFinite);
+                }
+                input[first + i] = dx;
+                responses[i].add_scaled(ds.numerator, f64::from(self.inner.input[first + i]));
+            }
+            if ds.last_visible {
+                let base = self.spec.projection_row(ds.row) * k;
+                // Same pairwise softmax identity as backward_projection,
+                // with a shared denominator for the whole attention row.
+                for (i, &wi) in weights.iter().enumerate() {
+                    total.clear();
+                    for (j, &wj) in weights.iter().enumerate() {
+                        if i != j {
+                            let weight = f64::from(wi) * f64::from(wj);
+                            total.add_scaled(&responses[i], weight);
+                            total.add_scaled(&responses[j], -weight);
+                        }
+                    }
+                    let grad = (total.total() / ds.denominator) as f32;
+                    if !grad.is_finite() {
+                        return Err(AttentionError::NonFinite);
+                    }
+                    projection[base + i] = grad;
+                }
+                for response in &mut responses[..k] {
+                    response.clear();
+                }
+            }
+            Ok(())
+        })?;
+        Ok(QuerywiseProjectionVjp { input, projection })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_pullback_preserves_equal_sized_head_and_query_axes() {
+        let spec = QuerywiseMixtureSpec::new([1, 2, 2, 1, 2]).unwrap();
+        let x = [0., 2., 0., 4., 0., 8., 0., 16.];
+        let f = QuerywiseMixtureForward::from_projection(spec, &x, &[0.; 8]).unwrap();
+        assert_eq!(f.output(), [1., 2., 4., 8.]);
+        let g = f.backward_projection(&[1.; 4]).unwrap();
+        assert_eq!(g.input, [0.5; 8]);
+        assert_eq!(g.projection, [-0.5, 0.5, -2., 2., -1., 1., -4., 4.]);
+        assert_eq!(
+            f.backward(&[1.; 4]).unwrap().logits,
+            [-0.5, 0.5, -1., 1., -2., 2., -4., 4.]
+        );
+        let m = f32::MAX;
+        let selected =
+            QuerywiseMixtureForward::from_projection(spec, &x, &[0., 0., m, -m, -m, m, 0., 0.])
+                .unwrap();
+        assert_eq!(selected.output(), [1., 4., 0., 8.]);
+        assert_eq!(selected.weights(), [0.5, 0.5, 0., 1., 1., 0., 0.5, 0.5]);
+    }
+
+    #[test]
+    fn projection_matches_explicit_transpose_in_both_directions() {
+        for shape in [
+            [1, 2, 4, 4, 3],
+            [2, 3, 5, 2, 8],
+            [2, 1, 3, 1, 2],
+            [1, 4, 1, 3, 5],
+        ] {
+            let [b, h, q, _, k] = shape;
+            let s = QuerywiseMixtureSpec::new(shape).unwrap();
+            assert_eq!(s.logits_shape(), [b, h, q, k]);
+            assert_eq!(s.projection_shape(), [b, q, h * k]);
+            let values = |n| {
+                (0..n)
+                    .map(|i| ((i * 13 % 41) as f32 - 20.) / 16.)
+                    .collect::<Vec<_>>()
+            };
+            let x = values(s.len());
+            let logical = values(s.router_len());
+            let seed = values(s.output_len());
+            let project = |data: &[f32]| {
+                let mut out = Vec::with_capacity(data.len());
+                for batch in data.chunks_exact(h * q * k) {
+                    for t in 0..q {
+                        for head in batch.chunks_exact(q * k) {
+                            out.extend_from_slice(&head[t * k..(t + 1) * k]);
+                        }
+                    }
+                }
+                out
+            };
+            let old = QuerywiseMixtureForward::new(s, &x, &logical).unwrap();
+            let new = QuerywiseMixtureForward::from_projection(s, &x, &project(&logical)).unwrap();
+            assert_eq!(new.spec(), s);
+            assert_eq!(new.weights(), old.weights());
+            assert_eq!(new.output(), old.output());
+            let expected = old.backward(&seed).unwrap();
+            for tape in [&old, &new] {
+                let g = tape.backward_projection(&seed).unwrap();
+                assert_eq!(g.input, expected.input);
+                assert_eq!(g.projection, project(&expected.logits));
+                assert_eq!(tape.backward(&seed).unwrap().logits, expected.logits);
+            }
+        }
+    }
+
+    #[test]
+    fn projection_rejects_bad_buffers_and_nonfinite_cotangents() {
+        let s = QuerywiseMixtureSpec::new([1, 2, 3, 1, 2]).unwrap();
+        let forward = |p: &[f32]| QuerywiseMixtureForward::from_projection(s, &[1.; 12], p);
+        assert_eq!(forward(&[0.; 11]).unwrap_err(), MixtureError::Length);
+        let mut invalid = [0.; 12];
+        invalid[11] = f32::NAN;
+        assert_eq!(forward(&invalid).unwrap_err(), MixtureError::NonFinite);
+        let f = forward(&[0.; 12]).unwrap();
+        assert_eq!(
+            f.backward_projection(&[0.; 5]).unwrap_err(),
+            MixtureError::Length
+        );
+        assert_eq!(
+            f.backward_projection(&[f32::INFINITY; 6]).unwrap_err(),
+            MixtureError::NonFinite
+        );
+    }
 
     #[test]
     fn portable_shapes_and_exact_router_coverage() {

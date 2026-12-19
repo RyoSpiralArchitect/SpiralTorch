@@ -5,7 +5,11 @@
 use thiserror::Error;
 
 mod backward;
-pub use backward::{attention_key_lag_vjp_reference, attention_vjp_reference, AttentionGradients};
+pub(crate) use backward::ScorePullback;
+pub use backward::{
+    attention_key_lag_pair_vjp_reference, attention_key_lag_vjp_reference, attention_vjp_reference,
+    AttentionGradients,
+};
 
 /// Exponential implementation in the host attention reference and its VJP, not in GPU shaders.
 pub const HOST_ATTENTION_EXP: &str = if cfg!(feature = "portable-host-attention-exp") {

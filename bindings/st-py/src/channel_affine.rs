@@ -1,7 +1,7 @@
 use crate::f32_buffer::{read_f32, write_f32};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyByteArray};
+use pyo3::types::{PyBool, PyByteArray, PyMapping};
 use st_nn::{ChannelAffineKernel, ChannelAffineLearningBatch};
 
 fn error(value: impl std::fmt::Display) -> PyErr {
@@ -26,12 +26,20 @@ pub(crate) fn dimension(value: &Bound<'_, PyAny>) -> PyResult<usize> {
     Ok(value.extract::<u32>()? as usize)
 }
 
+pub(crate) fn sequence_len(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    // Integer lookup on a Mapping (notably Counter) can invent missing values.
+    if value.is_instance(&value.py().get_type::<PyMapping>())? {
+        return Err(PyTypeError::new_err("expected a sequence, not a mapping"));
+    }
+    value.len()
+}
+
 pub(crate) fn sequence(
     value: &Bound<'_, PyAny>,
     budget: usize,
     expected: usize,
 ) -> PyResult<Vec<f32>> {
-    let count = value.len()?;
+    let count = sequence_len(value)?;
     if count > budget || count != expected {
         return Err(error(
             "float32 sequence exceeds budget or differs from shape",

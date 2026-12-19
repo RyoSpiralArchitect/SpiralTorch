@@ -8,7 +8,9 @@ use crate::geometry_runtime::{
 use st_kernel_contracts::attention::attention_key_lag_reference;
 
 mod chunked;
+mod router;
 pub use chunked::{CausalLmChunkedPrefillLimits, CausalLmChunkedPrefillPlan};
+pub use router::{CausalLmRouterSuffix, NativeCausalLmRouterContext, QueryGeometryContext};
 mod keyed_readout;
 pub use keyed_readout::{
     admit_paired_role_bank, prepare_paired_bound_role_origin,
@@ -35,11 +37,31 @@ pub use keyed_readout::{
     MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LastBlockWork {
+enum LastBlockWork<'a> {
     Full,
+    // Full work, with the same routed block during prefill and continuation.
+    Routed {
+        layer: usize,
+        scores: &'a [f32],
+    },
+    Query {
+        layer: usize,
+        pass: &'a mut query_geometry::QueryPass,
+    },
     LastQuery,
     KvOnly,
+}
+
+impl LastBlockWork<'_> {
+    fn bias(&mut self, index: usize) -> decoder::PairBias<'_> {
+        match self {
+            Self::Routed { layer, scores } if index == *layer => {
+                decoder::PairBias::Fixed(Some(scores))
+            }
+            Self::Query { layer, pass } if index == *layer => decoder::PairBias::Query(pass),
+            _ => decoder::PairBias::Fixed(None),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -374,7 +396,7 @@ impl NativeCausalLmContext {
         model: &NativeCausalLm,
         prompt: &[usize],
         max_cache_values: usize,
-        work: LastBlockWork,
+        mut work: LastBlockWork<'_>,
     ) -> CausalLmResult<(KvBranch, Option<Tensor>)> {
         let steps = prompt.len();
         model.context_prefill_count(steps, max_cache_values)?;
@@ -386,7 +408,9 @@ impl NativeCausalLmContext {
                 decoder::BlockPass::Prefill
             } else {
                 match work {
-                    LastBlockWork::Full => decoder::BlockPass::Prefill,
+                    LastBlockWork::Full
+                    | LastBlockWork::Routed { .. }
+                    | LastBlockWork::Query { .. } => decoder::BlockPass::Prefill,
                     LastBlockWork::LastQuery => decoder::BlockPass::PrefillLastQuery,
                     LastBlockWork::KvOnly => {
                         blocks.push(Arc::new(model.prefill_last_block_kv(&hidden, steps)?));
@@ -394,7 +418,7 @@ impl NativeCausalLmContext {
                     }
                 }
             };
-            let result = model.run_block(index, hidden, shape, pass)?;
+            let result = model.run_block_routed(index, hidden, shape, pass, work.bias(index))?;
             hidden = result.output;
             blocks.push(Arc::new(
                 result.inference_cache.ok_or("missing prefill KV state")?,
@@ -662,7 +686,7 @@ impl NativeCausalLmContext {
         prefix: KvPrefix<'_>,
         suffix: &[usize],
         edit: Option<(usize, usize, &[f32])>,
-        work: LastBlockWork,
+        work: LastBlockWork<'_>,
     ) -> CausalLmResult<(KvBranch, Option<Tensor>)> {
         let c = &model.config;
         let added = suffix.len();
@@ -671,6 +695,7 @@ impl NativeCausalLmContext {
         let mut hidden = model.embed_at(suffix, [1, added], start)?;
         #[cfg(all(test, not(target_arch = "wasm32")))]
         decoder::work_counts::suffix(added);
+        let mut work = work;
         let mut blocks = Vec::with_capacity(c.layers);
         for (index, previous) in prefix.blocks.iter().enumerate() {
             let block = &model.blocks[index];
@@ -688,7 +713,7 @@ impl NativeCausalLmContext {
                 }
             }
             let value = extend_head_rows(&previous.value, &new_value, c.heads)?;
-            if last && work == LastBlockWork::KvOnly {
+            if last && matches!(work, LastBlockWork::KvOnly) {
                 blocks.push(Arc::new(InferenceBlockCache {
                     key,
                     value,
@@ -696,7 +721,7 @@ impl NativeCausalLmContext {
                 }));
                 return Ok((KvBranch { steps, blocks }, None));
             }
-            let queries = if last && work == LastBlockWork::LastQuery {
+            let queries = if last && matches!(work, LastBlockWork::LastQuery) {
                 decoder::keep_last_query(&mut query, added, c.heads, c.width / c.heads);
                 if added > 1 {
                     hidden = hidden.gather_rows(&[added - 1])?;
@@ -715,7 +740,7 @@ impl NativeCausalLmContext {
                 &key,
                 &value,
                 None,
-                None,
+                work.bias(index).scores(&query)?,
                 model.key_lag_at(index),
             )?;
             let attention_input = model.merge_heads([attended.as_slice()], shape)?;

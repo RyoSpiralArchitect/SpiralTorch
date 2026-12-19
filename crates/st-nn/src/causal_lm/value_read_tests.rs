@@ -1,7 +1,7 @@
 use super::*;
 use crate::geometry_artifact::{AttentionValueRoute as R, GeometryAdapterRecipe};
 
-fn placed(base: &NativeCausalLm, r: R, g: f32) -> NativeCausalLm {
+pub(super) fn placed(base: &NativeCausalLm, r: R, g: f32) -> NativeCausalLm {
     let path = "transformer.h.1.mlp";
     let mut rec = artifact(base, path, g).record().clone();
     let p = &mut rec.placements[0];

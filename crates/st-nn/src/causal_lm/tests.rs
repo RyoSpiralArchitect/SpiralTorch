@@ -29,6 +29,8 @@ mod value_read_gate;
 
 #[path = "key_lag_tests.rs"]
 mod key_lag_cases;
+#[path = "lm_router_tests.rs"]
+mod lm_router_cases;
 #[path = "qkv_causal_tests.rs"]
 mod qkv_causal_cases;
 #[path = "qkv_document_tests.rs"]
@@ -37,6 +39,10 @@ mod qkv_document_cases;
 mod qkv_ragged_cases;
 #[path = "qkv_session_tests.rs"]
 mod qkv_session_cases;
+#[path = "query_geometry_tests.rs"]
+mod query_geometry_cases;
+#[path = "router_cache_tests.rs"]
+mod router_cache;
 
 fn config() -> serde_json::Value {
     json!({"model_type":"gpt2","vocab_size":11,"n_positions":8,"n_embd":4,"n_head":2,"n_layer":2})

@@ -7,6 +7,25 @@ pub(crate) struct Sum {
 }
 
 impl Sum {
+    pub(crate) fn clear(&mut self) {
+        self.partials.clear();
+    }
+
+    pub(crate) fn add_product(&mut self, a: &Self, b: &Self) {
+        for &term in &b.partials {
+            self.add_scaled(a, term);
+        }
+    }
+
+    /// Accumulate a scaled expansion without dropping its low parts.
+    pub(crate) fn add_scaled(&mut self, other: &Self, scale: f64) {
+        if scale != 0. {
+            for &term in &other.partials {
+                self.product(term, scale);
+            }
+        }
+    }
+
     pub(crate) fn add(&mut self, mut x: f64) {
         // A non-overlapping expansion, not one uncompensated correction.
         // Keep every lost term until later cancellation has participated.

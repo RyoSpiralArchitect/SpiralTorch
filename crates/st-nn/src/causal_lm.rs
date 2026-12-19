@@ -29,6 +29,13 @@ mod gpt2;
 mod gradient_alignment;
 mod key_lag;
 mod learning;
+mod lm_router;
+mod query_geometry;
+pub use context::{CausalLmRouterSuffix, NativeCausalLmRouterContext, QueryGeometryContext};
+pub use lm_router::{CausalLmRouter, CausalLmRouterLoss};
+pub use query_geometry::{
+    QueryGeometryConfig, QueryGeometryLoss, QueryGeometryRead, QueryGeometryRouter,
+};
 mod line_menu;
 mod line_session;
 mod line_set;
@@ -723,15 +730,22 @@ impl NativeCausalLm {
 
     fn logits(&self, ids: &[usize], shape: [usize; 2], last_only: bool) -> CausalLmResult<Tensor> {
         self.input_count(shape, last_only)?;
-        let c = &self.config;
+        self.logits_from_hidden(self.decode_hidden(ids, shape)?, shape, last_only)
+    }
+
+    fn logits_from_hidden(
+        &self,
+        hidden: Tensor,
+        shape: [usize; 2],
+        last_only: bool,
+    ) -> CausalLmResult<Tensor> {
         let [batch, steps] = shape;
-        let hidden = self.decode_hidden(ids, shape)?;
         let hidden = if last_only {
             hidden.gather_rows(&(0..batch).map(|b| (b + 1) * steps - 1).collect::<Vec<_>>())?
         } else {
             hidden
         };
-        let normalized = self.final_norm.forward(&hidden, c.norm_epsilon)?;
+        let normalized = self.final_norm.forward(&hidden, self.config.norm_epsilon)?;
         self.project_readout(&normalized)
     }
 

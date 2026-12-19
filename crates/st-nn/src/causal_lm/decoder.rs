@@ -4,6 +4,20 @@ use super::*;
 use crate::geometry_runtime::NativeGeometryBatch;
 use st_kernel_contracts::attention::{attention_key_lag_reference, AttentionMask, AttentionSpec};
 
+pub(super) enum PairBias<'a> {
+    Fixed(Option<&'a [f32]>),
+    Query(&'a mut query_geometry::QueryPass),
+}
+
+impl<'a> PairBias<'a> {
+    pub(super) fn scores(self, query: &[f32]) -> CausalLmResult<Option<&'a [f32]>> {
+        match self {
+            Self::Fixed(scores) => Ok(scores),
+            Self::Query(pass) => pass.route(query).map(Some),
+        }
+    }
+}
+
 pub(super) enum BlockPass<'a> {
     Forward,
     Observe(&'a mut observation::ResidualSums),
@@ -315,7 +329,29 @@ impl NativeCausalLm {
         index: usize,
         input: Tensor,
         shape: [usize; 2],
+        pass: BlockPass<'_>,
+    ) -> CausalLmResult<BlockOutput> {
+        self.run_block_with_bias(index, input, shape, pass, None)
+    }
+
+    pub(super) fn run_block_with_bias(
+        &self,
+        index: usize,
+        input: Tensor,
+        shape: [usize; 2],
+        pass: BlockPass<'_>,
+        pair_bias: Option<&[f32]>,
+    ) -> CausalLmResult<BlockOutput> {
+        self.run_block_routed(index, input, shape, pass, PairBias::Fixed(pair_bias))
+    }
+
+    pub(super) fn run_block_routed(
+        &self,
+        index: usize,
+        input: Tensor,
+        shape: [usize; 2],
         mut pass: BlockPass<'_>,
+        pair_bias: PairBias<'_>,
     ) -> CausalLmResult<BlockOutput> {
         #[cfg(all(test, not(target_arch = "wasm32")))]
         work_counts::block(&pass);
@@ -354,7 +390,7 @@ impl NativeCausalLm {
             &qkv[1],
             &qkv[2],
             None,
-            None,
+            pair_bias.scores(&qkv[0])?,
             self.key_lag_at(index),
         )?;
         let attention_input = self.merge_heads([attended.as_slice()], shape)?;

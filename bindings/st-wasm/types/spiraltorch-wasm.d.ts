@@ -59,6 +59,57 @@ declare module "spiraltorch-wasm" {
     export function alignCausalTargetsJson(input: string): string;
     /** Requires nn. Bind independently encoded prompt, content and training IDs; optional source offsets. */
     export function prepareCausalCompletionJson(input: string): string;
+    /** Requires nn. One immutable KV branch with a frozen query router. */
+    export class ProjectedQueryContext {
+        private constructor();
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        readonly lastWeights: Float32Array;
+        nextLogits(): Float32Array;
+        withMetricSuffix(ids: Uint32Array, coordinates: Float32Array, projection: Float32Array): ProjectedQueryContext;
+        withScoreSuffix(ids: Uint32Array, components: Float32Array, projection: Float32Array): ProjectedQueryContext;
+        free(): void;
+    }
+    export class CausalLmRouterLoss {
+        private constructor();
+        readonly loss: number;
+        readonly targetTokens: number;
+        /** Consumes this handle and transfers the gradient buffers. */
+        intoGradients(): ProjectedQueryGradients;
+        free(): void;
+    }
+    /** Requires nn. The parameters are flat [heads,1+headDim], intercept first. */
+    export class QueryGeometryRouter {
+        private constructor();
+        readonly parameters: Float32Array;
+        forward(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
+        lossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): QueryGeometryLoss;
+        prefill(prompt: Uint32Array, maxCacheValues: number): QueryGeometryContext;
+        free(): void;
+    }
+    export class QueryGeometryRead {
+        private constructor();
+        readonly logits: Float32Array;
+        readonly weights: Float32Array;
+        free(): void;
+    }
+    export class QueryGeometryLoss {
+        private constructor();
+        readonly loss: number;
+        readonly targetTokens: number;
+        readonly gradients: Float32Array;
+        sgd(rate: number): QueryGeometryRouter;
+        free(): void;
+    }
+    export class QueryGeometryContext {
+        private constructor();
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        readonly lastWeights: Float32Array;
+        nextLogits(): Float32Array;
+        withSuffix(ids: Uint32Array): QueryGeometryContext;
+        free(): void;
+    }
     /** Requires nn. One immutable native GPT-2-format decoder in WASM host memory. */
     export class NativeCausalLm {
         private constructor();
@@ -92,6 +143,10 @@ declare module "spiraltorch-wasm" {
         geometryArtifact(): GeometryAdapterArtifact | undefined;
         nextLogits(promptJson: string): Float32Array;
         prefill(promptIds: Uint32Array, maxCacheValues: number): NativeCausalLmContext;
+        queryGeometry(layer: number, parameters: Float32Array, curvature: number, radius: number, rawGain: number, decay: number): QueryGeometryRouter;
+        routerPrefill(layer: number, router: ProjectedQueryMixture, prompt: Uint32Array, maxCacheValues: number): ProjectedQueryContext;
+        routerLogits(layer: number, router: ProjectedQueryMixture, ids: Uint32Array, lastOnly: boolean): Float32Array;
+        routerLossGradients(layer: number, router: ProjectedQueryMixture, windows: Uint32Array, labels?: Int32Array | null): CausalLmRouterLoss;
         prepareKeyedReadout(path: string, prompt: Uint32Array, maxCacheValues: number): NativeCausalLmKeyedReadout;
         prepareTokenRoutedReadout(path: string, prompt: Uint32Array, maxCacheValues: number, position: number, positiveId: number, negativeId: number): NativeCausalLmKeyedReadout;
         prepareBoundRolePrefix(path: string, prompt: Uint32Array, maxCacheValues: number, bindingJson: string): NativeCausalLmBoundRolePrefix;
@@ -603,6 +658,36 @@ declare module "spiraltorch-wasm" {
         compileTrainingWebGpu(tile_mnk?: number[] | null, kernel?: string | null, accumulation?: string | null): Promise<ResidentTraining>;
         /** Explicit Rust policy: "exact" or "module_compatible". Requires webgpu. */
         compileGraphTrainingWebGpu(gradient_policy: string, tile_mnk?: number[] | null, kernel?: string | null, accumulation?: string | null): Promise<ResidentGraphTraining>;
+        free(): void;
+    }
+
+    /** CPU, feature nn. Components [B,H,Q,S,K], projection [B,Q,H*K], shared logits [H,K]. */
+    export class ProjectedQueryMixture {
+        static from_metric_pair(shape: readonly [number, number, number, number] | Uint32Array, coordinates: Float32Array, raw_gain: Float32Array, curvature: number, projection: Float32Array, shared_logits?: Float32Array | null): ProjectedQueryMixture;
+        constructor(shape: readonly [number, number, number, number, number] | Uint32Array,
+                    components: Float32Array, projection: Float32Array, shared_logits?: Float32Array | null);
+        readonly execution_backend: "rust_f32_cpu";
+        readonly shape: Uint32Array;
+        readonly projection_shape: Uint32Array;
+        readonly output: Float32Array;
+        readonly weights: Float32Array;
+        backward(seed: Float32Array): ProjectedQueryGradients;
+        causal_attention(query: Float32Array, key: Float32Array, value: Float32Array,
+                         head_dim: number, query_offset?: number | null, key_lag?: number | null): ProjectedQueryAttention;
+        free(): void;
+    }
+    export class ProjectedQueryAttention {
+        private constructor();
+        readonly output: Float32Array;
+        backward_router(seed: Float32Array): ProjectedQueryGradients;
+        free(): void;
+    }
+    export class ProjectedQueryGradients {
+        private constructor();
+        readonly components: Float32Array;
+        readonly projection: Float32Array;
+        sum_for_shared_logits(): Float32Array;
+        sgd_shared_logits(learning_rate: number): Float32Array;
         free(): void;
     }
 
