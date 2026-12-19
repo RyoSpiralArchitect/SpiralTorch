@@ -2,6 +2,20 @@
 use super::*;
 use crate::geometry_artifact::AttentionValueRoute;
 
+#[path = "query_geometry/batch_tests.rs"]
+mod batches;
+#[path = "query_geometry/joint_tests.rs"]
+mod joint;
+
+#[path = "query_geometry/centered_tests.rs"]
+mod centered;
+#[path = "query_energy_tests.rs"]
+mod energy;
+#[path = "query_geometry/metric_tests.rs"]
+mod metric;
+#[path = "query_geometry/pivot_tests.rs"]
+mod pivot;
+
 fn cfg(layer: usize) -> QueryGeometryConfig {
     QueryGeometryConfig {
         layer,
@@ -47,6 +61,87 @@ fn head_local_scores_match_radial_distances_and_the_previous_mean() {
 }
 
 #[test]
+fn signed_source_uses_bounded_head_axis_and_keeps_the_innovation_gate() {
+    let m = load();
+    let params = vec![3f32.ln(), 0., 0., 3f32.ln(), 0., 0.];
+    let metric = m
+        .query_geometry(
+            QueryGeometryConfig {
+                raw_gain: 0.,
+                ..cfg(0)
+            },
+            params,
+        )
+        .unwrap();
+    let axis = metric.with_signed_source_axis(1).unwrap();
+    let mut pass = query_geometry::QueryPass::new(&axis, [1, 2], None, false).unwrap();
+    let scores = pass
+        .route(&[0., 0.75, 0., -0.75, 0.75, 0., 0., 0.])
+        .unwrap();
+    // Channel 0 mass = 3/4. Signed pair mixture = -0.5 ln(2) u_source.
+    let x = 0.3 * std::f32::consts::LN_2;
+    close(scores, &[-x, 0., -x, x, 0., 0., 0., 0.]);
+    assert_eq!(metric.source_axis(), None);
+    assert!(metric.with_signed_source_axis(2).is_err());
+    assert!(metric.with_signed_source_axis(usize::MAX).is_err());
+    let gate = m.query_geometry(cfg(0), PARAMS.to_vec()).unwrap();
+    let signed = gate.with_signed_source_axis(1).unwrap();
+    let read = signed.forward(&IDS, [1, 6], false).unwrap();
+    let normal = gate.forward(&IDS, [1, 6], false).unwrap();
+    assert_eq!(normal.weights, read.weights);
+    assert_ne!(normal.logits.data(), read.logits.data());
+    let other = m
+        .query_geometry(
+            QueryGeometryConfig {
+                radius: 0.2,
+                curvature: -3.,
+                ..cfg(0)
+            },
+            PARAMS.to_vec(),
+        )
+        .unwrap()
+        .with_signed_source_axis(1)
+        .unwrap();
+    assert_eq!(
+        read.logits.data(),
+        other.forward(&IDS, [1, 6], false).unwrap().logits.data()
+    );
+    let neutral = m
+        .query_geometry(cfg(0), vec![0.; 6])
+        .unwrap()
+        .with_signed_source_axis(0)
+        .unwrap();
+    close(
+        neutral.forward(&IDS, [1, 6], true).unwrap().logits.data(),
+        m.next_token_logits(&IDS).unwrap().data(),
+    );
+}
+
+#[test]
+fn signed_history_budgets_one_coordinate_per_head_but_full_mean() {
+    // 16 KV + 2 signed values per step; 4 mean + 6 params + 4 controls + 1 axis + 4 probabilities.
+    let gate = load()
+        .query_geometry(cfg(0), PARAMS.to_vec())
+        .unwrap()
+        .with_signed_source_axis(0)
+        .unwrap();
+    assert!(gate.prefill(IDS[..2].to_vec(), 54).is_err());
+    let root = gate.prefill(IDS[..2].to_vec(), 55).unwrap();
+    assert_eq!(root.cache_values(), 55);
+    assert!(root.with_suffix(&IDS[2..3]).is_err());
+    let root = gate.prefill(IDS[..2].to_vec(), 126).unwrap();
+    assert!(root.with_suffix(&IDS[2..]).is_err());
+    let root = gate.prefill(IDS[..2].to_vec(), 127).unwrap();
+    let branch = root.with_suffix(&IDS[2..]).unwrap();
+    assert_eq!(branch.cache_values(), 127);
+    assert_eq!(root.cache_values(), 55);
+    close(
+        branch.logit_values(),
+        gate.forward(&IDS, [1, 6], true).unwrap().logits.data(),
+    );
+}
+
+#[test]
 fn causal_gate_responds_to_history_with_the_current_query_fixed() {
     // At block zero, embeddings for equal token and position give the same Q.
     let m = load();
@@ -84,8 +179,7 @@ fn causal_gate_responds_to_history_with_the_current_query_fixed() {
     assert_eq!(joined.weights, [base.weights, changed.weights].concat());
 }
 
-#[test]
-fn masked_gradient_tracks_the_true_objective_per_head_and_layer() {
+fn gradient_model() -> NativeCausalLm {
     let mut weights = parameters();
     // The generic sinusoidal QKV fixture has nearly collinear projections.
     // Give each channel its own axis and keep Q off the ball boundary.
@@ -118,22 +212,32 @@ fn masked_gradient_tracks_the_true_objective_per_head_and_layer() {
             row[j] = 0.35;
         }
     }
-    let m = NativeCausalLm::from_gpt2_json(
+    NativeCausalLm::from_gpt2_json(
         &serde_json::to_vec(&config()).unwrap(),
         &archive(&weights),
         Default::default(),
     )
-    .unwrap();
-    for layer in 0..2 {
+    .unwrap()
+}
+
+#[test]
+fn masked_gradient_tracks_the_true_objective_per_head_and_layer() {
+    let m = gradient_model();
+    for (layer, axis) in [(0, None), (1, None), (0, Some(0)), (1, Some(1))] {
         let m = m.with_key_lag(CausalLmKeyLag { layer, lag: 1 }).unwrap();
         let m = value_read_gate::placed(&m, AttentionValueRoute::Attention, 0.7);
         let ids = [2, 4, 1, 8, 6, 1, 5, 2, 3, 7];
         let labels = [-100, -100, 1, -100, 6, -100, -100, -100, 3, 7];
-        let gate = m.query_geometry(cfg(layer), PARAMS.to_vec()).unwrap();
+        let build = |params: &[f32]| {
+            let gate = m.query_geometry(cfg(layer), params.to_vec()).unwrap();
+            match axis {
+                None => gate,
+                Some(i) => gate.with_signed_source_axis(i).unwrap(),
+            }
+        };
+        let gate = build(&PARAMS);
         let objective = |params: &[f32]| {
-            let read = m
-                .query_geometry(cfg(layer), params.to_vec())
-                .unwrap()
+            let read = build(params)
                 .forward(&[2, 4, 1, 8, 1, 5, 2, 3], [2, 4], false)
                 .unwrap();
             let mut total = 0.;
@@ -161,29 +265,45 @@ fn masked_gradient_tracks_the_true_objective_per_head_and_layer() {
             );
         }
         let updated = result.sgd(8.).unwrap();
+        let offsets = result.sgd_intercepts(8.).unwrap();
+        assert_eq!(offsets.source_axis(), axis);
+        assert_eq!(updated.source_axis(), axis);
+        for (i, &value) in offsets.parameters().iter().enumerate() {
+            let expected = if i % 3 == 0 {
+                PARAMS[i] - 8. * result.gradients()[i]
+            } else {
+                PARAMS[i]
+            };
+            assert_eq!(value.to_bits(), expected.to_bits());
+        }
+        assert_ne!(offsets.parameters(), updated.parameters());
+        assert_eq!(result.sgd_intercepts(0.).unwrap().parameters(), PARAMS);
         assert!(objective(updated.parameters()) < objective(&PARAMS));
         assert_eq!(gate.parameters(), PARAMS);
         assert_eq!(result.sgd(0.).unwrap().parameters(), PARAMS);
         for rate in [-1., f64::NAN, f64::INFINITY, 1e-100] {
             assert!(result.sgd(rate).is_err());
+            assert!(result.sgd_intercepts(rate).is_err());
         }
     }
 }
 
 #[test]
 fn every_partition_matches_full_routing_and_a_frozen_parent() {
-    for layer in 0..2 {
+    for (layer, axis) in [(0, None), (1, None), (0, Some(1)), (1, Some(0))] {
         let model = load()
             .with_key_lag(CausalLmKeyLag { layer, lag: 1 })
             .unwrap();
         let model = value_read_gate::placed(&model, AttentionValueRoute::Attention, 0.7);
-        let gate = model
-            .query_geometry(cfg(layer), PARAMS.to_vec())
-            .unwrap()
-            .loss_gradients(&IDS, [1, 6], None)
-            .unwrap()
-            .sgd(8.)
-            .unwrap();
+        let initial = model.query_geometry(cfg(layer), PARAMS.to_vec()).unwrap();
+        let gate = match axis {
+            None => initial,
+            Some(i) => initial.with_signed_source_axis(i).unwrap(),
+        }
+        .loss_gradients(&IDS, [1, 6], None)
+        .unwrap()
+        .sgd(8.)
+        .unwrap();
         let reference = gate.forward(&IDS, [1, 6], true).unwrap();
         for mask in 1..32 {
             let mut stops = (1..=6).filter(|i| *i == 6 || (mask & (1 << (i - 1))) != 0);

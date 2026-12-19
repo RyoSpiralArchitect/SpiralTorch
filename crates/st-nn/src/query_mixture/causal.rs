@@ -201,7 +201,16 @@ impl CausalReadPlan {
     }
 }
 
-/// Frozen-QKV attention tape. Seeds are on the read values, not pair scores.
+/// Derivatives with respect to the independent inputs of a causal read.
+#[derive(Debug)]
+pub struct CausalReadGradients {
+    pub query: Vec<f32>,
+    pub key: Vec<f32>,
+    pub value: Vec<f32>,
+    pub router: RouterGradients,
+}
+
+/// Immutable attention tape. Seeds are on the read values, not pair scores.
 #[derive(Debug)]
 pub struct CausalRead {
     plan: CausalReadPlan,
@@ -216,6 +225,27 @@ impl CausalRead {
         &self.output
     }
 
+    /// Direct Q/K/V plus router gradients in one traversal. If the caller
+    /// derived routing features from Q/K/V, it must chain those paths separately.
+    pub fn backward(&self, seed: &[f32]) -> Result<CausalReadGradients, RouterError> {
+        let router = &self.plan.router;
+        let (local, direct) = router.mix.backward_attention_joint(
+            self.plan.attention,
+            &self.query,
+            &self.key,
+            &self.value,
+            seed,
+            self.plan.key_lag,
+        )?;
+        Ok(CausalReadGradients {
+            query: direct.query,
+            key: direct.key,
+            value: direct.value,
+            router: router.gradients(local),
+        })
+    }
+
+    /// For frozen Q/K/V, avoid allocating or narrowing their derivatives.
     pub fn backward_router(&self, seed: &[f32]) -> Result<RouterGradients, RouterError> {
         let router = &self.plan.router;
         let local = router.mix.backward_attention(

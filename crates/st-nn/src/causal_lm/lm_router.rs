@@ -148,6 +148,16 @@ impl CausalLmRouter<'_> {
         checkpoints: Vec<Tensor>,
         hidden: Tensor,
     ) -> CausalLmResult<CausalLmRouterLoss> {
+        self.finish_routed_loss(prepared, checkpoints, hidden, None)
+    }
+
+    pub(super) fn finish_routed_loss(
+        &self,
+        prepared: PreparedCausalWindow,
+        checkpoints: Vec<Tensor>,
+        hidden: Tensor,
+        joint: Option<query_geometry::JointQkv<'_>>,
+    ) -> CausalLmResult<CausalLmRouterLoss> {
         let m = self.model;
         let (rows, selected) = {
             let rows = hidden.shape().0;
@@ -180,7 +190,7 @@ impl CausalLmRouter<'_> {
             prepared.selected_rows.as_deref(),
             d_normalized,
             self.layer,
-            learning::DecoderTarget::Router(self.router, &mut gradients),
+            learning::DecoderTarget::Router(self.router, &mut gradients, joint),
             None,
         )?;
         Ok(CausalLmRouterLoss {

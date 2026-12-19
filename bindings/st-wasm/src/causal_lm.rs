@@ -295,7 +295,8 @@ pub use lm_router::{CausalLmRouterLoss, ProjectedQueryContext};
 #[path = "causal_lm/query_geometry.rs"]
 mod query_geometry;
 pub use query_geometry::{
-    QueryGeometryContext, QueryGeometryLoss, QueryGeometryRead, QueryGeometryRouter,
+    QueryGeometryAdamW, QueryGeometryCheckpoint, QueryGeometryContext, QueryGeometryLoss,
+    QueryGeometryRead, QueryGeometryRouter,
 };
 #[path = "causal_lm/keyed_readout.rs"]
 mod keyed_readout;

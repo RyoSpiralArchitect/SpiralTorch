@@ -78,9 +78,42 @@ declare module "spiraltorch-wasm" {
         intoGradients(): ProjectedQueryGradients;
         free(): void;
     }
-    /** Requires nn. The parameters are flat [heads,1+headDim], intercept first. */
+    export class QueryGeometryAdamW {
+        private constructor();
+        router(): QueryGeometryRouter;
+        readonly steps: Uint32Array;
+        readonly revision: number;
+        readonly config: Float32Array;
+        step(loss: QueryGeometryLoss, gateRate: number, qkvRate: number, gateDecay: number, qkvDecay: number): QueryGeometryAdamW;
+        checkpoint(): QueryGeometryCheckpoint;
+        free(): void;
+    }
+    export class QueryGeometryCheckpoint {
+        private constructor();
+        readonly payload: Uint8Array;
+        readonly id: string;
+        free(): void;
+    }
+    /** Requires nn. Intercept first: [heads,1+headDim] for queryGeometry, [heads,2] for queryEnergy. */
     export class QueryGeometryRouter {
         private constructor();
+        adamw(beta1: number, beta2: number, epsilon: number): QueryGeometryAdamW;
+        checkpoint(): QueryGeometryCheckpoint;
+        readonly qkvWeights: Float32Array;
+        qkvLossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): QueryGeometryLoss;
+        readonly usesInnovationEnergy: boolean;
+        readonly usesSourceEnergy: boolean;
+        withSignedSourceEnergy(): QueryGeometryRouter;
+        readonly scoreBasis: string;
+        withScoreBasis(basis: string): QueryGeometryRouter;
+        readonly sourceAxis: number | undefined;
+        withSignedSourceAxis(axis: number): QueryGeometryRouter;
+        prefixEnergy(ids: Uint32Array, batch: number, steps: number): Float32Array;
+        prefixFeatures(ids: Uint32Array, batch: number, steps: number): Float32Array;
+        prefixPivot(ids: Uint32Array, batch: number, steps: number): Float64Array;
+        pivotLogits(pivot: Float64Array): Float64Array;
+        static energyBatchOrder(energies: Float32Array, batchSize: number): Uint32Array;
+        static energyStrata(energies: Float32Array, batchSize: number): Uint32Array;
         readonly parameters: Float32Array;
         forward(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
         lossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): QueryGeometryLoss;
@@ -95,10 +128,21 @@ declare module "spiraltorch-wasm" {
     }
     export class QueryGeometryLoss {
         private constructor();
+        readonly qkvGradients: Float32Array | undefined;
+        sgdJoint(gateRate: number, qkvRate: number): QueryGeometryRouter;
+        merge(other: QueryGeometryLoss): QueryGeometryLoss;
         readonly loss: number;
         readonly targetTokens: number;
         readonly gradients: Float32Array;
         sgd(rate: number): QueryGeometryRouter;
+        readonly featureCenters: Float32Array;
+        readonly featureVariances: Float64Array;
+        stepAtDistance(distance: number): QueryGeometryRouter;
+        stepCenteredAtDistance(distance: number): QueryGeometryRouter;
+        stepPivotAtDistance(distance: number, pivot: Float64Array, mobility: number): QueryGeometryRouter;
+        stepVarianceAtDistance(distance: number, damping: number, referenceVariance?: number | null): QueryGeometryRouter;
+        sgdCentered(rate: number): QueryGeometryRouter;
+        sgdIntercepts(rate: number): QueryGeometryRouter;
         free(): void;
     }
     export class QueryGeometryContext {
@@ -143,7 +187,10 @@ declare module "spiraltorch-wasm" {
         geometryArtifact(): GeometryAdapterArtifact | undefined;
         nextLogits(promptJson: string): Float32Array;
         prefill(promptIds: Uint32Array, maxCacheValues: number): NativeCausalLmContext;
+        restoreQueryGeometry(payload: Uint8Array, expectedId: string): QueryGeometryRouter;
+        restoreQueryAdamW(payload: Uint8Array, expectedId: string): QueryGeometryAdamW;
         queryGeometry(layer: number, parameters: Float32Array, curvature: number, radius: number, rawGain: number, decay: number): QueryGeometryRouter;
+        queryEnergy(layer: number, parameters: Float32Array, curvature: number, radius: number, rawGain: number, decay: number): QueryGeometryRouter;
         routerPrefill(layer: number, router: ProjectedQueryMixture, prompt: Uint32Array, maxCacheValues: number): ProjectedQueryContext;
         routerLogits(layer: number, router: ProjectedQueryMixture, ids: Uint32Array, lastOnly: boolean): Float32Array;
         routerLossGradients(layer: number, router: ProjectedQueryMixture, windows: Uint32Array, labels?: Int32Array | null): CausalLmRouterLoss;
@@ -679,7 +726,17 @@ declare module "spiraltorch-wasm" {
     export class ProjectedQueryAttention {
         private constructor();
         readonly output: Float32Array;
+        backward(seed: Float32Array): ProjectedQueryAttentionGradients;
         backward_router(seed: Float32Array): ProjectedQueryGradients;
+        free(): void;
+    }
+    export class ProjectedQueryAttentionGradients {
+        private constructor();
+        readonly query: Float32Array;
+        readonly key: Float32Array;
+        readonly value: Float32Array;
+        /** Consumes this handle. Read Q/K/V before calling. */
+        intoRouter(): ProjectedQueryGradients;
         free(): void;
     }
     export class ProjectedQueryGradients {

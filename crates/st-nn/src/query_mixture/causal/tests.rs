@@ -2,6 +2,95 @@ use super::*;
 use crate::query_mixture::bounded_spec;
 
 #[test]
+fn joint_read_differentiates_each_independent_input_with_key_lag() {
+    let spec = bounded_spec([1, 1, 2, 3, 2]).unwrap();
+    let data = [
+        vec![0.4, -0.2, 0.6, 0.7],
+        vec![0.3, 0.5, 0.7, -0.4, 8., 9.],
+        vec![1., -1., 0.3, 0.4, -0.7, 0.6],
+        vec![1., -1., 0.3, -0.4, 8., 7., 0.2, 0., 0., 0.5, 0.4, -0.7],
+        vec![0.2, -0.3, 0.1, 0.4],
+    ];
+    let read = |inputs: &[Vec<f32>; 5]| {
+        let [q, k, v, features, projection] = inputs;
+        ProjectedRouter::new(spec, features, projection.clone(), Some(vec![0.4, -0.2]))
+            .unwrap()
+            .causal_plan(2, 1, 1)
+            .unwrap()
+            .forward(q.clone(), k.clone(), v.clone())
+            .unwrap()
+    };
+    let seed = [0.2, -0.6, 0.3, 0.7];
+    let loss = |inputs: &[Vec<f32>; 5]| {
+        read(inputs)
+            .output()
+            .iter()
+            .zip(seed)
+            .map(|(&x, y)| f64::from(x) * f64::from(y))
+            .sum::<f64>()
+    };
+    let tape = read(&data);
+    let g = tape.backward(&seed).unwrap();
+    let frozen = tape.backward_router(&seed).unwrap();
+    assert_eq!(
+        g.router.sgd_shared_logits(0.1).unwrap(),
+        frozen.sgd_shared_logits(0.1).unwrap()
+    );
+    assert_eq!(&g.router.components()[4..6], &[0.; 2]);
+    assert_eq!(&g.key[4..], &[0.; 2]);
+    let mut step = data.clone();
+    for (axis, grad) in [
+        g.query.as_slice(),
+        &g.key,
+        &g.value,
+        g.router.components(),
+        g.router.projection(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(grad.len(), data[axis].len());
+        for (i, &derivative) in grad.iter().enumerate() {
+            let mut probe = data.clone();
+            let h = 1. / 512.;
+            probe[axis][i] += h;
+            let plus = loss(&probe);
+            probe[axis][i] -= 2. * h;
+            let slope = (plus - loss(&probe)) / (2. * f64::from(h));
+            assert!(
+                (slope - f64::from(derivative)).abs() < 1e-4,
+                "{axis}/{i}: {slope} vs {derivative}"
+            );
+            step[axis][i] -= 0.01 * derivative;
+        }
+    }
+    assert!(loss(&step) < loss(&data));
+}
+
+#[test]
+fn overflowing_query_gradient_does_not_prevent_a_frozen_read() {
+    let read = ProjectedRouter::new(
+        bounded_spec([1, 1, 1, 2, 2]).unwrap(),
+        &[1., -1., -1., 1.],
+        vec![0.; 2],
+        None,
+    )
+    .unwrap()
+    .causal_plan(1, 1, 0)
+    .unwrap()
+    .forward(vec![0.], vec![f32::MAX, -f32::MAX], vec![4., -4.])
+    .unwrap();
+    assert!(matches!(
+        read.backward(&[1.]),
+        Err(RouterError::Attention(AttentionError::NonFinite))
+    ));
+    assert_eq!(
+        read.backward_router(&[1.]).unwrap().projection(),
+        &[2., -2.]
+    );
+}
+
+#[test]
 fn read_error_selects_between_two_metrics_on_the_same_coordinates() {
     use st_kernel_contracts::{
         euclidean::{EuclideanBiasForward, EuclideanBiasSpec},

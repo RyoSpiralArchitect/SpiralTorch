@@ -14,14 +14,102 @@ if (packages.length === 1 && packages[0] === '--handwritten-only') {
 
 function contract(moduleName) {
     return `
-import {ProjectedQueryMixture, ProjectedQueryGradients, ProjectedQueryAttention, NativeCausalLm, CausalLmRouterLoss, ProjectedQueryContext} from ${JSON.stringify(moduleName)};
+import {ProjectedQueryMixture, ProjectedQueryGradients, ProjectedQueryAttention, ProjectedQueryAttentionGradients, NativeCausalLm, CausalLmRouterLoss, ProjectedQueryContext, QueryGeometryRouter} from ${JSON.stringify(moduleName)};
 const shape = [1, 1, 1, 1, 2] as const;
 const pair = Float32Array.of(1, 3);
 declare const lm: NativeCausalLm;
 const auto = lm.queryGeometry(0, pair, -1, 0.9, 0, 0.5);
+const energy = lm.queryEnergy(0, pair, -1, 0.9, 0, 0.5);
+const radial = energy.withSignedSourceEnergy();
+const profiles: Float32Array = energy.prefixEnergy(Uint32Array.of(1,2),2,1);
+const finalFeatures: Float32Array = energy.prefixFeatures(Uint32Array.of(1,2),2,1);
+// @ts-expect-error input is token IDs, not feature values
+energy.prefixFeatures(profiles, 2, 1);
+const pivot: Float64Array = energy.prefixPivot(Uint32Array.of(1,2),2,1);
+const odds: Float64Array = energy.pivotLogits(pivot);
+const order: Uint32Array = QueryGeometryRouter.energyBatchOrder(profiles,2);
+const bins: Uint32Array = QueryGeometryRouter.energyStrata(profiles,2);
+// @ts-expect-error The profiles must be float32.
+QueryGeometryRouter.energyStrata(Uint32Array.of(1,2),2);
+// @ts-expect-error A list cannot masquerade as the f32 profile buffer.
+QueryGeometryRouter.energyBatchOrder([0,1],2);
+const angular = radial.withScoreBasis("signed_cosine");
+const key: string = angular.scoreBasis;
+energy.withScoreBasis(key).free();
+angular.free();
+// @ts-expect-error The score key must be a string.
+energy.withScoreBasis(false);
+const flags: boolean[] = [radial.usesInnovationEnergy, radial.usesSourceEnergy];
+// @ts-expect-error Gate parameters must be a Float32Array.
+lm.queryEnergy(0, [0,1], -1, 0.9, 0, 0.5);
+radial.free();
+energy.free();
+const signed = auto.withSignedSourceAxis(0);
+const axis: number | undefined = signed.sourceAxis;
+signed.free();
+// @ts-expect-error A source axis is numeric.
+auto.withSignedSourceAxis(false);
 const readQ = auto.forward(Uint32Array.of(1), 1, 1, true);
 const lossQ = auto.lossGradients(Uint32Array.of(1,2), 1, 2, Int32Array.of(-100,2));
 const nextQ = lossQ.sgd(0.5);
+const joint = auto.qkvLossGradients(Uint32Array.of(1,2),1,2);
+const opt = auto.adamw(0.9,0.999,1e-5);
+const nextOpt = opt.step(joint,0.1,0.2,0,0.01);
+const adamConfig: Float32Array = nextOpt.config;
+const clocks: Uint32Array = nextOpt.steps;
+const revision: number = nextOpt.revision;
+const snapshot = nextOpt.checkpoint();
+const loadedOpt = lm.restoreQueryAdamW(snapshot.payload, snapshot.id);
+loadedOpt.router().free();
+// @ts-expect-error not a query loss
+opt.step(auto,0.1,0.1,0,0);
+// @ts-expect-error a boolean must not freeze the gate
+opt.step(joint,false,0.1,0,0);
+// @ts-expect-error pin is mandatory
+lm.restoreQueryAdamW(snapshot.payload);
+loadedOpt.free();
+snapshot.free();
+nextOpt.free();
+opt.free();
+const qkv: Float32Array | undefined = joint.qkvGradients;
+const jointGate = joint.sgdJoint(0.125, 0.25);
+const weightsQkv: Float32Array = jointGate.qkvWeights;
+const queryCheckpoint = jointGate.checkpoint();
+const gatePayload: Uint8Array = queryCheckpoint.payload;
+const gatePin: string = queryCheckpoint.id;
+const resumedRouter: QueryGeometryRouter = lm.restoreQueryGeometry(gatePayload, gatePin);
+resumedRouter.free();
+// @ts-expect-error pin is mandatory
+lm.restoreQueryGeometry(gatePayload);
+// @ts-expect-error checkpoint data is a byte array, not the QKV matrix
+lm.restoreQueryGeometry(weightsQkv, gatePin);
+queryCheckpoint.free();
+// @ts-expect-error SGD rates are numbers, not switches
+joint.sgdJoint(0.1, false);
+jointGate.free();
+joint.free();
+const centers: Float32Array = lossQ.featureCenters;
+const variances: Float64Array = lossQ.featureVariances;
+lossQ.stepAtDistance(0.1).free();
+lossQ.stepCenteredAtDistance(0.1).free();
+lossQ.stepPivotAtDistance(0.1,pivot,0).free();
+lossQ.merge(lossQ).sgd(0.1).free();
+// @ts-expect-error gradients alone are not a query geometry loss
+lossQ.merge(lossQ.gradients);
+// @ts-expect-error a single precision ordering profile is not a pivot
+lossQ.stepPivotAtDistance(0.1,profiles,0);
+// @ts-expect-error mobility is numeric, not a switch
+lossQ.stepPivotAtDistance(0.1,pivot,false);
+lossQ.stepVarianceAtDistance(0.1,0.02).free();
+lossQ.stepVarianceAtDistance(0.1,0.02,variances[0]).free();
+// @ts-expect-error Scalar reference variance must not coerce from a boolean.
+lossQ.stepVarianceAtDistance(0.1,0.02,false);
+lossQ.sgdCentered(0.5).free();
+// @ts-expect-error Rates must be numeric.
+lossQ.sgdCentered("0.5");
+lossQ.sgdIntercepts(0.5).free();
+// @ts-expect-error Rate must not be coerced from a boolean.
+lossQ.sgdIntercepts(false);
 const ctxQ = nextQ.prefill(Uint32Array.of(1), 1024);
 const tailQ = ctxQ.withSuffix(Uint32Array.of(2));
 const valuesQ: Float32Array[] = [readQ.weights,readQ.logits,auto.parameters,lossQ.gradients,tailQ.lastWeights,tailQ.nextLogits()];
@@ -64,6 +152,14 @@ const projection: Float32Array = grad.projection;
 const shared: Float32Array = grad.sum_for_shared_logits();
 const read: ProjectedQueryAttention = tape.causal_attention(pair, pair, pair, 2);
 const readGrad: ProjectedQueryGradients = read.backward_router(read.output);
+const jointRead: ProjectedQueryAttentionGradients = read.backward(read.output);
+const qkvRead: Float32Array[] = [jointRead.query, jointRead.key, jointRead.value];
+const routingRead: ProjectedQueryGradients = jointRead.intoRouter();
+routingRead.free();
+// @ts-expect-error Joint read gradients are not constructible.
+new ProjectedQueryAttentionGradients();
+// @ts-expect-error Joint read seeds must be binary32 arrays.
+read.backward([1, 1]);
 const table: Float32Array = readGrad.sgd_shared_logits(0.125);
 tape.causal_attention(pair, pair, pair, 2, null, 1).free();
 // @ts-expect-error Read seeds have the same Float32Array contract as Q/K/V.

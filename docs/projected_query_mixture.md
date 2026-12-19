@@ -110,6 +110,25 @@ order. Keep the unmodified projection separate. A zero rate validates the
 gradient but preserves the saved table. A finite candidate is not a guarantee
 of a lower loss or of finite logits with a different projection.
 
+For a trainable read, ask for **both** direct Q/K/V and routing derivatives
+from the same seed. For example, on the second query above, all three values
+are visible and equally weighted. Slots 0 and 1 use key 0; key 2 is unused.
+
+```python
+joint = read.backward([0.0, 1.0])
+assert joint.key[0] == -joint.key[1] and joint.key[2] == 0.0
+assert all(abs(dv - 1 / 3) < 1e-6 for dv in joint.value)
+dq, dk, dv = joint.query, joint.key, joint.value
+table = joint.router.sgd_shared_logits(0.125)
+```
+
+This pullback treats Q, K, V, component scores and projection logits as
+independent inputs. If you computed scores or logits from Q yourself, also
+propagate `joint.router.components` and `joint.router.projection` through
+those functions and add their Q contributions. The native LM joint loss
+does this for its built-in query geometries. For frozen Q/K/V,
+`backward_router` avoids allocating or narrowing their derivatives.
+
 In real arithmetic, adding the same bias to every visible key does not
 change the read. A large common shift can erase differences when the
 forward scores are rounded to f32; keep the bias scale moderate. The
@@ -150,6 +169,12 @@ take typed arrays for buffers and JS numbers for scalars. Free the read and
 gradient handles separately. The read survives `mix.free()` and the gradient
 survives `read.free()`.
 
+For joint training use `const joint = read.backward(seed)`. Read the
+`joint.query`, `joint.key` and `joint.value` arrays first. Then
+`const grad = joint.intoRouter()` transfers the router gradients and
+**consumes** the joint handle. Free `grad`, not the consumed handle.
+If you do not transfer the gradients, call `joint.free()` instead.
+
 ## Layout and ownership
 
 | Flat buffer | Row-major shape |
@@ -158,7 +183,9 @@ survives `read.free()`.
 | `projection`, `grads.projection` | `[B,Q,H*K]`, components fastest |
 | `shared_logits`, `grads.sum_for_shared_logits()` | `[H,K]` |
 | `mix.weights` | `[B,H,Q,K]` |
-| `mix.output`, seed passed to `backward` | `[B,H,Q,S]` |
+| `mix.output`, seed passed to `mix.backward` | `[B,H,Q,S]` |
+| `read.output`, read seed, `joint.query` | `[B,H,Q,D]` |
+| `joint.key`, `joint.value` | `[B,H,S,D]` |
 
 B, H, Q, S and K are batch, heads, queries, keys and components. On WASM,
 pass the shared table as a fourth `Float32Array` (or omit it) and use the
@@ -177,7 +204,8 @@ On WASM, the limit applies to the view, not the offset into its backing buffer.
 
 In Rust use `st_nn::query_mixture::ProjectedRouter::new(spec, &scores, projection, Some(table))`,
 then `router.causal_plan(head_dim, query_offset, key_lag)?.forward(q, k, v)?`.
-The read owns the three vectors. Pass `&seed` to `backward_router`.
+The read owns the three vectors. Use `read.backward(&seed)?` for
+`CausalReadGradients` or `read.backward_router(&seed)?` for just the router.
 For raw scores, `st_nn::query_mixture::projected_mixture(spec, &scores, projection, Some(&table))`
 consumes the projection vector. Call `backward_projection(&seed)` and pass
 its `projection` slice to `st_nn::query_mixture::sum_for_shared_logits(spec, &grad.projection)`.
@@ -341,7 +369,7 @@ vector q, **before** scaled dot-product attention. No K or V is replaced.
 
 The flat parameter order is `[H,1+D]`, intercept first. Zero slopes give a
 constant mixture, **not** ordinary attention. The coordinates still vary.
-Only this gate is trained: all Q-producing parameters, base weights, other
+By default only this gate is trained: all Q-producing parameters, base weights, other
 adapters, curvature, radius, raw gain and decay stay frozen. The per-head
 features do not depend on this gate, so the gradient terminates at the
 selected layer. A proposed SGD step is not guaranteed to improve held-out loss.
@@ -366,6 +394,482 @@ returns a gate. Use `gate.lossGradients(windows, b, t+1, labels)`,
 `loss.sgd(rate)`, `gate.forward(ids, b, t, true)` (read `logits` and `weights`),
 or `gate.prefill(prompt, budget)` then `root.withSuffix(ids)`. Pass Uint32Array
 IDs, Int32Array labels and Float32Array parameters. Free each handle.
+
+For a learned static control, initialize the slopes to zero and use
+`loss.sgd_intercepts(rate)` in Rust or Python, or `loss.sgdIntercepts(rate)`
+in WASM. This returns a new gate, changing only the first parameter per
+head. Existing nonzero slopes stay nonzero: this is an update mask, not
+a conversion to a static router. See the [cue switch](query_geometry_cue.md)
+for a paired test against ordinary attention and shorter history.
+
+### Signed source control
+
+To keep the innovation gate while removing both distance channels, use
+`gate.with_signed_source_axis(0)` (Rust: add `?`) or
+`gate.withSignedSourceAxis(0)` (WASM). This returns another immutable gate.
+The head-local axis must be an integer in `[0,D)`. For source position j,
+take **its bounded query**, not its key, and set `s = softplus(raw_gain) * u[j,axis]`.
+The two channels are now `[-s,+s]`, independent of the receiving position.
+The position-specific mixture still uses the full innovation vector.
+At probability 0.5 the bias cancels, unlike an equal mixture of distances.
+No distance, curvature or radius enters this score. Existing config
+validation, QK scoring, key lag and causal masking still apply.
+
+Persist the score key (Rust `score_basis().key()`, Python `score_basis`,
+JS `scoreBasis`) alongside parameters, config and the innovation energy
+flag below. Axis zero is valid. Recreate the gate before prefilling;
+a previous KV cache cannot be reused across modes. Both SGD methods retain
+the selected features and score basis.
+
+```python
+control = gate.with_signed_source_axis(0)
+trained = control.loss_gradients(windows, shape, labels=labels).sgd(0.25)
+make = model.query_energy if trained.uses_innovation_energy else model.query_geometry
+restored = make(layer, trained.parameters, **controls)
+restored = restored.with_score_basis(trained.score_basis)
+logits, channels = restored.forward(prompt, [1, len(prompt)])
+```
+
+The cache replaces `S*H*D` coordinates with `S*H` scalar features and
+counts one extra control for the selected axis. The moving mean is still
+`H*D`. This reduces persistent history for wide heads; it does not remove
+the quadratic pair tape on full reads or imply a runtime speedup.
+
+### Rotation-invariant features
+
+There are two independent choices. Both default to off:
+
+- **Gate**: `model.query_energy` (JS `queryEnergy`) takes the same arguments
+  as `query_geometry`, but flat **[H,2]** parameters, intercept then slope.
+  It scores `b + w * ||u - m_previous||^2`. The first feature is zero.
+  The full running mean is still updated separately per head. Only one
+  feature per query and head is saved for the slope gradient. The cache
+  counts 2H parameters instead of H(D+1), plus one mode word.
+- **Sources**: `gate.with_signed_source_energy()` (JS `withSignedSourceEnergy()`)
+  returns a new gate. Replace both distances by `[-g*r, +g*r]`, where
+  `r = min(1, ||u_source||^2)` uses the bounded query at the source, not
+  K or its temporal innovation. The clamp handles roundoff at the unit
+  boundary. Same cache cost as the signed axis, which it replaces.
+
+Read `uses_innovation_energy` and `uses_source_energy` as methods in Rust,
+properties in Python, or `usesInnovationEnergy` and `usesSourceEnergy`
+in JS. No axis and no source energy no longer identifies metric routing. Do not infer
+the gate mode from the parameter count: the layouts coincide when D=1.
+
+Under a common orthogonal transform per head, bounded queries and their
+running means transform together. Their squared norms and the two metric
+distances are invariant in exact arithmetic. For unchanged QK scores,
+rotate K with Q. A fixed axis or a fixed vector of component slopes does
+not have this guarantee. See the [two-cue control](query_geometry_cue.md#two-cues-and-a-rotated-frame).
+
+## Signed pair scores
+
+Use `gate.with_score_basis(QueryScoreBasis::SignedCosine)?` in Rust
+(`st_nn::causal_lm::QueryScoreBasis` also parses the keys below).
+Python: `gate.with_score_basis("signed_cosine")`. WASM:
+`gate.withScoreBasis("signed_cosine")`. All return new gates.
+
+| Key | Pair of scores before multiplication by softplus(raw_gain) |
+| --- | --- |
+| `metric` (default) | -D^2, -4d^2 |
+| `axis:0`, `axis:1`, ... | -u[j,axis], +u[j,axis] |
+| `energy` | -r[j], +r[j] |
+| `signed_cosine` | +cos(Q[i],Q[j]), -cos(Q[i],Q[j]) |
+| `signed_tangent` | -4d^2, +4d^2 |
+| `signed_poincare` | -D^2, +D^2 |
+
+D and d are respectively geodesic and Euclidean distances between
+the two ball coordinates. Cosine uses raw query rows, not keys, and
+returns zero if either is zero. Like axis and energy, it ignores
+curvature and radius after config validation. The three signed pair
+modes retain S*H*D source values (raw Q for cosine, ball coordinates
+otherwise) and one more control word than metric. At equal gate weights
+their bias is zero. Adjusting the mixture can reverse a preference,
+not just change its strength. This trains the gate, not the Q projection.
+See the [equal-radius control](query_geometry_cue.md#equal-radius-control).
+
+## Centered gate updates
+
+The ordinary gate logits are `b + w.x` for a component vector or scalar
+innovation energy x. To reduce coupling between intercept and slope
+updates, use SGD in coordinates `a = b + w.mu`, with centered features
+`x - mu`. The forward pass, loss and reported gradients are unchanged.
+The returned snapshot stores ordinary b and w. No center belongs in the
+checkpoint, the next forward pass or the KV cache.
+
+```python
+loss = gate.loss_gradients(windows, shape, labels=labels)
+centers = loss.feature_centers
+updated = loss.sgd_centered(0.125)
+```
+
+In Rust use `loss.feature_centers()` and `loss.sgd_centered(0.125)?`.
+WASM exposes `loss.featureCenters` and `loss.sgdCentered(0.125)`.
+Feature centers are flat, head-major [H,D] for component gates or
+[H,1] for energy gates. Each target token contributes once, not each
+sequence. Only query positions with active **shifted** targets enter
+the mean. An unscored query may still affect subsequent predictions:
+its contribution to the original loss gradient is **not** removed.
+
+For a fixed batch mean mu, the stored slope direction becomes
+`d = g_w - mu * g_b`, the intercept direction `g_b - mu.d`. The transform
+uses the f64 sums before rounding, not the reported f32 gradients.
+Rate-based centered SGD keeps its original f32 mean and direction
+rounding. The loss retains the f64 gradient sums and means alongside
+their f32 views, not a copy of the full activation tape. The same
+learning rate need not give the same parameter travel. In particular,
+with just one direct observation, centering can remove the slope
+signal. Ordinary SGD remains available and no batch-dependent state
+persists. See the [matched control](query_geometry_cue.md#batch-composition-and-centering).
+
+## Compare gate updates at fixed distance
+
+Use one loss snapshot to vary direction without silently changing the
+Euclidean step budget. Each call returns an independent gate; it does
+not advance another branch or mutate the inference cache.
+
+```python
+loss = gate.loss_gradients(windows, shape, labels=labels)
+v = loss.feature_variances
+plain = loss.step_at_distance(1 / 32)
+centered = loss.step_centered_at_distance(1 / 32)
+local = loss.step_variance_at_distance(1 / 32, damping=1 / 64)
+fixed = loss.step_variance_at_distance(1 / 32, 1 / 64, reference_variance=0.01)
+```
+
+Rust uses the same methods (call `feature_variances()`, pass `None`
+or `Some(value)` as the third argument). WASM exposes
+`featureVariances` (Float64Array), `stepAtDistance`,
+`stepCenteredAtDistance` and `stepVarianceAtDistance` (omit or pass
+null for local variance). The ordinary SGD methods still take rates.
+
+For each head, v is the population mean squared distance from its mean
+feature over active shifted target positions. This is a scalar covariance
+trace, not a per-axis variance or full whitening. It is computed in f64
+from the existing feature tape, with one extra stored scalar per head.
+All distance methods use the f64 sums. Centered and variance steps also
+use the **unrounded** f64 mean through normalization: inverse variance
+can amplify even half an f32 spacing of error in the mean. Reconstructing
+the step from the displayed f32 views is therefore approximate. The variance
+step uses h = g_w - mu * g_b, d = h / (damping + v) and the stored-coordinate direction
+(g_b - mu.d, d). A reference replaces v for every head. Positive damping
+must be in the normal f32 range; reference variance must be finite in
+[0, f32::MAX]. A one-target batch has zero dispersion; damping still
+matters if indirect gradients move slopes.
+
+Normalize the negative direction once across **all** heads. Zero distance
+keeps the original parameters after validating any damping and reference.
+A positive step needs a finite nonzero
+direction, representable f32 motion (relative vector and length error
+at most 1e-4), and a strictly negative raw gradient dot realized step
+for both the internal sums and the reported f32 gradients.
+This is a first-order check, not a guarantee of lower loss. A fixed
+distance can amplify tiny gradients. Rebuild the routed cache after an
+update. See the [timing control](query_geometry_cue.md#equal-travel-updates).
+
+## Train the gate and its QKV projection
+
+Use the opt-in joint loss when the geometry should change what the
+decoder projects. The default loss still computes gate gradients only.
+Rust owns both paths; Python and WASM copy flat buffers across the boundary.
+
+```python
+# windows and labels are flat [batch, length], before shifting.
+step = gate.qkv_loss_gradients(windows, [batch, length], labels=labels)
+updated = step.sgd_joint(gate_rate=0.01, qkv_rate=0.001)
+logits, weights = updated.forward(prompt, [1, len(prompt)], last_only=True)
+cache = updated.prefill(prompt)
+```
+
+Rust: `gate.qkv_loss_gradients(&windows, [batch, length], Some(&labels))?`
+then `step.sgd_joint(gate_rate, qkv_rate)?`. WASM:
+`gate.qkvLossGradients(windows, batch, length, labels)`, then
+`step.sgdJoint(gateRate, qkvRate)`. Free WASM handles when finished.
+
+* Q, K and V weights of **one** routed block are trainable. The bias,
+  layer norms, other projections, adapters, score controls and all other
+  blocks stay fixed. The gate sees both component and energy features
+  through their existing, separate constructors. All six score bases work.
+* The ordinary attention pullback uses the routed bias. Q additionally
+  receives gradients from both endpoints of each geometry score and
+  through the running mean, even at earlier positions without a scored
+  label. Signed cosine uses a zero derivative for the neutral zero-row
+  branch. The source energy clamp stops gradients on overshoot.
+  The joint path computes direct Q/K/V and router derivatives in one
+  attention score traversal. Unlike the independent-input read, it keeps
+  a separate f64 score adjoint for the query feature path and contracts
+  signed channel weights before narrowing. It uses host f64 reductions, not a GPU kernel
+  or an end-to-end f64 decoder.
+* The gate exposes `qkv_weights` and the loss exposes `qkv_gradients`
+  (`qkvWeights`, `qkvGradients` in JS). These are flat output-major
+  `[3 * width, width]` in Q, K, V order, transposed relative to HF
+  Conv1D. The QKV gradient is absent on gate-only losses. Joint training
+  enforces the native QKV limits (at most 2^22 weights and 2^30
+  contraction terms per call) plus the query and checkpoint budgets.
+* Merge joint losses only with joint losses from the same snapshot.
+  Set either rate to zero to freeze that side. Existing gate-only steps
+  such as `sgd` never update QKV. Both rates must be finite and
+  nonnegative and nonzero rates must survive conversion to f32.
+* Use the returned router for subsequent training or inference. Recompute
+  prefix features and start a **new** cache after changing QKV. The old
+  gate, base model and existing cache stay unchanged. Gate parameters alone
+  are not a checkpoint for this path. This API does not write into a
+  separate QKV AdamW trainer or export an HF model.
+
+## Transfer a trained router
+
+Use the same original GPT-2 archive and config on each side. Attach the same
+LoRA and geometry artifacts and select the same readout accumulator first.
+The base identity includes key lag. Model import and local resource limits
+still apply: a native model need not fit in WASM.
+
+```python
+payload, pin = updated.checkpoint_with_id()  # bytes, "sha256:..."
+# Transport the exact bytes and retain the expected ID separately.
+restored = base.restore_query_geometry(payload, pin)
+cache = restored.prefill(prompt)
+next_step = restored.qkv_loss_gradients(windows, [batch, length], labels=labels)
+continued = next_step.sgd_joint(gate_rate=0.01, qkv_rate=0.001)
+```
+
+Rust: `let (payload, pin) = updated.checkpoint()?;` then
+`let restored = base.restore_query_geometry(&payload, &pin)?;`.
+In WASM, pass a host `Uint8Array` and a string, not a list of numbers:
+
+```js
+const restored = base.restoreQueryGeometry(payload, pin);
+try {
+    const saved = restored.checkpoint();
+    try {
+        // Both properties are copies, valid after freeing the handle.
+        const bytes = saved.payload;
+        const expectedId = saved.id;
+    } finally { saved.free(); }
+} finally { restored.free(); }
+```
+
+The Rust format `spiraltorch.query_geometry_qkv.v1` stores a length-prefixed
+header (including layer, feature kind, score key and f32 control bits), then
+gate parameters and one full output-major QKV matrix as little-endian f32.
+Even a gate-only snapshot includes that matrix and must fit the QKV limit.
+Keep the expected digest in a trusted location: a digest sent alongside
+untrusted bytes does not authenticate their origin.
+
+This restores **model state** for inference and stateless SGD, not AdamW
+moments, learning rates, data order, random state, pending gradients or KV
+history. Rebuild the cache; do not merge gradients across restores. State
+bytes round-trip exactly, but arithmetic can differ across host builds.
+
+To test transfers in both directions with just the bundled synthetic
+fixtures, install the native extension and build the Node-target WASM
+package with `nn`. From the repository root:
+
+```sh
+python bindings/st-py/tests/query_geometry_transfer.py /path/to/spiraltorch_wasm.js
+```
+
+This checks all six score bases with both feature modes, including
+reserialization, the next SGD update and full versus cached reads.
+
+## Resume joint AdamW
+
+To continue training with the same moments, save the **optimizer** rather
+than just its router. Start from a query gate, and always compute the next
+joint loss on the optimizer's current router:
+
+```python
+opt = gate.adamw(0.9, 0.999, 1e-5)
+loss = opt.router().qkv_loss_gradients(windows, [batch, length], labels=labels)
+opt = opt.step(loss, 1 / 256, 1 / 512, 0.0, 0.01)
+payload, pin = opt.checkpoint_with_id()
+resumed = base.restore_query_adamw(payload, pin)
+assert resumed.steps == (1, 1) and resumed.revision == 1
+loss = resumed.router().qkv_loss_gradients(windows, [batch, length], labels=labels)
+gate_only = resumed.step(loss, 1 / 256, 0.0, 0.0, 0.01)
+assert gate_only.steps == (2, 1) and gate_only.revision == 2
+```
+
+In Python and WASM the four controls after the loss are gate rate, QKV
+rate, gate weight decay and QKV weight decay. Supply all four every time.
+The clients use the same Rust conversion to f32; a nonzero rate that
+would round to zero is rejected. A zero rate freezes that block's weights,
+moments and clock, including weight decay. Revision advances once if
+either block advances. Steps return a new optimizer or fail without
+changing the old one. Gate-only losses and stale losses are rejected.
+
+Rust callers use `gate.adamw(config)?` with an `AdamWConfig`, then
+`opt.step(&loss, gate_step, qkv_step)?` with two `AdamWStep` values.
+Transfer `let (bytes, pin) = opt.checkpoint()?;` and restore with
+`base.restore_query_adamw(&bytes, &pin)?`. WASM uses `gate.adamw`,
+`opt.router()`, `opt.step`, `opt.checkpoint()` and
+`base.restoreQueryAdamW(payload, pin)`. Free each returned WASM handle,
+including routers and checkpoint handles, after use.
+
+The separate `STQADW01` packet contains the v1 model, beta1, beta2,
+epsilon, the two clocks, revision and both moment pairs. Use the same
+base and a trusted digest as above. Recreate caches and recompute losses
+after restore. You still own the schedule, data position and random state.
+For a two-way transfer test with different gate and QKV clocks, append
+`--adamw` to the command above. Exact re-export of the saved bytes does
+not imply bitwise-identical floating-point updates on different targets.
+
+## Accumulate query gradients across microbatches
+
+Call `left.merge(right)` on losses from the same immutable query gate in
+Rust (borrow `&right`), Python or WASM. For example, in Python:
+
+```python
+left = gate.loss_gradients(ids_a, shape_a, labels=labels_a)
+right = gate.loss_gradients(ids_b, shape_b, labels=labels_b)
+combined = left.merge(right)
+next_gate = combined.sgd(rate)
+```
+
+Windows may differ in length. Each call needs at least one scored shifted
+target. Join independent windows, not pieces of a single causal history.
+The result weights CE, gradients and feature moments by active target
+count, including the between-batch term in the per-head covariance trace.
+No decoder tape is retained. Normalize or take a step **after** merging.
+
+The two inputs stay valid. Identical windows count twice if supplied
+twice. A clone sharing the same weights and score basis works; a newly
+constructed gate (even with equal values), a changed basis or a new
+parameter snapshot does not. Total active targets are capped at 2^32-1.
+This preserves the objective, not bitwise identity: reductions and
+rounding differ across batch sizes, especially near zero gradients.
+Fixed-distance steps reject descent indistinguishable from accumulated
+f64 reduction error. This bound does not cover upstream f32 model errors.
+In WASM, free all returned handles, including intermediate losses.
+
+## Inspect the gate input before pooling
+
+Use `gate.prefix_features(ids, [batch, steps])` in Rust (borrow the ID
+slice) or Python, and `gate.prefixFeatures(ids, batch, steps)` in WASM.
+Supply unpadded prompts without answers. The flat f32 output has layout
+[batch, heads, features] at the final position only. Each head has one
+squared innovation norm on an energy gate, or the signed innovation
+coordinates on a component gate. This is not the attention score, the
+mixture probability or a vocabulary projection.
+
+The feature matrix is capped at 1,048,576 values; split larger batches
+by rows. The same activation and prompt limits as `prefix_energy` apply.
+To avoid materializing the matrix, `prefix_pivot` reduces the batch axis
+using f64 sums, whereas `prefix_energy` averages per-head energies for
+each row, even when the gate uses components. Do not pool across heads
+before applying their separate slopes.
+
+## Separate slope from motion at a reference point
+
+Choose a fixed point p in feature space, not a probability. For example,
+calibrate once on an unpadded training batch of prompts (no answers,
+padding, evaluation inputs or labels). Then reuse p across updates.
+
+```python
+p = gate.prefix_pivot(train_prompt_ids, [batch, prompt_length])
+before = gate.pivot_logits(p)
+loss = gate.loss_gradients(windows, shape, labels=labels)
+next_gate = loss.step_pivot_at_distance(1 / 32, p, mobility=0.0)
+after = next_gate.pivot_logits(p)
+```
+
+Rust uses the same methods with borrowed slices. WASM uses
+`prefixPivot(ids, batch, steps)`, `pivotLogits(p)` and
+`stepPivotAtDistance(distance, p, mobility)`. Pivot values are flat
+head-major f64 (Float64Array), [H,1] for energy or [H,D] for components.
+The prefix pass averages the final query's **actual gate features**
+over prompts, not heads. It uses the same Q and causal running mean as
+`prefix_energy` without reading answers or computing vocabulary logits.
+For several chunks weight the means by prompt count. Only shape and
+finite f32 range are checked on input, not the provenance of p. Keep
+feature kind, head layout, layer, decay and model aligned.
+
+For a head with parameters (b,w), the reported reference logit is
+a = b + w.p, evaluated in f64 before the f32 routing softmax. Holding
+p fixed, take a step in (a,w) coordinates with direction
+`(mobility * g_b, d)` where `d = g_w - p * g_b`. Transform back to
+`(mobility * g_b - p.d, d)`, then normalize the negative direction
+once over all heads with the same distance and descent checks as above.
+
+- Mobility 1 learns both coordinates; it need not match raw SGD.
+- Mobility 0 holds a fixed up to f32 parameter rounding. Each step
+  rejects a realized change in a exceeding 1e-4 times the requested
+  distance, including a numerical allowance for summing the change.
+  At zero
+  initialization a scalar gate with nonzero slope then crosses probability
+  0.5 at p. With nonzero a or multiple features this does **not** freeze
+  the entire decision boundary. Repeated parameter rounding can drift.
+- Intermediate mobility in [0,1] changes the relative direction, not
+  the distance. A zero projected direction cannot take a positive step.
+
+For pivot, centered and variance-scaled fixed-distance steps,
+near-cancellation in the centered slope pullback is screened
+before normalization. The loss retains one extra f64 error estimate
+per gate parameter: sum of absolute contributions times (B*T+4) times
+f64 epsilon, with T the number of input positions. A residual no larger
+than the slope estimate plus the intercept estimate times the absolute
+pivot coordinate (the active mean for non-pivot steps) is set to zero.
+This can suppress real but unresolved
+signals. It is not a bound on errors upstream of the gate pullback.
+No pivot is added to the inference graph. Save p and mobility separately
+to continue training. Start a fresh cache after changing parameters.
+See the [calibration experiment](query_geometry_cue.md#fixed-pivot-control).
+
+## Plan batches from prompts
+
+For answer-only training, profile the prefix ending immediately before
+the first answer. Pass **only** prompt IDs, without padding, in equal-length
+chunks that fit the model. In Rust call `gate.prefix_energy(ids, [n, t])?`
+and `QueryGeometryRouter::energy_batch_order(&scores, size)?`. In WASM use
+`gate.prefixEnergy(ids, n, t)` and the static
+`QueryGeometryRouter.energyBatchOrder(scores, size)`.
+
+```python
+from random import Random
+
+# Example: flattened unpadded prompt rows in dataset order.
+scores = gate.prefix_energy(prompt_ids, [n, t])
+priority = list(range(n))
+Random(43).shuffle(priority)
+positions = gate.energy_batch_order([scores[j] for j in priority], 4)
+rows = [priority[i] for i in positions]
+# Gather both training windows and their labels with the SAME rows.
+```
+
+The score is the mean over heads of the squared norm of the **last**
+bounded query innovation. The first query seeds the running mean, so a
+one-token prefix scores zero. The frozen decoder executes earlier blocks
+and the selected layer's normalized QKV projection, not that layer's
+attention or the vocabulary head. Scores can be reused across gate-only
+updates and score bases, but recompute if the prompts, QKV weights, base, layer or
+decay change. This scalar is not a per-head center for multiple heads
+or an average over several supervised positions.
+
+The planner returns positions relative to its input, not dataset IDs.
+For B examples per batch it ranks the full-batch portion by ascending
+energy (input order breaks ties) and divides it into B equal-count
+strata. Take one from each in input order, restoring input order within
+each batch. Leave an incomplete tail untouched. One stratum, fewer than
+two full batches or constant energy gives the identity. Use a fresh
+shuffle per epoch if desired. This changes SGD history, not the sampling
+frequency; it guarantees neither balanced labels nor better predictions.
+See the [permuted control](query_geometry_cue.md#prefix-only-stratification).
+
+For a custom sampler, Rust and Python also expose the static
+`energy_strata(energies, batch_size)`; WASM calls it `energyStrata`
+and returns a Uint32Array. The result is **not a permutation**. Entry
+i is the rank bin of input i (zero is lowest). It excludes the partial
+tail, even though bad values there still fail validation. The result
+is empty when the planner skips stratification: a constant full-batch
+portion, width one, or fewer than two full batches.
+
+```python
+values = [0, 1, 4, 5, 3, 2, 0]
+assert gate.energy_strata(values, 3) == [0, 0, 2, 2, 1, 1]
+assert gate.energy_batch_order(values, 3) == [0, 2, 4, 1, 3, 5, 6]
+```
+
+The [tilted control](query_geometry_cue.md#tilted-read) uses these
+memberships to vary batch composition while holding three rows fixed.
 
 ## Cross-client fixture
 

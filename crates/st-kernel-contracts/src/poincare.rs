@@ -139,6 +139,37 @@ fn pair_terms(square: f64, c: f64, a: f64, d: f64) -> (f64, f64, f64) {
 /// `[B,H,Q,S,2]`. The mask remains the attention operator's responsibility.
 /// No square position tape is built. Discard the output on error.
 pub fn metric_pair_rows(
+    shape: [usize; 3],
+    queries: usize,
+    curvature: f32,
+    coordinates: &[f32],
+    raw_gain: &[f32],
+    output: &mut [f32],
+) -> Result<(), PoincareError> {
+    metric_channel_rows(
+        MetricChannels::Attractive,
+        shape,
+        queries,
+        curvature,
+        coordinates,
+        raw_gain,
+        output,
+    )
+}
+
+/// The legacy pair mixes two attractive scores. Signed pairs mix a single
+/// attractive score with its negative; the gate can reverse the ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricChannels {
+    Attractive,
+    SignedPoincare,
+    SignedTangent,
+}
+
+/// As in [`metric_pair_rows`], with explicit channels. The same open-ball
+/// validation applies to every mode. Only selected scores must fit in f32.
+pub fn metric_channel_rows(
+    channels: MetricChannels,
     [batch, steps, dim]: [usize; 3],
     queries: usize,
     curvature: f32,
@@ -188,11 +219,18 @@ pub fn metric_pair_rows(
                     .zip(key)
                     .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
                     .sum();
-                let distance = pair_terms(square, c, margins[q], margins[k]).0;
+                let first = match channels {
+                    MetricChannels::SignedTangent => 4. * square,
+                    _ => pair_terms(square, c, margins[q], margins[k]).0,
+                };
                 for (h, &g) in gains.iter().enumerate() {
                     let i = ((b * heads + h) * queries + local) * steps + k;
-                    output[2 * i] = narrow(-g * distance)?;
-                    output[2 * i + 1] = narrow(-g * (4. * square))?;
+                    let score = narrow(-g * first)?;
+                    output[2 * i] = score;
+                    output[2 * i + 1] = match channels {
+                        MetricChannels::Attractive => narrow(-g * (4. * square))?,
+                        _ => -score,
+                    };
                 }
             }
             for h in 0..heads {
@@ -328,6 +366,147 @@ impl PoincareBiasForward {
             raw_gain: raw_gain.into_iter().map(narrow).collect::<Result<_, _>>()?,
         })
     }
+}
+
+/// Coordinate-only VJP of full causal metric channels with a single
+/// shared gain. Use a group per independent sequence/head. Return f64
+/// so the caller can apply the ball map before narrowing.
+pub fn metric_channel_vjp(
+    channels: MetricChannels,
+    shape: [usize; 3],
+    curvature: f32,
+    coordinates: &[f32],
+    raw_gain: f32,
+    seed: &[f64],
+) -> Result<Vec<f64>, PoincareError> {
+    let spec = PoincareBiasSpec::new(shape, 1, curvature)?;
+    if coordinates.len() != spec.coordinates_len()
+        || seed.len()
+            != spec
+                .scores_len()
+                .checked_mul(2)
+                .ok_or(PoincareError::Overflow)?
+    {
+        return Err(PoincareError::Length);
+    }
+    if !raw_gain.is_finite()
+        || coordinates.iter().any(|x| !x.is_finite())
+        || seed.iter().any(|x| !x.is_finite())
+    {
+        return Err(PoincareError::NonFinite);
+    }
+    let [_, steps, d] = shape;
+    let c = -f64::from(curvature);
+    let gain = gain(raw_gain).0;
+    let mut out = vec![0.; coordinates.len()];
+    let mut endpoints = vec![crate::compensated::Sum::default(); steps * d];
+    let mut margins = Vec::with_capacity(steps);
+    let mut scratch = Vec::new();
+    for (group, points) in coordinates.chunks_exact(steps * d).enumerate() {
+        margins.clear();
+        for row in points.chunks_exact(d) {
+            let m = margin_with_scratch(row, c, &mut scratch);
+            if m <= 0. {
+                return Err(PoincareError::Domain);
+            }
+            margins.push(m);
+        }
+        for q in 0..steps {
+            let qi = (group * steps + q) * d;
+            for k in 0..q {
+                let ki = (group * steps + k) * d;
+                let i = ((group * steps + q) * steps + k) * 2;
+                let (s, t) = (seed[i], seed[i + 1]);
+                let (geo, tangent) = match channels {
+                    MetricChannels::Attractive => (s, t),
+                    MetricChannels::SignedPoincare => (s - t, 0.),
+                    MetricChannels::SignedTangent => (0., s - t),
+                };
+                if geo == 0. && tangent == 0. {
+                    continue;
+                }
+                let (a, b) = (margins[q], margins[k]);
+                let square = (0..d)
+                    .map(|j| {
+                        (f64::from(coordinates[qi + j]) - f64::from(coordinates[ki + j])).powi(2)
+                    })
+                    .sum();
+                let (_, v, kernel) = pair_terms(square, c, a, b);
+                let radial = -8. * gain * geo * kernel;
+                let base = radial / (a * b) - 8. * gain * tangent;
+                for j in 0..d {
+                    let (x, y) = (
+                        f64::from(coordinates[qi + j]),
+                        f64::from(coordinates[ki + j]),
+                    );
+                    endpoints[q * d + j].add(base * (x - y) + radial * v / a * x);
+                    endpoints[k * d + j].add(base * (y - x) + radial * v / b * y);
+                }
+            }
+        }
+        for (slot, sum) in out[group * steps * d..].iter_mut().zip(&mut endpoints) {
+            *slot = sum.total();
+            sum.clear();
+        }
+    }
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(PoincareError::NonFinite);
+    }
+    Ok(out)
+}
+
+#[test]
+fn metric_retains_small_endpoint_between_opposite_large_terms() {
+    let mut seed = [0.; 32];
+    seed[8] = 2f64.powi(60);
+    seed[16] = 1.;
+    seed[24] = -seed[8];
+    let g = metric_channel_vjp(
+        MetricChannels::SignedTangent,
+        [1, 4, 1],
+        -1.,
+        &[0., 0.125, 0.125, 0.125],
+        0.,
+        &seed,
+    )
+    .unwrap();
+    assert_eq!(g[0], gain(0.).0);
+}
+
+#[test]
+fn metric_adjoint_matches_a_single_channel_tape_and_tangent() {
+    let shape = [1, 2, 1];
+    let x = [0.125, -0.25];
+    let spec = PoincareBiasSpec::new(shape, 1, -0.75).unwrap();
+    let reference = PoincareBiasForward::new(spec, &x, &[1.])
+        .unwrap()
+        .backward(&[0., 0., 2., 0.])
+        .unwrap()
+        .coordinates;
+    let seed = [0., 0., 4., 5., 3., 1., 1., 0.];
+    let vjp = |mode| metric_channel_vjp(mode, shape, -0.75, &x, 1., &seed).unwrap();
+    assert_eq!(
+        vjp(MetricChannels::SignedPoincare)
+            .iter()
+            .map(|&v| v as f32)
+            .collect::<Vec<_>>(),
+        reference
+    );
+    let g = gain(1.).0;
+    let t = vjp(MetricChannels::SignedTangent);
+    assert_eq!(t, [-6. * g, 6. * g]);
+    for (i, &v) in vjp(MetricChannels::Attractive).iter().enumerate() {
+        assert!((v - 1.5 * vjp(MetricChannels::SignedPoincare)[i] - 0.5 * t[i]).abs() < 1e-12);
+    }
+    assert!(metric_channel_vjp(
+        MetricChannels::SignedTangent,
+        shape,
+        -1.,
+        &[0., 1.],
+        1.,
+        &seed
+    )
+    .is_err());
 }
 
 #[cfg(test)]

@@ -23,6 +23,41 @@ fn suffix_pairs_match_both_square_tapes_in_each_batch_and_head() {
 }
 
 #[test]
+fn signed_channels_match_the_selected_distance_including_suffix_masks() {
+    let shape = [2, 3, 1];
+    let points = [0.5, 0.25, -0.3, 0., -0.2, 0.78];
+    let gains = [-0.25, 1.3];
+    for q in 1..=3 {
+        let mut old = vec![0.; 2 * 2 * q * 3 * 2];
+        metric_pair_rows(shape, q, -1., &points, &gains, &mut old).unwrap();
+        for (i, basis) in [
+            MetricChannels::SignedPoincare,
+            MetricChannels::SignedTangent,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut out = vec![f32::NAN; old.len()];
+            metric_channel_rows(basis, shape, q, -1., &points, &gains, &mut out).unwrap();
+            for (a, &b) in old.as_chunks::<2>().0.iter().zip(out.as_chunks::<2>().0) {
+                assert_eq!(b, [a[i], -a[i]]);
+            }
+        }
+    }
+    // The unused geodesic score overflows, the tangent score does not.
+    let mut out = [0.; 4];
+    let run = |basis, o: &mut [f32]| {
+        metric_channel_rows(basis, [1, 2, 1], 1, -1., &[0., 0.99], &[f32::MAX / 8.], o)
+    };
+    assert_eq!(
+        run(MetricChannels::SignedPoincare, &mut out),
+        Err(PoincareError::NonFinite)
+    );
+    run(MetricChannels::SignedTangent, &mut out).unwrap();
+    assert!(out.iter().all(|v| v.is_finite()));
+}
+
+#[test]
 fn metric_pair_admission_checks_old_coordinates_and_rectangular_counts() {
     let mut out = [0.; 4];
     let run = |x: &[f32], q, out: &mut [f32]| metric_pair_rows([1, 2, 1], q, -1., x, &[0.], out);

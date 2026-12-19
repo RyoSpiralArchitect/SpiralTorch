@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const fixture = require('../../fixtures/projected_query_mixture.json');
 if (!process.argv[2]) throw Error('usage: node query_mixture.cjs path/to/package.js');
-const {ProjectedQueryMixture: Tape, ProjectedQueryGradients, ProjectedQueryAttention, ProjectedQueryContext, scoreTokenLogitsJsonF32, NativeCausalLm} =
+const {ProjectedQueryMixture: Tape, ProjectedQueryGradients, ProjectedQueryAttention, ProjectedQueryAttentionGradients, ProjectedQueryContext, scoreTokenLogitsJsonF32, NativeCausalLm, QueryGeometryRouter} =
     require(path.resolve(process.argv[2]));
 const floats = xs => Float32Array.from(xs);
 
@@ -21,9 +21,294 @@ function queryGeometry() {
         const model = keep(NativeCausalLm.fromGpt2(f.cases[0].config, Buffer.from(f.weights, 'base64')));
         const bind = decay => model.queryGeometry(c.layer, params, c.curvature, c.radius, c.raw_gain, decay);
         const gate = keep(bind(c.decay));
+        {
+            const opt = keep(gate.adamw(0.8, 0.95, 1e-5));
+            const loss = o => keep(keep(o.router()).qkvLossGradients(windows, 2, 5, labels));
+            const first = loss(opt);
+            const one = keep(opt.step(first, 0.125, 0, 0.05, 0.01));
+            assert.deepEqual([...opt.steps], [0, 0]);
+            assert.deepEqual([...one.steps], [1, 0]);
+            assert.deepEqual(keep(one.router()).qkvWeights, gate.qkvWeights);
+            const saved = keep(one.checkpoint());
+            const restored = keep(model.restoreQueryAdamW(saved.payload, saved.id));
+            assert.equal(restored.revision, 1);
+            assert.deepEqual(restored.config, opt.config);
+            assert.deepEqual(keep(restored.checkpoint()).payload, saved.payload);
+            const advance = o => keep(o.step(loss(o), 0, 0.25, 0.1, 0.01));
+            const two = advance(restored);
+            assert.deepEqual([...two.steps], [1, 1]);
+            assert.equal(two.revision, 2);
+            assert.deepEqual(keep(two.router()).parameters, keep(one.router()).parameters);
+            assert.deepEqual(keep(two.checkpoint()).payload, keep(advance(one).checkpoint()).payload);
+            for (const stale of [first, loss(one)]) {
+                assert.throws(() => keep(restored.step(stale, 0.1, 0.1, 0, 0)));
+            }
+            assert.throws(() => keep(model.restoreQueryGeometry(saved.payload, saved.id)));
+            assert.throws(() => keep(model.restoreQueryAdamW(saved.payload.slice(1), saved.id)));
+            assert.throws(() => keep(model.restoreQueryAdamW([...saved.payload], saved.id)));
+            assert.throws(() => keep(gate.adamw(false, 0.9, 1e-5)));
+            assert.throws(() => keep(opt.step(first, true, 0.1, 0, 0)));
+            assert.throws(() => keep(opt.step(first, 0.1, 1e-100, 0, 0)));
+        }
+        {
+            const v = require('../../fixtures/query_geometry_checkpoint_v1.json');
+            const raw = Buffer.from(v.payload_base64, 'base64');
+            const fixed = keep(model.restoreQueryGeometry(raw, v.id));
+            assert.equal(fixed.scoreBasis, 'signed_poincare');
+            assert(fixed.usesInnovationEnergy);
+            assert.deepEqual(fixed.parameters, params);
+            assert.deepEqual([...fixed.qkvWeights], Array.from({length:27}, (_,i) => (i-13)/16));
+            const saved = keep(fixed.checkpoint());
+            assert.equal(saved.id, v.id);
+            assert.deepEqual(Buffer.from(saved.payload), raw);
+        }
+        {
+            const energy = keep(model.queryEnergy(c.layer, params, c.curvature, c.radius, c.raw_gain, c.decay));
+            const update = r => keep(keep(r.qkvLossGradients(windows,2,5,labels)).sgdJoint(0.125,0.25));
+            const trained = update(keep(energy.withScoreBasis("signed_cosine")));
+            const saved = keep(trained.checkpoint());
+            const state = saved.payload, pin = saved.id;
+            assert(state instanceof Uint8Array);
+            assert.equal(pin, "sha256:" + require("node:crypto").createHash("sha256").update(state).digest("hex"));
+            const base = keep(NativeCausalLm.fromGpt2(f.cases[0].config, Buffer.from(f.weights, "base64")));
+            const padded = new Uint8Array(state.length+4);
+            padded.set(state,2);
+            const view = padded.subarray(2,-2);
+            const restored = keep(base.restoreQueryGeometry(view,pin));
+            assert.equal(restored.scoreBasis, "signed_cosine");
+            assert(restored.usesInnovationEnergy);
+            assert.deepEqual(restored.qkvWeights, trained.qkvWeights);
+            assert.deepEqual(keep(restored.checkpoint()).payload, state);
+            assert.deepEqual(keep(update(restored).checkpoint()).payload, keep(update(trained).checkpoint()).payload);
+            view[0] ^= 1;
+            state[0] ^= 1;
+            assert.notDeepEqual(saved.payload, state);
+            assert.throws(() => keep(base.restoreQueryGeometry(view,pin)));
+            assert.throws(() => keep(base.restoreQueryGeometry(saved.payload,"x".repeat(72))));
+            assert.throws(() => keep(base.restoreQueryGeometry(saved.payload,false)));
+            assert.throws(() => keep(base.restoreQueryGeometry([...saved.payload],pin)));
+            assert.throws(() => keep(keep(base.withReadoutAccumulator("f64")).restoreQueryGeometry(saved.payload,pin)));
+            if (typeof SharedArrayBuffer !== "undefined") {
+                const shared = new Uint8Array(new SharedArrayBuffer(state.length));
+                shared.set(saved.payload);
+                assert.throws(() => keep(base.restoreQueryGeometry(shared,pin)));
+            }
+        }
+        {
+            const initial = gate.qkvWeights;
+            const parent = keep(gate.prefill(ids.slice(0,2),4096));
+            const old = keep(gate.lossGradients(windows,2,5,labels));
+            const step = keep(gate.qkvLossGradients(windows,2,5,labels));
+            assert.equal(old.qkvGradients,undefined);
+            assert.equal(step.qkvGradients.length,27);
+            assert.equal(step.targetTokens,5);
+            equal(step.gradients,old.gradients);
+            assert.throws(() => keep(old.sgdJoint(0.1,0.1)));
+            assert.throws(() => keep(step.merge(old)));
+            assert.throws(() => keep(step.sgdJoint(0.1,false)));
+            assert.throws(() => keep(gate.qkvLossGradients(windows,2,5,new Int32Array(10).fill(-100))));
+            const next = keep(step.sgdJoint(0.5,0.5));
+            equal(gate.qkvWeights,initial);
+            assert.notDeepEqual(next.qkvWeights,initial);
+            equal(next.parameters,keep(old.sgd(0.5)).parameters);
+            for (const [branch, root] of [[gate,parent],[next,keep(next.prefill(ids.slice(0,2),4096))]]) {
+                const cached = keep(root.withSuffix(ids.slice(2,4))).nextLogits();
+                const full = keep(branch.forward(ids.slice(0,4),1,4,true)).logits;
+                assert.equal(cached.length,full.length);
+                cached.forEach((v,i) => assert(Math.abs(v-full[i])<=1e-5));
+            }
+        }
+        {
+            const part = i => keep(gate.lossGradients(windows.slice(i,i+5),1,5,labels.slice(i,i+5)));
+            const a = part(0), b = part(5), joint = keep(a.merge(b));
+            const dense = keep(gate.lossGradients(windows,2,5,labels));
+            assert.deepEqual([a.targetTokens,b.targetTokens,joint.targetTokens],[2,3,5]);
+            assert(Math.abs(joint.loss - dense.loss) <= 1e-6);
+            for (const key of ['gradients','featureCenters','featureVariances']) {
+                const x = joint[key], y = dense[key];
+                assert.equal(x.length,y.length);
+                x.forEach((v,i) => assert(Math.abs(v-y[i]) <= 1e-6));
+            }
+            const updated = keep(joint.sgd(c.rate));
+            const stale = keep(updated.lossGradients(windows,2,5,labels));
+            assert.throws(() => keep(a.merge(stale)));
+            assert.throws(() => keep(a.merge(b.gradients)));
+        }
+        const features = gate.prefixFeatures(ids,2,4);
+        assert(features instanceof Float32Array);
+        assert.equal(features.length,6);
+        for (let i=0;i<2;i++) {
+            const mask = new Int32Array(10).fill(-100);
+            mask[i*5+4] = 1;
+            const loss = keep(gate.lossGradients(windows,2,5,mask));
+            assert.deepEqual(features.slice(i*3,i*3+3),loss.featureCenters);
+        }
+        assert.deepEqual(gate.prefixPivot(ids,2,4),
+            Float64Array.from(features.slice(0,3),(v,i)=>(v+features[i+3])/2));
+        assert.throws(() => gate.prefixFeatures(ids,1,4));
+        assert.throws(() => gate.prefixFeatures(ids,false,4));
+        assert.throws(() => gate.prefixFeatures(features,2,3));
+        assert.throws(() => gate.prefixFeatures(Uint32Array.of(11),1,1));
         const recent = keep(bind(0));
         const read = keep(gate.forward(ids,2,4,false));
         const z = read.logits, w = read.weights;
+        const signed = keep(gate.withSignedSourceAxis(0));
+        assert.equal(gate.sourceAxis, undefined);
+        assert.equal(signed.sourceAxis, 0);
+        for (const axis of [false,-1,0.5,1,2**32,NaN]) {
+            assert.throws(() => keep(gate.withSignedSourceAxis(axis)));
+        }
+        const signedRead = keep(signed.forward(ids,2,4,false));
+        equal(signedRead.weights,w);
+        assert.notDeepEqual(signedRead.logits,z);
+        const signedLoss = keep(signed.lossGradients(windows,2,5,labels));
+        assert(signedLoss.gradients.some((x,i) => i%2 && x !== 0));
+        const trained = keep(signedLoss.sgd(c.rate));
+        assert.equal(trained.sourceAxis,0);
+        assert.equal(keep(signedLoss.sgdIntercepts(c.rate)).sourceAxis,0);
+        assert.notDeepEqual(trained.parameters,signed.parameters);
+        const restored = keep(model.queryGeometry(c.layer,trained.parameters,c.curvature,c.radius,c.raw_gain,c.decay));
+        const same = keep(restored.withSignedSourceAxis(trained.sourceAxis));
+        const expectedLogits = keep(trained.forward(ids.slice(0,4),1,4,true)).logits;
+        const parent = keep(same.prefill(ids.slice(0,2),80));
+        const appended = keep(parent.withSuffix(ids.slice(2,4)));
+        assert.deepEqual([parent.cacheValues,appended.cacheValues],[50,80]);
+        equal(appended.nextLogits(),expectedLogits);
+        assert.throws(() => keep(same.prefill(ids.slice(0,4),79)));
+        // One three-dimensional head: axis zero is no longer the only valid axis.
+        const config = JSON.stringify({...JSON.parse(f.cases[0].config), n_head:1});
+        const wide = keep(NativeCausalLm.fromGpt2(config,Buffer.from(f.weights,'base64')));
+        const energy = p => keep(wide.queryEnergy(c.layer,p,c.curvature,c.radius,c.raw_gain,c.decay));
+        assert.throws(() => energy(params.slice(0,4)));
+        assert.throws(() => energy([0,1]));
+        const compact = energy(params.slice(0,2));
+        const scores = compact.prefixEnergy(ids,2,4);
+        assert.deepEqual(compact.prefixFeatures(ids,2,4),scores);
+        assert.equal(scores.length,2);
+        const pivot = compact.prefixPivot(ids,2,4);
+        assert(pivot instanceof Float64Array);
+        assert.deepEqual(pivot,Float64Array.of((scores[0]+scores[1])/2));
+        assert.throws(() => compact.prefixPivot(ids,1,4));
+        assert.throws(() => compact.prefixPivot(ids,true,4));
+        for (let i = 0; i < 2; i++) {
+            const step = keep(compact.lossGradients(windows.slice(i*5,i*5+5),1,5,
+                Int32Array.of(-100,-100,-100,-100,1)));
+            assert(Math.abs(scores[i]-step.featureCenters[0]) < 1e-6);
+        }
+        assert.deepEqual(compact.prefixEnergy(ids.slice(0,2),2,1),floats([0,0]));
+        const order = QueryGeometryRouter.energyBatchOrder;
+        const bins = QueryGeometryRouter.energyStrata;
+        assert.deepEqual(bins(floats([0,1,4,5,3,2,0]),3),Uint32Array.of(0,0,2,2,1,1));
+        assert.deepEqual(bins(floats([1,0,1,0,0,-0]),3),Uint32Array.of(2,0,2,0,1,1));
+        assert.deepEqual(bins(new Float32Array(6),2),new Uint32Array());
+        assert.throws(() => bins(scores,true));
+        assert.deepEqual(order(floats([0,1,4,5,3,2,0]),3),Uint32Array.of(0,2,4,1,3,5,6));
+        assert.deepEqual(order(new Float32Array(6),2),Uint32Array.of(0,1,2,3,4,5));
+        for (const bad of [false,0,-1,1.5,Infinity,'2']) assert.throws(() => order(scores,bad));
+        for (const bad of [[],ids,floats([]),floats([-1]),floats([0,NaN]),floats([Infinity])]) {
+            assert.throws(() => order(bad,2));
+            assert.throws(() => bins(bad,2));
+        }
+        assert.throws(() => compact.prefixEnergy(ids,1,4));
+        assert.throws(() => compact.prefixEnergy(floats([1]),1,1));
+        assert.equal(compact.scoreBasis, 'metric');
+        for (const bad of [false, 1, null, ['energy'], 'axis:3', 'axis:02', 'cosine', 'signed_cosine ']) {
+            assert.throws(() => keep(compact.withScoreBasis(bad)));
+        }
+        assert.throws(() => keep(compact.withScoreBasis('x'.repeat(65536))), /score basis/);
+        for (const key of ['signed_cosine','signed_tangent','signed_poincare']) {
+            const choice = keep(compact.withScoreBasis(key));
+            const step = keep(choice.lossGradients(windows,2,5,labels));
+            const fit = keep(step.sgd(c.rate));
+            assert.equal(step.featureCenters.length,1);
+            const [mu] = step.featureCenters, [gb,gw] = step.gradients, [b,w] = choice.parameters;
+            assert(mu > 0);
+            const dw = gw - mu*gb;
+            const centered = keep(step.sgdCentered(c.rate));
+            assert(step.featureVariances instanceof Float64Array);
+            const [variance] = step.featureVariances;
+            assert(variance > 0);
+            const distance = 1/32;
+            const locked = keep(step.stepPivotAtDistance(distance,pivot,0));
+            assert.equal(locked.scoreBasis,key);
+            assert.deepEqual(choice.pivotLogits(pivot),Float64Array.of(b+w*pivot[0]));
+            assert(Math.abs(locked.pivotLogits(pivot)[0]-choice.pivotLogits(pivot)[0]) < 1e-7);
+            const [lb,lw] = locked.parameters;
+            assert(Math.abs(Math.hypot(lb-b,lw-w)-distance)<1e-6);
+            for (const bad of [false, -0.01, 1.1, NaN, null])
+                assert.throws(() => keep(step.stepPivotAtDistance(0,pivot,bad)));
+            for (const bad of [[], scores, new Float64Array(), Float64Array.of(0,1), Float64Array.of(NaN), Float64Array.of(1e60)]) {
+                assert.throws(() => choice.pivotLogits(bad));
+                assert.throws(() => keep(step.stepPivotAtDistance(0,bad,0)));
+            }
+            const adapted = keep(step.stepVarianceAtDistance(distance,1/64));
+            assert.deepEqual(adapted.parameters,keep(step.stepVarianceAtDistance(distance,1/64,variance)).parameters);
+            assert.deepEqual(adapted.parameters,keep(step.stepVarianceAtDistance(distance,1/64,null)).parameters);
+            for (const next of [adapted,keep(step.stepAtDistance(distance)),keep(step.stepCenteredAtDistance(distance))]) {
+                const [x,y] = next.parameters;
+                assert(Math.abs(Math.hypot(x-b,y-w)-distance) < 1e-6);
+                assert(gb*(x-b)+gw*(y-w)<0);
+                assert.equal(next.scoreBasis,key);
+            }
+            for (const args of [[true,1],[0,false],[0,1,false],[0,'1'],[-1,1],[1,NaN],[0,0],[0,1,-1e-100],[0,1,Infinity]]) {
+                assert.throws(() => keep(step.stepVarianceAtDistance(...args)));
+            }
+            assert.equal(centered.scoreBasis,key);
+            assert(Math.abs(centered.parameters[0] - (b-c.rate*(gb-mu*dw))) < 1e-6);
+            assert(Math.abs(centered.parameters[1] - (w-c.rate*dw)) < 1e-6);
+            const restore = keep(energy(centered.parameters).withScoreBasis(key));
+            const root = keep(restore.prefill(ids.slice(0,2),73));
+            const tail = keep(root.withSuffix(ids.slice(2,4)));
+            equal(tail.nextLogits(),keep(centered.forward(ids.slice(0,4),1,4,true)).logits);
+            for (const rate of [false, '1', -1, NaN, Infinity, 1e-200]) {
+                assert.throws(() => keep(step.sgdCentered(rate)));
+            }
+            equal(keep(step.sgdCentered(0)).parameters,choice.parameters);
+            assert.equal(fit.scoreBasis,key);
+            assert.notDeepEqual(fit.parameters,choice.parameters);
+            const saved = keep(energy(fit.parameters).withScoreBasis(fit.scoreBasis));
+            const prefix = keep(saved.prefill(ids.slice(0,2),73));
+            const end = keep(prefix.withSuffix(ids.slice(2,4)));
+            assert.deepEqual([prefix.cacheValues,end.cacheValues],[43,73]);
+            equal(end.nextLogits(),keep(fit.forward(ids.slice(0,4),1,4,true)).logits);
+            assert.throws(() => keep(saved.prefill(ids.slice(0,4),72)));
+        }
+        assert.equal(compact.scoreBasis, 'metric');
+        assert.equal(compact.usesInnovationEnergy,true);
+        assert.equal(compact.usesSourceEnergy,false);
+        const radial = keep(keep(compact.withSignedSourceAxis(2)).withSignedSourceEnergy());
+        assert.equal(radial.sourceAxis,undefined);
+        assert.equal(radial.usesSourceEnergy,true);
+        assert.equal(keep(radial.withSignedSourceAxis(1)).usesSourceEnergy,false);
+        const metricRead = keep(compact.forward(ids,2,4,true));
+        const radialRead = keep(radial.forward(ids,2,4,true));
+        equal(metricRead.weights,radialRead.weights);
+        assert.notDeepEqual(metricRead.logits,radialRead.logits);
+        const energyStep = keep(radial.lossGradients(windows,2,5,labels));
+        assert.equal(energyStep.gradients.length,2);
+        assert.notEqual(energyStep.gradients[1],0);
+        assert.equal(keep(energyStep.sgdIntercepts(c.rate)).parameters[1],params[1]);
+        const learned = keep(energyStep.sgd(c.rate));
+        assert(learned.usesSourceEnergy && learned.usesInnovationEnergy);
+        const rebuilt = keep(energy(learned.parameters).withSignedSourceEnergy());
+        const head = keep(rebuilt.prefill(ids.slice(0,2),65));
+        const tail = keep(head.withSuffix(ids.slice(2,4)));
+        assert.deepEqual([head.cacheValues,tail.cacheValues],[39,65]);
+        equal(tail.nextLogits(),keep(learned.forward(ids.slice(0,4),1,4,true)).logits);
+        assert.throws(() => keep(rebuilt.prefill(ids.slice(0,4),64)));
+        assert.equal(gate.usesInnovationEnergy,false);
+        const bindWide = p => keep(wide.queryGeometry(c.layer,p,c.curvature,c.radius,c.raw_gain,c.decay));
+        const wideGate = keep(bindWide(params.slice(0,4)).withSignedSourceAxis(2));
+        const wideStep = keep(wideGate.lossGradients(windows,2,5,labels));
+        const wideNext = keep(wideStep.sgd(c.rate));
+        assert.equal(wideNext.sourceAxis,2);
+        const fresh = bindWide(wideNext.parameters);
+        const axisTwo = keep(fresh.withSignedSourceAxis(wideNext.sourceAxis));
+        const zero = keep(fresh.withSignedSourceAxis(0));
+        const wideExpected = keep(wideNext.forward(ids.slice(0,4),1,4,true)).logits;
+        assert.notDeepEqual(keep(zero.forward(ids.slice(0,4),1,4,true)).logits,wideExpected);
+        const prefix = keep(axisTwo.prefill(ids.slice(0,2),128));
+        equal(keep(prefix.withSuffix(ids.slice(2,4))).nextLogits(),wideExpected);
         const short = keep(recent.forward(ids,2,4,true)).weights;
         assert.equal(z.length, 88);
         assert.equal(w.length, 48);
@@ -41,6 +326,10 @@ function queryGeometry() {
         });
         assert(Math.abs(loss.loss-expected/5)<5e-7);
         const updated = keep(loss.sgd(c.rate));
+        const offsets = keep(loss.sgdIntercepts(c.rate));
+        const g = loss.gradients;
+        equal(offsets.parameters, params.map((x,i) => i%2 ? x : x - Math.fround(Math.fround(c.rate)*g[i])));
+        assert.throws(() => keep(loss.sgdIntercepts(true)));
         assert.notDeepEqual(updated.parameters,params);
         equal(keep(loss.sgd(0)).parameters,params);
         equal(gate.parameters,params);
@@ -395,6 +684,32 @@ function checkCausal(sample) {
         assert(Math.abs(read.output[1] - 16 / 3) < 1e-6);
         for (const seed of [floats([1]), floats([1, NaN]), [1, 0]]) {
             assert.throws(() => read.backward_router(seed));
+            assert.throws(() => read.backward(seed));
+        }
+        let joint = read.backward(foreignView(floats([1, 0])));
+        let router;
+        try {
+            assert(joint instanceof ProjectedQueryAttentionGradients);
+            equal(joint.query, [0, 0]);
+            equal(joint.key, [0, 0, 0]);
+            equal(joint.value, [0.5, 0.5, 0]);
+            router = joint.intoRouter();
+            joint = undefined;
+            equal(router.components, sample.grad_components);
+            equal(router.projection, sample.grad_projection);
+            equal(router.sgd_shared_logits(0.125), sample.next_table);
+        } finally {
+            joint?.free();
+            router?.free();
+        }
+        const second = read.backward(floats([0, 1]));
+        try {
+            second.query[1] = second.key[0] = second.value[2] = 999;
+            equal(second.query, [0, Math.fround(-40 / 9)]);
+            equal(second.key, [Math.fround(-20 / 9), Math.fround(20 / 9), 0]);
+            equal(second.value, Array(3).fill(Math.fround(1 / 3)));
+        } finally {
+            second.free();
         }
         grad = read.backward_router(floats([read.output[0] - 1, 0]));
     } finally {

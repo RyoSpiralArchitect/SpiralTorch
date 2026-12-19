@@ -2,7 +2,7 @@
 use crate::utils::{js_error, js_u32};
 use js_sys::{Float32Array, Reflect};
 use st_nn::query_mixture::{
-    bounded_spec, CausalRead, MetricPairPlan, ProjectedRouter, RouterGradients,
+    bounded_spec, CausalRead, CausalReadGradients, MetricPairPlan, ProjectedRouter, RouterGradients,
 };
 use wasm_bindgen::prelude::*;
 
@@ -18,6 +18,16 @@ const ordinary = getter(ArrayBuffer.prototype, 'byteLength');
 const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')
     && getter(ArrayBuffer.prototype, 'resizable');
 const Floats = Float32Array, copy = Function.prototype.call.bind(Floats.prototype.set);
+const Doubles = Float64Array;
+export function queryRouterPivot(view, n) {
+    if (brand(view) !== 'Float64Array') throw new TypeError('expected a Float64Array pivot');
+    if (length(view) !== n) throw new RangeError('pivot length differs from gate feature count');
+    ordinary(buffer(view));
+    // Snapshot before allocating in WASM, including views onto its own memory.
+    const snapshot = new Doubles(n);
+    copy(snapshot, view);
+    return snapshot;
+}
 export function queryRouterAxes(shape, rank) {
     if (!Array.isArray(shape) && brand(shape) !== 'Uint32Array')
         throw new TypeError('expected Array or Uint32Array shape');
@@ -43,6 +53,8 @@ export function queryRouterBoundedFloats(view, max, memory) {
 }
 "#)]
 extern "C" {
+    #[wasm_bindgen(catch, js_name = queryRouterPivot)]
+    pub(crate) fn pivot_values(value: &JsValue, n: usize) -> Result<js_sys::Float64Array, JsValue>;
     #[wasm_bindgen(catch, js_name = queryRouterAxes)]
     fn check_axes(value: &JsValue, rank: usize) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = queryRouterFloats)]
@@ -81,6 +93,11 @@ pub struct ProjectedQueryGradients {
 #[wasm_bindgen]
 pub struct ProjectedQueryAttention {
     inner: CausalRead,
+}
+
+#[wasm_bindgen]
+pub struct ProjectedQueryAttentionGradients {
+    inner: CausalReadGradients,
 }
 
 impl ProjectedQueryMixture {
@@ -213,7 +230,7 @@ impl ProjectedQueryMixture {
         })
     }
 
-    /// Read frozen Q/K/V with the mixture as a causal attention pair bias.
+    /// Read Q/K/V with the mixture as a causal attention pair bias.
     pub fn causal_attention(
         &self,
         #[wasm_bindgen(unchecked_param_type = "Float32Array")] query: &JsValue,
@@ -257,6 +274,17 @@ impl ProjectedQueryAttention {
         self.inner.output().to_vec()
     }
 
+    /// Direct Q/K/V and router derivatives treating routing features as independent.
+    pub fn backward(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Float32Array")] seed: &JsValue,
+    ) -> Result<ProjectedQueryAttentionGradients, JsValue> {
+        let seed = stable(seed, self.inner.output().len(), &wasm_bindgen::memory())?.to_vec();
+        Ok(ProjectedQueryAttentionGradients {
+            inner: self.inner.backward(&seed).map_err(js_error)?,
+        })
+    }
+
     /// Seed the read output [B,H,Q,D]; no gradients for the frozen Q/K/V.
     pub fn backward_router(
         &self,
@@ -266,6 +294,32 @@ impl ProjectedQueryAttention {
         Ok(ProjectedQueryGradients {
             inner: self.inner.backward_router(&seed).map_err(js_error)?,
         })
+    }
+}
+
+#[wasm_bindgen]
+impl ProjectedQueryAttentionGradients {
+    #[wasm_bindgen(getter)]
+    pub fn query(&self) -> Vec<f32> {
+        self.inner.query.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn key(&self) -> Vec<f32> {
+        self.inner.key.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn value(&self) -> Vec<f32> {
+        self.inner.value.clone()
+    }
+
+    /// Consumes this result. Copy any needed Q/K/V gradients first.
+    #[wasm_bindgen(js_name = intoRouter)]
+    pub fn into_router(self) -> ProjectedQueryGradients {
+        ProjectedQueryGradients {
+            inner: self.inner.router,
+        }
     }
 }
 
