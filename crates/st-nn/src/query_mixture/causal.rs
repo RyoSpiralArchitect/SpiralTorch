@@ -69,6 +69,22 @@ impl ProjectedRouter {
         })
     }
 
+    pub(crate) fn with_self_bias(
+        spec: QuerywiseMixtureSpec,
+        components: &[f32],
+        projection: &[f32],
+        bias: f32,
+    ) -> Result<Self, MixtureError> {
+        let mix = QuerywiseMixtureForward::from_projection_with_self_bias(
+            spec, components, projection, bias,
+        )?;
+        Ok(Self {
+            mix: Arc::new(mix),
+            table: None,
+            metric: None,
+        })
+    }
+
     pub fn mixture(&self) -> &QuerywiseMixtureForward {
         &self.mix
     }

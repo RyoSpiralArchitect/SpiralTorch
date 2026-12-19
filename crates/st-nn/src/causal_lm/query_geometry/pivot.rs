@@ -166,6 +166,8 @@ mod tests {
             loss: 0.,
             target_tokens: batch,
             reduction: (0., batch),
+            gain: Default::default(),
+            self_bias: Default::default(),
             qkv: None,
             gradients,
             gradient_sums,

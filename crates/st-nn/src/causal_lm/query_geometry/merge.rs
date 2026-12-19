@@ -7,6 +7,8 @@ impl QueryGeometryLoss {
         if !Arc::ptr_eq(&gate.model, &self.router.model)
             || !Arc::ptr_eq(&gate.parameters, &self.router.parameters)
             || gate.source != self.router.source
+            || gate.self_bias != self.router.self_bias
+            || gate.config.raw_gain.to_bits() != self.router.config.raw_gain.to_bits()
         {
             return Err("query losses require the same gate snapshot and score basis".into());
         }
@@ -41,6 +43,8 @@ impl QueryGeometryLoss {
         let mean = |x: f64, y: f64| (n * x + m * y) / count as f64;
         let between = (n / count as f64) * (m / count as f64);
         let loss = mean(self.reduction.0, other.reduction.0);
+        let gain = self.gain.merge(other.gain, mean)?;
+        let self_bias = self.self_bias.merge(other.self_bias, mean)?;
         let qkv = match (&self.qkv, &other.qkv) {
             (None, None) => None,
             (Some(left), Some(right)) if left.len() == right.len() => {
@@ -93,6 +97,8 @@ impl QueryGeometryLoss {
             loss: loss as f32,
             target_tokens: count,
             reduction: (loss, count),
+            gain,
+            self_bias,
             qkv,
             gradients,
             centers,

@@ -64,48 +64,102 @@ impl QueryGeometryLoss {
         direction: &[f64],
         distance: f64,
     ) -> CausalLmResult<QueryGeometryRouter> {
-        let mut size = GradientSize::default();
-        size.include(direction);
-        let ray = ParameterRay::new(distance, size.norm(), size.values)?;
         let mut next = self.router.clone();
-        if distance == 0. {
-            return Ok(next);
-        }
-        let mut motion = RayMotion::default();
-        let mut dot = 0.;
-        let mut precise_dot = 0.;
-        let mut uncertainty = 0.;
-        let mut magnitude = 0.;
-        for ((((at, &d), &g), &sum), &error) in Arc::make_mut(&mut next.parameters)
-            .iter_mut()
-            .zip(direction)
-            .zip(&self.gradients)
-            .zip(&self.gradient_sums)
-            .zip(&self.sum_errors)
-        {
-            let before = f64::from(*at);
-            ray.apply(at, d, &mut motion)?;
-            let delta = f64::from(*at) - before;
-            dot += f64::from(g) * delta;
-            precise_dot += sum * delta;
-            uncertainty += error * delta.abs();
-            magnitude += (sum * delta).abs();
-        }
-        ray.admit_motion(motion.norm(), motion.relative_error())?;
-        // RayMotion::dot uses the shaped direction, not the raw gradient.
-        // A nonzero residual within the reduction error is not evidence
-        // of descent. Normalization would turn it into a full-sized step.
-        uncertainty += (magnitude + uncertainty) * (direction.len() as f64 + 4.) * f64::EPSILON;
-        if !dot.is_finite()
-            || dot >= 0.
-            || !precise_dot.is_finite()
-            || !uncertainty.is_finite()
-            || precise_dot >= -uncertainty
-        {
-            return Err("rounded gate step is not a first-order descent direction".into());
-        }
+        advance(
+            &mut next.parameters,
+            direction,
+            distance,
+            &self.gradients,
+            &self.gradient_sums,
+            &self.sum_errors,
+        )?;
         Ok(next)
     }
+}
+
+pub(super) fn advance(
+    parameters: &mut Arc<Vec<f32>>,
+    direction: &[f64],
+    distance: f64,
+    gradients: &[f32],
+    gradient_sums: &[f64],
+    sum_errors: &[f64],
+) -> CausalLmResult<()> {
+    advance_with_reference(
+        parameters,
+        direction,
+        direction,
+        distance,
+        gradients,
+        gradient_sums,
+        sum_errors,
+    )
+}
+
+// For norm-preserving rotations use the original reduction, so rounding
+// the rotated norm cannot change coefficients outside the rotated block.
+pub(super) fn advance_with_reference(
+    parameters: &mut Arc<Vec<f32>>,
+    direction: &[f64],
+    norm_source: &[f64],
+    distance: f64,
+    gradients: &[f32],
+    gradient_sums: &[f64],
+    sum_errors: &[f64],
+) -> CausalLmResult<()> {
+    let n = parameters.len();
+    if [
+        direction.len(),
+        norm_source.len(),
+        gradients.len(),
+        gradient_sums.len(),
+        sum_errors.len(),
+    ]
+    .iter()
+    .any(|&v| v != n)
+    {
+        return Err("wrong query update dimensions".into());
+    }
+    let mut size = GradientSize::default();
+    size.include(norm_source);
+    let ray = ParameterRay::new(distance, size.norm(), size.values)?;
+    if distance == 0. {
+        return Ok(());
+    }
+    let mut motion = RayMotion::default();
+    let mut dot = 0.;
+    let mut precise_dot = 0.;
+    let mut uncertainty = 0.;
+    let mut magnitude = 0.;
+    for ((((at, &d), &g), &sum), &error) in Arc::make_mut(parameters)
+        .iter_mut()
+        .zip(direction)
+        .zip(gradients)
+        .zip(gradient_sums)
+        .zip(sum_errors)
+    {
+        let before = f64::from(*at);
+        ray.apply(at, d, &mut motion)?;
+        let delta = f64::from(*at) - before;
+        dot += f64::from(g) * delta;
+        precise_dot += sum * delta;
+        uncertainty += error * delta.abs();
+        magnitude += (sum * delta).abs();
+    }
+    ray.admit_motion(motion.norm(), motion.relative_error())?;
+    // RayMotion::dot uses the shaped direction, not the raw gradient.
+    // A nonzero residual within the reduction error is not evidence
+    // of descent. Normalization would turn it into a full-sized step.
+    uncertainty += (magnitude + uncertainty) * (direction.len() as f64 + 4.) * f64::EPSILON;
+    if !dot.is_finite()
+        || dot >= 0.
+        || !precise_dot.is_finite()
+        || !uncertainty.is_finite()
+        || precise_dot >= -uncertainty
+    {
+        return Err("rounded gate step is not a first-order descent direction".into());
+    }
+    Ok(())
 }
 
 #[test]
@@ -137,6 +191,8 @@ fn adjacent_features_do_not_invent_a_slope_and_large_directions_normalize_before
         loss: 0.,
         target_tokens: 2,
         reduction: (0., 2),
+        gain: Default::default(),
+        self_bias: Default::default(),
         qkv: None,
         gradients,
         gradient_sums,

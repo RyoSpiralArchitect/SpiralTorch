@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Opt-in pullback through the routing features, pair geometry and decoder QKV.
+use super::super::query_score_basis::PairKernel;
 use super::*;
 use crate::query_mixture::RouterGradients;
 use st_kernel_contracts::{
     cosine::signed_cosine_vjp,
-    poincare::{metric_channel_vjp, MetricChannels},
+    poincare::metric_channel_vjp,
     signed_source::{bounded_row_vjp, signed_source_vjp},
 };
 
@@ -123,14 +124,10 @@ impl QueryPass {
         let shape = [b * h, t, d];
         let x = &self.next.sources;
         let cfg = self.gate.config;
-        let channels = match self.gate.source {
-            Source::Axis(_) | Source::Energy => {
-                return Ok(signed_source_vjp([b * h, t], cfg.raw_gain, seed)?)
-            }
-            Source::SignedCosine => return Ok(signed_cosine_vjp(shape, x, cfg.raw_gain, seed)?),
-            Source::Metric => MetricChannels::Attractive,
-            Source::SignedTangent => MetricChannels::SignedTangent,
-            Source::SignedPoincare => MetricChannels::SignedPoincare,
+        let channels = match self.gate.source.kernel() {
+            PairKernel::Source => return Ok(signed_source_vjp([b * h, t], cfg.raw_gain, seed)?),
+            PairKernel::Cosine => return Ok(signed_cosine_vjp(shape, x, cfg.raw_gain, seed)?),
+            PairKernel::Ball(channels) => channels,
         };
         Ok(metric_channel_vjp(
             channels,

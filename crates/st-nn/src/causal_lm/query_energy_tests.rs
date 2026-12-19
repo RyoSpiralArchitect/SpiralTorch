@@ -2,10 +2,12 @@
 use super::*;
 
 const ENERGY: [f32; 4] = [0.1, 1.3, -0.5, -0.8];
-const SIGNED: [QueryScoreBasis; 3] = [
+const SIGNED: [QueryScoreBasis; 5] = [
     QueryScoreBasis::SignedCosine,
     QueryScoreBasis::SignedTangent,
     QueryScoreBasis::SignedPoincare,
+    QueryScoreBasis::OddPoincare,
+    QueryScoreBasis::OddPoincarePast,
 ];
 
 #[test]
@@ -32,6 +34,8 @@ fn score_keys_are_canonical_and_axis_is_checked_against_the_head() {
         "signed_cosine",
         "signed_tangent",
         "signed_poincare",
+        "odd_poincare",
+        "odd_past",
     ] {
         let gate = base.with_score_basis(key.parse().unwrap()).unwrap();
         assert_eq!(gate.score_basis().key(), key);
