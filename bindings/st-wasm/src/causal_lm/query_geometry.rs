@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
 use st_nn::causal_lm as core_lm;
+#[path = "query_geometry/blend.rs"]
+mod blend;
+pub use blend::{
+    QueryBindingCalibration, QueryBindingReadout, QueryBindingTransport, QueryFrameAlignment,
+    QueryGeometryBlend, QueryGeometryBlendContext, QueryGeometryBlendLoss,
+    QueryGeometryCalibration, QueryGeometryStability, QueryPairRows,
+};
 
 #[wasm_bindgen]
 pub struct QueryGeometryRouter(pub(super) core_lm::QueryGeometryRouter);
@@ -281,7 +288,8 @@ impl QueryGeometryRouter {
         self.0.score_basis().key()
     }
 
-    /// Select metric, axis:<index>, energy, signed_cosine, signed_tangent or signed_poincare.
+    /// Select metric, axis:<index>, energy, signed_cosine, signed_tangent, signed_poincare,
+    /// odd_poincare or odd_past. The latter leaves the self QK score unbiased.
     #[wasm_bindgen(js_name = withScoreBasis)]
     pub fn with_score_basis(&self, basis: &JsString) -> Result<QueryGeometryRouter, JsValue> {
         let key = bounded_json_string_from_js(
@@ -331,6 +339,38 @@ impl QueryGeometryRouter {
     #[wasm_bindgen(getter)]
     pub fn parameters(&self) -> Vec<f32> {
         self.0.parameters().to_vec()
+    }
+
+    #[wasm_bindgen(getter, js_name = rawGain)]
+    pub fn raw_gain(&self) -> f32 {
+        self.0.config().raw_gain
+    }
+
+    #[wasm_bindgen(getter, js_name = selfBias)]
+    pub fn self_bias(&self) -> f32 {
+        self.0.self_bias()
+    }
+
+    #[wasm_bindgen(js_name = withSelfBias)]
+    pub fn with_self_bias(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] bias: &JsValue,
+    ) -> Result<QueryGeometryRouter, JsValue> {
+        self.0
+            .with_self_bias(number(bias)?)
+            .map(QueryGeometryRouter)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = withRawGain)]
+    pub fn with_raw_gain(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] raw_gain: &JsValue,
+    ) -> Result<QueryGeometryRouter, JsValue> {
+        self.0
+            .with_raw_gain(number(raw_gain)?)
+            .map(QueryGeometryRouter)
+            .map_err(js_error)
     }
 
     /// Last-query innovation energy per unpadded prompt. Exclude answer tokens.
@@ -456,6 +496,31 @@ impl QueryGeometryRouter {
         self.training_loss(windows, batch, window_length, labels, false)
     }
 
+    /// Adjacent rows end in distinct answers. Mix CE with weakest-lane binary CE.
+    #[wasm_bindgen(js_name = pairedLossGradients)]
+    pub fn paired_loss_gradients(
+        &self,
+        windows: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] batch: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] window_length: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] pair_mix: &JsValue,
+    ) -> Result<QueryGeometryLoss, JsValue> {
+        let shape = dimensions(batch, window_length)?;
+        let mix = number(pair_mix)?;
+        let count = self
+            .0
+            .paired_loss_input_count(shape, mix)
+            .map_err(js_error)?;
+        let (windows, n) = pinned(windows)?;
+        if n != count {
+            return Err(js_error("wrong paired query window length"));
+        }
+        self.0
+            .paired_loss_gradients(&snapshot_ids(windows), shape, mix)
+            .map(QueryGeometryLoss)
+            .map_err(js_error)
+    }
+
     pub fn prefill(
         &self,
         prompt: &Uint32Array,
@@ -530,6 +595,46 @@ impl QueryGeometryLoss {
     #[wasm_bindgen(getter,js_name=featureVariances)]
     pub fn feature_variances(&self) -> Vec<f64> {
         self.0.feature_variances().to_vec()
+    }
+    #[wasm_bindgen(getter, js_name = rawGainGradient)]
+    pub fn raw_gain_gradient(&self) -> f64 {
+        self.0.raw_gain_gradient()
+    }
+    #[wasm_bindgen(getter, js_name = selfBiasGradient)]
+    pub fn self_bias_gradient(&self) -> f64 {
+        self.0.self_bias_gradient()
+    }
+    #[wasm_bindgen(js_name = stepWithGainAndSelfAtDistance)]
+    pub fn step_with_gain_and_self_at_distance(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] distance: &JsValue,
+    ) -> Result<QueryGeometryRouter, JsValue> {
+        self.0
+            .step_with_gain_and_self_at_distance(number(distance)?)
+            .map(QueryGeometryRouter)
+            .map_err(js_error)
+    }
+    #[wasm_bindgen(js_name = stepWithGainAtDistance)]
+    pub fn step_with_gain_at_distance(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] distance: &JsValue,
+    ) -> Result<QueryGeometryRouter, JsValue> {
+        self.0
+            .step_with_gain_at_distance(number(distance)?)
+            .map(QueryGeometryRouter)
+            .map_err(js_error)
+    }
+    /// Reserve gainShare of squared distance for the raw gain. QKV stays frozen.
+    #[wasm_bindgen(js_name = stepSplitGainAtDistance)]
+    pub fn step_split_gain_at_distance(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] distance: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain_share: &JsValue,
+    ) -> Result<QueryGeometryRouter, JsValue> {
+        self.0
+            .step_split_gain_at_distance(number(distance)?, number(gain_share)?)
+            .map(QueryGeometryRouter)
+            .map_err(js_error)
     }
     #[wasm_bindgen(js_name=stepAtDistance)]
     pub fn step_at_distance(

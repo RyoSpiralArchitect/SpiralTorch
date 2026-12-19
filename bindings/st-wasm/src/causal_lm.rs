@@ -298,8 +298,10 @@ pub use metric_encoder::{MetricEncoder, MetricEncoderContext, MetricEncoderLoss}
 #[path = "causal_lm/query_geometry.rs"]
 mod query_geometry;
 pub use query_geometry::{
-    QueryGeometryAdamW, QueryGeometryCheckpoint, QueryGeometryContext, QueryGeometryLoss,
-    QueryGeometryRead, QueryGeometryRouter,
+    QueryBindingCalibration, QueryBindingReadout, QueryBindingTransport, QueryFrameAlignment,
+    QueryGeometryAdamW, QueryGeometryBlend, QueryGeometryBlendContext, QueryGeometryBlendLoss,
+    QueryGeometryCalibration, QueryGeometryCheckpoint, QueryGeometryContext, QueryGeometryLoss,
+    QueryGeometryRead, QueryGeometryRouter, QueryGeometryStability, QueryPairRows,
 };
 #[path = "causal_lm/keyed_readout.rs"]
 mod keyed_readout;

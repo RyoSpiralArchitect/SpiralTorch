@@ -2475,6 +2475,19 @@ impl PyNativeCausalLm {
             .map_err(error)
     }
 
+    fn restore_query_blend(
+        &self,
+        py: Python<'_>,
+        payload: &Bound<'_, PyBytes>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyBlend> {
+        let pin = session_input::pin(expected_id)?;
+        let bytes = payload.as_bytes();
+        py.detach(|| self.inner.restore_query_blend(bytes, &pin))
+            .map(query_geometry::PyBlend)
+            .map_err(error)
+    }
+
     /// Restore gate and QKV weights on this base using a separately trusted digest.
     fn restore_query_geometry(
         &self,
