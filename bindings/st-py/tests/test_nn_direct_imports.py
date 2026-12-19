@@ -21,6 +21,7 @@ from spiraltorch.nn import (
     ProductMetricRecall,
     ProductMetricAlignment,
     ProductMetricRefinement,
+    RankedChartSession,
     ProjectivePlaneChoice,
     ProjectiveTangentStep,
     ProjectivePlaneProbe,
@@ -80,6 +81,10 @@ if TYPE_CHECKING:
         assert_type(alignment, ProductMetricAlignment)
         refinement = bank.refine_chart([1, 2], [1, 2], radius=0.0625)
         assert_type(refinement, ProductMetricRefinement)
+        session = bank.ranked_chart_session([1], [1, 1], radius=0.125, retain=0.995)
+        assert_type(session, RankedChartSession)
+        assert_type(session.last, ProductMetricRefinement | None)
+        assert_type(session.advance([1, 2], [1, 2]), RankedChartSession)
         assert_type(refinement.bank, ProductMetricBank)
         assert_type(refinement.gradient_norm, float)
         assert_type(alignment.chart, MetricEncoder)
@@ -139,6 +144,7 @@ class TestNnDirectImports(unittest.TestCase):
             ProductMetricRecall,
             ProductMetricAlignment,
             ProductMetricRefinement,
+            RankedChartSession,
             ProjectivePlaneChoice,
             ProjectiveTangentStep,
             ProjectivePlaneProbe,

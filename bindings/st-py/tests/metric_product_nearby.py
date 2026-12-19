@@ -117,7 +117,18 @@ def native(p, archive):
             labels = [x if j % 4 == 3 else -100 for j, x in enumerate(ids)]
             a, b = state.recall([6 + index])
             loss = a.product(b).loss_gradients(ids, shape, labels=labels)[1]
-            if anchors:
+            request = p.get("rank_requests", {}).get(name)
+            limit = p.get("unseen_limits", {}).get(name)
+            if request:
+                prompts = p["rank_sets"][request]
+                options = dict(anchors=anchors, anchor_shape=[len(anchors), 1]) if anchors else {}
+                if limit is not None:
+                    options["max_unseen_norm"] = limit
+                fit = state.refine_chart_ranked(
+                    ids, shape, prompts, [len(prompts)//3, 3], radius=radius,
+                    retain=p["retain"], **options,
+                )
+            elif anchors:
                 fit = state.refine_chart_protected(ids, shape, anchors, [len(anchors), 1], radius=radius)
             else:
                 fit = state.refine_chart(ids, shape, radius=radius)
@@ -137,12 +148,29 @@ def native(p, archive):
                     reference_before=b.coordinates(refs, [len(refs), 1]),
                     reference_after=d.coordinates(refs, [len(refs), 1]),
                 )
+            if request:
+                output[name + "/update"]["decision"] = [
+                    fit.trials, fit.rank_rejections, fit.applied_radius, fit.retained_margin,
+                ]
+                if limit is not None:
+                    output[name + "/update"]["visibility"] = [
+                        fit.reference_rank, fit.visible_fraction, fit.unseen_norm,
+                        fit.visibility_rejections,
+                    ]
             return next_bank
 
         if "guarded_steps" in p:
-            probe(frozen, "frozen", 2)
+            # Finish training all branches before reading evaluation prompts.
+            states = {"frozen": frozen}
             for name, (radius, anchors) in p["guarded_steps"].items():
-                probe(step(frozen, 1, name, radius, anchors), name, 2)
+                states[name] = step(frozen, 1, name, radius, anchors)
+            for name, bank in states.items():
+                probe(bank, name, 2)
+                if "rank_sets" in p:
+                    a, b = bank.recall([7])
+                    for key, ids in p["rank_sets"].items():
+                        logits, _ = a.product(b).forward(ids, [len(ids)//3, 3], last_only=True)
+                        output[name + "/cue7"]["rank_" + key] = logits
             return output
 
         even = step(frozen, 0, "even")

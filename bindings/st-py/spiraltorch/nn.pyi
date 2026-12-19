@@ -92,6 +92,7 @@ ProductMetricBank = _st._NnProductMetricBank
 ProductMetricRecall = _st._NnProductMetricRecall
 ProductMetricAlignment = _st._NnProductMetricAlignment
 ProductMetricRefinement = _st._NnProductMetricRefinement
+RankedChartSession = _st._NnRankedChartSession
 ProjectivePlaneProbe = _st._NnProjectivePlaneProbe
 ProjectivePlaneChoice = _st._NnProjectivePlaneChoice
 ProjectiveTangentStep = _st._NnProjectiveTangentStep

@@ -23,6 +23,8 @@ hip = ["st-core/hip", "st-tensor/hip"]
 selfsup = []
 portable-host-gelu = ["st-tensor/portable-host-gelu"]
 portable-host-attention-exp = ["st-kernel-contracts/portable-host-attention-exp"]
+# Align the host attention forward/VJP and GELU forward/derivative together.
+portable-host-lm = ["portable-host-attention-exp", "portable-host-gelu"]
 
 [dependencies]
 st-kernel-contracts = { path = "../st-kernel-contracts" }

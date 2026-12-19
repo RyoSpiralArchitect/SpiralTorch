@@ -214,6 +214,17 @@ impl ProductMetricBank {
 pub(super) fn complement(mut z: Vec<f64>, basis: &[Vec<f64>]) -> (Vec<f64>, f64) {
     let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
     let scale = norm(&z);
+    remove_span(&mut z, basis);
+    let size = norm(&z);
+    if size <= 32. * f64::EPSILON * z.len() as f64 * scale {
+        z.fill(0.);
+        return (z, 0.);
+    }
+    (z, size)
+}
+
+// Keep the raw residual when measuring a displacement, not deciding rank.
+pub(super) fn remove_span(z: &mut [f64], basis: &[Vec<f64>]) {
     for _ in 0..2 {
         for u in basis {
             let dot = z.iter().zip(u).map(|(a, b)| a * b).sum::<f64>();
@@ -222,12 +233,6 @@ pub(super) fn complement(mut z: Vec<f64>, basis: &[Vec<f64>]) -> (Vec<f64>, f64)
             }
         }
     }
-    let size = norm(&z);
-    if size <= 32. * f64::EPSILON * z.len() as f64 * scale {
-        z.fill(0.);
-        return (z, 0.);
-    }
-    (z, size)
 }
 
 pub(super) fn anchor_drift(before: &[f32], after: &[f32]) -> CausalLmResult<f64> {

@@ -38,12 +38,13 @@ def archive_bytes():
     )
 
 
-def plan(archive):
+def linked_plan(archive, blocks, links, scales, first_probe, cues):
+    """Match the initial affine chart inputs independently of feature sharing."""
     p = refine["plan"](archive)
     d = fixture["D"]
-    width = d + 12 * len(VIEWS)
+    width = d + 12 * len(blocks)
     first = overlap["FIRST"]
-    p["config"].update(n_embd=width, vocab_size=first + 6 * len(VIEWS))
+    p["config"].update(n_embd=width, vocab_size=first + 6 * len(blocks))
 
     def widen(w):
         return [r + [0.0] * (width - d) for r in (w[: d + 1], w[d + 1 :])]
@@ -51,10 +52,40 @@ def plan(archive):
     p["maps"] = [a + b for a, b in map(widen, p["maps"])]
     x, y = widen(p["shared"])
     old = p["prompts"]
+    p.update(prompts=[], answers=[])
+    for group, ((rho, roles), targets) in enumerate(zip(blocks, scales, strict=True)):
+        if targets is None:
+            continue
+        share = links.get(group, (None, 0))[1]
+        scale = math.sqrt(1 - rho**2 - share**2)
+        for offset, role in enumerate(roles):
+            # Anchor-private axes start with zero slope. Only the probe's
+            # own residual needs to compensate the initial shared feature.
+            i = d + 1 + 2 * (6 * group + offset)
+            for row, sign in ((x, 1), (y, 1 if role % 2 else -1)):
+                target = sign * targets[role]
+                row[i] = (target - rho * row[1 + 2 * role]) / scale
+        if group < first_probe:
+            continue
+        start = first + 6 * group
+        for u, v, cue in old:
+            if cue not in cues:
+                continue
+            lhs, rhs = start + roles.index(u), start + roles.index(v)
+            odd = views["AMPLITUDES"][cue - 8] > 0
+            p["prompts"].append([lhs, rhs, cue])
+            p["answers"].append(lhs if u % 2 == odd else rhs)
+    p["shared"] = x + y
+    return p
+
+
+def plan(archive):
+    p = linked_plan(archive, VIEWS, LINKS, [None] * 2 + [overlap["AMPLITUDES"]] * 4, 2, CUES)
+    first = overlap["FIRST"]
     a = list(range(first, first + 6))
     b = list(range(first + 6, first + 12))
     step = p["refine_radius"]
-    p.update(prompts=[], answers=[], reference_ids=a + b, families=list(FAMILIES))
+    p.update(reference_ids=a + b, families=list(FAMILIES))
     # The protected steps have full parameter length. The unprotected
     # controls match their component in the training feature subspace.
     p["guarded_steps"] = {
@@ -65,30 +96,12 @@ def plan(archive):
         "joint_short": [step * 0.8 / math.sqrt(1 + 0.6**2), []],
         "joint": [step, a + b],
     }
-    for group, (rho, roles) in enumerate(VIEWS[2:], 2):
-        share = LINKS.get(group, (None, 0))[1]
-        scale = math.sqrt(1 - rho**2 - share**2)
-        for offset, role in enumerate(roles):
-            # Anchor-private axes start with zero slope. Only the probe's
-            # own residual needs to compensate the initial shared feature.
-            i = d + 1 + 2 * (6 * group + offset)
-            for row, sign in ((x, 1), (y, 1 if role % 2 else -1)):
-                target = sign * overlap["AMPLITUDES"][role]
-                row[i] = (target - rho * row[1 + 2 * role]) / scale
-        start = first + 6 * group
-        for u, v, cue in old:
-            if cue not in CUES:
-                continue
-            lhs, rhs = start + roles.index(u), start + roles.index(v)
-            odd = views["AMPLITUDES"][cue - 8] > 0
-            p["prompts"].append([lhs, rhs, cue])
-            p["answers"].append(lhs if u % 2 == odd else rhs)
-    p["shared"] = x + y
     return p
 
 
-def features(p):
-    raw = archive_bytes()
+def features(p, raw=None):
+    if raw is None:
+        raw = archive_bytes()
     if hashlib.sha256(raw).hexdigest() != p["sha256"]:
         raise ValueError("unexpected embedding archive")
     n = struct.unpack_from("<Q", raw)[0]

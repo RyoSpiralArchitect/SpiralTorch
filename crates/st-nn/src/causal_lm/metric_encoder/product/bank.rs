@@ -4,11 +4,14 @@ use super::*;
 use std::collections::BTreeMap;
 
 mod alignment;
+mod checkpoint;
 mod nearby;
 mod refinement;
 pub use alignment::ProductMetricAlignment;
 pub use nearby::{ProductMetricRecall, RecallSource};
-pub use refinement::ProductMetricRefinement;
+pub use refinement::{
+    ProductMetricRefinement, RankedChartSession, RankedChartStep, RankedChartUpdate,
+};
 
 const MAX_SUFFIX: usize = 8;
 const MAX_CONTEXTS: usize = 256;
@@ -166,6 +169,26 @@ impl ProductMetricBank {
     pub fn recall(&self, prompt: &[usize]) -> CausalLmResult<(MetricEncoder, MetricEncoder)> {
         let pair = self.routed(self.prompt_key(prompt)?)?;
         Ok((pair.left, pair.right))
+    }
+
+    /// Before reading a foreign prompt the suffix is unknown. Admit both
+    /// fallback and all registered metrics, which may have different pair costs.
+    pub fn prefill_count(&self, steps: usize, budget: usize) -> CausalLmResult<usize> {
+        let n = self.prompt_input_count(steps)?;
+        self.base.prefill_count(n, budget)?;
+        for &metric in &self.metrics {
+            if self.routes.values().any(|&m| m == metric) {
+                self.expert(metric)?.prefill_count(n, budget)?;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Recall once on the observed suffix, then cache that exact snapshot.
+    /// Appending tokens does not reroute or pick up later bank updates.
+    pub fn prefill(&self, ids: Vec<usize>, budget: usize) -> CausalLmResult<MetricProductContext> {
+        self.prefill_count(ids.len(), budget)?;
+        self.routed(self.prompt_key(&ids)?)?.prefill(ids, budget)
     }
 
     fn prompt_key<'a>(&self, prompt: &'a [usize]) -> CausalLmResult<&'a [usize]> {

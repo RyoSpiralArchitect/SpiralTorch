@@ -18,7 +18,8 @@ pub use product::{
     MetricProduct, MetricProductContext, ProductMetricAlignment, ProductMetricBank,
     ProductMetricBudget, ProductMetricChoice, ProductMetricFit, ProductMetricRace,
     ProductMetricRecall, ProductMetricRefinement, ProductMetricTracker, ProjectivePlaneChoice,
-    ProjectivePlaneProbe, ProjectiveTangentStep, RecallSource,
+    ProjectivePlaneProbe, ProjectiveTangentStep, RankedChartSession, RankedChartStep,
+    RankedChartUpdate, RecallSource,
 };
 
 #[derive(Clone, Copy, Debug)]

@@ -673,6 +673,212 @@ function decoderMetricPolicy() {
             assert.throws(() => keep(enc.product(token)));
             assert.throws(() => keep(position.product(e)));
             const pair = keep(position.product(token));
+            if (!energy) {
+                // Match test_metric_bank_ranked_refinement in the Python binding.
+                const combined = keep(e.product(keep(enc.withChartSource('token'))));
+                const bank = keep(keep(combined.policyBank(1, 3, true)).step(windows, 2, 5, 0.25, 2));
+                const ref = Uint32Array.of(8, 2, 3, 4);
+                const guarded = retain => keep(bank.refineChartRanked(windows, 2, 5, ref, 1, 4, 0.125, retain));
+                const half = guarded(0.9982);
+                const template = keep(combined.policyBank(1, 3, true));
+                const learned = keep(half.bank);
+                const saved = keep(learned.checkpoint());
+                const corrupted = saved.payload;
+                corrupted[0] ^= 1;
+                assert.throws(() => template.restoreCheckpoint(corrupted, saved.id));
+                assert.throws(() => template.restoreCheckpoint(new Uint32Array(2), saved.id));
+                assert.throws(() => learned.restoreCheckpoint(saved.payload, saved.id));
+                const loaded = keep(template.restoreCheckpoint(saved.payload, saved.id));
+                assert.equal(keep(loaded.checkpoint()).id, saved.id);
+                assert.deepEqual(keep(loaded.prefill(ref, 512)).nextLogits(),
+                    keep(learned.prefill(ref, 512)).nextLogits());
+                assert.equal(template.contexts, 0);
+                assert.equal(half.appliedRadius, 0.0625);
+                assert.equal(half.trials, 2);
+                assert.equal(half.rankRejections, 1);
+                assert.ok(half.retainedMargin >= 0.9982 && half.proposal < half.before);
+                const refused = guarded(1);
+                assert.equal(refused.appliedRadius, 0);
+                assert.equal(refused.trials, 5);
+                assert.equal(refused.rankRejections, 5);
+                const weights = b => b.recall(ref).map(keep)[1].parameters;
+                assert.deepEqual(weights(keep(refused.bank)), weights(bank));
+                assert.equal(half.referenceRank, undefined);
+                assert.equal(half.visibleFraction, undefined);
+                assert.equal(half.unseenNorm, undefined);
+                assert.equal(half.visibilityRejections, 0);
+
+                const steer = strength => keep(bank.refineChartRanked(
+                    windows, 2, 5, ref, 1, 4, 0.125, 0, undefined, undefined, undefined, undefined, strength));
+                const plain = guarded(0), zero = steer(0), guided = steer(0.5);
+                const before = weights(bank), after = keep(guided.bank);
+                assert.deepEqual(weights(keep(plain.bank)), weights(keep(zero.bank)));
+                for (const result of [plain, zero]) {
+                    assert.equal(result.marginGradientNorm, undefined);
+                    assert.equal(result.marginCosine, undefined);
+                    assert.equal(keep(result.bank).forwardPasses - bank.forwardPasses, 4);
+                }
+                assert.equal(after.forwardPasses - bank.forwardPasses, 5);
+                assert.ok(guided.marginGradientNorm > 0);
+                assert.ok(-1 < guided.marginCosine && guided.marginCosine < 0);
+                const expected = plain.gradientNorm * Math.sqrt(1 - 0.75 * guided.marginCosine ** 2);
+                assert.ok(Math.abs(guided.gradientNorm - expected) < 1e-12);
+                assert.notDeepEqual(weights(keep(plain.bank)), weights(after));
+                for (const result of [plain, guided]) {
+                    const delta = Array.from(weights(keep(result.bank)), (x, i) => x - before[i]);
+                    assert.ok(Math.abs(Math.hypot(...delta) - 0.125) < 1e-6);
+                    assert.equal(result.appliedRadius, 0.125);
+                    assert.ok(result.proposal < result.before);
+                }
+                assert.ok(guided.retainedMargin > plain.retainedMargin);
+                for (const bad of [true, null, NaN, Infinity, -1, 1.01, '1']) {
+                    assert.throws(() => steer(bad));
+                }
+                const byRow = (ids, scope, strength = 0.5, retain = 0, maxSteps) => keep(bank.refineChartRanked(
+                    windows, 2, 5, Uint32Array.from(ids), ids.length / 4, 4, 0.125, retain,
+                    undefined, undefined, undefined, undefined, strength, scope, maxSteps));
+                const other = [1, 2, 3, 4], both = [...ref, ...other];
+                const singles = [guided, byRow(other, 'mean')];
+                const worst = singles.reduce((a, b) => a.marginCosine < b.marginCosine ? a : b);
+                assert.equal(worst.marginConflicts, undefined);
+                const batch = byRow(both, 'per_prompt');
+                assert.equal(batch.marginConflicts, singles.filter(x => x.marginCosine < 0).length);
+                assert.ok(Math.abs(batch.marginCosine - worst.marginCosine) < 1e-6);
+                assert.ok(Math.abs(batch.marginGradientNorm - worst.marginGradientNorm) < 1e-9);
+                assert.equal(keep(batch.bank).forwardPasses - bank.forwardPasses, 3 + 2 * batch.trials);
+                assert.ok(batch.applied);
+                const reversed = byRow([...other, ...ref], 'per_prompt');
+                assert.deepEqual(weights(keep(batch.bank)), weights(keep(reversed.bank)));
+                const duplicated = byRow([...ref, ...ref], 'per_prompt');
+                assert.equal(duplicated.marginConflicts, 2);
+                assert.deepEqual(weights(keep(duplicated.bank)), weights(after));
+                const off = byRow(both, 'per_prompt', 0);
+                assert.equal(off.marginConflicts, undefined);
+                assert.equal(keep(off.bank).forwardPasses - bank.forwardPasses, 2 + 2 * off.trials);
+                assert.equal(off.appliedMarginScope, undefined);
+                const average = byRow(both, 'mean'), paired = byRow(both, 'paired');
+                assert.ok(average.retainedMargin > batch.retainedMargin);
+                assert.equal(paired.appliedMarginScope, 'mean');
+                assert.equal(paired.radiiTried, 1);
+                assert.equal(paired.trials, 2);
+                assert.equal(keep(paired.bank).forwardPasses - bank.forwardPasses, 8);
+                assert.deepEqual(weights(keep(paired.bank)), weights(keep(average.bank)));
+                for (const key of ['proposal', 'retainedMargin', 'gradientNorm', 'marginCosine',
+                    'marginGradientNorm', 'marginConflicts', 'appliedRadius']) {
+                    assert.equal(paired[key], average[key]);
+                }
+                const between = (average.retainedMargin + batch.retainedMargin) / 2;
+                const one = byRow(both, 'paired', 0.5, between);
+                assert.equal(one.rankRejections, 1);
+                assert.deepEqual(weights(keep(one.bank)), weights(keep(average.bank)));
+                const smaller = byRow(both, 'paired', 0.5, 0.995);
+                assert.equal(smaller.appliedRadius, 0.0625);
+                assert.equal(smaller.radiiTried, 2);
+                assert.equal(smaller.trials, 4);
+                const none = byRow(both, 'paired', 0.5, 1);
+                assert.equal(none.appliedMarginScope, undefined);
+                assert.equal(none.radiiTried, 5);
+                assert.equal(none.trials, 10);
+                assert.equal(none.rankRejections, 10);
+                assert.equal(keep(none.bank).forwardPasses - bank.forwardPasses, 24);
+                assert.deepEqual(weights(keep(none.bank)), before);
+                assert.equal(byRow([...ref, ...ref], 'paired').trials, 1);
+                const oldSnapshot = keep(bank.prefill(ref, 512));
+                const series = byRow(both, 'paired', 0.5, 0.995, 2);
+                const refined = keep(series.bank);
+                assert.equal(series.appliedSteps, 2);
+                assert.equal(series.initialLoss, smaller.before);
+                assert.ok(series.finalLoss < smaller.proposal);
+                assert.ok(series.committedMargin >= 0.995);
+                assert.ok(series.appliedRadius < smaller.appliedRadius);
+                assert.equal(refined.forwardPasses - bank.forwardPasses, 7 + 2 * (smaller.trials + series.trials));
+                const fresh = keep(refined.prefill(ref, 512));
+                assert.notDeepEqual(fresh.nextLogits(), oldSnapshot.nextLogits());
+                for (const [state, ctx] of [[bank, oldSnapshot], [refined, fresh]]) {
+                    const [a, b] = state.recall(ref).map(keep);
+                    const direct = keep(keep(a.product(b)).prefill(ref, 512));
+                    const tail = Uint32Array.of(7);
+                    assert.deepEqual(ctx.nextLogits(), direct.nextLogits());
+                    assert.deepEqual(keep(ctx.withSuffix(tail)).nextLogits(), keep(direct.withSuffix(tail)).nextLogits());
+                }
+                const rankStop = byRow(both, 'paired', 0.5, paired.committedMargin, 16);
+                assert.equal(rankStop.applied, false);
+                assert.equal(rankStop.appliedSteps, 1);
+                assert.equal(keep(rankStop.bank).refinements, 2);
+                assert.equal(rankStop.committedMargin, paired.committedMargin);
+                assert.ok(rankStop.retainedMargin < rankStop.committedMargin);
+                assert.equal(rankStop.finalLoss, paired.proposal);
+                for (const invalid of [true, null, 0, -1, 1.5, 17, 2 ** 32 + 1, '1']) {
+                    assert.throws(() => byRow(both, 'paired', 0.5, 0, invalid));
+                }
+                assert.throws(() => bank.prefill(ref, 1));
+                {
+                    const start = (ids, retain) => keep(bank.rankedChartSession(
+                        ids, 2, 4, 0.125, retain, undefined, undefined, undefined, undefined, 0.5, 'paired'));
+                    const refs = Uint32Array.from(both);
+                    const session = start(refs, 0.995);
+                    refs.fill(0);
+                    assert.equal(session.last, undefined);
+                    assert.equal(session.remainingSteps, 16);
+                    assert.equal(session.committedMargin, 1);
+                    assert.equal(keep(session.bank).forwardPasses - bank.forwardPasses, 1);
+                    const first = keep(session.advance(windows, 2, 5));
+                    const repeated = keep(first.advance(windows, 2, 5));
+                    assert.deepEqual(weights(keep(repeated.bank)), weights(refined));
+                    assert.equal(repeated.committedMargin, series.committedMargin);
+                    const changed = keep(first.advance(Uint32Array.of(2, 1, 2, 3, 4, 5), 1, 6));
+                    const report = keep(changed.last);
+                    assert.ok(report.applied && report.finalLoss < report.initialLoss);
+                    assert.ok(changed.committedMargin >= 0.995);
+                    assert.notEqual(report.before, keep(repeated.last).before);
+                    assert.equal(changed.appliedSteps, 2);
+                    assert.equal(changed.remainingSteps, 14);
+                    assert.equal(first.appliedSteps, 1);
+                    assert.equal(session.appliedSteps, 0);
+                    const closed = keep(start(Uint32Array.from(both), 1).advance(windows, 2, 5));
+                    assert.equal(closed.remainingSteps, 0);
+                    assert.equal(closed.committedMargin, 1);
+                    assert.throws(() => closed.advance(windows, 2, 5));
+                    assert.throws(() => first.advance(Uint32Array.of(1, 2, 3, 5, 4), 1, 5));
+                    assert.throws(() => first.advance(windows, 1, 5));
+                    assert.throws(() => first.advance(new Int32Array(windows), 2, 5));
+                    assert.throws(() => start(new Float32Array(both), 0.995));
+                    assert.throws(() => start(ref, 0.995));
+                }
+                for (const bad of ['', 'MEAN', 'per_prompt ', null, true, 1, { toString: () => 'mean' }]) {
+                    assert.throws(() => byRow(both, bad, 0));
+                }
+
+                // A one-token prompt keeps its gap even when other directions move.
+                const single = keep(keep(combined.policyBank(1, 1, true)).step(windows, 2, 5, 0.25, 2));
+                const measure = (limit, radius = 0.125) => keep(single.refineChartRanked(
+                    windows, 2, 5, Uint32Array.of(4), 1, 1, radius, 1,
+                    undefined, undefined, undefined, limit));
+                const measured = measure(2);
+                assert.equal(measured.referenceRank, 1);
+                assert.equal(measured.trials, 1);
+                assert.ok(measured.unseenNorm > 0);
+                assert.ok(measured.visibleFraction >= 0 && measured.visibleFraction < 1);
+                assert.equal(measure(measured.unseenNorm).appliedRadius, 0.125);
+                assert.deepEqual(weights(keep(measured.bank)), weights(keep(measure().bank)));
+                const limit = 0.75 * measured.unseenNorm;
+                const cut = measure(limit);
+                assert.equal(cut.appliedRadius, 0.0625);
+                assert.equal(cut.trials, 2);
+                assert.equal(cut.rankRejections, 0);
+                assert.equal(cut.visibilityRejections, 1);
+                assert.ok(cut.unseenNorm <= limit);
+                assert.equal(cut.retainedMargin, 1);
+                assert.deepEqual(weights(keep(cut.bank)), weights(keep(measure(undefined, 0.0625).bank)));
+                const stopped = measure(0);
+                assert.equal(stopped.applied, false);
+                assert.equal(stopped.visibilityRejections, 5);
+                assert.ok(stopped.unseenNorm > 0);
+                assert.deepEqual(weights(keep(stopped.bank)), weights(single));
+                for (const bad of [true, NaN, Infinity, -1, '0', null]) {
+                    assert.throws(() => measure(bad));
+                }
+            }
             const original = read(pair);
             equal(original.weights, expected);
             assert.notDeepEqual(original.logits, read(position).logits);
@@ -907,7 +1113,49 @@ function decoderMetricPolicy() {
                 const tuned = keep(fitChart.bank);
                 assert.equal(fitChart.protectedRank, 0);
                 assert.equal(fitChart.anchorDrift, 0);
+                assert.equal(fitChart.retainedMargin, undefined);
                 fitChart.free();
+                const ref = Uint32Array.of(8, 2, 3, 4);
+                const readRef = bank => {
+                    const [l, r] = bank.recall(ref).map(keep);
+                    return keep(keep(l.product(r)).forward(ref, 1, 4, true)).logits;
+                };
+                const start = readRef(learnedBank);
+                const top = start.indexOf(Math.max(...start));
+                const gap = z => z[top] - Math.max(...z.filter((_, i) => i !== top));
+                assert.ok(gap(start) > 0);
+                for (const extra of [[], [windows.slice(0, 1), 1, 1]]) {
+                    const fit = keep(learnedBank.refineChartRanked(
+                        windows, 2, 5, ref, 1, 4, 0.0625, 0.5, ...extra));
+                    const guarded = keep(fit.bank);
+                    const after = readRef(guarded);
+                    assert.equal(fit.protectedRank, extra.length ? 1 : 0);
+                    assert.ok(fit.trials >= 1 && fit.trials <= 5 && fit.rankRejections <= fit.trials);
+                    assert.equal(guarded.forwardPasses - learnedBank.forwardPasses, 2 + 2 * fit.trials);
+                    assert.ok(gap(after) >= 0.5 * gap(start));
+                    if (fit.applied) {
+                        assert.equal(fit.retainedMargin, gap(after) / gap(start));
+                        assert.equal(fit.appliedRadius, 0.0625 / 2 ** (fit.trials - 1));
+                        assert.ok(fit.proposal < fit.before);
+                    } else {
+                        assert.equal(fit.appliedRadius, 0);
+                        assert.deepEqual(after, start);
+                    }
+                }
+                const ranked = (refs, retain, ...extra) =>
+                    learnedBank.refineChartRanked(windows, 2, 5, refs, 1, 4, 0.125, retain, ...extra);
+                const nullStep = keep(ranked(ref, 1, windows, 2, 5));
+                assert.equal(nullStep.trials, 0);
+                assert.equal(nullStep.retainedMargin, undefined);
+                assert.equal(nullStep.applied, false);
+                for (const bad of [false, -1, 1.01, Infinity, NaN]) assert.throws(() => ranked(ref, bad));
+                assert.throws(() => ranked(new Float32Array(4), 0));
+                assert.throws(() => ranked(new Uint32Array(129), 0));
+                assert.throws(() => ranked(Uint32Array.of(8, 2, 3, 5), 0));
+                assert.throws(() => ranked(ref, 0, ref, 1));
+                assert.throws(() => ranked(ref, 0, undefined, 1, 4));
+                assert.throws(() => ranked(ref, 0, new Float32Array(4), 1, 4));
+                assert.throws(() => ranked(ref, 0, ref, 1, 3));
                 const blocked = learnedBank.refineChartProtected(windows, 2, 5, windows, 2, 5, 0.0625);
                 assert.ok(blocked.protectedRank > 0);
                 assert.equal(blocked.gradientNorm, 0);

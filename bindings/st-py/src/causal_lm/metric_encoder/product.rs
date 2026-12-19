@@ -129,6 +129,22 @@ pub(super) struct PyMetricRefinement(st_nn::causal_lm::ProductMetricRefinement);
 #[pymethods]
 impl PyMetricRefinement {
     #[getter]
+    fn initial_loss(&self) -> f32 {
+        self.0.initial_loss
+    }
+    #[getter]
+    fn final_loss(&self) -> f32 {
+        self.0.final_loss()
+    }
+    #[getter]
+    fn applied_steps(&self) -> usize {
+        self.0.applied_steps
+    }
+    #[getter]
+    fn committed_margin(&self) -> Option<f64> {
+        self.0.committed_margin
+    }
+    #[getter]
     fn bank(&self) -> PyMetricBank {
         PyMetricBank(self.0.bank.clone())
     }
@@ -157,8 +173,118 @@ impl PyMetricRefinement {
         self.0.anchor_drift
     }
     #[getter]
+    fn trials(&self) -> usize {
+        self.0.trials
+    }
+    #[getter]
+    fn radii_tried(&self) -> usize {
+        self.0.radii_tried
+    }
+    #[getter]
+    fn applied_margin_scope(&self) -> Option<&'static str> {
+        self.0.applied_margin_scope
+    }
+    #[getter]
+    fn applied_radius(&self) -> f64 {
+        self.0.applied_radius
+    }
+    #[getter]
+    fn rank_rejections(&self) -> usize {
+        self.0.rank_rejections
+    }
+    #[getter]
+    fn retained_margin(&self) -> Option<f64> {
+        self.0.retained_margin
+    }
+    #[getter]
+    fn reference_rank(&self) -> Option<usize> {
+        self.0.reference_rank
+    }
+    #[getter]
+    fn visible_fraction(&self) -> Option<f64> {
+        self.0.visible_fraction
+    }
+    #[getter]
+    fn unseen_norm(&self) -> Option<f64> {
+        self.0.unseen_norm
+    }
+    #[getter]
+    fn visibility_rejections(&self) -> usize {
+        self.0.visibility_rejections
+    }
+    #[getter]
+    fn margin_gradient_norm(&self) -> Option<f64> {
+        self.0.margin_gradient_norm
+    }
+    #[getter]
+    fn margin_cosine(&self) -> Option<f64> {
+        self.0.margin_cosine
+    }
+    #[getter]
+    fn margin_conflicts(&self) -> Option<usize> {
+        self.0.margin_conflicts
+    }
+    #[getter]
     fn applied(&self) -> bool {
         self.0.applied
+    }
+}
+
+fn ranked_update(
+    radius: &Bound<'_, PyAny>,
+    retain: &Bound<'_, PyAny>,
+    max_unseen_norm: Option<&Bound<'_, PyAny>>,
+    margin_steering: Option<&Bound<'_, PyAny>>,
+    margin_scope: &str,
+) -> PyResult<st_nn::causal_lm::RankedChartUpdate> {
+    st_nn::causal_lm::RankedChartStep {
+        radius: number(radius)?,
+        retain: number(retain)?,
+        max_unseen_norm: max_unseen_norm.map(number).transpose()?,
+        margin_steering: margin_steering.map(number).transpose()?.unwrap_or(0.0),
+    }
+    .with_margin_scope(margin_scope)
+    .map_err(error)
+}
+
+#[pyclass(name = "RankedChartSession", module = "spiraltorch.nn", frozen)]
+pub(super) struct PyRankedSession(st_nn::causal_lm::RankedChartSession);
+
+#[pymethods]
+impl PyRankedSession {
+    #[getter]
+    fn bank(&self) -> PyMetricBank {
+        PyMetricBank(self.0.bank().clone())
+    }
+    #[getter]
+    fn last(&self) -> Option<PyMetricRefinement> {
+        self.0.last().cloned().map(PyMetricRefinement)
+    }
+    #[getter]
+    fn applied_steps(&self) -> usize {
+        self.0.applied_steps()
+    }
+    #[getter]
+    fn remaining_steps(&self) -> usize {
+        self.0.remaining_steps()
+    }
+    #[getter]
+    fn committed_margin(&self) -> f64 {
+        self.0.committed_margin()
+    }
+
+    /// Return a new branch after one batch. Inspect last.applied before continuing.
+    fn advance(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let shape = super::shape(shape)?;
+        let ids = tokens(windows, self.0.batch_input_count(shape).map_err(error)?)?;
+        py.detach(|| self.0.advance(&ids, shape))
+            .map(Self)
+            .map_err(error)
     }
 }
 
@@ -167,6 +293,26 @@ pub(super) struct PyMetricBank(st_nn::causal_lm::ProductMetricBank);
 
 #[pymethods]
 impl PyMetricBank {
+    /// Includes learned suffix IDs. Keep the digest independently.
+    fn checkpoint_with_id<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, String)> {
+        let (raw, pin) = py.detach(|| self.0.checkpoint()).map_err(error)?;
+        Ok((PyBytes::new(py, &raw), pin))
+    }
+
+    /// Return a new bank; the empty template remains reusable.
+    fn restore_checkpoint(
+        &self,
+        py: Python<'_>,
+        payload: &Bound<'_, PyBytes>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let pin = session_input::pin(expected_id)?;
+        let raw = payload.as_bytes();
+        py.detach(|| self.0.restore_checkpoint(raw, &pin))
+            .map(Self)
+            .map_err(error)
+    }
+
     #[getter]
     fn factor(&self) -> usize {
         self.0.factor()
@@ -217,6 +363,28 @@ impl PyMetricBank {
         self.0
             .recall(&tokens(prompt_ids, n)?)
             .map(|(a, b)| (PyEncoder(a), PyEncoder(b)))
+            .map_err(error)
+    }
+
+    /// Cache one recalled expert. The snapshot does not reroute on append.
+    #[pyo3(signature=(prompt_ids,*,max_cache_values=None))]
+    fn prefill(
+        &self,
+        py: Python<'_>,
+        prompt_ids: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyProductContext> {
+        let budget = limit(
+            max_cache_values,
+            NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+        )?;
+        let n = self
+            .0
+            .prefill_count(prompt_ids.len()?, budget)
+            .map_err(error)?;
+        let ids = tokens(prompt_ids, n)?;
+        py.detach(|| self.0.prefill(ids, budget))
+            .map(PyProductContext)
             .map_err(error)
     }
 
@@ -336,6 +504,117 @@ impl PyMetricBank {
         py.detach(|| {
             self.0
                 .refine_chart_protected(&ids, shape, &anchors, anchor_shape, radius)
+        })
+        .map(PyMetricRefinement)
+        .map_err(error)
+    }
+
+    /// Pin original rank gaps across changing batches on one registered expert.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(prompts,prompt_shape,*,radius,retain,anchors=None,anchor_shape=None,max_unseen_norm=None,margin_steering=None,margin_scope="mean"))]
+    fn ranked_chart_session(
+        &self,
+        py: Python<'_>,
+        prompts: &Bound<'_, PyAny>,
+        prompt_shape: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+        retain: &Bound<'_, PyAny>,
+        anchors: Option<&Bound<'_, PyAny>>,
+        anchor_shape: Option<&Bound<'_, PyAny>>,
+        max_unseen_norm: Option<&Bound<'_, PyAny>>,
+        margin_steering: Option<&Bound<'_, PyAny>>,
+        margin_scope: &str,
+    ) -> PyResult<PyRankedSession> {
+        let refs = super::shape(prompt_shape)?;
+        let dims = anchor_shape.map(super::shape).transpose()?;
+        if anchors.is_some() != dims.is_some() {
+            return Err(error("supply anchors and anchor_shape together"));
+        }
+        let step = ranked_update(
+            radius,
+            retain,
+            max_unseen_norm,
+            margin_steering,
+            margin_scope,
+        )?;
+        let [r, k] = self
+            .0
+            .ranked_session_counts(refs, dims, step)
+            .map_err(error)?;
+        if prompts.len()? != r || anchors.map(|v| v.len()).transpose()?.unwrap_or(0) != k {
+            return Err(error("wrong rank reference or anchor length"));
+        }
+        let prompts = tokens(prompts, r)?;
+        let anchors = anchors.map(|v| tokens(v, k)).transpose()?;
+        py.detach(|| {
+            self.0
+                .ranked_chart_session((&prompts, refs), anchors.as_deref().zip(dims), step)
+        })
+        .map(PyRankedSession)
+        .map_err(error)
+    }
+
+    /// Keep a strict next-token winner on each exact-recall reference prompt.
+    /// Optionally limit rounded slope motion outside the reference feature span.
+    /// With positive steering, margin_scope="per_prompt" uses individual
+    /// gap directions instead of the mean. "paired" compares both rounded
+    /// endpoints at each radius before deciding whether to shrink the step.
+    /// max_steps (1..16, default 1) keeps the original gaps until the first
+    /// rejection. applied_steps and committed_margin describe the returned bank.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(windows,shape,prompts,prompt_shape,*,radius,retain,anchors=None,anchor_shape=None,max_unseen_norm=None,margin_steering=None,margin_scope="mean",max_steps=None))]
+    fn refine_chart_ranked(
+        &self,
+        py: Python<'_>,
+        windows: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        prompts: &Bound<'_, PyAny>,
+        prompt_shape: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+        retain: &Bound<'_, PyAny>,
+        anchors: Option<&Bound<'_, PyAny>>,
+        anchor_shape: Option<&Bound<'_, PyAny>>,
+        max_unseen_norm: Option<&Bound<'_, PyAny>>,
+        margin_steering: Option<&Bound<'_, PyAny>>,
+        margin_scope: &str,
+        max_steps: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyMetricRefinement> {
+        let max_steps = limit(max_steps, 1)?;
+        let shape = super::shape(shape)?;
+        let refs = super::shape(prompt_shape)?;
+        let dims = anchor_shape.map(super::shape).transpose()?;
+        if anchors.is_some() != dims.is_some() {
+            return Err(error("supply anchors and anchor_shape together"));
+        }
+        let step = ranked_update(
+            radius,
+            retain,
+            max_unseen_norm,
+            margin_steering,
+            margin_scope,
+        )?;
+        let [n, r, k] = self
+            .0
+            .ranked_series_counts(shape, refs, dims, step, max_steps)
+            .map_err(error)?;
+        if windows.len()? != n
+            || prompts.len()? != r
+            || anchors.map(|v| v.len()).transpose()?.unwrap_or(0) != k
+        {
+            return Err(error("wrong training, rank reference or anchor length"));
+        }
+        let ids = tokens(windows, n)?;
+        let prompts = tokens(prompts, r)?;
+        let anchors = anchors.map(|v| tokens(v, k)).transpose()?;
+        py.detach(|| {
+            self.0.refine_chart_ranked_steps(
+                &ids,
+                shape,
+                (&prompts, refs),
+                anchors.as_deref().zip(dims),
+                step,
+                max_steps,
+            )
         })
         .map(PyMetricRefinement)
         .map_err(error)

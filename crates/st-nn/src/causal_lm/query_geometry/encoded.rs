@@ -6,6 +6,17 @@ use crate::query_mixture::{MetricHistory, MetricPairPlan};
 use st_kernel_contracts::poincare::metric_pair_rows;
 
 impl QueryGeometryRouter {
+    /// Replace the learned rows without copying or changing the decoder.
+    pub(in crate::causal_lm) fn with_policy_rows(&self, rows: Vec<f32>) -> CausalLmResult<Self> {
+        if rows.len() != self.parameters.len() || !rows.iter().all(|v| v.is_finite()) {
+            return Err("invalid restored query policy".into());
+        }
+        Ok(Self {
+            parameters: Arc::new(rows),
+            ..self.clone()
+        })
+    }
+
     pub(in crate::causal_lm) fn policy_for(
         &self,
         model: &Arc<NativeCausalLm>,

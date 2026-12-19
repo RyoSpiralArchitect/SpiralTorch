@@ -82,10 +82,23 @@ try {
             const key = Uint32Array.of(6 + index);
             const [a,b] = bank.recall(key).map(keep);
             const loss = keep(a.product(b)).lossGradients(ids, ids.length/4, 4, labels).map(keep)[1];
-            const fit = keep(anchors.length
-                ? bank.refineChartProtected(ids, ids.length/4, 4,
-                    Uint32Array.from(anchors), anchors.length, 1, radius)
-                : bank.refineChart(ids, ids.length/4, 4, radius));
+            const request = p.rank_requests?.[name];
+            const limit = p.unseen_limits?.[name];
+            const extra = anchors.length ? [Uint32Array.from(anchors), anchors.length, 1] : [];
+            let fit;
+            if (request) {
+                const refs = Uint32Array.from(p.rank_sets[request]);
+                if (limit !== undefined) {
+                    if (!anchors.length) extra.push(undefined, undefined, undefined);
+                    extra.push(limit);
+                }
+                fit = keep(bank.refineChartRanked(ids, ids.length/4, 4,
+                    refs, refs.length/3, 3, radius, p.retain, ...extra));
+            } else if (anchors.length) {
+                fit = keep(bank.refineChartProtected(ids, ids.length/4, 4, ...extra, radius));
+            } else {
+                fit = keep(bank.refineChart(ids, ids.length/4, 4, radius));
+            }
             const next = keep(fit.bank);
             const [c,d] = next.recall(key).map(keep);
             const end = keep(c.product(d)).lossGradients(ids, ids.length/4, 4, labels).map(keep)[1];
@@ -104,6 +117,16 @@ try {
                     reference_after: Array.from(d.coordinates(refs, refs.length, 1)),
                 });
             }
+            if (request) {
+                output[name + '/update'].decision = [
+                    fit.trials, fit.rankRejections, fit.appliedRadius, fit.retainedMargin,
+                ];
+                if (limit !== undefined) {
+                    output[name + '/update'].visibility = [
+                        fit.referenceRank, fit.visibleFraction, fit.unseenNorm, fit.visibilityRejections,
+                    ];
+                }
+            }
             return next;
         };
         const probe = (name, bank) => {
@@ -114,10 +137,22 @@ try {
             assert.equal(bank.contexts, 2);
         };
         if (p.guarded_steps) {
-            probe('frozen', frozen);
+            const states = [['frozen', frozen]];
             for (const [name, [radius, anchors]] of Object.entries(p.guarded_steps)) {
+                states.push([name, step(frozen, 1, name, radius, anchors)]);
+            }
+            for (const [name, bank] of states) {
                 const mark = owned.length;
-                probe(name, step(frozen, 1, name, radius, anchors));
+                probe(name, bank);
+                if (p.rank_sets) {
+                    const [a, b] = bank.recall(Uint32Array.of(7)).map(keep);
+                    const pair = keep(a.product(b));
+                    for (const [key, ids] of Object.entries(p.rank_sets)) {
+                        const refs = Uint32Array.from(ids);
+                        const z = keep(pair.forward(refs, refs.length/3, 3, true));
+                        output[name + '/cue7']['rank_' + key] = Array.from(z.logits);
+                    }
+                }
                 release(mark);
             }
         } else {

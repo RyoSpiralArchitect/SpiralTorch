@@ -379,7 +379,16 @@ fn turn_with_anchor(
     layer: usize,
     anchor: [f32; 4],
 ) -> (NativeCausalLm, MetricEncoder, Vec<f32>, QueryGeometryRouter) {
-    // Token 0 alone contributes a value, token 1 requests it. With zero
+    turn_with_keys(value_scale, layer, anchor, [0.; 4])
+}
+
+fn turn_with_keys(
+    value_scale: f32,
+    layer: usize,
+    anchor: [f32; 4],
+    extra: [f32; 4],
+) -> (NativeCausalLm, MetricEncoder, Vec<f32>, QueryGeometryRouter) {
+    // In the default fixture token 0 contributes a value and 1 requests it. With zero
     // imaginary rows, rotating either way increases their chord overlap.
     let mut weights = parameters();
     for (name, (_, w)) in &mut weights {
@@ -390,6 +399,7 @@ fn turn_with_anchor(
     weights.get_mut("wte.weight").unwrap().1[..8]
         .copy_from_slice(&[1., -1., 0., 0., 0., 0., 1., -1.]);
     weights.get_mut("wte.weight").unwrap().1[8..12].copy_from_slice(&anchor);
+    weights.get_mut("wte.weight").unwrap().1[12..16].copy_from_slice(&extra);
     for block in 0..=layer {
         let scale = if block == layer { value_scale } else { 0.125 };
         for i in 0..2 {
@@ -1002,6 +1012,832 @@ fn refine_registered_metric_and_compare_specialized_candidates() {
             assert!(bank.refine_chart(&ids, [1, 2], 0.1).is_err());
         }
     }
+}
+
+#[test]
+fn ranked_refinement_checks_actual_logits_and_never_chains_rejected_steps() {
+    let ids = [0, 1, 0];
+    let refs = [1, 1, 0, 1];
+    let build = |scale, side| {
+        let (m, neutral, p, gate) = turn_fixture(scale);
+        let moving =
+            complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+        let (l, r) = if side == 0 {
+            (&moving, &neutral)
+        } else {
+            (&neutral, &moving)
+        };
+        l.with_query_policy(&gate)
+            .unwrap()
+            .product(r)
+            .unwrap()
+            .policy_bank(side, 1, true)
+            .unwrap()
+            .step(&ids, [1, 3], [0.; 2])
+            .unwrap()
+    };
+    let logits = |bank: &ProductMetricBank| {
+        let (a, b) = bank.recall(&[0, 1]).unwrap();
+        let z = a
+            .product(&b)
+            .unwrap()
+            .forward(&[0, 1], [1, 2], true)
+            .unwrap()
+            .logits;
+        [z.data()[0], z.data()[1]]
+    };
+    // Only token 0 emits a value. Scaling its value projection scales
+    // z[0]/z[1] linearly (the final normalization cancels). Put the
+    // ranking boundary between the initial and full-step ratios.
+    let radius = 0.125;
+    let unit = build(1., 1);
+    let plain = unit.refine_chart(&ids, [1, 3], radius).unwrap();
+    let [a, b] = logits(&unit);
+    let [c, d] = logits(&plain.bank);
+    assert!(a > 0. && a / b < c / d);
+    let scale = 2. / (a / b + c / d);
+    for side in [0, 1] {
+        let bank = build(scale, side);
+        let initial = logits(&bank);
+        let full = bank.refine_chart(&ids, [1, 3], radius).unwrap();
+        let unrestricted = logits(&full.bank);
+        assert!(initial[1] > initial[0] && unrestricted[1] < unrestricted[0]);
+        assert_eq!(
+            (full.trials, full.applied_radius, full.retained_margin),
+            (1, radius, None)
+        );
+        let ranked = |retain| {
+            bank.refine_chart_ranked(&ids, [1, 3], (&refs, [2, 2]), None, radius, retain)
+                .unwrap()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        decoder::work_counts::take();
+        let safe = ranked(0.);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(decoder::work_counts::take()[1], 2); // one backward through two blocks
+        assert!(safe.applied && safe.proposal < safe.before);
+        assert!((2..=5).contains(&safe.trials));
+        assert_eq!(safe.rank_rejections, safe.trials - 1);
+        assert_eq!(
+            safe.applied_radius,
+            radius / (1 << (safe.trials - 1)) as f64
+        );
+        assert_eq!(
+            safe.bank.forward_passes() - bank.forward_passes(),
+            2 + 2 * safe.trials
+        );
+        assert_eq!((safe.bank.refinements(), bank.refinements()), (1, 0));
+        let after = logits(&safe.bank);
+        assert!(after[1] > after[0]);
+        let gap = |z: [f32; 2]| f64::from(z[1]) - f64::from(z[0]);
+        assert_eq!(safe.retained_margin, Some(gap(after) / gap(initial)));
+        let direct = bank
+            .refine_chart(&ids, [1, 3], safe.applied_radius)
+            .unwrap();
+        assert_eq!(direct.proposal, safe.proposal);
+        let params = |b: &ProductMetricBank| {
+            let (a, b) = b.recall(&[1]).unwrap();
+            [a, b][side].parameters().to_vec()
+        };
+        assert_eq!(params(&direct.bank), params(&safe.bank));
+        let frozen = ranked(1.);
+        assert!(!frozen.applied && frozen.proposal < frozen.before);
+        assert_eq!(
+            (frozen.trials, frozen.rank_rejections, frozen.applied_radius),
+            (5, 5, 0.)
+        );
+        assert_eq!(frozen.bank.forward_passes() - bank.forward_passes(), 12);
+        assert_eq!(params(&frozen.bank), params(&bank));
+        assert_eq!(logits(&frozen.bank), initial);
+        assert_eq!(logits(&bank), initial);
+    }
+}
+
+#[test]
+fn steered_rank_step_matches_finite_differences_at_the_same_radius() {
+    let (m, neutral, p, gate) = turn_with_anchor(0.25, 1, [0.6, -0.6, 0.8, 0.8]);
+    let moving = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let ids = [0, 1, 0];
+    let refs = [2, 1, 2, 1];
+    let step = RankedChartStep {
+        radius: 0.0625,
+        retain: 0.,
+        max_unseen_norm: Some(1.),
+        margin_steering: 1.,
+    };
+    for (side, l, r) in [(0, &moving, &neutral), (1, &neutral, &moving)] {
+        let bank = l
+            .with_query_policy(&gate)
+            .unwrap()
+            .product(r)
+            .unwrap()
+            .policy_bank(side, 1, true)
+            .unwrap()
+            .step(&ids, [1, 3], [0.; 2])
+            .unwrap();
+        let (a, b) = bank.recall(&[1]).unwrap();
+        let pair = a.product(&b).unwrap();
+        let chart = [&a, &b][side];
+        let fit = |config| {
+            bank.refine_chart_ranked_step(&ids, [1, 3], (&refs, [2, 2]), None, config)
+                .unwrap()
+        };
+        let ordinary = fit(RankedChartStep {
+            margin_steering: 0.,
+            ..step
+        });
+        assert!(
+            ordinary.applied
+                && ordinary.margin_cosine.is_none()
+                && ordinary.margin_gradient_norm.is_none()
+        );
+        assert_eq!(ordinary.bank.forward_passes() - bank.forward_passes(), 4);
+        #[cfg(not(target_arch = "wasm32"))]
+        decoder::work_counts::take();
+        let guided = fit(step);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(decoder::work_counts::take()[1], 2); // two pullbacks through the last block
+        assert!(guided.applied && guided.proposal < guided.before);
+        assert_eq!(
+            (guided.trials, guided.applied_radius),
+            (1, ordinary.applied_radius)
+        );
+        assert_eq!(guided.bank.forward_passes() - bank.forward_passes(), 5);
+        assert_eq!(guided.margin_conflicts, None);
+        // Duplicating a reference changes neither the direction nor the
+        // decoder work. The two initial negative cosines are counted.
+        let both = bank
+            .refine_chart_ranked_step(
+                &ids,
+                [1, 3],
+                (&refs, [2, 2]),
+                None,
+                RankedChartUpdate::PerPrompt(step),
+            )
+            .unwrap();
+        assert_eq!(both.margin_conflicts, Some(2));
+        assert_eq!(both.applied_radius, guided.applied_radius);
+        assert_eq!(both.bank.forward_passes(), guided.bank.forward_passes());
+        assert!((both.margin_cosine.unwrap() - guided.margin_cosine.unwrap()).abs() < 1e-6);
+        assert!((both.gradient_norm / guided.gradient_norm - 1.).abs() < 1e-6);
+        assert_eq!(both.proposal, guided.proposal);
+        let measure = |i, delta| {
+            let mut params = chart.parameters().to_vec();
+            params[i] += delta;
+            let other = m
+                .metric_encoder(chart.config(), params, chart.raw_gain().to_vec())
+                .unwrap()
+                .with_chart_source(CausalEmbeddingSource::Token)
+                .with_product_metric(chart.product_metric())
+                .unwrap();
+            let test = if side == 0 {
+                other.with_query_policy(&gate).unwrap().product(&b).unwrap()
+            } else {
+                a.product(&other).unwrap()
+            };
+            let mut z = test
+                .forward(&[2, 1], [1, 2], true)
+                .unwrap()
+                .logits
+                .data()
+                .to_vec();
+            z.sort_by(|x, y| y.total_cmp(x));
+            f64::from(z[1]) - f64::from(z[0])
+        };
+        let h = 1. / 512.;
+        let reference: Vec<_> = (0..chart.parameters().len())
+            .map(|i| {
+                if i % 5 == 0 {
+                    0.
+                } else {
+                    (measure(i, h) - measure(i, -h)) / (2. * f64::from(h))
+                }
+            })
+            .collect();
+        let (left, right) = pair
+            .loss_gradients(&ids, [1, 3], Some(&[-100, -100, 0]))
+            .unwrap();
+        let training: Vec<_> = [left, right][side]
+            .gradients()
+            .iter()
+            .enumerate()
+            .map(|(i, &g)| if i % 5 == 0 { 0. } else { f64::from(g) })
+            .collect();
+        let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
+        let norm = |x: &[f64]| dot(x, x).sqrt();
+        let cosine = dot(&reference, &training) / (norm(&reference) * norm(&training));
+        assert!((-0.99..-0.01).contains(&cosine), "{cosine}");
+        assert!((guided.margin_cosine.unwrap() - cosine).abs() < 0.005);
+        assert!((guided.margin_gradient_norm.unwrap() / norm(&reference) - 1.).abs() < 0.005);
+        let coeff = dot(&reference, &training) / dot(&reference, &reference);
+        let target: Vec<_> = training
+            .iter()
+            .zip(&reference)
+            .map(|(g, q)| g - coeff * q)
+            .collect();
+        let (after_a, after_b) = guided.bank.recall(&[1]).unwrap();
+        let after = [&after_a, &after_b][side];
+        let change: Vec<_> = chart
+            .parameters()
+            .iter()
+            .zip(after.parameters())
+            .map(|(&x, &y)| f64::from(x) - f64::from(y))
+            .collect();
+        assert!((norm(&change) - step.radius).abs() < 1e-6);
+        assert!(dot(&change, &target) / (norm(&change) * norm(&target)) > 0.9999);
+        assert!(dot(&change, &reference).abs() < 0.005 * step.radius * norm(&reference));
+        assert!(guided.retained_margin.unwrap() > ordinary.retained_margin.unwrap());
+        assert_eq!(after_a.policy_parameters(), a.policy_parameters());
+        let protected = bank
+            .refine_chart_ranked_step(&ids, [1, 3], (&refs, [2, 2]), Some((&[2], [1, 1])), step)
+            .unwrap();
+        assert_eq!(protected.protected_rank, 1);
+        assert!(protected.anchor_drift <= 8. * f64::from(f32::EPSILON));
+        let blocked = fit(RankedChartStep {
+            max_unseen_norm: Some(0.),
+            ..step
+        });
+        assert_eq!(
+            (
+                blocked.visibility_rejections,
+                blocked.trials,
+                blocked.applied
+            ),
+            (5, 5, false)
+        );
+        let no_signal = bank
+            .refine_chart_ranked_step(&ids, [1, 3], (&[1], [1, 1]), None, step)
+            .unwrap();
+        assert_eq!(
+            (no_signal.margin_gradient_norm, no_signal.margin_cosine),
+            (Some(0.), None)
+        );
+        for bad in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+            assert!(bank
+                .ranked_step_counts(
+                    [1, 3],
+                    [2, 2],
+                    None,
+                    RankedChartStep {
+                        margin_steering: bad,
+                        ..step
+                    }
+                )
+                .is_err());
+        }
+    }
+}
+
+#[test]
+fn mirrored_poincare_keys_expose_a_conflict_hidden_by_the_mean() {
+    // The affine chart places tokens 0 and 2 at +1 and -1, with equal
+    // distance to query 1 at the origin. Token 3 trains from +0.5.
+    let (m, neutral, _, gate) = turn_with_keys(0.25, 0, [1., -1., 0.8, 0.8], [1., -1., 0.2, 0.2]);
+    let chart = m
+        .metric_encoder(
+            MetricEncoderConfig {
+                dimension: 1,
+                ..neutral.config()
+            },
+            vec![0., 0.5, -0.5, -1.25, -1.25],
+            vec![0.; 2],
+        )
+        .unwrap()
+        .with_chart_source(CausalEmbeddingSource::Token);
+    let ids = [3, 1, 0];
+    let bank = neutral
+        .with_query_policy(&gate)
+        .unwrap()
+        .product(&chart)
+        .unwrap()
+        .policy_bank(1, 1, true)
+        .unwrap()
+        .step(&ids, [1, 3], [0.; 2])
+        .unwrap();
+    let step = RankedChartStep {
+        radius: 1. / 64.,
+        retain: 0.,
+        max_unseen_norm: None,
+        margin_steering: 1.,
+    };
+    let update = |refs: &[usize], scope: &str| {
+        bank.refine_chart_ranked_step(
+            &ids,
+            [1, 3],
+            (refs, [refs.len() / 2, 2]),
+            None,
+            step.with_margin_scope(scope).unwrap(),
+        )
+        .unwrap()
+    };
+    let refs = [0, 1, 2, 1, 2, 1];
+    let mean = update(&refs, "mean");
+    let separate = update(&refs, "per_prompt");
+    let unique = update(&refs[..4], "per_prompt");
+    assert!(mean.margin_cosine.unwrap() > 0.);
+    assert_eq!(separate.margin_conflicts, Some(1));
+    assert!(separate.margin_cosine.unwrap() < 0.);
+    for fit in [&mean, &separate, &unique] {
+        assert_eq!(fit.metric, ProductMetric::Poincare);
+        assert_eq!(fit.applied_radius, step.radius);
+        assert!(fit.before > fit.proposal);
+    }
+    let weights =
+        |fit: &ProductMetricRefinement| fit.bank.recall(&[1]).unwrap().1.parameters().to_vec();
+    assert_eq!(weights(&separate), weights(&unique));
+    assert_ne!(weights(&separate), weights(&mean));
+    assert!(mean.retained_margin.unwrap() < 1.);
+    assert!(separate.retained_margin.unwrap() > mean.retained_margin.unwrap());
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    let paired = update(&refs, "paired");
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take()[1], 3 * m.config.layers);
+    assert_eq!(paired.applied_margin_scope, Some("per_prompt"));
+    assert_eq!(paired.margin_conflicts, Some(1));
+    assert_eq!((paired.trials, paired.radii_tried), (2, 1));
+    assert_eq!(paired.bank.forward_passes() - bank.forward_passes(), 8);
+    assert_eq!(paired.proposal, separate.proposal);
+    assert_eq!(paired.retained_margin, separate.retained_margin);
+    assert_eq!(weights(&paired), weights(&separate));
+    // At the same radius only the second candidate clears this threshold.
+    let between = (mean.retained_margin.unwrap() + separate.retained_margin.unwrap()) / 2.;
+    assert!(between < 1.);
+    let constrained = bank
+        .refine_chart_ranked_step(
+            &ids,
+            [1, 3],
+            (&refs, [3, 2]),
+            None,
+            RankedChartUpdate::Paired(RankedChartStep {
+                retain: between,
+                ..step
+            }),
+        )
+        .unwrap();
+    assert_eq!(constrained.rank_rejections, 1);
+    assert_eq!(constrained.applied_radius, step.radius);
+    assert_eq!(weights(&constrained), weights(&separate));
+    let strict = bank
+        .refine_chart_ranked_step(
+            &ids,
+            [1, 3],
+            (&refs, [3, 2]),
+            None,
+            RankedChartUpdate::PerPrompt(RankedChartStep { retain: 1., ..step }),
+        )
+        .unwrap();
+    if strict.applied {
+        assert!(strict.retained_margin.unwrap() >= 1.);
+    } else {
+        assert_eq!(weights(&strict), chart.parameters());
+    }
+}
+
+#[test]
+fn paired_proposals_agree_with_independent_fits_on_both_factors() {
+    let m = load();
+    let (a, b) = factors(&m, &[&PARAMS[..], &TOKEN, &GATE].concat());
+    let ids = [1, 2, 3, 4, 5, 6, 2, 3, 4, 7];
+    let refs = [8, 2, 3, 4, 1, 2, 3, 4];
+    let step = RankedChartStep {
+        radius: 0.125,
+        retain: 0.,
+        max_unseen_norm: Some(1.),
+        margin_steering: 0.5,
+    };
+    for side in 0..=1 {
+        let bank = a
+            .product(&b)
+            .unwrap()
+            .policy_bank(side, 3, true)
+            .unwrap()
+            .step(&ids, [2, 5], [0.25, 2.])
+            .unwrap();
+        let params = |b: &ProductMetricBank| {
+            let (left, right) = b.recall(&refs[..4]).unwrap();
+            [left, right][side].parameters().to_vec()
+        };
+        for anchors in [None, Some((&[2][..], [1, 1]))] {
+            let run = |prompts: &[usize], update| {
+                bank.refine_chart_ranked_step(
+                    &ids,
+                    [2, 5],
+                    (prompts, [prompts.len() / 4, 4]),
+                    anchors,
+                    update,
+                )
+                .unwrap()
+            };
+            for config in [
+                step,
+                RankedChartStep { retain: 1., ..step },
+                RankedChartStep {
+                    max_unseen_norm: Some(0.),
+                    ..step
+                },
+            ] {
+                let mean = run(&refs, RankedChartUpdate::Mean(config));
+                let per = run(&refs, RankedChartUpdate::PerPrompt(config));
+                let paired = run(&refs, RankedChartUpdate::Paired(config));
+                assert_eq!(paired.bank.refinements(), 1);
+                assert_eq!(
+                    paired.bank.forward_passes() - bank.forward_passes(),
+                    4 + 2 * paired.trials
+                );
+                assert_eq!(paired.radii_tried, mean.radii_tried.min(per.radii_tried));
+                assert!((paired.radii_tried..=2 * paired.radii_tried).contains(&paired.trials));
+                assert_eq!(
+                    paired.applied_radius,
+                    mean.applied_radius.max(per.applied_radius)
+                );
+                if !mean.applied && !per.applied {
+                    assert!(!paired.applied);
+                    assert_eq!(paired.applied_margin_scope, None);
+                    assert_eq!(params(&paired.bank), params(&bank));
+                    continue;
+                }
+                let best = if per.applied_radius != mean.applied_radius {
+                    if per.applied_radius > mean.applied_radius {
+                        &per
+                    } else {
+                        &mean
+                    }
+                } else if per.retained_margin > mean.retained_margin
+                    || per.retained_margin == mean.retained_margin && per.proposal < mean.proposal
+                {
+                    &per
+                } else {
+                    &mean
+                };
+                assert_eq!(paired.applied_margin_scope, best.applied_margin_scope);
+                assert_eq!(params(&paired.bank), params(&best.bank));
+                assert_eq!(paired.proposal, best.proposal);
+                assert_eq!(paired.retained_margin, best.retained_margin);
+                assert_eq!(paired.margin_conflicts, best.margin_conflicts);
+                assert_eq!(paired.margin_gradient_norm, best.margin_gradient_norm);
+                assert_eq!(paired.margin_cosine, best.margin_cosine);
+                assert_eq!(paired.gradient_norm, best.gradient_norm);
+                assert_eq!(paired.anchor_drift, best.anchor_drift);
+                assert_eq!(paired.unseen_norm, best.unseen_norm);
+                assert_eq!(paired.visible_fraction, best.visible_fraction);
+            }
+            let single = run(&refs[..4], RankedChartUpdate::Paired(step));
+            let direct = run(&refs[..4], RankedChartUpdate::Mean(step));
+            assert_eq!(params(&single.bank), params(&direct.bank));
+            assert_eq!(single.bank.forward_passes(), direct.bank.forward_passes());
+            assert_eq!(single.trials, single.radii_tried);
+            let off = run(
+                &refs,
+                RankedChartUpdate::Paired(RankedChartStep {
+                    margin_steering: 0.,
+                    ..step
+                }),
+            );
+            assert_eq!(off.applied_margin_scope, None);
+            assert_eq!(off.trials, off.radii_tried);
+            assert_eq!(
+                off.bank.forward_passes() - bank.forward_passes(),
+                2 + 2 * off.trials
+            );
+        }
+    }
+}
+
+#[test]
+fn per_prompt_gradients_match_single_reads_before_chart_reduction() {
+    let m = load();
+    let (a, b) = factors(&m, &[&PARAMS[..], &TOKEN, &GATE].concat());
+    let ids = [1, 2, 3, 4, 5, 6, 2, 3, 4, 7];
+    let first = [8, 2, 3, 4];
+    let second = [1, 2, 3, 4];
+    let step = RankedChartStep {
+        radius: 0.125,
+        retain: 0.,
+        max_unseen_norm: Some(1.),
+        margin_steering: 0.5,
+    };
+    assert!(step.with_margin_scope("other").is_err());
+    for side in 0..=1 {
+        let bank = a
+            .product(&b)
+            .unwrap()
+            .policy_bank(side, 3, true)
+            .unwrap()
+            .step(&ids, [2, 5], [0.25, 2.])
+            .unwrap();
+        for anchors in [None, Some((&[2][..], [1, 1]))] {
+            let run = |refs: &[usize], update| {
+                bank.refine_chart_ranked_step(
+                    &ids,
+                    [2, 5],
+                    (refs, [refs.len() / 4, 4]),
+                    anchors,
+                    update,
+                )
+                .unwrap()
+            };
+            let mean = step.with_margin_scope("mean").unwrap();
+            let x = run(&first, mean);
+            let y = run(&second, mean);
+            let mut rows = [x, y];
+            rows.sort_by(|x, y| {
+                x.margin_cosine
+                    .unwrap()
+                    .total_cmp(&y.margin_cosine.unwrap())
+            });
+            let expected = rows
+                .iter()
+                .filter(|r| r.margin_cosine.unwrap() < 0.)
+                .count();
+            let separate = step.with_margin_scope("per_prompt").unwrap();
+            #[cfg(not(target_arch = "wasm32"))]
+            decoder::work_counts::take();
+            let fit = run(&[first, second].concat(), separate);
+            #[cfg(not(target_arch = "wasm32"))]
+            assert_eq!(
+                decoder::work_counts::take()[1],
+                2 * (m.config.layers - a.config().layer)
+            ); // training and reference, each replaying the suffix once
+            assert_eq!(fit.margin_conflicts, Some(expected));
+            assert!((fit.margin_cosine.unwrap() - rows[0].margin_cosine.unwrap()).abs() < 1e-6);
+            assert!(
+                (fit.margin_gradient_norm.unwrap() / rows[0].margin_gradient_norm.unwrap() - 1.)
+                    .abs()
+                    < 1e-6
+            );
+            assert_eq!(
+                fit.bank.forward_passes() - bank.forward_passes(),
+                3 + 2 * fit.trials
+            );
+            let rev = run(&[second, first].concat(), separate);
+            assert_eq!(rev.margin_conflicts, Some(expected));
+            assert_eq!(rev.applied_radius, fit.applied_radius);
+            assert!((rev.gradient_norm / fit.gradient_norm - 1.).abs() < 1e-6);
+            assert_eq!(rev.retained_margin, fit.retained_margin);
+            assert_eq!(fit.protected_rank, usize::from(anchors.is_some()));
+            let off = run(
+                &[first, second].concat(),
+                RankedChartUpdate::PerPrompt(RankedChartStep {
+                    margin_steering: 0.,
+                    ..step
+                }),
+            );
+            assert_eq!(
+                (off.margin_gradient_norm, off.margin_conflicts),
+                (None, None)
+            );
+            assert_eq!(
+                off.bank.forward_passes() - bank.forward_passes(),
+                2 + 2 * off.trials
+            );
+        }
+    }
+}
+
+#[test]
+fn slope_limit_backtracks_on_the_rounded_endpoint_even_when_the_gap_is_fixed() {
+    let (m, neutral, p, gate) = turn_with_anchor(1., 1, [-0.6, 0.6, 0.8, 0.8]);
+    let moving = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let ids = [0, 1, 0];
+    for side in [0, 1] {
+        let (a, b) = if side == 0 {
+            (&moving, &neutral)
+        } else {
+            (&neutral, &moving)
+        };
+        let bank = a
+            .with_query_policy(&gate)
+            .unwrap()
+            .product(b)
+            .unwrap()
+            .policy_bank(side, 1, false)
+            .unwrap()
+            .step(&ids, [1, 3], [0.; 2])
+            .unwrap();
+        let params = |state: &ProductMetricBank| {
+            let (l, r) = state.recall(&[1]).unwrap();
+            [l, r][side].parameters().to_vec()
+        };
+        let fit = |radius, limit| {
+            bank.refine_chart_ranked_with_limit(
+                &ids,
+                [1, 3],
+                (&[1, 1], [2, 1]),
+                Some((&[2], [1, 1])),
+                radius,
+                1.,
+                limit,
+            )
+            .unwrap()
+        };
+        let ordinary = fit(0.0625, None);
+        assert_eq!(
+            (
+                ordinary.reference_rank,
+                ordinary.unseen_norm,
+                ordinary.visible_fraction
+            ),
+            (None, None, None)
+        );
+        let measured = fit(0.0625, Some(2.));
+        assert_eq!(params(&ordinary.bank), params(&measured.bank));
+        assert_eq!(
+            (measured.reference_rank, measured.protected_rank),
+            (Some(1), 1)
+        );
+        assert!(measured.applied && measured.trials == 1);
+        // Token 1 has row [0,0,1,-1]. Remove only that component from
+        // each *returned* slope row to independently recover the residual.
+        let mut squared = 0.;
+        let mut visible = 0.;
+        for (old, new) in params(&bank)
+            .as_chunks::<5>()
+            .0
+            .iter()
+            .zip(params(&measured.bank).as_chunks::<5>().0)
+        {
+            assert_eq!(old[0], new[0]);
+            let d = |i: usize| f64::from(new[i]) - f64::from(old[i]);
+            squared += d(1).powi(2) + d(2).powi(2) + (d(3) + d(4)).powi(2) / 2.;
+            visible += (d(3) - d(4)).powi(2) / 2.;
+        }
+        let norm = measured.unseen_norm.unwrap();
+        assert!(norm > 0. && (norm - squared.sqrt()).abs() < 1e-12);
+        assert!(
+            (measured.visible_fraction.unwrap() - (visible / (visible + squared)).sqrt()).abs()
+                < 1e-12
+        );
+        assert_eq!(fit(0.0625, Some(norm)).applied_radius, 0.0625);
+        let half = fit(0.0625, Some(norm * 0.75));
+        assert_eq!(
+            (half.applied_radius, half.trials, half.visibility_rejections),
+            (0.03125, 2, 1)
+        );
+        assert_eq!((half.retained_margin, half.rank_rejections), (Some(1.), 0));
+        assert_eq!(params(&half.bank), params(&fit(0.03125, None).bank));
+        assert_eq!(half.bank.forward_passes() - bank.forward_passes(), 6);
+        let stopped = fit(0.0625, Some(0.));
+        assert_eq!(
+            (stopped.applied_radius, stopped.visibility_rejections),
+            (0., 5)
+        );
+        assert_eq!(params(&stopped.bank), params(&bank));
+        assert_eq!(stopped.unseen_norm, fit(0.0625 / 16., Some(1.)).unseen_norm);
+        assert_eq!(stopped.bank.forward_passes() - bank.forward_passes(), 12);
+        let null = bank
+            .refine_chart_ranked_with_limit(
+                &ids,
+                [1, 3],
+                (&[1], [1, 1]),
+                Some((&[0, 1], [1, 2])),
+                0.125,
+                0.,
+                Some(0.),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                null.reference_rank,
+                null.unseen_norm,
+                null.visible_fraction,
+                null.trials
+            ),
+            (Some(1), None, None, 0)
+        );
+        for limit in [-1., f64::INFINITY, f64::NAN] {
+            assert!(bank
+                .ranked_refinement_counts_with_limit([1, 3], [1, 1], None, 1., 0., Some(limit))
+                .is_err());
+        }
+    }
+}
+
+#[test]
+fn rejected_rank_and_slope_trials_are_counted_independently() {
+    // The projected step improves the training answer (token 0) but
+    // narrows token 1's lead and moves outside both token rows.
+    let (m, neutral, p, gate) = turn_with_anchor(0.125, 1, [-0.6, 0.6, 0.8, 0.8]);
+    let moving = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let ids = [0, 1, 0];
+    let bank = neutral
+        .with_query_policy(&gate)
+        .unwrap()
+        .product(&moving)
+        .unwrap()
+        .policy_bank(1, 1, true)
+        .unwrap()
+        .step(&ids, [1, 3], [0.; 2])
+        .unwrap();
+    let result = bank
+        .refine_chart_ranked_with_limit(
+            &ids,
+            [1, 3],
+            (&[0, 1], [1, 2]),
+            Some((&[2], [1, 1])),
+            0.125,
+            1.,
+            Some(0.),
+        )
+        .unwrap();
+    assert_eq!(result.reference_rank, Some(2));
+    assert_eq!(result.protected_rank, 1);
+    assert_eq!(
+        (
+            result.trials,
+            result.rank_rejections,
+            result.visibility_rejections
+        ),
+        (5, 5, 5)
+    );
+    assert!(result.proposal < result.before && !result.applied);
+}
+
+#[test]
+fn reference_span_respects_the_selected_charts_token_mask() {
+    let (m, neutral, p, gate) = turn_fixture(1.);
+    let moving = complex_factor(&m, &neutral, &p)
+        .with_chart_source(CausalEmbeddingSource::Token)
+        .with_masked_chart_tokens(vec![1])
+        .unwrap();
+    let ids = [0, 1, 0];
+    let bank = neutral
+        .with_query_policy(&gate)
+        .unwrap()
+        .product(&moving)
+        .unwrap()
+        .policy_bank(1, 1, true)
+        .unwrap()
+        .step(&ids, [1, 3], [0.; 2])
+        .unwrap();
+    let result = bank
+        .refine_chart_ranked_with_limit(&ids, [1, 3], (&[1], [1, 1]), None, 0.125, 0., Some(0.))
+        .unwrap();
+    assert_eq!(result.reference_rank, Some(0));
+    assert_eq!(result.visible_fraction, Some(0.));
+    assert_eq!(result.visibility_rejections, 5);
+    assert!(result.unseen_norm.unwrap() > 0. && !result.applied);
+}
+
+#[test]
+fn ranked_refinement_admits_only_recalled_prompts_and_composes_with_anchors() {
+    let (m, neutral, p, gate) = turn_with_anchor(1., 1, [-0.6, 0.6, 0.8, 0.8]);
+    let moving = complex_factor(&m, &neutral, &p).with_chart_source(CausalEmbeddingSource::Token);
+    let ids = [0, 1, 0];
+    let bank = neutral
+        .with_query_policy(&gate)
+        .unwrap()
+        .product(&moving)
+        .unwrap()
+        .policy_bank(1, 1, false)
+        .unwrap()
+        .step(&ids, [1, 3], [0.; 2])
+        .unwrap();
+    let ranked = |refs: &[usize], shape, anchors: &[usize], dims, retain| {
+        bank.refine_chart_ranked(
+            &ids,
+            [1, 3],
+            (refs, shape),
+            Some((anchors, dims)),
+            0.0625,
+            retain,
+        )
+    };
+    let safe = ranked(&[1], [1, 1], &[2], [1, 1], 1.).unwrap();
+    let direct = bank
+        .refine_chart_protected(&ids, [1, 3], &[2], [1, 1], 0.0625)
+        .unwrap();
+    assert!(safe.applied);
+    assert_eq!(
+        (safe.trials, safe.protected_rank, safe.retained_margin),
+        (1, 1, Some(1.))
+    );
+    assert_eq!(safe.gradient_norm, direct.gradient_norm);
+    assert_eq!(safe.anchor_drift, direct.anchor_drift);
+    assert_eq!(safe.proposal, direct.proposal);
+    let null = ranked(&[1], [1, 1], &[0, 1], [1, 2], 0.).unwrap();
+    assert!(!null.applied);
+    assert_eq!(
+        (null.trials, null.rank_rejections, null.retained_margin),
+        (0, 0, None)
+    );
+    assert_eq!(null.bank.forward_passes(), bank.forward_passes() + 2);
+    for retain in [-1., f64::NAN, f64::INFINITY, 1.01] {
+        assert!(ranked(&[1], [1, 1], &[2], [1, 1], retain).is_err());
+    }
+    for (refs, shape) in [
+        (vec![1, 0], [2, 1]),
+        (vec![], [1, 0]),
+        (vec![1], [2, 1]),
+        (vec![1; 129], [129, 1]),
+        (vec![usize::MAX, 1], [1, 2]),
+    ] {
+        assert!(ranked(&refs, shape, &[2], [1, 1], 0.).is_err());
+    }
+    assert!(ranked(&[1], [1, 1], &[], [1, 1], 0.).is_err());
+    assert!(bank
+        .ranked_refinement_counts([1, 3], [usize::MAX, 2], None, 1., 0.)
+        .is_err());
 }
 
 #[test]

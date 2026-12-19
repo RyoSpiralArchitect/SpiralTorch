@@ -166,6 +166,10 @@ declare module "spiraltorch-wasm" {
     /** The bank getter returns an independently owned handle. */
     export class ProductMetricRefinement {
         private constructor();
+        readonly initialLoss: number;
+        readonly finalLoss: number;
+        readonly appliedSteps: number;
+        readonly committedMargin: number | undefined;
         readonly bank: ProductMetricBank;
         readonly metric: string;
         readonly before: number;
@@ -173,12 +177,37 @@ declare module "spiraltorch-wasm" {
         readonly gradientNorm: number;
         readonly protectedRank: number;
         readonly anchorDrift: number;
+        readonly trials: number;
+        readonly radiiTried: number;
+        readonly appliedMarginScope: "mean" | "per_prompt" | undefined;
+        readonly appliedRadius: number;
+        readonly rankRejections: number;
+        readonly retainedMargin: number | undefined;
+        readonly referenceRank: number | undefined;
+        readonly visibleFraction: number | undefined;
+        readonly unseenNorm: number | undefined;
+        readonly visibilityRejections: number;
+        readonly marginGradientNorm: number | undefined;
+        readonly marginCosine: number | undefined;
+        readonly marginConflicts: number | undefined;
         readonly applied: boolean;
+        free(): void;
+    }
+    export class RankedChartSession {
+        private constructor();
+        readonly bank: ProductMetricBank;
+        readonly last: ProductMetricRefinement | undefined;
+        readonly appliedSteps: number;
+        readonly remainingSteps: number;
+        readonly committedMargin: number;
+        advance(windows: Uint32Array, batch: number, windowLength: number): RankedChartSession;
         free(): void;
     }
     /** Free both recalled encoders separately from each bank. */
     export class ProductMetricBank {
         private constructor();
+        checkpoint(): QueryGeometryCheckpoint;
+        restoreCheckpoint(payload: Uint8Array, expectedId: string): ProductMetricBank;
         readonly factor: number;
         readonly suffixLen: number;
         readonly separateGates: boolean;
@@ -190,8 +219,11 @@ declare module "spiraltorch-wasm" {
         readonly losses: Float32Array;
         readonly selected: number;
         recall(prompt: Uint32Array): [MetricEncoder, MetricEncoder];
+        rankedChartSession(prompts: Uint32Array, promptBatch: number, promptLength: number, radius: number, retain: number, anchors?: Uint32Array | null, anchorBatch?: number, anchorLength?: number, maxUnseenNorm?: number, marginSteering?: number, marginScope?: "mean" | "per_prompt" | "paired"): RankedChartSession;
+        prefill(prompt: Uint32Array, maxCacheValues: number): MetricProductContext;
         refineChart(windows: Uint32Array, batch: number, windowLength: number, radius: number): ProductMetricRefinement;
         refineChartProtected(windows: Uint32Array, batch: number, windowLength: number, anchors: Uint32Array, anchorBatch: number, anchorLength: number, radius: number): ProductMetricRefinement;
+        refineChartRanked(windows: Uint32Array, batch: number, windowLength: number, prompts: Uint32Array, promptBatch: number, promptLength: number, radius: number, retain: number, anchors?: Uint32Array | null, anchorBatch?: number, anchorLength?: number, maxUnseenNorm?: number, marginSteering?: number, marginScope?: "mean" | "per_prompt" | "paired", maxSteps?: number): ProductMetricRefinement;
         alignChart(chart: MetricEncoder, aliases: Uint32Array, anchors: Uint32Array, ridge: number): ProductMetricAlignment;
         alignViews(chart: MetricEncoder, first: Uint32Array, second: Uint32Array, ridge: number): ProductMetricAlignment;
         recallNearby(prompt: Uint32Array, chart: MetricEncoder, maxSquared: number, minGap: number): ProductMetricRecall;

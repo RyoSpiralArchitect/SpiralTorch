@@ -29,6 +29,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<product::PyMetricRecall>()?;
     module.add_class::<product::PyMetricAlignment>()?;
     module.add_class::<product::PyMetricRefinement>()?;
+    module.add_class::<product::PyRankedSession>()?;
     module.add_class::<product::PyPlaneProbe>()?;
     module.add_class::<product::PyPlaneChoice>()?;
     module.add_class::<product::PyTangentStep>()?;

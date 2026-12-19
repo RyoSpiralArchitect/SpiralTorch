@@ -305,6 +305,37 @@ impl ProductWindow<'_> {
             readout: m.routed_primal(self.prepared, saved, hidden)?,
         })
     }
+
+    fn metric_gradient(
+        &self,
+        factor: usize,
+        result: &CausalLmRouterLoss,
+        scratch: &mut [f32],
+    ) -> CausalLmResult<MetricPairVjp> {
+        let column = &self.columns[factor];
+        column.encoder.product_pullback(
+            self.prepared.shape,
+            &column.coords,
+            factor,
+            result.gradients.components(),
+            scratch,
+            &column.tape,
+        )
+    }
+
+    fn partial(
+        &self,
+        factor: usize,
+        result: &CausalLmRouterLoss,
+        policy: Option<Vec<f32>>,
+        scratch: &mut [f32],
+    ) -> CausalLmResult<MetricEncoderLoss> {
+        let column = &self.columns[factor];
+        let metric = self.metric_gradient(factor, result, scratch)?;
+        column
+            .encoder
+            .product_vjp(&column.features, metric, result, policy)
+    }
 }
 
 impl ProductPrimal<'_> {
@@ -356,24 +387,66 @@ impl ProductPrimal<'_> {
         Ok((result, policy))
     }
 
+    /// Pull back one selected-logit objective only to the moving chart.
+    pub(super) fn factor_gradients(
+        self,
+        factor: usize,
+        per_prompt: bool,
+        objective: impl FnOnce(&Tensor) -> CausalLmResult<(f32, Tensor)>,
+    ) -> CausalLmResult<Vec<Vec<f32>>> {
+        let Self {
+            window,
+            pass,
+            readout,
+        } = self;
+        if factor >= window.columns.len() {
+            return Err("invalid product gradient factor".into());
+        }
+        let left = &window.columns[0].encoder;
+        let result = left
+            .model
+            .router(left.config.layer, pass.tape()?)?
+            .finish_primal_with(window.prepared, readout, None, objective)?;
+        let mut scratch = vec![0.; window.spec.len() / 2];
+        if !per_prompt {
+            return Ok(vec![
+                window
+                    .partial(factor, &result, None, &mut scratch)?
+                    .gradients,
+            ]);
+        }
+        // The decoder and pair metric never couple batch rows. Split before
+        // the chart VJP, the first sum over rows for the shared parameters.
+        let metric = window.metric_gradient(factor, &result, &mut scratch)?;
+        let column = &window.columns[factor];
+        let chart = &column.encoder;
+        let [batch, length] = window.prepared.shape;
+        let width = chart.model.config.width;
+        let spec = chart.config.spec(width)?;
+        let inputs = column.features.data().chunks_exact(length * width);
+        let seeds = metric
+            .coordinates
+            .chunks_exact(length * chart.config.dimension);
+        if inputs.len() != batch
+            || seeds.len() != batch
+            || !inputs.remainder().is_empty()
+            || !seeds.remainder().is_empty()
+        {
+            return Err("wrong per-prompt chart gradient shape".into());
+        }
+        inputs
+            .zip(seeds)
+            .map(|(x, seed)| Ok(spec.backward(x, chart.parameters(), seed)?.parameters))
+            .collect()
+    }
+
     pub(super) fn backward(self) -> CausalLmResult<(MetricEncoderLoss, MetricEncoderLoss)> {
         let window = self.window;
-        let [left, right] = &window.columns;
         let (result, policy) = self.router_backward()?;
         let mut scratch = vec![0.; window.spec.len() / 2];
-        let mut partial = |i: usize, column: &Column, gate: Option<Vec<f32>>| {
-            let metric = column.encoder.product_pullback(
-                window.prepared.shape,
-                &column.coords,
-                i,
-                result.gradients.components(),
-                &mut scratch,
-                &column.tape,
-            )?;
-            column
-                .encoder
-                .product_vjp(&column.features, metric, &result, gate)
-        };
-        Ok((partial(0, left, Some(policy))?, partial(1, right, None)?))
+        Ok((
+            window.partial(0, &result, Some(policy), &mut scratch)?,
+            window.partial(1, &result, None, &mut scratch)?,
+        ))
     }
 }
