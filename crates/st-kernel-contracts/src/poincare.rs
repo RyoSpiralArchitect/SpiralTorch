@@ -6,6 +6,11 @@
 use crate::pair_bias::softplus_gain as gain;
 use thiserror::Error;
 
+mod encoder;
+pub use encoder::{BallEncoderSpec, BallEncoderVjp};
+mod metric_pair;
+pub use metric_pair::{metric_pair_vjp, poincare_vjp, MetricPairVjp};
+
 #[derive(Debug, Error, PartialEq)]
 pub enum PoincareError {
     #[error("Poincare bias needs nonempty [batch,time,coordinates] and heads")]
@@ -170,6 +175,47 @@ pub enum MetricChannels {
 /// validation applies to every mode. Only selected scores must fit in f32.
 pub fn metric_channel_rows(
     channels: MetricChannels,
+    shape: [usize; 3],
+    queries: usize,
+    curvature: f32,
+    coordinates: &[f32],
+    raw_gain: &[f32],
+    output: &mut [f32],
+) -> Result<(), PoincareError> {
+    write_metric_rows(
+        Some(channels),
+        shape,
+        queries,
+        curvature,
+        coordinates,
+        raw_gain,
+        output,
+    )
+}
+
+/// Only the attractive ball score in `[batch, heads, queries, steps]` order.
+/// The queries are the final rows of the supplied history. Future keys are zero.
+pub fn poincare_rows(
+    shape: [usize; 3],
+    queries: usize,
+    curvature: f32,
+    coordinates: &[f32],
+    raw_gain: &[f32],
+    output: &mut [f32],
+) -> Result<(), PoincareError> {
+    write_metric_rows(
+        None,
+        shape,
+        queries,
+        curvature,
+        coordinates,
+        raw_gain,
+        output,
+    )
+}
+
+fn write_metric_rows(
+    channels: Option<MetricChannels>,
     [batch, steps, dim]: [usize; 3],
     queries: usize,
     curvature: f32,
@@ -189,8 +235,9 @@ pub fn metric_channel_rows(
             .try_fold(1usize, |n, &d| n.checked_mul(d))
             .ok_or(PoincareError::Overflow)
     };
+    let stride = if channels.is_some() { 2 } else { 1 };
     if coordinates.len() != count(&[batch, steps, dim])?
-        || output.len() != count(&[batch, heads, queries, steps, 2])?
+        || output.len() != count(&[batch, heads, queries, steps, stride])?
     {
         return Err(PoincareError::Length);
     }
@@ -220,22 +267,24 @@ pub fn metric_channel_rows(
                     .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
                     .sum();
                 let first = match channels {
-                    MetricChannels::SignedTangent => 4. * square,
+                    Some(MetricChannels::SignedTangent) => 4. * square,
                     _ => pair_terms(square, c, margins[q], margins[k]).0,
                 };
                 for (h, &g) in gains.iter().enumerate() {
                     let i = ((b * heads + h) * queries + local) * steps + k;
                     let score = narrow(-g * first)?;
-                    output[2 * i] = score;
-                    output[2 * i + 1] = match channels {
-                        MetricChannels::Attractive => narrow(-g * (4. * square))?,
-                        _ => -score,
-                    };
+                    output[stride * i] = score;
+                    if let Some(pair) = channels {
+                        output[stride * i + 1] = match pair {
+                            MetricChannels::Attractive => narrow(-g * (4. * square))?,
+                            _ => -score,
+                        };
+                    }
                 }
             }
             for h in 0..heads {
                 let start = ((b * heads + h) * queries + local) * steps;
-                output[2 * (start + q + 1)..2 * (start + steps)].fill(0.);
+                output[stride * (start + q + 1)..stride * (start + steps)].fill(0.);
             }
         }
     }

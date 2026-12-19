@@ -127,12 +127,7 @@ impl NativeCausalLm {
         shape: [usize; 2],
         offset: usize,
     ) -> CausalLmResult<Tensor> {
-        if shape[0].checked_mul(shape[1]) != Some(ids.len())
-            || offset
-                .checked_add(shape[1])
-                .is_none_or(|end| end > self.config.positions)
-            || ids.iter().any(|&id| id >= self.config.vocabulary)
-        {
+        if !self.valid_embedding_rows(ids, shape, offset) {
             return Err("native causal LM token count or ID is invalid".into());
         }
         let positions: Vec<_> = (0..ids.len()).map(|row| offset + row % shape[1]).collect();

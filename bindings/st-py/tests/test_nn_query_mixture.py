@@ -9,6 +9,7 @@ import struct
 import sys
 import unittest
 from collections import Counter, UserDict
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 FOREIGN = {"torch", "transformers", "peft", "accelerate", "numpy", "safetensors"}
@@ -553,6 +554,500 @@ class TestProjectedQueryMixture(unittest.TestCase):
             model.query_geometry(0, params[:-1], **controls)
         with self.assertRaises(ValueError):
             gate.loss_gradients(windows, [2, 5], labels=[-100] * 10)
+
+    def test_metric_derivatives_against_independent_interval_distance(self):
+        # On the 1-D ball the distance is the absolute difference of
+        # endpoint primitives. No pair-score formula or VJP code is reused.
+        def score(x, y, raw, curvature):
+            root = (-curvature).sqrt()
+
+            def phi(z):
+                return ((1 + root * z) / (1 - root * z)).ln() / root
+
+            return -(1 + raw.exp()).ln() * (phi(x) - phi(y)) ** 2
+
+        def bits(x):
+            return struct.unpack("<I", struct.pack("<f", x))[0]
+
+        cases = json.loads(FIXTURE.with_name("metric_pair_vjp.json").read_text())
+        with localcontext() as ctx:
+            ctx.prec = 180
+            for case in cases:
+                args = case["args"]
+                x, y, raw, k = args
+                mix = st.nn.ProjectedQueryMixture.from_metric_pair(
+                    [1, 1, 2, 1], [x, y], [raw], k, [100, -100] * 2
+                )
+                self.assertEqual(mix.weights, [1, 0] * 2)
+                g = mix.backward([0, 0, 1, 0]).metric_gradients()
+                got = [*g.coordinates, *g.raw_gain, g.curvature]
+                self.assertEqual(len(got), 4)
+                for i, value in enumerate(got):
+                    probe = [Decimal.from_float(float(v)) for v in args]
+                    h = Decimal("1e-32") * (abs(probe[i]) or 1)
+                    probe[i] += h
+                    plus = score(*probe)
+                    probe[i] -= 2 * h
+                    target = float((plus - score(*probe)) / (2 * h))
+                    # The exact derivative at coincident endpoints is zero;
+                    # JSON round trips may discard its sign.
+                    rounded = struct.unpack("<f", struct.pack("<f", target))[0]
+                    self.assertEqual(rounded, case["expected"][i])
+                    error = 0 if value == rounded else abs(bits(value) - bits(rounded))
+                    self.assertLessEqual(error, 2, (args, i))
+
+    def test_masked_chart_tokens_only_hide_the_token_term(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        model = self.model()
+        enc = model.metric_encoder(
+            0, 2, c["parameters"], c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+        )
+        ids = c["transfer"]
+        hide = [ids[2], ids[0]]
+        masked = enc.with_masked_chart_tokens(hide)
+        hide.clear()
+        masked.masked_chart_tokens.clear()
+        self.assertEqual(masked.masked_chart_tokens, [9, 10])
+        self.assertEqual(enc.masked_chart_tokens, [])
+        self.assertEqual(masked.with_masked_chart_tokens((0,)).masked_chart_tokens, [0])
+        direct = enc.coordinates(ids, [1, 4])
+        pos = enc.with_chart_source("position").coordinates(ids, [1, 4])
+        self.assertEqual(masked.coordinates(ids, [1, 4]), pos[:2] + direct[2:4] + pos[4:6] + direct[6:])
+        self.assertEqual(masked.with_masked_chart_tokens([]).coordinates(ids, [1, 4]), direct)
+        token = masked.with_chart_source("token")
+        x = token.coordinates(ids, [1, 4])
+        self.assertEqual(x[:2], x[4:6])
+        loss = token.loss_gradients(ids, [1, 4])
+        self.assertEqual(loss.target_tokens, 3)
+        updated = loss.sgd(1, 0, 0)
+        self.assertEqual(updated.masked_chart_tokens, [9, 10])
+        prefix = updated.prefill(ids[:2])
+        child = prefix.with_suffix(ids[2:])
+        expected = updated.logits(ids, [1, 4])
+        for a, b in equal_columns(child.next_logits(), expected):
+            self.assertAlmostEqual(a, b, delta=2e-6)
+        with self.assertRaises(ValueError):
+            updated.prefill(ids, max_cache_values=child.cache_values - 1)
+        for bad in ([1, 1], [11], [True], [-1], [1.5], {0: 1}, range(12)):
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                enc.with_masked_chart_tokens(bad)
+
+    def test_projective_plane_is_tied_to_the_product_loss(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        model = self.model()
+        controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_geometry(0, q["parameters"], **controls)
+        p = c["parameters"] + [1, -2, 0, 3, 0.25, 2, 1, -4]
+        base = model.metric_encoder(
+            0, 4, p, c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+        )
+        left = base.with_query_policy(gate)
+        right = base.with_product_metric("complex_projective")
+        x = right.rotated_projective_plane(1, 3, 0.5)
+        self.assertEqual(right.parameters, p)
+        self.assertNotEqual(x.parameters, p)
+        args = (q["windows"], [2, 5])
+        a, b = left.product(x).loss_gradients(*args, labels=q["labels"])
+        probe = left.product(x).probe_projective_plane(*args, 1, 1, 3, 0.25, labels=q["labels"])
+        self.assertIn("ProjectivePlaneProbe", INITIAL_NN_EXPORTS)
+        self.assertIn("ProjectivePlaneChoice", INITIAL_NN_EXPORTS)
+        self.assertIn("ProjectiveTangentStep", INITIAL_NN_EXPORTS)
+        ra, rb, ray = left.product(x).search_projective_tangent(
+            *args, 1, 0.25, labels=q["labels"]
+        )
+        self.assertIsInstance(ray, st.nn.ProjectiveTangentStep)
+        ray.lengths.clear()
+        ray.losses.clear()
+        self.assertEqual(ray.lengths[0], 0)
+        self.assertEqual(ray.losses[0], b.loss)
+        self.assertEqual(ray.losses[ray.selected], rb.loss)
+        self.assertEqual(ray.target_tokens, b.target_tokens)
+        replay = 0 < ray.selected < len(ray.lengths) - 1
+        self.assertEqual(ray.forward_passes, len(ray.lengths) + replay)
+        self.assertEqual(ray.backward_passes, 1 + (ray.selected != 0))
+        self.assertAlmostEqual(ray.gradient_norm, math.hypot(*b.projective_tangent_gradients()))
+        fresh = left.product(ray.encoder).loss_gradients(*args, labels=q["labels"])
+        self.assertEqual(ra.policy_gradients, fresh[0].policy_gradients)
+        self.assertEqual(rb.gradients, fresh[1].gradients)
+        for index, radius in ((0, 0.25), (True, 0.25), (1, True), (1, 0), (1, 1.1)):
+            with self.assertRaises((ValueError, TypeError)):
+                left.product(x).search_projective_tangent(*args, index, radius)
+        with self.assertRaises((ValueError, TypeError)):
+            left.product(x).search_projective_tangent(*args, 1, 0.25, labels=[0])
+        da, db, choice = left.product(x).select_projective_gradients(
+            *args, 1, 0.25, 2, labels=q["labels"]
+        )
+        self.assertIsInstance(choice, st.nn.ProjectivePlaneChoice)
+        self.assertIn(choice.axes, ((1, 2), (1, 3)))
+        self.assertEqual(choice.candidates, 2)
+        self.assertEqual(choice.initial_gradient, b.projective_plane_gradient(*choice.axes))
+        ma, mb, selected = left.product(x).adaptive_projective_gradients(
+            *args, 1, *choice.axes, 0.25, labels=q["labels"]
+        )
+        self.assertEqual(choice.probe is None, selected is None)
+        if selected is not None:
+            self.assertEqual(choice.probe.losses, selected.losses)
+        self.assertEqual(da.policy_gradients, ma.policy_gradients)
+        self.assertEqual(db.gradients, mb.gradients)
+        for limit in (True, 1, 1.5, 33):
+            with self.assertRaises((ValueError, TypeError)):
+                left.product(x).select_projective_gradients(*args, 1, 0.25, limit)
+        with self.assertRaises((ValueError, TypeError)):
+            left.product(x).select_projective_gradients(*args, 1, 0.25, 2, labels=[0])
+        self.assertIsInstance(probe, st.nn.ProjectivePlaneProbe)
+        self.assertEqual(probe.losses[1], b.loss)
+        self.assertEqual(probe.target_tokens, b.target_tokens)
+        self.assertEqual(probe.angular_curvature, (sum(probe.losses[::2]) - 2 * b.loss) / 0.25**2)
+        self.assertEqual(probe.encoder.parameters, x.rotated_projective_plane(1, 3, probe.angle).parameters)
+        probe.losses.clear()
+        self.assertEqual(probe.losses[1], b.loss)
+        for bad in (True, math.nan, 0.0, math.inf, 0.8):
+            with self.assertRaises((ValueError, TypeError)):
+                left.product(x).probe_projective_plane(*args, 1, 1, 3, bad)
+            with self.assertRaises((ValueError, TypeError)):
+                left.product(x).adaptive_projective_gradients(*args, 1, 1, 3, bad)
+        with self.assertRaises(TypeError):
+            left.product(x).probe_projective_plane(*args, True, 1, 3, 0.25)
+        g = b.projective_plane_gradient(1, 3)
+        da, db, trial = left.product(x).adaptive_projective_gradients(
+            *args, 1, 1, 3, 0.25, labels=q["labels"]
+        )
+        self.assertEqual(trial is None, abs(g) * 0.25 > 8 * 2**-23 * max(1, abs(b.loss)))
+        expected_a, expected_b = a, b
+        if trial is not None:
+            self.assertEqual(trial.losses, probe.losses)
+            self.assertEqual(trial.angle, probe.angle)
+            expected_a, expected_b = left.product(probe.encoder).loss_gradients(
+                *args, labels=q["labels"]
+            )
+        self.assertEqual(da.policy_gradients, expected_a.policy_gradients)
+        self.assertEqual(db.gradients, expected_b.gradients)
+        self.assertEqual(da.loss, db.loss)
+        self.assertTrue(math.isfinite(g))
+        self.assertEqual(g, -b.projective_plane_gradient(3, 1))
+        self.assertEqual(b.sgd_projective_plane(1, 3, 0).parameters, x.parameters)
+        slopes = b.projective_tangent_gradients()
+        self.assertEqual(len(slopes), 2)
+        self.assertAlmostEqual(slopes[0], (
+            b.projective_plane_gradient(1, 2) + b.projective_plane_gradient(0, 3)
+        ) / 2, places=6)
+        self.assertAlmostEqual(slopes[1], (g - b.projective_plane_gradient(0, 2)) / 2, places=6)
+        slopes.clear()
+        self.assertEqual(len(b.projective_tangent_gradients()), 2)
+        self.assertEqual(b.sgd_projective_tangent(0, 0.25).parameters, x.parameters)
+        updated = b.sgd_projective_tangent(16, max_norm=0.25)
+        self.assertEqual(updated.product_metric, "complex_projective")
+        self.assertEqual(updated.raw_gain, x.raw_gain)
+        for bad in (True, 0, -1, math.inf, math.nan, 1.01):
+            with self.assertRaises((ValueError, TypeError)):
+                b.sgd_projective_tangent(16, bad)
+        self.assertEqual(
+            b.sgd_projective_plane(1, 3, 16).parameters,
+            x.rotated_projective_plane(1, 3, -16 * g).parameters,
+        )
+        for loss in (a, x.loss_gradients(*args, labels=q["labels"])):
+            with self.assertRaises(ValueError):
+                loss.projective_tangent_gradients()
+            with self.assertRaises(ValueError):
+                loss.sgd_projective_tangent(0, 0.25)
+            with self.assertRaises(ValueError):
+                loss.projective_plane_gradient(1, 3)
+        for bad in (True, -1, 1.5, 2, 3, 4, 2**32):
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                b.projective_plane_gradient(bad, 3)
+        for bad in (True, -1, math.inf, math.nan, 1e-100):
+            with self.assertRaises((ValueError, TypeError)):
+                b.sgd_projective_plane(1, 3, bad)
+
+    def test_metric_product_has_one_objective_two_partials_and_forked_cache(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        model = self.model()
+        token = model.metric_encoder(
+            0, 1, [0.125, -2, 3, 1], c["raw_gain"], curvature=-0.625, radius=0.9375
+        ).with_chart_source("token")
+        pos = model.metric_encoder(
+            0, 2, c["parameters"], c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+        ).with_chart_source("position")
+        controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        gate = model.query_geometry(0, q["parameters"], **controls)
+        left = pos.with_query_policy(gate)
+        with self.assertRaises(ValueError):
+            pos.product(token)
+        with self.assertRaises(ValueError):
+            left.product(left)
+        pair = left.product(token)
+        self.assertIsInstance(pair, st.nn.MetricProduct)
+        ids = c["transfer"]
+        before, weights = pair.forward(ids, [1, 4])
+        self.assertEqual(weights, gate.forward(ids, [1, 4])[1])
+        self.assertNotEqual(before, left.logits(ids, [1, 4]))
+        self.assertEqual(left.product_metric, "poincare")
+        for bad in ("", "fisher", "Fisher_Rao", "fisher_rao ", "poincare\0"):
+            with self.assertRaises(ValueError):
+                left.with_product_metric(bad)
+        with self.assertRaises(ValueError):
+            token.with_product_metric("fisher_rao")  # one logit cannot vary on the simplex
+        with self.assertRaises(ValueError):
+            token.with_product_metric("complex_projective")
+        rays = left.with_product_metric("complex_projective")
+        self.assertEqual(rays.forward(ids, [1, 4]), left.forward(ids, [1, 4]))
+        projected = rays.product(token)
+        pz, pw = projected.forward(ids, [1, 4])
+        self.assertEqual(pw, weights)
+        self.assertNotEqual(pz, before)
+        pa, pb = projected.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+        self.assertEqual(pa.loss, pb.loss)
+        self.assertTrue(any(pa.gradients))
+        next_rays = pa.sgd_joint(8, 1, 1, 16)
+        self.assertEqual(next_rays.product_metric, "complex_projective")
+        fisher = left.with_product_metric("fisher_rao")
+        self.assertEqual(fisher.coordinates(ids, [1, 4]), left.coordinates(ids, [1, 4]))
+        self.assertEqual(fisher.forward(ids, [1, 4]), left.forward(ids, [1, 4]))
+        mixed = fisher.product(token)
+        z, mix = mixed.forward(ids, [1, 4])
+        self.assertEqual(weights, mix)
+        self.assertNotEqual(z, before)
+        fa, fb = mixed.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+        updated = fa.sgd_joint(8, 1, 1, 16)
+        self.assertEqual(updated.product_metric, "fisher_rao")
+        self.assertEqual(fb.sgd(1, 0, 0).product_metric, "poincare")
+        reverted = fisher.with_product_metric("poincare").product(token)
+        self.assertEqual(reverted.forward(ids, [1, 4])[0], before)
+        a, b = pair.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+        self.assertEqual(a.loss, b.loss)
+        self.assertEqual((a.target_tokens, b.target_tokens), (5, 5))
+        self.assertTrue(any(a.policy_gradients))
+        self.assertIsNone(b.policy_gradients)
+        self.assertEqual((len(a.gradients), len(b.gradients)), (8, 4))
+        first = a.sgd_joint(8, 1, 1, 16)
+        second = b.sgd(8, 1, 1)
+        self.assertNotEqual(first.parameters, left.parameters)
+        self.assertNotEqual(second.parameters, token.parameters)
+        learned = first.product(second)
+        self.assertEqual(pair.forward(ids, [1, 4]), (before, weights))
+        for current in (
+            pair, learned, mixed, updated.product(fb.sgd(8, 1, 1)),
+            projected, next_rays.product(pb.sgd(8, 1, 1)),
+        ):
+            z, w = current.forward(ids, [1, 4])
+            root = current.prefill(ids[:2])
+            self.assertIsInstance(root, st.nn.MetricProductContext)
+            tail = root.with_suffix(ids[2:])
+            self.assertEqual(tail.last_weights, w[6:8] + w[14:16] + w[22:])
+            self.assertEqual(root.token_count, 2)
+            for x, y in equal_columns(z, tail.next_logits()):
+                self.assertAlmostEqual(x, y, delta=2e-6)
+            with self.assertRaises(ValueError):
+                current.prefill(ids, max_cache_values=tail.cache_values - 1)
+
+    def test_metric_query_policy_trains_and_forks_on_the_local_decoder(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        q = json.loads(FIXTURE.with_name("query_geometry.json").read_text())
+        model = self.model()
+        enc = model.metric_encoder(
+            c["layer"], c["dimension"], c["parameters"], c["raw_gain"],
+            curvature=c["curvature"], radius=c["radius"],
+        )
+        controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+        ids = c["transfer"]
+        shape = [1, len(ids)]
+
+        def loss(e):
+            return e.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+
+        self.assertEqual(enc.chart_source, "combined")
+        for key in ("Combined", "positions", "", "token\0"):
+            with self.assertRaises(ValueError):
+                enc.with_chart_source(key)
+        with self.assertRaises(TypeError):
+            enc.with_chart_source(None)
+        for key in ("position", "token"):
+            branch = enc.with_chart_source(key)
+            self.assertEqual(branch.chart_source, key)
+            self.assertNotEqual(branch.coordinates(ids, shape), enc.coordinates(ids, shape))
+            self.assertEqual(loss(branch).sgd(1, 0, 0).chart_source, key)
+            restored = branch.with_chart_source("combined")
+            self.assertEqual(restored.forward(ids, shape), enc.forward(ids, shape))
+            with self.assertRaises(ValueError):
+                branch.coordinates([11], [1, 1])
+        self.assertEqual(enc.chart_source, "combined")
+        self.assertIsNone(enc.policy_parameters)
+        self.assertIsNone(loss(enc).policy_gradients)
+        self.assertEqual(enc.forward(ids, shape)[1], [0.5] * 24)
+        with self.assertRaises(ValueError):
+            loss(enc).sgd_joint(1, 1, 1, 1)
+        with self.assertRaises(ValueError):
+            loss(enc).sgd_policy(0, 0)
+        with self.assertRaises(ValueError):
+            enc.with_query_policy(model.query_geometry(1, q["parameters"], **controls))
+        for energy, factory in enumerate((model.query_geometry, model.query_energy)):
+            gate = factory(q["layer"], q["parameters"], **controls)
+            expected_weights = gate.forward(ids, shape)[1]
+            e = enc.with_query_policy(gate.with_signed_source_axis(0))
+            self.assertEqual(e.policy_uses_energy, bool(energy))
+            self.assertEqual(e.policy_decay, q["decay"])
+            self.assertEqual(e.policy_parameters, gate.parameters)
+            self.assertEqual(e.without_query_policy().forward(ids, shape), enc.forward(ids, shape))
+            self.assertEqual(e.coordinates(ids, shape), enc.coordinates(ids, shape))
+            before, weights = e.forward(ids, shape)
+            self.assertEqual(weights, expected_weights)
+            self.assertNotEqual(before, enc.logits(ids, shape))
+            root = e.prefill(ids[:2])
+            g = loss(e)
+            self.assertEqual(g.target_tokens, 5)
+            self.assertTrue(any(g.policy_gradients[1::2]))
+            self.assertEqual(g.sgd(1, 1, 1).policy_parameters, gate.parameters)
+            gate_only = g.sgd_joint(0, 0, 0, q["rate"])
+            for rates in [(True, 1), (1, False)]:
+                with self.assertRaises(TypeError):
+                    g.sgd_policy(*rates)
+            with self.assertRaises(ValueError):
+                g.sgd_policy(1, 1e-100)
+            bias = g.sgd_policy(intercept_rate=q["rate"], slope_rate=0)
+            slopes = g.sgd_policy(0, q["rate"])
+            self.assertEqual(bias.policy_parameters[1::2], gate.parameters[1::2])
+            self.assertEqual(slopes.policy_parameters[::2], gate.parameters[::2])
+            self.assertEqual(bias.policy_parameters[::2], gate_only.policy_parameters[::2])
+            self.assertEqual(slopes.policy_parameters[1::2], gate_only.policy_parameters[1::2])
+            self.assertEqual(slopes.parameters, e.parameters)
+            self.assertNotEqual(gate_only.policy_parameters, gate.parameters)
+            self.assertEqual(gate_only.coordinates(ids, shape), enc.coordinates(ids, shape))
+            joint = g.sgd_joint(1, 1, 1, q["rate"])
+            self.assertEqual(joint.policy_parameters, gate_only.policy_parameters)
+            self.assertNotEqual(joint.parameters, e.parameters)
+            self.assertLess(loss(joint).loss, g.loss)
+            self.assertEqual(joint.policy_uses_energy, bool(energy))
+            self.assertEqual(e.policy_parameters, gate.parameters)
+            for snapshot, prefix in [(e, root), (joint, joint.prefill(ids[:2]))]:
+                z, w = snapshot.forward(ids, shape)
+                tail = prefix.with_suffix(ids[2:])
+                self.assertEqual(tail.last_weights, w[6:8] + w[14:16] + w[22:])
+                self.assertEqual(prefix.token_count, 2)
+                for a, b in equal_columns(tail.next_logits(), z):
+                    self.assertAlmostEqual(a, b, delta=2e-6)
+                with self.assertRaises(ValueError):
+                    snapshot.prefill(ids, max_cache_values=tail.cache_values - 1)
+            with self.assertRaises(TypeError):
+                g.sgd_joint(0, 0, 0, True)
+
+    def test_metric_encoder_transfers_without_a_coordinate_table(self):
+        c = json.loads(FIXTURE.with_name("lm_metric_encoder.json").read_text())
+        model = self.model()
+        args = [c[k] for k in ("layer", "dimension", "parameters", "raw_gain")]
+        enc = model.metric_encoder(*args, curvature=c["curvature"], radius=c["radius"])
+        edge = model.metric_encoder(*args, curvature=c["curvature"], radius=0.99)
+        same = model.metric_encoder(*args, curvature=edge.curvature, radius=edge.radius)
+        self.assertEqual(same.radius, 0.99)
+        ids = c["transfer"]
+        enc.parameters[0] = enc.raw_gain[0] = 123
+        self.assertEqual((enc.parameters, enc.raw_gain), tuple(args[2:]))
+        self.assertEqual((enc.layer, enc.dimension, enc.radius), (0, 2, 0.875))
+        origin = enc.coordinates(ids, [1, 4])
+        self.assertEqual(origin[:4], enc.coordinates(ids[:2], [1, 2]))
+        route = st.nn.ProjectedQueryMixture.from_metric_pair(
+            [1, 3, 4, 2], origin, enc.raw_gain, enc.curvature, [0.0] * 24
+        )
+        reference = model.router_logits(enc.layer, route, ids)
+        self.assertEqual(reference, enc.logits(ids, [1, 4]))
+        self.assertEqual(len(enc.logits(ids, [1, 4], last_only=False)), 44)
+        root = enc.prefill(ids[:2])
+
+        def loss(e):
+            return e.loss_gradients(c["windows"], [1, 5], labels=c["labels"])
+
+        start = loss(enc)
+        self.assertEqual(start.target_tokens, 2)
+        self.assertEqual(len(start.gradients), 8)
+        self.assertEqual(len(start.raw_gain_gradients), 3)
+        self.assertNotEqual(start.curvature_gradient, 0)
+        updated = start.sgd(c["rate"], 0, 0)
+        self.assertLess(loss(updated).loss, start.loss)
+        self.assertEqual(updated.raw_gain, enc.raw_gain)
+        self.assertEqual(updated.curvature, enc.curvature)
+        self.assertNotEqual(updated.coordinates(ids, [1, 4]), origin)
+        logits = updated.logits(ids, [1, 4])
+        self.assertNotEqual(logits, reference)
+        both = start.sgd(0, c["rate"], c["rate"])
+        self.assertEqual(both.parameters, enc.parameters)
+        self.assertNotEqual(both.raw_gain, enc.raw_gain)
+        self.assertNotEqual(both.curvature, enc.curvature)
+        for prefix, expect in [(root, reference), (updated.prefill(ids[:2]), logits)]:
+            tail = prefix.with_suffix(ids[2:])
+            self.assertEqual((prefix.token_count, tail.token_count), (2, 4))
+            for a, b in equal_columns(tail.next_logits(), expect):
+                self.assertAlmostEqual(a, b, delta=2e-6)
+            with self.assertRaises(ValueError):
+                enc.prefill(ids, max_cache_values=tail.cache_values - 1)
+        with self.assertRaises(TypeError):
+            start.sgd(True, 0, 0)
+        with self.assertRaises(ValueError):
+            model.metric_encoder(*args, curvature=-1, radius=0.990000001)
+        with self.assertRaises(ValueError):
+            enc.loss_gradients([1, 2], [1, 2], labels=[-100])
+        with self.assertRaises(ValueError):
+            root.with_suffix([11])
+
+    def test_metric_only_lm_step_and_fresh_cache(self):
+        case = json.loads(FIXTURE.with_name("lm_metric_pair.json").read_text())
+        model = self.model()
+        layer, ids, labels = case["layer"], case["windows"], case["labels"]
+        x, gain, k = case["coordinates"], case["raw_gain"], case["curvature"]
+        projection = case["projection"]
+        factory = st.nn.ProjectedQueryMixture.from_metric_pair
+        route = factory(case["shape"], x, gain, k, projection)
+        before, _, grad = model.router_loss_gradients(layer, route, ids, labels=labels)
+        original = model.router_logits(layer, route, ids[:-1])
+        metric = grad.metric_gradients()
+        del grad
+        self.assertIsInstance(metric, st.nn.MetricPairGradients)
+        self.assertEqual(len(metric.coordinates), 4)
+        self.assertEqual(len(metric.raw_gain), 3)
+        self.assertGreater(metric.curvature, 0)
+        metric.coordinates[0] = metric.raw_gain[0] = 999
+        for bad in (float("nan"), -1, 1e-100, 100):
+            with self.assertRaises(ValueError):
+                metric.sgd(bad, 0, 0)
+        with self.assertRaises(TypeError):
+            metric.sgd(0, True, 0)
+        for rates in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]:
+            p = metric.sgd(*rates)
+            self.assertIsInstance(p, st.nn.MetricPairParameters)
+            p.coordinates[0] = p.raw_gain[0] = 999
+            self.assertEqual(p.coordinates == x, not rates[0])
+            self.assertEqual(p.raw_gain == gain, not rates[1])
+            self.assertEqual(p.curvature == k, not rates[2])
+            new = factory(case["shape"], p.coordinates, p.raw_gain, p.curvature, projection)
+            after, _, _ = model.router_loss_gradients(layer, new, ids, labels=labels)
+            logits = model.router_logits(layer, new, ids[:-1])
+            if any(rates):
+                self.assertLess(after, before)
+                self.assertNotEqual(logits, original)
+            else:
+                self.assertEqual(after, before)
+                self.assertEqual(logits, original)
+            prefix = factory(
+                [1, 3, 2, 1], p.coordinates[:2], p.raw_gain, p.curvature, projection[:12]
+            )
+            root = model.router_prefill(layer, prefix, ids[:2], max_cache_values=68)
+            tail = root.with_metric_suffix(ids[2:-1], p.coordinates[2:], projection[12:])
+            for a, b in equal_columns(tail.next_logits(), logits):
+                self.assertAlmostEqual(a, b, delta=2e-6)
+        self.assertEqual(model.router_logits(layer, route, ids[:-1]), original)
+
+    def test_metric_pullback_requires_the_matching_source(self):
+        make = st.nn.ProjectedQueryMixture
+        raw = make([1, 1, 2, 2, 2], [0.0] * 8, [0.0] * 4)
+        with self.assertRaisesRegex(ValueError, "metric pair"):
+            raw.backward([1.0] * 4).metric_gradients()
+        x = [0.0, 0.75]
+        mix = make.from_metric_pair([1, 1, 2, 1], x, [0.0], -1, [0.0] * 4)
+        x[1] = 2.0
+        read = mix.causal_attention([1, 1], [0, 0], [1, 0], 1)
+        g = read.backward([0, 1]).router.metric_gradients()
+        self.assertEqual(g.coordinates, read.backward_router([0, 1]).metric_gradients().coordinates)
+        self.assertEqual(g.sgd(0, 0, 0).coordinates, [0.0, 0.75])
 
     def test_metric_router_reaches_native_decoder_and_reuses_gradients(self):
         model = self.model()

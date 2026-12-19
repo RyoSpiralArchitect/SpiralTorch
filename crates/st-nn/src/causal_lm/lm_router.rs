@@ -47,9 +47,21 @@ impl NativeCausalLm {
         layer: usize,
         ids: &[usize],
         bias: decoder::PairBias<'_>,
+        checkpoints: Option<&mut Vec<Tensor>>,
+    ) -> CausalLmResult<Tensor> {
+        let hidden = self.forward_blocks(self.embed(ids, shape)?, shape, 0..layer)?;
+        self.routed_suffix(shape, layer, hidden, bias, checkpoints)
+    }
+
+    /// Begin at the input of the routed block. Earlier blocks see no pair bias.
+    pub(super) fn routed_suffix(
+        &self,
+        shape: [usize; 2],
+        layer: usize,
+        mut hidden: Tensor,
+        bias: decoder::PairBias<'_>,
         mut checkpoints: Option<&mut Vec<Tensor>>,
     ) -> CausalLmResult<Tensor> {
-        let mut hidden = self.forward_blocks(self.embed(ids, shape)?, shape, 0..layer)?;
         let mut route = Some(bias);
         for index in layer..self.config.layers {
             if let Some(saved) = &mut checkpoints {
@@ -61,6 +73,30 @@ impl NativeCausalLm {
                 .output;
         }
         Ok(hidden)
+    }
+
+    /// Keep the exact projected rows for a subsequent router pullback.
+    pub(super) fn routed_primal(
+        &self,
+        prepared: &PreparedCausalWindow,
+        checkpoints: Vec<Tensor>,
+        hidden: Tensor,
+    ) -> CausalLmResult<learning::TrainingPrimal> {
+        let hidden_rows = hidden.shape().0;
+        let selected = match &prepared.selected_rows {
+            Some(indices) => hidden.gather_rows(indices)?,
+            None => hidden,
+        };
+        let normalized = self
+            .final_norm
+            .forward(&selected, self.config.norm_epsilon)?;
+        let logits = self.project_readout(&normalized)?;
+        Ok(learning::TrainingPrimal {
+            checkpoints,
+            hidden_rows,
+            selected,
+            logits,
+        })
     }
 
     /// Bind `[B,H,T,T,K]` scores to this model's own scaling, mask and key lag.
@@ -137,7 +173,17 @@ impl CausalLmRouter<'_> {
         let m = self.model;
         let prepared =
             m.prepare_objective(windows, self.window_shape(), labels, Default::default())?;
-        let mut checkpoints = Vec::with_capacity(m.config.layers - self.layer);
+        self.loss_prepared(prepared)
+    }
+
+    pub(super) fn loss_prepared(
+        &self,
+        prepared: PreparedCausalWindow,
+    ) -> CausalLmResult<CausalLmRouterLoss> {
+        if prepared.shape != self.shape {
+            return Err("router and prepared input dimensions differ".into());
+        }
+        let mut checkpoints = Vec::with_capacity(self.model.config.layers - self.layer);
         let hidden = self.hidden(&prepared.input, Some(&mut checkpoints))?;
         self.finish_loss(prepared, checkpoints, hidden)
     }
@@ -158,18 +204,24 @@ impl CausalLmRouter<'_> {
         hidden: Tensor,
         joint: Option<query_geometry::JointQkv<'_>>,
     ) -> CausalLmResult<CausalLmRouterLoss> {
+        let primal = self.model.routed_primal(&prepared, checkpoints, hidden)?;
+        self.finish_primal(&prepared, primal, joint)
+    }
+
+    pub(super) fn finish_primal(
+        &self,
+        prepared: &PreparedCausalWindow,
+        primal: learning::TrainingPrimal,
+        joint: Option<query_geometry::JointQkv<'_>>,
+    ) -> CausalLmResult<CausalLmRouterLoss> {
         let m = self.model;
-        let (rows, selected) = {
-            let rows = hidden.shape().0;
-            let selected = match &prepared.selected_rows {
-                Some(indices) => hidden.gather_rows(indices)?,
-                None => hidden,
-            };
-            (rows, selected)
-        };
+        let learning::TrainingPrimal {
+            checkpoints,
+            hidden_rows: rows,
+            selected,
+            logits,
+        } = primal;
         let (loss, d_normalized) = {
-            let normalized = m.final_norm.forward(&selected, m.config.norm_epsilon)?;
-            let logits = m.project_readout(&normalized)?;
             let (loss, seed) = learning::ordinary_loss_seed(
                 &logits,
                 &prepared.labels,

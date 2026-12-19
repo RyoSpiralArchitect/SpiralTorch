@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
 use crate::geometry_artifact::AttentionValueRoute;
-use crate::query_mixture::{bounded_spec, ProjectedRouter};
+use crate::query_mixture::{bounded_spec, MetricPairPlan, ProjectedRouter};
 
 const WINDOWS: [usize; 10] = [2, 4, 1, 8, 6, 1, 5, 2, 3, 7];
 const CONTEXT: [usize; 8] = [2, 4, 1, 8, 1, 5, 2, 3];
@@ -23,6 +23,71 @@ fn route(table: [f32; 4], future: f32) -> ProjectedRouter {
     }
     let projection = (0..32).map(|i| ((i * 3) % 7) as f32 / 16.).collect();
     ProjectedRouter::new(spec, &components, projection, Some(table.to_vec())).unwrap()
+}
+
+#[test]
+fn masked_lm_loss_reaches_shared_metric_parameters_across_batches() {
+    let m = load()
+        .with_key_lag(CausalLmKeyLag { layer: 0, lag: 1 })
+        .unwrap();
+    let mut inputs = [
+        0., 0.5, -0.375, 0.625, -0.5, 0.25, 0.125, -0.75, 0., 0.5, -1.,
+    ];
+    let build = |p: &[f32]| {
+        MetricPairPlan::new([2, 2, 4, 1], p[10])
+            .unwrap()
+            .project(&p[..8], &p[8..10], vec![0.; 32], Some(TABLE.to_vec()))
+            .unwrap()
+    };
+    let loss = |r: &ProjectedRouter| {
+        let logits = m.router(0, r).unwrap().logits(&CONTEXT, false).unwrap();
+        let mut ce = 0.;
+        for (row, id) in [(1, 1), (3, 6), (6, 3)] {
+            let z = &logits.data()[row * 11..(row + 1) * 11];
+            ce += z.iter().map(|&x| f64::from(x).exp()).sum::<f64>().ln() - f64::from(z[id]);
+        }
+        ce / 3.
+    };
+    let r = build(&inputs);
+    let g = m
+        .router(0, &r)
+        .unwrap()
+        .loss_gradients(&WINDOWS, Some(&LABELS))
+        .unwrap()
+        .gradients
+        .metric_gradients()
+        .unwrap();
+    assert_eq!(g.coordinates()[7], 0.); // after the last selected label of batch 2
+    for (i, &derivative) in g
+        .coordinates()
+        .iter()
+        .chain(g.raw_gain())
+        .chain([&g.curvature()])
+        .enumerate()
+    {
+        let h = 1. / 256.;
+        let mut probe = inputs;
+        probe[i] += h;
+        let plus = loss(&build(&probe));
+        probe[i] -= 2. * h;
+        let slope = (plus - loss(&build(&probe))) / (2. * f64::from(h));
+        assert!(
+            (f64::from(derivative) - slope).abs() < 2e-5 + 0.003 * slope.abs(),
+            "parameter {i}: {slope} vs {derivative}"
+        );
+    }
+    // ||g||^2 is about 1e-8 on this tiny decoder. A unit step predicts
+    // less than one f32 ulp of improvement at CE ~2.39.
+    let candidate = g.sgd(128., 128., 128.).unwrap();
+    inputs[..8].copy_from_slice(&candidate.coordinates);
+    inputs[8..10].copy_from_slice(&candidate.raw_gain);
+    inputs[10] = candidate.curvature;
+    let before = loss(&r);
+    let after = loss(&build(&inputs));
+    assert!(
+        before - after >= 2. * f64::from(f32::EPSILON),
+        "{before} -> {after}"
+    );
 }
 
 #[test]

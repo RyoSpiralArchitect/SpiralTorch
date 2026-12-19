@@ -14,11 +14,113 @@ if (packages.length === 1 && packages[0] === '--handwritten-only') {
 
 function contract(moduleName) {
     return `
-import {ProjectedQueryMixture, ProjectedQueryGradients, ProjectedQueryAttention, ProjectedQueryAttentionGradients, NativeCausalLm, CausalLmRouterLoss, ProjectedQueryContext, QueryGeometryRouter} from ${JSON.stringify(moduleName)};
+import {MetricPairGradients, MetricPairParameters, ProjectedQueryMixture, ProjectedQueryGradients, ProjectedQueryAttention, ProjectedQueryAttentionGradients, NativeCausalLm, CausalLmRouterLoss, ProjectedQueryContext, QueryGeometryRouter} from ${JSON.stringify(moduleName)};
 const shape = [1, 1, 1, 1, 2] as const;
 const pair = Float32Array.of(1, 3);
 declare const lm: NativeCausalLm;
+const encoder = lm.metricEncoder(0, 1, pair, pair, -1, 0.875);
+const source: 'combined' | 'token' | 'position' = encoder.withChartSource('position').chartSource;
+const productBasis: 'fisher_rao' | 'poincare' | 'complex_projective' = encoder.withProductMetric('complex_projective').productMetric;
+// @ts-expect-error a chart source is not a product metric
+encoder.withProductMetric('position');
+const mask: Uint32Array = encoder.withMaskedChartTokens(Uint32Array.of(0)).maskedChartTokens;
+// @ts-expect-error chart IDs must be unsigned
+encoder.withMaskedChartTokens(Int32Array.of(1));
+// @ts-expect-error a score basis is not a chart source
+encoder.withChartSource('energy');
+const encoded: Float32Array = encoder.coordinates(Uint32Array.of(1), 1, 1);
+const trained = encoder.lossGradients(Uint32Array.of(1,2),1,2,Int32Array.of(-100,2));
+const dk: number = trained.curvatureGradient;
+const newEncoder = trained.sgd(1, 0, 0);
+const newLogits: Float32Array = newEncoder.logits(Uint32Array.of(1),1,1,true);
+const newCache = newEncoder.prefill(Uint32Array.of(1), 100);
+const nextLogitsFromEncoder: Float32Array = newCache.withSuffix(Uint32Array.of(2)).nextLogits();
+// @ts-expect-error a coordinate array is not an ID buffer
+encoder.coordinates(encoded,1,1);
+// @ts-expect-error three rates are required
+trained.sgd(1);
 const auto = lm.queryGeometry(0, pair, -1, 0.9, 0, 0.5);
+const policyEncoder = encoder.withQueryPolicy(auto);
+const product = policyEncoder.product(encoder.withChartSource('token'));
+const [left, right] = product.lossGradients(Uint32Array.of(1,2),1,2);
+const planeSlope: number = right.projectivePlaneGradient(1, 3);
+const tangentSlopes: Float32Array = right.projectiveTangentGradients();
+const [rayLeft, rayRight, ray] = product.searchProjectiveTangent(Uint32Array.of(1,2),1,2,1,0.25);
+const rayLengths: Float64Array = ray.lengths;
+const rayLosses: Float32Array = ray.losses;
+const rayData: number[] = [ray.selected, ray.targetTokens, ray.gradientNorm, ray.forwardPasses, ray.backwardPasses];
+// @ts-expect-error a measured step has immutable work counts
+ray.forwardPasses = 4;
+ray.encoder.free();
+ray.free();
+rayLeft.free();
+rayRight.free();
+// @ts-expect-error a numeric search radius is required
+product.searchProjectiveTangent(Uint32Array.of(1,2),1,2,1,"0.25");
+right.sgdProjectiveTangent(1, 0.25).free();
+// @ts-expect-error a joint norm budget is required
+right.sgdProjectiveTangent(1);
+// @ts-expect-error the bound is a number
+right.sgdProjectiveTangent(1, '0.25');
+const [chosenLeft, chosenRight, selection] = product.selectProjectiveGradients(
+    Uint32Array.of(1,2),1,2,1,0.25,2,Int32Array.of(-100,2)
+);
+const chosenAxes: Uint32Array = selection.axes;
+const ranking: number[] = [selection.initialGradient, selection.candidates];
+const selectedProbe = selection.probe;
+selection.free();
+selectedProbe?.free();
+chosenLeft.free();
+chosenRight.free();
+// @ts-expect-error a plane budget is required
+product.selectProjectiveGradients(Uint32Array.of(1,2),1,2,1,0.25);
+// @ts-expect-error the selected plane may not have required probes
+selectedProbe.free();
+const planeProbe = product.probeProjectivePlane(Uint32Array.of(1,2),1,2,1,1,3,0.25);
+const probeLosses: Float32Array = planeProbe.losses;
+const probeScalars: number[] = [planeProbe.angle, planeProbe.angularCurvature, planeProbe.targetTokens];
+planeProbe.encoder.free();
+planeProbe.free();
+const [adaptiveLeft, adaptiveRight, trial] = product.adaptiveProjectiveGradients(
+    Uint32Array.of(1,2),1,2,1,1,3,0.25,Int32Array.of(-100,2)
+);
+const freshSlope: number = adaptiveRight.projectivePlaneGradient(1,3);
+adaptiveLeft.free();
+adaptiveRight.free();
+if (trial !== null) trial.free();
+// @ts-expect-error a trial may have been skipped
+trial.free();
+// @ts-expect-error labels must be signed
+product.adaptiveProjectiveGradients(Uint32Array.of(1,2),1,2,1,1,3,0.25,Uint32Array.of(1,2));
+// @ts-expect-error labels must be signed
+product.probeProjectivePlane(Uint32Array.of(1,2),1,2,1,1,3,0.25,Uint32Array.of(1,2));
+const rotated = right.sgdProjectivePlane(1, 3, 1).rotatedProjectivePlane(1, 3, planeSlope);
+// @ts-expect-error angle must be numeric
+rotated.rotatedProjectivePlane(1, 3, '0.5');
+// @ts-expect-error a rate is required
+right.sgdProjectivePlane(1, 3);
+const composed = left.sgdJoint(1,0,0,1).product(right.sgd(1,0,0));
+const nextProduct: Float32Array = composed.prefill(Uint32Array.of(1),512).withSuffix(Uint32Array.of(2)).nextLogits();
+// @ts-expect-error a product accepts a metric encoder, not a gate
+policyEncoder.product(auto);
+const fixedMix = policyEncoder.withoutQueryPolicy();
+const policyWeights: Float32Array = policyEncoder.forward(Uint32Array.of(1),1,1,true).weights;
+const policyParameters: Float32Array | undefined = policyEncoder.policyParameters;
+const decayControl: number | undefined = fixedMix.policyDecay;
+const useEnergy: boolean | undefined = policyEncoder.policyUsesEnergy;
+const policyLoss = policyEncoder.lossGradients(Uint32Array.of(1,2),1,2);
+const policyGradient: Float32Array | undefined = policyLoss.policyGradients;
+const learnedPolicy = policyLoss.sgdJoint(1,0,0,1);
+const policyOnly: typeof learnedPolicy = policyLoss.sgdPolicy(0,1);
+// @ts-expect-error slope rate is required
+policyLoss.sgdPolicy(1);
+// @ts-expect-error booleans are not rates
+policyLoss.sgdPolicy(false,1);
+const finalMix: Float32Array = learnedPolicy.prefill(Uint32Array.of(1),100).lastWeights;
+// @ts-expect-error a metric encoder is not a query router
+encoder.withQueryPolicy(fixedMix);
+// @ts-expect-error policy rate is independent of the metric rates
+policyLoss.sgdJoint(1,1,1);
 const energy = lm.queryEnergy(0, pair, -1, 0.9, 0, 0.5);
 const radial = energy.withSignedSourceEnergy();
 const profiles: Float32Array = energy.prefixEnergy(Uint32Array.of(1,2),2,1);
@@ -123,7 +225,21 @@ const router = ProjectedQueryMixture.from_metric_pair([1,1,1,1], Float32Array.of
 const logits: Float32Array = lm.routerLogits(0, router, Uint32Array.of(1), true);
 const loss: CausalLmRouterLoss = lm.routerLossGradients(0, router, Uint32Array.of(1, 2), Int32Array.of(-100, 2));
 const targets: number = loss.targetTokens;
-const updated: Float32Array = loss.intoGradients().sgd_shared_logits(1);
+const routeGrad = loss.intoGradients();
+const updated: Float32Array = routeGrad.sgd_shared_logits(1);
+const metricGrad: MetricPairGradients = routeGrad.metric_gradients();
+const candidate: MetricPairParameters = metricGrad.sgd(0.1, 0, 0.1);
+const coordsAndGains: Float32Array[] = [metricGrad.coordinates, metricGrad.raw_gain, candidate.coordinates, candidate.raw_gain];
+const curves: number[] = [metricGrad.curvature, candidate.curvature];
+// @ts-expect-error Raw score gradients cannot be substituted for an SGD candidate.
+const badMetric: MetricPairParameters = routeGrad;
+// @ts-expect-error Every group requires a numeric rate.
+metricGrad.sgd(true, 0, 0);
+// @ts-expect-error Metric parameters are returned by the SGD method only.
+new MetricPairParameters();
+candidate.free();
+metricGrad.free();
+routeGrad.free();
 const root: ProjectedQueryContext = lm.routerPrefill(0, router, Uint32Array.of(1), 1024);
 const fork = root.withMetricSuffix(Uint32Array.of(2), Float32Array.of(0.25), pair);
 const results: Float32Array[] = [fork.lastWeights, fork.nextLogits()];

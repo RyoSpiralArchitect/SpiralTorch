@@ -7,6 +7,16 @@ import unittest
 
 import spiraltorch as st
 from spiraltorch.nn import (
+    MetricEncoder,
+    MetricEncoderContext,
+    MetricEncoderLoss,
+    MetricProduct,
+    MetricProductContext,
+    ProjectivePlaneChoice,
+    ProjectiveTangentStep,
+    ProjectivePlaneProbe,
+    MetricPairGradients,
+    MetricPairParameters,
     ProjectedQueryMixture,
     QueryGeometryAdamW,
     QueryGeometryContext,
@@ -18,10 +28,42 @@ if TYPE_CHECKING:
     from typing import assert_type
 
     def _query_consumer(base: st.NativeCausalLm) -> None:
+        enc = base.metric_encoder(0, 1, [0.0, 0.1], [1.0], curvature=-1, radius=0.8)
+        assert_type(enc, MetricEncoder)
+        assert_type(enc.prefill([1]), MetricEncoderContext)
+        assert_type(enc.loss_gradients([1, 2], [1, 2]), MetricEncoderLoss)
+        mix = ProjectedQueryMixture.from_metric_pair([1, 1, 1, 1], [0], [0], -1, [0, 0])
+        metric = mix.backward([1]).metric_gradients()
+        assert_type(metric, MetricPairGradients)
+        assert_type(metric.sgd(0.1, 0.1, 0.0), MetricPairParameters)
         gate = base.query_geometry(
             0, [0.0, 0.1], curvature=-1.0, radius=0.8, raw_gain=0.0, decay=0.5
         )
         assert_type(gate, QueryGeometryRouter)
+        gated = enc.with_query_policy(gate)
+        assert_type(gated.without_query_policy(), MetricEncoder)
+        pair = gated.product(enc)
+        assert_type(pair, MetricProduct)
+        assert_type(pair.prefill([1]), MetricProductContext)
+        probe = pair.probe_projective_plane([1, 2], [1, 2], 1, 1, 3, 0.25)
+        assert_type(probe, ProjectivePlaneProbe)
+        assert_type(probe.encoder, MetricEncoder)
+        _, _, choice = pair.select_projective_gradients([1, 2], [1, 2], 1, 0.25, 2)
+        assert_type(choice, ProjectivePlaneChoice)
+        _, _, step = pair.search_projective_tangent([1, 2], [1, 2], 1, 0.25)
+        assert_type(step, ProjectiveTangentStep)
+        assert_type(step.encoder, MetricEncoder)
+        assert_type(step.lengths, list[float])
+        assert_type(step.forward_passes, int)
+        assert_type(step.backward_passes, int)
+        assert_type(choice.probe, ProjectivePlaneProbe | None)
+        left, right = pair.loss_gradients([1, 2], [1, 2])
+        assert_type(left, MetricEncoderLoss)
+        assert_type(right, MetricEncoderLoss)
+        assert_type(right.projective_tangent_gradients(), list[float])
+        assert_type(right.sgd_projective_tangent(2.0, 0.25), MetricEncoder)
+        pair_loss = gated.loss_gradients([1, 2], [1, 2])
+        assert_type(pair_loss.sgd_joint(1, 1, 1, 1), MetricEncoder)
         assert_type(gate.prefill([1]), QueryGeometryContext)
         loss = gate.qkv_loss_gradients([1, 2], [1, 2])
         assert_type(loss, QueryGeometryLoss)
@@ -36,6 +78,16 @@ if TYPE_CHECKING:
 class TestNnDirectImports(unittest.TestCase):
     def test_query_types_are_native_aliases(self):
         for cls in (
+            MetricEncoder,
+            MetricEncoderContext,
+            MetricEncoderLoss,
+            MetricProduct,
+            MetricProductContext,
+            ProjectivePlaneChoice,
+            ProjectiveTangentStep,
+            ProjectivePlaneProbe,
+            MetricPairGradients,
+            MetricPairParameters,
             ProjectedQueryMixture,
             QueryGeometryRouter,
             QueryGeometryContext,

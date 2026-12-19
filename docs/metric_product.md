@@ -1,0 +1,705 @@
+# Route a decoder between two learned geometries
+
+A position chart can favor the first slot. A token chart can favor a
+particular kind of value. `MetricEncoder.product` lets the current query
+decide which preference should matter, without running two decoders.
+
+For each query and head, let `a` be the left probability from the decoder's
+[query policy](projected_query_mixture.md#learn-when-to-use-the-curved-channel).
+The bias on a visible key is
+
+```text
+-a * softplus(g_left) * distance_left(query,key)^2
+- (1-a) * softplus(g_right) * distance_right(query,key)^2
+```
+
+Both distances default to Poincare. Each factor can instead use categorical
+Fisher-Rao or complex projective chord distance. These are **not** the curved and flat channels of a
+single encoder. Each side has its own affine map,
+feature source, dimension, curvature, radius and raw per-head gains.
+At fixed weights this uses the squared distance of a weighted product.
+With query-dependent weights it is a directed attention bias, not a
+symmetric metric on a sequence.
+
+## Train and branch
+
+This example uses only repository fixtures and the native Python extension.
+Run from the root of the repository.
+
+```python
+import base64
+import json
+from pathlib import Path
+import spiraltorch as st
+
+fixtures = Path("bindings/fixtures")
+q = json.loads((fixtures / "query_geometry.json").read_text())
+c = json.loads((fixtures / "lm_metric_encoder.json").read_text())
+data = json.loads(Path("bindings/st-wasm/tests/native_causal_lm_cache_fixture.json").read_text())
+archive = st.SafeTensorArchive.from_bytes(base64.b64decode(data["weights"]))
+model = st.NativeCausalLm.from_gpt2(data["cases"][0]["config"], archive)
+controls = {k: q[k] for k in ("curvature", "radius", "raw_gain", "decay")}
+gate = model.query_geometry(0, q["parameters"], **controls)
+position = model.metric_encoder(
+    0, 2, c["parameters"], c["raw_gain"], curvature=c["curvature"], radius=c["radius"]
+).with_chart_source("position")
+right = model.metric_encoder(
+    0, 1, [0.125, -2, 3, 1], c["raw_gain"], curvature=-0.625, radius=0.9375
+).with_chart_source("token")
+pair = position.with_query_policy(gate).product(right)
+a, b = pair.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+assert a.loss == b.loss and a.target_tokens == b.target_tokens == 5
+updated = a.sgd_joint(8, 1, 1, 16).product(b.sgd(8, 1, 1))
+ids = c["transfer"]
+logits, mix = updated.forward(ids, [1, 4])
+prefix = updated.prefill(ids[:2])
+tail = prefix.with_suffix(ids[2:])
+assert prefix.token_count == 2 and tail.token_count == 4
+assert max(abs(x-y) for x, y in zip(logits, tail.next_logits(), strict=True)) < 2e-6
+```
+
+The left side owns the decoder and **must** carry a policy. The right
+side must not carry a policy. Both must have the same layer index,
+decoder width and head count. The right chart is applied to the left
+model's features; decoder weights, adapters and prefix history are not
+transferred. The query policy uses the left model's actual Q, not a
+separate feature extractor.
+
+`loss_gradients` returns two partials of **one** masked mean loss. Do
+not sum the loss values. Only the left result has policy gradients.
+Use `a.sgd_policy(1, 1).product(right)` to move just the policy. To update
+both charts, recompose the two proposals before evaluating. The decoder
+is frozen. Start a fresh prefix after an update.
+
+Rust uses `left.product(&right)?`, `forward(ids, [batch, steps], last_only)`,
+`loss_gradients(windows, [batch, length], Some(labels))` and
+`prefill(ids, budget)`. Python returns flat last logits by default.
+Mixture weights always have logical shape `[batch, heads, steps, 2]`
+in left/right order, not a distribution over keys. A branch exposes
+only the last mixture per head and the next-token logits.
+
+In WASM use `left.product(right)`, `forward(ids, batch, steps, true)`,
+`const [a,b] = pair.lossGradients(windows, batch, length, labels)`,
+`a.sgdJoint(...)`, `b.sgd(...)`, `prefill(prompt, budget)` and
+`prefix.withSuffix(ids)`. IDs are Uint32Array, labels are Int32Array.
+Free both loss handles, each proposal, read, product and branch separately.
+The [Node example](../bindings/st-wasm/tests/metric_product_routing.cjs)
+shows ownership and cleanup.
+
+For S tokens, H heads and decoder width W, add the following scalar
+values to the ordinary KV budget: both affine parameter counts, 2H
+gains, four chart scalars (two curvatures and radii), the policy
+parameters and four settings, W running means, 2H last weights and
+`S * (left_dimension + right_dimension)` coordinates. No pair matrix is
+retained. Branching copies coordinate histories and evaluates new query
+rows against the available keys. The cache budget is not a bound on
+temporary allocations or the sum across branches.
+
+## Choose the product distances
+
+The chart produces bounded coordinates. Select how to compare them
+independently of the feature source. For example, reuse the two-dimensional
+position chart above and change only how distances are computed:
+
+```python
+left = position.with_query_policy(gate)
+categorical = position.with_product_metric("fisher_rao")
+assert left.product_metric == "poincare"
+assert left.coordinates(ids, [1, 4]) == categorical.coordinates(ids, [1, 4])
+mixed = left.product(categorical)
+dl, dr = mixed.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+next_l, next_r = dl.sgd_joint(8, 1, 1, 16), dr.sgd(8, 1, 1)
+assert next_r.product_metric == "fisher_rao"
+next_product = next_l.product(next_r)
+
+rays = position.with_product_metric("complex_projective")
+assert rays.product_metric == "complex_projective"
+hybrid = left.product(rays)
+prefix = hybrid.prefill(ids[:2])
+branch = prefix.with_suffix(ids[2:])
+assert branch.token_count == len(ids)
+```
+
+In Rust use `encoder.with_product_metric(ProductMetric::ComplexProjective)?`
+or select `FisherRao` or `Poincare` and inspect `product_metric()`. In WASM use
+`encoder.withProductMetric("complex_projective")` with the same keys as Python and read
+`productMetric`. The selection belongs to a **product factor** and
+survives SGD and KV branching. It does not change standalone encoder
+reads, which still mix Poincare and the origin-matched flat distance.
+Two factors with equal initial parameters are not tied during training.
+
+For `fisher_rao`, a row of at least two coordinates is a vector of
+categorical logits, not vocabulary probabilities. With p and q their
+rowwise softmax distributions, the squared distance is
+`4 * acos(sum(sqrt(p_i * q_i)))^2`. Adding the same constant to every
+logit in one row leaves that distribution unchanged. This invariance
+applies **after** the bounded map, not to its affine inputs. The kernel
+uses the equivalent square-root chord and a close-pair calculation.
+The map's curvature still receives gradients through its coordinates;
+there is no separate Fisher curvature to learn.
+
+For `complex_projective`, D must be positive and even. Treat successive
+real/imaginary pairs as z and form the unit vector u = (1,z) / ||(1,z)||.
+The **squared** distance to v is `1 - |u^H v|^2`, not the squared
+Fubini-Study angle. Rust evaluates it via squared complex wedges to avoid
+cancellation. The fixed anchor makes zero a valid chart point. Reordering
+the axes can change the complex pairing even when all real dot products
+are preserved. Gradients reach both endpoints, the gains and the chart
+(including its curvature); no extra curvature is fitted to the chord.
+
+An append compares only new queries to the available keys. Training keeps
+the Fisher or projective pullback tape for the full input. In addition to
+the existing limits, `B * Q * T * (cost_left + cost_right)` may not exceed
+16,777,216. Q is the number of new queries, T the total context including
+them. In training Q = T and T excludes the final target. Cost is D for
+Poincare and Fisher inference, D squared for the worst-case close Fisher
+pullback and for projective wedges in both directions.
+
+## Learn how the real axes form complex components
+
+The projective chord depends on the real **and** imaginary parts of the
+overlap. A real Givens rotation across two different complex components
+preserves the real Gram matrix but can change the imaginary overlap.
+Use it to change the pairing without unconstrained updates to the map.
+
+Continue the Python example with a four-dimensional right factor:
+
+```python
+chart = model.metric_encoder(
+    0, 4, c["parameters"] + [1, -2, 0, 3, 0.25, 2, 1, -4],
+    c["raw_gain"], curvature=c["curvature"], radius=c["radius"],
+).with_product_metric("complex_projective")
+tilted = chart.rotated_projective_plane(1, 3, 0.5)  # radians
+first = position.with_query_policy(gate)
+dl, dr = first.product(tilted).loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+angular = dr.projective_plane_gradient(1, 3)
+learned = dr.sgd_projective_plane(1, 3, 2.0)
+updated_product = dl.sgd_policy(0, 4).product(learned)
+new_prefix = updated_product.prefill(c["transfer"][:2])
+```
+
+Rust uses the same three plane methods, returning results. WASM exposes
+`rotatedProjectivePlane`, `projectivePlaneGradient` and `sgdProjectivePlane`.
+Use zero-based real axes from **different** pairs. Rotating both axes
+of one component would be a common phase change and cannot help.
+Only a product partial using the projective chord supplies this gradient.
+A standalone loss is not eligible even on a configured projective encoder.
+
+For affine rows A and B including intercepts, the new rows are
+`cos(t) A - sin(t) B` and `sin(t) A + cos(t) B`. The derivative at zero
+is `dot(A, grad_B) - dot(B, grad_A)`; the step uses minus rate times
+that derivative. The radial map commutes with the rotation, up to float
+roundoff. The orientation lives in the returned parameters, not a side
+table of angles. This adds no cache entries or decoder operations. Rebuild
+the prefix after each update. A previous branch retains its original map.
+Repeated f32 updates can accumulate drift, so measure Gram error over the
+intended training horizon.
+
+## Keep an instruction out of one chart
+
+The decoder and a token chart usually read the same token IDs. If a
+chart learns to recognize the instruction itself, a correct answer need
+not involve the gate. Replace the set of IDs hidden from one chart to
+separate those two paths. Continuing the example above:
+
+```python
+hidden = right.with_masked_chart_tokens([10, 9])
+assert hidden.masked_chart_tokens == [9, 10]
+x = hidden.coordinates(ids, [1, 4])  # the fixture starts with 9, 7, 10
+assert x[0] == x[2]  # same input to the token-only affine map
+restricted = position.with_query_policy(gate).product(hidden)
+da, db = restricted.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+next_right = db.sgd(1, 0, 0)
+assert next_right.masked_chart_tokens == [9, 10]
+unmasked = next_right.with_masked_chart_tokens([])  # keep the new weights
+```
+
+In Rust use `right.with_masked_chart_tokens(vec![10, 9])?` and
+`masked_chart_tokens()`. In WASM use
+`right.withMaskedChartTokens(Uint32Array.of(10, 9))` and the
+`maskedChartTokens` getter. Bindings return copies. Pass distinct IDs
+in any order; each call replaces the whole set. An empty set clears it.
+
+- The token term becomes zero **before** the affine map at every
+  occurrence. A token-only chart still has its trainable intercept; a
+  combined chart also keeps the absolute position. Position-only charts
+  retain the setting but ignore it until the source changes.
+- This is neither an attention mask nor a loss mask. Q, K, V, residuals,
+  position IDs and labels are not censored. Decoder paths can still use
+  the cue, and learned attention can affect later layers. This is not a
+  general guarantee that a model cannot recognize the instruction.
+- The set belongs to the chart, including during SGD and KV branching.
+  Add one logical value per ID per chart to both the parameter and cache
+  budgets. Rebuild a prefix after changing visibility. Product transfer
+  checks mask IDs against the receiving vocabulary but cannot tell whether
+  they have the same meaning in different tokenizers.
+
+## Distinguish routing from a cue shortcut
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_routing.py --plan
+python -I -B bindings/st-py/tests/metric_product_routing.py --run
+python -I -B bindings/st-py/tests/metric_product_routing.py --run --wasm /path/to/spiraltorch_wasm.js
+```
+
+Use a Node-target build with the NN bindings. Repeat `--wasm` to check
+additional builds in the same execution. Each client trains independently.
+The script compares the loss traces, parameters, token coordinates, mixture
+weights, ordinary, cached and reset logits (absolute tolerance 1e-5).
+
+The [constructed decoder](metric_policy_selector.md) receives two values
+from 0 through 5, one even and one odd, followed by cue 6 (first) or 7
+(even). Hold out unordered pairs (0,1), (2,3) and (4,5) in both orders.
+Train on the six other mixed-parity pairs, also in both orders. All six
+symbols occur in training. Each full batch has 24 windows; only the answer
+is supervised. Take 16 steps from zero gate parameters. The reported loss
+trace is before each step. Test all 12 held-out prompts by strict margin
+against the strongest other token. Six answers are shared between the
+instructions; only three ordered pairs require a switch.
+
+| Arm | Learn | What to check |
+| --- | --- | --- |
+| offset | intercept only | cue-invariant logits, at most 9/12 |
+| energy | intercept and unsigned energy slope | same control |
+| signed | intercept and signed slopes | all margins at least 0.1 and loss decreases |
+| charts | both affine maps | diagnostic: can token coordinates use the cue? |
+| joint | both maps and signed gate | diagnostic: reset just the gate |
+
+Use rate 1 for active gate entries and 1/256 for active maps. Gains and
+curvature stay fixed. In the first three arms the token chart cannot see
+the cue: the corresponding coefficients start at zero and the maps stay
+fixed. Resetting the policy must remove any cue response. A trained map,
+however, can read the cue itself. Compare `token_cue_delta`, `reset` and
+`left_weights` before crediting a correct answer to the policy. A solved
+fixture does not show that routing or curvature is necessary in general,
+or that a pretrained language model improves.
+
+### Isolate the signed gate
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_routing.py --plan --mask-cues
+python -I -B bindings/st-py/tests/metric_product_routing.py --run --mask-cues --wasm /path/to/spiraltorch_wasm.js
+```
+
+This runs just `charts` and `joint`, with exactly the same weights at
+initialization, windows, rates and prompts as their unmasked counterparts.
+The token chart alone hides IDs 6 and 7. The position chart already
+ignores token content. In this fixture, only the instruction embeddings
+use input axes 12 and 13. Both coefficients start at zero and must
+receive zero gradient at every step. The two instruction coordinates
+must agree exactly. Branch logits and final mixtures must match full
+reads within the same tolerance as above.
+
+With the initial 50/50 policy, switching cues must not change logits
+by more than 1e-5, and the score must be at most 9/12. With a learned
+signed gate all 12 strict margins must reach 0.1 and training loss must
+fall. Resetting that gate alone, keeping both learned charts, must
+restore the cue-invariant control. These requirements depend on the
+constructed decoder: they are not invariants of arbitrary weights.
+
+## Can the gate select a distance alone?
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_distances.py --plan
+python -I -B bindings/st-py/tests/metric_product_distances.py --run --wasm /path/to/spiraltorch_wasm.js
+```
+
+This uses the same synthetic decoder and value-pair split, but cue 6
+now means **even** and cue 7 means **odd**. Every ordered pair needs a
+switch. Both factors see exactly the same frozen token chart with the
+cue IDs masked. Even symbols map to (x, -x); odd symbols to (y, y)
+with larger norm. The request maps to (0, 0). Poincare prefers the
+smaller norm. Fisher-Rao prefers the odd symbol because both it and
+the request give a uniform distribution. This reversal is constructed,
+not discovered in language data.
+
+Only the gate learns, for 16 full-batch steps on 24 prompts. Each arm
+starts with equal mixing. Use raw gains 0 and 24 to put the distance
+contrasts on comparable scales for this fixture. With Poincare on both
+sides or Fisher-Rao on both sides, a signed gate can change the strength
+but not the preference. With different metrics, an offset-only gate or
+an energy gate loses the sign. None of these controls should solve both
+instructions for a pair or exceed 6/12 strict wins.
+
+The signed mixed gate must reach a full-vocabulary margin of 0.1 on
+every prompt and lower training loss. Resetting the gate must remove
+the switch. Swapping the entire (metric, gain) factors must negate the
+learned gate parameters, exchange the two weights, and preserve the
+loss trace and logits within 1e-5. The same tolerance applies to
+cross-client and cached comparisons. This tests routing in a controlled
+decoder, not which distance works best for pretrained language models.
+
+## Does the complex pairing matter?
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_distances.py --projective --plan
+python -I -B bindings/st-py/tests/metric_product_distances.py --projective --run --wasm /path/to/spiraltorch_wasm.js
+```
+
+Reuse the same 24 training and 12 test prompts, this time with identical
+four-dimensional charts. Both masked requests see the same nonzero
+intercept. All rows have norm `0.9 / sqrt(2)`. Even keys have greater
+real overlap with the request. Odd keys have enough imaginary overlap
+to win under the projective chord. The split holds out combinations,
+not symbols. The preference reversal is deliberately built into the maps.
+
+Use raw gains -0.5 and 5.5, gate learning rate 4, and the same 16 updates
+and acceptance checks as above. The signed arm also rereads the test
+prompts without training after exchanging axes 1 and 3 (zero-based) in
+both maps. This preserves all real dot products but removes the imaginary
+overlap with the request. The gate must be unchanged and both instructions
+must then select the even key. Inspect strict wins and paired wins, not
+just training loss: different distance scales also affect how much mass
+each value gets compared with the request itself.
+
+## Can training recover a tilted pairing?
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_plane.py --plan
+python -I -B bindings/st-py/tests/metric_product_plane.py --run --wasm /path/to/spiraltorch_wasm.js > plane.json
+python -I -B bindings/st-py/tests/metric_product_plane_reference.py plane.json
+```
+
+Reuse the same synthetic archive, split, gains and masks. Rotate axes
+1 and 3 of just the right chart by 60 degrees. Compare gate slope only,
+angle only, and both updated from the same masked loss. Mirror the joint
+start at -60 degrees. Use 24 full-batch steps, slope rate 4 and angular
+rate 2 when enabled. No unrestricted affine updates. Both joint arms
+must switch on all six ordered pairs, with margin at least 0.1. Resetting
+either learned part must remove the switch. Check real Gram matrices,
+rotations, cache branches and cross-client observations within 1e-5.
+
+The fifth arm starts with the imaginary axes exchanged **exactly**, not
+a rounded quarter-turn. At zero imaginary overlap the derivative of its
+square is zero. This is a deliberate failure control: training the gate
+cannot dislodge the plane by first-order updates in this fixture. The
+offline reference recomputes the trajectory from scalar finite differences;
+it also reports the stationary arm's angular second differences at 0.01
+and 0.001 radians before each update, holding the gate fixed. They are
+local derivatives, not a global optimum test or evidence about natural text.
+
+## Can a stationary pairing move?
+
+When the projected overlap is zero, a small turn in *either* direction
+can lower loss even though the angle gradient vanishes. Ask the product
+for a proposal **on training windows only**, before computing the next
+gradients. Continuing the four-dimensional example:
+
+```python
+probe = first.product(tilted).probe_projective_plane(
+    q["windows"], [2, 5], 1, 1, 3, 0.25, labels=q["labels"]
+)
+assert probe.losses[1] == dr.loss and probe.target_tokens == dr.target_tokens
+candidate = first.product(probe.encoder)  # accept the proposed right factor
+fresh = candidate.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+prefix = candidate.prefill(c["transfer"][:2])
+```
+
+In Rust use `product.probe_projective_plane(&ids, [2, 5], Some(&labels), 1, [1, 3], 0.25)?`.
+In WASM use `product.probeProjectivePlane(ids, 2, 5, 1, 1, 3, 0.25, labels)`.
+Free the WASM probe and each owned `encoder` handle separately. Factor 0
+means left, 1 means right. Only the chosen factor must be projective.
+The radius must be in [0.001, pi/4] radians. The call costs three
+forwards and no backward pass. It changes neither the product nor the
+gate. Rebuild any cached prefix after accepting a change.
+
+`losses` is the masked mean cross-entropy at angles -radius, 0, +radius.
+Both endpoints must beat the center by more than
+`8 * f32::EPSILON * max(1, abs(center))`; otherwise `angle` is zero.
+Choose the lower endpoint, breaking exact ties toward positive rotation
+in ascending axis order. The returned `angular_curvature` (WASM:
+`angularCurvature`) is the central second difference divided by radius
+squared, not the curvature of the embedding space. It can reflect f32
+roundoff at small radii. A negative value alone does not trigger a move.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_bend.py --plan
+python -I -B bindings/st-py/tests/metric_product_bend.py --run --wasm /path/to/spiraltorch_wasm.js
+```
+
+Start every arm at the exact exchanged pairing above. Keep the 24 updates,
+rates, split and checks. All arms pay for one probe of radius 0.25.
+Compare ignoring the proposal, accepting it then learning just the gate
+or just the angle, learning both, reversing the probe axes while learning
+both, and delaying the probe until just before update 24. The early joint
+arms must solve all six pairs; the delayed arm should reject the turn
+and reproduce the no-change trajectory. The scalar reference predicts
+these choices in advance rather than fitting to the reported angles.
+This tests timing on an engineered symmetry, not a general schedule.
+
+## Let the training gradient trigger the trial
+
+Instead of choosing an update number, ask the product for both partials
+and an optional probe. Here the left factor learns the query slope and the
+right factor learns the angle. Allow at most one actual probe in this loop:
+
+```python
+left_chart, right_chart = first, tilted
+allow_probe = True
+for _ in range(3):
+    pair = left_chart.product(right_chart)
+    if allow_probe:
+        gate_loss, angle_loss, trial = pair.adaptive_projective_gradients(
+            q["windows"], [2, 5], 1, 1, 3, 0.25, labels=q["labels"]
+        )
+        allow_probe = trial is None  # a skipped check costs no trial
+    else:
+        gate_loss, angle_loss = pair.loss_gradients(q["windows"], [2, 5], labels=q["labels"])
+    left_chart = gate_loss.sgd_policy(0, 4)
+    right_chart = angle_loss.sgd_projective_plane(1, 3, 2)
+trained = left_chart.product(right_chart)
+trained_prefix = trained.prefill(c["transfer"][:2])
+```
+
+In Rust use `pair.adaptive_projective_gradients(&ids, [2, 5], Some(&labels), 1, [1, 3], 0.25)?`.
+In WASM use `pair.adaptiveProjectiveGradients(ids, 2, 5, 1, 1, 3, 0.25, labels)`.
+Both partials already include any accepted rotation. **Do not rotate twice**
+or combine an old gate gradient with the returned chart gradient. Free each
+non-null WASM handle. As before, use a fresh prefix with an updated pair.
+
+The trigger is local to this batch, not a history of training loss. If
+`abs(dCE / dAngle) * radius` exceeds the same roundoff guard as above,
+keep the ordinary gradients. Otherwise reuse training CE as the center
+and test both endpoints. This is a linear estimate, not a bound on the
+actual loss change. The call is stateless; the caller owns the probe budget.
+
+| Third return value | Returned gradients | Forwards | Backwards |
+| --- | --- | ---: | ---: |
+| None (WASM null) | Original, endpoints skipped | 1 | 1 |
+| Probe with zero angle | Original, change rejected | 3 | 1 |
+| Probe with nonzero angle | Both recomputed after the turn | 4 | 2 |
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_adaptive.py --plan
+python -I -B bindings/st-py/tests/metric_product_adaptive.py --run --wasm /path/to/spiraltorch_wasm.js
+python -I -B bindings/st-py/tests/metric_product_adaptive.py --run --once --wasm /path/to/spiraltorch_wasm.js
+```
+
+Compare ordinary and adaptive gradients on the same 24-update task.
+Start exactly exchanged, exchanged plus 1e-6 radians, tilted by 60 degrees,
+or already aligned. Only the first two should turn. In the last two,
+compare the entire training trajectory against ordinary gradients, not
+just wins. The independent scalar reference checks the probes as well as
+the gradients. In each adaptive observation, `attempts` stores five numbers
+per update: target count, three losses and angle. All zeros means skipped.
+Forward/backward counts follow from those decisions, excluding evaluation.
+
+With `--once` run just the four adaptive arms and spend the allowance on
+the first actual probe, including rejection. This avoids repeated tests at
+an already aligned solution, but may miss a later opportunity after a change
+of batch or gate. It is not a universal recommendation for streaming data.
+
+## Choose the plane from training windows
+
+When the chart layout is unknown, let the product choose the axes on
+the first update. In the four-dimensional example above:
+
+```python
+gate_loss, angle_loss, choice = first.product(tilted).select_projective_gradients(
+    q["windows"], [2, 5], 1, 0.25, max_planes=2, labels=q["labels"]
+)
+assert choice.candidates == 2
+i, j = choice.axes
+new_left = gate_loss.sgd_policy(0, 4)
+new_right = angle_loss.sgd_projective_plane(i, j, 2)
+selected_product = new_left.product(new_right)
+selected_prefix = selected_product.prefill(c["transfer"][:2])
+```
+
+In Rust use `pair.select_projective_gradients(&ids, [2, 5], Some(&labels), 1, 0.25, 2)?`.
+In WASM use `pair.selectProjectiveGradients(ids, 2, 5, 1, 0.25, 2, labels)`.
+These return two partials and a `ProjectivePlaneChoice`. Each WASM handle
+is owned; `choice.probe` returns a new handle or `undefined`. Free it
+separately. As with the adaptive method, never apply a selected turn twice.
+For later updates use ordinary `loss_gradients` and keep `i, j` for angular
+SGD. Use the fixed-axis method instead if you already know the plane.
+
+For m complex components (2m real rows), the search covers m(m-1)
+representatives: (2i+1, 2j) and (2i+1, 2j+1) for i < j. The other
+two rotations per component pair give the same projective distances
+up to angle sign and rounding. Rotating both real and imaginary planes
+by equal angles is unitary, as is rotating both crossed planes by
+opposite angles. This equivalence is specific to the projective chord,
+not an assertion that the underlying affine rows are identical.
+The chosen factor must be projective. Require at least two components
+and a `max_planes` budget between 1 and 32 covering the whole search.
+Insufficient budgets are errors, never a partial scan.
+
+1. Compute ordinary gradients once. Pick the largest absolute angular
+   derivative. If its projected loss change clears the guard, use it
+   without trials. The signed derivative at the original chart is
+   `initial_gradient` (WASM: `initialGradient`).
+2. Otherwise test both turns on every representative, sharing the
+   center CE. Among planes passing the two-sided guard, pick the lowest
+   endpoint CE and refresh both partials once. Equal scores prefer the
+   first axes in ascending order. If no turn passes, retain the steepest
+   original direction. Only the chosen probe is returned.
+
+For N candidates, the first update costs one forward and one backward
+when no trials are needed. Trials add 2N forwards. Acceptance adds one
+more forward and backward. This selects a coordinate direction, not an
+arbitrary subspace or a global optimum.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_selection.py --plan
+python -I -B bindings/st-py/tests/metric_product_selection.py --run --wasm /path/to/spiraltorch_wasm.js
+```
+
+Keep the same synthetic tokens, split, training labels and update rates.
+In six dimensions move the distinguishing odd-key coordinate among rows
+2, 3, 4 and 5. Compare a fixed (1, 3) plane with selection from six
+representatives. Also test a partial turn and an already aligned map.
+Choose only on the first training batch; keep the returned axes for all
+24 updates. The scalar check predicts the choice from the initial map,
+then checks gradients, held-out logits and cached branches. The
+`selected` array records two axes, candidate count, signed initial
+derivative (zero placeholder for fixed arms), then target count, three
+CEs and turn (five zeros if no trial). Forward and backward counts are
+derived from the executed branches, excluding evaluation. This checks
+coordinate changes on an engineered task, not equal compute or improved
+quality on natural language.
+
+## Rotate several planes together
+
+Use a joint step instead of keeping a single pair of axes when a feature
+occupies several rows. Starting from the **same** partials as above:
+
+```python
+slopes = angle_loss.projective_tangent_gradients()
+assert len(slopes) == 2  # (1, 2), (1, 3) for four real rows
+joint_right = angle_loss.sgd_projective_tangent(2, max_norm=0.25)
+joint_prefix = new_left.product(joint_right).prefill(c["transfer"][:2])
+```
+
+This is an alternative to `new_right`, not another turn on top of it.
+Continue with fresh product gradients at each step. No trials are made
+by the tangent update itself: an exactly zero gradient stays stationary.
+The left policy and the right chart may be updated from the same loss.
+The chart step does not update the gains, mask, policy or language model.
+
+Rust uses `angle_loss.projective_tangent_gradients()?` and
+`angle_loss.sgd_projective_tangent(2.0, 0.25)?`. WASM uses
+`angleLoss.projectiveTangentGradients()` (a copied array) and
+`angleLoss.sgdProjectiveTangent(2, 0.25)` (a new encoder to free).
+Use a complex-projective product partial with an even number of
+real rows from 4 to 12. The derivatives follow the canonical order above.
+
+For each representative (a, b), split the rotation equally between
+(a, b) and (a-1, b XOR 1), negating the second half for odd b. This
+removes the unitary part, which cannot change the chord distance. The
+resulting skew generators are orthonormal in the Frobenius inner product.
+Scale the negative gradient by the learning rate, limit its **joint**
+Euclidean norm to `max_norm` in (0, 1] radians, and apply one matrix
+exponential to all columns, including the intercept. The bound is on
+the generator, not the loss or the displacement of the affine weights.
+This preserves real inner products up to rounding and avoids choosing
+an execution order for overlapping rotations.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_tangent.py --plan
+python -I -B bindings/st-py/tests/metric_product_tangent.py --run --wasm /path/to/spiraltorch_wasm.js
+```
+
+The synthetic decoder spreads the same odd-key feature over one, two
+or three rows. Each layout starts with the same six-plane search across
+its three arms. Compare 24 updates along the selected plane, a joint
+step limited to 0.25 radians, and a joint step also capped by each
+corresponding single-plane step. This last control uses only training
+gradients. `path` sums requested horizontal lengths after clipping,
+excluding the common initial trial. It is not endpoint distance.
+
+The check predicts the trajectory by finite differences on the scalar
+decoder and tracks three moving basis vectors. It checks cached and
+uncached inference and resets the policy or chart separately. `passed`
+checks numerical agreement and controls, not a quality win. Inspect
+`correct`, `pairs`, `min_margin` and `clears_margin` separately. The
+12 prompts reuse the earlier synthetic split, not a new language test.
+
+## Choose a step length on the training batch
+
+If a fixed rate is too small early on but overshoots near a minimum,
+search along the current negative horizontal gradient. This is a
+**chart-first** alternative to simultaneous SGD. Start from the tilted
+product above:
+
+```python
+policy_loss, chart_loss, step = first.product(tilted).search_projective_tangent(
+    q["windows"], [2, 5], 1, 0.25, labels=q["labels"]
+)
+distance = step.lengths[step.selected]
+work = (step.forward_passes, step.backward_passes)
+assert chart_loss.loss == policy_loss.loss == step.losses[step.selected]
+# The selected rotation is already in both partials. Only update the policy.
+fitted = policy_loss.sgd_policy(0, 4).product(step.encoder)
+fitted_prefix = fitted.prefill(c["transfer"][:2])
+```
+
+In Rust call `pair.search_projective_tangent(&ids, [2, 5], Some(&labels), 1, 0.25)?`.
+In WASM call `pair.searchProjectiveTangent(ids, 2, 5, 1, 0.25, labels)`.
+Free both partials, the `ProjectiveTangentStep` and each returned encoder
+handle separately. Lengths and losses are copied arrays. Factor 1 is the
+right chart. For factor 0 the left partial already contains the chosen
+chart: use its policy update with the original right encoder.
+
+The search uses the same masked training targets throughout, keeping
+the other chart, decoder and policy fixed. The radius is in [0.001, 1]
+radians. This is a per-batch line search, not persistent optimizer state.
+
+1. Compute both partials and the horizontal gradient norm g at the
+   original chart. If g times the radius is below or equal to the CE
+   guard (eight f32 epsilons times max(1, absolute center loss)), stop.
+   For an exactly stationary start consider the plane selector first.
+2. Measure the loss at the radius along the normalized negative gradient.
+   Fit a quadratic using the center, initial slope -g and boundary loss.
+   Try its interior minimum only if the predicted improvement over both
+   measured losses exceeds the guard. Both trials start at the origin.
+3. Keep the lowest measured loss only if it improves on the center by
+   more than the guard. Ties prefer the first measurement. A nonzero
+   selection refreshes both partials and checks the accepted loss again.
+
+Index zero of `lengths` and `losses` is the original chart. A zero
+`selected` means no rotation. `gradient_norm` (WASM: `gradientNorm`)
+refers to the **original** chart. The returned gradients refer to the
+**selected** chart. Only the chart step is checked; the following policy
+update, other batches and held-out predictions have no descent guarantee.
+
+The latest trial retains its training checkpoints and projected logits
+only until the decision. When that trial wins, backward consumes them
+directly. The CE check reuses the same logits, not a second decode.
+Before an interior trial, the boundary tape is released. If the boundary
+still wins, only that earlier winner needs another forward. No tape
+crosses a call, batch or policy update.
+
+Within one search, the decoder input to the routed layer, both chart
+feature lookups and the **unchanged** factor's coordinates and scores are
+computed once. Only the moving factor's parameters change. A new point
+replaces its coordinate and distance tape, then runs the routed layer
+and everything after it. Both factors still receive new gradients at an
+accepted point: the seed for the fixed column depends on its partner.
+
+Rust exposes `step.forward_passes()` and `step.backward_passes()`; WASM
+uses `step.forwardPasses` and `step.backwardPasses`. These logical counts
+include the origin. A rejected search has one backward; an accepted
+search has two. Forwards equal the number of measured lengths, plus
+one only when the boundary wins after an interior trial. Backward
+checkpoint replay is not a new full forward. For a route at zero-based
+layer `L` in a decoder of depth `D`, `F` forwards therefore execute
+`L + F * (D - L)` forward blocks, `F` readouts and `1 + F` chart score
+computations. These are counts, not a latency or memory guarantee.
+
+```sh
+python -I -B bindings/st-py/tests/metric_product_ray.py --plan
+python -I -B bindings/st-py/tests/metric_product_ray.py --run --wasm /path/to/spiraltorch_wasm.js
+```
+
+The check reuses the synthetic split and seeds all nine arms with a
+0.25 radian turn in (1, 3). Compare fixed rates 2 and 8 with search,
+all bounded by 0.25 radians. For eight iterations, update the chart
+first and then the policy at the new chart, including in the controls.
+This differs from simultaneous SGD above. Each nine-value `rays` row
+holds count, chosen index, original norm, three lengths and three losses
+(zero-padded). The loss trace is after the chart step but before the
+policy update. `uphill` counts chart-only increases. Search observations
+include flat `passes` pairs (forwards, backwards) for each iteration.
+The check compares them with the decisions, excluding evaluation. Compare
+them alongside the margins; equal iterations do not mean equal work.

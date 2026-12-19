@@ -14,8 +14,15 @@ fn suffix_pairs_match_both_square_tapes_in_each_batch_and_head() {
     for q in 1..=5 {
         let mut out = vec![f32::NAN; 2 * 3 * q * 5 * 2];
         metric_pair_rows(shape, q, -0.75, &x, &gains, &mut out).unwrap();
+        let mut single = vec![f32::NAN; out.len() / 2];
+        poincare_rows(shape, q, -0.75, &x, &gains, &mut single).unwrap();
+        assert_eq!(
+            poincare_rows(shape, q, -0.75, &x, &gains, &mut out),
+            Err(PoincareError::Length)
+        );
         for (i, pair) in out.as_chunks::<2>().0.iter().enumerate() {
             let j = (i / (5 * q)) * 25 + (5 - q) * 5 + i % (5 * q);
+            assert_eq!(single[i].to_bits(), pair[0].to_bits());
             assert_eq!(pair[0].to_bits(), ball.scores()[j].to_bits());
             assert_eq!(pair[1].to_bits(), flat.scores()[j].to_bits());
         }

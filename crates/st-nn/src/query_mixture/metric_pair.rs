@@ -7,8 +7,11 @@ use st_kernel_contracts::{
 use std::sync::Arc;
 use thiserror::Error;
 
-// Keep the geometry inputs for single-sequence KV continuation, not either
-// distance tape. Prefix and sibling contexts can share immutable buffers.
+mod learning;
+pub use learning::{MetricPairGradients, MetricPairLearningError, MetricPairParameters};
+
+// Keep inputs, not distance tapes. Gradients and single-sequence KV
+// continuations share these buffers without keeping the score table alive.
 #[derive(Clone, Debug)]
 pub(crate) struct MetricHistory {
     pub(crate) coordinates: Arc<Vec<f32>>,
@@ -59,9 +62,41 @@ impl MetricPairPlan {
         self.ball.coordinates_len()
     }
 
-    /// Materialize frozen features. Router gradients are on the scores, not
-    /// on the coordinate or raw gain inputs to this convenience constructor.
+    /// Materialize scores and retain a compact snapshot for the optional
+    /// [`super::RouterGradients::metric_gradients`] pullback.
     pub fn project(
+        &self,
+        coordinates: &[f32],
+        raw_gain: &[f32],
+        projection: Vec<f32>,
+        shared_logits: Option<Vec<f32>>,
+    ) -> Result<ProjectedRouter, MetricPairError> {
+        let mut router = self.project_scores(coordinates, raw_gain, projection, shared_logits)?;
+        router.metric = Some(MetricHistory {
+            coordinates: Arc::new(coordinates.to_vec()),
+            raw_gain: raw_gain.into(),
+            curvature: self.ball.curvature(),
+            width: self.ball.shape()[2],
+        });
+        Ok(router)
+    }
+
+    /// Keep a chart's existing coordinate allocation for training or KV use.
+    pub(crate) fn project_history(
+        &self,
+        metric: MetricHistory,
+        projection: Vec<f32>,
+    ) -> Result<ProjectedRouter, MetricPairError> {
+        if metric.width != self.ball.shape()[2] || metric.curvature != self.ball.curvature() {
+            return Err(MixtureError::Shape.into());
+        }
+        let mut router =
+            self.project_scores(&metric.coordinates, &metric.raw_gain, projection, None)?;
+        router.metric = Some(metric);
+        Ok(router)
+    }
+
+    fn project_scores(
         &self,
         coordinates: &[f32],
         raw_gain: &[f32],
@@ -81,22 +116,39 @@ impl MetricPairPlan {
         for (&a, &b) in ball.scores().iter().zip(flat.scores()) {
             components.extend([a, b]);
         }
-        let mut router = ProjectedRouter::new(self.spec, &components, projection, shared_logits)?;
-        if self.spec.shape()[0] == 1 {
-            router.metric = Some(MetricHistory {
-                coordinates: Arc::new(coordinates.to_vec()),
-                raw_gain: raw_gain.into(),
-                curvature: self.ball.curvature(),
-                width: self.ball.shape()[2],
-            });
-        }
-        Ok(router)
+        Ok(ProjectedRouter::new(
+            self.spec,
+            &components,
+            projection,
+            shared_logits,
+        )?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_history_is_shared_and_must_match_the_plan() {
+        let plan = MetricPairPlan::new([1, 1, 2, 1], -1.).unwrap();
+        let metric = MetricHistory {
+            coordinates: Arc::new(vec![0., 0.5]),
+            raw_gain: vec![0.].into(),
+            curvature: -1.,
+            width: 1,
+        };
+        let router = plan.project_history(metric.clone(), vec![0.; 4]).unwrap();
+        assert!(Arc::ptr_eq(
+            &metric.coordinates,
+            &router.metric.unwrap().coordinates
+        ));
+        let wrong = MetricHistory {
+            curvature: -2.,
+            ..metric
+        };
+        assert!(plan.project_history(wrong, vec![0.; 4]).is_err());
+    }
 
     #[test]
     fn same_origin_scale_explicit_component_order_and_bounded_work() {

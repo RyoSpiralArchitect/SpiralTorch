@@ -8,6 +8,7 @@ use crate::query_mixture::{
 };
 use st_kernel_contracts::poincare::metric_pair_rows;
 
+mod encoded;
 mod query;
 pub use query::QueryGeometryContext;
 
@@ -87,6 +88,10 @@ fn admit_capacity(
 }
 
 impl NativeCausalLmRouterContext {
+    pub(in crate::causal_lm) fn model(&self) -> &NativeCausalLm {
+        &self.inner.model
+    }
+
     /// Admit before copying prompt IDs. The score tape is borrowed, never
     /// retained; only the compact shared state and last weights survive.
     pub fn prefill_input_count(
@@ -131,20 +136,26 @@ impl NativeCausalLmRouterContext {
                 scores: mix.output(),
             },
         )?;
-        Ok(Self {
-            inner: NativeCausalLmContext::finish_prefill(
-                model.clone(),
-                prompt,
-                max_cache_values,
-                branch,
-                hidden,
-            )?,
+        let inner = NativeCausalLmContext::finish_prefill(
+            model.clone(),
+            prompt,
+            max_cache_values,
+            branch,
+            hidden,
+        )?;
+        Ok(Self::from_routed(inner, layer, router))
+    }
+
+    fn from_routed(inner: NativeCausalLmContext, layer: usize, router: &ProjectedRouter) -> Self {
+        let mix = router.mixture();
+        Self {
+            inner,
             layer,
             components: mix.spec().shape()[4],
             table: router.table.clone(),
             metric: router.metric.clone(),
             last_weights: last_weights(mix),
-        })
+        }
     }
 
     pub fn logit_values(&self) -> &[f32] {

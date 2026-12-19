@@ -3,9 +3,9 @@ use super::*;
 use st_nn::causal_lm as core_lm;
 
 #[wasm_bindgen]
-pub struct QueryGeometryRouter(core_lm::QueryGeometryRouter);
+pub struct QueryGeometryRouter(pub(super) core_lm::QueryGeometryRouter);
 #[wasm_bindgen]
-pub struct QueryGeometryRead(core_lm::QueryGeometryRead);
+pub struct QueryGeometryRead(pub(super) core_lm::QueryGeometryRead);
 #[wasm_bindgen]
 pub struct QueryGeometryLoss(core_lm::QueryGeometryLoss);
 #[wasm_bindgen]
@@ -38,7 +38,7 @@ fn number(v: &JsValue) -> Result<f64, JsValue> {
         .ok_or_else(|| js_error("expected a numeric gate control"))
 }
 
-fn dimensions(batch: &JsValue, steps: &JsValue) -> Result<[usize; 2], JsValue> {
+pub(super) fn dimensions(batch: &JsValue, steps: &JsValue) -> Result<[usize; 2], JsValue> {
     Ok([
         js_u32(batch, "batch")? as usize,
         js_u32(steps, "steps")? as usize,
@@ -54,7 +54,7 @@ fn profiles(energies: &JsValue) -> Result<Vec<f32>, JsValue> {
     Ok(values.to_vec())
 }
 
-fn pinned(ids: &Uint32Array) -> Result<(Uint32Array, usize), JsValue> {
+pub(super) fn pinned(ids: &Uint32Array) -> Result<(Uint32Array, usize), JsValue> {
     let n = id_count(ids, WINDOW_IDS)?;
     Ok((stable_ids(ids, n, &wasm_bindgen::memory())?, n))
 }

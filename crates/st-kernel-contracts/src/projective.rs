@@ -10,6 +10,11 @@
 use crate::{compensated::Sum, pair_bias::softplus_gain};
 use thiserror::Error;
 
+mod plane;
+mod tangent;
+pub use plane::{ProjectivePlane, ProjectivePlaneError};
+pub use tangent::{ProjectiveTangent, ProjectiveTangentError};
+
 #[derive(Debug, Error, PartialEq)]
 pub enum ProjectiveError {
     #[error("projective bias needs nonempty [batch,time,even coordinates] and heads")]
@@ -88,19 +93,20 @@ pub struct ProjectiveBiasSpec {
     scores: usize,
 }
 
+fn count(dims: &[usize]) -> Result<usize, ProjectiveError> {
+    let n = dims
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or(ProjectiveError::Overflow)?;
+    u32::try_from(n).map_err(|_| ProjectiveError::Overflow)?;
+    Ok(n)
+}
+
 impl ProjectiveBiasSpec {
     pub fn new(shape: [usize; 3], heads: usize) -> Result<Self, ProjectiveError> {
         if shape.contains(&0) || !shape[2].is_multiple_of(2) || heads == 0 {
             return Err(ProjectiveError::Shape);
         }
-        let count = |dims: &[usize]| {
-            let n = dims
-                .iter()
-                .try_fold(1usize, |n, &d| n.checked_mul(d))
-                .ok_or(ProjectiveError::Overflow)?;
-            u32::try_from(n).map_err(|_| ProjectiveError::Overflow)?;
-            Ok(n)
-        };
         Ok(Self {
             shape,
             heads,
@@ -192,15 +198,80 @@ fn narrow(v: f64) -> Result<f32, ProjectiveError> {
 #[derive(Clone, Debug)]
 pub struct ProjectiveBiasForward {
     spec: ProjectiveBiasSpec,
+    chart: Chart,
+    scores: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+struct Chart {
     coordinates: Vec<f64>,
     gains: Vec<(f64, f64)>,
-    scores: Vec<f32>,
 }
 
 #[derive(Debug)]
 pub struct ProjectiveBiasVjp {
     pub coordinates: Vec<f32>,
     pub raw_gain: Vec<f32>,
+}
+
+impl Chart {
+    fn new(coordinates: &[f32], raw_gain: &[f32]) -> Result<Self, ProjectiveError> {
+        if coordinates.iter().chain(raw_gain).any(|v| !v.is_finite()) {
+            return Err(ProjectiveError::NonFinite);
+        }
+        Ok(Self {
+            coordinates: coordinates.iter().copied().map(f64::from).collect(),
+            gains: raw_gain.iter().map(|&r| softplus_gain(r)).collect(),
+        })
+    }
+
+    fn write_rows(
+        &self,
+        [batch, time, cols]: [usize; 3],
+        queries: usize,
+        scores: &mut [f32],
+    ) -> Result<(), ProjectiveError> {
+        let heads = self.gains.len();
+        let coordinates = &self.coordinates;
+        for b in 0..batch {
+            for local in 0..queries {
+                let q = time - queries + local;
+                let qi = (b * time + q) * cols;
+                for k in 0..=q {
+                    let ki = (b * time + k) * cols;
+                    let d = chart_pair(&coordinates[qi..qi + cols], &coordinates[ki..ki + cols]).0;
+                    for (h, &(gain, _)) in self.gains.iter().enumerate() {
+                        scores[((b * heads + h) * queries + local) * time + k] = narrow(-gain * d)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Causal scores `[B,H,Q,T]` for the last Q chart rows. All keys participate
+/// but the preceding queries are neither evaluated nor stored.
+pub fn projective_rows(
+    shape: [usize; 3],
+    queries: usize,
+    coordinates: &[f32],
+    raw_gain: &[f32],
+    output: &mut [f32],
+) -> Result<(), ProjectiveError> {
+    let [batch, time, cols] = shape;
+    let heads = raw_gain.len();
+    if [batch, time, cols, queries, heads].contains(&0) || !cols.is_multiple_of(2) || queries > time
+    {
+        return Err(ProjectiveError::Shape);
+    }
+    if coordinates.len() != count(&shape)? || output.len() != count(&[batch, heads, queries, time])?
+    {
+        return Err(ProjectiveError::Length);
+    }
+    let chart = Chart::new(coordinates, raw_gain)?;
+    output.fill(0.);
+    chart.write_rows(shape, queries, output)
 }
 
 impl ProjectiveBiasForward {
@@ -212,30 +283,12 @@ impl ProjectiveBiasForward {
         if coordinates.len() != spec.coordinates || raw_gain.len() != spec.heads {
             return Err(ProjectiveError::Length);
         }
-        if coordinates.iter().chain(raw_gain).any(|v| !v.is_finite()) {
-            return Err(ProjectiveError::NonFinite);
-        }
-        let coordinates: Vec<_> = coordinates.iter().copied().map(f64::from).collect();
-        let gains: Vec<_> = raw_gain.iter().map(|&r| softplus_gain(r)).collect();
-        let [batch, time, cols] = spec.shape;
+        let chart = Chart::new(coordinates, raw_gain)?;
         let mut scores = vec![0.; spec.scores];
-        for b in 0..batch {
-            for q in 0..time {
-                for k in 0..=q {
-                    let qi = (b * time + q) * cols;
-                    let ki = (b * time + k) * cols;
-                    let d = chart_pair(&coordinates[qi..qi + cols], &coordinates[ki..ki + cols]).0;
-                    for h in 0..spec.heads {
-                        scores[((b * spec.heads + h) * time + q) * time + k] =
-                            narrow(-gains[h].0 * d)?;
-                    }
-                }
-            }
-        }
+        chart.write_rows(spec.shape, spec.shape[1], &mut scores)?;
         Ok(Self {
             spec,
-            coordinates,
-            gains,
+            chart,
             scores,
         })
     }
@@ -258,14 +311,14 @@ impl ProjectiveBiasForward {
                 for k in 0..=q {
                     let qi = (b * time + q) * cols;
                     let ki = (b * time + k) * cols;
-                    let x = &self.coordinates[qi..qi + cols];
-                    let y = &self.coordinates[ki..ki + cols];
+                    let x = &self.chart.coordinates[qi..qi + cols];
+                    let y = &self.chart.coordinates[ki..ki + cols];
                     let (d, a, b_norm) = chart_pair(x, y);
                     let mut reduced = 0.;
                     for h in 0..s.heads {
                         let g = f64::from(seed[((b * s.heads + h) * time + q) * time + k]);
-                        reduced -= g * self.gains[h].0;
-                        dg[h] -= g * self.gains[h].1 * d;
+                        reduced -= g * self.chart.gains[h].0;
+                        dg[h] -= g * self.chart.gains[h].1 * d;
                     }
                     chart_derivative(x, y, a, b_norm, &mut dx[qi..qi + cols], reduced);
                     chart_derivative(y, x, b_norm, a, &mut dx[ki..ki + cols], reduced);

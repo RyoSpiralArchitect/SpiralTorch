@@ -109,6 +109,6 @@ impl QueryGeometryLoss {
         .into_iter()
         .map(|v| v as f32)
         .collect();
-        self.update(rate, &direction, 1)
+        self.update(rate, &direction, false)
     }
 }

@@ -30,15 +30,23 @@ mod gradient_alignment;
 mod key_lag;
 mod learning;
 mod lm_router;
+mod metric_encoder;
 mod query_geometry;
 mod query_score_basis;
 pub use context::{CausalLmRouterSuffix, NativeCausalLmRouterContext, QueryGeometryContext};
 pub use lm_router::{CausalLmRouter, CausalLmRouterLoss};
+pub use metric_encoder::{
+    MetricEncoder, MetricEncoderConfig, MetricEncoderContext, MetricEncoderLoss, MetricProduct,
+    MetricProductContext, ProductMetric, ProjectivePlaneChoice, ProjectivePlaneProbe,
+    ProjectiveTangentStep,
+};
 pub use query_geometry::{
     QueryGeometryAdamW, QueryGeometryConfig, QueryGeometryLoss, QueryGeometryRead,
     QueryGeometryRouter,
 };
 pub use query_score_basis::QueryScoreBasis;
+mod embedding;
+pub use embedding::CausalEmbeddingSource;
 mod line_menu;
 mod line_session;
 mod line_set;

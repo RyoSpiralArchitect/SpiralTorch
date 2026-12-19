@@ -102,6 +102,9 @@ impl QueryPass {
     // The mixture's component adjoints already include the causal mask.
     // Each Q is both a read and a potential source for every later row.
     fn source_vjp(&self, mut scores: Vec<f64>) -> CausalLmResult<Vec<f64>> {
+        if self.tape()?.metric.is_some() {
+            return Err("encoded coordinates are not decoder query sources".into());
+        }
         let [b, h, t, _, _] = self.spec.shape();
         if scores.len() != self.spec.output_len() {
             return Err("expected full attention score gradient".into());

@@ -58,7 +58,11 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = queryRouterAxes)]
     fn check_axes(value: &JsValue, rank: usize) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = queryRouterFloats)]
-    fn stable(value: &JsValue, n: usize, memory: &JsValue) -> Result<Float32Array, JsValue>;
+    pub(crate) fn stable(
+        value: &JsValue,
+        n: usize,
+        memory: &JsValue,
+    ) -> Result<Float32Array, JsValue>;
     #[wasm_bindgen(catch, js_name = queryRouterBoundedFloats)]
     pub(crate) fn stable_bounded(
         value: &JsValue,
@@ -324,7 +328,81 @@ impl ProjectedQueryAttentionGradients {
 }
 
 #[wasm_bindgen]
+pub struct MetricPairParameters {
+    inner: st_nn::query_mixture::MetricPairParameters,
+}
+
+#[wasm_bindgen]
+impl MetricPairParameters {
+    #[wasm_bindgen(getter)]
+    pub fn coordinates(&self) -> Vec<f32> {
+        self.inner.coordinates.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn raw_gain(&self) -> Vec<f32> {
+        self.inner.raw_gain.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn curvature(&self) -> f32 {
+        self.inner.curvature
+    }
+}
+
+#[wasm_bindgen]
+pub struct MetricPairGradients {
+    inner: st_nn::query_mixture::MetricPairGradients,
+}
+
+#[wasm_bindgen]
+impl MetricPairGradients {
+    #[wasm_bindgen(getter)]
+    pub fn coordinates(&self) -> Vec<f32> {
+        self.inner.coordinates().to_vec()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn raw_gain(&self) -> Vec<f32> {
+        self.inner.raw_gain().to_vec()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn curvature(&self) -> f32 {
+        self.inner.curvature()
+    }
+
+    /// Validate a new metric without modifying the saved inputs or KV history.
+    pub fn sgd(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] coordinate_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] gain_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] curvature_rate: &JsValue,
+    ) -> Result<MetricPairParameters, JsValue> {
+        let rate = |v: &JsValue| {
+            v.as_f64()
+                .ok_or_else(|| js_error("expected a numeric learning rate"))
+        };
+        let inner = self
+            .inner
+            .sgd(
+                rate(coordinate_rate)?,
+                rate(gain_rate)?,
+                rate(curvature_rate)?,
+            )
+            .map_err(js_error)?;
+        Ok(MetricPairParameters { inner })
+    }
+}
+
+#[wasm_bindgen]
 impl ProjectedQueryGradients {
+    /// Differentiate the inputs of from_metric_pair; reject raw score tapes.
+    pub fn metric_gradients(&self) -> Result<MetricPairGradients, JsValue> {
+        let inner = self.inner.metric_gradients().map_err(js_error)?;
+        Ok(MetricPairGradients { inner })
+    }
+
     #[wasm_bindgen(getter)]
     pub fn components(&self) -> Vec<f32> {
         self.inner.components().to_vec()
