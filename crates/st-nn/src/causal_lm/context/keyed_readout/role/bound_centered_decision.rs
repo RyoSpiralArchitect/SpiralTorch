@@ -274,7 +274,12 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 {
                     WouldRegress
                 } else if trial.objective < report.before.objective {
-                    Accepted
+                    centered_loss::confirm_gain(
+                        report.before.nll,
+                        trial.nll,
+                        [report.before.reciprocal_nll, trial.reciprocal_nll],
+                        mix,
+                    )
                 } else {
                     NoMeasuredGain
                 };
