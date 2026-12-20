@@ -5,6 +5,9 @@ use super::super::paired_step::validate_role_step_radius;
 use super::continuation::raw_score;
 use super::*;
 
+#[path = "bound_centered_loss.rs"]
+mod centered_loss;
+
 #[derive(Debug, Serialize)]
 pub struct CausalLmCenteredPairScore {
     pub preparation_ids: [String; 2],
@@ -128,11 +131,8 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         let scores = [raw_score(&rows[0], ids[0]), raw_score(&rows[1], ids[1])];
         let nll = [scores[0].nll, scores[1].nll];
         let mean_nll = (nll[0] + nll[1]) * 0.5;
-        let margins = [0, 1].map(|i| f64::from(rows[i][ids[i]]) - f64::from(rows[i][ids[1 - i]]));
-        let m = (margins[0] + margins[1]) * 0.5;
-        let tail = libm::exp(-m.abs());
-        let reciprocal_nll = (-m).max(0.) + libm::log1p(tail);
-        let objective = (1. - mix) * mean_nll + mix * reciprocal_nll;
+        let pair = centered_loss::reciprocal_loss([&rows[0], &rows[1]], ids);
+        let objective = (1. - mix) * mean_nll + mix * pair.nll;
         let mut grad = Vec::new();
         if gradient
             && scale != 0.
@@ -156,17 +156,12 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             if mix > 0. {
                 // Factor BEFORE accumulation. Any shared shift cancels exactly; it
                 // cannot acquire a spurious reciprocal gradient from rounding.
-                let prob = if m >= 0. {
-                    tail / (1. + tail)
-                } else {
-                    1. / (1. + tail)
-                };
                 let [wa, wb] = sites[0].output_weight_rows(ids)?;
                 for (j, dest) in grad.chunks_exact_mut(width).enumerate() {
                     let s = 0.5
                         * scale
                         * mix
-                        * prob
+                        * pair.negative_slope
                         * (f64::from(features[0][j]) - f64::from(features[1][j]));
                     for ((v, &x), &y) in dest.iter_mut().zip(wa).zip(wb) {
                         *v += s * (f64::from(x) - f64::from(y));
@@ -186,9 +181,9 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
             coordinates: features.map(|f| f.into_iter().map(f64::from).collect()),
             nll,
             mean_nll,
-            margins,
-            reciprocal_margin: m,
-            reciprocal_nll,
+            margins: pair.margins,
+            reciprocal_margin: pair.margin,
+            reciprocal_nll: pair.nll,
             mix,
             objective,
         };

@@ -47,6 +47,60 @@ fn original(v: &NativeCausalLmBoundRoleReadout) -> NativeCausalLmBoundRoleArtifa
     .unwrap()
 }
 
+#[test]
+fn foil_guard_vetoes_a_later_regression_despite_lower_mean_nll() {
+    let v = view(&[2, 1, 7, 0, 3]);
+    let prior = original(&v);
+    let sample = v
+        .prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+            targets: [(7, Some(10)), (7, None), (1, Some(0))]
+                .into_iter()
+                .map(|(token_id, foil_id)| CausalLmBoundRoleContinuationTarget {
+                    token_id,
+                    foil_id,
+                })
+                .collect(),
+        })
+        .unwrap();
+    let mut plan =
+        CausalLmBoundRoleNllPlan::from_json(br#"{"cases":[{}],"max_distance":0.015625}"#).unwrap();
+    let trial = prior
+        .propose_continuation_nll_step(&[&sample], &plan)
+        .unwrap();
+    assert_eq!(
+        trial.report.status,
+        CausalLmPairedRoleCommonStatus::Accepted
+    );
+    let accepted = trial.artifact.unwrap();
+    let check = &trial.report.checks[0];
+    let after = check.trial.as_ref().unwrap();
+    let gain = |i: usize| {
+        after.steps[i].foil.as_ref().unwrap().margin
+            - check.before.steps[i].foil.as_ref().unwrap().margin
+    };
+    assert!(check.nll_gain.unwrap() > 0.);
+    assert!(gain(0) > 0. && after.steps[1].foil.is_none() && gain(2) < 0.);
+    assert_eq!(check.min_foil_gain, Some(gain(2)));
+
+    plan.cases[0].protect_foils = true;
+    let veto = prior
+        .propose_continuation_nll_step(&[&sample], &plan)
+        .unwrap();
+    assert_eq!(
+        veto.report.status,
+        CausalLmPairedRoleCommonStatus::WouldRegress
+    );
+    assert!(veto.artifact.is_none());
+    assert!(veto.report.candidate_artifact_id.is_none());
+    let blocked = &veto.report.checks[0];
+    assert_eq!(
+        blocked.trial.as_ref().unwrap().artifact_id,
+        accepted.artifact_id()
+    );
+    assert_eq!(blocked.nll_gain, check.nll_gain);
+    assert_eq!(blocked.min_foil_gain, check.min_foil_gain);
+}
+
 fn probe_matrix(
     a: &NativeCausalLmBoundRoleArtifact,
     role: &[f32],
