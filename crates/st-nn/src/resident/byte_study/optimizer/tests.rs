@@ -134,6 +134,99 @@ fn recipes_are_orthogonal_to_all_eight_geometry_designs() {
 }
 
 #[test]
+fn raw_recipe_numbers_are_checked_before_tag_dispatch() {
+    let mut request = wrap(fixture(), recipe());
+    request["schema"] = json!(clipping::REQUEST_SCHEMA);
+    request["gradient_clip"] = json!({"kind":"active_global_l2.v1","max_norm":1.0});
+    for key in ["beta1", "beta2", "weight_decay", "geometry_weight_decay"] {
+        let mut copy = request.clone();
+        copy["optimizer"][key] = json!("testword");
+        let text = copy.to_string();
+        for literal in ["1e-400", "-1E-500", "1e-45", "null"] {
+            let input = text.replace("\"testword\"", literal);
+            assert!(
+                ByteCorpusStudy::from_json(input.as_bytes()).is_err(),
+                "{key}={literal}"
+            );
+        }
+        let zero = text.replace("\"testword\"", "0.0E-400");
+        ByteCorpusStudy::from_json(zero.as_bytes()).unwrap();
+        if key.ends_with("weight_decay") {
+            let ambiguous = text.replace("\"testword\"", "1.0000000596046448");
+            assert!(
+                ByteCorpusStudy::from_json(ambiguous.as_bytes()).is_err(),
+                "{key}"
+            );
+        }
+    }
+    request["optimizer"] = json!("opt");
+    request["gradient_clip"] = json!("clip");
+    let input = request.to_string();
+    let read = |opt: &str, clip: &str| {
+        ByteCorpusStudy::from_json(
+            input
+                .replace("\"opt\"", opt)
+                .replace("\"clip\"", clip)
+                .as_bytes(),
+        )
+    };
+    let sgd = r#"{"kind":"stateless_sgd.v1"}"#;
+    let disabled = r#"{"kind":"disabled.v1"}"#;
+    for bad in [
+        r#"{"kind":"stateless_sgd.v1","kind":"stateless_sgd.v1"}"#,
+        r#"{"kind":"stateless_sgd.v1","beta1":null}"#,
+        r#"["stateless_sgd.v1"]"#,
+    ] {
+        assert!(read(bad, disabled).is_err());
+    }
+    for bad in [
+        r#"{"kind":"disabled.v1","max_norm":null}"#,
+        r#"{"kind":"active_global_l2.v1","max_norm":1,"max_norm":1}"#,
+        r#"["disabled.v1"]"#,
+    ] {
+        assert!(read(sgd, bad).is_err());
+    }
+    for literal in ["1.0000000596046448", "1.000000059604644775390626"] {
+        let clip = format!(r#"{{"max_norm":{literal},"kind":"active_global_l2.v1"}}"#);
+        assert!(read(sgd, &clip).is_err(), "{literal}");
+    }
+    for literal in ["1.00000011920928955078125", "1.0000000596046449"] {
+        let clip = format!(r#"{{"max_norm":{literal},"kind":"active_global_l2.v1"}}"#);
+        let late = read(sgd, &clip).unwrap();
+        assert_eq!(
+            late.request
+                .gradient_clip_recipe()
+                .clip()
+                .unwrap()
+                .unwrap()
+                .max_norm()
+                .to_bits(),
+            1_f32.to_bits() + 1
+        );
+    }
+}
+
+#[test]
+fn nonzero_beta_cannot_disappear_in_the_request_or_saved_model() {
+    for (zero, tiny) in [("0.0e-400", "1e-400"), ("-0.0e-400", "-1E-400")] {
+        let mut controls = recipe();
+        controls["beta1"] = json!("word");
+        let text = wrap(fixture(), controls).to_string();
+        let read = |s: &str| ByteCorpusStudy::from_json(text.replace("\"word\"", s).as_bytes());
+        let study = read(zero).unwrap();
+        let mut saved = synthetic(&study, 1);
+        let mut model: Value = serde_json::from_str(&saved.cases[0].model_json).unwrap();
+        model["optimizer"]["beta1"] = json!("word");
+        let frozen = model.to_string();
+        saved.cases[0].model_json = frozen.replace("\"word\"", zero);
+        study.validate_segment(Some(&saved), 2).unwrap();
+        saved.cases[0].model_json = frozen.replace("\"word\"", tiny);
+        assert!(study.validate_segment(Some(&saved), 2).is_err(), "{tiny}");
+        assert!(read(tiny).is_err(), "{tiny}");
+    }
+}
+
+#[test]
 fn optimizer_metadata_cannot_be_null_implicit_or_silently_ignored() {
     let base = wrap(fixture(), recipe());
     for key in ["optimizer", "design_schema"] {
@@ -203,6 +296,32 @@ fn optimizer_metadata_cannot_be_null_implicit_or_silently_ignored() {
         let mut v = base.clone();
         v["design_schema"] = json!(bad);
         assert!(!valid(&v));
+    }
+}
+
+#[test]
+fn resume_keeps_the_requested_beta_bits_after_the_initial_cursor() {
+    let mut controls = recipe();
+    controls["beta1"] = json!(-0.0);
+    controls["beta2"] = json!(0.0);
+    let request = wrap(fixture(), controls);
+    let study = ByteCorpusStudy::from_json(request.to_string().as_bytes()).unwrap();
+    let saved = synthetic(&study, 1);
+    study.validate_segment(Some(&saved), 2).unwrap();
+    let original: Value = serde_json::from_str(&saved.cases[0].model_json).unwrap();
+    for (key, zero) in [("beta1", -0.0f64), ("beta2", 0.0)] {
+        assert_eq!(
+            original["optimizer"][key].as_f64().unwrap().to_bits(),
+            zero.to_bits()
+        );
+        let mut changed = saved.clone();
+        let mut model = original.clone();
+        model["optimizer"][key] = json!(-zero);
+        changed.cases[0].model_json = model.to_string();
+        assert!(study.validate_segment(Some(&changed), 2).is_err(), "{key}");
+        assert!(study
+            .checkpoint_from_json(changed.to_json().unwrap().as_bytes())
+            .is_err());
     }
 }
 
