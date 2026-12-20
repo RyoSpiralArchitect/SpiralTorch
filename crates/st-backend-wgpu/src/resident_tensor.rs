@@ -27,6 +27,7 @@ pub mod pointwise;
 pub mod profile;
 pub mod projective;
 mod validity;
+mod visit_guard;
 
 /// An upstream tensor failed its finite-value contract. NN flags retain this bit.
 pub const INVALID_TENSOR_FLAG: u32 = 0x8000_0000;
@@ -85,6 +86,7 @@ pub enum TensorError {
 struct Kernels {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
+    residual_add: std::sync::OnceLock<wgpu::ComputePipeline>,
     runtime: WgpuRuntime,
     attention: std::sync::OnceLock<attention::AttentionKernels>,
     attention_vjp: std::sync::OnceLock<attention::vjp::AttentionVjpKernels>,
@@ -121,6 +123,7 @@ pub(crate) fn substitute_ops(source: String) -> String {
     // Standalone kernels own one flag word. Graph pointwise kernels substitute
     // their metadata-selected stage slot before this shared expansion.
     let mut source = source
+        .replace("VISIT_GUARD", visit_guard::WGSL)
         .replace(
             "CHECKED_ROUNDED_ADD",
             include_str!("shaders/rounded_add.wgsl"),
@@ -193,10 +196,62 @@ fn grid(len: usize, limits: &wgpu::Limits) -> Result<[u32; 3], TensorError> {
     Ok([x, groups.div_ceil(x), groups])
 }
 
+// Count live lanes in one workgroup, otherwise one leader per logical group.
+// Empty tensors still need lane zero to propagate inherited errors.
+fn pending_visits(work: usize, groups: u32) -> u32 {
+    debug_assert_eq!(groups, (work as u32).div_ceil(256).max(1));
+    if groups == 1 {
+        (work as u32).max(1)
+    } else {
+        // At most ceil(u32::MAX / 256) groups, below the sticky error bit.
+        debug_assert!(groups < INVALID_TENSOR_FLAG);
+        groups
+    }
+}
+
+enum TensorKernel {
+    Elementwise(ElementwiseOp),
+    ResidualAdd,
+}
+
 struct Operand<'a> {
     values: &'a wgpu::Buffer,
     flags: &'a wgpu::Buffer,
     layout: &'a NdLayout,
+}
+
+impl<'a> From<&'a ResidentTensor> for Operand<'a> {
+    fn from(tensor: &'a ResidentTensor) -> Self {
+        Self {
+            values: tensor.values(),
+            flags: tensor.flags(),
+            layout: tensor.layout(),
+        }
+    }
+}
+
+fn elementwise_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    shader: &str,
+    entry_point: &str,
+) -> wgpu::ComputePipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("tensor.pipeline_layout"),
+        bind_group_layouts: &[layout],
+        push_constant_ranges: &[],
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("tensor.shader"),
+        source: wgpu::ShaderSource::Wgsl(shader.into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("tensor.elementwise"),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point,
+        compilation_options: Default::default(),
+    })
 }
 
 impl TensorDevice {
@@ -229,25 +284,11 @@ impl TensorDevice {
             label: Some("tensor.layout"),
             entries: &entries,
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("tensor.pipeline_layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("tensor.shader"),
-            source: wgpu::ShaderSource::Wgsl(source().into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("tensor.elementwise"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: "main",
-            compilation_options: Default::default(),
-        });
+        let pipeline = elementwise_pipeline(device, &layout, &source(), "main");
         Ok(Self(Shared::new(Kernels {
             layout,
             pipeline,
+            residual_add: std::sync::OnceLock::new(),
             runtime,
             attention: std::sync::OnceLock::new(),
             attention_vjp: std::sync::OnceLock::new(),
@@ -445,6 +486,17 @@ impl TensorDevice {
         b: Operand<'_>,
         shape: &[usize],
     ) -> Result<ResidentTensor, TensorError> {
+        self.encode_kernel(encoder, TensorKernel::Elementwise(op), a, b, shape)
+    }
+
+    fn encode_kernel(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        kernel: TensorKernel,
+        a: Operand<'_>,
+        b: Operand<'_>,
+        shape: &[usize],
+    ) -> Result<ResidentTensor, TensorError> {
         let layout = NdLayout::contiguous(shape)?;
         let context = self.runtime().context();
         let device = context.device();
@@ -455,10 +507,20 @@ impl TensorDevice {
         storage_limit((a.flags.size() / 4) as usize, &limits)?;
         storage_limit((b.flags.size() / 4) as usize, &limits)?;
         let [x, y, groups] = grid(layout.len(), &limits)?;
+        let (pipeline, mode) = match kernel {
+            TensorKernel::Elementwise(op) => (&self.0.pipeline, op as u32),
+            TensorKernel::ResidualAdd => {
+                let pipeline = self.0.residual_add.get_or_init(|| {
+                    elementwise_pipeline(device, &self.0.layout, &source(), "residual_add")
+                });
+                let packed = a.layout.is_contiguous() && b.layout.is_contiguous();
+                (pipeline, u32::from(packed))
+            }
+        };
         let mut meta = vec![
             layout.len() as u32,
             layout.rank() as u32,
-            op as u32,
+            mode,
             x,
             groups,
             a.layout.offset() as u32,
@@ -478,8 +540,16 @@ impl TensorDevice {
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         let values =
             runtime::empty_buffer::<f32>(device, "tensor.output", layout.len().max(1), usage)?;
-        let flags = runtime::empty_buffer::<u32>(device, "tensor.output_flags", 1, usage)?;
-        let buffers = [a.values, b.values, &values, &meta, a.flags, b.flags, &flags];
+        let guard = visit_guard::VisitGuard::new(device, layout.len(), groups)?;
+        let buffers = [
+            a.values,
+            b.values,
+            &values,
+            &meta,
+            a.flags,
+            b.flags,
+            guard.binding(),
+        ];
         let entries: Vec<_> = buffers
             .iter()
             .enumerate()
@@ -498,15 +568,14 @@ impl TensorDevice {
                 label: Some("tensor.elementwise"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.0.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &binding, &[]);
             pass.dispatch_workgroups(x, y, 1);
         }
+        guard.finish(encoder);
+        let flags = guard.result;
         Ok(ResidentTensor {
-            storage: Shared::new(Storage {
-                values,
-                flags: Shared::new(flags),
-            }),
+            storage: Shared::new(Storage { values, flags }),
             layout,
             device: self.clone(),
             validation: None,
@@ -720,6 +789,40 @@ impl ResidentTensor {
             &shape,
         )
     }
+
+    /// Add equal-shaped residual branches in one submission, without broadcasting.
+    ///
+    /// Unlike [`Self::add`], a peer lane checks each stored sum against a
+    /// recomputation after a workgroup barrier. A mismatch invalidates the
+    /// output guard; submission alone does not prove numerical acceptance.
+    pub fn residual_add(&self, rhs: &Self) -> Result<Self, TensorError> {
+        let context = self.device.runtime().context();
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let output = self.residual_add_into(&mut encoder, rhs)?;
+        context.queue().submit(Some(encoder.finish()));
+        Ok(output)
+    }
+
+    /// Graph joins require equal shapes. The residual entry point uses the
+    /// opcode slot for a packed addressing fast path (offsets still apply).
+    pub(crate) fn residual_add_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        rhs: &Self,
+    ) -> Result<Self, TensorError> {
+        self.require_context(rhs.device.runtime().context())?;
+        if self.layout.shape() != rhs.layout.shape() {
+            return Err(TensorError::Operands);
+        }
+        self.device.encode_kernel(
+            encoder,
+            TensorKernel::ResidualAdd,
+            self.into(),
+            rhs.into(),
+            self.layout.shape(),
+        )
+    }
+
     pub fn add(&self, rhs: &Self) -> Result<Self, TensorError> {
         self.apply(ElementwiseOp::Add, Some(rhs))
     }
@@ -816,7 +919,11 @@ impl ResidentTensor {
         &self.storage.values
     }
     pub(crate) fn flags(&self) -> &wgpu::Buffer {
-        self.validation.as_deref().unwrap_or(&self.storage.flags)
+        self.shared_flags()
+    }
+
+    pub(crate) fn shared_flags(&self) -> &Shared<wgpu::Buffer> {
+        self.validation.as_ref().unwrap_or(&self.storage.flags)
     }
 
     /// Capture logical values and validity now; awaiting does not re-read the source.
@@ -852,6 +959,13 @@ impl ResidentTensor {
             context: context.clone(),
         })
     }
+}
+
+pub(crate) fn guard_word_count(bytes: u64) -> Result<usize, TensorError> {
+    if bytes == 0 || !bytes.is_multiple_of(4) {
+        return Err(TensorError::StorageBounds);
+    }
+    usize::try_from(bytes / 4).map_err(|_| TensorError::Limit("snapshot guard"))
 }
 
 /// One ordered, all-or-error read of multiple resident tensor snapshots.
