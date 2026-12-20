@@ -424,7 +424,7 @@ impl ResidentByteDecoder {
         }
         let token = parameters.values()[0].embedding(&batch.indices)?;
         let position = parameters.values()[1].embedding(&self.positions)?;
-        let mut input = token.prediction().add(position.prediction())?;
+        let mut input = token.prediction().residual_add(position.prediction())?;
         let geometry = self
             .geometry
             .as_mut()
@@ -514,7 +514,7 @@ impl ResidentByteDecoder {
         match (&mut self.geometry, &forward.geometry) {
             (Some(geometry), Some(tape)) => {
                 let gradient = geometry.backward(tape, &biases, query_pullback)?;
-                input = input.add(&gradient.input)?;
+                input = input.residual_add(&gradient.input)?;
                 parameters.extend(gradient.parameters);
             }
             (None, None) => {}

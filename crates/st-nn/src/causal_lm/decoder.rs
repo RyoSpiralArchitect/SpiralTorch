@@ -4,6 +4,39 @@ use super::*;
 use crate::geometry_runtime::NativeGeometryBatch;
 use st_kernel_contracts::attention::{attention_key_lag_reference, AttentionMask, AttentionSpec};
 
+#[derive(Clone, Copy)]
+pub(super) struct QueryInput<'a> {
+    pub query: &'a [f32],
+    pub key: &'a [f32],
+    pub value: &'a [f32],
+    pub spec: AttentionSpec,
+    pub lag: usize,
+}
+
+pub(super) trait QueryRoute {
+    fn scores(&mut self, input: QueryInput<'_>) -> CausalLmResult<&[f32]>;
+}
+
+impl QueryRoute for query_geometry::QueryPass {
+    fn scores(&mut self, input: QueryInput<'_>) -> CausalLmResult<&[f32]> {
+        self.route(input.query)
+    }
+}
+
+pub(super) enum PairBias<'a> {
+    Fixed(Option<&'a [f32]>),
+    Query(&'a mut dyn QueryRoute),
+}
+
+impl<'a> PairBias<'a> {
+    pub(super) fn scores(self, input: QueryInput<'_>) -> CausalLmResult<Option<&'a [f32]>> {
+        match self {
+            Self::Fixed(scores) => Ok(scores),
+            Self::Query(pass) => pass.scores(input).map(Some),
+        }
+    }
+}
+
 pub(super) enum BlockPass<'a> {
     Forward,
     Observe(&'a mut observation::ResidualSums),
@@ -113,12 +146,7 @@ impl NativeCausalLm {
         shape: [usize; 2],
         offset: usize,
     ) -> CausalLmResult<Tensor> {
-        if shape[0].checked_mul(shape[1]) != Some(ids.len())
-            || offset
-                .checked_add(shape[1])
-                .is_none_or(|end| end > self.config.positions)
-            || ids.iter().any(|&id| id >= self.config.vocabulary)
-        {
+        if !self.valid_embedding_rows(ids, shape, offset) {
             return Err("native causal LM token count or ID is invalid".into());
         }
         let positions: Vec<_> = (0..ids.len()).map(|row| offset + row % shape[1]).collect();
@@ -315,15 +343,47 @@ impl NativeCausalLm {
         index: usize,
         input: Tensor,
         shape: [usize; 2],
+        pass: BlockPass<'_>,
+    ) -> CausalLmResult<BlockOutput> {
+        self.run_block_with_bias(index, input, shape, pass, None)
+    }
+
+    pub(super) fn run_block_with_bias(
+        &self,
+        index: usize,
+        input: Tensor,
+        shape: [usize; 2],
+        pass: BlockPass<'_>,
+        pair_bias: Option<&[f32]>,
+    ) -> CausalLmResult<BlockOutput> {
+        self.run_block_routed(index, input, shape, pass, PairBias::Fixed(pair_bias))
+    }
+
+    pub(super) fn normalized_qkv(
+        &self,
+        index: usize,
+        input: &Tensor,
+    ) -> CausalLmResult<(Tensor, Tensor)> {
+        let block = &self.blocks[index];
+        let norm = block.first_norm.forward(input, self.config.norm_epsilon)?;
+        let fused = block.qkv.forward(&norm)?;
+        Ok((norm, fused))
+    }
+
+    pub(super) fn run_block_routed(
+        &self,
+        index: usize,
+        input: Tensor,
+        shape: [usize; 2],
         mut pass: BlockPass<'_>,
+        pair_bias: PairBias<'_>,
     ) -> CausalLmResult<BlockOutput> {
         #[cfg(all(test, not(target_arch = "wasm32")))]
         work_counts::block(&pass);
         let capture = matches!(pass, BlockPass::BackwardReplay);
         let inference = pass.is_prefill();
         let block = &self.blocks[index];
-        let norm = block.first_norm.forward(&input, self.config.norm_epsilon)?;
-        let mut fused = block.qkv.forward(&norm)?;
+        let (norm, mut fused) = self.normalized_qkv(index, &input)?;
         if let BlockPass::Projection(d) = &pass {
             if let Some(part) = d.spec.site.qkv_part() {
                 fused = d.apply(&norm, &fused, part)?;
@@ -348,14 +408,21 @@ impl NativeCausalLm {
         if inference {
             work_counts::cached_attention(shape[1]);
         }
+        let lag = self.key_lag_at(index);
         let attended = attention_key_lag_reference(
             spec,
             &qkv[0],
             &qkv[1],
             &qkv[2],
             None,
-            None,
-            self.key_lag_at(index),
+            pair_bias.scores(QueryInput {
+                query: &qkv[0],
+                key: &qkv[1],
+                value: &qkv[2],
+                spec,
+                lag,
+            })?,
+            lag,
         )?;
         let attention_input = self.merge_heads([attended.as_slice()], shape)?;
         let mut attention = self.project_attention_output(index, &attention_input)?;

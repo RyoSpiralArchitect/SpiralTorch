@@ -2,12 +2,7 @@ use super::*;
 use st_kernel_contracts::pointwise::{PointwiseChain, PointwiseStep};
 
 fn runtime() -> Option<WgpuRuntime> {
-    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
-        return None;
-    }
-    let (runtime, _) = runtime::ensure_default_runtime_blocking("graph.prediction.tests").unwrap();
-    assert_ne!(runtime.adapter_info().device_type, wgpu::DeviceType::Cpu);
-    Some(runtime)
+    runtime::resident_test_runtime("graph.prediction.tests")
 }
 
 fn definition(rows: usize, kind: usize) -> GraphDefinition {
@@ -79,6 +74,76 @@ fn tape(runtime: WgpuRuntime, rows: usize, kind: usize) -> ResidentGraphAutograd
 
 fn read(tensor: &ResidentTensor) -> Vec<f32> {
     tensor.snapshot().unwrap().read().unwrap()
+}
+
+#[test]
+fn embedding_sum_store_guard_reaches_both_readers_and_table_pullbacks() {
+    use crate::resident_tensor::TensorDevice;
+
+    let Some(runtime) = runtime() else { return };
+    let mut geometry = tape(runtime.clone(), 8, 0);
+    let mut block = tape(runtime.clone(), 8, 0);
+    let normal = geometry.tensor_device().clone();
+    let faulty = TensorDevice::missing_residual_store_for_test(runtime);
+    let seed = normal.upload(&[1, 8, 2], &[1.; 16]).unwrap();
+    let rejected = |t: &ResidentTensor| {
+        assert!(matches!(
+            t.snapshot().unwrap().read(),
+            Err(crate::resident_tensor::TensorError::NonFinite)
+        ));
+    };
+    // The injected kernel drops the last store, not the completion flag.
+    // A missing zero on cancellation must remain numerically admissible.
+    for (device, offset, valid) in [
+        (&faulty, 1., false),
+        (&faulty, -1., true),
+        (&normal, 1., true),
+    ] {
+        let tokens = device
+            .upload_embedding_indices(&[1, 8], 2, &[0, 1].repeat(4))
+            .unwrap();
+        let positions = device
+            .upload_embedding_indices(&[1, 8], 8, &(0..8).collect::<Vec<_>>())
+            .unwrap();
+        let token = device
+            .upload(&[2, 2], &[1.; 4])
+            .unwrap()
+            .embedding(&tokens)
+            .unwrap();
+        let position = device
+            .upload(&[8, 2], &[offset; 16])
+            .unwrap()
+            .embedding(&positions)
+            .unwrap();
+        let sum = token
+            .prediction()
+            .residual_add(position.prediction())
+            .unwrap();
+        geometry.set_input_tensor(&sum).unwrap();
+        block.set_input_tensor(&sum).unwrap();
+        let a = geometry.forward().unwrap();
+        let b = block.forward().unwrap();
+        if valid {
+            assert_eq!(read(&sum), [1. + offset; 16]);
+        } else {
+            rejected(&sum);
+        }
+        for (graph, pass) in [(&mut geometry, &a), (&mut block, &b)] {
+            let gradients = graph.backward(pass, &seed).unwrap();
+            let dt = token.backward(gradients.input_gradient()).unwrap();
+            let dp = position.backward(gradients.input_gradient()).unwrap();
+            if valid {
+                assert_eq!(read(pass.prediction()), [2. * (1. + offset); 16]);
+                assert_eq!(read(&dt), [8.; 4]);
+                assert_eq!(read(&dp), [2.; 16]);
+            } else {
+                rejected(pass.prediction());
+                rejected(gradients.input_gradient());
+                rejected(&dt);
+                rejected(&dp);
+            }
+        }
+    }
 }
 
 // The unchanged MSE encoder's terminal scratch path is the forward oracle.
