@@ -16568,6 +16568,7 @@ __all__ = [
     "NativeCausalLmPreparedBoundRoleContinuation",
     "NativeCausalLmBoundRoleGenerator",
     "NativeCausalLmSpanQueryGenerator",
+    "NativeCausalLmSpanBypassReference",
     "NativeCausalLmSpanCommandGate",
     "NativeCausalLmSpanCommandFit",
     "NativeCausalLmSpanCommandRiskFit",

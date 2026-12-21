@@ -941,11 +941,13 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmSourceRadiusCases {
+        private readonly __nativeHandle: void;
         constructor();
         add(sample: NativeCausalLmPreparedBoundRoleContinuation): void;
         free(): void;
     }
     export class NativeCausalLmBoundRoleNllCases {
+        private readonly __nativeHandle: void;
         constructor();
         add(sample: NativeCausalLmPreparedBoundRoleContinuation): void;
         free(): void;
@@ -958,6 +960,31 @@ declare module "spiraltorch-wasm" {
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
+        fitSpanGainCalibrationWithConstraint(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, requiredCopyMargin: number, delegateConstraint: "soft" | "zero_interval"): NativeCausalLmBoundRoleReleaseUpdate;
+        fitSpanGainCalibrationWithObjective(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, requiredCopyMargin: number, delegateConstraint: "soft" | "zero_interval", objective: "latent_mse" | "deployed_mse"): NativeCausalLmBoundRoleReleaseUpdate;
+        fitSpanGainCalibration(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, requiredCopyMargin: number): NativeCausalLmBoundRoleReleaseUpdate;
+        observeSpanSuccessorTrust(sample: NativeCausalLmPreparedBoundRoleContinuation, decision: number): string;
+        prepareSpanBypassReference(prompt: NativeCausalLmBoundRoleReadout, horizon: number): NativeCausalLmSpanBypassReference;
+        proposeBacktrackedSpanSuccessorTrustStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, maxTrials: number, splitAt?: number | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposePartitionedSpanSuccessorTrustStep(cases: NativeCausalLmSourceRadiusCases, splitAt: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSpanDelegationStepWithDirection(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, fit: "bypass_greedy_ce" | "bypass_margin", maxDistance: number, maxTrials: number, direction: "loss_gradient" | "training_bipolar" | "training_oriented"): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSpanDelegationStep(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, fit: "bypass_greedy_ce" | "bypass_margin", maxDistance: number, maxTrials: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSpanStopStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSpanSuccessorStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSpanSuccessorTrustStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        withSpanStopPhase(mode: "addressed_endpoint" | "length_progress"): NativeCausalLmBoundRoleArtifact;
+        withSpanSuccessorTrustMidpoint(coordinate: number): NativeCausalLmBoundRoleArtifact;
+        withSpanSuccessorTrustTransfer(feature: "constant" | "tag_contrast" | "tag_identity", marker: number, anchors: Uint32Array, transfer: "sigmoid" | "simplex_projection"): NativeCausalLmBoundRoleArtifact;
+        withSpanSuccessorTrust(feature: "constant" | "tag_contrast" | "tag_identity", marker: number, anchors: Uint32Array): NativeCausalLmBoundRoleArtifact;
+        withSpanSuccessor(mode: "uniform_embedding" | "addressed_embedding" | "uniform_logit" | "addressed_logit"): NativeCausalLmBoundRoleArtifact;
+        withoutSpanStopPhase(): NativeCausalLmBoundRoleArtifact;
+        withoutSpanSuccessorTrust(): NativeCausalLmBoundRoleArtifact;
+        withoutSpanSuccessor(): NativeCausalLmBoundRoleArtifact;
+        readonly spanStopPhaseJson: string;
+        readonly spanSuccessorJson: string;
+        readonly spanSuccessorTrustPolicyJson: string;
+        readonly spanSuccessorTrustWeightsJson: string;
+        readonly spanSuccessorTrustWindowJson: string;
         bindSpanTapUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
         spanQueryCacheRequirement(model: NativeCausalLm, path: string, prefixTokens: number, suffixTokens: number, maxNewTokens: number, policyJson: string): number;
         fitSpanKeySelector(model: NativeCausalLm, path: string, policyJson: string, planJson: string): NativeCausalLmSpanKeySelector;
@@ -1043,7 +1070,22 @@ declare module "spiraltorch-wasm" {
         restoreGenerator(readout: NativeCausalLmBoundRoleReadout, payload: string, expectedId: string, prompt?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
         free(): void;
     }
+    export class NativeCausalLmSpanBypassReference {
+        private readonly __nativeHandle: void;
+        private constructor();
+        free(): void;
+        reportJson(): string;
+    }
+    export class NativeCausalLmSpanBypassReferences {
+        private readonly __nativeHandle: void;
+        constructor();
+        free(): void;
+        add(r: NativeCausalLmSpanBypassReference): void;
+    }
     export class NativeCausalLmSpanTapDeployment {
+        withSpanStopUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
+        withSpanSuccessorTrustUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
+        withSpanSuccessorUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
         private constructor();
         readonly sourceHeadId: string;
         readonly readoutHeadId: string;

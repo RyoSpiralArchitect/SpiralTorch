@@ -63,7 +63,7 @@ pub struct CausalLmSpanCommandFitUpdate {
 fn endpoint(w: f32, distance: f64, dir: f64) -> f32 {
     let limit = f64::from(StoredSuffixReadout::LIMIT);
     let x = (f64::from(w) + dir * distance).clamp(-limit, limit) as f32;
-    if (f64::from(x) - f64::from(w)).abs() > distance {
+    if !crate::causal_lm::context::keyed_readout::role::margin::inside(&[w], &[x], distance) {
         if x > w {
             x.next_down()
         } else {
@@ -423,6 +423,9 @@ mod tests {
     }
     #[test]
     fn rounded_scalar_is_inside_the_requested_ball_and_limits() {
+        let small = 2_f32.powi(-60);
+        assert_eq!(endpoint(-small, 1., 1.), 1_f32.next_down());
+        assert_eq!(endpoint(small, 1., -1.), (-1_f32).next_up());
         for w in [-64f32, -1., 0., 1., 64.] {
             for d in [0., 1e-48, 7e-8, 1., 63.99, 1e30] {
                 for dir in [-1., 1.] {

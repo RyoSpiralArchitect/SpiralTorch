@@ -4,6 +4,14 @@ import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
 import {NativeCausalLmBoundRoleArtifact, NativeCausalLmSpanKeySelector} from 'spiraltorch-wasm';
 import type {NativeCausalLmSpanInventory, NativeCausalLmSpanQueryGenerator} from 'spiraltorch-wasm';
 
+export function addressedSuccessorPolicy(head: NativeCausalLmBoundRoleArtifact, wrong: NativeCausalLmBoundRoleNllCases, spans: NativeCausalLmSourceRadiusCases): string {
+    // @ts-expect-error a token NLL bank is not a span radius bank
+    head.proposeSpanSuccessorTrustStep(wrong, 1);
+    head.proposeSpanSuccessorTrustStep(spans, 1).free();
+    const successor = head.withSpanSuccessor("addressed_logit");
+    try { return successor.spanSuccessorJson; } finally { successor.free(); }
+}
+
 export function compareEligibilityPolicy(fitted: NativeCausalLmSpanKeySelector): string | undefined {
     const gap = fitted.withScopeAdmission("gap_only");
     try { return gap.eligibilityReportJson(); } finally { gap.free(); }

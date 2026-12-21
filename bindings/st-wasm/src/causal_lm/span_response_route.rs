@@ -163,24 +163,18 @@ impl NativeCausalLmSpanResponseRoute {
         cap: &JsValue,
         hashes: &JsValue,
     ) -> Result<String, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let h = js_u32(h, "horizon")? as usize;
         let cap = js_u32(cap, "two-frontier cache cap")? as usize;
         let hashes = hashes
             .as_bool()
             .ok_or_else(|| js_error("expected boolean hash flag"))?;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0
             .admit_comparison(&pre.0, n, h, cap, hashes)
             .map_err(js_error)?;
         let r = self
             .0
-            .compare_response(
-                &pre.0,
-                &snapshot_ids(id_snapshot(suffix, n)?),
-                h,
-                cap,
-                hashes,
-            )
+            .compare_response(&pre.0, &take_stable_ids(suffix, n)?, h, cap, hashes)
             .map_err(js_error)?;
         serde_json::to_string(&r).map_err(js_error)
     }
@@ -191,11 +185,11 @@ impl NativeCausalLmSpanResponseRoute {
         suffix: &Uint32Array,
         h: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let h = js_u32(h, "horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0.input_count(&pre.0, n, h).map_err(js_error)?;
         self.0
-            .query_without_response(&pre.0, &snapshot_ids(id_snapshot(suffix, n)?), h)
+            .query_without_response(&pre.0, &take_stable_ids(suffix, n)?, h)
             .map(NativeCausalLmSpanQueryGenerator)
             .map_err(js_error)
     }
@@ -206,11 +200,11 @@ impl NativeCausalLmSpanResponseRoute {
         suffix: &Uint32Array,
         horizon: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let step = js_u32(horizon, "generation horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0.input_count(&pre.0, n, step).map_err(js_error)?;
         self.0
-            .query_generator(&pre.0, &snapshot_ids(id_snapshot(suffix, n)?), step)
+            .query_generator(&pre.0, &take_stable_ids(suffix, n)?, step)
             .map(NativeCausalLmSpanQueryGenerator)
             .map_err(js_error)
     }

@@ -171,9 +171,9 @@ impl NativeCausalLmSpanCommandRiskFit {
             .collect::<CausalLmResult<Vec<_>>>()?;
         let mut groups = BTreeMap::<usize, Sum>::new();
         for (c, terms) in self.cases.iter().zip(&features) {
-            if let (Some(s), Some(l)) = (c.score, c.role_nll) {
+            if let (Some(s), Some(l)) = (c.score, c.role_nll.as_ref()) {
                 let e = libm::exp(-s.abs());
-                let benefit = (c.closed_nll - l) * (e / ((1. + e) * (1. + e)));
+                let benefit = display(&c.closed_nll.difference(l), 1) * (e / ((1. + e) * (1. + e)));
                 for &(id, weight) in terms {
                     groups.entry(id).or_default().add(weight * benefit);
                 }
@@ -205,13 +205,9 @@ impl NativeCausalLmSpanCommandRiskFit {
             let active = opens(c, slope, winner);
             opened += usize::from(active && !c.opens(0));
             closed += usize::from(!active && c.opens(0));
-            let after = if active {
-                c.role_nll.expect("scored command has a role loss")
-            } else {
-                c.closed_nll
-            };
-            helped += usize::from(after < c.nll(0));
-            hurt += usize::from(after > c.nll(0));
+            let change = c.change(active);
+            helped += usize::from(change.is_lt());
+            hurt += usize::from(change.is_gt());
         }
         let gate = if winner > 0 {
             Some(self.gate.with_axis(

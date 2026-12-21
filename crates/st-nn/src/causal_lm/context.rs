@@ -15,6 +15,7 @@ pub use router::{
     QueryGeometryContext,
 };
 mod keyed_readout;
+pub(super) use keyed_readout::expansion::Partials as AnswerCost;
 pub use keyed_readout::{
     admit_paired_role_bank, prepare_paired_bound_role_origin,
     prepare_paired_bound_role_origin_with_route_policy, propose_paired_bound_role_backtracked_step,

@@ -2197,11 +2197,16 @@ impl NativeCausalLmBoundRoleArtifact {
     #[wasm_bindgen(js_name=withSpanSuccessorTrust)]
     pub fn with_span_successor_trust(
         &self,
-        feature: &str,
+        feature: &JsString,
         marker: &JsValue,
         anchors: &Uint32Array,
     ) -> Result<Self, JsValue> {
-        self.with_span_successor_trust_transfer(feature, marker, anchors, "sigmoid")
+        self.with_span_successor_trust_transfer(
+            feature,
+            marker,
+            anchors,
+            &JsString::from("sigmoid"),
+        )
     }
     #[wasm_bindgen(getter,js_name=spanSuccessorTrustWindowJson)]
     pub fn span_successor_trust_window_json(&self) -> Result<String, JsValue> {
@@ -2228,19 +2233,19 @@ impl NativeCausalLmBoundRoleArtifact {
     #[wasm_bindgen(js_name=withSpanSuccessorTrustTransfer)]
     pub fn with_span_successor_trust_transfer(
         &self,
-        feature: &str,
+        feature: &JsString,
         marker: &JsValue,
         anchors: &Uint32Array,
-        transfer: &str,
+        transfer: &JsString,
     ) -> Result<Self, JsValue> {
         id_count_between(anchors, 2, 2)?;
         let aa = snapshot_ids(id_snapshot(anchors, 2)?);
         self.0
             .with_span_successor_trust_transfer(
-                feature,
+                &bounded_json_string_from_js(feature, 32, "trust feature")?,
                 js_u32(marker, "trust marker")? as usize,
                 [aa[0], aa[1]],
-                transfer,
+                &bounded_json_string_from_js(transfer, 32, "trust transfer")?,
             )
             .map(Self)
             .map_err(js_error)

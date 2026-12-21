@@ -1,6 +1,7 @@
 //! Learn a bounded hard routing threshold from counterfactual teacher-forced losses.
 use super::super::continuation::raw_score;
 use super::*;
+use crate::causal_lm::context::keyed_readout::expansion::Partials;
 use crate::causal_lm::{span_command::TICK_SCALE, sum::Sum};
 
 use crate::causal_lm::span_delegate_response::NativeCausalLmSpanDelegateResponse as FrozenResponse;
@@ -16,8 +17,8 @@ struct Case {
     slot: Option<DeclarationSlot>,
     values: Option<crate::causal_lm::span_command::value::ValueContrast>,
     score: Option<f64>,
-    closed_nll: f64,
-    role_nll: Option<f64>,
+    closed_nll: Partials,
+    role_nll: Option<Partials>,
 }
 
 impl Case {
@@ -25,12 +26,17 @@ impl Case {
         self.score
             .is_some_and(|s| s > f64::from(ticks) / TICK_SCALE)
     }
-    fn nll(&self, ticks: i16) -> f64 {
-        if self.opens(ticks) {
-            self.role_nll.expect("scored command has a role loss")
+    fn cost(&self, open: bool) -> &Partials {
+        if open {
+            self.role_nll
+                .as_ref()
+                .expect("scored command has a role loss")
         } else {
-            self.closed_nll
+            &self.closed_nll
         }
+    }
+    fn change(&self, open: bool) -> std::cmp::Ordering {
+        self.cost(open).compare(self.cost(self.opens(0)))
     }
 }
 
@@ -82,28 +88,43 @@ pub struct CausalLmSpanCommandRiskUpdate {
     pub gate: Option<NativeCausalLmSpanCommandGate>,
 }
 
-fn mean(xs: &[f64]) -> f64 {
-    let mut s = Sum::default();
+#[cfg(test)]
+fn mean(xs: &[f64]) -> Partials {
+    let mut s = Partials::default();
     for &x in xs {
-        s.add(x);
+        s.add_token(xs.len(), [x]);
     }
-    s.mean(xs.len() as u64)
+    s
 }
 
-fn loss(z: &Tensor, id: usize) -> CausalLmResult<f64> {
+fn display(cost: &Partials, count: usize) -> f64 {
+    cost.answer_mean(count)
+}
+
+fn loss(z: &Tensor, id: usize, len: usize, cost: &mut Partials) -> CausalLmResult<f64> {
     let row = z.data();
     if id >= row.len() || row.iter().any(|x| !x.is_finite()) {
         return Err("invalid command-risk logit row".into());
     }
-    Ok(raw_score(row, id).nll)
+    let score = raw_score(row, id);
+    // Per-token display NLL can lose the entire target shift in a large row.
+    cost.add_token(
+        len,
+        [
+            f64::from(row[score.top]),
+            -f64::from(row[id]),
+            score.centered_log_partition,
+        ],
+    );
+    Ok(score.nll)
 }
 
-fn risk(cases: &[Case], t: i16) -> f64 {
-    let mut s = Sum::default();
+fn risk(cases: &[Case], t: i16) -> Partials {
+    let mut s = Partials::default();
     for c in cases {
-        s.add(c.nll(t));
+        s.accumulate(c.cost(c.opens(t)));
     }
-    s.mean(cases.len() as u64)
+    s
 }
 
 fn select(cases: &[Case], limit: i16, protects: impl Fn(i16) -> bool) -> (i16, usize, f64, f64) {
@@ -119,15 +140,20 @@ fn select(cases: &[Case], limit: i16, protects: impl Fn(i16) -> bool) -> (i16, u
     candidates.sort_unstable_by_key(|&t| (t.unsigned_abs(), t));
     candidates.dedup();
     let before = risk(cases, 0);
-    let (mut ticks, mut best) = (0, before);
+    let (mut ticks, mut best) = (0, before.clone());
     for &t in &candidates {
         let v = risk(cases, t);
-        if v < best {
+        if v.compare(&best).is_lt() {
             ticks = t;
             best = v;
         }
     }
-    (ticks, candidates.len() + 1, before, best)
+    (
+        ticks,
+        candidates.len() + 1,
+        display(&before, cases.len()),
+        display(&best, cases.len()),
+    )
 }
 
 impl NativeCausalLmBoundRoleArtifact {
@@ -227,6 +253,9 @@ impl NativeCausalLmSpanCommandRiskFit {
             &self.gate,
             (SpanCommandMode::Geometry, None),
         )?;
+        let mut base_cost = Partials::default();
+        let mut response_cost = Partials::default();
+        let mut role_cost = Partials::default();
         let mut base_nll = Vec::with_capacity(k);
         let mut response_nll = response
             .filter(|_| command.score.is_some())
@@ -246,11 +275,11 @@ impl NativeCausalLmSpanCommandRiskFit {
             let mut role = Vec::with_capacity(k);
             for &id in targets {
                 let (b, r) = g.observe_route_teacher(id, |hidden, mut base, z| {
-                    let b = loss(&base, id)?;
-                    let r = loss(&z, id)?;
+                    let b = loss(&base, id, k, &mut base_cost)?;
+                    let r = loss(&z, id, k, &mut role_cost)?;
                     if let Some((expert, record)) = response.zip(response_nll.as_mut()) {
                         expert.apply(hidden.data(), base.data_mut())?;
-                        record.push(loss(&base, id)?);
+                        record.push(loss(&base, id, k, &mut response_cost)?);
                     }
                     Ok((b, r))
                 })?;
@@ -261,7 +290,7 @@ impl NativeCausalLmSpanCommandRiskFit {
         } else {
             let mut g = BaseCursor::new(prefix.cache.query_without_readout(suffix)?);
             for &id in targets {
-                base_nll.push(loss(&g.teacher_row(id)?, id)?);
+                base_nll.push(loss(&g.teacher_row(id)?, id, k, &mut base_cost)?);
             }
             None
         };
@@ -277,8 +306,12 @@ impl NativeCausalLmSpanCommandRiskFit {
                 values: slot
                     .filter(|_| self.capture_values && command.score.is_some())
                     .map(DeclaredValues::contrast),
-                closed_nll: mean(response_nll.as_deref().unwrap_or(&base_nll)),
-                role_nll: role_nll.as_deref().map(mean),
+                closed_nll: if response_nll.is_some() {
+                    response_cost
+                } else {
+                    base_cost
+                },
+                role_nll: role_nll.as_ref().map(|_| role_cost),
             },
         );
         self.decisions += k;
@@ -323,8 +356,8 @@ impl NativeCausalLmSpanCommandRiskFit {
             decisions: self.decisions,
             opened: count(&|c| !c.opens(0) && c.opens(ticks)),
             closed: count(&|c| c.opens(0) && !c.opens(ticks)),
-            helped: count(&|c| c.nll(ticks) < c.nll(0)),
-            hurt: count(&|c| c.nll(ticks) > c.nll(0)),
+            helped: count(&|c| c.change(c.opens(ticks)).is_lt()),
+            hurt: count(&|c| c.change(c.opens(ticks)).is_gt()),
             before_mean_nll,
             deployed_mean_nll,
             status: if gate.is_some() {
@@ -347,8 +380,8 @@ mod tests {
             slot: None,
             values: None,
             score: s,
-            closed_nll: b,
-            role_nll: s.map(|_| r),
+            closed_nll: mean(&[b]),
+            role_nll: s.map(|_| mean(&[r])),
         }
     }
     #[test]
@@ -369,12 +402,12 @@ mod tests {
                 let exhaustive = (-limit..=limit)
                     .min_by(|&x, &y| {
                         risk(&a, x)
-                            .total_cmp(&risk(&a, y))
+                            .compare(&risk(&a, y))
                             .then_with(|| (x.abs(), x).cmp(&(y.abs(), y)))
                     })
                     .unwrap();
                 assert_eq!(best, exhaustive);
-                assert_eq!(after, risk(&a, exhaustive));
+                assert_eq!(after, display(&risk(&a, exhaustive), a.len()));
             }
             a.pop();
         }

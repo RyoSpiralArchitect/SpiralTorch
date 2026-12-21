@@ -354,7 +354,8 @@ impl NativeCausalLmBoundRoleArtifact {
         if let Some(selector) = selector {
             selector.admit(self, inv.policy)?;
         }
-        let p = self.query_span(inv.policy.query())?;
+        // The deployed readout can carry trust settings not present during selection.
+        let p = readout.query_span(inv.policy.query())?;
         let (layout, candidates) = prepared::Layout::inspect(inv, ids, p, selector.is_some());
         let selection = selector
             .zip(candidates)

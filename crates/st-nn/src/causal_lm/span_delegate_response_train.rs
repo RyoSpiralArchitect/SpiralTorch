@@ -1,6 +1,7 @@
 //! One negative full-softmax gradient direction, fitted on the frozen base rows.
 //! Gain trials reuse sparse masses and score the exact rounded columns used by inference.
 use super::*;
+use crate::causal_lm::context::AnswerCost;
 #[cfg(test)]
 use crate::causal_lm::Tensor;
 use std::collections::BTreeSet;
@@ -32,6 +33,9 @@ pub struct CausalLmDelegateResponseReport {
     pub before_mean_nll: f64,
     pub deployed_mean_nll: f64,
     pub regularized_loss: f64,
+    /// Differences are computed before rounding the two absolute means.
+    pub mean_nll_change: f64,
+    pub regularized_loss_change: f64,
     pub deployed_id: Option<String>,
     pub status: &'static str,
 }
@@ -41,12 +45,12 @@ pub struct CausalLmDelegateResponseUpdate {
 }
 
 struct Sample {
+    partition: storage::FullPartition,
     x: Vec<f64>,
     mass: Vec<f64>,
     base: Vec<f32>,
     label: usize,
-    nll: f64,
-    weight: f64,
+    tokens: usize,
 }
 struct Line {
     s: Sample,
@@ -56,7 +60,7 @@ const L2: f64 = 1. / 32.;
 
 fn sample(
     v: &Decision,
-    weight: f64,
+    tokens: usize,
     ids: &[usize],
     mode: DelegateFeatures,
 ) -> CausalLmResult<Sample> {
@@ -65,32 +69,32 @@ fn sample(
     let label = ids
         .binary_search(&v.target)
         .map_err(|_| "unknown training target")?;
-    let nll = partition.nll(base[label]);
     Ok(Sample {
+        partition,
         x: mode.input(&v.hidden)?,
         mass,
         base,
         label,
-        nll,
-        weight,
+        tokens,
     })
 }
 
-fn delta(l: &Line, t: u16) -> CausalLmResult<f64> {
+fn trial(l: &Line, t: u16) -> CausalLmResult<[f64; 4]> {
     let mut den = Sum::default();
-    let mut label_delta = 0.;
+    let mut label = l.s.base[l.s.label];
     for (i, (&p, &z)) in l.s.mass.iter().zip(&l.s.base).enumerate() {
-        let change = f64::from(shifted(z, l.d[i], t)?) - f64::from(z);
+        let next = shifted(z, l.d[i], t)?;
+        let change = f64::from(next) - f64::from(z);
         den.add(p * libm::expm1(change));
         if i == l.s.label {
-            label_delta = change
+            label = next;
         }
     }
-    let v = libm::log1p(den.value()) - label_delta;
-    if !v.is_finite() {
+    let log_mass_change = libm::log1p(den.value());
+    if !log_mass_change.is_finite() {
         return Err("invalid full-vocabulary response trial".into());
     }
-    Ok(v)
+    Ok(l.s.partition.terms(label, log_mass_change))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,28 +130,30 @@ pub(crate) fn fit(
     }
     let mut grad = vec![vec![Sum::default(); dim]; ids.len()];
     let mut samples = vec![];
-    let mut initial = Sum::default();
+    let mut initial = AnswerCost::default();
     for c in cases {
-        if c.decisions.is_empty() {
-            return Err("empty delegate answer".into());
+        if !(1..=crate::causal_lm::NativeCausalLmSpanCommandFit::MAX_ANSWER)
+            .contains(&c.decisions.len())
+        {
+            return Err("invalid delegate answer length".into());
         }
         let weight = 1. / (cases.len() as f64 * c.decisions.len() as f64);
         for d in &c.decisions {
             if d.hidden.len() != width || d.logits.vocabulary() != vocab {
                 return Err("bad retained delegate shape".into());
             }
-            let s = sample(d, weight, &ids, mode)?;
+            let s = sample(d, c.decisions.len(), &ids, mode)?;
             for (i, g) in grad.iter_mut().enumerate() {
                 let coef = weight * (f64::from((i == s.label) as u8) - s.mass[i]);
                 for (out, &x) in g.iter_mut().zip(&s.x) {
                     out.add(coef * x)
                 }
             }
-            initial.add(weight * s.nll);
+            initial.add_token(s.tokens, s.partition.terms(s.base[s.label], 0.));
             samples.push(s);
         }
     }
-    let before = initial.value();
+    let count = cases.len();
     let decisions = samples.len();
     let peak = grad
         .iter()
@@ -158,7 +164,8 @@ pub(crate) fn fit(
         return Err("nonfinite response gradient".into());
     }
     let mut packed = vec![];
-    let (mut best, mut raw, mut winner, mut trials) = (before, before, 0u16, 1usize);
+    let (mut best, mut deployed) = (initial.clone(), initial.clone());
+    let (mut winner, mut trials) = (0u16, 1usize);
     let limit = (max_gain * SCALE).floor() as u16;
     if limit > 0 && peak > 0. {
         for (&id, g) in ids.iter().zip(&grad) {
@@ -188,16 +195,17 @@ pub(crate) fn fit(
             }
             prev = t;
             trials += 1;
-            let mut diff = Sum::default();
+            let mut absolute = AnswerCost::default();
             for l in &lines {
-                diff.add(l.s.weight * delta(l, t)?)
+                absolute.add_token(l.s.tokens, trial(l, t)?);
             }
-            let nll = before + diff.value();
+            // Use one unrounded objective for admission, reporting and signed changes.
             let g = f64::from(t) / SCALE;
-            let loss = nll + 0.5 * L2 * g * g;
-            if loss < best && nll < before {
-                best = loss;
-                raw = nll;
+            let mut penalized = absolute.clone();
+            penalized.add_mean_penalty(count, 0.5 * L2 * g * g);
+            if penalized.compare(&best).is_lt() {
+                best = penalized;
+                deployed = absolute;
                 winner = t
             }
         }
@@ -218,6 +226,7 @@ pub(crate) fn fit(
             rows: packed,
         })?)
     };
+    let gain = f64::from(winner) / SCALE;
     Ok(CausalLmDelegateResponseUpdate {
         report: CausalLmDelegateResponseReport {
             schema: "spiraltorch.delegate_response_fit.v1",
@@ -231,10 +240,12 @@ pub(crate) fn fit(
             max_gain,
             l2: L2,
             ticks: winner,
-            gain: f64::from(winner) / SCALE,
-            before_mean_nll: before,
-            deployed_mean_nll: raw,
-            regularized_loss: best,
+            gain,
+            before_mean_nll: initial.answer_mean(count),
+            deployed_mean_nll: deployed.answer_mean(count),
+            regularized_loss: best.answer_mean(count),
+            mean_nll_change: deployed.difference(&initial).answer_mean(count),
+            regularized_loss_change: best.difference(&initial).answer_mean(count),
             deployed_id: response.as_ref().map(|a| a.artifact_id().into()),
             status: if winner != 0 {
                 "accepted"
@@ -263,7 +274,7 @@ mod tests {
             target: 2,
             logits: Tensor::from_vec(1, 5, z.clone()).unwrap().into(),
         };
-        let s = sample(&d, 0.5, &[0, 2, 3], DelegateFeatures::HiddenAffine).unwrap();
+        let s = sample(&d, 2, &[0, 2, 3], DelegateFeatures::HiddenAffine).unwrap();
         let l = Line {
             s,
             d: vec![-0.35, 0.52, -0.12],
@@ -273,7 +284,8 @@ mod tests {
             for (j, id) in [0, 2, 3].into_iter().enumerate() {
                 a[id] = (f64::from(a[id]) + f64::from(t) * l.d[j] / 1024.) as f32;
             }
-            assert!((delta(&l, t).unwrap() - (nll(&a, 2) - nll(&z, 2))).abs() < 2e-12);
+            let deployed: f64 = trial(&l, t).unwrap().into_iter().sum();
+            assert!((deployed - nll(&a, 2)).abs() < 2e-12);
         }
     }
     #[test]

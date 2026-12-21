@@ -57,6 +57,14 @@ impl Successor {
         Ok(())
     }
 
+    fn left_mass(self, address: impl FnOnce() -> CausalLmResult<f64>) -> CausalLmResult<f64> {
+        if matches!(self.mode, Mode::UniformLogit | Mode::UniformEmbedding) {
+            Ok(0.5)
+        } else {
+            Ok((1. + address()?) * 0.5)
+        }
+    }
+
     fn columns(
         self,
         left: usize,
@@ -68,10 +76,8 @@ impl Successor {
         // endpoint leave the ended side's mass unassigned rather than renormalizing.
         let p = if left == right {
             1.
-        } else if matches!(self.mode, Mode::UniformLogit | Mode::UniformEmbedding) {
-            0.5
         } else {
-            (1. + address()?) * 0.5
+            self.left_mass(address)?
         };
         Ok([
             (left, if left == delimiter { 0. } else { p }),
@@ -118,6 +124,38 @@ impl SuccessorBasis {
 }
 
 impl StoredSuffixReadout {
+    // Validate a copy label against the initial addresses. A teacher token can
+    // eliminate the addressed alternative and leave the other as sole survivor.
+    pub(in super::super) fn check_copy_source(
+        self,
+        origin: &NativeCausalLmBoundRoleReadout,
+        body: &[usize],
+    ) -> CausalLmResult<()> {
+        let span = self.value_spans.ok_or("missing copy span")?;
+        let cue = origin.layout().0.role_route()?.selector.position;
+        let (before, [left, right]) = origin
+            .post_cue_recent(cue)
+            .and_then(|s| span.source_values(s))
+            .ok_or("missing copy values")?;
+        let keys = origin
+            .bound_keys_before(before)
+            .ok_or("missing copy keys")?;
+        let p = self
+            .successor
+            .ok_or("missing copy successor")?
+            .left_mass(|| {
+                self.occurrence_origin
+                    .and_then(|o| o.key_value)
+                    .ok_or("missing copy key address")?
+                    .address(origin, keys)
+            })?;
+        if (p > 0. && body == left) || (p < 1. && body == right) {
+            Ok(())
+        } else {
+            Err("copy target is not the addressed source".into())
+        }
+    }
+
     pub(in super::super) fn successor_basis(
         self,
         view: &NativeCausalLmBoundRoleReadout,

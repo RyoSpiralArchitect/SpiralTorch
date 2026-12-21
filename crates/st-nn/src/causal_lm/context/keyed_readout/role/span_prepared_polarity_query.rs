@@ -228,6 +228,7 @@ impl NativeCausalLmPreparedPolarityQuery {
                 "selector does not belong to the prepared polarity query's source fit".into(),
             );
         }
+        readout.query_span(self.layout.policy.query())?;
         let selection = self
             .projection
             .as_ref()

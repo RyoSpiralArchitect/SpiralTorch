@@ -166,6 +166,7 @@ impl NativeCausalLmSpanTapDeployment {
         n: usize,
         horizon: usize,
     ) -> CausalLmResult<usize> {
+        self.readout().query_span(inventory.policy.query())?;
         selector.input_count(&self.source, inventory, n, horizon)
     }
     /// Select on the original head; bind and decode with the updated one.

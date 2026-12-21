@@ -443,7 +443,7 @@ impl NativeCausalLmBoundRoleArtifact {
         let sig = s
             .successor_trust
             .ok_or("missing source trust")?
-            .signal(s, v, decision - 1)?;
+            .signal(s, origin, 0)?;
         let eligible = s.successor_basis(v, decision - 1)?.is_some();
         Ok(CausalLmSpanTrustObservation {
             schema: "spiraltorch.span_source_trust_observation.v1",
