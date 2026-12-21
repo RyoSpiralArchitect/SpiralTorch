@@ -13,11 +13,26 @@ pub(super) struct RouterSum {
 }
 
 impl RouterSum {
+    /// The same unsigned digits contribute with opposite signs to the two logits.
+    pub(super) fn exchange(&mut self, other: &mut Self, factors: [f32; 4]) {
+        Self::product_words(factors, |index, digit, negative| {
+            self.word(index, digit, negative);
+            other.word(index, digit, !negative);
+        });
+    }
+
+    #[cfg(test)]
     pub(super) fn product(&mut self, factors: [f32; 4], subtract: bool) {
+        Self::product_words(factors, |index, digit, negative| {
+            self.word(index, digit, negative ^ subtract);
+        });
+    }
+
+    fn product_words(factors: [f32; 4], mut emit: impl FnMut(usize, u32, bool)) {
         debug_assert!(factors.iter().all(|x| x.is_finite()));
         debug_assert!((0.0..=1.0).contains(&factors[1]));
         debug_assert!((0.0..=1.0).contains(&factors[2]));
-        let mut negative = subtract;
+        let mut negative = false;
         let mut exponent = 608i32;
         let mut product = 1u128;
         for factor in factors {
@@ -38,14 +53,15 @@ impl RouterSum {
             }
             product *= u128::from(mantissa);
         }
+        // Four 24-bit significands plus at most 31 alignment bits fit in u128.
         let shift = exponent as usize;
-        for chunk in 0..3 {
-            let digit = (product >> (32 * chunk)) as u32;
-            let offset = shift + 32 * chunk;
-            self.word(offset / 32, digit << (offset % 32), negative);
-            if !offset.is_multiple_of(32) {
-                self.word(offset / 32 + 1, digit >> (32 - offset % 32), negative);
-            }
+        let aligned = product << (shift % 32);
+        for chunk in 0..4 {
+            emit(
+                shift / 32 + chunk,
+                (aligned >> (32 * chunk)) as u32,
+                negative,
+            );
         }
     }
 

@@ -59,6 +59,661 @@ declare module "spiraltorch-wasm" {
     export function alignCausalTargetsJson(input: string): string;
     /** Requires nn. Bind independently encoded prompt, content and training IDs; optional source offsets. */
     export function prepareCausalCompletionJson(input: string): string;
+    /** Requires nn. One immutable KV branch with a frozen query router. */
+    export class ProjectedQueryContext {
+        private constructor();
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        readonly lastWeights: Float32Array;
+        nextLogits(): Float32Array;
+        withMetricSuffix(ids: Uint32Array, coordinates: Float32Array, projection: Float32Array): ProjectedQueryContext;
+        withScoreSuffix(ids: Uint32Array, components: Float32Array, projection: Float32Array): ProjectedQueryContext;
+        free(): void;
+    }
+    export class CausalLmRouterLoss {
+        private constructor();
+        readonly loss: number;
+        readonly targetTokens: number;
+        /** Consumes this handle and transfers the gradient buffers. */
+        intoGradients(): ProjectedQueryGradients;
+        free(): void;
+    }
+    export class QueryGeometryAdamW {
+        private constructor();
+        router(): QueryGeometryRouter;
+        readonly steps: Uint32Array;
+        readonly revision: number;
+        readonly config: Float32Array;
+        step(loss: QueryGeometryLoss, gateRate: number, qkvRate: number, gateDecay: number, qkvDecay: number): QueryGeometryAdamW;
+        checkpoint(): QueryGeometryCheckpoint;
+        free(): void;
+    }
+    export class QueryGeometryCheckpoint {
+        private constructor();
+        readonly payload: Uint8Array;
+        readonly id: string;
+        free(): void;
+    }
+    /** Requires nn. Token and absolute position features use frozen embeddings. */
+    export class MetricEncoder {
+        private constructor();
+        product(right: MetricEncoder): MetricProduct;
+        withProductMetric(metric: 'poincare' | 'fisher_rao' | 'complex_projective'): MetricEncoder;
+        rotatedProjectivePlane(a: number, b: number, angle: number): MetricEncoder;
+        readonly productMetric: 'poincare' | 'fisher_rao' | 'complex_projective';
+        withChartSource(source: 'combined' | 'token' | 'position'): MetricEncoder;
+        withMaskedChartTokens(ids: Uint32Array): MetricEncoder;
+        readonly maskedChartTokens: Uint32Array;
+        readonly chartSource: 'combined' | 'token' | 'position';
+        withQueryPolicy(router: QueryGeometryRouter): MetricEncoder;
+        withoutQueryPolicy(): MetricEncoder;
+        readonly policyParameters: Float32Array | undefined;
+        readonly policyDecay: number | undefined;
+        readonly policyUsesEnergy: boolean | undefined;
+        forward(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
+        readonly parameters: Float32Array;
+        readonly rawGain: Float32Array;
+        readonly curvature: number;
+        readonly radius: number;
+        readonly layer: number;
+        readonly dimension: number;
+        coordinates(ids: Uint32Array, batch: number, steps: number): Float32Array;
+        logits(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): Float32Array;
+        lossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): MetricEncoderLoss;
+        prefill(prompt: Uint32Array, maxCacheValues: number): MetricEncoderContext;
+        free(): void;
+    }
+    /** Two selectable distance channels. The left encoder owns the decoder and policy. */
+    export class MetricProduct {
+        private constructor();
+        forward(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
+        lossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss];
+        selectMetricGradients(windows: Uint32Array, batch: number, windowLength: number, factor: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProductMetricChoice];
+        fitMetricPolicy(windows: Uint32Array, batch: number, windowLength: number, factor: number, steps: number, interceptRate: number, slopeRate: number, labels?: Int32Array | null): ProductMetricFit;
+        raceMetricPolicy(windows: Uint32Array, batch: number, windowLength: number, factor: number, steps: number, interceptRate: number, slopeRate: number, labels?: Int32Array | null): ProductMetricRace;
+        budgetMetricPolicy(windows: Uint32Array, batch: number, windowLength: number, factor: number, budget: number, interceptRate: number, slopeRate: number, labels?: Int32Array | null): ProductMetricBudget;
+        trackMetricPolicy(factor: number, switchCost: number): ProductMetricTracker;
+        policyBank(factor: number, suffixLen: number, separateGates: boolean): ProductMetricBank;
+        probeProjectivePlane(windows: Uint32Array, batch: number, windowLength: number, factor: number, a: number, b: number, radius: number, labels?: Int32Array | null): ProjectivePlaneProbe;
+        adaptiveProjectiveGradients(windows: Uint32Array, batch: number, windowLength: number, factor: number, a: number, b: number, radius: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProjectivePlaneProbe | null];
+        selectProjectiveGradients(windows: Uint32Array, batch: number, windowLength: number, factor: number, radius: number, maxPlanes: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProjectivePlaneChoice];
+        searchProjectiveTangent(windows: Uint32Array, batch: number, windowLength: number, factor: number, radius: number, labels?: Int32Array | null): [MetricEncoderLoss, MetricEncoderLoss, ProjectiveTangentStep];
+        prefill(prompt: Uint32Array, maxCacheValues: number): MetricProductContext;
+        free(): void;
+    }
+    /** The chart getter returns a separately owned handle. */
+    export class ProductMetricAlignment {
+        private constructor();
+        readonly chart: MetricEncoder;
+        readonly applied: boolean;
+        readonly protectedRank: number;
+        readonly pairedTokens: number;
+        readonly beforeSquared: number;
+        readonly proposalSquared: number;
+        readonly anchorDrift: number;
+        free(): void;
+    }
+    /** Each encoder getter returns a separately owned handle. */
+    export class ProductMetricRecall {
+        private constructor();
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly source: string;
+        readonly nearestSquared: number | undefined;
+        readonly rivalSquared: number | undefined;
+        free(): void;
+    }
+    /** The bank getter returns an independently owned handle. */
+    export class ProductMetricRefinement {
+        private constructor();
+        readonly initialLoss: number;
+        readonly finalLoss: number;
+        readonly appliedSteps: number;
+        readonly committedMargin: number | undefined;
+        readonly bank: ProductMetricBank;
+        readonly metric: string;
+        readonly before: number;
+        readonly proposal: number;
+        readonly gradientNorm: number;
+        readonly protectedRank: number;
+        readonly anchorDrift: number;
+        readonly trials: number;
+        readonly radiiTried: number;
+        readonly appliedMarginScope: "mean" | "per_prompt" | undefined;
+        readonly appliedRadius: number;
+        readonly rankRejections: number;
+        readonly retainedMargin: number | undefined;
+        readonly referenceRank: number | undefined;
+        readonly visibleFraction: number | undefined;
+        readonly unseenNorm: number | undefined;
+        readonly visibilityRejections: number;
+        readonly marginGradientNorm: number | undefined;
+        readonly marginCosine: number | undefined;
+        readonly marginConflicts: number | undefined;
+        readonly applied: boolean;
+        free(): void;
+    }
+    export class RankedChartSession {
+        private constructor();
+        readonly bank: ProductMetricBank;
+        readonly last: ProductMetricRefinement | undefined;
+        readonly appliedSteps: number;
+        readonly remainingSteps: number;
+        readonly committedMargin: number;
+        advance(windows: Uint32Array, batch: number, windowLength: number): RankedChartSession;
+        free(): void;
+    }
+    /** Free both recalled encoders separately from each bank. */
+    export class ProductMetricBank {
+        private constructor();
+        checkpoint(): QueryGeometryCheckpoint;
+        restoreCheckpoint(payload: Uint8Array, expectedId: string): ProductMetricBank;
+        readonly factor: number;
+        readonly suffixLen: number;
+        readonly separateGates: boolean;
+        readonly refinements: number;
+        readonly contexts: number;
+        readonly steps: number;
+        readonly forwardPasses: number;
+        readonly metrics: string[];
+        readonly losses: Float32Array;
+        readonly selected: number;
+        recall(prompt: Uint32Array): [MetricEncoder, MetricEncoder];
+        rankedChartSession(prompts: Uint32Array, promptBatch: number, promptLength: number, radius: number, retain: number, anchors?: Uint32Array | null, anchorBatch?: number, anchorLength?: number, maxUnseenNorm?: number, marginSteering?: number, marginScope?: "mean" | "per_prompt" | "paired"): RankedChartSession;
+        prefill(prompt: Uint32Array, maxCacheValues: number): MetricProductContext;
+        refineChart(windows: Uint32Array, batch: number, windowLength: number, radius: number): ProductMetricRefinement;
+        refineChartProtected(windows: Uint32Array, batch: number, windowLength: number, anchors: Uint32Array, anchorBatch: number, anchorLength: number, radius: number): ProductMetricRefinement;
+        refineChartRanked(windows: Uint32Array, batch: number, windowLength: number, prompts: Uint32Array, promptBatch: number, promptLength: number, radius: number, retain: number, anchors?: Uint32Array | null, anchorBatch?: number, anchorLength?: number, maxUnseenNorm?: number, marginSteering?: number, marginScope?: "mean" | "per_prompt" | "paired", maxSteps?: number): ProductMetricRefinement;
+        alignChart(chart: MetricEncoder, aliases: Uint32Array, anchors: Uint32Array, ridge: number): ProductMetricAlignment;
+        alignViews(chart: MetricEncoder, first: Uint32Array, second: Uint32Array, ridge: number): ProductMetricAlignment;
+        recallNearby(prompt: Uint32Array, chart: MetricEncoder, maxSquared: number, minGap: number): ProductMetricRecall;
+        step(windows: Uint32Array, batch: number, windowLength: number, interceptRate: number, slopeRate: number): ProductMetricBank;
+        free(): void;
+    }
+    /** A step creates a new tracker. Free all handles separately. */
+    export class ProductMetricTracker {
+        private constructor();
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly factor: number;
+        readonly switchCost: number;
+        readonly metrics: string[];
+        readonly losses: Float32Array;
+        readonly credit: Float64Array;
+        readonly selected: number;
+        readonly steps: number;
+        readonly switches: number;
+        readonly forwardPasses: number;
+        readonly targetTokens: number;
+        step(windows: Uint32Array, batch: number, windowLength: number, interceptRate: number, slopeRate: number, labels?: Int32Array | null): ProductMetricTracker;
+        free(): void;
+    }
+    /** Free the search and each returned encoder independently of the budget. */
+    export class ProductMetricBudget {
+        private constructor();
+        readonly search: ProductMetricRace;
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly horizons: Uint32Array;
+        readonly continuation: Float32Array;
+        readonly reusedEndpoint: boolean;
+        readonly forwardPasses: number;
+        readonly backwardPasses: number;
+        free(): void;
+    }
+    /** Per-candidate updates and concatenated losses. Free each encoder separately. */
+    export class ProductMetricRace {
+        private constructor();
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly metrics: string[];
+        readonly updates: Uint32Array;
+        readonly trace: Float32Array;
+        readonly selected: number;
+        readonly targetTokens: number;
+        readonly forwardPasses: number;
+        readonly backwardPasses: number;
+        free(): void;
+    }
+    /** Free both encoder handles independently of the fit. */
+    export class ProductMetricFit {
+        private constructor();
+        readonly left: MetricEncoder;
+        readonly right: MetricEncoder;
+        readonly metrics: string[];
+        readonly trace: Float32Array;
+        readonly losses: Float32Array;
+        readonly selected: number;
+        readonly steps: number;
+        readonly targetTokens: number;
+        readonly forwardPasses: number;
+        readonly backwardPasses: number;
+        free(): void;
+    }
+    export class ProductMetricChoice {
+        private constructor();
+        /** Free the returned handle independently. */
+        readonly encoder: MetricEncoder;
+        readonly metrics: string[];
+        readonly losses: Float32Array;
+        readonly selected: number;
+        readonly targetTokens: number;
+        readonly forwardPasses: number;
+        free(): void;
+    }
+    export class ProjectiveTangentStep {
+        private constructor();
+        /** Free the returned handle independently. */
+        readonly encoder: MetricEncoder;
+        readonly targetTokens: number;
+        readonly gradientNorm: number;
+        readonly forwardPasses: number;
+        readonly backwardPasses: number;
+        readonly lengths: Float64Array;
+        readonly losses: Float32Array;
+        readonly selected: number;
+        free(): void;
+    }
+    export class ProjectivePlaneChoice {
+        private constructor();
+        readonly axes: Uint32Array;
+        readonly candidates: number;
+        readonly initialGradient: number;
+        /** Free the returned handle independently when present. */
+        readonly probe: ProjectivePlaneProbe | undefined;
+        free(): void;
+    }
+    export class ProjectivePlaneProbe {
+        private constructor();
+        /** Free the returned handle independently. */
+        readonly encoder: MetricEncoder;
+        readonly losses: Float32Array;
+        readonly targetTokens: number;
+        readonly angularCurvature: number;
+        readonly angle: number;
+        free(): void;
+    }
+    export class MetricProductContext {
+        private constructor();
+        readonly lastWeights: Float32Array;
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        nextLogits(): Float32Array;
+        withSuffix(ids: Uint32Array): MetricProductContext;
+        free(): void;
+    }
+    export class MetricEncoderLoss {
+        private constructor();
+        projectivePlaneGradient(a: number, b: number): number;
+        projectiveTangentGradients(): Float32Array;
+        sgdProjectiveTangent(rate: number, maxNorm: number): MetricEncoder;
+        sgdProjectivePlane(a: number, b: number, rate: number): MetricEncoder;
+        readonly policyGradients: Float32Array | undefined;
+        sgdPolicy(interceptRate: number, slopeRate: number): MetricEncoder;
+        sgdJoint(parameterRate: number, gainRate: number, curvatureRate: number, policyRate: number): MetricEncoder;
+        readonly loss: number;
+        readonly targetTokens: number;
+        readonly gradients: Float32Array;
+        readonly rawGainGradients: Float32Array;
+        readonly curvatureGradient: number;
+        sgd(parameterRate: number, gainRate: number, curvatureRate: number): MetricEncoder;
+        free(): void;
+    }
+    export class MetricEncoderContext {
+        private constructor();
+        readonly lastWeights: Float32Array;
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        nextLogits(): Float32Array;
+        withSuffix(ids: Uint32Array): MetricEncoderContext;
+        free(): void;
+    }
+    /** Requires nn. Intercept first: [heads,1+headDim] for queryGeometry, [heads,2] for queryEnergy. */
+    export class QueryGeometryRouter {
+        private constructor();
+        readonly rawGain: number;
+        withRawGain(rawGain: number): QueryGeometryRouter;
+        readonly selfBias: number;
+        withSelfBias(bias: number): QueryGeometryRouter;
+        blend(second: QueryGeometryRouter, third: QueryGeometryRouter, parameters: Float32Array): QueryGeometryBlend;
+        adamw(beta1: number, beta2: number, epsilon: number): QueryGeometryAdamW;
+        checkpoint(): QueryGeometryCheckpoint;
+        readonly qkvWeights: Float32Array;
+        qkvLossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): QueryGeometryLoss;
+        /** Final targets of each adjacent pair are mutual rivals. pairMix in [0,1]. */
+        pairedLossGradients(windows: Uint32Array, batch: number, windowLength: number, pairMix: number): QueryGeometryLoss;
+        readonly usesInnovationEnergy: boolean;
+        readonly usesSourceEnergy: boolean;
+        withSignedSourceEnergy(): QueryGeometryRouter;
+        readonly scoreBasis: string;
+        withScoreBasis(basis: string): QueryGeometryRouter;
+        readonly sourceAxis: number | undefined;
+        withSignedSourceAxis(axis: number): QueryGeometryRouter;
+        prefixEnergy(ids: Uint32Array, batch: number, steps: number): Float32Array;
+        prefixFeatures(ids: Uint32Array, batch: number, steps: number): Float32Array;
+        prefixPivot(ids: Uint32Array, batch: number, steps: number): Float64Array;
+        pivotLogits(pivot: Float64Array): Float64Array;
+        static energyBatchOrder(energies: Float32Array, batchSize: number): Uint32Array;
+        static energyStrata(energies: Float32Array, batchSize: number): Uint32Array;
+        readonly parameters: Float32Array;
+        forward(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
+        lossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): QueryGeometryLoss;
+        prefill(prompt: Uint32Array, maxCacheValues: number): QueryGeometryContext;
+        free(): void;
+    }
+    export class QueryBindingCalibration {
+        private constructor();
+        readonly gain: number;
+        readonly informativeRows: number;
+        readonly weights: Float32Array;
+        free(): void;
+    }
+    export type QueryCueStatus = "eligible" | "no_projection" | "sparse_both" | "sparse_positive" | "sparse_negative" | "flat" | "inverted";
+    export interface QueryCueSupport {
+        pooled: QueryCueStatus;
+        lags: { lag: number; positives: number; negatives: number; status: QueryCueStatus }[];
+    }
+    export class QueryBindingReadout {
+        private constructor();
+        readonly itemMassGain: number;
+        readonly itemMassMix: number;
+        calibrateAdaptiveItemMass(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number): QueryBindingReadout;
+        readonly usesCueMatch: boolean;
+        readonly usesCueExcess: boolean;
+        cueLiftWeights(ids: Uint32Array, batch: number, steps: number, cue: number): Float32Array;
+        forwardWithCue(ids: Uint32Array, batch: number, steps: number, cue: number): [Float32Array, Float32Array, Float32Array, Uint32Array];
+        calibrateExcessItemMass(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number): QueryBindingReadout;
+        readonly hasCueCalibration: boolean;
+        readonly calibratedCueLags: Uint32Array;
+        readonly cueSwap: Uint32Array;
+        withCueSwap(start: number, span: number): QueryBindingReadout;
+        readonly cueSites: Uint32Array;
+        withCueSwapSite(start: number, span: number, offset: number): QueryBindingReadout;
+        readonly cueRouteWeight: number | undefined;
+        readonly cueRouteFields: Uint32Array;
+        readonly recordContrastGain: number;
+        readonly recordMassMix: number;
+        readonly recordAliasRule: 'mentioned' | 'pair_first' | undefined;
+        readonly recordAliasGain: number;
+        readonly recordBoundaryRule: 'uniform' | 'radial' | 'reverse' | 'signed_linear' | 'signed_mobius' | 'signed_geometric_mobius' | undefined;
+        readonly recordBoundaryGain: number;
+        readonly recordBoundaryReject: number | undefined;
+        readonly recordBoundaryPivot: number | undefined;
+        readonly recordDirectionGain: number;
+        readonly usesFusedRecordDirection: boolean;
+        readonly recordDirectionPairs: Uint32Array;
+        readonly recordDirectionTriples: Uint32Array;
+        readonly recordQueryFieldAnchors: Uint32Array;
+        readonly recordQueryFieldContrasts: Uint32Array;
+        readonly recordQueryFieldRule: 'ambient' | 'parallel' | undefined;
+        readonly recordQueryFieldMaxTurn: number | undefined;
+        readonly recordQueryFallbackGain: number | undefined;
+        withRecordQueryFallback(field: QueryBindingReadout): QueryBindingReadout;
+        calibrateRecordQueryField(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, anchors: Uint32Array, contrasts: Uint32Array, max_turn: number, rule: 'ambient' | 'parallel'): QueryBindingReadout;
+        resolveRecordDirections(sources: Uint32Array, contrasts: Uint32Array): Uint32Array;
+        resolveRecordDirectionsWithDrift(sources: Uint32Array, contrasts: Uint32Array, max_turn: number): Uint32Array;
+        resolveRecordDirectionsWithRule(sources: Uint32Array, contrasts: Uint32Array, rule: 'strong_tangent' | 'cosine' | 'paired_cosine' | 'chord_cosine' | 'tangent_cosine' | 'tangent_agreement'): Uint32Array;
+        calibrateRecordDirection(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, pairs: Uint32Array): QueryBindingReadout;
+        calibrateFusedRecordDirection(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, pairs: Uint32Array): QueryBindingReadout;
+        calibrateGuardedRecordDirection(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, sources: Uint32Array, contrasts: Uint32Array, max_turn: number): QueryBindingReadout;
+        calibrateNearbyRecordDirection(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, sources: Uint32Array, contrasts: Uint32Array, max_turn: number): QueryBindingReadout;
+        calibrateTransportedRecordDirection(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, sources: Uint32Array, contrasts: Uint32Array, max_turn: number): QueryBindingReadout;
+        calibrateConsensusRecordDirection(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, triples: Uint32Array): QueryBindingReadout;
+        calibrateRecordBoundary(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, reject: number, rule: 'uniform' | 'radial' | 'reverse' | 'signed_linear' | 'signed_mobius' | 'signed_geometric_mobius'): QueryBindingReadout;
+        calibrateRecordAliases(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, rule: 'mentioned' | 'pair_first'): QueryBindingReadout;
+        readBatchSize(rows: number, steps: number, cue: number): number;
+        readonly cueResponse: 'mobius' | 'clipped_linear' | undefined;
+        readonly cueResponseMix: number;
+        calibrateCueResponse(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, kind: 'mobius' | 'clipped_linear'): QueryBindingReadout;
+        calibrateRecordMass(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number): QueryBindingReadout;
+        readonly recordItemOffset: number | undefined;
+        calibrateRecordContrast(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, itemOffset: number): QueryBindingReadout;
+        calibrateCueRoute(ids: Uint32Array, batch: number, steps: number, labels: Uint32Array, cue: number): QueryBindingReadout;
+        calibrateCueRouteFields(ids: Uint32Array, batch: number, steps: number, labels: Uint32Array, cue: number, fields: Uint32Array): QueryBindingReadout;
+        cueMatchLags(ids: Uint32Array, batch: number, steps: number, cue: number): Uint32Array;
+        calibrateLaggedCueMatch(ids: Uint32Array, batch: number, steps: number, labels: Uint32Array, cue: number): QueryBindingReadout;
+        calibrateLaggedCueContrast(ids: Uint32Array, batch: number, steps: number, cue: number): QueryBindingReadout;
+        calibrateSharedCueMatch(ids: Uint32Array, batch: number, steps: number, labels: Uint32Array, cue: number): QueryBindingReadout;
+        calibrateSharedCueContrast(ids: Uint32Array, batch: number, steps: number, cue: number): QueryBindingReadout;
+        cueContrastSupport(ids: Uint32Array, batch: number, steps: number, cue: number): QueryCueSupport;
+        cueMatchSupport(ids: Uint32Array, batch: number, steps: number, labels: Uint32Array, cue: number): QueryCueSupport;
+        mineCueNegatives(ids: Uint32Array, batch: number, steps: number, cue: number): Uint32Array;
+        calibrateCueContrast(ids: Uint32Array, batch: number, steps: number, cue: number): QueryBindingReadout;
+        calibrateCueMatch(ids: Uint32Array, batch: number, steps: number, labels: Uint32Array, cue: number): QueryBindingReadout;
+        cueMatchScores(ids: Uint32Array, batch: number, steps: number, cue: number): Float32Array;
+        calibrateGuardedItemMass(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number, matchCue: boolean): QueryBindingReadout;
+        calibrateItemMass(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, cue: number): QueryBindingReadout;
+        readonly pairs: Uint32Array;
+        readonly parameters: Float32Array;
+        readonly offsets: Float32Array;
+        checkpoint(): QueryGeometryCheckpoint;
+        forward(ids: Uint32Array, batch: number, steps: number, cue: number): QueryGeometryRead;
+        cached(context: QueryGeometryBlendContext, cue: number): QueryGeometryRead;
+        free(): void;
+    }
+    export class QueryBindingTransport {
+        private constructor();
+        readonly rank: number;
+        readonly pairs: Uint32Array;
+        alignments(batch: number, slot_ids: Uint32Array, features: Float32Array): Float64Array;
+        orientFeatures(batch: number, slot_ids: Uint32Array, features: Float32Array, threshold: number): Float32Array;
+        free(): void;
+    }
+    export class QueryFrameAlignment {
+        private constructor();
+        readonly ranks: Uint32Array;
+        readonly maxRelativeErrors: Float64Array;
+        readonly frame: Float32Array | undefined;
+        transportPairBinding(weights: Float32Array): Float32Array;
+        free(): void;
+    }
+    export class QueryPairRows {
+        private constructor();
+        /** Empty except for forwardPairBinding. */
+        readonly bindingFeatures: Float32Array;
+        /** Empty for forwardPairRows. */
+        readonly contrasts: Float32Array;
+        readonly logits: Float32Array;
+        readonly signals: Float32Array;
+        free(): void;
+    }
+    export class QueryGeometryRead {
+        private constructor();
+        readonly logits: Float32Array;
+        readonly weights: Float32Array;
+        free(): void;
+    }
+    export class QueryGeometryLoss {
+        private constructor();
+        readonly rawGainGradient: number;
+        readonly selfBiasGradient: number;
+        stepWithGainAndSelfAtDistance(distance: number): QueryGeometryRouter;
+        stepWithGainAtDistance(distance: number): QueryGeometryRouter;
+        stepSplitGainAtDistance(distance: number, gainShare: number): QueryGeometryRouter;
+        readonly qkvGradients: Float32Array | undefined;
+        sgdJoint(gateRate: number, qkvRate: number): QueryGeometryRouter;
+        merge(other: QueryGeometryLoss): QueryGeometryLoss;
+        readonly loss: number;
+        readonly targetTokens: number;
+        readonly gradients: Float32Array;
+        sgd(rate: number): QueryGeometryRouter;
+        readonly featureCenters: Float32Array;
+        readonly featureVariances: Float64Array;
+        stepAtDistance(distance: number): QueryGeometryRouter;
+        stepCenteredAtDistance(distance: number): QueryGeometryRouter;
+        stepPivotAtDistance(distance: number, pivot: Float64Array, mobility: number): QueryGeometryRouter;
+        stepVarianceAtDistance(distance: number, damping: number, referenceVariance?: number | null): QueryGeometryRouter;
+        sgdCentered(rate: number): QueryGeometryRouter;
+        sgdIntercepts(rate: number): QueryGeometryRouter;
+        free(): void;
+    }
+    export class QueryGeometryBlend {
+        private constructor();
+        withoutQueryBias(): QueryGeometryBlend;
+        withKeyTilt(): QueryGeometryBlend;
+        withQueryAxis(axis: number): QueryGeometryBlend;
+        readonly queryAxis: number | undefined;
+        readonly queryDirections: Float32Array | undefined;
+        withQueryDirections(directions: Float32Array): QueryGeometryBlend;
+        withQueryFrame(frame: Float32Array): QueryGeometryBlend;
+        fitPairAlignment(batch: number, pairs: Uint32Array, source: Float32Array, target: Float32Array): QueryFrameAlignment;
+        transportPairBinding(weights: Float32Array, frame: Float32Array): Float32Array;
+        withValueAlignment(mode: 'signed' | 'magnitude' | 'additive' | 'amplitude' | 'competition' | 'square' | 'radial_odd' | 'radial_even'): QueryGeometryBlend;
+        withAmplitudeInteraction(magnitudeOnly: boolean): QueryGeometryBlend;
+        withoutAmplitudeInteraction(): QueryGeometryBlend;
+        withAmplitudeProxy(offset: number, slope: number): QueryGeometryBlend;
+        withoutValueAlignment(): QueryGeometryBlend;
+        fitQueryDirections(windows: Uint32Array, batch: number, windowLength: number, pairMix: number): QueryGeometryBlend;
+        withKeyResidual(slopes: Float32Array, magnitudeOnly: boolean): QueryGeometryBlend;
+        withoutKeyResidual(): QueryGeometryBlend;
+        withQuadraticResidual(slopes: Float32Array, radiusSquared: boolean): QueryGeometryBlend;
+        withoutQuadraticResidual(): QueryGeometryBlend;
+        readonly featureKind: string;
+        readonly usesKeyTilt: boolean;
+        readonly parameters: Float32Array;
+        checkpoint(): QueryGeometryCheckpoint;
+        forward(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
+        forwardTop1(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): QueryGeometryRead;
+        forwardKeyMargin(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean, retain: number): QueryGeometryRead;
+        lossGradients(windows: Uint32Array, batch: number, windowLength: number, labels?: Int32Array | null): QueryGeometryBlendLoss;
+        pairedLossGradients(windows: Uint32Array, batch: number, windowLength: number, pairMix: number): QueryGeometryBlendLoss;
+        discoverMassPairs(windows: Uint32Array, batch: number, windowLength: number, minContexts: number): Uint32Array;
+        discoverControlledMassPairs(windows: Uint32Array, batch: number, windowLength: number, minContexts: number): Uint32Array;
+        pairMassLogits(reference: Float32Array, candidate: Float32Array, pairs: Uint32Array): Float32Array;
+        composePairMassLogits(batch: number, reference: Float32Array, first: Float32Array, firstPairs: Uint32Array, second: Float32Array, secondPairs: Uint32Array): Float32Array;
+        fitSoftSwitchGate(batch: number, baseline: Float32Array, candidate: Float32Array, targets: Uint32Array, alternatives: Uint32Array, probabilities: Float64Array): Float64Array;
+        switchGateLogits(batch: number, baseline: Float32Array, candidate: Float32Array, threshold: number): Float32Array;
+        fitMatchedBindingPrior(batch: number, reference: Float32Array, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array): Float32Array;
+        bindingPriorLogits(batch: number, logits: Float32Array, pairs: Uint32Array, offsets: Float32Array): Float32Array;
+        pairScaleLogits(batch: number, logits: Float32Array, pairs: Uint32Array, between: number, within: number): Float32Array;
+        fitPairScales(batch: number, logits: Float32Array, teacherLogits: Float32Array, pairs: Uint32Array, tied: boolean): Float64Array;
+        forwardPairRows(ids: Uint32Array, batch: number, steps: number): QueryPairRows;
+        forwardPairEvidence(ids: Uint32Array, batch: number, steps: number, pairs: Uint32Array): QueryPairRows;
+        bindingAttentionParameterCount(): number;
+        fitBindingAttention(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, pairs: Uint32Array, cue: number): Float32Array;
+        fitMatchedBindingAttention(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, pairs: Uint32Array, cue: number): Float32Array;
+        calibrateMatchedBindingAttention(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, pairs: Uint32Array, cue: number, parameters: Float32Array): Float32Array;
+        calibrateBindingReadout(ids: Uint32Array, batch: number, steps: number, targets: Uint32Array, pairs: Uint32Array, cue: number, parameters: Float32Array): QueryBindingReadout;
+        restoreBindingReadout(payload: Uint8Array, expected_id: string): QueryBindingReadout;
+        forwardBindingAttention(ids: Uint32Array, batch: number, steps: number, pairs: Uint32Array, cue: number, parameters: Float32Array): QueryGeometryRead;
+        forwardPairBinding(ids: Uint32Array, batch: number, steps: number, pairs: Uint32Array, positions: Uint32Array): QueryPairRows;
+        fitPairBinding(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, features: Float32Array): Float32Array;
+        calibratePairBinding(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array): QueryBindingCalibration;
+        bindingPairLogits(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array): Float32Array;
+        bindingPairCommitments(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array): Float64Array;
+        fitPairBindingProfile(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array): Float64Array;
+        profiledBindingLogits(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, gains: Float64Array): Float32Array;
+        guardedBindingLogits(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, gains: Float64Array, referenceGain: number): Float32Array;
+        bindingPairConcordances(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array): Float64Array;
+        supportedBindingMixWeights(batch: number, route: Float64Array, pooled: Float64Array, conditional: Float64Array, coordinates: Float64Array, anchors: Float64Array): Float64Array;
+        fitBindingInputTransport(batch: number, pairs: Uint32Array, slot_ids: Uint32Array, features: Float32Array): QueryBindingTransport;
+        bindingInputAlignments(batch: number, pairs: Uint32Array, slot_ids: Uint32Array, features: Float32Array): Float64Array;
+        bindingItemSpreads(batch: number, pairs: Uint32Array, features: Float32Array): Float64Array;
+        bindingSourceAffinities(batch: number, logits: Float32Array, pairs: Uint32Array): Float64Array;
+        fitPairBindingMix(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): number;
+        mixedBindingLogits(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, secondWeight: number, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float32Array;
+        fitPairBindingRouter(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, route: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float64Array;
+        fitSoftPairBindingRouter(batch: number, logits: Float32Array, targets: Uint32Array, alternatives: Uint32Array, probabilities: Float64Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, route: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float64Array;
+        fitSoftPairBindingRetention(batch: number, logits: Float32Array, targets: Uint32Array, alternatives: Uint32Array, probabilities: Float64Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, route: Float64Array, pooled: Float64Array, conditional: Float64Array, levels: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float64Array;
+        fitSoftPairBindingSignedPath(batch: number, logits: Float32Array, targets: Uint32Array, alternatives: Uint32Array, probabilities: Float64Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, start: Float64Array, end: Float64Array, positions: Float64Array, span: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float64Array;
+        signedBindingPathMixWeights(batch: number, start: Float64Array, end: Float64Array, positions: Float64Array, span: Float64Array, fractions: Float64Array): Float64Array;
+        bindingFocusCoordinates(batch: number, positions: Float64Array, span: Float64Array, slope: number): Float64Array;
+        fitSoftPairBindingRadialPath(batch: number, logits: Float32Array, targets: Uint32Array, alternatives: Uint32Array, probabilities: Float64Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, start: Float64Array, end: Float64Array, positions: Float64Array, span: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float64Array;
+        radialBindingPathMixWeights(batch: number, start: Float64Array, end: Float64Array, positions: Float64Array, span: Float64Array, fractions: Float64Array): Float64Array;
+        fitSoftPairBindingLift(batch: number, logits: Float32Array, targets: Uint32Array, alternatives: Uint32Array, probabilities: Float64Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, route: Float64Array, exposure: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float64Array;
+        fitSoftPairBindingPath(batch: number, logits: Float32Array, targets: Uint32Array, alternatives: Uint32Array, probabilities: Float64Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, start: Float64Array, end: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float64Array;
+        bindingPathMixWeights(batch: number, start: Float64Array, end: Float64Array, fraction: number): Float64Array;
+        fitSoftPairBindingWidth(batch: number, logits: Float32Array, targets: Uint32Array, alternatives: Uint32Array, probabilities: Float64Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, route: Float64Array, pooled: Float64Array, conditional: Float64Array, coordinates: Float64Array, knots: Float64Array, retention: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float64Array;
+        retainedBindingMixWeights(batch: number, route: Float64Array, pooled: Float64Array, conditional: Float64Array, levels: Float64Array, retention: Float64Array): Float64Array;
+        anchoredBindingMixWeights(batch: number, route: Float64Array, pooled: Float64Array, conditional: Float64Array, coordinates: Float64Array, knots: Float64Array, retention: Float64Array, centerWidth?: number): Float64Array;
+        liftedBindingMixLogits(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, route: Float64Array, exposure: Float64Array, fraction: number, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float32Array;
+        routedBindingMixLogits(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, first: Float64Array, second: Float64Array, route: Float64Array, endpoints: Float64Array, firstCoordinates?: Float64Array, secondCoordinates?: Float64Array): Float32Array;
+        bindingSourceAffinityLogits(batch: number, logits: Float32Array, pairs: Uint32Array, affinities: Float64Array): Float32Array;
+        bindingCurveFactors(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, referenceGain: number, coordinates?: Float64Array): Float64Array;
+        static selectBindingCurveGroups(rows: number, factors: Float64Array, knownRows: number, groupRows: number, budget: number): Uint32Array;
+        fitPairBindingConcordance(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array): Float64Array;
+        concordantBindingLogits(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, gains: Float64Array, referenceGain?: number): Float32Array;
+        fitPairBindingOpposition(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, referenceGain?: number): Float64Array;
+        oppositionBindingLogits(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, gains: Float64Array): Float32Array;
+        fitPairBindingCurve(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, referenceGain?: number, coordinates?: Float64Array): Float64Array;
+        curvedBindingLogits(batch: number, logits: Float32Array, pairs: Uint32Array, features: Float32Array, weights: Float32Array, gains: Float64Array, coordinates?: Float64Array): Float32Array;
+        fitPairResidual(batch: number, logits: Float32Array, teacher: Float32Array, pairs: Uint32Array, signals: Float32Array, contrasts: Float32Array): number;
+        fitPairTempering(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, contrasts: Float32Array): number;
+        temperedPairLogits(batch: number, logits: Float32Array, pairs: Uint32Array, contrasts: Float32Array, strength: number): Float32Array;
+        fitPairCoupling(batch: number, logits: Float32Array, targets: Uint32Array, pairs: Uint32Array, signals: Float32Array, anchors: Float32Array, contrasts: Float32Array, interaction: boolean): Float64Array;
+        coupledPairLogits(batch: number, logits: Float32Array, pairs: Uint32Array, signals: Float32Array, anchors: Float32Array, contrasts: Float32Array, weights: Float64Array, interaction: boolean): Float32Array;
+        pairResidualLogits(batch: number, logits: Float32Array, pairs: Uint32Array, signals: Float32Array, contrasts: Float32Array, gain: number): Float32Array;
+        fitRoutedPairScales(batch: number, logits: Float32Array, teacherLogits: Float32Array, pairs: Uint32Array, signals: Float32Array): Float64Array;
+        routedPairLogits(batch: number, logits: Float32Array, pairs: Uint32Array, signals: Float32Array, scales: Float64Array): Float32Array;
+        prefillPair(prompt: Uint32Array, maxCacheValues: number): QueryGeometryBlendContext;
+        pairScaleGradients(batch: number, logits: Float32Array, teacherLogits: Float32Array, pairs: Uint32Array, between: number, within: number): Float64Array;
+        distillLossGradients(prompts: Uint32Array, batch: number, steps: number, teacherLogits: Float32Array): QueryGeometryBlendLoss;
+        pairedMassLossGradients(windows: Uint32Array, batch: number, windowLength: number, pairMix: number, reference: Float32Array, pairs: Uint32Array): QueryGeometryBlendLoss;
+        expertContrastGradients(windows: Uint32Array, batch: number, windowLength: number, pairMix: number, contrastMix: number): QueryGeometryBlendLoss;
+        expertLogRiskGradients(windows: Uint32Array, batch: number, windowLength: number, pairMix: number, contrastMix: number, offset: number): QueryGeometryBlendLoss;
+        calibratePairs(windows: Uint32Array, batch: number, windowLength: number, pairMix: number): QueryGeometryCalibration;
+        prefill(prompt: Uint32Array, maxCacheValues: number): QueryGeometryBlendContext;
+        prefillTop1(prompt: Uint32Array, maxCacheValues: number): QueryGeometryBlendContext;
+        prefillKeyMargin(prompt: Uint32Array, maxCacheValues: number, retain: number): QueryGeometryBlendContext;
+        free(): void;
+    }
+    export class QueryGeometryCalibration {
+        private constructor();
+        readonly features: Float32Array;
+        readonly risks: Float64Array;
+        readonly choices: Uint32Array;
+        readonly bestExpert: number;
+        blockStability(pairsPerBlock: number): QueryGeometryStability;
+        selector(swapped: boolean): QueryGeometryBlend;
+        free(): void;
+    }
+    export class QueryGeometryStability {
+        private constructor();
+        readonly blocks: number;
+        readonly agreements: Uint32Array;
+        readonly choices: Uint32Array;
+        selector(swapped: boolean): QueryGeometryBlend;
+        free(): void;
+    }
+    export class QueryGeometryBlendLoss {
+        private constructor();
+        readonly loss: number;
+        readonly targetTokens: number;
+        readonly gradients: Float32Array;
+        readonly featureMeanSquares: Float64Array;
+        readonly featureGram: Float64Array;
+        readonly expertPairRisks: Float64Array | undefined;
+        stepRmsAtDistance(distance: number, damping: number): QueryGeometryBlend;
+        stepGramAtDistance(distance: number, damping: number): QueryGeometryBlend;
+        stepSlopeRmsAtDistance(distance: number, damping: number): QueryGeometryBlend;
+        stepKeyResidualAtDistance(distance: number): QueryGeometryBlend;
+        stepQuadraticResidualAtDistance(distance: number): QueryGeometryBlend;
+        stepAmplitudeInteractionAtDistance(distance: number): QueryGeometryBlend;
+        stepAtDistance(distance: number, interceptsOnly: boolean): QueryGeometryBlend;
+        free(): void;
+    }
+    export class QueryGeometryBlendContext {
+        private constructor();
+        pairValueContrasts(pairs: Uint32Array): Float32Array;
+        bindingAttention(pairs: Uint32Array, cue: number, parameters: Float32Array): QueryGeometryRead;
+        pairBindingFeatures(pairs: Uint32Array, positions: Uint32Array): Float32Array;
+        readonly pairSignal: number | undefined;
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        readonly lastWeights: Float32Array;
+        nextLogits(): Float32Array;
+        withSuffix(ids: Uint32Array): QueryGeometryBlendContext;
+        free(): void;
+    }
+    export class QueryGeometryContext {
+        private constructor();
+        readonly tokenCount: number;
+        readonly cacheValues: number;
+        readonly lastWeights: Float32Array;
+        nextLogits(): Float32Array;
+        withSuffix(ids: Uint32Array): QueryGeometryContext;
+        free(): void;
+    }
     /** Requires nn. One immutable native GPT-2-format decoder in WASM host memory. */
     export class NativeCausalLm {
         private constructor();
@@ -92,6 +747,15 @@ declare module "spiraltorch-wasm" {
         geometryArtifact(): GeometryAdapterArtifact | undefined;
         nextLogits(promptJson: string): Float32Array;
         prefill(promptIds: Uint32Array, maxCacheValues: number): NativeCausalLmContext;
+        restoreQueryGeometry(payload: Uint8Array, expectedId: string): QueryGeometryRouter;
+        restoreQueryBlend(payload: Uint8Array, expectedId: string): QueryGeometryBlend;
+        restoreQueryAdamW(payload: Uint8Array, expectedId: string): QueryGeometryAdamW;
+        queryGeometry(layer: number, parameters: Float32Array, curvature: number, radius: number, rawGain: number, decay: number): QueryGeometryRouter;
+        queryEnergy(layer: number, parameters: Float32Array, curvature: number, radius: number, rawGain: number, decay: number): QueryGeometryRouter;
+        metricEncoder(layer: number, dimension: number, parameters: Float32Array, rawGain: Float32Array, curvature: number, radius: number): MetricEncoder;
+        routerPrefill(layer: number, router: ProjectedQueryMixture, prompt: Uint32Array, maxCacheValues: number): ProjectedQueryContext;
+        routerLogits(layer: number, router: ProjectedQueryMixture, ids: Uint32Array, lastOnly: boolean): Float32Array;
+        routerLossGradients(layer: number, router: ProjectedQueryMixture, windows: Uint32Array, labels?: Int32Array | null): CausalLmRouterLoss;
         prepareKeyedReadout(path: string, prompt: Uint32Array, maxCacheValues: number): NativeCausalLmKeyedReadout;
         prepareTokenRoutedReadout(path: string, prompt: Uint32Array, maxCacheValues: number, position: number, positiveId: number, negativeId: number): NativeCausalLmKeyedReadout;
         prepareBoundRolePrefix(path: string, prompt: Uint32Array, maxCacheValues: number, bindingJson: string): NativeCausalLmBoundRolePrefix;
@@ -243,6 +907,7 @@ declare module "spiraltorch-wasm" {
     }
     export class NativeCausalLmPreparedBoundRoleContinuation {
         readonly trainingExampleId: string;
+        proposeRoleDoublet(other: NativeCausalLmPreparedBoundRoleContinuation, artifact: NativeCausalLmBoundRoleArtifact, planJson: string): NativeCausalLmBoundRoleReleaseUpdate;
         decisionGradientComponentsJson(artifact: NativeCausalLmBoundRoleArtifact, competitionJson: string, releaseJson?: string | null): string;
         proposeSuccessorCredit(artifact: NativeCausalLmBoundRoleArtifact, competitionJson: string, maxDistance: number, policy?: 'baseline_protected' | 'origin_guarded' | null, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         proposeWitnessedSuccessorCredit(artifact: NativeCausalLmBoundRoleArtifact, left: NativeCausalLmPreparedBoundRoleContinuation, right: NativeCausalLmPreparedBoundRoleContinuation, competitionJson: string, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
@@ -352,6 +1017,8 @@ declare module "spiraltorch-wasm" {
         readonly roleParameters: Float32Array;
         toJson(): string;
         roleLogits(readout: NativeCausalLmBoundRoleReadout): Float32Array;
+        proposeCrossedFirstStep(cases: NativeCausalLmBoundRoleNllCases, abPositive: Uint32Array, mix: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeCrossedFirstOutsideStep(cases: NativeCausalLmBoundRoleNllCases, abPositive: Uint32Array, mix: number, outsidePolicy: "hardest" | "uniform", outsideWeight: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
         proposeContinuationNllStep(cases: NativeCausalLmBoundRoleNllCases, planJson: string, competitionJson?: string | null, objectiveJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         proposeContinuationNllAlternatives(cases: NativeCausalLmBoundRoleNllCases, planJson: string): Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>;
         greedyGenerator(readout: NativeCausalLmBoundRoleReadout, maxNewTokens: number, eosIds?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
@@ -782,6 +1449,62 @@ declare module "spiraltorch-wasm" {
         compileTrainingWebGpu(tile_mnk?: number[] | null, kernel?: string | null, accumulation?: string | null): Promise<ResidentTraining>;
         /** Explicit Rust policy: "exact" or "module_compatible". Requires webgpu. */
         compileGraphTrainingWebGpu(gradient_policy: string, tile_mnk?: number[] | null, kernel?: string | null, accumulation?: string | null): Promise<ResidentGraphTraining>;
+        free(): void;
+    }
+
+    /** CPU, feature nn. Components [B,H,Q,S,K], projection [B,Q,H*K], shared logits [H,K]. */
+    export class ProjectedQueryMixture {
+        static from_metric_pair(shape: readonly [number, number, number, number] | Uint32Array, coordinates: Float32Array, raw_gain: Float32Array, curvature: number, projection: Float32Array, shared_logits?: Float32Array | null): ProjectedQueryMixture;
+        constructor(shape: readonly [number, number, number, number, number] | Uint32Array,
+                    components: Float32Array, projection: Float32Array, shared_logits?: Float32Array | null);
+        readonly execution_backend: "rust_f32_cpu";
+        readonly shape: Uint32Array;
+        readonly projection_shape: Uint32Array;
+        readonly output: Float32Array;
+        readonly weights: Float32Array;
+        backward(seed: Float32Array): ProjectedQueryGradients;
+        causal_attention(query: Float32Array, key: Float32Array, value: Float32Array,
+                         head_dim: number, query_offset?: number | null, key_lag?: number | null): ProjectedQueryAttention;
+        free(): void;
+    }
+    export class ProjectedQueryAttention {
+        private constructor();
+        readonly output: Float32Array;
+        backward(seed: Float32Array): ProjectedQueryAttentionGradients;
+        backward_router(seed: Float32Array): ProjectedQueryGradients;
+        free(): void;
+    }
+    export class ProjectedQueryAttentionGradients {
+        private constructor();
+        readonly query: Float32Array;
+        readonly key: Float32Array;
+        readonly value: Float32Array;
+        /** Consumes this handle. Read Q/K/V before calling. */
+        intoRouter(): ProjectedQueryGradients;
+        free(): void;
+    }
+    export class MetricPairParameters {
+        private constructor();
+        readonly coordinates: Float32Array;
+        readonly raw_gain: Float32Array;
+        readonly curvature: number;
+        free(): void;
+    }
+    export class MetricPairGradients {
+        private constructor();
+        readonly coordinates: Float32Array;
+        readonly raw_gain: Float32Array;
+        readonly curvature: number;
+        sgd(coordinate_rate: number, gain_rate: number, curvature_rate: number): MetricPairParameters;
+        free(): void;
+    }
+    export class ProjectedQueryGradients {
+        private constructor();
+        metric_gradients(): MetricPairGradients;
+        readonly components: Float32Array;
+        readonly projection: Float32Array;
+        sum_for_shared_logits(): Float32Array;
+        sgd_shared_logits(learning_rate: number): Float32Array;
         free(): void;
     }
 
@@ -1450,8 +2173,22 @@ declare module "spiraltorch-wasm" {
         requiresGrad(): boolean;
     }
 
+    export interface CrossedRoleContrast {
+        tokens: [number, number];
+        bias: number;
+        layout: number;
+        cue: number;
+        binding: number;
+        layout_gains: [number, number];
+        weakest: number;
+        pair_winners: [number, number, number, number];
+        greedy_ids: [number, number, number, number];
+        pair_ties: [boolean, boolean, boolean, boolean];
+    }
+
     /** Thin browser handle over the Rust-owned reverse-mode graph. */
     export class AutogradTensor {
+        free(): void;
         constructor(rows: number, cols: number, values: Float32Array, requires_grad: boolean);
         id(): string;
         rows(): number;
@@ -1470,6 +2207,8 @@ declare module "spiraltorch-wasm" {
         gelu(): AutogradTensor;
         rowSoftmax(): AutogradTensor;
         rowLogSoftmax(): AutogradTensor;
+        crossedRoleContrast(firstId: number, secondId: number): CrossedRoleContrast;
+        crossedRoleLoss(firstId: number, secondId: number): AutogradTensor;
         crossEntropyWithLogits(labels: Int32Array, reduction?: string | null, ignore_index?: number | null, label_smoothing?: number | null): AutogradTensor;
         sub(rhs: AutogradTensor): AutogradTensor;
         hadamard(rhs: AutogradTensor): AutogradTensor;

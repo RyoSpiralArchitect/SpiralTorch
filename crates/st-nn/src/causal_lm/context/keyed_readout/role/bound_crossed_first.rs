@@ -51,6 +51,16 @@ struct Quartet<'a> {
     gold: [usize; 4],
 }
 
+struct CrossedPass {
+    score: CausalLmCrossedFirstScore,
+    nll: [f64; 4],
+    gradient: Vec<f64>,
+}
+
+pub(super) fn full_weight(mix: f64, outside_weight: f64) -> f64 {
+    (1. - mix) - outside_weight
+}
+
 fn mixed_losses(
     full_nll: f64,
     contrast: &CrossedRoleContrast,
@@ -59,7 +69,7 @@ fn mixed_losses(
     outside_loss: Option<f64>,
 ) -> (f64, f64) {
     let crossed = contrast.loss_f64();
-    let full_weight = (1. - mix) - outside_weight;
+    let full_weight = full_weight(mix, outside_weight);
     (
         crossed,
         full_weight * full_nll + mix * crossed + outside_weight * outside_loss.unwrap_or(0.),
@@ -136,7 +146,7 @@ impl<'a> Quartet<'a> {
         mix: f64,
         outside: Option<(OpenOutsidePressure, f64)>,
         differentiate: bool,
-    ) -> CausalLmResult<(CausalLmCrossedFirstScore, Vec<f64>)> {
+    ) -> CausalLmResult<CrossedPass> {
         let vocab = a.payload.runtime.vocabulary;
         let gain = f32::from_bits(a.payload.gain_bits);
         let site = a.payload.site;
@@ -162,8 +172,9 @@ impl<'a> Quartet<'a> {
             None
         };
         let mut nll = Sum::default();
+        let mut rows = [0.; 4];
         let outside_w = outside.map_or(0., |x| x.1);
-        let full_w = (1. - mix) - outside_w;
+        let full_w = full_weight(mix, outside_w);
         let mut outside_rows = Vec::with_capacity(4);
         let mut outside_nll = Sum::default();
         let mut outside_seed = (differentiate && outside.is_some()).then(|| vec![0.; vocab]);
@@ -176,6 +187,7 @@ impl<'a> Quartet<'a> {
         for (i, logits) in z.data().chunks_exact(vocab).enumerate() {
             let raw = raw_score(logits, self.gold[i]);
             nll.add(raw.nll);
+            rows[i] = raw.nll;
             ranks[i] = raw.rank;
             if let Some((policy, _)) = outside {
                 let other = if self.gold[i] == self.ids[0] {
@@ -239,8 +251,8 @@ impl<'a> Quartet<'a> {
         if !full_nll.is_finite() || !gradient.iter().all(|v| v.is_finite()) {
             return Err("nonfinite crossed first role pass".into());
         }
-        Ok((
-            CausalLmCrossedFirstScore {
+        Ok(CrossedPass {
+            score: CausalLmCrossedFirstScore {
                 artifact_id: a.artifact_id().into(),
                 full_nll,
                 crossed_loss,
@@ -250,8 +262,9 @@ impl<'a> Quartet<'a> {
                 outside_rows,
                 outside_loss,
             },
+            nll: rows,
             gradient,
-        ))
+        })
     }
 }
 
@@ -354,7 +367,11 @@ impl NativeCausalLmBoundRoleArtifact {
             return Err("crossed role-matrix training needs a residual role".into());
         }
         let q = Quartet::admit(self, cases, ab_positive)?;
-        let (before, direction) = q.pass(self, mix, outside, true)?;
+        let CrossedPass {
+            score: before,
+            nll,
+            gradient: direction,
+        } = q.pass(self, mix, outside, true)?;
         let len = norm(direction.iter().copied());
         let mut report = CausalLmCrossedFirstReport {
             schema: if outside.is_some() {
@@ -381,13 +398,38 @@ impl NativeCausalLmBoundRoleArtifact {
             report.status = RoundedToOrigin;
             if end != start {
                 let candidate = self.replace_role(&end)?;
-                let (after, _) = q.pass(&candidate, mix, outside, false)?;
+                let CrossedPass {
+                    score: after,
+                    nll: trial,
+                    ..
+                } = q.pass(&candidate, mix, outside, false)?;
                 report.status = if after.full_nll > report.before.full_nll
                     || after.objective_loss > report.before.objective_loss
                 {
                     WouldRegress
                 } else if after.objective_loss < report.before.objective_loss {
-                    Accepted
+                    let crossed = (
+                        mix,
+                        [report.before.crossed_loss; 4],
+                        [after.crossed_loss; 4],
+                    );
+                    let external = match (&report.before.outside_rows, &after.outside_rows, outside)
+                    {
+                        (Some(a), Some(b), Some((_, weight))) => Some((
+                            weight,
+                            std::array::from_fn(|i| a[i].loss),
+                            std::array::from_fn(|i| b[i].loss),
+                        )),
+                        (None, None, None) => None,
+                        _ => return Err("inconsistent crossed outside rows".into()),
+                    };
+                    super::loss_guard::confirm_crossed_gain(
+                        nll,
+                        trial,
+                        full_weight(mix, outside.map_or(0., |x| x.1)),
+                        crossed,
+                        external,
+                    )
                 } else {
                     NoMeasuredGain
                 };

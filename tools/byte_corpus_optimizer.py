@@ -62,13 +62,19 @@ def design(request):
     return result
 
 
+def _same_control(actual, expected):
+    # Compare at the caller's precision, without collapsing the two zero words.
+    return (type(actual) in (int, float) and actual == expected
+            and math.copysign(1., actual) == math.copysign(1., expected))
+
+
 def metadata(request, report):
     expected = recipe(request)
     if request["schema"] in (SCHEMA, CLIPPED_SCHEMA):
         actual = report.get("optimizer")
         if (report.get("design_schema") != request["design_schema"] or type(actual) is not dict
                 or actual.keys() != expected.keys() or actual.get("kind") != expected["kind"]
-                or any(type(actual[key]) not in (int, float) or actual[key] != value
+                or any(not _same_control(actual[key], value)
                        for key, value in expected.items() if key != "kind")):
             raise ValueError("optimizer/design report identity differs")
     elif "optimizer" in report or "design_schema" in report:
@@ -107,7 +113,7 @@ def validate_state(case, state, controls, updates, frozen):
             or type(state["slots"]) is not list or len(state["slots"]) != len(case["parameters"])):
         raise ValueError("incomplete optimizer state")
     for name in ("beta1", "beta2", "epsilon"):
-        if scalar(state[name]) != controls[name]:
+        if not _same_control(scalar(state[name]), controls[name]):
             raise ValueError("optimizer configuration mismatch")
     for parameter, slot in zip(case["parameters"], state["slots"]):
         if (type(slot) is not dict or set(slot) != {"shape", "first", "second", "steps"}

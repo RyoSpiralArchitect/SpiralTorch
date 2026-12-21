@@ -25,6 +25,19 @@ export function gradientComponents(c: NativeCausalLmPreparedBoundRoleContinuatio
     return c.decisionGradientComponentsJson(a, '{"rivals":1,"mix":0.5}');
 }
 import type {NativeCausalLmBoundRoleNllCases} from 'spiraltorch-wasm';
+import type {AutogradTensor} from 'spiraltorch-wasm';
+
+export function crossedTraining(x: AutogradTensor, a: NativeCausalLmBoundRoleArtifact,
+    bank: NativeCausalLmBoundRoleNllCases, prompt: Uint32Array,
+    one: NativeCausalLmPreparedBoundRoleContinuation, two: NativeCausalLmPreparedBoundRoleContinuation,
+    plan: string): number {
+    const loss: AutogradTensor = x.crossedRoleLoss(0, 1);
+    loss.free();
+    one.proposeRoleDoublet(two, a, plan).free();
+    a.proposeCrossedFirstStep(bank, prompt, 0.5, 1 / 64).free();
+    a.proposeCrossedFirstOutsideStep(bank, prompt, 0.5, "hardest", 0.25, 1 / 64).free();
+    return x.crossedRoleContrast(0, 1).binding;
+}
 
 export function rivalTransition(sample: NativeCausalLmPreparedBoundRoleContinuation, origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact): string {
     return sample.compareDecisionRivalsJson(origin, trial, 2);

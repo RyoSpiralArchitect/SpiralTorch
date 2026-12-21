@@ -35,7 +35,7 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
     ) -> CausalLmResult<CausalLmRoleDoubletUpdate> {
         let single = plan.single()?;
         let cases = [self, other];
-        if self.training_example_id() == other.training_example_id() {
+        if self.same_observation(other)? {
             return Err("doublet requires distinct prepared examples".into());
         }
         for c in cases {
