@@ -47,6 +47,8 @@ pub use source_learning::{
 };
 #[path = "bound_centered_decision.rs"]
 mod centered_decision;
+#[path = "bound_loss_guard.rs"]
+mod loss_guard;
 use super::decision_landmarks::StoredLandmarks;
 pub use centered_decision::{
     CausalLmCenteredPairReport, CausalLmCenteredPairScore, CausalLmCenteredPairUpdate,

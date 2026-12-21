@@ -43,42 +43,21 @@ pub(super) fn confirm_gain(
     mix: f64,
 ) -> CausalLmPairedRoleCommonStatus {
     use CausalLmPairedRoleCommonStatus::*;
-    let mut lower = Partials::default();
-    let mut upper = Partials::default();
+    let mut gain = super::super::loss_guard::Gain::default();
     for x in [a, b, -c, -d] {
-        lower.add(x);
-        upper.add(x);
+        gain.add(x);
     }
-    if lower.leading() < 0. {
+    if gain.status() == WouldRegress {
         return WouldRegress;
     }
     if mix == 0. || candidate <= prior {
         return Accepted;
     }
-
-    // Twice the gain is S + mix * (2 * (prior - candidate) - S), where
-    // S = a + b - c - d. A product has at most 106 significant bits; a
-    // normal FMA residual is exact. Only tiny residuals can underflow.
+    // Twice the reciprocal gain: S + mix * (2 * (prior - candidate) - S).
     for x in [-a, -b, c, d, 2. * prior, -2. * candidate] {
-        let product = mix * x;
-        let residual = mix.mul_add(x, -product);
-        lower.add(product);
-        upper.add(product);
-        if residual.is_normal() {
-            lower.add(residual);
-            upper.add(residual);
-        } else {
-            lower.add(residual.next_down());
-            upper.add(residual.next_up());
-        }
+        gain.product(mix, x);
     }
-    if lower.leading() > 0. {
-        Accepted
-    } else if upper.leading() < 0. {
-        WouldRegress
-    } else {
-        NoMeasuredGain
-    }
+    gain.status()
 }
 
 #[cfg(test)]
@@ -142,6 +121,10 @@ mod tests {
         assert_eq!(check(0.5_f64.next_up()), WouldRegress);
         assert_eq!(check(1.), WouldRegress);
         let tiny = f64::from_bits(1);
+        assert_eq!(
+            confirm_gain([4. * tiny; 2], [2. * tiny; 2], [4. * tiny, 2. * tiny], 0.5),
+            Accepted
+        );
         assert_eq!(
             confirm_gain([56., 0.], [56., tiny], [2., 1.], 1.),
             WouldRegress

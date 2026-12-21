@@ -93,8 +93,12 @@ impl CausalLmSuccessorCreditReport {
             && t.mean_nll < o.mean_nll
             && t.second_objective_nll < o.second_objective_nll
             && t.mixed_objective_nll < o.mixed_objective_nll;
-        self.baseline_protected =
-            self.norm_eligible && t.mean_nll <= b.mean_nll && t.second_nll < b.second_nll;
+        self.baseline_protected = self.norm_eligible
+            && t.mean_nll <= b.mean_nll
+            && super::loss_guard::protects_successor(
+                [b.first_nll, b.second_nll],
+                [t.first_nll, t.second_nll],
+            );
         if self.norm_eligible
             && (self.policy == CausalLmSuccessorCreditPolicy::OriginGuarded
                 || self.baseline_protected)

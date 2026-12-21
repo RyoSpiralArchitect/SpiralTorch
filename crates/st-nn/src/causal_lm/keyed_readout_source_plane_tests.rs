@@ -347,6 +347,56 @@ fn preparations_distinguish_binding_slots_but_teacher_identity_ignores_foils() {
 }
 
 #[test]
+fn companion_metadata_cannot_supply_an_independent_teacher() {
+    let ids = [2, 1, 7, 0, 3];
+    let v = view(&ids);
+    let tagged = v.observe_companions(&ids, [1, 3], 1, 3).unwrap();
+    let artifact = original(&v);
+    let source = sample(&v, 7);
+    let duplicate = sample(&tagged, 7);
+    let other = sample(&v, 3);
+    assert_ne!(source.preparation_id(), duplicate.preparation_id());
+    assert_eq!(
+        source.score(&artifact, None).unwrap().mean_nll,
+        duplicate.score(&artifact, None).unwrap().mean_nll
+    );
+    let plan = crate::causal_lm::CausalLmRoleDoubletPlan::from_json(
+        br#"{"max_distance":0,"policy":{"kind":"shared"}}"#,
+    )
+    .unwrap();
+    assert!(source
+        .propose_role_doublet(&duplicate, &artifact, &plan)
+        .is_err());
+    source
+        .propose_role_doublet(&other, &artifact, &plan)
+        .unwrap();
+    let opposite = view_on_route(&ids, [5, 2]);
+    let both = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&v, &opposite],
+        &[0.25; 4],
+        &[0.125; 16],
+        1.,
+        CausalLmRoleSite::Normalized,
+    )
+    .unwrap();
+    source
+        .propose_role_doublet(&sample(&opposite, 7), &both, &plan)
+        .unwrap();
+    let rivalry = st_tensor::classification::RivalCrossEntropy {
+        rivals: 1,
+        mix: 0.5,
+    };
+    for (s, witnesses) in [
+        (&source, [&duplicate, &other]),
+        (&other, [&source, &duplicate]),
+    ] {
+        assert!(s
+            .propose_witnessed_successor_credit(&artifact, witnesses, rivalry, None, 0.)
+            .is_err());
+    }
+}
+
+#[test]
 fn invalid_companion_origin_is_rejected_before_any_case_warms_the_head() {
     let m = attach(load(), SITE).with_readout_accumulator(CausalLmReadoutAccumulator::F64);
     let ids = [2, 1, 7, 0, 3];
