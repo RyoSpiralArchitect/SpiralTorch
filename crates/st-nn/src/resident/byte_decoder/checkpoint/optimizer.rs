@@ -1,5 +1,5 @@
 use super::*;
-use crate::resident::portable::{float32_values, recipe_scalar};
+use crate::resident::portable::{legacy_float32_values, recipe_scalar};
 use st_kernel_contracts::adamw::{AdamWConfig, AdamWSlot};
 
 #[derive(Serialize, Deserialize)]
@@ -28,7 +28,7 @@ pub(super) struct SlotRecord {
 // Unlike recipe scalars, moments may be subnormal. Check before narrowing
 // so a nonzero entry cannot pass the unstarted slot's positive-zero check.
 fn moment_values<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
-    float32_values(d, "optimizer moment")
+    legacy_float32_values(d, "optimizer moment")
 }
 
 pub(super) fn explicit_optimizer<'de, D: serde::Deserializer<'de>>(

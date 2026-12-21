@@ -35,7 +35,7 @@ pub(super) fn float32_word<E: serde::de::Error>(
     Ok(value)
 }
 
-pub(super) fn float32_values<'de, D: serde::Deserializer<'de>>(
+pub(super) fn legacy_float32_values<'de, D: serde::Deserializer<'de>>(
     d: D,
     kind: &'static str,
 ) -> Result<Vec<f32>, D::Error> {
@@ -52,7 +52,20 @@ pub(super) fn float32_values<'de, D: serde::Deserializer<'de>>(
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut values = Vec::new();
             while let Some(number) = seq.next_element::<&RawValue>()? {
-                values.push(float32_word::<A::Error>(number, self.0)?);
+                let word = float32_word::<A::Error>(number, self.0)?;
+                // There is no rounding-version field in an existing AdamW
+                // slot. The same bytes must not silently restore new history.
+                let legacy = number
+                    .get()
+                    .parse::<f64>()
+                    .map_err(serde::de::Error::custom)?;
+                if (legacy as f32).to_bits() != word.to_bits() {
+                    return Err(serde::de::Error::custom(format_args!(
+                        "ambiguous {}: use a round-tripping float32 spelling",
+                        self.0
+                    )));
+                }
+                values.push(word);
             }
             Ok(values)
         }

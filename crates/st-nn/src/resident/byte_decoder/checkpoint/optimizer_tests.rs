@@ -48,6 +48,51 @@ fn adamw_checkpoint_preserves_full_topology_history_and_exact_float_bits() {
 }
 
 #[test]
+fn adamw_checkpoint_rejects_moments_that_would_resume_different_words() {
+    let original = checkpoint().to_json().unwrap();
+    for field in ["first", "second"] {
+        let mut data: serde_json::Value = serde_json::from_str(&original).unwrap();
+        let slot = &mut data["optimizer"]["slots"][0];
+        slot["steps"] = json!(2);
+        slot[field][0] = json!("word");
+        let text = data.to_string();
+        let read =
+            |literal: &str| ByteDecoderCheckpoint::from_json(&text.replace(r#""word""#, literal));
+        for literal in [
+            "1.0000000596046448",
+            "1.000000059604644775390626",
+            "18446745173221179393",
+            "340282356779733661637539395458142568447",
+        ] {
+            let error = read(literal).err().unwrap().to_string();
+            assert!(
+                error.contains("ambiguous optimizer moment"),
+                "{field}={literal}: {error}"
+            );
+        }
+        if field == "first" {
+            assert!(read("-1.0000000596046448").is_err());
+        }
+        for (literal, word) in [
+            ("1.000000059604644775390625", 1f32),
+            ("1.0000000596046449", 1. + f32::EPSILON),
+            ("1e-45", f32::from_bits(1)),
+            ("-0.0", -0.0),
+        ] {
+            let restored = read(literal).unwrap();
+            let state = restored.adamw_state().unwrap();
+            let slot = &state.slots[0];
+            let value = if field == "first" {
+                slot.first[0]
+            } else {
+                slot.second[0]
+            };
+            assert_eq!(value.to_bits(), word.to_bits());
+        }
+    }
+}
+
+#[test]
 fn adamw_checkpoint_cannot_narrow_a_nonzero_beta_to_zero() {
     let original: serde_json::Value =
         serde_json::from_str(&checkpoint().to_json().unwrap()).unwrap();
