@@ -1,6 +1,6 @@
 //! Complete model values and topology, independent of a GPU allocation.
 use super::*;
-use crate::resident::portable::GraphRecord;
+use crate::resident::portable::{parameter_rows, parameter_values, GraphRecord};
 use serde::{Deserialize, Serialize};
 use st_kernel_contracts::adamw::AdamWState;
 mod optimizer;
@@ -61,6 +61,7 @@ fn explicit_model_schema<'de, D: serde::Deserializer<'de>>(
 #[serde(deny_unknown_fields)]
 struct Table {
     shape: [u32; 2],
+    #[serde(deserialize_with = "parameter_values")]
     values: Vec<f32>,
 }
 
@@ -98,8 +99,11 @@ impl Table {
 struct GeometryRecord {
     projection: GraphRecord,
     curvature: f32,
+    #[serde(deserialize_with = "parameter_values")]
     raw_decay: Vec<f32>,
+    #[serde(deserialize_with = "parameter_values")]
     raw_phase: Vec<f32>,
+    #[serde(deserialize_with = "parameter_rows")]
     raw_gains: Vec<Vec<f32>>,
     #[serde(
         default,
@@ -126,6 +130,7 @@ struct GeometryRecord {
 struct MixtureRecord {
     metrics: Vec<ByteDecoderPairMetric>,
     scales: Vec<Vec<f32>>,
+    #[serde(deserialize_with = "parameter_rows")]
     raw_logits: Vec<Vec<f32>>,
     #[serde(
         default,

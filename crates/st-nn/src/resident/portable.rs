@@ -35,15 +35,42 @@ pub(super) fn float32_word<E: serde::de::Error>(
     Ok(value)
 }
 
+pub(super) fn parameter_values<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<f32>, D::Error> {
+    read_words::<_, false>(d, "model parameter").map(|(values, _)| values)
+}
+
 pub(super) fn legacy_float32_values<'de, D: serde::Deserializer<'de>>(
     d: D,
     kind: &'static str,
 ) -> Result<Vec<f32>, D::Error> {
+    let (values, differs) = read_words::<_, true>(d, kind)?;
+    // Unlike initial study parameters, unversioned slots cannot tell us
+    // which conversion produced the state that would be resumed.
+    if differs {
+        return Err(serde::de::Error::custom(format_args!(
+            "ambiguous {kind}: use a round-tripping float32 spelling"
+        )));
+    }
+    Ok(values)
+}
+
+pub(super) fn initial_values<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<(Vec<f32>, bool), D::Error> {
+    read_words::<_, true>(d, "model parameter")
+}
+
+fn read_words<'de, D: serde::Deserializer<'de>, const TRACK: bool>(
+    d: D,
+    kind: &'static str,
+) -> Result<(Vec<f32>, bool), D::Error> {
     use serde::de::{SeqAccess, Visitor};
 
-    struct Values(&'static str);
-    impl<'de> Visitor<'de> for Values {
-        type Value = Vec<f32>;
+    struct Values<const T: bool>(&'static str);
+    impl<'de, const T: bool> Visitor<'de> for Values<T> {
+        type Value = (Vec<f32>, bool);
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "a sequence of finite float32 {}s", self.0)
@@ -51,26 +78,35 @@ pub(super) fn legacy_float32_values<'de, D: serde::Deserializer<'de>>(
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut values = Vec::new();
+            let mut differs = false;
             while let Some(number) = seq.next_element::<&RawValue>()? {
                 let word = float32_word::<A::Error>(number, self.0)?;
-                // There is no rounding-version field in an existing AdamW
-                // slot. The same bytes must not silently restore new history.
-                let legacy = number
-                    .get()
-                    .parse::<f64>()
-                    .map_err(serde::de::Error::custom)?;
-                if (legacy as f32).to_bits() != word.to_bits() {
-                    return Err(serde::de::Error::custom(format_args!(
-                        "ambiguous {}: use a round-tripping float32 spelling",
-                        self.0
-                    )));
+                if T && !differs {
+                    // This must not depend on serde_json's float_roundtrip
+                    // feature, which can differ between native and Wasm clients.
+                    let old = number
+                        .get()
+                        .parse::<f64>()
+                        .map_err(serde::de::Error::custom)?;
+                    differs = (old as f32).to_bits() != word.to_bits();
                 }
                 values.push(word);
             }
-            Ok(values)
+            Ok((values, differs))
         }
     }
-    d.deserialize_seq(Values(kind))
+    d.deserialize_seq(Values::<TRACK>(kind))
+}
+
+pub(super) fn parameter_rows<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<Vec<f32>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Row(#[serde(deserialize_with = "parameter_values")] Vec<f32>);
+    Ok(Vec::<Row>::deserialize(d)?
+        .into_iter()
+        .map(|row| row.0)
+        .collect())
 }
 
 // Apply the same narrowing rule to a study recipe and a restored optimizer.
@@ -107,7 +143,9 @@ struct PlanRecord {
 struct StageRecord {
     inner: u32,
     cols: u32,
+    #[serde(deserialize_with = "parameter_values")]
     weight: Vec<f32>,
+    #[serde(deserialize_with = "parameter_values")]
     bias: Vec<f32>,
     gelu: bool,
 }
@@ -259,6 +297,24 @@ mod tests {
     }
 
     #[test]
+    fn portable_parameters_round_once_and_preserve_explicit_zero_signs() {
+        let mut plan = record();
+        plan["stages"][0]["weight"] = json!(["NEXT", "NEG_ZERO", "MIN", 0]);
+        let text = plan
+            .to_string()
+            .replace(r#""NEXT""#, "1.0000000596046447753906251")
+            .replace(r#""NEG_ZERO""#, "-0.00E-900")
+            .replace(r#""MIN""#, "1e-45");
+        let decoded: PlanRecord = serde_json::from_str(&text).unwrap();
+        let bits: Vec<_> = decoded.stages[0]
+            .weight
+            .iter()
+            .map(|x| x.to_bits())
+            .collect();
+        assert_eq!(bits, [1.0f32.to_bits() + 1, 0x8000_0000, 1, 0]);
+    }
+
+    #[test]
     fn malformed_portable_plans_fail_before_device_allocation() {
         let valid = record();
         for (pointer, value) in [
@@ -272,6 +328,8 @@ mod tests {
             ("/stages/0/gelu", json!("yes")),
             ("/stages/0/weight", json!([1.0])),
             ("/stages/0/bias", json!([0.0])),
+            ("/stages/0/weight/0", json!(1e-50)),
+            ("/stages/0/bias/0", json!(-1e-50)),
         ] {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(pointer).unwrap() = value;

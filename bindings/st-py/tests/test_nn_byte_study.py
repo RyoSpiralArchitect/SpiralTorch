@@ -409,6 +409,10 @@ class StudyPortable(unittest.TestCase):
         self.assertEqual(result["word_differences"], 1)
         self.assertEqual(result["mismatches"], [dict(graph="block.0.attention.qkv", model_slot=4,
             parameter="block.0.qkv.weight", word_differences=1, first_flat_index=3, signed_zero_only=0)])
+        # Seeded request, constant reference, one flipped bit in the bound copy.
+        self.assertEqual(result["initial_word_counts"][2], dict(
+            model_slot=4, all_equal=0, only_initial_differs=11, only_reference_differs=0,
+            only_bound_differs=0, all_distinct=1))
         self.assertEqual(result["direct_model_slots_not_compared"], [0, 1])
         self.assertEqual(result["reference_relation"], "same_cursor_reference")
         self.assertEqual(result["execution_counts"], dict(submitted_forward="3",

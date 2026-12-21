@@ -377,6 +377,53 @@ fn contextual_bindings_distinguish_reference_from_actual_resume() {
     assert_eq!(drift["guarded_graphs"], json!(["geometry.query.0"]));
     assert_eq!(drift["mismatches"][0]["model_slot"], router);
     assert_eq!(drift["word_differences"], 1);
+    let counts = drift["initial_word_counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model_slot"] == router)
+        .unwrap();
+    assert_eq!(counts["only_bound_differs"], 1);
+}
+
+#[test]
+fn compare_initial_words_distinguishes_partial_binding_patterns() {
+    let (study, mut saved, outcome, mut capture) = fixture();
+    let mut record: Value = serde_json::from_str(&saved.cases[23].model_json).unwrap();
+    let reference = &mut record["model"]["head"]["parameters"][3]["values"];
+    let head = capture["graphs"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    let slot = head["model_slots"][3].clone();
+    let bound = &mut head["diagnostic"]["parameter_bits"][3];
+    // Start from 256 identical 0.1 words; no inference about how they got there.
+    for i in [0usize, 1, 2, 6] {
+        reference[i] = json!(0.25);
+    }
+    bound[0] = json!(0.25_f32.to_bits());
+    for i in [3usize, 4, 5] {
+        bound[i] = json!(f32::NAN.to_bits());
+    }
+    bound[6] = json!(0.5_f32.to_bits());
+    saved.cases[23].model_json = record.to_string();
+    let result = compare(&study, &saved, &outcome, &capture).unwrap();
+    let rows = result["initial_word_counts"].as_array().unwrap();
+    let slots: Vec<_> = capture["graphs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|graph| graph["model_slots"].as_array().unwrap())
+        .collect();
+    assert!(rows.iter().map(|row| &row["model_slot"]).eq(slots));
+    assert_eq!(
+        rows.last().unwrap(),
+        &json!({"model_slot":slot, "all_equal":249, "only_initial_differs":1,
+            "only_reference_differs":2, "only_bound_differs":3, "all_distinct":1})
+    );
+    assert_eq!(result["word_differences"], 6);
+    assert_eq!(result["mismatches"][0]["first_flat_index"], 1);
 }
 
 fn complete(study: &ByteCorpusStudy, outcome: &mut Value) {
@@ -472,6 +519,10 @@ fn completed_capture_keeps_zero_signs_and_rejects_a_same_shape_swap() {
     assert_eq!(result["run_status"], "completed");
     assert_eq!(result["word_differences"], 1);
     assert_eq!(result["mismatches"][0]["signed_zero_only"], 1);
+    let rows = result["initial_word_counts"].as_array().unwrap();
+    let slot = &result["mismatches"][0]["model_slot"];
+    let bias = rows.iter().find(|row| &row["model_slot"] == slot).unwrap();
+    assert_eq!(bias["all_distinct"], 1);
     capture["graphs"][head]["model_slots"]
         .as_array_mut()
         .unwrap()

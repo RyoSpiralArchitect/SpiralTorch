@@ -24,7 +24,7 @@ pub use autograd::{
     ForwardValueSource, GraphForward, GraphForwardDiagnostic, GraphForwardDiagnosticReadback,
     GraphGradientAccumulator, GraphGradientBatch, GraphGradients, GraphUpdateReadback,
     NormalizedLinearTraceReadback, ResidentGraphAutograd, ResidentGraphLearner,
-    GRAPH_FORWARD_DIAGNOSTIC_MAX_BYTES,
+    ResidualAttentionGraphs, ResidualAttentionPass, GRAPH_FORWARD_DIAGNOSTIC_MAX_BYTES,
 };
 mod profile;
 use crate::runtime::timestamps::PassTimestampCursor;

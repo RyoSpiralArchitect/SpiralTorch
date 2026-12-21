@@ -208,6 +208,21 @@ fn preflight(spec: AttentionSpec, limits: &wgpu::Limits) -> Result<[u32; 2], Ten
 }
 
 impl ResidentTensor {
+    /// Borrow the three [B,H,T,D] views of a fused [B,T,3*H*D] self-attention
+    /// projection. Reject reshapes that would move values between batches or steps.
+    pub fn self_attention_heads(&self, spec: AttentionSpec) -> Result<[Self; 3], TensorError> {
+        let [batch, heads, time, dim] = spec.query_shape();
+        let width = spec.merged_output_shape()?[2]
+            .checked_mul(3)
+            .ok_or(st_kernel_contracts::attention::AttentionError::Overflow)?;
+        if spec.query_shape() != spec.key_shape() || self.layout.shape() != [batch, time, width] {
+            return Err(st_kernel_contracts::attention::AttentionError::Shape.into());
+        }
+        let fused = self.reshape(&[batch, time, 3, heads, dim])?;
+        let head = |index| fused.select(2, index)?.permute(&[0, 2, 1, 3]);
+        Ok([head(0)?, head(1)?, head(2)?])
+    }
+
     /// `softmax(scale * QK^T + z_bias + pair_bias) V`, with an optional
     /// structural causal mask. Biases cannot unmask future keys.
     ///
@@ -308,6 +323,60 @@ impl ResidentTensor {
         timestamps: &mut PassTimestampCursor<'_>,
         dispatch: impl FnOnce(&mut wgpu::ComputePass<'_>, [u32; 2]),
     ) -> Result<Self, TensorError> {
+        let context = self.device.runtime().context();
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let output = self.encode_attention(
+            &mut encoder,
+            keys,
+            values,
+            scale,
+            mask,
+            z_bias,
+            pair_bias,
+            order,
+            timestamps,
+            dispatch,
+        )?;
+        context.queue().submit(Some(encoder.finish()));
+        Ok(output)
+    }
+
+    pub(crate) fn merged_attention_into(
+        encoder: &mut wgpu::CommandEncoder,
+        heads: &[Self; 3],
+        spec: AttentionSpec,
+        z_bias: Option<&Self>,
+        pair_bias: Option<&Self>,
+    ) -> Result<Self, TensorError> {
+        let [query, key, value] = heads;
+        query.encode_attention(
+            encoder,
+            key,
+            value,
+            spec.scale(),
+            spec.mask(),
+            z_bias,
+            pair_bias,
+            OutputOrder::MergedHeads,
+            &mut PassTimestampCursor::default(),
+            coverage::issue,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_attention(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        keys: &Self,
+        values: &Self,
+        scale: f32,
+        mask: AttentionMask,
+        z_bias: Option<&Self>,
+        pair_bias: Option<&Self>,
+        order: OutputOrder,
+        timestamps: &mut PassTimestampCursor<'_>,
+        dispatch: impl FnOnce(&mut wgpu::ComputePass<'_>, [u32; 2]),
+    ) -> Result<Self, TensorError> {
         let spec = AttentionSpec::new(
             self.layout.shape(),
             keys.layout.shape(),
@@ -344,10 +413,9 @@ impl ResidentTensor {
             .0
             .attention
             .get_or_init(|| AttentionKernels::new(gpu));
-        let mut encoder = gpu.create_command_encoder(&Default::default());
         let rows = spec.contexts() * spec.queries();
         let (output, coverage) =
-            coverage::guarded_output(&self.device, &mut encoder, &output_layout, &inputs, &[rows])?;
+            coverage::guarded_output(&self.device, encoder, &output_layout, &inputs, &[rows])?;
         let (causal, query_offset) = match mask {
             AttentionMask::None => (0, 0),
             AttentionMask::Causal { query_offset } => (4, query_offset as u32),
@@ -410,13 +478,12 @@ impl ResidentTensor {
         }
         coverage.finish_with_descriptor(
             &self.device,
-            &mut encoder,
+            encoder,
             &wgpu::ComputePassDescriptor {
                 label: Some("attention.guard"),
                 timestamp_writes: timestamps.next(),
             },
         );
-        context.queue().submit(Some(encoder.finish()));
         Ok(output)
     }
 }

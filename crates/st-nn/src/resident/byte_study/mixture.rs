@@ -233,7 +233,7 @@ impl ByteCorpusMixtureControls {
         Ok(this)
     }
     fn materialize(&self, fitted: &BTreeMap<(u64, usize), Vec<Vec<f32>>>) -> Result<String> {
-        let mut value: Value = serde_json::from_slice(&self.input)?;
+        let mut value = self.source.control_source(&self.input)?;
         value["schema"] = json!("spiraltorch.byte_corpus.request.v7");
         value["mixture_controls"] = json!({"source_request_sha256":self.source.request_sha256});
         let templates = value["cases"].as_array().ok_or("missing cases")?.clone();
@@ -279,7 +279,7 @@ impl ByteCorpusMixtureControls {
             }
         }
         let output = value.to_string();
-        ByteCorpusStudy::from_json(output.as_bytes())?;
+        self.source.check_controls(&output)?;
         Ok(output)
     }
     /// Fit only a shared initial gain per head to the original Poincare RMS on

@@ -26,10 +26,11 @@ pub use attention::{
 };
 #[cfg(feature = "wgpu")]
 pub use byte_decoder::{
-    ByteDecoderBias, ByteDecoderBiasGradient, ByteDecoderCheckpointHandles,
-    ByteDecoderCheckpointReadback, ByteDecoderGraphDiagnostic, ByteDecoderGraphDiagnosticReadback,
-    ByteDecoderNamedGraphDiagnostic, ByteDecoderQueryPullback, ByteDecoderResidualReadback,
-    ResidentByteBatch, ResidentByteDecoder, ResidentByteDecoderForward, ResidentByteDecoderVjp,
+    ByteDecoderBackwardOptions, ByteDecoderBias, ByteDecoderBiasGradient,
+    ByteDecoderCheckpointHandles, ByteDecoderCheckpointReadback, ByteDecoderGraphDiagnostic,
+    ByteDecoderGraphDiagnosticReadback, ByteDecoderNamedGraphDiagnostic, ByteDecoderQueryPullback,
+    ByteDecoderResidualReadback, ResidentByteBatch, ResidentByteDecoder,
+    ResidentByteDecoderForward, ResidentByteDecoderVjp,
 };
 pub use byte_decoder::{
     ByteDecoderCheckpoint, ByteDecoderGeometryMixture, ByteDecoderGeometryParameterLayout,

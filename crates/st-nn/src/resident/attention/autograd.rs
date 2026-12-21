@@ -6,7 +6,7 @@ use st_backend_wgpu::{
     resident_matmul::{MatmulAccumulation, MatmulKernel, MatmulTile},
     resident_tensor::{ResidentTensor, TensorDevice},
     resident_training::{
-        graph::{GraphForward, ResidentGraphAutograd},
+        graph::{GraphForward, ResidentGraphAutograd, ResidualAttentionGraphs},
         TrainingError,
     },
     runtime::WgpuRuntime,
@@ -161,12 +161,7 @@ impl AttentionAutograd {
     ) -> Result<AttentionTape, InferenceError> {
         self.validate_input(input, z_bias, pair_bias)?;
         let qkv = schedule.bind(&mut self.qkv, input)?;
-        let [batch, heads, sequence, dim] = self.spec.query_shape();
-        let projected = qkv
-            .prediction()
-            .reshape(&[batch, sequence, 3, heads, dim])?;
-        let head = |index| projected.select(2, index)?.permute(&[0, 2, 1, 3]);
-        let heads = [head(0)?, head(1)?, head(2)?];
+        let heads = qkv.prediction().self_attention_heads(self.spec)?;
         let merged = heads[0].scaled_dot_attention_merged_heads(
             &heads[1],
             &heads[2],
@@ -176,15 +171,40 @@ impl AttentionAutograd {
             pair_bias,
         )?;
         let output = schedule.bind(&mut self.output, &merged)?;
-        Ok(AttentionTape {
+        Ok(self.tape(qkv, heads, merged, output, z_bias, pair_bias))
+    }
+
+    pub(in crate::resident) fn residual_graphs<'a>(
+        &'a mut self,
+        pre: &'a mut ResidentGraphAutograd,
+        feed: &'a mut ResidentGraphAutograd,
+    ) -> ResidualAttentionGraphs<'a> {
+        ResidualAttentionGraphs {
+            pre,
+            qkv: &mut self.qkv,
+            projection: &mut self.output,
+            feed,
+        }
+    }
+
+    pub(in crate::resident) fn tape(
+        &self,
+        qkv: GraphForward,
+        heads: [ResidentTensor; 3],
+        _merged: ResidentTensor,
+        output: GraphForward,
+        z_bias: Option<&ResidentTensor>,
+        pair_bias: Option<&ResidentTensor>,
+    ) -> AttentionTape {
+        AttentionTape {
             qkv,
             output,
             #[cfg(all(test, not(target_arch = "wasm32")))]
-            merged: self.retain_merged_for_test.then_some(merged),
+            merged: self.retain_merged_for_test.then_some(_merged),
             heads,
             z_bias: z_bias.cloned(),
             pair_bias: pair_bias.cloned(),
-        })
+        }
     }
 
     pub(crate) fn backward(

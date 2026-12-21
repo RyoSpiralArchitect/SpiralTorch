@@ -233,7 +233,7 @@ impl ByteCorpusBiasCalibration {
     }
 
     fn materialize(&self, fitted: &BTreeMap<(u64, usize), Vec<Vec<f32>>>) -> Result<String> {
-        let mut value: Value = serde_json::from_slice(&self.input)?;
+        let mut value = self.source.control_source(&self.input)?;
         value["schema"] = json!(if self.fisher {
             "spiraltorch.byte_corpus.request.v5"
         } else {
@@ -276,26 +276,8 @@ impl ByteCorpusBiasCalibration {
         }
         cases.extend(extras);
         let text = value.to_string();
-        let prepared = ByteCorpusStudy::from_json(text.as_bytes())?;
+        let prepared = self.source.check_controls(&text)?;
         prepared.validate_segment(None, 0)?;
-        for (old, new) in self
-            .source
-            .request
-            .cases
-            .iter()
-            .zip(&prepared.request.cases)
-        {
-            if old.name != new.name
-                || old.parameters.len() != new.parameters.len()
-                || old.parameters.iter().zip(&new.parameters).any(|(a, b)| {
-                    a.name != b.name
-                        || a.shape != b.shape
-                        || !policy::same_bits(&a.values, &b.values)
-                })
-            {
-                return Err("JSON materialization changed a source model's initial bits".into());
-            }
-        }
         Ok(text)
     }
 

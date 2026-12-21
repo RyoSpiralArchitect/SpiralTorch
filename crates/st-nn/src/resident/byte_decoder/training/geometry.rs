@@ -92,6 +92,7 @@ struct MetricVjp {
     coordinates: ResidentTensor,
     gains: ResidentTensor,
     logits: Option<ResidentTensor>,
+    query_logits: Option<ResidentTensor>,
     projection: Vec<ResidentTensor>,
 }
 
@@ -101,9 +102,11 @@ impl BlockMetricTape {
         seed: &ResidentTensor,
         query: Option<&mut ResidentGraphAutograd>,
         query_pullback: ByteDecoderQueryPullback,
+        retain_router: bool,
     ) -> Result<MetricVjp, InferenceError> {
         if let Some((mixture, scales)) = &self.mixture {
             let shape = seed.layout().shape();
+            let mut query_logits = None;
             let (components, logits, mut coordinates, projection) = match mixture {
                 MixtureTape::Shared(t) => {
                     let g = t.backward(&seed.contiguous()?.reshape(&[
@@ -115,6 +118,9 @@ impl BlockMetricTape {
                 }
                 MixtureTape::Query(t, forward) => {
                     let g = t.backward(seed)?;
+                    // Keep the logical [B,H,Q,K] view, not the packed [B,Q,H*K]
+                    // cotangent consumed by the query projection.
+                    query_logits = retain_router.then(|| g.logits().clone());
                     let k = g.logits().layout().shape()[3];
                     let cotangent = g.projection_gradient()?;
                     let gq = query
@@ -155,6 +161,7 @@ impl BlockMetricTape {
                 coordinates: coordinates.expect("validated mixture components"),
                 gains: gains.expect("validated mixture components"),
                 logits: Some(logits),
+                query_logits,
                 projection,
             });
         }
@@ -164,6 +171,7 @@ impl BlockMetricTape {
                 coordinates: vjp.coordinates().clone(),
                 gains: vjp.raw_gain().clone(),
                 logits: None,
+                query_logits: None,
                 projection: Vec::new(),
             });
         }
@@ -184,6 +192,7 @@ impl BlockMetricTape {
             coordinates: coordinates.expect("a checked block has at least one head"),
             gains: ResidentTensor::concatenate(&gains.iter().collect::<Vec<_>>(), 0)?,
             logits: None,
+            query_logits: None,
             projection: Vec::new(),
         })
     }
@@ -207,9 +216,21 @@ impl GeometryTape {
     }
 }
 
+pub(super) enum RouterVjp {
+    Shared {
+        block: usize,
+        slot: usize,
+    },
+    Query {
+        block: usize,
+        logits: ResidentTensor,
+    },
+}
+
 pub(super) struct GeometryVjp {
     pub input: ResidentTensor,
     pub drive: Option<ResidentTensor>,
+    pub router: Option<RouterVjp>,
     pub parameters: Vec<ResidentTensor>,
 }
 
@@ -500,8 +521,7 @@ impl GeometryAutograd {
         &mut self,
         tape: &GeometryTape,
         biases: &[ByteDecoderBiasGradient],
-        query_pullback: ByteDecoderQueryPullback,
-        retain_drive: bool,
+        options: ByteDecoderBackwardOptions,
     ) -> Result<GeometryVjp, InferenceError> {
         if biases.len() != tape.metrics.len() {
             return Err(TrainingError::ParameterLayout.into());
@@ -509,11 +529,32 @@ impl GeometryAutograd {
         let mut coordinates: Option<ResidentTensor> = None;
         let mut gains = Vec::new();
         let mut routers = Vec::new();
+        let mut retained = None;
         let mut projections = Vec::new();
         for (block, (metric, bias)) in tape.metrics.iter().zip(biases).enumerate() {
-            let seed = bias.pair_bias().ok_or(TrainingError::ParameterLayout)?;
+            // This is the internal seed, even when no external pair was supplied.
+            let seed = bias
+                .pair_bias
+                .as_ref()
+                .ok_or(TrainingError::ParameterLayout)?;
             let query = self.mixture.as_mut().and_then(|m| m.queries.get_mut(block));
-            let gradient = metric.backward(seed, query, query_pullback)?;
+            let selected = options.retain_geometry_router_block == Some(block);
+            let gradient = metric.backward(seed, query, options.query_pullback, selected)?;
+            if selected {
+                retained = Some(if self.layout.query_projections().is_empty() {
+                    let slot = self
+                        .layout
+                        .mixture_logits()
+                        .and_then(|mut slots| slots.nth(block))
+                        .ok_or(TrainingError::ParameterLayout)?;
+                    RouterVjp::Shared { block, slot }
+                } else {
+                    let logits = gradient
+                        .query_logits
+                        .ok_or(TrainingError::ParameterLayout)?;
+                    RouterVjp::Query { block, logits }
+                });
+            }
             let coordinate = gradient.coordinates;
             coordinates = Some(match coordinates {
                 Some(sum) => sum.add(&coordinate)?,
@@ -539,7 +580,8 @@ impl GeometryAutograd {
         parameters.extend(projections);
         Ok(GeometryVjp {
             input: projection.input_gradient().clone(),
-            drive: retain_drive.then(|| wave.drive().clone()),
+            drive: options.retain_geometry_split.then(|| wave.drive().clone()),
+            router: retained,
             parameters,
         })
     }

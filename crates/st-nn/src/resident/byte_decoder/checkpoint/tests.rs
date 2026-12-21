@@ -64,6 +64,44 @@ fn projective_single_headwise_shared_and_query_topologies_roundtrip() {
 }
 
 #[test]
+fn checkpoint_rejects_disappearing_weights_in_tables_graphs_and_geometry() {
+    let p = super::super::tests::plan(AttentionMask::Causal { query_offset: 0 }, 2).unwrap();
+    let g = super::super::tests::query_geometry_for(&p);
+    let p = p.with_causal_geometry(g).unwrap();
+    let text = p.initial_checkpoint().to_json().unwrap();
+    for pointer in [
+        "/model/token/values/0",
+        "/model/position/values/0",
+        "/model/geometry/raw_decay/0",
+        "/model/geometry/raw_phase/0",
+        "/model/geometry/raw_gains/0/0",
+        "/model/geometry/mixture/raw_logits/0/0",
+        "/model/geometry/mixture/query_projections/0/parameters/0/values/0",
+        "/model/blocks/0/qkv/parameters/0/values/0",
+        "/model/head/parameters/0/values/0",
+    ] {
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        *value.pointer_mut(pointer).unwrap() = json!("WEIGHT");
+        let template = value.to_string();
+        let parse =
+            |raw: &str| ByteDecoderCheckpoint::from_json(&template.replace(r#""WEIGHT""#, raw));
+        assert!(parse("1e-45").is_ok(), "{pointer}");
+        for raw in ["1e-50", "-1e-500"] {
+            let error = parse(raw).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("model parameter underflows float32"),
+                "{pointer}: {error}"
+            );
+        }
+        for raw in ["1e99", r#""0""#, "true", "[1]"] {
+            assert!(parse(raw).is_err(), "{pointer}: {raw}");
+        }
+    }
+}
+
+#[test]
 fn contextual_checkpoint_preserves_router_graphs_and_refuses_schema_downgrades() {
     let p = super::super::tests::plan(AttentionMask::Causal { query_offset: 0 }, 2).unwrap();
     let g = super::super::tests::query_geometry_for(&p);

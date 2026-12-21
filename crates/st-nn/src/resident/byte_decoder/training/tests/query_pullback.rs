@@ -1,6 +1,10 @@
 use super::*;
 
 pub(super) fn contextual_plan() -> ByteDecoderPlan {
+    routed_plan(true)
+}
+
+fn routed_plan(contextual: bool) -> ByteDecoderPlan {
     let base =
         super::super::super::tests::plan(AttentionMask::Causal { query_offset: 0 }, 2).unwrap();
     let values = |n: usize, scale: f32, offset: f32| {
@@ -68,6 +72,9 @@ pub(super) fn contextual_plan() -> ByteDecoderPlan {
         &vec![vec![1., 0.8, 24., 4., 1.2, 0.6, 48., 6.]; 2],
     )
     .unwrap();
+    if !contextual {
+        return plan.with_causal_geometry(geometry).unwrap();
+    }
     let query = InferencePlan::from_operations(
         geometry.projection().output_layout().clone(),
         vec![InferenceOp::Linear {
@@ -298,6 +305,341 @@ fn retained_geometry_split_tracks_the_actual_wave_and_embedding_vjps() {
     assert!(!same(&paths[0].2, &paths[1].2));
 }
 
+pub(super) fn score_offsets(device: &TensorDevice) -> (ResidentTensor, ResidentTensor) {
+    // Distinct batch/head offsets; large future scores must stay masked.
+    let z = device
+        .upload(
+            &[2, 2, 3],
+            &[
+                0.125, -0.25, 0.375, 0., 0.25, -0.25, -0.375, 0., 0.125, 0.25, 0.125, 0.,
+            ],
+        )
+        .unwrap();
+    let pair = device
+        .upload(
+            &[2, 2, 3, 3],
+            &[0., 32., 32., 0.25, -0.125, 32., -0.25, 0.5, 0.125].repeat(4),
+        )
+        .unwrap();
+    (z, pair)
+}
+
+pub(super) fn check_bias_vjp(z: &[u32], pair: &[u32]) {
+    // Two batches, two heads, three queries. dZ[b,h,k] sums dPair[b,h,q,k]
+    // over queries. WGSL accumulates dZ without rounding each dPair to f32.
+    assert_eq!((z.len(), pair.len()), (12, 36));
+    assert!(pair.iter().any(|&v| f32::from_bits(v) != 0.));
+    for (context, rows) in pair.chunks_exact(9).enumerate() {
+        for k in 0..3 {
+            let mut sum = 0.;
+            let mut magnitude = 0.;
+            for q in 0..3 {
+                let value = f64::from(f32::from_bits(rows[3 * q + k]));
+                if k > q {
+                    assert_eq!(value, 0., "future key: context {context}, q={q}, k={k}");
+                }
+                sum += value;
+                magnitude += value.abs();
+            }
+            let actual = f64::from(f32::from_bits(z[3 * context + k]));
+            assert!(
+                (actual - sum).abs() <= 1e-6 * magnitude + 1e-12,
+                "context {context}, k={k}: dZ={actual}, sum(dPair)={sum}"
+            );
+        }
+    }
+}
+
+#[test]
+fn selected_pair_tracks_only_the_requested_metric_without_changing_parameters() {
+    let Some(runtime) = runtime() else { return };
+    let mut model = contextual_plan().compile_training_wgpu(runtime).unwrap();
+    let host = ByteLmBatch::from_windows(&[b"abac", b"xyxz"]).unwrap();
+    let batch = model.prepare_batch(&host).unwrap();
+    let (z, pair) = score_offsets(model.tensor_device());
+    let biases = [Some(&pair), None].map(|pair_bias| ByteDecoderBias {
+        z_bias: Some(&z),
+        pair_bias,
+    });
+    let forward = model.forward_with_external_biases(&batch, &biases).unwrap();
+    let loss = forward
+        .next_byte_loss(
+            CrossEntropySpec::new(
+                st_kernel_contracts::classification::ClassReduction::Mean,
+                -100,
+                0.,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let seed = loss.prediction_gradient();
+    let options = |block| ByteDecoderBackwardOptions {
+        retain_geometry_pair_block: Some(block),
+        ..Default::default()
+    };
+    assert!(matches!(
+        model.backward_with_options(&forward, seed, options(2)),
+        Err(InferenceError::ByteDecoder(_))
+    ));
+    let ordinary = model.backward(&forward, seed).unwrap();
+    assert!(ordinary
+        .bias_gradients()
+        .iter()
+        .all(|b| b.geometry_pair_bias().is_none()));
+    let words = |t: &ResidentTensor| {
+        read(t)
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>()
+    };
+    for block in 0..2 {
+        let selected = model
+            .backward_with_options(&forward, seed, options(block))
+            .unwrap();
+        assert!(selected.geometry_drive_gradient().is_none());
+        assert!(selected.bias_gradients()[1 - block]
+            .geometry_pair_bias()
+            .is_none());
+        let bias = &selected.bias_gradients()[block];
+        let metric = bias.geometry_pair_bias().unwrap();
+        assert_eq!(metric.layout().shape(), [2, 2, 3, 3]);
+        if block == 0 {
+            assert!(metric.shares_storage_with(bias.pair_bias().unwrap()));
+            assert_eq!(
+                words(metric),
+                words(ordinary.bias_gradients()[0].pair_bias().unwrap())
+            );
+        } else {
+            assert!(bias.pair_bias().is_none());
+        }
+        check_bias_vjp(&words(bias.z_bias().unwrap()), &words(metric));
+        assert_eq!(
+            ordinary.parameter_gradients().len(),
+            selected.parameter_gradients().len()
+        );
+        for (before, after) in ordinary
+            .parameter_gradients()
+            .iter()
+            .zip(selected.parameter_gradients())
+        {
+            assert_eq!(words(before), words(after));
+        }
+    }
+}
+
+#[test]
+fn router_logit_vjp_keeps_query_order_and_reduces_to_the_owned_parameter() {
+    let Some(runtime) = runtime() else { return };
+    let host = ByteLmBatch::from_windows(&[b"abac", b"xyxz"]).unwrap();
+    for contextual in [false, true] {
+        let plan = routed_plan(contextual);
+        let slots = plan
+            .parameter_layout()
+            .geometry()
+            .unwrap()
+            .mixture_logits()
+            .unwrap();
+        let mut model = plan.compile_training_wgpu(runtime.clone()).unwrap();
+        let batch = model.prepare_batch(&host).unwrap();
+        let forward = model.forward(&batch).unwrap();
+        let seed = model
+            .tensor_device()
+            .upload(
+                model.output_layout().shape(),
+                &(0..model.output_layout().len())
+                    // Only b=1, q=1 contributes. A headwise sum alone cannot
+                    // distinguish permutations of the batch and query axes.
+                    .map(|i| {
+                        if i / BYTE_LM_VOCAB == 4 {
+                            (i as f32 * 0.17).sin() * 0.1
+                        } else {
+                            0.
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let options = |block| ByteDecoderBackwardOptions {
+            retain_geometry_router_block: Some(block),
+            ..Default::default()
+        };
+        assert!(matches!(
+            model.backward_with_options(&forward, &seed, options(2)),
+            Err(InferenceError::ByteDecoder(_))
+        ));
+        let plain = model.backward(&forward, &seed).unwrap();
+        for (block, slot) in slots.enumerate() {
+            assert!(plain.geometry_router_logits_gradient(block).is_none());
+            let grad = model
+                .backward_with_options(&forward, &seed, options(block))
+                .unwrap();
+            assert!(grad.geometry_router_logits_gradient(1 - block).is_none());
+            assert!(grad.geometry_drive_gradient().is_none());
+            assert!(grad.bias_gradients()[block].geometry_pair_bias().is_none());
+            let router = grad.geometry_router_logits_gradient(block).unwrap();
+            let raw = &grad.parameter_gradients()[slot];
+            assert_eq!(
+                router.layout().shape(),
+                forward
+                    .geometry_mixture_weights(block)
+                    .unwrap()
+                    .layout()
+                    .shape()
+            );
+            let logits = read(router).unwrap();
+            let parameter = read(raw).unwrap();
+            assert!(same(
+                &parameter,
+                &read(&plain.parameter_gradients()[slot]).unwrap()
+            ));
+            assert!(logits.iter().any(|&v| v != 0.));
+            if !contextual {
+                assert_eq!(router.layout().shape(), [2, 4]);
+                assert!(router.shares_storage_with(raw));
+                assert!(same(&logits, &parameter));
+                continue;
+            }
+            assert_eq!(router.layout().shape(), [2, 2, 3, 4]);
+            for (row, values) in logits.chunks_exact(4).enumerate() {
+                let (batch, query) = (row / 6, row % 3);
+                if batch != 1 || query > 1 || (block == 1 && query != 1) {
+                    assert!(values.iter().all(|&v| v == 0.));
+                }
+            }
+            // The packed projection gradient is [B,Q,H*K]. Accidentally
+            // reinterpreting it as [B,H,Q,K] mixes head-specific sums.
+            for (index, &expected) in parameter.iter().enumerate() {
+                let (h, k) = (index / 4, index % 4);
+                let mut total = 0f64;
+                let mut magnitude = 0f64;
+                for b in 0..2 {
+                    for q in 0..3 {
+                        let v = f64::from(logits[((b * 2 + h) * 3 + q) * 4 + k]);
+                        total += v;
+                        magnitude += v.abs();
+                    }
+                }
+                assert!((total - f64::from(expected)).abs() <= 1e-6 * magnitude + 1e-12);
+            }
+            let stopped = model
+                .backward_with_options(
+                    &forward,
+                    &seed,
+                    ByteDecoderBackwardOptions {
+                        query_pullback: ByteDecoderQueryPullback::StopCoordinates,
+                        retain_geometry_split: true,
+                        retain_geometry_pair_block: Some(1 - block),
+                        ..options(block)
+                    },
+                )
+                .unwrap();
+            assert!(same(
+                &logits,
+                &read(stopped.geometry_router_logits_gradient(block).unwrap()).unwrap()
+            ));
+            assert!(stopped.geometry_drive_gradient().is_some());
+            assert!(stopped.bias_gradients()[1 - block]
+                .geometry_pair_bias()
+                .is_some());
+        }
+    }
+}
+
+#[test]
+fn router_only_adamw_changes_the_selected_mixture_and_preserves_frozen_clocks() {
+    let Some(runtime) = runtime() else { return };
+    let plan = contextual_plan();
+    let mut model = plan.compile_training_wgpu(runtime.clone()).unwrap();
+    model.enable_adamw(AdamWConfig::default()).unwrap();
+    let host = ByteLmBatch::from_windows(&[b"abac", b"xyxz"]).unwrap();
+    for block in 0..2 {
+        let start = model.checkpoint_snapshot().unwrap().read().unwrap();
+        let layout = model.parameter_layout();
+        let geometry = layout.geometry().unwrap();
+        let (selected, rates) = if block == 0 {
+            (
+                geometry.mixture_logits().unwrap().start,
+                layout.router_only_rates(block, 0.01, 0.),
+            )
+        } else {
+            (
+                geometry.query_projections()[block].start,
+                layout.router_only_rates(block, 0., 0.01),
+            )
+        };
+        let steps: Vec<_> = rates
+            .unwrap()
+            .iter()
+            .map(|&rate| AdamWStep::new(rate, 0.).unwrap())
+            .collect();
+        let batch = model.prepare_batch(&host).unwrap();
+        let forward = model.forward(&batch).unwrap();
+        let loss = forward
+            .next_byte_loss(
+                CrossEntropySpec::new(
+                    st_kernel_contracts::classification::ClassReduction::Mean,
+                    -100,
+                    0.,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let grad = model
+            .backward_with_options(
+                &forward,
+                loss.prediction_gradient(),
+                ByteDecoderBackwardOptions {
+                    retain_geometry_router_block: Some(block),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let local = grad.geometry_router_logits_gradient(block).unwrap();
+        assert!(read(local).unwrap().iter().any(|&x| x != 0.));
+        model
+            .adamw_with_steps(&grad, &steps)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .read()
+            .unwrap();
+        let end = model.checkpoint_snapshot().unwrap().read().unwrap();
+        let after = model.parameter_snapshot();
+        for (i, value) in after.values().iter().enumerate() {
+            let before = read(&forward.parameter_snapshot().values()[i]).unwrap();
+            let now = read(value).unwrap();
+            let old_state = &start.adamw_state().unwrap().slots[i];
+            let new_state = &end.adamw_state().unwrap().slots[i];
+            if i == selected {
+                assert_eq!(new_state.steps, old_state.steps + 1);
+                let g = read(&grad.parameter_gradients()[i]).unwrap();
+                let change: f64 = g
+                    .iter()
+                    .zip(now.iter().zip(&before))
+                    .map(|(&d, (&y, &x))| f64::from(d) * f64::from(y - x))
+                    .sum();
+                assert!(change < 0., "first step must oppose the gradient");
+            } else {
+                assert!(same(&before, &now), "frozen parameter {i}");
+                assert_eq!(old_state, new_state, "frozen AdamW slot {i}");
+            }
+        }
+        let current = model.forward(&batch).unwrap();
+        for i in 0..2 {
+            let old = read(forward.geometry_mixture_weights(i).unwrap()).unwrap();
+            let new = read(current.geometry_mixture_weights(i).unwrap()).unwrap();
+            assert_eq!(same(&old, &new), i != block, "router {i}");
+        }
+        if block == 0 {
+            model = ByteDecoderCheckpoint::from_json(&end.to_json().unwrap())
+                .unwrap()
+                .restore_wgpu(runtime.clone())
+                .unwrap();
+        }
+    }
+}
+
 #[test]
 fn missing_router_is_rejected_without_poisoning_full_backward() {
     let Some(runtime) = runtime() else { return };
@@ -328,6 +670,17 @@ fn missing_router_is_rejected_without_poisoning_full_backward() {
                 &forward,
                 &seed,
                 ByteDecoderQueryPullback::StopCoordinates
+            ),
+            Err(InferenceError::ByteDecoder(_))
+        ));
+        assert!(matches!(
+            model.backward_with_options(
+                &forward,
+                &seed,
+                ByteDecoderBackwardOptions {
+                    retain_geometry_router_block: Some(0),
+                    ..Default::default()
+                }
             ),
             Err(InferenceError::ByteDecoder(_))
         ));

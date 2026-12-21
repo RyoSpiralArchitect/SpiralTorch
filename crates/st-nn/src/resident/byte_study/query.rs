@@ -188,7 +188,7 @@ impl ByteCorpusQueryMixtureControls {
         if source.request.schema != "spiraltorch.byte_corpus.request.v7" {
             return Err("contextual preparation requires a complete v7 source".into());
         }
-        let mut value: Value = serde_json::from_slice(input)?;
+        let mut value = source.control_source(input)?;
         value["schema"] = json!("spiraltorch.byte_corpus.request.v8");
         value["query_controls"] = json!({"source_request_sha256":source.request_sha256});
         let templates = value["cases"].as_array().ok_or("missing cases")?.clone();
@@ -237,7 +237,7 @@ impl ByteCorpusQueryMixtureControls {
             }
         }
         let request_json = value.to_string();
-        let study = ByteCorpusStudy::from_json(request_json.as_bytes())?;
+        let study = source.check_controls(&request_json)?;
         study.validate_segment(None, 0)?;
         Ok(Self {
             prepared: ByteCorpusPreparedBiasStudy {

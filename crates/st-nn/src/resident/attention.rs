@@ -335,14 +335,10 @@ impl ResidentAttentionBlock {
             }
         }
         let [batch, heads, sequence, dim] = self.spec.query_shape();
-        let projected = self
+        let [query, keys, values] = self
             .qkv
             .forward_tensor(input)?
-            .reshape(&[batch, sequence, 3, heads, dim])?;
-        let head = |index| projected.select(2, index)?.permute(&[0, 2, 1, 3]);
-        let query = head(0)?;
-        let keys = head(1)?;
-        let values = head(2)?;
+            .self_attention_heads(self.spec)?;
         let merged = if MERGED_HEADS {
             query.scaled_dot_attention_merged_heads(
                 &keys,

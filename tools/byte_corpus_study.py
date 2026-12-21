@@ -64,24 +64,101 @@ def _choose_side(number, exact):
     return math.nextafter(number, math.inf if exact > number else -math.inf)
 
 
+class _TransportFloat(float):
+    """Direct f32 rounding input with its original report f64 kept separately."""
+
+    def __new__(cls, narrowed, original=None):
+        result = super().__new__(cls, narrowed)
+        result.report_value = narrowed if original is None else original
+        return result
+
+
+def _numeric(value):
+    return type(value) is int or isinstance(value, float)
+
+
+def scalar_bits(value):
+    if not _numeric(value):
+        raise ValueError("non-numeric scalar")
+    try:
+        if not math.isfinite(value):
+            raise ValueError("non-finite scalar")
+        if type(value) is int and _halfway_f32(value):
+            value = _choose_side(float(value), value)
+        return struct.pack("!f", value)
+    except (OverflowError, struct.error) as error:
+        raise ValueError("scalar overflows float32") from error
+
+
+def parameter_bits(value):
+    """Checked float32 transport, not an arithmetic rounding operation."""
+    bits = scalar_bits(value)
+    if value != 0 and bits in (b"\0\0\0\0", b"\x80\0\0\0"):
+        raise ValueError("model parameter underflows float32")
+    return bits
+
+
+def parameter_word(value):
+    return struct.unpack("!f", parameter_bits(value))[0]
+
+
+def _requires_direct_word(value, direct):
+    """Does f64 transport change a finite direct f32 word?"""
+    if type(value) is not int and not hasattr(value, "report_value"):
+        return False
+    try:
+        old = struct.pack("!f", float(getattr(value, "report_value", value)))
+    except (OverflowError, struct.error):
+        # The exact word may be finite even if the f64 path overflows.
+        return True
+    return direct != old
+
+
+def moment_bits(value, field):
+    """Unversioned slots must decode identically via either conversion."""
+    try:
+        direct = scalar_bits(value)
+    except ValueError as exc:
+        raise ValueError("optimizer moment overflows float32") from exc
+    if _requires_direct_word(value, direct):
+        raise ValueError("ambiguous optimizer moment: " + field)
+    return direct
+
+
+def checkpoint_schema(request):
+    schema = request["schema"].replace(".request.", ".checkpoint.")
+    for case in request["cases"]:
+        if type(case) is not dict:
+            raise ValueError("invalid study case")
+        for parameter in case.get("parameters", ()):
+            if type(parameter) is list and len(parameter) == 3:
+                values = parameter[2]
+            elif type(parameter) is dict:
+                values = parameter["values"]
+            else:
+                raise ValueError("invalid study parameter")
+            if type(values) is not list:
+                raise ValueError("invalid study parameter values")
+            for value in values:
+                if type(value) is not int and not hasattr(value, "report_value"):
+                    continue
+                if _requires_direct_word(value, parameter_bits(value)):
+                    return schema + ".direct_f32.v1"
+    return schema
+
+
 def decode_json(raw):
     """Preserve Rust's signed zero and reject ambiguous JSON before comparison."""
-    # Match by identity: two spellings can round to the same f64 midpoint
-    # while denoting different f32 controls or moments. Do not change report values.
+    # Keep the original f64 for aggregate scores and metadata. Two different
+    # literals can map to the same midpoint, so match by identity, not value.
     midpoints = {}
 
-    def check_rounding(value, kind, key):
-        try:
-            if id(value) in midpoints:
-                corrected = midpoints[id(value)][1]
-            elif type(value) is int and _halfway_f32(value):
-                corrected = _choose_side(float(value), value)
-            else:
-                return
-            if f32(corrected) != f32(float(value)):
-                raise ValueError(f"ambiguous {kind}: {key}")
-        except (OverflowError, struct.error) as error:
-            raise ValueError(f"{kind} overflows float32") from error
+    def transport(value):
+        if isinstance(value, list):
+            return [transport(item) for item in value]
+        if id(value) in midpoints:
+            return _TransportFloat(midpoints[id(value)][1], value)
+        return value
 
     def object_value(pairs):
         result = {}
@@ -89,13 +166,25 @@ def decode_json(raw):
             if key in result:
                 raise ValueError("duplicate JSON key: " + key)
             if key in {"max_norm", "weight_decay", "geometry_weight_decay", "epsilon", "beta1", "beta2"}:
-                check_rounding(value, "training recipe scalar", key)
+                if id(value) in midpoints and scalar_bits(transport(value)) != scalar_bits(value):
+                    raise ValueError("ambiguous training recipe scalar: " + key)
+                if type(value) is int and scalar_bits(value) != scalar_bits(float(value)):
+                    raise ValueError("ambiguous training recipe scalar: " + key)
+            if midpoints and key in {"ce", "batch_losses", "values", "final_parameters", "first", "second",
+                                     "raw_decay", "raw_phase", "raw_gains", "raw_logits"}:
+                value = transport(value)
+            elif midpoints and key == "parameters" and type(value) is list:
+                # Legacy positional study records carry no "values" key.
+                for parameter in value:
+                    if type(parameter) is list and len(parameter) == 3:
+                        parameter[2] = transport(parameter[2])
             result[key] = value
         if result.keys() == {"shape", "first", "second", "steps"}:
             for key in ("first", "second"):
                 if type(result[key]) is list:
                     for moment in result[key]:
-                        check_rounding(moment, "optimizer moment", key)
+                        if type(moment) is int or hasattr(moment, "report_value"):
+                            moment_bits(moment, key)
         return result
 
     def finite_float(value):
@@ -124,6 +213,17 @@ def _write_bound_request(path, request):
         for key, value in controls.items():
             if key != "kind" and _halfway_f32(value):
                 controls[key] = f32(value)
+    # Keep the initial model identical too. Non-ties already carry the side
+    # selected by decode_json; integer literals round-trip as integers.
+    for case in request["cases"]:
+        for parameter in case["parameters"]:
+            values = parameter["values"]
+            for index, value in enumerate(values):
+                if isinstance(value, float) and _halfway_f32(value):
+                    # A v8 shared source can spell the same integer without
+                    # a decimal point. Preserve both equality and its f32 word.
+                    values[index] = (int(value) if value.is_integer()
+                                     else struct.unpack("!f", parameter_bits(value))[0])
     write_new(path, request)
 
 
@@ -209,9 +309,9 @@ def request_version(request):
         for p in parameters:
             if (not p["shape"] or any(type(d) is not int or d <= 0 for d in p["shape"])
                     or math.prod(p["shape"]) != len(p["values"])
-                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in p["values"])):
+                    or any(not _numeric(v) or not math.isfinite(v) for v in p["values"])):
                 raise ValueError("invalid parameter shape or value")
-        return [(p["name"], p["shape"], [struct.pack("<f", x) for x in p["values"]]) for p in parameters]
+        return [(p["name"], p["shape"], list(map(parameter_bits, p["values"]))) for p in parameters]
     if not 2 <= len(request["cases"]) <= (27 if fisher else 21 if calibrated else 16) or any(type(c["seed"]) is not int or not 0 <= c["seed"] <= (1 << 53) - 1 for c in request["cases"]):
         raise ValueError("invalid control study case count or seed")
     for seed in {c["seed"] for c in request["cases"]}:
@@ -449,7 +549,8 @@ def reference(args):
     valid = [batch(request["validation_documents"], s) for s in request["validation_batches"]]
     reports = []
     for case in request["cases"]:
-        p = [torch.tensor(v["values"], device="cpu", dtype=torch.float32).reshape(v["shape"]).requires_grad_()
+        p = [torch.tensor(list(map(parameter_word, v["values"])), device="cpu",
+                          dtype=torch.float32).reshape(v["shape"]).requires_grad_()
              for v in case["parameters"]]
         optimizer = optimizer_module.torch_optimizer(torch, controls, request["rate"], case["parameters"], p)
 
@@ -551,7 +652,7 @@ def close(actual, expected, label):
         raise ValueError(label + ": length mismatch")
     maximum = 0.
     for a, e in zip(actual, expected):
-        if type(a) not in (int, float) or type(e) not in (int, float):
+        if not _numeric(a) or not _numeric(e):
             raise ValueError(label + ": nonnumeric scalar")
         error = abs(a - e)
         if not math.isfinite(a) or not math.isfinite(e) or error > ATOL + RTOL * abs(e):
@@ -562,7 +663,7 @@ def close(actual, expected, label):
 
 def check_loss(value, *, readback=False):
     """A tolerance allows rounding differences, not negative CE or bits per byte."""
-    if type(value) not in (int, float):
+    if not _numeric(value):
         raise ValueError("non-numeric scalar")
     if not 0 <= value < math.inf:
         raise ValueError("non-finite or negative loss")
@@ -573,10 +674,10 @@ def check_loss(value, *, readback=False):
 def loss_bits(value):
     """Training CE and validation batch losses are f32, unlike derived scores."""
     check_loss(value, readback=True)
-    try:
-        return struct.pack("!f", value)
-    except (OverflowError, struct.error) as error:
-        raise ValueError("scalar overflows float32") from error
+    bits = scalar_bits(value)
+    if value != 0 and bits == bytes(4):
+        raise ValueError("loss underflows float32")
+    return bits
 
 
 def check_case_losses(row):
@@ -665,13 +766,14 @@ def compare(request_raw, reference_report, actual):
         for desc, a, e in zip(spec["parameters"], got["final_parameters"], expected["final_parameters"]):
             if len(a) != len(desc["values"]) or len(e) != len(desc["values"]):
                 raise ValueError("parameter shape mismatch")
+            initial = list(map(parameter_word, desc["values"]))
+            a, e = list(map(parameter_word, a)), list(map(parameter_word, e))
             parameter_error = max(parameter_error, close(a, e, name + "." + desc["name"]))
             if desc["name"].startswith("geometry."):
                 # Rust uploads float32 values; decimal conversion is not learning.
-                initial = [f32(x) for x in desc["values"]]
                 if parameter_frozen(spec,desc["name"]):
-                    original = [struct.pack("<f", x) for x in initial]
-                    if any([struct.pack("<f", x) for x in values] != original for values in (a, e)):
+                    original = list(map(parameter_bits, desc["values"]))
+                    if any(list(map(parameter_bits, values)) != original for values in (a, e)):
                         raise ValueError("frozen geometry parameter bits changed: " + desc["name"])
                     geometry_deltas.append(dict(name=desc["name"], frozen_bits_preserved=True))
                     continue

@@ -465,6 +465,103 @@ class GraphCopies(unittest.TestCase):
             probe.summarize(p, check_graph_copies=1)
 
 
+class ResidualContrasts(unittest.TestCase):
+    def inspect(self, payload, **kwargs):
+        result = probe.summarize(payload, residual_contrasts=True, **kwargs)
+        return result["residual_contrasts"]["comparison"]
+
+    def test_graph_distinguishes_which_binding_looks_like_the_unmodified_input(self):
+        p = copy_graphs(1, geometry=False)
+        self.assertNotIn("residual_contrasts", probe.summarize(p))
+        pre, _, attention, feed, head = [g["diagnostic"]["activation_bits"] for g in p["graphs"]]
+        # Only batch 1, position 1 has varying P. Keep the recorded F at 10.
+        pre[0][16:20] = list(map(bits, [1, 2, 3, 4]))
+        attention[-1][16:20] = list(map(bits, [1, 2, -1, -2]))
+        for omit_feed in (False, True):
+            for omit_skip in (False, True):
+                feed[0][16:20] = list(map(bits, [1, 2, 3, 4] if omit_feed else [2, 4, 2, 2]))
+                head[0][16:20] = list(
+                    map(bits, [11, 12, 13, 14] if omit_skip else [12, 14, 12, 12])
+                )
+                c = self.inspect(p, batch=1, position=1)
+                self.assertNotIn("first_add_output", c)
+                self.assertNotIn("second_add_output", c)
+                self.assertEqual(c["projected_attention"]["zero"]["linf_mod_shift"], 2)
+                for name, omitted in (
+                    ("feed_bound_input", omit_feed),
+                    ("successor_bound_input", omit_skip),
+                ):
+                    gap = c[name]
+                    self.assertEqual(gap["block_input"]["linf_mod_shift"], 0 if omitted else 2)
+                    self.assertEqual(gap["reference"]["linf_mod_shift"], 2 if omitted else 0)
+                via_feed = c["successor_bound_input"]["feed_bound_input"]
+                self.assertEqual(via_feed["word_differences"], 4 if omit_skip != omit_feed else 0)
+        for batch, position in ((0, 1), (1, 0)):
+            c = self.inspect(p, batch=batch, position=position)
+            self.assertEqual(c["projected_attention"]["zero"]["linf_mod_shift"], 0)
+
+    def test_direct_producer_differs_from_shifted_binding_and_shared_zero(self):
+        p = coherent_edges()
+        p["sites"][3]["value_bits"][:4] = [bits(1)] * 4
+        p["sites"][6]["value_bits"][:4] = [bits(4)] * 4
+        c = self.inspect(p)
+        self.assertEqual(c["first_add_output"]["reference"]["word_differences"], 0)
+        self.assertEqual(c["feed_bound_input"]["block_input"]["word_differences"], 0)
+        self.assertEqual(
+            c["feed_bound_input"]["first_add_output"],
+            dict(linf=2, linf_mod_shift=0, word_differences=4),
+        )
+        self.assertEqual(c["second_add_output"]["first_add_output"]["linf"], 0)
+        self.assertEqual(c["second_add_output"]["feed_bound_input"]["linf"], 2)
+        self.assertEqual(c["successor_bound_input"]["zero"]["linf"], 0)
+        self.assertEqual(c["successor_bound_input"]["block_input"]["linf"], 1)
+
+    def test_exact_channel_range_signed_zero_and_lost_low_bits(self):
+        p = coherent_edges()
+        for i in (0, 4):
+            p["sites"][i]["value_bits"][:4] = [bits(2**100)] * 4
+        p["sites"][3]["value_bits"][:4] = [0, 1, 0, bits(-0.0)]
+        p["sites"][6]["value_bits"][:4] = [bits(2**100)] * 4
+        c = self.inspect(p)
+        self.assertEqual(c["feed_bound_input"]["block_input"]["linf_mod_shift"], 2**-150)
+        self.assertEqual(c["feed_bound_input"]["zero"]["word_differences"], 2)
+        # The first sum swallows P and the second swallows the bound skip.
+        self.assertEqual(c["feed_bound_input"]["reference"], c["feed_bound_input"]["block_input"])
+        self.assertEqual(c["successor_bound_input"]["feed_bound_input"]["linf"], 0)
+        self.assertEqual(c["successor_bound_input"]["zero"]["linf"], 0)
+
+    def test_reference_overflow_only_suppresses_dependent_candidates(self):
+        p = coherent_edges()
+        for i in (0, 1):
+            p["sites"][i]["value_bits"][0] = 0x7F7FFFFF
+        c = self.inspect(p)
+        self.assertIsNone(c["feed_bound_input"]["reference"])
+        self.assertIsNone(c["successor_bound_input"]["reference"])
+        self.assertEqual(c["successor_bound_input"]["first_add_output"]["linf"], 0)
+        p["sites"][4]["value_bits"][0] = 0x7F7FFFFF
+        c = self.inspect(p)
+        self.assertIsNone(c["successor_bound_input"]["block_input"])
+        self.assertIsNotNone(c["successor_bound_input"]["zero"])
+
+    def test_guards_and_selected_batch_nonfinites_fail_closed(self):
+        for i, name in enumerate(probe.SITES):
+            p = coherent_edges()
+            p["sites"][i]["value_bits"][-1] = 0x7FC00000
+            self.assertIsNone(self.inspect(p, batch=1))
+            self.assertIsNotNone(self.inspect(p, batch=0))
+            p["sites"][i]["guard_bits"] = 1
+            c = probe.summarize(p, residual_contrasts=True)["residual_contrasts"]
+            self.assertEqual(c["unavailable_sites"], [name])
+            self.assertIsNone(c["comparison"])
+        p = copy_graphs(1, geometry=False)
+        p["graphs"][2]["diagnostic"]["forward_flags"][-1] = 2
+        self.assertIsNone(self.inspect(p))
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            probe.summarize(p, residual_contrasts=1)
+        with self.assertRaisesRegex(ValueError, "reordered"):
+            self.inspect(graph(), block=3)
+
+
 class GraphResiduals(unittest.TestCase):
     def inspect(self, payload, batch=1, block=0):
         return probe.summarize(payload, block=block, batch=batch, check_graph_residuals=True)[

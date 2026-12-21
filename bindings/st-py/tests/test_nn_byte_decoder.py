@@ -76,16 +76,19 @@ class BytePortable(unittest.TestCase):
             with self.assertRaises(TypeError):
                 getattr(st.nn, name)()
         methods = {n.name for n in classes["_NnResidentByteDecoder"].body if isinstance(n, ast.FunctionDef)}
-        for name in ("sgd_with_rates_clipped", "adamw_with_rates_clipped"):
+        for name in ("sgd_with_rates_clipped", "adamw_with_rates_clipped", "router_only_rates"):
             self.assertIn(name, methods)
             if st.wgpu_kernel_reports_available():
                 self.assertTrue(callable(getattr(st.nn.ResidentByteDecoder, name)))
         backward = next(n for n in classes["_NnResidentByteDecoder"].body
                         if isinstance(n, ast.FunctionDef) and n.name == "backward")
         self.assertIn("retain_geometry_split", [a.arg for a in backward.args.kwonlyargs])
+        self.assertIn("retain_geometry_pair_block", [a.arg for a in backward.args.kwonlyargs])
+        self.assertIn("retain_geometry_router_block", [a.arg for a in backward.args.kwonlyargs])
         methods = {n.name for n in classes["_NnByteDecoderGradients"].body if isinstance(n, ast.FunctionDef)}
         for name in ("block_stack_input_gradient_tensor", "geometry_input_gradient_tensor",
-                     "geometry_drive_gradient_tensor"):
+                     "geometry_drive_gradient_tensor", "geometry_pair_bias_gradient_tensor",
+                     "geometry_router_logits_gradient_tensor"):
             self.assertIn(name, methods)
             if st.wgpu_kernel_reports_available():
                 self.assertTrue(callable(getattr(st.nn.ByteDecoderGradients, name)))
@@ -155,6 +158,19 @@ class BytePortable(unittest.TestCase):
         self.assertNotEqual(plan.with_initial_geometry_raw_gains([[0., 0.]]).initial_checkpoint().to_json(), before)
         self.assertEqual(plan.initial_checkpoint().to_json(), before)
 
+    def test_checkpoint_rejects_nonzero_router_weight_lost_to_zero(self):
+        original = example.make_plan("query_mixture").initial_checkpoint().to_json()
+        record = json.loads(original)
+        values = record["model"]["geometry"]["mixture"]["raw_logits"][0]
+        for tiny in (1e-50, -1e-50):
+            values[0] = tiny
+            with self.subTest(tiny=tiny), self.assertRaisesRegex(ValueError, "model parameter underflows float32"):
+                st.nn.ByteDecoderCheckpoint.from_json(json.dumps(record))
+        values[0] = -(2.0**-149)
+        restored = st.nn.ByteDecoderCheckpoint.from_json(json.dumps(record))
+        logits = json.loads(restored.to_json())["model"]["geometry"]["mixture"]["raw_logits"]
+        self.assertLess(logits[0][0], 0.)
+
     def test_checkpoint_bounds_and_rejections(self):
         original = example.make_plan().initial_checkpoint().to_json()
         with self.assertRaises(ValueError):
@@ -166,6 +182,100 @@ class BytePortable(unittest.TestCase):
                 st.nn.ByteDecoderCheckpoint.from_json(json.dumps(changed))
         record["attempted_revision"] = "18446744073709551615"
         self.assertEqual(st.nn.ByteDecoderCheckpoint.from_json(json.dumps(record)).attempted_revision, 2**64 - 1)
+
+    def test_router_only_rates_are_portable_and_reject_inactive_selections(self):
+        for mode in ("none", "headwise"):
+            with self.assertRaises(ValueError):
+                example.make_plan(mode).router_only_rates(0, logit_rate=0.25)
+        shared = example.make_plan("mixture")
+        layout = shared.parameter_layout()
+        expected = [0.] * layout["count"]
+        expected[layout["geometry"]["mixture_logits"][0]] = 0.25
+        self.assertEqual(shared.router_only_rates(0, logit_rate=0.25), expected)
+        with self.assertRaises(ValueError):
+            shared.router_only_rates(0, logit_rate=0.25, query_weight_rate=0.5)
+
+        plan = example.make_plan("query_mixture")
+        layout = plan.parameter_layout()
+        start, end = layout["geometry"]["query_projections"][0]
+        self.assertEqual(end - start, 2)  # linear weight and bias
+        expected = [0.] * layout["count"]
+        expected[start] = 0.125
+        self.assertEqual(plan.router_only_rates(0, query_weight_rate=0.125), expected)
+        expected[layout["geometry"]["mixture_logits"][0]] = 0.25
+        restored = st.nn.ByteDecoderCheckpoint.from_json(plan.initial_checkpoint().to_json()).plan()
+        for owner in (plan, restored):
+            self.assertEqual(owner.router_only_rates(0, logit_rate=0.25, query_weight_rate=0.125), expected)
+            with self.assertRaises(TypeError):
+                owner.router_only_rates(False, logit_rate=0.25)
+            with self.assertRaises(TypeError):
+                owner.router_only_rates(0, query_weight_rate=True)
+            with self.assertRaises(ValueError):
+                owner.router_only_rates(1, logit_rate=0.25)
+            with self.assertRaises(ValueError):
+                owner.router_only_rates(0)
+            from decimal import Decimal
+            for rate in (-0.01, math.nan, math.inf, 1e100, 1e-40, 1e-50, Decimal("1e-500")):
+                with self.assertRaises(ValueError):
+                    owner.router_only_rates(0, logit_rate=rate, query_weight_rate=0.25)
+
+    def test_router_contrast_checkpoint_matches_the_two_head_fixture(self):
+        spec = importlib.util.spec_from_file_location(
+            "router_contrast", ROOT / "bindings/st-py/examples/byte_router_contrast.py")
+        contrast = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contrast)
+        plan = contrast.make_plan(st)
+        payload = plan.initial_checkpoint().to_json()
+        restored = st.nn.ByteDecoderCheckpoint.from_json(payload)
+        self.assertEqual(restored.to_json(), payload)
+        owner = restored.plan()
+        layout = owner.parameter_layout()
+        self.assertEqual(layout, plan.parameter_layout())
+        self.assertEqual(plan.input_shape, (2, 2, 4))
+        self.assertEqual(plan.output_shape, (2, 2, 256))
+        slots = layout["geometry"]
+        for arm, control, slot in (
+            ("shared", "logit_rate", slots["mixture_logits"][0]),
+            ("contextual", "query_weight_rate", slots["query_projections"][0][0]),
+        ):
+            rate = contrast.RATES[arm]
+            expected = [0.] * layout["count"]
+            expected[slot] = rate
+            self.assertEqual(bits(owner.router_only_rates(0, **{control: rate})), bits(expected))
+
+        def nonzero(table):
+            width = table["shape"][1]
+            return {divmod(i, width): x for i, x in enumerate(table["values"]) if x}
+
+        def linear(graph):
+            self.assertEqual(graph["stages"], [dict(kind="linear", weight=0, bias=1, gelu=False)])
+            weight, bias = graph["parameters"]
+            self.assertFalse(any(bias["values"]))
+            return nonzero(weight)
+
+        model = json.loads(payload)["model"]
+        self.assertEqual(nonzero(model["token"]), {(ord("c"), 0): 1., (ord("+"), 1): 1., (ord("-"), 1): -1.})
+        self.assertFalse(nonzero(model["position"]))
+        block, = model["blocks"]
+        self.assertEqual(block["heads"], 2)
+        self.assertEqual(linear(block["pre"]), {(i, i): 1. for i in range(4)})
+        # The Rust checkpoint packs Q, K and V side by side. Only V reads c.
+        self.assertEqual(linear(block["qkv"]), {(0, 8): 1., (0, 10): 1.})
+        self.assertEqual(linear(block["output"]), {(0, 2): 1., (2, 2): -1.})
+        self.assertFalse(linear(block["feed_forward"]))
+        self.assertEqual(linear(model["head"]), {(2, ord("A")): 4., (2, ord("B")): -4.})
+        geometry = model["geometry"]
+        self.assertEqual(linear(geometry["projection"]), {(1, 0): 1.})
+        self.assertEqual(geometry["curvature"], -1.)
+        self.assertEqual(geometry["raw_decay"], [0.])
+        self.assertEqual(geometry["raw_phase"], [0.])
+        self.assertEqual(geometry["raw_gains"], [[0., 0.]])
+        mixture = geometry["mixture"]
+        self.assertEqual(mixture["metrics"], ["poincare_squared.v1", "euclidean_chord_squared.v1"])
+        self.assertEqual(mixture["scales"], [[0.5, 3.] * 2])
+        self.assertEqual(mixture["raw_logits"], [[0.] * 4])
+        query, = mixture["query_projections"]
+        self.assertFalse(linear(query))
 
     def test_cpu_only_execution_rejects_explicitly(self):
         if st.wgpu_kernel_reports_available():
@@ -521,6 +631,120 @@ class ByteGpu(unittest.TestCase):
         current = model.forward(data)
         self.assertIsNone(model.backward(current, current.next_byte_loss().prediction_gradient_tensor()).pair_bias_gradient_tensor(0))
 
+    def test_selected_geometry_pair_shares_the_external_derivative_only_when_supplied(self):
+        model = example.make_plan().compile_training_wgpu()
+        device = model.tensor_device()
+        data = model.prepare_batch(batch())
+        z = device.upload([2, 2, 4], [0.125, -0.25, 0.375, -0.5] * 4)
+        pair = device.upload([2, 2, 4, 4], [
+            32.0 if k > q else (q + 1) * (k - 1) / 16
+            for _ in range(4) for q in range(4) for k in range(4)
+        ])
+        forward = model.forward(data, z_biases=[z], pair_biases=[pair])
+        seed = forward.next_byte_loss().prediction_gradient_tensor()
+        with self.assertRaises(TypeError):
+            model.backward(forward, seed, retain_geometry_pair_block=False)
+        with self.assertRaisesRegex(ValueError, "causal geometry block"):
+            model.backward(forward, seed, retain_geometry_pair_block=1)
+        ordinary = model.backward(forward, seed)
+        self.assertIsNone(ordinary.geometry_pair_bias_gradient_tensor(0))
+        selected = model.backward(forward, seed, retain_geometry_pair_block=0)
+        self.assertIsNone(selected.geometry_drive_gradient_tensor())
+        with self.assertRaises(IndexError):
+            selected.geometry_pair_bias_gradient_tensor(1)
+        with self.assertRaises(TypeError):
+            selected.geometry_pair_bias_gradient_tensor(False)
+        score = selected.geometry_pair_bias_gradient_tensor(0)
+        self.assertEqual(score.shape, pair.shape)
+        saved = bits(values(score))
+        self.assertEqual(saved, bits(values(ordinary.pair_bias_gradient_tensor(0))))
+        self.assertEqual(saved, bits(values(selected.pair_bias_gradient_tensor(0))))
+        self.assertEqual([bits(values(t)) for t in ordinary.parameter_gradient_tensors()],
+                         [bits(values(t)) for t in selected.parameter_gradient_tensors()])
+        self.assertEqual(model.sgd(selected, 0.01).read(), 1)
+        current = model.forward(data)
+        internal = model.backward(current, current.next_byte_loss().prediction_gradient_tensor(),
+                                  retain_geometry_pair_block=0, retain_geometry_split=True)
+        self.assertIsNone(internal.pair_bias_gradient_tensor(0))
+        self.assertIsNotNone(internal.geometry_drive_gradient_tensor())
+        self.assertTrue(any(values(internal.geometry_pair_bias_gradient_tensor(0))))
+        del model, selected, ordinary, forward, current, internal
+        self.assertEqual(saved, bits(values(score)))
+
+    def test_router_only_sgd_uses_the_query_weight_vjp_and_freezes_the_bias(self):
+        plan = example.make_plan("query_mixture")
+        model = plan.compile_training_wgpu()
+        start, _ = model.parameter_layout()["geometry"]["query_projections"][0]
+        data = model.prepare_batch(batch())
+        forward = model.forward(data)
+        seed = forward.next_byte_loss().prediction_gradient_tensor()
+        grad = model.backward(forward, seed, retain_geometry_router_block=0)
+        self.assertTrue(any(values(grad.geometry_router_logits_gradient_tensor(0))))
+        weight_grad = values(grad.parameter_gradient_tensors()[start])
+        largest = max(map(abs, weight_grad))
+        self.assertGreater(largest, 0.)
+        # Resolve a small, nonzero step even for the tiny synthetic projection.
+        rate = 2. ** (-8 - math.floor(math.log2(largest)))
+        rates = model.router_only_rates(0, query_weight_rate=rate)
+        self.assertEqual(rates, plan.router_only_rates(0, query_weight_rate=rate))
+        before = [values(t) for t in model.parameter_tensors()]
+        self.assertEqual(model.sgd_with_rates(grad, rates).read(), 1)
+        for i, tensor in enumerate(model.parameter_tensors()):
+            after = values(tensor)
+            if i == start:
+                self.assertNotEqual(bits(before[i]), bits(after))
+                for x, g, y in zip(before[i], weight_grad, after):
+                    self.assertAlmostEqual(y, x - rate * g, delta=1e-7)
+            else:
+                self.assertEqual(bits(before[i]), bits(after))
+        restored = model.checkpoint_snapshot().read().restore_wgpu()
+        self.assertEqual(restored.router_only_rates(0, query_weight_rate=rate), rates)
+
+    def test_router_logits_keep_each_query_before_the_parameter_reduction(self):
+        for mode in ("mixture", "query_mixture", "headwise"):
+            with self.subTest(mode=mode):
+                model = example.make_plan(mode).compile_training_wgpu()
+                forward = model.forward(model.prepare_batch(batch()))
+                seed = forward.next_byte_loss().prediction_gradient_tensor()
+                with self.assertRaises(TypeError):
+                    model.backward(forward, seed, retain_geometry_router_block=False)
+                with self.assertRaisesRegex(ValueError, "mixture block"):
+                    model.backward(forward, seed, retain_geometry_router_block=1)
+                if mode == "headwise":
+                    with self.assertRaisesRegex(ValueError, "mixture block"):
+                        model.backward(forward, seed, retain_geometry_router_block=0)
+                plain = model.backward(forward, seed)
+                self.assertIsNone(plain.geometry_router_logits_gradient_tensor(0))
+                if mode == "headwise":
+                    continue
+                grad = model.backward(forward, seed, retain_geometry_router_block=0)
+                self.assertIsNone(grad.geometry_pair_bias_gradient_tensor(0))
+                self.assertIsNone(grad.geometry_drive_gradient_tensor())
+                with self.assertRaises(IndexError):
+                    grad.geometry_router_logits_gradient_tensor(1)
+                with self.assertRaises(TypeError):
+                    grad.geometry_router_logits_gradient_tensor(True)
+                router = grad.geometry_router_logits_gradient_tensor(0)
+                self.assertEqual(router.shape, forward.geometry_mixture_weights_tensor(0).shape)
+                saved = values(router)
+                self.assertTrue(any(saved))
+                slot = model.parameter_layout()["geometry"]["mixture_logits"][0]
+                raw = values(grad.parameter_gradient_tensors()[slot])
+                self.assertEqual(bits(raw), bits(values(plain.parameter_gradient_tensors()[slot])))
+                if mode == "mixture":
+                    self.assertEqual(router.shape, (2, 4))
+                    self.assertEqual(bits(saved), bits(raw))
+                else:
+                    self.assertEqual(router.shape, (2, 2, 4, 4))
+                    for i, expected in enumerate(raw):
+                        h, k = divmod(i, 4)
+                        terms = [saved[((b * 2 + h) * 4 + q) * 4 + k] for b in range(2) for q in range(4)]
+                        self.assertAlmostEqual(math.fsum(terms), expected,
+                                               delta=1e-6 * math.fsum(map(abs, terms)) + 1e-12)
+                self.assertEqual(model.sgd(grad, 0.01).read(), 1)
+                del model, forward, plain, grad, seed
+                self.assertEqual(bits(saved), bits(values(router)))
+
     def test_geometry_split_keeps_the_two_resident_paths_without_changing_training(self):
         model = example.make_plan().compile_training_wgpu()
         forward = model.forward(model.prepare_batch(batch()))
@@ -564,6 +788,8 @@ class ByteGpu(unittest.TestCase):
         seed = forward.next_byte_loss().prediction_gradient_tensor()
         with self.assertRaisesRegex(ValueError, "requires causal geometry"):
             plain.backward(forward, seed, retain_geometry_split=True)
+        with self.assertRaisesRegex(ValueError, "causal geometry block"):
+            plain.backward(forward, seed, retain_geometry_pair_block=0)
         self.assertIsNone(plain.backward(forward, seed).geometry_input_gradient_tensor())
 
     def test_nonfinite_seed_rejects_atomic_update_and_recovers(self):

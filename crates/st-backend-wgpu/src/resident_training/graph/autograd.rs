@@ -2,6 +2,8 @@
 use super::*;
 use crate::resident_tensor::guard_capture::GuardCapture;
 use crate::resident_training::parameters::ParameterVersion as ParameterState;
+mod attention_block;
+pub use attention_block::{ResidualAttentionGraphs, ResidualAttentionPass};
 mod cotangent;
 mod diagnostic;
 mod diagnostic_values;
@@ -300,26 +302,86 @@ impl ResidentGraphAutograd {
         branch: &ResidentTensor,
     ) -> Result<(GraphForward, ResidentTensor), TrainingError> {
         let context = self.graph.device.runtime().context();
-        input.require_context(context)?;
         branch.require_context(context)?;
-        let shape = self.input_layout().shape();
-        if input.layout().shape() != shape
-            || branch.layout().shape() != shape
-            || self.output_layout().shape() != shape
-        {
-            return Err(DenseError::InvalidLayout.into());
-        }
-        let generation = self
-            .input_generation()
-            .checked_add(1)
-            .ok_or(TrainingError::Overflow)?;
+        let generation = self.residual_generation(input, branch.layout())?;
         let submission = self.next_submission()?;
         let mut encoder = context.device().create_command_encoder(&Default::default());
-        let skip = input.residual_add_into(&mut encoder, branch)?;
-        let prediction = self.encode_forward(&mut encoder, Some(&skip))?;
-        let output = skip.residual_add_into(&mut encoder, &prediction)?;
+        let (skip, prediction, output) = self.encode_residual(&mut encoder, input, branch)?;
         let feed = self.submit_forward(encoder, submission, prediction, Some((generation, skip)));
         Ok((feed, output))
+    }
+
+    /// Project `features` and run this feed graph's residual pair in one submission.
+    /// Returns the projection tape, feed tape and final sum, in that order.
+    /// The two graphs retain independent inputs and VJPs. As with
+    /// [`Self::forward_residual`], the caller differentiates the additions.
+    /// Preparation errors leave both previous tapes usable.
+    pub fn forward_projected_residual(
+        &mut self,
+        input: &ResidentTensor,
+        projection: &mut Self,
+        features: &ResidentTensor,
+    ) -> Result<(GraphForward, GraphForward, ResidentTensor), TrainingError> {
+        let encoder = self
+            .graph
+            .device
+            .runtime()
+            .context()
+            .device()
+            .create_command_encoder(&Default::default());
+        self.submit_projected_residual(encoder, input, projection, features)
+    }
+
+    fn submit_projected_residual(
+        &mut self,
+        mut encoder: wgpu::CommandEncoder,
+        input: &ResidentTensor,
+        projection: &mut Self,
+        features: &ResidentTensor,
+    ) -> Result<(GraphForward, GraphForward, ResidentTensor), TrainingError> {
+        let context = self.graph.device.runtime().context();
+        let generation = self.residual_generation(input, projection.output_layout())?;
+        let submission = self.next_submission()?;
+        features.require_context(context)?;
+        let projected_generation = projection.next_input_generation(features)?;
+        let projected_submission = projection.next_submission()?;
+
+        let features = features.contiguous_into(&mut encoder)?;
+        let branch = projection.encode_forward(&mut encoder, Some(&features))?;
+        let (skip, prediction, output) = self.encode_residual(&mut encoder, input, &branch)?;
+        // Neither workspace may publish a forward before all four operations
+        // have been encoded and their single command buffer submitted.
+        let feed = self.submit_forward(encoder, submission, prediction, Some((generation, skip)));
+        let projected = projection.record_forward(
+            projected_submission,
+            branch,
+            Some((projected_generation, features)),
+        );
+        Ok((projected, feed, output))
+    }
+
+    fn residual_generation(
+        &self,
+        input: &ResidentTensor,
+        branch: &NdLayout,
+    ) -> Result<u64, TrainingError> {
+        let shape = self.input_layout().shape();
+        if branch.shape() != shape || self.output_layout().shape() != shape {
+            return Err(DenseError::InvalidLayout.into());
+        }
+        self.next_input_generation(input)
+    }
+
+    fn encode_residual(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &ResidentTensor,
+        branch: &ResidentTensor,
+    ) -> Result<(ResidentTensor, ResidentTensor, ResidentTensor), TrainingError> {
+        let skip = input.residual_add_into(encoder, branch)?;
+        let prediction = self.encode_forward(encoder, Some(&skip))?;
+        let output = skip.residual_add_into(encoder, &prediction)?;
+        Ok((skip, prediction, output))
     }
 
     fn encode_forward(
@@ -371,7 +433,15 @@ impl ResidentGraphAutograd {
             .context()
             .queue()
             .submit(Some(encoder.finish()));
-        // A failed preparation must leave the previous input and tape usable.
+        self.record_forward(submission, prediction, binding)
+    }
+
+    fn record_forward(
+        &mut self,
+        submission: u64,
+        prediction: ResidentTensor,
+        binding: Option<(u64, ResidentTensor)>,
+    ) -> GraphForward {
         if let Some((generation, input)) = binding {
             self.graph.batch_generation = generation;
             self.input = InputBinding::Direct(input);

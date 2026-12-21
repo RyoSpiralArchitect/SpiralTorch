@@ -13,6 +13,36 @@ fn prepared() -> Value {
 }
 
 #[test]
+fn contextual_controls_round_inherited_parameters_once() {
+    let mut original = source();
+    for c in original["cases"].as_array_mut().unwrap() {
+        for i in 0..4 {
+            c["parameters"][0]["values"][i] = json!(format!("word{i}"));
+        }
+        let token = &mut c["parameters"][0];
+        *token = json!([token["name"], token["shape"], token["values"]]);
+    }
+    let input = original
+        .to_string()
+        .replace(r#""word0""#, "1.00000005960464477")
+        .replace(r#""word1""#, "1.000000059604644775390625")
+        .replace(r#""word2""#, "1.000000059604644775390626")
+        .replace(r#""word3""#, "-0");
+    let output = ByteCorpusQueryMixtureControls::from_json(input.as_bytes())
+        .unwrap()
+        .prepare()
+        .request_json;
+    let expanded = parse(output.as_bytes()).unwrap();
+    assert_eq!(expanded.cases.len(), 25);
+    for c in expanded.cases {
+        assert!(policy::same_bits(
+            &c.parameters[0].values[..4],
+            &[1., 1., 1. + f32::EPSILON, -0.],
+        ));
+    }
+}
+
+#[test]
 fn contextual_controls_preserve_source_and_use_one_shared_intercept() {
     let original = source();
     let mut v = prepared();

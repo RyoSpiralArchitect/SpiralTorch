@@ -30,6 +30,10 @@ export async function cpuChecks(M, fixture) {
   assert(Object.getOwnPropertyDescriptor(M.ByteCorpusStudy.prototype, 'gradientClipRecipeJson')?.set === undefined,
     'clipping recipe must be read-only');
   const original = JSON.parse(fixture.request_json);
+  const tiny = JSON.parse(fixture.request_json);
+  for (const row of tiny.cases) row.parameters[0].values[0] = -1e-50;
+  await rejects(() => M.ByteCorpusStudy.fromJson(JSON.stringify(tiny)),
+    'nonzero input weight rounded away', /model parameter underflows float32/);
   const expectedClip = original.gradient_clip ?? {kind: 'disabled.v1'};
   const actualClip = JSON.parse(study.gradientClipRecipeJson);
   assert(actualClip.kind === expectedClip.kind &&
@@ -80,6 +84,10 @@ export async function cpuChecks(M, fixture) {
     difference.mismatches[0].first_flat_index === 3 &&
     JSON.stringify(difference.direct_model_slots_not_compared) === '[0,1]',
   'Rust forward binding comparison missed the synthetic QKV bit');
+  const qkv = difference.initial_word_counts[2];
+  assert(qkv.model_slot === 4 && qkv.all_equal === 11 && qkv.only_bound_differs === 1 &&
+    qkv.only_initial_differs === 0 && qkv.only_reference_differs === 0 && qkv.all_distinct === 0,
+  'Revision-zero reference must match the initial QKV words');
   await bad('changed capture bytes', () => compare(comparison.capture_json + ' '), /files differ/);
   const swapped = fixture.swapped_qkv_axes;
   const compareLoss = (data, capture = data.capture_json) => study.compareForwardLoss(
