@@ -49,7 +49,7 @@ fn element(
     Ok(Pass {
         pipeline: pipeline.clone(),
         groups: grid,
-        binding: binding(
+        binding: Some(binding(
             device,
             layout,
             &[
@@ -63,7 +63,8 @@ fn element(
                 &uniform,
                 config,
             ],
-        ),
+        )),
+        uniform,
     })
 }
 

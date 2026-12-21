@@ -222,8 +222,8 @@ impl ResidualAutograd {
         tape: &'a ResidualTape,
     ) -> Result<[ForwardValueSource<'a>; 6], TrainingError> {
         use ForwardValueSource::{BoundInput, Tensor};
-        // Both adds produce contiguous tensors. The graph already keeps their
-        // original storage alive separately from the bound activation copies.
+        // Joined submissions bind the skip directly. Keep both observations:
+        // the bound guard is a separate word even if the values alias.
         Ok([
             ForwardValueSource::input_source(&self.pre, &tape.pre)?,
             Tensor(tape.attention.prediction()),

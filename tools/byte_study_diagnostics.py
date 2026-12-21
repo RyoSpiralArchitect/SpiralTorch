@@ -295,7 +295,8 @@ def _write_interruption(directory, request, stage, full, first, saved, resumed, 
     payloads = {"request.json": request}
     for label, segment in (("full", full), ("first", first), ("resumed", resumed)):
         if segment is not None:
-            payloads[f"{label}-report.json"] = segment.report_json
+            # run_wgpu supplies a report string, not a segment or checkpoint.
+            payloads[f"{label}-report.json"] = segment if isinstance(segment, str) else segment.report_json
     if saved is not None:
         payloads["first-checkpoint.json"] = saved
     if full_checkpoint is not None:
@@ -340,7 +341,8 @@ def retain_resume_failure(directory, request, *, full_report, first_report, resu
 
 
 def assert_exact_resume(directory, request, *, full_report, first_report, resumed_report,
-                        full_checkpoint, first_checkpoint, resumed_checkpoint, runtime_context=None):
+                        full_checkpoint, first_checkpoint, resumed_checkpoint, runtime_context=None,
+                        contextual=True):
     """Fail either exact comparison, whether or not retention is enabled."""
     if full_report == resumed_report and full_checkpoint == resumed_checkpoint:
         return
@@ -349,7 +351,8 @@ def assert_exact_resume(directory, request, *, full_report, first_report, resume
                     first_report=first_report, resumed_report=resumed_report,
                     full_checkpoint=full_checkpoint, first_checkpoint=first_checkpoint,
                     resumed_checkpoint=resumed_checkpoint, runtime_context=runtime_context)
-    raise AssertionError("exact contextual-mixture resume comparison: " + json.dumps({
+    label = "contextual-mixture" if contextual else "baseline"
+    raise AssertionError(f"exact {label} resume comparison: " + json.dumps({
         "reports": _resume_log_differences(full_report, resumed_report),
         "checkpoints": _resume_log_differences(full_checkpoint, resumed_checkpoint),
     }))
@@ -382,6 +385,13 @@ def retain_run_resume_failure(directory, request, full_report, resumed_report, *
     return report
 
 
+def check_resume_reports(full_report, resumed_report):
+    """Keep a known report mismatch primary even when a later host conversion fails."""
+    if full_report != resumed_report:
+        raise AssertionError("exact uninterrupted/resumed study comparison: " + json.dumps(
+            _resume_log_differences(full_report, resumed_report))) from None
+
+
 def assert_exact_run_resume(directory, request, full_report, resumed_report, *,
                             boundaries, record=None, runtime_context=None):
     """Compare the uninterrupted API without replacing it by checkpoint capture.
@@ -396,5 +406,4 @@ def assert_exact_run_resume(directory, request, full_report, resumed_report, *,
     if directory:
         _try_retain(retain_run_resume_failure, directory, request, full_report, resumed_report,
                     boundaries=boundaries, runtime_context=runtime_context)
-    raise AssertionError("exact uninterrupted/resumed study comparison: " + json.dumps(
-        _resume_log_differences(full_report, resumed_report)))
+    check_resume_reports(full_report, resumed_report)

@@ -80,6 +80,15 @@ class BytePortable(unittest.TestCase):
             self.assertIn(name, methods)
             if st.wgpu_kernel_reports_available():
                 self.assertTrue(callable(getattr(st.nn.ResidentByteDecoder, name)))
+        backward = next(n for n in classes["_NnResidentByteDecoder"].body
+                        if isinstance(n, ast.FunctionDef) and n.name == "backward")
+        self.assertIn("retain_geometry_split", [a.arg for a in backward.args.kwonlyargs])
+        methods = {n.name for n in classes["_NnByteDecoderGradients"].body if isinstance(n, ast.FunctionDef)}
+        for name in ("block_stack_input_gradient_tensor", "geometry_input_gradient_tensor",
+                     "geometry_drive_gradient_tensor"):
+            self.assertIn(name, methods)
+            if st.wgpu_kernel_reports_available():
+                self.assertTrue(callable(getattr(st.nn.ByteDecoderGradients, name)))
 
     def test_bytes_and_document_boundaries(self):
         data = st.nn.ByteLmBatch.from_documents([b"012345", bytes([0, 255, 128, 64])], [(0, 2), (1, 0)], 3)
@@ -511,6 +520,51 @@ class ByteGpu(unittest.TestCase):
             model.backward(forward, seed)
         current = model.forward(data)
         self.assertIsNone(model.backward(current, current.next_byte_loss().prediction_gradient_tensor()).pair_bias_gradient_tensor(0))
+
+    def test_geometry_split_keeps_the_two_resident_paths_without_changing_training(self):
+        model = example.make_plan().compile_training_wgpu()
+        forward = model.forward(model.prepare_batch(batch()))
+        seed = forward.next_byte_loss().prediction_gradient_tensor()
+        ordinary = model.backward(forward, seed)
+        self.assertIsNone(ordinary.block_stack_input_gradient_tensor())
+        self.assertIsNone(ordinary.geometry_input_gradient_tensor())
+        self.assertIsNone(ordinary.geometry_drive_gradient_tensor())
+        split = model.backward(forward, seed, retain_geometry_split=True)
+        blocks = split.block_stack_input_gradient_tensor()
+        geometry = split.geometry_input_gradient_tensor()
+        drive = split.geometry_drive_gradient_tensor()
+        total = split.embedding_output_gradient_tensor()
+        self.assertEqual(bits(values(blocks.add(geometry))), bits(values(total)))
+        self.assertEqual(bits(values(total)), bits(values(ordinary.embedding_output_gradient_tensor())))
+        self.assertEqual((blocks.shape, geometry.shape, total.shape), ((2, 4, 4),) * 3)
+        self.assertEqual(drive.shape, (2, 4, 2))
+        # This plan projects 4 embedding coordinates to 2 drive coordinates.
+        # Recompute only the linear VJP, not the geometry or another forward.
+        slot = model.parameter_layout()["geometry"]["projection"][0]
+        weight = values(model.parameter_tensors()[slot])
+        d, g = values(drive), values(geometry)
+        self.assertEqual((len(weight), len(d), len(g)), (8, 16, 32))
+        for row in range(8):
+            for col in range(4):
+                a = weight[2 * col] * d[2 * row]
+                b = weight[2 * col + 1] * d[2 * row + 1]
+                self.assertAlmostEqual(g[4 * row + col], a + b, delta=1e-6 * (abs(a) + abs(b)) + 1e-12)
+        retained = bits(d)
+        stopped = model.backward(forward, seed, query_pullback="stop_coordinates", retain_geometry_split=True)
+        self.assertEqual(bits(values(blocks)), bits(values(stopped.block_stack_input_gradient_tensor())))
+        self.assertNotEqual(retained, bits(values(stopped.geometry_drive_gradient_tensor())))
+        self.assertEqual(model.sgd(split, 0.01).read(), 1)
+        with self.assertRaises(ValueError):
+            model.backward(forward, seed, retain_geometry_split=True)
+        del split, model, forward
+        self.assertEqual(retained, bits(values(drive)))
+
+        plain = example.make_plan("none").compile_training_wgpu()
+        forward = plain.forward(plain.prepare_batch(batch()))
+        seed = forward.next_byte_loss().prediction_gradient_tensor()
+        with self.assertRaisesRegex(ValueError, "requires causal geometry"):
+            plain.backward(forward, seed, retain_geometry_split=True)
+        self.assertIsNone(plain.backward(forward, seed).geometry_input_gradient_tensor())
 
     def test_nonfinite_seed_rejects_atomic_update_and_recovers(self):
         model = example.make_plan().compile_training_wgpu()

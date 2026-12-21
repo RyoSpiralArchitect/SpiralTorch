@@ -91,6 +91,9 @@ fn residual_submission_matches_separate_adds_binding_and_feed_vjp() {
         let skip = x.residual_add(&branch).unwrap();
         g.set_input_tensor(&skip).unwrap();
         let old = g.forward().unwrap();
+        assert!(!ForwardValueSource::BoundInput(&g, &old)
+            .reads_directly_from(&ForwardValueSource::Tensor(&skip))
+            .unwrap());
         let expected = skip.residual_add(old.prediction()).unwrap();
         let old_vjp = g.backward(&old, &seed).unwrap();
         let (feed, output) = g.forward_residual(&x, &branch).unwrap();
@@ -105,6 +108,15 @@ fn residual_submission_matches_separate_adds_binding_and_feed_vjp() {
             ForwardValueSource::input_source(&g, &feed).unwrap(),
             ForwardValueSource::BoundInput(&g, &feed),
         ];
+        assert!(sources[1].reads_directly_from(&sources[0]).unwrap());
+        // Same sum, separate dispatch. Equality of values cannot establish aliasing.
+        assert!(!sources[1]
+            .reads_directly_from(&ForwardValueSource::Tensor(&skip))
+            .unwrap());
+        assert!(matches!(
+            ForwardValueSource::BoundInput(&g, &old).reads_directly_from(&sources[0]),
+            Err(TrainingError::StaleForward)
+        ));
         let pairs = ForwardValueSource::snapshot(&sources, &shape, 2 * (rows * 4 + 1) * 4)
             .unwrap()
             .read()

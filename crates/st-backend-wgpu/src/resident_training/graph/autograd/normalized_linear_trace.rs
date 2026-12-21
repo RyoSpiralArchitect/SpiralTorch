@@ -123,7 +123,10 @@ impl ResidentGraphAutograd {
         else {
             return Err(TrainingError::ParameterLayout);
         };
-        let Node::Linear { preactivation, .. } = &g.nodes[1] else {
+        let Node::Linear {
+            tape: Some(tape), ..
+        } = &g.nodes[1]
+        else {
             return Err(TrainingError::ParameterLayout);
         };
         let input = g
@@ -136,13 +139,13 @@ impl ResidentGraphAutograd {
             TensorError::Limit("normalized linear diagnostic budget or shape"),
         )?;
         let buffers = [
-            &g.activations[0],
+            self.bound_input(),
             &g.activations[1],
             &g.parameters[*gain],
             &g.parameters[*beta],
             &g.parameters[*weight],
             &g.parameters[*bias],
-            preactivation.as_ref(),
+            &tape.preactivation,
             &self.forward_validation,
         ];
         let spans = buffers.into_iter().zip(layout.before).collect::<Vec<_>>();
@@ -195,14 +198,17 @@ impl ResidentGraphAutograd {
                             return Err(TrainingError::StaleForward);
                         }
                         let g = &self.graph;
-                        let Node::Linear { delta, .. } = &g.nodes[1] else {
+                        let Node::Linear {
+                            tape: Some(tape), ..
+                        } = &g.nodes[1]
+                        else {
                             return Err(TrainingError::ParameterLayout);
                         };
                         // These are the two distinct buffers bound to the actual GELU delta kernel
                         // and the owning outputs used by the parameter VJPs, not raw-gradient scratch.
                         let buffers = [
                             &g.gradients[2],
-                            delta,
+                            &tape.delta,
                             vjp.parameters[w].values(),
                             vjp.parameters[b].values(),
                             &g.validation,

@@ -1,14 +1,18 @@
-//! One explicitly selected forward boundary; no implicit readback or retry.
+//! One explicitly selected forward or backward boundary; no implicit readback or retry.
 use super::*;
 mod feed_vjp;
+mod geometry_vjp;
 mod parameters;
 use crate::resident::BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_BYTES;
 #[cfg(feature = "wgpu")]
 use crate::resident::{ByteDecoderGraphDiagnosticReadback, ByteDecoderResidualReadback};
 #[cfg(feature = "wgpu")]
 pub use feed_vjp::ByteCorpusFeedVjpReadback;
+#[cfg(feature = "wgpu")]
+pub use geometry_vjp::ByteCorpusGeometryVjpReadback;
+pub use geometry_vjp::BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES;
 
-/// The instrumented study outcome and an independently consumable forward copy.
+/// The instrumented study outcome and an independently consumable diagnostic copy.
 /// Save `run_outcome` before reading `diagnostic`: mapping can still fail.
 #[cfg(feature = "wgpu")]
 pub struct ByteCorpusForwardDiagnosticObservation<T = ByteDecoderGraphDiagnosticReadback> {
@@ -332,11 +336,11 @@ impl ByteCorpusStudy {
                 segment_stop.is_some(),
                 None::<UpdateObserverFn>,
                 |_, _, model, tape, seed| Ok(model.backward(tape, seed)?),
-                |name, point, model, tape| {
+                |name, point, step| {
                     capture.observe(name, point.revision as usize, (case_name, update), || {
                         accepted_ce = Some(point.ce.to_bits());
-                        Ok(model.accepted_residual_edge_snapshot(
-                            tape,
+                        Ok(step.model.accepted_residual_edge_snapshot(
+                            step.tape,
                             block,
                             max_bytes,
                             point.revision,

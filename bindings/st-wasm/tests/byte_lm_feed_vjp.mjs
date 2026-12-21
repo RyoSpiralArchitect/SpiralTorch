@@ -18,7 +18,19 @@ export async function feedVjpCpuChecks(M, fixture, gpu) {
   let touched = 0;
   const trap = {valueOf() { touched++; return 1; }, toString() { touched++; return name; }};
   const select = (...args) => study.selectFeedVjpDiagnostic(...args);
+  const geometry = fixture.case_names[1];
+  const split = (...args) => study.selectGeometryVjpDiagnostic(geometry, ...args);
   try {
+    const selected = split(1, 2172, fixture.checkpoint_json);
+    try {
+      assert(selected.caseName === geometry && selected.update === 1 && selected.startAfterUpdate === 0 &&
+        selected.captureBytes === 2172 && selected.maxBytes === 2172, 'geometry boundary or staging cost');
+      assert((typeof selected.runWebGpu === 'function') === gpu, 'geometry run feature mismatch');
+      assert((typeof M.ByteCorpusGeometryVjpObservation === 'function') === gpu, 'geometry feature mismatch');
+    } finally { selected.free(); }
+    await rejects(() => study.selectGeometryVjpDiagnostic(name, 1), 'plain geometry', /geometry case/);
+    await rejects(() => split(1, 2171), 'short geometry budget', /budget or shape/);
+    await rejects(() => split(1, null, trap), 'geometry checkpoint object', /bounded primitive string/);
     const plan = select(name, 1, 0);
     try {
       assert(plan.caseName === name && plan.update === 1 && plan.block === 0 &&
@@ -30,6 +42,8 @@ export async function feedVjpCpuChecks(M, fixture, gpu) {
       await rejects(() => select(name, value, 0), 'update', /update must be/);
       await rejects(() => select(name, 1, value), 'block', /block must be/);
       await rejects(() => select(name, 1, 0, value), 'budget', /max_bytes must be/);
+      await rejects(() => split(value), 'geometry update', /update must be/);
+      await rejects(() => split(1, value), 'geometry budget', /max_bytes must be/);
     }
     await rejects(() => select(trap, 1, 0), 'coercible name', /bounded primitive string/);
     await rejects(() => select('not-a-case', 1, 0), 'unknown case', /case does not belong/);
@@ -56,6 +70,10 @@ export async function feedVjpCpuChecks(M, fixture, gpu) {
     try {
       await rejects(() => study.selectFeedVjpDiagnostic(name, 2, 0, null, saved),
         'already completed update', /after the saved cursor/);
+      await rejects(() => study.selectGeometryVjpDiagnostic(geometry, 2, null, saved),
+        'already completed geometry update', /after the saved cursor/);
+      const remaining = study.selectGeometryVjpDiagnostic(geometry, 3, null, saved);
+      try { assert(remaining.startAfterUpdate === 2, 'geometry resume cursor'); } finally { remaining.free(); }
       plan = study.selectFeedVjpDiagnostic(name, 3, 0, null, saved);
     } finally { study.free(); }
     try {

@@ -135,6 +135,13 @@ fn forward_specializations_are_reused_without_changing_mixed_activation_semantic
             MatmulAccumulation::Sequential,
         )
         .unwrap();
+        // Forward + dW/db/dX + prepare/commit per layer, two loss passes
+        // and one decision. Only GELU adds a local derivative pass.
+        let nonlinear = layers
+            .iter()
+            .filter(|l| l.activation == DenseActivation::Gelu)
+            .count();
+        assert_eq!(gpu.passes.len(), 6 * layers.len() + 3 + nonlinear);
         if layers.len() == 4 {
             assert!(Shared::ptr_eq(
                 &gpu.passes[0].pipeline,

@@ -116,6 +116,10 @@ fn bound_projection_matches_split_and_fresh_after_rebinding() {
         ForwardValueSource::input_source(&reused, &current).unwrap(),
         ForwardValueSource::BoundInput(&reused, &current),
     ];
+    assert!(sources[1].reads_directly_from(&sources[0]).unwrap());
+    assert!(!sources[1]
+        .reads_directly_from(&ForwardValueSource::Tensor(&input))
+        .unwrap());
     let bound = ForwardValueSource::snapshot(&sources, &[1, 3, 2], 56)
         .unwrap()
         .read()

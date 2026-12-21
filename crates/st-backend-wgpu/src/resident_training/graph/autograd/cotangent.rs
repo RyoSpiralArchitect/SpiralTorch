@@ -3,6 +3,24 @@ use super::*;
 use crate::resident_tensor::pointwise::PointwisePlan;
 
 impl ResidentGraphAutograd {
+    // Only generated seeds need storage. The queue consumes each seed in
+    // the same submission that writes it, before the next use of this buffer.
+    pub(super) fn pointwise_seed(&mut self) -> Result<Shared<wgpu::Buffer>, TrainingError> {
+        if let Some(seed) = &self.cotangent_scratch {
+            return Ok(seed.clone());
+        }
+        let seed = Shared::new(runtime::empty_buffer::<f32>(
+            self.graph.device.runtime().context().device(),
+            "graph.cotangent.values",
+            self.output_layout().len(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        )?);
+        self.cotangent_scratch = Some(seed.clone());
+        Ok(seed)
+    }
+
     /// Evaluate a fused pointwise cotangent and the graph's exact VJP in one
     /// submission, without materializing/copying an intermediate seed tensor.
     ///
@@ -18,9 +36,8 @@ impl ResidentGraphAutograd {
         inputs: &[&ResidentTensor],
     ) -> Result<GraphGradients, TrainingError> {
         let submission = self.check_backward(forward)?;
-        let g = &self.graph;
-        let context = g.device.runtime().context();
-        plan.require_output(context, g.output_layout())?;
+        let context = self.graph.device.runtime().context();
+        plan.require_output(context, self.output_layout())?;
         plan.validate_inputs(inputs)?;
         if self
             .cotangent_inherited
@@ -34,29 +51,24 @@ impl ResidentGraphAutograd {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             )?);
         }
+        let seed = self.pointwise_seed()?;
+        let g = &self.graph;
         let inherited = self.cotangent_inherited.as_ref().unwrap();
         let mut encoder = self.begin_backward();
         // A later plan may use fewer slots. Never inherit an older seed failure.
         encoder.clear_buffer(inherited, 0, None);
         for (i, input) in inputs.iter().enumerate() {
+            let input = input.single_guard_into(&mut encoder)?;
             encoder.copy_buffer_to_buffer(input.flags(), 0, inherited, i as u64 * 4, 4);
         }
-        plan.encode_into(
+        let validity = plan.encode_seed(
             &mut encoder,
             &inputs.iter().map(|t| t.values()).collect::<Vec<_>>(),
-            g.gradients.last().unwrap(),
+            &seed,
             inherited,
-            &g.pointwise_flags,
-        );
-        encoder.copy_buffer_to_buffer(
-            &g.pointwise_flags,
-            0,
-            &g.validation,
-            g.nodes.len() as u64 * 4,
-            4,
-        );
-        encoder.clear_buffer(&g.pointwise_flags, 0, None);
-        self.submit_backward(forward, submission, encoder)
+        )?;
+        encoder.copy_buffer_to_buffer(&validity, 0, &g.validation, g.nodes.len() as u64 * 4, 4);
+        self.submit_backward(forward, submission, encoder, &seed)
     }
 }
 

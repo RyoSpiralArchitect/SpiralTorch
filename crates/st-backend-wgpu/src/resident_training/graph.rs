@@ -14,6 +14,9 @@ pub use st_kernel_contracts::graph::{
 };
 use st_kernel_contracts::normalization::LayerNormShape;
 
+mod slots;
+mod visits;
+use slots::TapeSlots;
 mod snapshot;
 pub use snapshot::{GraphParameterReadback, GraphState, GraphStateReadback};
 mod autograd;
@@ -31,25 +34,22 @@ enum Node {
     Linear {
         forward: Pass,
         backward: Vec<Pass>,
-        preactivation: Box<wgpu::Buffer>,
-        delta: wgpu::Buffer,
+        tape: Option<Box<GeluTape>>,
     },
     Pointwise {
         plan: Box<PointwiseVjpPlan>,
         workspace: Box<VjpWorkspace>,
-        forward: wgpu::BindGroup,
+        forward: Option<wgpu::BindGroup>,
         parameters: Vec<usize>,
     },
     LayerNorm(Box<LayerNormNode>),
 }
 
 struct LayerNormNode {
-    forward: wgpu::BindGroup,
-    backward_input: wgpu::BindGroup,
-    backward_affine: wgpu::BindGroup,
+    forward: Option<wgpu::BindGroup>,
+    backward: Option<LayerNormBackward>,
     centered: wgpu::Buffer,
     row_stats: wgpu::Buffer,
-    affine: wgpu::Buffer,
     forward_params: wgpu::Buffer,
     input_params: wgpu::Buffer,
     affine_params: wgpu::Buffer,
@@ -61,8 +61,43 @@ struct LayerNormNode {
     cols: usize,
 }
 
+struct LayerNormBackward {
+    input: wgpu::BindGroup,
+    affine: wgpu::BindGroup,
+}
+
+impl LayerNormBackward {
+    // Mirrors layer_norm_backward.wgsl. Standalone tensors keep packed dGain/dBias.
+    const SPLIT_AFFINE: u32 = 8;
+    const DIRECT_VISITS: u32 = 16;
+
+    fn bind(
+        gpu: &wgpu::Device,
+        kernels: &LayerNormKernels,
+        [centered, gain, upstream, stats]: [&wgpu::Buffer; 4],
+        [dx, dg, db]: [&wgpu::Buffer; 3],
+        unused: &wgpu::Buffer,
+        validation: &wgpu::Buffer,
+        [input_params, affine_params]: [&wgpu::Buffer; 2],
+    ) -> Self {
+        let bind = |first, second, params| {
+            normalization::bind(
+                gpu,
+                &kernels.backward_layout,
+                [
+                    centered, gain, upstream, stats, first, second, validation, params,
+                ],
+            )
+        };
+        Self {
+            input: bind(dx, unused, input_params),
+            affine: bind(dg, db, affine_params),
+        }
+    }
+}
+
 enum ForwardBinding {
-    Linear(Pass),
+    Linear(wgpu::BindGroup),
     Pointwise(wgpu::BindGroup),
     LayerNorm(wgpu::BindGroup),
 }
@@ -75,7 +110,6 @@ struct StageResources {
     unused_read: wgpu::Buffer,
     unused_out: wgpu::Buffer,
     unused_aux: wgpu::Buffer,
-    tile: MatmulTile,
 }
 
 #[derive(Clone, Copy)]
@@ -90,8 +124,8 @@ enum Preparation {
 pub struct ResidentGraphTraining {
     definition: GraphDefinition,
     policy: GraphGradientPolicy,
-    activations: Vec<wgpu::Buffer>,
-    gradients: Vec<wgpu::Buffer>,
+    activations: TapeSlots<wgpu::Buffer>,
+    gradients: TapeSlots<wgpu::Buffer>,
     parameters: Vec<wgpu::Buffer>,
     raw_gradients: Vec<wgpu::Buffer>,
     effective_gradients: Vec<wgpu::Buffer>,
@@ -103,6 +137,7 @@ pub struct ResidentGraphTraining {
     update_passes: Vec<Pass>,
     target: wgpu::Buffer,
     validation: wgpu::Buffer,
+    direct_visits: Option<visits::DirectVisits>,
     pointwise_flags: wgpu::Buffer,
     loss: wgpu::Buffer,
     step_config: wgpu::Buffer,
@@ -191,6 +226,8 @@ impl ResidentGraphTraining {
             groups(p.values.len(), &limits)?;
         }
         storage_limit(count + 4, &limits)?;
+        let mut pending = Vec::new();
+        let mut direct_slots = vec![[0u32; 2]; count];
         for (index, node) in definition.stages().iter().enumerate() {
             if let GraphStage::Linear { weight, .. } = node {
                 let shape = &definition.parameters()[*weight].shape;
@@ -206,21 +243,27 @@ impl ResidentGraphTraining {
                 )
                 .map_err(TensorError::from)?;
                 normalization::preflight(shape, &limits)?;
+                if !mse {
+                    direct_slots[index] = [
+                        visits::append(&mut pending, shape.rows, count + 4, &limits)?,
+                        visits::append(&mut pending, shape.cols, count + 4, &limits)?,
+                    ];
+                }
             }
         }
         let storage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
         let empty = |label, len| runtime::empty_buffer::<f32>(gpu, label, len, storage);
-        let buffers = |label| {
-            definition
-                .layouts()
-                .iter()
-                .map(|l| empty(label, l.len()))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let activations = buffers("graph.activation")?;
-        let gradients = buffers("graph.activation_gradient")?;
+        // Joined forwards retain their input. Upload/copy paths lazily install
+        // the first fixed binding; prediction versions own the terminal output.
+        let activations = TapeSlots::prepare(definition.layouts(), mode, |len| {
+            empty("graph.activation", len)
+        })?;
+        // A VJP version owns dInput and the caller supplies the terminal seed.
+        let gradients = TapeSlots::prepare(definition.layouts(), mode, |len| {
+            empty("graph.activation_gradient", len)
+        })?;
         let parameters = definition
             .parameters()
             .iter()
@@ -233,7 +276,13 @@ impl ResidentGraphTraining {
                 .map(|p| empty(label, p.values.len()))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let raw_gradients = parameter_buffers("graph.raw_gradient")?;
+        // Standalone autograd writes dParams into the owning VJP version.
+        // Learner still needs raw storage for composition, clipping and updates.
+        let raw_gradients = if training {
+            parameter_buffers("graph.raw_gradient")?
+        } else {
+            Vec::new()
+        };
         let effective_gradients = if training {
             parameter_buffers("graph.effective_gradient")?
         } else {
@@ -259,7 +308,12 @@ impl ResidentGraphTraining {
             1
         };
         let partials = empty("graph.loss_partials", partial_count)?;
-        let validation = runtime::empty_buffer::<u32>(gpu, "graph.validation", count + 4, storage)?;
+        let validation = runtime::empty_buffer::<u32>(
+            gpu,
+            "graph.validation",
+            count + 4 + pending.len(),
+            storage,
+        )?;
         let pointwise_flags =
             runtime::empty_buffer::<u32>(gpu, "graph.pointwise.flags", 1, storage)?;
         let empty_flags = runtime::empty_buffer::<u32>(gpu, "graph.empty.flags", 1, storage)?;
@@ -353,11 +407,11 @@ impl ResidentGraphTraining {
                 }),
             )
         };
-        let delta_pipeline = pipeline("delta");
+        let delta_pipeline = forward[1].as_ref().map(|_| pipeline("delta"));
         let bias_pipeline = pipeline("bias_gradient");
         let element = |pipeline: &Shared<wgpu::ComputePipeline>,
                        mut p: Params,
-                       ops: [&wgpu::Buffer; 6],
+                       ops: Option<[&wgpu::Buffer; 6]>,
                        single: bool|
          -> Result<Pass, TrainingError> {
             let grid = if single {
@@ -374,22 +428,25 @@ impl ResidentGraphTraining {
             )?;
             Ok(Pass {
                 pipeline: pipeline.clone(),
-                binding: binding(
-                    gpu,
-                    &element_layout,
-                    &[
-                        ops[0],
-                        ops[1],
-                        ops[2],
-                        ops[3],
-                        ops[4],
-                        ops[5],
-                        &validation,
-                        &uniform,
-                        &step_config,
-                    ],
-                ),
+                binding: ops.map(|ops| {
+                    binding(
+                        gpu,
+                        &element_layout,
+                        &[
+                            ops[0],
+                            ops[1],
+                            ops[2],
+                            ops[3],
+                            ops[4],
+                            ops[5],
+                            &validation,
+                            &uniform,
+                            &step_config,
+                        ],
+                    )
+                }),
                 groups: grid,
+                uniform,
             })
         };
         let params = |stage: usize, cols: usize, len: usize, gelu: bool| Params {
@@ -404,6 +461,9 @@ impl ResidentGraphTraining {
         };
         let mut nodes = Vec::new();
         for (i, node) in definition.stages().iter().enumerate() {
+            let input = activations.get(i);
+            let output = activations.get(i + 1);
+            let upstream = gradients.get(i + 1);
             nodes.push(match node {
                 GraphStage::Linear { weight, bias, gelu } => {
                     let (w, b) = (*weight, *bias);
@@ -411,8 +471,7 @@ impl ResidentGraphTraining {
                         definition.parameters()[w].shape[0],
                         definition.parameters()[w].shape[1],
                     );
-                    let preactivation = empty("graph.preactivation", rows * n)?;
-                    let delta = empty("graph.delta", rows * n)?;
+                    let tape = gelu_tape(gpu, *gelu, rows * n)?;
                     let forward = matrix_pass(
                         gpu,
                         &matrix_layout,
@@ -421,32 +480,42 @@ impl ResidentGraphTraining {
                             shape: MatmulShape::new(rows, k, n)?,
                             tile,
                             stage: i as u32,
-                            operands: [
-                                &activations[i],
-                                &parameters[w],
-                                &activations[i + 1],
-                                &parameters[b],
-                                &unused_read,
-                                &unused_read,
-                            ],
+                            operands: input.zip(output).map(|(input, output)| {
+                                [
+                                    input,
+                                    &parameters[w],
+                                    output,
+                                    &parameters[b],
+                                    &unused_read,
+                                    &unused_read,
+                                ]
+                            }),
                             validation: &validation,
-                            tape: &preactivation,
+                            tape: tape.as_ref().map_or(&unused_out, |t| &t.preactivation),
                         },
                     )?;
-                    let backward = vec![
-                        element(
-                            &delta_pipeline,
-                            params(i, n, rows * n, *gelu),
-                            [
-                                &preactivation,
-                                &gradients[i + 1],
-                                &unused_read,
-                                &unused_read,
-                                &delta,
-                                &unused_aux,
-                            ],
+                    let mut backward = Vec::with_capacity(3 + usize::from(*gelu));
+                    let delta = if let Some(tape) = &tape {
+                        backward.push(element(
+                            delta_pipeline.as_ref().expect("GELU pipeline"),
+                            params(i, n, rows * n, true),
+                            upstream.map(|seed| {
+                                [
+                                    &tape.preactivation,
+                                    seed,
+                                    &unused_read,
+                                    &unused_read,
+                                    &tape.delta,
+                                    &unused_aux,
+                                ]
+                            }),
                             false,
-                        )?,
+                        )?);
+                        Some(&tape.delta)
+                    } else {
+                        upstream
+                    };
+                    backward.extend([
                         matrix_pass(
                             gpu,
                             &matrix_layout,
@@ -455,29 +524,33 @@ impl ResidentGraphTraining {
                                 shape: MatmulShape::new(k, rows, n)?,
                                 tile,
                                 stage: i as u32,
-                                operands: [
-                                    &activations[i],
-                                    &delta,
-                                    &raw_gradients[w],
-                                    &unused_read,
-                                    &unused_read,
-                                    &unused_read,
-                                ],
+                                operands: delta.filter(|_| mse).map(|delta| {
+                                    [
+                                        &activations[i],
+                                        delta,
+                                        &raw_gradients[w],
+                                        &unused_read,
+                                        &unused_read,
+                                        &unused_read,
+                                    ]
+                                }),
                                 validation: &validation,
                                 tape: &unused_out,
                             },
                         )?,
                         element(
                             &bias_pipeline,
-                            params(i, n, n, false),
-                            [
-                                &delta,
-                                &unused_read,
-                                &unused_read,
-                                &unused_read,
-                                &raw_gradients[b],
-                                &unused_aux,
-                            ],
+                            params(i, n, n, *gelu),
+                            delta.filter(|_| mse).map(|delta| {
+                                [
+                                    delta,
+                                    &unused_read,
+                                    &unused_read,
+                                    &unused_read,
+                                    &raw_gradients[b],
+                                    &unused_aux,
+                                ]
+                            }),
                             false,
                         )?,
                         matrix_pass(
@@ -488,24 +561,27 @@ impl ResidentGraphTraining {
                                 shape: MatmulShape::new(rows, n, k)?,
                                 tile,
                                 stage: i as u32,
-                                operands: [
-                                    &delta,
-                                    &parameters[w],
-                                    &gradients[i],
-                                    &unused_read,
-                                    &unused_read,
-                                    &unused_read,
-                                ],
+                                operands: delta.zip(gradients.get(i)).map(
+                                    |(delta, destination)| {
+                                        [
+                                            delta,
+                                            &parameters[w],
+                                            destination,
+                                            &unused_read,
+                                            &unused_read,
+                                            &unused_read,
+                                        ]
+                                    },
+                                ),
                                 validation: &validation,
                                 tape: &unused_out,
                             },
                         )?,
-                    ];
+                    ]);
                     Node::Linear {
                         forward,
                         backward,
-                        preactivation: Box::new(preactivation),
-                        delta,
+                        tape,
                     }
                 }
                 GraphStage::Pointwise { .. } | GraphStage::ToposResonator { .. } => {
@@ -527,26 +603,31 @@ impl ResidentGraphTraining {
                         _ => unreachable!("pointwise stage"),
                     };
                     let plan = Box::new(PointwiseVjpPlan::for_graph(forward_plan)?);
-                    let inputs: Vec<_> = std::iter::once(&activations[i])
-                        .chain(ids.iter().map(|&id| &parameters[id]))
-                        .collect();
-                    let destinations: Vec<_> = std::iter::once(&gradients[i])
-                        .chain(ids.iter().map(|&id| &raw_gradients[id]))
-                        .collect();
+                    let inputs = input.map(|input| {
+                        std::iter::once(input)
+                            .chain(ids.iter().map(|&id| &parameters[id]))
+                            .collect::<Vec<_>>()
+                    });
+                    let destinations = mse.then(|| {
+                        std::iter::once(&gradients[i])
+                            .chain(ids.iter().map(|&id| &raw_gradients[id]))
+                            .collect::<Vec<_>>()
+                    });
                     let workspace = Box::new(plan.prepare_into(
-                        &inputs,
-                        &gradients[i + 1],
-                        &destinations,
+                        inputs.as_deref().zip(upstream),
+                        destinations.as_deref(),
                         &empty_flags,
                         &pointwise_flags,
                     )?);
-                    let forward = plan.bind_forward(
-                        &workspace,
-                        &inputs,
-                        &activations[i + 1],
-                        &empty_flags,
-                        &pointwise_flags,
-                    );
+                    let forward = inputs.as_deref().zip(output).map(|(inputs, output)| {
+                        plan.bind_forward(
+                            &workspace,
+                            inputs,
+                            output,
+                            &empty_flags,
+                            &pointwise_flags,
+                        )
+                    });
                     Node::Pointwise {
                         plan,
                         workspace,
@@ -579,72 +660,74 @@ impl ResidentGraphTraining {
                         shape.rows,
                         storage,
                     )?;
-                    let affine = empty("graph.layer_norm.affine", shape.cols * 2)?;
-                    let make_params = |label, groups_x, requested, beta_offset| {
-                        runtime::upload_slice(
-                            gpu,
-                            label,
-                            &[LayerNormParams {
-                                rows: shape.rows as u32,
-                                cols: shape.cols as u32,
-                                groups_x,
-                                requested,
-                                epsilon: *epsilon,
-                                scale: 1.0,
-                                beta_offset,
-                                flag_slot: i as u32,
-                            }],
-                            wgpu::BufferUsages::UNIFORM,
-                        )
-                    };
+                    let mut make_params =
+                        |label, groups_x, mut requested| -> Result<_, TrainingError> {
+                            // Direct affine has a separate bias destination. Its packed
+                            // beta offset is free to address the completion mask.
+                            let beta_offset = if !mse && requested != 0 {
+                                let slot = direct_slots[i][usize::from(requested != 1)];
+                                requested |= LayerNormBackward::DIRECT_VISITS;
+                                slot
+                            } else {
+                                0
+                            };
+                            Ok(runtime::upload_slice(
+                                gpu,
+                                label,
+                                &[LayerNormParams {
+                                    rows: shape.rows as u32,
+                                    cols: shape.cols as u32,
+                                    groups_x,
+                                    requested,
+                                    epsilon: *epsilon,
+                                    scale: 1.0,
+                                    beta_offset,
+                                    flag_slot: i as u32,
+                                }],
+                                wgpu::BufferUsages::UNIFORM,
+                            )?)
+                        };
                     let forward_params =
-                        make_params("graph.layer_norm.forward.params", row_grid[0], 0, 0)?;
+                        make_params("graph.layer_norm.forward.params", row_grid[0], 0)?;
                     let input_params =
-                        make_params("graph.layer_norm.input.params", row_grid[0], 1, 0)?;
+                        make_params("graph.layer_norm.input.params", row_grid[0], 1)?;
                     let affine_params = make_params(
                         "graph.layer_norm.affine.params",
                         col_grid[0],
-                        6,
-                        shape.cols as u32,
+                        2 | 4 | LayerNormBackward::SPLIT_AFFINE,
                     )?;
                     let kernels = layer_norm.as_ref().unwrap();
-                    let forward = normalization::bind(
-                        gpu,
-                        &kernels.forward_layout,
-                        [
-                            &activations[i],
-                            &parameters[*gain],
-                            &parameters[*bias],
-                            &centered,
-                            &row_stats,
-                            &activations[i + 1],
-                            &validation,
-                            &forward_params,
-                        ],
-                    );
-                    let bind_backward = |output: &wgpu::Buffer, params: &wgpu::Buffer| {
+                    let forward = input.zip(output).map(|(input, output)| {
                         normalization::bind(
                             gpu,
-                            &kernels.backward_layout,
+                            &kernels.forward_layout,
                             [
-                                &centered,
+                                input,
                                 &parameters[*gain],
-                                &gradients[i + 1],
+                                &parameters[*bias],
+                                &centered,
                                 &row_stats,
                                 output,
-                                &affine,
                                 &validation,
-                                params,
+                                &forward_params,
                             ],
                         )
-                    };
+                    });
                     Node::LayerNorm(Box::new(LayerNormNode {
                         forward,
-                        backward_input: bind_backward(&gradients[i], &input_params),
-                        backward_affine: bind_backward(&unused_out, &affine_params),
+                        backward: upstream.filter(|_| mse).map(|seed| {
+                            LayerNormBackward::bind(
+                                gpu,
+                                kernels,
+                                [&centered, &parameters[*gain], seed, &row_stats],
+                                [&gradients[i], &raw_gradients[*gain], &raw_gradients[*bias]],
+                                &unused_out,
+                                &validation,
+                                [&input_params, &affine_params],
+                            )
+                        }),
                         centered,
                         row_stats,
-                        affine,
                         forward_params,
                         input_params,
                         affine_params,
@@ -664,27 +747,27 @@ impl ResidentGraphTraining {
                 element(
                     &pipeline("mse_partials"),
                     loss_params,
-                    [
-                        activations.last().unwrap(),
+                    Some([
+                        &activations[count],
                         &target,
                         &unused_read,
                         &unused_read,
-                        gradients.last().unwrap(),
+                        &gradients[count],
                         &partials,
-                    ],
+                    ]),
                     false,
                 )?,
                 element(
                     &pipeline("mse_reduce"),
                     loss_params,
-                    [
+                    Some([
                         &partials,
                         &unused_read,
                         &unused_read,
                         &unused_read,
                         &unused_out,
                         &loss,
-                    ],
+                    ]),
                     true,
                 )?,
             ]
@@ -701,42 +784,42 @@ impl ResidentGraphTraining {
                 update_passes.push(element(
                     &prepare,
                     params(owner, 0, p.values.len(), row_average),
-                    [
+                    Some([
                         &parameters[id],
                         &unused_read,
                         &raw_gradients[id],
                         &unused_read,
                         &candidates[id],
                         &effective_gradients[id],
-                    ],
+                    ]),
                     false,
                 )?);
             }
             update_passes.push(element(
                 &pipeline("decide_sgd"),
                 loss_params,
-                [
+                Some([
                     &unused_read,
                     &unused_read,
                     &unused_read,
                     &unused_read,
                     &unused_out,
                     &unused_aux,
-                ],
+                ]),
                 true,
             )?);
             for (id, p) in definition.parameters().iter().enumerate() {
                 update_passes.push(element(
                     &commit,
                     params(definition.parameter_owners()[id], 0, p.values.len(), false),
-                    [
+                    Some([
                         &candidates[id],
                         &unused_read,
                         &unused_read,
                         &unused_read,
                         &parameters[id],
                         &unused_aux,
-                    ],
+                    ]),
                     false,
                 )?);
             }
@@ -760,12 +843,12 @@ impl ResidentGraphTraining {
                 unused_read,
                 unused_out,
                 unused_aux,
-                tile,
             },
             loss_passes,
             update_passes,
             target,
             validation,
+            direct_visits: visits::DirectVisits::new(gpu, &pending)?,
             pointwise_flags,
             loss,
             step_config,
@@ -967,13 +1050,14 @@ impl ResidentGraphTraining {
         encoder: &mut wgpu::CommandEncoder,
         timestamps: &mut PassTimestampCursor<'_>,
     ) {
-        self.encode_forward_to(encoder, timestamps, None);
+        self.encode_forward_to(encoder, timestamps, None, None);
     }
 
     fn encode_forward_to(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         timestamps: &mut PassTimestampCursor<'_>,
+        first: Option<&ForwardBinding>,
         terminal: Option<&ForwardBinding>,
     ) {
         // Forward has no intervening copies. Keep the loss/VJP/decision phases
@@ -985,27 +1069,36 @@ impl ResidentGraphTraining {
                 timestamp_writes: timestamps.next(),
             });
             for (index, node) in nodes.iter().enumerate() {
-                let output = terminal.filter(|_| chunk * width + index + 1 == self.nodes.len());
-                match (node, output) {
-                    (Node::Linear { forward, .. }, None)
-                    | (Node::Linear { .. }, Some(ForwardBinding::Linear(forward))) => {
-                        forward.encode(&mut compute);
+                let stage = chunk * width + index;
+                let binding = if stage + 1 == self.nodes.len() {
+                    terminal
+                } else if stage == 0 {
+                    first
+                } else {
+                    None
+                };
+                match (node, binding) {
+                    (Node::Linear { forward, .. }, None) => forward.encode(&mut compute),
+                    (Node::Linear { forward, .. }, Some(ForwardBinding::Linear(binding))) => {
+                        forward.encode_bound(&mut compute, binding);
                     }
-                    (Node::Pointwise { plan, forward, .. }, None)
+                    (
+                        Node::Pointwise {
+                            plan,
+                            forward: Some(forward),
+                            ..
+                        },
+                        None,
+                    )
                     | (Node::Pointwise { plan, .. }, Some(ForwardBinding::Pointwise(forward))) => {
                         plan.encode_forward_in_pass(&mut compute, forward);
                     }
-                    (Node::LayerNorm(node), None) => {
-                        compute.set_pipeline(
-                            self.layer_norm
-                                .as_ref()
-                                .unwrap()
-                                .forward_for_cols(node.cols),
-                        );
-                        compute.set_bind_group(0, &node.forward, &[]);
-                        compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
-                    }
-                    (Node::LayerNorm(node), Some(ForwardBinding::LayerNorm(binding))) => {
+                    (Node::LayerNorm(node), binding) => {
+                        let binding = match binding {
+                            Some(ForwardBinding::LayerNorm(binding)) => binding,
+                            None => node.forward.as_ref().expect("fixed LayerNorm output"),
+                            _ => unreachable!("prepared LayerNorm forward binding"),
+                        };
                         compute.set_pipeline(
                             self.layer_norm
                                 .as_ref()
@@ -1015,7 +1108,7 @@ impl ResidentGraphTraining {
                         compute.set_bind_group(0, binding, &[]);
                         compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
                     }
-                    _ => unreachable!("prepared terminal forward binding"),
+                    _ => unreachable!("prepared boundary forward binding"),
                 }
             }
         }
@@ -1042,6 +1135,10 @@ impl ResidentGraphTraining {
                 }
                 Node::LayerNorm(node) => {
                     let kernels = self.layer_norm.as_ref().unwrap();
+                    let backward = node
+                        .backward
+                        .as_ref()
+                        .expect("fixed LayerNorm destinations");
                     if split_layer_norm {
                         let mut compute =
                             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1049,7 +1146,7 @@ impl ResidentGraphTraining {
                                 timestamp_writes: timestamps.next(),
                             });
                         compute.set_pipeline(&kernels.input);
-                        compute.set_bind_group(0, &node.backward_input, &[]);
+                        compute.set_bind_group(0, &backward.input, &[]);
                         compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
                         drop(compute);
 
@@ -1059,7 +1156,7 @@ impl ResidentGraphTraining {
                                 timestamp_writes: timestamps.next(),
                             });
                         compute.set_pipeline(&kernels.affine[node.affine_pipeline]);
-                        compute.set_bind_group(0, &node.backward_affine, &[]);
+                        compute.set_bind_group(0, &backward.affine, &[]);
                         compute.dispatch_workgroups(node.col_grid[0], node.col_grid[1], 1);
                     } else {
                         let mut compute =
@@ -1068,27 +1165,12 @@ impl ResidentGraphTraining {
                                 timestamp_writes: timestamps.next(),
                             });
                         compute.set_pipeline(&kernels.input);
-                        compute.set_bind_group(0, &node.backward_input, &[]);
+                        compute.set_bind_group(0, &backward.input, &[]);
                         compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
                         compute.set_pipeline(&kernels.affine[node.affine_pipeline]);
-                        compute.set_bind_group(0, &node.backward_affine, &[]);
+                        compute.set_bind_group(0, &backward.affine, &[]);
                         compute.dispatch_workgroups(node.col_grid[0], node.col_grid[1], 1);
                     }
-                    let bytes = node.cols as u64 * 4;
-                    encoder.copy_buffer_to_buffer(
-                        &node.affine,
-                        0,
-                        &self.raw_gradients[node.gain],
-                        0,
-                        bytes,
-                    );
-                    encoder.copy_buffer_to_buffer(
-                        &node.affine,
-                        bytes,
-                        &self.raw_gradients[node.bias],
-                        0,
-                        bytes,
-                    );
                 }
             }
         }
@@ -1112,7 +1194,7 @@ impl ResidentGraphTraining {
         let mut buffers = vec![
             &self.loss,
             &self.validation,
-            self.activations.last().unwrap(),
+            &self.activations[self.nodes.len()],
             &self.gradients[0],
         ];
         for i in 0..self.parameters.len() {
@@ -1148,7 +1230,7 @@ impl ResidentGraphTraining {
         self.last_step.ok_or(TrainingError::StaleStep)?;
         Ok(self.device.capture(
             self.output_layout(),
-            self.activations.last().unwrap(),
+            &self.activations[self.nodes.len()],
             &self.validation,
         )?)
     }

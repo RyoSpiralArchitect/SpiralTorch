@@ -1,4 +1,5 @@
 //! Resident headwise softmax mixtures with component and router pullbacks.
+use super::pass_coverage::PassCoverage;
 use super::*;
 use st_kernel_contracts::mixture::{HeadwiseMixtureSpec, MixtureError, QuerywiseMixtureSpec};
 
@@ -78,7 +79,6 @@ pub(super) struct MixtureKernels {
 fn source(template: &str) -> String {
     template
         .replace("COMMON", include_str!("shaders/mixture_common.wgsl"))
-        .replace("VISIT_GUARD", visit_guard::WGSL)
         .replace("ROUNDED_ADD", include_str!("../shaders/rounded_add.wgsl"))
         .replace("EXACT_ROUTER", include_str!("shaders/mixture_exact.wgsl"))
         .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
@@ -159,52 +159,59 @@ fn preflight(spec: HeadwiseMixtureSpec, limits: &wgpu::Limits) -> Result<(), Ten
     Ok(())
 }
 
-// The router dispatch owns one invocation per head, not per logit. Use
-// its actual work count for both the receipt and the dispatch geometry.
-fn pending_output(
+// Each router invocation owns a whole K-vector. Keep its bits first even
+// in the pullback, where the dense kernel runs before the router kernel.
+fn guarded_outputs<'a>(
     device: &TensorDevice,
-    shape: &[usize],
-    work: usize,
-) -> Result<(ResidentTensor, [u32; 3]), TensorError> {
-    let gpu = device.runtime().context().device();
-    let grid = grid(work, &gpu.limits())?;
-    let flags = Shared::new(runtime::upload_slice(
-        gpu,
-        "mixture.guard",
-        &visit_guard::pending_words(work, grid[2]),
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    )?);
-    let output = device.allocate_output_with_guard(&NdLayout::contiguous(shape)?, Some(flags))?;
-    Ok((output, grid))
+    encoder: &mut wgpu::CommandEncoder,
+    inputs: impl Iterator<Item = &'a ResidentTensor> + Clone,
+    [heads, count]: [usize; 2],
+    dense_shape: &[usize],
+) -> Result<(ResidentTensor, ResidentTensor, PassCoverage), TensorError> {
+    let dense = NdLayout::contiguous(dense_shape)?;
+    let router = NdLayout::contiguous(&[heads, count])?;
+    let coverage = PassCoverage::new(device, encoder, inputs, &[heads, dense.len()])?;
+    let dense = device.allocate_output_with_guard(&dense, Some(coverage.validity.clone()))?;
+    let router = device.allocate_output_with_guard(&router, Some(coverage.validity.clone()))?;
+    Ok((dense, router, coverage))
 }
 
 fn issue(pass: &mut wgpu::ComputePass<'_>, [x, y, _]: [u32; 3]) {
     pass.dispatch_workgroups(x, y, 1);
 }
 
-fn dispatch(
-    device: &TensorDevice,
-    encoder: &mut wgpu::CommandEncoder,
-    (layout, pipeline): (&wgpu::BindGroupLayout, &wgpu::ComputePipeline),
-    buffers: &[&wgpu::Buffer],
-    plan: MixturePlan,
-    (target, grid): (&ResidentTensor, [u32; 3]),
-    dispatch_work: impl FnOnce(&mut wgpu::ComputePass<'_>, [u32; 3]),
-) -> Result<(), TensorError> {
-    let gpu = device.runtime().context().device();
-    let [x, _, groups] = grid;
+fn pair_params(plan: MixturePlan, first: [u32; 3], second: [u32; 3]) -> Params {
+    // One uniform and binding suffice: any multi-row grid uses the device's
+    // full width, and single-row grids never use the stride. Each entry
+    // point still rejects lanes beyond its own logical domain.
     let [batch, heads, positions, components] = plan.grouped().shape();
     let [projection_heads, projection_queries] = plan.projection_axes();
-    let p = Params {
+    Params {
         batch: batch as u32,
         heads: heads as u32,
         positions: positions as u32,
         components: components as u32,
-        groups_x: x,
-        groups,
+        groups_x: first[0].max(second[0]),
+        groups: first[2].max(second[2]),
         projection_heads,
         projection_queries,
-    };
+    }
+}
+
+fn dispatch_pair(
+    device: &TensorDevice,
+    encoder: &mut wgpu::CommandEncoder,
+    layout: &wgpu::BindGroupLayout,
+    buffers: &[&wgpu::Buffer],
+    plan: MixturePlan,
+    [(first, first_work), (second, second_work)]: [(&wgpu::ComputePipeline, usize); 2],
+    mut dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
+) -> Result<(), TensorError> {
+    let gpu = device.runtime().context().device();
+    let limits = gpu.limits();
+    let first_grid = grid(first_work, &limits)?;
+    let second_grid = grid(second_work, &limits)?;
+    let p = pair_params(plan, first_grid, second_grid);
     let uniform = runtime::upload_slice(gpu, "mixture.params", &[p], wgpu::BufferUsages::UNIFORM)?;
     let mut entries: Vec<_> = buffers
         .iter()
@@ -216,10 +223,6 @@ fn dispatch(
         .collect();
     entries.push(wgpu::BindGroupEntry {
         binding: buffers.len() as u32,
-        resource: target.flags().as_entire_binding(),
-    });
-    entries.push(wgpu::BindGroupEntry {
-        binding: buffers.len() as u32 + 1,
         resource: uniform.as_entire_binding(),
     });
     let binding = gpu.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -227,10 +230,12 @@ fn dispatch(
         layout,
         entries: &entries,
     });
-    let mut pass = encoder.begin_compute_pass(&Default::default());
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &binding, &[]);
-    dispatch_work(&mut pass, grid);
+    for (pipeline, grid) in [(first, first_grid), (second, second_grid)] {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &binding, &[]);
+        dispatch_work(&mut pass, grid);
+    }
     Ok(())
 }
 
@@ -253,7 +258,7 @@ impl ResidentTensor {
         &self,
         logits: &Self,
         plan: MixturePlan,
-        mut dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
+        dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
     ) -> Result<ResidentHeadwiseMixture, TensorError> {
         let spec = plan.grouped();
         spec.validate_lengths(self.layout.len(), logits.layout.len())?;
@@ -265,9 +270,13 @@ impl ResidentTensor {
         let mut encoder = context.device().create_command_encoder(&Default::default());
         let input = self.contiguous_into(&mut encoder)?;
         let packed_logits = logits.contiguous_into(&mut encoder)?;
-        let (output, output_grid) =
-            pending_output(device, &[batch, heads, positions], spec.output_len())?;
-        let (weights, weights_grid) = pending_output(device, &[heads, components], heads)?;
+        let (output, weights, coverage) = guarded_outputs(
+            device,
+            &mut encoder,
+            [self, logits, &input, &packed_logits].into_iter(),
+            [heads, components],
+            &[batch, heads, positions],
+        )?;
         let kernels = device
             .0
             .mixture
@@ -277,37 +286,31 @@ impl ResidentTensor {
             packed_logits.values(),
             weights.values(),
             output.values(),
+            &coverage.flags,
         ];
-        dispatch(
+        dispatch_pair(
             device,
             &mut encoder,
-            (&kernels.forward_layout, &kernels.weights),
+            &kernels.forward_layout,
             &buffers,
             plan,
-            (&weights, weights_grid),
-            &mut dispatch_work,
-        )?;
-        dispatch(
-            device,
-            &mut encoder,
-            (&kernels.forward_layout, &kernels.forward),
-            &buffers,
-            plan,
-            (&output, output_grid),
+            [
+                (&kernels.weights, heads),
+                (&kernels.forward, spec.output_len()),
+            ],
             dispatch_work,
         )?;
-        // Neither pass reads a validity flag. Join both independent receipts
-        // and the original and packed operands before exposing any tape value.
-        let family = device.guard_together_into(
-            &mut encoder,
-            &[&output, &weights, &input, &packed_logits, self, logits],
-        )?;
+        let input = ResidentTensor {
+            validation: Some(coverage.validity.clone()),
+            ..input
+        };
+        coverage.finish(device, &mut encoder);
         context.queue().submit(Some(encoder.finish()));
         Ok(ResidentHeadwiseMixture {
             plan,
-            input: family[2].clone(),
-            weights: family[1].clone(),
-            output: family[0].clone(),
+            input,
+            weights,
+            output,
         })
     }
 }
@@ -332,7 +335,7 @@ impl ResidentHeadwiseMixture {
     fn backward_with_dispatch(
         &self,
         seed: &ResidentTensor,
-        mut dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
+        dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
     ) -> Result<ResidentHeadwiseMixtureVjp, TensorError> {
         let spec = self.plan.grouped();
         if seed.layout.len() != spec.output_len() {
@@ -344,9 +347,14 @@ impl ResidentHeadwiseMixture {
         preflight(spec, &context.device().limits())?;
         let mut encoder = context.device().create_command_encoder(&Default::default());
         let packed_seed = seed.contiguous_into(&mut encoder)?;
-        let (components, component_grid) = pending_output(device, &spec.shape(), spec.len())?;
         let [_, heads, _, count] = spec.shape();
-        let (logits, logits_grid) = pending_output(device, &[heads, count], heads)?;
+        let (components, logits, coverage) = guarded_outputs(
+            device,
+            &mut encoder,
+            [seed, &packed_seed, &self.output].into_iter(),
+            [heads, count],
+            &spec.shape(),
+        )?;
         let kernels = device
             .0
             .mixture
@@ -358,34 +366,20 @@ impl ResidentHeadwiseMixture {
             packed_seed.values(),
             components.values(),
             logits.values(),
+            &coverage.flags,
         ];
-        dispatch(
+        dispatch_pair(
             device,
             &mut encoder,
-            (&kernels.backward_layout, &kernels.components),
+            &kernels.backward_layout,
             &buffers,
             self.plan,
-            (&components, component_grid),
-            &mut dispatch_work,
-        )?;
-        dispatch(
-            device,
-            &mut encoder,
-            (&kernels.backward_layout, &kernels.logits),
-            &buffers,
-            self.plan,
-            (&logits, logits_grid),
+            [(&kernels.components, spec.len()), (&kernels.logits, heads)],
             dispatch_work,
         )?;
-        let family = device.guard_together_into(
-            &mut encoder,
-            &[&components, &logits, &packed_seed, seed, &self.output],
-        )?;
+        coverage.finish(device, &mut encoder);
         context.queue().submit(Some(encoder.finish()));
-        Ok(ResidentHeadwiseMixtureVjp {
-            components: family[0].clone(),
-            logits: family[1].clone(),
-        })
+        Ok(ResidentHeadwiseMixtureVjp { components, logits })
     }
 }
 

@@ -209,6 +209,7 @@ impl GeometryTape {
 
 pub(super) struct GeometryVjp {
     pub input: ResidentTensor,
+    pub drive: Option<ResidentTensor>,
     pub parameters: Vec<ResidentTensor>,
 }
 
@@ -500,6 +501,7 @@ impl GeometryAutograd {
         tape: &GeometryTape,
         biases: &[ByteDecoderBiasGradient],
         query_pullback: ByteDecoderQueryPullback,
+        retain_drive: bool,
     ) -> Result<GeometryVjp, InferenceError> {
         if biases.len() != tape.metrics.len() {
             return Err(TrainingError::ParameterLayout.into());
@@ -537,6 +539,7 @@ impl GeometryAutograd {
         parameters.extend(projections);
         Ok(GeometryVjp {
             input: projection.input_gradient().clone(),
+            drive: retain_drive.then(|| wave.drive().clone()),
             parameters,
         })
     }

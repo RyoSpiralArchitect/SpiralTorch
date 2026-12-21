@@ -31,6 +31,7 @@ class ForwardDiagnosticPortable(unittest.TestCase):
             "BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_JSON_BYTES": 256 * 1024 * 1024,
             "BYTE_DECODER_RESIDUAL_EDGE_MAX_BYTES": 1024 * 1024,
             "BYTE_CORPUS_FEED_VJP_MAX_BYTES": 1024 * 1024,
+            "BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES": 1024 * 1024,
         }
         stub = ast.parse((source.ROOT / "bindings/st-py/spiraltorch/__init__.pyi").read_text())
         classes = {n.name: n for n in stub.body if isinstance(n, ast.ClassDef)}
@@ -44,6 +45,7 @@ class ForwardDiagnosticPortable(unittest.TestCase):
         self.assertTrue({"validate_forward_diagnostic", "run_wgpu_with_forward_diagnostic",
                          "run_wgpu_with_accepted_residual_diagnostic",
                          "advance_wgpu_with_accepted_residual_diagnostic",
+                         "validate_geometry_vjp_diagnostic", "run_wgpu_with_geometry_vjp_diagnostic",
                          "validate_feed_vjp_diagnostic", "run_wgpu_with_feed_vjp_diagnostic"} <= methods)
         methods = {n.name for n in classes["_NnByteCorpusForwardDiagnosticObservation"].body
                    if isinstance(n, ast.FunctionDef)}
@@ -153,6 +155,29 @@ class ForwardDiagnosticPortable(unittest.TestCase):
             study.advance_wgpu_with_accepted_residual_diagnostic("plain", 2, block=0)
         with self.assertRaisesRegex(NotImplementedError, "wgpu"):
             study.run_wgpu_with_feed_vjp_diagnostic("plain", 2, block=0)
+        with self.assertRaisesRegex(NotImplementedError, "wgpu"):
+            study.run_wgpu_with_geometry_vjp_diagnostic("geometry", 2)
+
+    def test_geometry_vjp_preflight_and_resume_before_runtime(self):
+        study, cp = portable_reference()
+        _, foreign = portable_reference(suffix=b" ")
+        exact = (3 * 4 + 4 + 4 + 256 * 2 + 4 + 7) * 4
+        self.assertEqual(study.validate_geometry_vjp_diagnostic("geometry", 1), exact)
+        self.assertEqual(study.validate_geometry_vjp_diagnostic(
+            "geometry", 2, resume=cp, max_bytes=exact), exact)
+        for method in (study.validate_geometry_vjp_diagnostic, study.run_wgpu_with_geometry_vjp_diagnostic):
+            for name, update, budget, error in [
+                ("plain", 2, exact, ValueError), ("missing", 2, exact, ValueError),
+                ("geometry", 1, exact, ValueError), ("geometry", 3, exact, ValueError),
+                ("geometry", 2, exact - 1, ValueError), ("geometry", 2, 2**20 + 1, ValueError),
+                ("geometry", True, exact, TypeError), ("geometry", 2.0, exact, TypeError),
+                ("geometry", 2, False, TypeError), ("geometry", -1, exact, OverflowError),
+            ]:
+                with self.subTest(method=method.__name__, name=name, update=update, budget=budget):
+                    with self.assertRaises(error):
+                        method(name, update, resume=cp, max_bytes=budget)
+            with self.assertRaises(ValueError):
+                method("geometry", 2, resume=foreign)
 
     def test_feed_vjp_preflight_checks_both_phases_before_any_runtime(self):
         study, cp = portable_reference()
@@ -262,6 +287,9 @@ class ResidualDiagnosticGpu(unittest.TestCase):
             self.assertEqual((outcome["status"], outcome["capture_status"]), ("completed", "copies_submitted"))
             data = json.loads(obs.read_diagnostic_json())
             self.assertEqual(data["schema"], "spiraltorch.byte_residual_edges.v1")
+            self.assertEqual(data["shared_value_spans"], {
+                "first_add_to_feed": True, "second_add_to_successor": True,
+            })
             self.assertEqual((data["block"], data["successor"], data["captured_bytes"]), (block, successor, 140))
             self.assertEqual([site["name"] for site in data["sites"]], [
                 "block_input", "projected_attention", "first_add_output", "feed_bound_input",
@@ -301,6 +329,9 @@ class AcceptedResidualDiagnosticGpu(unittest.TestCase):
             self.assertEqual(result["parameter_revision"], "1")
             self.assertEqual(result["observation"]["boundary"], "after_accepted_update_before_evaluation")
             self.assertEqual(result["source_schema"], "spiraltorch.byte_accepted_residual_edges.v1")
+            self.assertEqual(result["shared_value_spans"], {
+                "first_add_to_feed": True, "second_add_to_successor": True,
+            })
             checks = result["residual_checks"]
             self.assertEqual(checks["words_per_site"], 4)
             self.assertFalse(any(checks["guards"].values()))
@@ -378,6 +409,40 @@ class FeedVjpDiagnosticGpu(unittest.TestCase):
             terms = [x[r*2+i]*delta[r*2+j] for r in range(2)]
             self.assertAlmostEqual(observed, sum(terms), delta=2**-20*sum(map(abs,terms))+2**-124)
         self.assertFalse(result["release_ready"])
+        with self.assertRaisesRegex(RuntimeError, "already consumed"):
+            obs.read_diagnostic_json()
+
+
+@unittest.skipUnless(
+    os.environ.get("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS") == "1"
+    and os.environ.get("SPIRALTORCH_RUN_GEOMETRY_VJP_DIAGNOSTIC_TESTS") == "1",
+    "separately authorized geometry VJP device contract, not ordinary CI",
+)
+class GeometryVjpDiagnosticGpu(unittest.TestCase):
+    def test_gradient_sites_belong_to_the_accepted_step(self):
+        study = st.nn.ByteCorpusStudy.from_json(source.fixture()[0])
+        identity = study.request_sha256
+        obs = study.run_wgpu_with_geometry_vjp_diagnostic("geometry", 2, max_bytes=2172)
+        del study
+        outcome = json.loads(obs.run_outcome_json)
+        self.assertEqual(outcome["schema"], "spiraltorch.byte_geometry_vjp_observation.v1")
+        self.assertEqual((outcome["status"], outcome["capture_status"]), ("completed", "copies_submitted"))
+        self.assertEqual(json.loads(obs.report_json), outcome["report"])
+        point = outcome["report"]["cases"][1]["training"][1]
+        bits = int.from_bytes(struct.pack(">f", point["ce"]), "big")
+        self.assertEqual((outcome["selected_update"], outcome["accepted_ce_f32_bits"]), (2, bits))
+        raw = json.loads(obs.read_diagnostic_json())
+        self.assertEqual(raw["schema"], "spiraltorch.byte_geometry_vjp.v1")
+        self.assertEqual((raw["request_sha256"], raw["case"], raw["update"], raw["parameter_revision"]),
+                         (identity, "geometry", 2, "1"))
+        self.assertEqual((raw["accepted_ce_f32_bits"], raw["captured_bytes"]), (bits, 2172))
+        shapes = {key: [1, 2, 2] for key in ("geometry_drive", "geometry_input", "block_stack_input",
+                                             "embedding_output")}
+        shapes.update(token_gradient=[256, 2], position_gradient=[2, 2], forward_projection_weight=[2, 2])
+        self.assertEqual({k: s["shape"] for k, s in raw["sites"].items()}, shapes)
+        for key in ("sum", "requested_token_scatter", "position_scatter"):
+            self.assertEqual(raw["host_comparison"][key + "_f32_different_words"], 0)
+        self.assertFalse(raw["release_ready"])
         with self.assertRaisesRegex(RuntimeError, "already consumed"):
             obs.read_diagnostic_json()
 

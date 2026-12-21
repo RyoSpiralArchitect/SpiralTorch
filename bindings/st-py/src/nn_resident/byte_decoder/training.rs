@@ -252,13 +252,16 @@ impl PyResidentByteDecoder {
         .map_err(plan_error)
     }
     /// StopCoordinates is an explicit ablation, not a freeze of router parameters.
-    #[pyo3(signature = (forward, cotangent, *, query_pullback="full"))]
+    /// Set retain_geometry_split=True on a geometry model to keep both input
+    /// gradient paths and the wave drive gradient on device before clipping.
+    #[pyo3(signature = (forward, cotangent, *, query_pullback="full", retain_geometry_split=false))]
     fn backward(
         &mut self,
         py: Python<'_>,
         forward: &PyByteDecoderForward,
         cotangent: &PyWgpuTensor,
         query_pullback: &str,
+        retain_geometry_split: bool,
     ) -> PyResult<PyByteDecoderGradients> {
         let policy = match query_pullback {
             "full" => ByteDecoderQueryPullback::Full,
@@ -272,11 +275,19 @@ impl PyResidentByteDecoder {
         Ok(PyByteDecoderGradients {
             inner: py
                 .detach(|| {
-                    self.inner.backward_with_query_pullback(
-                        &forward.inner,
-                        &cotangent.inner,
-                        policy,
-                    )
+                    if retain_geometry_split {
+                        self.inner.backward_with_geometry_split(
+                            &forward.inner,
+                            &cotangent.inner,
+                            policy,
+                        )
+                    } else {
+                        self.inner.backward_with_query_pullback(
+                            &forward.inner,
+                            &cotangent.inner,
+                            policy,
+                        )
+                    }
                 })
                 .map_err(plan_error)?,
         })
@@ -439,6 +450,27 @@ impl PyByteDecoderGradients {
         PyWgpuTensor {
             inner: self.inner.embedding_output_gradient().clone(),
         }
+    }
+    /// Block path of the embedding gradient sum, not a geometry-free forward.
+    fn block_stack_input_gradient_tensor(&self) -> Option<PyWgpuTensor> {
+        self.inner
+            .block_stack_input_gradient()
+            .cloned()
+            .map(|inner| PyWgpuTensor { inner })
+    }
+    /// Direct return from the geometry projection to the summed embeddings.
+    fn geometry_input_gradient_tensor(&self) -> Option<PyWgpuTensor> {
+        self.inner
+            .geometry_input_gradient()
+            .cloned()
+            .map(|inner| PyWgpuTensor { inner })
+    }
+    /// Cotangent at the wave drive, before projection backward.
+    fn geometry_drive_gradient_tensor(&self) -> Option<PyWgpuTensor> {
+        self.inner
+            .geometry_drive_gradient()
+            .cloned()
+            .map(|inner| PyWgpuTensor { inner })
     }
     fn z_bias_gradient_tensor(&self, block: usize) -> PyResult<Option<PyWgpuTensor>> {
         let bias =

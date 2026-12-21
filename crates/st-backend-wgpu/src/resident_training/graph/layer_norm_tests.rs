@@ -274,6 +274,202 @@ fn layer_norm_graph_matches_standalone_forward_vjp_and_sgd() {
 }
 
 #[test]
+fn layer_norm_split_outputs_match_packed_vjps_across_schedules() {
+    let Some(runtime) = runtime() else { return };
+    let device = TensorDevice::new(runtime.clone()).unwrap();
+    let read = |t: &ResidentTensor| t.snapshot().unwrap().read().unwrap();
+    // Reference, 64 lanes, 128 lanes, and a partial eight-column tile.
+    for (rows, cols) in [(4, 4), (33, 5), (65, 5), (32, 257)] {
+        let shape = [rows, cols];
+        let values: Vec<_> = (0..rows * cols)
+            .map(|i| ((i * 17 % 101) as f32 - 50.) / 32.)
+            .collect();
+        let seeds: Vec<_> = (0..rows * cols).map(|i| (1 + i % 7) as f32 / 8.).collect();
+        let gain = vec![1.; cols];
+        let bias = vec![0.; cols];
+        let input = device.upload(&shape, &values).unwrap();
+        let seed = device.upload(&shape, &seeds).unwrap();
+        let tape = input
+            .layer_norm_affine(
+                &device.upload(&[cols], &gain).unwrap(),
+                &device.upload(&[cols], &bias).unwrap(),
+                1e-5,
+            )
+            .unwrap();
+        let packed = tape.backward(&seed, 1., [true; 3]).unwrap();
+        let [dx, dg, db] = packed.map(|t| read(&t.unwrap()));
+        assert_ne!(dg, db);
+        for (col, &value) in db.iter().enumerate() {
+            assert_eq!(value, seeds[col..].iter().step_by(cols).sum::<f32>());
+        }
+        let definition = GraphDefinition::new(
+            NdLayout::contiguous(&shape).unwrap(),
+            vec![GraphStage::LayerNorm {
+                gain: 1,
+                bias: 0,
+                epsilon: 1e-5,
+            }],
+            vec![
+                GraphParameter {
+                    role: ParameterRole::Bias,
+                    shape: vec![cols],
+                    values: bias,
+                },
+                GraphParameter {
+                    role: ParameterRole::Gain,
+                    shape: vec![cols],
+                    values: gain,
+                },
+            ],
+        )
+        .unwrap();
+        let mut graph = ResidentGraphAutograd::new(
+            runtime.clone(),
+            definition,
+            MatmulTile::default(),
+            MatmulKernel::Scalar,
+            MatmulAccumulation::Sequential,
+        )
+        .unwrap();
+        let forward = graph.forward_with_input(&input).unwrap();
+        let held = graph.backward(&forward, &seed).unwrap();
+        let zero = device.upload(&shape, &vec![0.; rows * cols]).unwrap();
+        let next = graph.backward(&forward, &zero).unwrap();
+        for t in std::iter::once(next.input_gradient()).chain(next.parameter_gradients()) {
+            assert!(read(t).iter().all(|&v| v == 0.));
+        }
+        assert_eq!(read(held.input_gradient()), dx);
+        assert_eq!(read(&held.parameter_gradients()[0]), db);
+        assert_eq!(read(&held.parameter_gradients()[1]), dg);
+    }
+}
+
+#[test]
+fn direct_layer_norm_overflow_stays_visible_in_the_stage_trace() {
+    let Some(runtime) = runtime() else { return };
+    for stage in [0, 3] {
+        check_trace_overflow(runtime.clone(), stage);
+    }
+}
+
+fn check_trace_overflow(runtime: WgpuRuntime, stage: usize) {
+    let bias = || GraphParameter {
+        role: ParameterRole::Bias,
+        shape: vec![2],
+        values: vec![0.; 2],
+    };
+    let eye = || GraphParameter {
+        role: ParameterRole::Weight,
+        shape: vec![2, 2],
+        values: vec![1., 0., 0., 1.],
+    };
+    let shape = [1, 1, 2];
+    let mut stages = vec![
+        GraphStage::LayerNorm {
+            gain: 0,
+            bias: 1,
+            epsilon: 1e-5,
+        },
+        GraphStage::Linear {
+            weight: 2,
+            bias: 3,
+            gelu: true,
+        },
+        GraphStage::Linear {
+            weight: 4,
+            bias: 5,
+            gelu: false,
+        },
+    ];
+    let gain = || GraphParameter {
+        role: ParameterRole::Gain,
+        shape: vec![2],
+        values: vec![1.; 2],
+    };
+    let mut parameters = vec![gain(), bias(), eye(), bias(), eye(), bias()];
+    if stage == 3 {
+        stages.push(GraphStage::LayerNorm {
+            gain: 6,
+            bias: 7,
+            epsilon: 1e-5,
+        });
+        parameters.extend([gain(), bias()]);
+    }
+    let words = stages.len() + 4;
+    let definition =
+        GraphDefinition::new(NdLayout::contiguous(&shape).unwrap(), stages, parameters).unwrap();
+    let mut graph = ResidentGraphAutograd::new(
+        runtime,
+        definition,
+        MatmulTile::default(),
+        MatmulKernel::Scalar,
+        MatmulAccumulation::Sequential,
+    )
+    .unwrap();
+    graph.upload(&[0., 0.]).unwrap();
+    let forward = graph.forward().unwrap();
+    // Only the last LayerNorm dX overflows. Its checked output becomes zero,
+    // so an earlier normalization must not inherit the stage-local error.
+    for (seed, invalid) in [(1e38, true), (1., false)] {
+        let upstream = graph.tensor_device().upload(&shape, &[seed, 0.]).unwrap();
+        let (gradients, trace) =
+            graph.backward_with_normalized_linear_trace(&forward, &upstream, 4096);
+        let gradients = gradients.unwrap();
+        let trace = trace.unwrap().read();
+        let before = &trace["before"]["words"]["forward_guards"];
+        assert_eq!(before, &serde_json::json!(vec![0; words]));
+        let after = &trace["after"]["words"];
+        let mut expected = vec![0u32; words];
+        expected[stage] = u32::from(invalid);
+        assert_eq!(after["backward_guards"], serde_json::json!(expected));
+        assert_eq!(after["graph_vjp_guard"][0].as_u64().unwrap() != 0, invalid);
+        let input = gradients.input_gradient().snapshot().unwrap().read();
+        if invalid {
+            assert!(matches!(input, Err(TensorError::NonFinite)));
+        } else {
+            let dx = if stage == 0 { 79.05694 } else { 25_000. };
+            assert_close(&input.unwrap(), &[dx, -dx], 5e-5);
+        }
+    }
+}
+
+#[test]
+fn layer_norm_split_bias_overflow_guards_only_its_own_vjp() {
+    let Some(runtime) = runtime() else { return };
+    let mut graph = ResidentGraphAutograd::new(
+        runtime,
+        definition(1.),
+        MatmulTile::default(),
+        MatmulKernel::Scalar,
+        MatmulAccumulation::Sequential,
+    )
+    .unwrap();
+    // With zero input, epsilon=1 and gain=[1, 0.5, 1.5], each row has
+    // dX=[0, -1e38, 1e38] and dGain=0. Only dBias (4e38) overflows.
+    graph.upload(&[0.; 6]).unwrap();
+    let forward = graph.forward().unwrap();
+    let bad = graph.tensor_device().upload(&[2, 3], &[2e38; 6]).unwrap();
+    let invalid = graph.backward(&forward, &bad).unwrap();
+    let zero = graph.tensor_device().upload(&[2, 3], &[0.; 6]).unwrap();
+    let valid = graph.backward(&forward, &zero).unwrap();
+    for t in std::iter::once(invalid.input_gradient()).chain(invalid.parameter_gradients()) {
+        assert!(matches!(
+            t.snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+    }
+    for t in std::iter::once(valid.input_gradient()).chain(valid.parameter_gradients()) {
+        assert!(t
+            .snapshot()
+            .unwrap()
+            .read()
+            .unwrap()
+            .iter()
+            .all(|&v| v == 0.));
+    }
+}
+
+#[test]
 fn layer_norm_graph_guard_reports_the_correct_stage() {
     let Some(runtime) = runtime() else { return };
     let original = definition(0.0);

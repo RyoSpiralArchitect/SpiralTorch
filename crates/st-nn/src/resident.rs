@@ -48,13 +48,15 @@ pub use byte_study::{
     ByteCorpusPreparedBiasStudy, ByteCorpusQueryMixtureControls, ByteCorpusStudy,
     ByteCorpusStudyCheckpoint, ByteCorpusStudyResult, ByteCorpusStudySegment, ByteEmbeddingProbe,
     ByteEmbeddingSelection, BYTE_CORPUS_CHECKPOINT_SELECTION_MAX_CANDIDATES,
-    BYTE_CORPUS_MODEL_ARTIFACT_SCHEMA, BYTE_CORPUS_STUDY_MAX_BYTES,
+    BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES, BYTE_CORPUS_MODEL_ARTIFACT_SCHEMA,
+    BYTE_CORPUS_STUDY_MAX_BYTES,
 };
 #[cfg(feature = "wgpu")]
 pub use byte_study::{
     ByteCorpusBoundaryObservation, ByteCorpusBoundarySegmentObservation, ByteCorpusFeedVjpReadback,
-    ByteCorpusForwardDiagnosticObservation, ByteCorpusGeneration, ByteCorpusPreparedAdvance,
-    ByteCorpusResidualSegmentObservation, ByteEmbeddingObservation, ByteEmbeddingViews,
+    ByteCorpusForwardDiagnosticObservation, ByteCorpusGeneration, ByteCorpusGeometryVjpReadback,
+    ByteCorpusPreparedAdvance, ByteCorpusResidualSegmentObservation, ByteEmbeddingObservation,
+    ByteEmbeddingViews,
 };
 #[cfg(feature = "wgpu")]
 pub use byte_study::{ResidentByteCandidate, ResidentByteServing};

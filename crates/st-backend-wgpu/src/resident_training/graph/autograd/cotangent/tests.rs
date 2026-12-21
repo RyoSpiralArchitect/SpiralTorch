@@ -183,6 +183,7 @@ fn pointwise_cotangent_host_errors_do_not_invalidate_current_tape() {
     ));
     assert_eq!(g.submitted_backwards(), 0);
     assert!(g.cotangent_inherited.is_none());
+    assert!(g.cotangent_scratch.is_none());
     let good = g.backward_pointwise(&f, &p, &[&input]).unwrap();
     assert_eq!(values(&good)[0], vec![2.; 6]);
     let new_f = g.forward().unwrap();

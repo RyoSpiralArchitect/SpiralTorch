@@ -1,20 +1,38 @@
 use super::*;
 
 /// One value/guard pair for an explicit, same-shape forward diagnostic.
-/// A bound input reads compiled activation storage, not its source tensor.
+/// A bound input reads the actual operand and the forward's saved guard.
 pub enum ForwardValueSource<'a> {
     Tensor(&'a ResidentTensor),
     BoundInput(&'a ResidentGraphAutograd, &'a GraphForward),
 }
 
 impl<'a> ForwardValueSource<'a> {
-    /// The retained source of the current binding, not the activation it was
-    /// copied into. For a strided view this is the packed source, not the view.
+    /// The retained source, which also serves as the operand for a direct
+    /// binding. For a strided view this is the packed source, not the view.
     pub fn input_source(
         graph: &'a ResidentGraphAutograd,
         forward: &GraphForward,
     ) -> Result<Self, TrainingError> {
         Ok(Self::Tensor(current_input(graph, forward)?))
+    }
+
+    /// Does this binding read the producer's exact contiguous value span?
+    /// A packed input or a separate activation slot can hold the same words
+    /// without aliasing the producer. The saved guard is always separate.
+    pub fn reads_directly_from(&self, producer: &Self) -> Result<bool, TrainingError> {
+        let (Self::BoundInput(graph, forward), Self::Tensor(tensor)) = (self, producer) else {
+            return Err(TrainingError::ParameterLayout);
+        };
+        let source = current_input(graph, forward)?;
+        tensor.require_context(graph.tensor_device().runtime().context())?;
+        if tensor.layout().shape() != graph.input_layout().shape() {
+            return Err(TrainingError::ParameterLayout);
+        }
+        Ok(graph.input.direct().is_some()
+            && tensor.layout().is_contiguous()
+            && tensor.layout().offset() == 0
+            && source.shares_storage_with(tensor))
     }
 
     /// Submit one ordered copy without packing strided inputs, mapping, or
@@ -71,7 +89,7 @@ impl<'a> ForwardValueSource<'a> {
                     if g.input_layout().shape() != shape {
                         return Err(TrainingError::ParameterLayout);
                     }
-                    spans.push((&g.graph.activations[0], 0, words));
+                    spans.push((g.bound_input(), 0, words));
                     spans.push((&g.forward_validation, g.graph.nodes.len() + 1, 1));
                 }
             }
@@ -107,10 +125,7 @@ fn current_input<'a>(
     forward: &GraphForward,
 ) -> Result<&'a ResidentTensor, TrainingError> {
     validate_current(graph, forward)?;
-    graph
-        .input_source
-        .as_ref()
-        .ok_or(TrainingError::ParameterLayout)
+    graph.input.source().ok_or(TrainingError::ParameterLayout)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

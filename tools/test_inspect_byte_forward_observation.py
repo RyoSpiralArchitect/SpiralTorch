@@ -46,6 +46,10 @@ def fixture(*, residual=False, resumed=False):
     capture = edge() if residual else graph()
     if residual:
         outcome.update(schema="spiraltorch.byte_residual_edge_observation.v1", selected_block=3)
+        capture.update(successor="head", submitted_forward="1" if resumed else "3")
+        for case in report["cases"]:
+            case["training"] = [dict(revision=1, ce=1.0), dict(revision=2, ce=-0.0)]
+            case["validation"] = [dict(revision=n, batch_losses=[2.0]) for n in (0, 2)]
     else:
         capture["captured_bytes"] = 128
     capture["parameter_revision"] = "1"
@@ -340,6 +344,16 @@ class ForwardFiles(unittest.TestCase):
             save_observation(obs, self.root.with_name("unexpected"))
         obs.read_diagnostic_json.assert_not_called()
 
+    def test_failed_segment_still_requires_a_possible_forward(self):
+        outcome, data, _ = segment_fixture()
+        del outcome["report"]
+        outcome.update(status="error", all_cases_completed=False, error="failed later",
+                       output_checkpoint_json_sha256=None)
+        data["submitted_forward"] = "0"
+        pin = save_observation(fake(outcome, data), self.root)
+        with self.assertRaisesRegex(ValueError, "graph clocks"):
+            inspect_observation(self.root, pin)
+
     def test_segment_saves_checkpoint_before_copy_failure_or_read_error(self):
         for status in ("error", "copies_submitted"):
             outcome, data, saved = segment_fixture()
@@ -547,6 +561,109 @@ class ForwardFiles(unittest.TestCase):
         pin = save_observation(obs, self.root)
         with self.assertRaisesRegex(ValueError, "report bytes"):
             inspect_observation(self.root, pin, block=3)
+
+    def test_pinned_and_raw_layer_norm_use_the_same_head(self):
+        from test_verify_byte_corpus_resume import observation_fixture, parameter_observation
+
+        checkpoint = observation_fixture(1)
+        checkpoint["request_sha256"] = hashlib.sha256(b"synthetic head row fixture").hexdigest()
+        sample = parameter_observation(checkpoint, completed=True)
+        outcome, data = (json.loads(sample[key]) for key in ("outcome_json", "capture_json"))
+        pin = save_observation(fake(outcome, data), self.root)
+        self.assertEqual(pin, sample["expected_sha256"])
+        raw = self.root / "capture.json"
+        results = []
+        for tool, src, digest in (
+            ("byte_forward_observation.py", self.root, pin),
+            ("inspect_byte_residual_rows.py", raw, hashlib.sha256(raw.read_bytes()).hexdigest()),
+        ):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-ISB",
+                    str(Path(__file__).with_name(tool)),
+                    str(src),
+                    "--expect-sha256",
+                    digest,
+                    "--position",
+                    "1",
+                    "--head-layer-norm",
+                    "1e-5",
+                ],
+                capture_output=True,
+                check=True,
+                timeout=10,
+            )
+            results.append(json.loads(result.stdout))
+        self.assertEqual(results[0]["observation"]["sha256"], pin)
+        self.assertEqual(results[0]["head_layer_norm"], results[1]["head_layer_norm"])
+        c = results[0]["head_layer_norm"]["comparison"]
+        self.assertEqual(c["output_position"], 1)
+        # Both synthetic inputs are flat. The zero outputs omit the nonzero bias.
+        self.assertEqual(c["minimizer_count"], 2)
+        self.assertEqual(c["aligned_numeric_differences"], 4)
+
+    def test_head_layer_norm_alone_rejects_rehashed_stale_head(self):
+        from test_verify_byte_corpus_resume import observation_fixture, parameter_observation
+
+        checkpoint = observation_fixture(1)
+        checkpoint["request_sha256"] = "e" * 64
+        sample = parameter_observation(checkpoint, completed=True)
+        outcome, data = (json.loads(sample[key]) for key in ("outcome_json", "capture_json"))
+        head = next(g["diagnostic"] for g in data["graphs"] if g["name"] == "head")
+        self.assertEqual(head["input_generation"], "3")
+        head["input_generation"] = "2"
+        pin = save_observation(fake(outcome, data), self.root)
+        with self.assertRaisesRegex(ValueError, "graph clocks"):
+            inspect_observation(self.root, pin, head_layer_norm_epsilon=1e-5)
+
+    def test_rehashed_edge_cannot_claim_impossible_clock_or_successor(self):
+        for i, (change, message) in enumerate((
+            (dict(submitted_forward=str(2**64 - 1)), "graph clocks"),
+            (dict(successor="next_block_pre"), "impossible study block"),
+            (dict(block=4), "impossible study block"),
+        )):
+            with self.subTest(change=change):
+                outcome, data = accepted_fixture()
+                data.update(change)
+                outcome["selected_block"] = data["block"]
+                path = self.root.with_name(str(i))
+                pin = save_observation(fake(outcome, data), path)
+                with self.assertRaisesRegex(ValueError, message):
+                    inspect_observation(path, pin, check_residual_adds=True)
+
+    def test_pinned_residual_cli_preserves_shared_span_disagreement(self):
+        outcome, data = accepted_fixture()
+        data["shared_value_spans"] = dict(first_add_to_feed=True, second_add_to_successor=True)
+        data["sites"][6]["value_bits"][9] ^= 1
+        pin = save_observation(fake(outcome, data), self.root)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-ISB",
+                str(Path(__file__).with_name("byte_forward_observation.py")),
+                str(self.root),
+                "--expect-sha256",
+                pin,
+                "--batch",
+                "1",
+                "--check-residual-adds",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["observation"]["sha256"], pin)
+        self.assertEqual(summary["shared_value_spans"], data["shared_value_spans"])
+        check = summary["residual_checks"]["binding_checks"]["second_add_to_successor"]
+        self.assertTrue(check["shared_value_span"])
+        self.assertEqual(check["first_word_difference"]["position"], 0)
+        self.assertEqual(check["first_word_difference"]["channel"], 1)
+        data["shared_value_spans"]["first_add_to_feed"] = False
+        (self.root / "capture.json").write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            inspect_observation(self.root, pin, check_residual_adds=True)
 
     def test_completed_graph_uses_recorded_validation_not_another_possible_schedule(self):
         outcome, _ = fixture(resumed=True)

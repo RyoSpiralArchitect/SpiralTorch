@@ -55,6 +55,12 @@ candidates.appendJson([]);
 new ByteCorpusCheckpointCandidates();
 // @ts-expect-error Selection results are not caller-constructible.
 new ByteCorpusCheckpointSelection();
+const split = study.selectGeometryVjpDiagnostic('geometry', 2, null, checkpoint.toJson());
+const capture: number = split.captureBytes;
+// @ts-expect-error Geometry has no feed-layer block selection.
+split.block;
+// @ts-expect-error The resume argument must be checkpoint JSON.
+study.selectGeometryVjpDiagnostic('geometry', 2, 2172, checkpoint);
 const feed: ByteCorpusFeedVjpSelection = study.selectFeedVjpDiagnostic('plain', 2, 0, null, checkpoint.toJson());
 const cursor: number = feed.startAfterUpdate;
 // @ts-expect-error Checkpoint handles cannot be substituted for opaque JSON.
@@ -64,6 +70,11 @@ study.selectFeedVjpDiagnostic('plain', 2);
 // @ts-expect-error Selection must originate from an actual study.
 new ByteCorpusFeedVjpSelection();
 ${gpu ? `async function inspect() {
+  const geometry: import(${JSON.stringify(module)}).ByteCorpusGeometryVjpObservation = await split.runWebGpu();
+  const geometryOutcome: string = geometry.runOutcomeJson;
+  const geometryReport: string | undefined = geometry.reportJson;
+  const geometryBits: Promise<string> = geometry.readDiagnosticJson();
+  geometry.free();
   const observation: import(${JSON.stringify(module)}).ByteCorpusFeedVjpObservation = await feed.runWebGpu();
   const outcome: string = observation.runOutcomeJson;
   const report: string | undefined = observation.reportJson;
@@ -85,15 +96,18 @@ ${gpu ? `async function inspect() {
   retained.free();
 }` : `// @ts-expect-error The nn-only generated package must not offer device execution.
 feed.runWebGpu();
+// @ts-expect-error Geometry execution requires WebGPU too.
+split.runWebGpu();
 // @ts-expect-error Retained advance execution requires WebGPU.
 study.advanceWebGpuWithRetainedBoundary('plain', 2);`}
 feed.free();
+split.free();
 artifact.free(); selected.free(); candidates.free();
 `);
     execFileSync('tsc', ['--noEmit', '--strict', '--skipLibCheck', '--target', 'es2022',
       '--module', 'esnext', '--moduleResolution', 'bundler',
       '--lib', 'es2022,dom,esnext.disposable', source, ...declarations], {stdio: 'inherit'});
-    console.log('Byte checkpoint, retained advance and feed VJP TypeScript contracts passed: ' + label);
+    console.log('Byte checkpoint, retained advance, feed and geometry VJP TypeScript contracts passed: ' + label);
   }
 } finally {
   fs.rmSync(temporary, {recursive: true, force: true});

@@ -3,21 +3,15 @@ use super::*;
 use crate::resident_tensor::{
     capture::{allocate_whole_outputs, retention_limit, whole_outputs_exclusively_owned},
     guard_capture::GuardCapture,
-    normalization,
     pointwise::vjp::VjpOutputBindings,
 };
 
+mod linear;
+
 enum OutputBindings {
-    Linear {
-        weight: Pass,
-        bias: Pass,
-        input: Option<Pass>,
-    },
+    Linear(Option<linear::Bindings>),
     Pointwise(VjpOutputBindings),
-    LayerNorm {
-        input: wgpu::BindGroup,
-        affine: wgpu::BindGroup,
-    },
+    LayerNorm(Option<LayerNormBackward>),
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -38,6 +32,8 @@ pub(super) struct GradientOutputs {
     allocations: usize,
     #[cfg(test)]
     reuses: usize,
+    #[cfg(test)]
+    omit_affine: bool,
 }
 
 impl GradientOutputs {
@@ -61,6 +57,8 @@ impl GradientOutputs {
             allocations: 0,
             #[cfg(test)]
             reuses: 0,
+            #[cfg(test)]
+            omit_affine: false,
         })
     }
 
@@ -68,106 +66,10 @@ impl GradientOutputs {
         let tensors =
             allocate_whole_outputs(&g.device, &self.layouts, wgpu::BufferUsages::COPY_DST)?;
         let gpu = g.device.runtime().context().device();
-        let resources = &g.stage_resources;
-        let rows = g.input_layout().len() / g.input_layout().shape().last().unwrap();
         let mut bindings = Vec::with_capacity(g.nodes.len());
         for (i, (node, stage)) in g.nodes.iter().zip(g.definition.stages()).enumerate() {
             bindings.push(match (node, stage) {
-                (
-                    Node::Linear {
-                        backward, delta, ..
-                    },
-                    GraphStage::Linear { weight, bias, .. },
-                ) => {
-                    let (w, b) = (*weight, *bias);
-                    let shape = &g.definition.parameters()[w].shape;
-                    let (k, n) = (shape[0], shape[1]);
-                    let matrix = |index: usize, kind, shape, a, b, output| {
-                        matrix_pass(
-                            gpu,
-                            &resources.matrix_layout,
-                            &MatrixPipeline {
-                                pipeline: backward[index].pipeline.clone(),
-                                kind,
-                            },
-                            MatrixPass {
-                                shape,
-                                tile: resources.tile,
-                                stage: i as u32,
-                                operands: [
-                                    a,
-                                    b,
-                                    output,
-                                    &resources.unused_read,
-                                    &resources.unused_read,
-                                    &resources.unused_read,
-                                ],
-                                validation: &g.validation,
-                                tape: &resources.unused_out,
-                            },
-                        )
-                    };
-                    let weight = matrix(
-                        1,
-                        TrainingMatmulKind::WeightGradient,
-                        MatmulShape::new(k, rows, n)?,
-                        &g.activations[i],
-                        delta,
-                        tensors[w + 1].values(),
-                    )?;
-                    let grid = backward[2].groups;
-                    let uniform = runtime::upload_slice(
-                        gpu,
-                        "graph.vjp.bias.params",
-                        &[Params {
-                            rows: rows as u32,
-                            cols: n as u32,
-                            len: n as u32,
-                            stage: i as u32,
-                            stages: (g.nodes.len() + 2) as u32,
-                            gelu: 0,
-                            groups_x: grid[0],
-                            partials: 1,
-                        }],
-                        wgpu::BufferUsages::UNIFORM,
-                    )?;
-                    let bias = Pass {
-                        pipeline: backward[2].pipeline.clone(),
-                        binding: binding(
-                            gpu,
-                            &resources.element_layout,
-                            &[
-                                delta,
-                                &resources.unused_read,
-                                &resources.unused_read,
-                                &resources.unused_read,
-                                tensors[b + 1].values(),
-                                &resources.unused_aux,
-                                &g.validation,
-                                &uniform,
-                                &g.step_config,
-                            ],
-                        ),
-                        groups: grid,
-                    };
-                    let input = if i == 0 {
-                        Some(matrix(
-                            3,
-                            TrainingMatmulKind::InputGradient,
-                            MatmulShape::new(rows, n, k)?,
-                            delta,
-                            &g.parameters[w],
-                            tensors[0].values(),
-                        )?)
-                    } else {
-                        None
-                    };
-                    OutputBindings::Linear {
-                        weight,
-                        bias,
-                        input,
-                    }
-                }
+                (Node::Linear { .. }, GraphStage::Linear { .. }) => OutputBindings::Linear(None),
                 (
                     Node::Pointwise {
                         plan,
@@ -190,35 +92,8 @@ impl GradientOutputs {
                         &g.pointwise_flags,
                     ))
                 }
-                (Node::LayerNorm(node), GraphStage::LayerNorm { .. }) => {
-                    let kernels = g.layer_norm.as_ref().unwrap();
-                    let bind = |destination: &wgpu::Buffer, params: &wgpu::Buffer| {
-                        normalization::bind(
-                            gpu,
-                            &kernels.backward_layout,
-                            [
-                                &node.centered,
-                                &g.parameters[node.gain],
-                                &g.gradients[i + 1],
-                                &node.row_stats,
-                                destination,
-                                &node.affine,
-                                &g.validation,
-                                params,
-                            ],
-                        )
-                    };
-                    OutputBindings::LayerNorm {
-                        input: bind(
-                            if i == 0 {
-                                tensors[0].values()
-                            } else {
-                                &g.gradients[i]
-                            },
-                            &node.input_params,
-                        ),
-                        affine: bind(&resources.unused_out, &node.affine_params),
-                    }
+                (Node::LayerNorm(_), GraphStage::LayerNorm { .. }) => {
+                    OutputBindings::LayerNorm(None)
                 }
                 _ => unreachable!("validated graph node kinds"),
             });
@@ -238,8 +113,10 @@ impl GradientOutputs {
         &mut self,
         g: &ResidentGraphTraining,
         encoder: &mut wgpu::CommandEncoder,
+        input: Option<&wgpu::Buffer>,
+        terminal_seed: &wgpu::Buffer,
     ) -> Result<Vec<ResidentTensor>, TrainingError> {
-        let version = if let Some(index) = self
+        let mut version = if let Some(index) = self
             .versions
             .iter_mut()
             .position(|v| whole_outputs_exclusively_owned(&mut v.tensors))
@@ -257,34 +134,30 @@ impl GradientOutputs {
             }
             version
         };
-        for (i, (node, outputs)) in g.nodes.iter().zip(&version.bindings).enumerate().rev() {
+        if let Some(visits) = &g.direct_visits {
+            visits.begin(encoder, &g.validation);
+        }
+        for (i, (node, outputs)) in g.nodes.iter().zip(&mut version.bindings).enumerate().rev() {
+            // Only the endpoints can borrow caller buffers. Neither may enter
+            // the version pool, even if a single node consumes both.
+            let source = input.filter(|_| i == 0);
+            let seed = (i + 1 == g.nodes.len()).then_some(terminal_seed);
             match (node, outputs) {
-                (
-                    Node::Linear { backward, .. },
-                    OutputBindings::Linear {
-                        weight,
-                        bias,
-                        input,
-                    },
-                ) => {
-                    let passes = [
-                        &backward[0],
-                        weight,
-                        bias,
-                        input.as_ref().unwrap_or(&backward[3]),
-                    ];
-                    for chunk in
-                        passes.chunks(dispatches_per_pass(g.adapter_info().backend, passes.len()))
-                    {
-                        let mut compute =
-                            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                label: Some("graph.autograd.backward"),
-                                timestamp_writes: None,
-                            });
-                        for pass in chunk {
-                            pass.encode(&mut compute);
-                        }
-                    }
+                (Node::Linear { backward, tape, .. }, OutputBindings::Linear(cached)) => {
+                    // GELU alone consumes the seed in its local derivative pass.
+                    // The three following passes still read the prepared delta.
+                    let gelu_seed = tape.as_deref().zip(seed);
+                    let seed = seed.filter(|_| tape.is_none());
+                    let temporary;
+                    let bindings = if source.is_some() || seed.is_some() {
+                        temporary = linear::Bindings::new(g, i, &version.tensors, source, seed);
+                        &temporary
+                    } else {
+                        cached.get_or_insert_with(|| {
+                            linear::Bindings::new(g, i, &version.tensors, None, None)
+                        })
+                    };
+                    bindings.encode(g, encoder, backward, gelu_seed);
                 }
                 (
                     Node::Pointwise {
@@ -305,38 +178,74 @@ impl GradientOutputs {
                             .iter()
                             .map(|&id| version.tensors[id + 1].values()),
                     );
-                    plan.encode_prepared_to(encoder, workspace, outputs, destinations);
+                    let contribution = (source.is_some() || seed.is_some()).then(|| {
+                        let inputs: Vec<_> =
+                            std::iter::once(source.unwrap_or_else(|| &g.activations[i]))
+                                .chain(parameters.iter().map(|&id| &g.parameters[id]))
+                                .collect();
+                        plan.rebind_inputs(
+                            workspace,
+                            &inputs,
+                            seed.unwrap_or_else(|| &g.gradients[i + 1]),
+                            &g.stage_resources.empty_flags,
+                            &g.pointwise_flags,
+                        )
+                    });
+                    plan.encode_prepared_to(
+                        encoder,
+                        workspace,
+                        outputs,
+                        contribution.as_ref(),
+                        destinations,
+                    );
                 }
-                (Node::LayerNorm(node), OutputBindings::LayerNorm { input, affine }) => {
+                (Node::LayerNorm(node), OutputBindings::LayerNorm(cached)) => {
                     let kernels = g.layer_norm.as_ref().unwrap();
-                    {
-                        let mut compute =
-                            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                label: Some("graph.autograd.layer_norm.backward"),
-                                timestamp_writes: None,
-                            });
-                        compute.set_pipeline(&kernels.input);
-                        compute.set_bind_group(0, input, &[]);
-                        compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
-                        compute.set_pipeline(&kernels.affine[node.affine_pipeline]);
-                        compute.set_bind_group(0, affine, &[]);
-                        compute.dispatch_workgroups(node.col_grid[0], node.col_grid[1], 1);
+                    let bind = |upstream| {
+                        LayerNormBackward::bind(
+                            g.device.runtime().context().device(),
+                            kernels,
+                            [
+                                &node.centered,
+                                &g.parameters[node.gain],
+                                upstream,
+                                &node.row_stats,
+                            ],
+                            [
+                                if i == 0 {
+                                    version.tensors[0].values()
+                                } else {
+                                    &g.gradients[i]
+                                },
+                                version.tensors[node.gain + 1].values(),
+                                version.tensors[node.bias + 1].values(),
+                            ],
+                            &g.stage_resources.unused_out,
+                            &g.validation,
+                            [&node.input_params, &node.affine_params],
+                        )
+                    };
+                    let temporary;
+                    let bindings = if let Some(seed) = seed {
+                        temporary = bind(seed);
+                        &temporary
+                    } else {
+                        cached.get_or_insert_with(|| bind(&g.gradients[i + 1]))
+                    };
+                    let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("graph.autograd.layer_norm.backward"),
+                        timestamp_writes: None,
+                    });
+                    compute.set_pipeline(&kernels.input);
+                    compute.set_bind_group(0, &bindings.input, &[]);
+                    compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
+                    #[cfg(test)]
+                    if self.omit_affine {
+                        continue;
                     }
-                    let bytes = node.cols as u64 * 4;
-                    encoder.copy_buffer_to_buffer(
-                        &node.affine,
-                        0,
-                        version.tensors[node.gain + 1].values(),
-                        0,
-                        bytes,
-                    );
-                    encoder.copy_buffer_to_buffer(
-                        &node.affine,
-                        bytes,
-                        version.tensors[node.bias + 1].values(),
-                        0,
-                        bytes,
-                    );
+                    compute.set_pipeline(&kernels.affine[node.affine_pipeline]);
+                    compute.set_bind_group(0, &bindings.affine, &[]);
+                    compute.dispatch_workgroups(node.col_grid[0], node.col_grid[1], 1);
                 }
                 _ => unreachable!("prepared gradient output bindings"),
             }

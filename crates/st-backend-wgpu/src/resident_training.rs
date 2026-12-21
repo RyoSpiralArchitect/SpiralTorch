@@ -121,14 +121,49 @@ impl Params {
 
 struct Pass {
     pipeline: Shared<wgpu::ComputePipeline>,
-    binding: wgpu::BindGroup,
+    // Output-owned passes only have a binding once a result version is selected.
+    binding: Option<wgpu::BindGroup>,
     groups: [u32; 3],
+    // The shape and validation slot stay fixed when rebinding an owning output.
+    uniform: wgpu::Buffer,
+}
+
+// A plain Linear consumes its incoming cotangent directly. Only GELU reads
+// a preactivation and produces a distinct local derivative.
+struct GeluTape {
+    preactivation: wgpu::Buffer,
+    delta: wgpu::Buffer,
+}
+
+fn gelu_tape(
+    device: &wgpu::Device,
+    enabled: bool,
+    len: usize,
+) -> Result<Option<Box<GeluTape>>, WgpuRuntimeError> {
+    if !enabled {
+        return Ok(None);
+    }
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    Ok(Some(Box::new(GeluTape {
+        preactivation: runtime::empty_buffer::<f32>(device, "training.preactivation", len, usage)?,
+        delta: runtime::empty_buffer::<f32>(device, "training.delta", len, usage)?,
+    })))
 }
 
 impl Pass {
+    fn fixed_binding(&self) -> &wgpu::BindGroup {
+        self.binding
+            .as_ref()
+            .expect("fixed-destination training pass")
+    }
+
     fn encode<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
+        self.encode_bound(pass, self.fixed_binding());
+    }
+
+    fn encode_bound<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>, binding: &'a wgpu::BindGroup) {
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.binding, &[]);
+        pass.set_bind_group(0, binding, &[]);
         pass.dispatch_workgroups(self.groups[0], self.groups[1], self.groups[2]);
     }
 }
@@ -187,7 +222,7 @@ struct MatrixPass<'a> {
     shape: MatmulShape,
     tile: MatmulTile,
     stage: u32,
-    operands: [&'a wgpu::Buffer; 6],
+    operands: Option<[&'a wgpu::Buffer; 6]>,
     validation: &'a wgpu::Buffer,
     tape: &'a wgpu::Buffer,
 }
@@ -222,6 +257,24 @@ fn matrix_pass(
         &[params],
         wgpu::BufferUsages::UNIFORM,
     )?;
+    let [tm, tn, _] = tile.dimensions();
+    Ok(Pass {
+        pipeline: pipeline.pipeline.clone(),
+        binding: operands
+            .map(|ops| matrix_binding(device, layout, ops, &uniform, validation, tape)),
+        groups: [(cols as u32).div_ceil(tn), (rows as u32).div_ceil(tm), 1],
+        uniform,
+    })
+}
+
+fn matrix_binding(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    operands: [&wgpu::Buffer; 6],
+    uniform: &wgpu::Buffer,
+    validation: &wgpu::Buffer,
+    tape: &wgpu::Buffer,
+) -> wgpu::BindGroup {
     let buffers = [
         operands[0],
         operands[1],
@@ -229,16 +282,11 @@ fn matrix_pass(
         operands[3],
         operands[4],
         operands[5],
-        &uniform,
+        uniform,
         validation,
         tape,
     ];
-    let [tm, tn, _] = tile.dimensions();
-    Ok(Pass {
-        pipeline: pipeline.pipeline.clone(),
-        binding: binding(device, layout, &buffers),
-        groups: [(cols as u32).div_ceil(tn), (rows as u32).div_ceil(tm), 1],
-    })
+    binding(device, layout, &buffers)
 }
 
 /// Mutable GPU copy of an existing plan, never a second host model definition.
@@ -316,8 +364,7 @@ impl ResidentDenseTraining {
         let empty = |label, len| runtime::empty_buffer::<f32>(device, label, len, storage);
         let mut activations = vec![empty("training.input", input.len())?];
         let mut gradients = vec![empty("training.dx", input.len())?];
-        let mut preactivations = Vec::new();
-        let mut deltas = Vec::new();
+        let mut tapes = Vec::new();
         let mut weights = Vec::new();
         let mut biases = Vec::new();
         let mut weight_gradients = Vec::new();
@@ -327,8 +374,11 @@ impl ResidentDenseTraining {
         for layer in layers {
             activations.push(empty("training.activation", rows * layer.cols)?);
             gradients.push(empty("training.input_gradient", rows * layer.cols)?);
-            preactivations.push(empty("training.preactivation", rows * layer.cols)?);
-            deltas.push(empty("training.delta", rows * layer.cols)?);
+            tapes.push(gelu_tape(
+                device,
+                layer.activation == DenseActivation::Gelu,
+                rows * layer.cols,
+            )?);
             weights.push(runtime::upload_slice(
                 device,
                 "training.weight",
@@ -425,7 +475,7 @@ impl ResidentDenseTraining {
                 }),
             )
         };
-        let delta_pipeline = element_pipeline("delta");
+        let delta_pipeline = forward[1].as_ref().map(|_| element_pipeline("delta"));
         let bias_pipeline = element_pipeline("bias_gradient");
         let prepare = element_pipeline("prepare_sgd");
         let commit = element_pipeline("commit_sgd");
@@ -459,8 +509,9 @@ impl ResidentDenseTraining {
             ];
             Ok(Pass {
                 pipeline: pipeline.clone(),
-                binding: binding(device, &element_layout, &buffers),
+                binding: Some(binding(device, &element_layout, &buffers)),
                 groups: grid,
+                uniform,
             })
         };
         let params = |stage: usize, r: usize, n: usize, len: usize| Params {
@@ -487,16 +538,16 @@ impl ResidentDenseTraining {
                     shape,
                     tile,
                     stage: i as u32,
-                    operands: [
+                    operands: Some([
                         &activations[i],
                         &weights[i],
                         &activations[i + 1],
                         &biases[i],
                         &unused_read,
                         &unused_read,
-                    ],
+                    ]),
                     validation: &validation,
-                    tape: &preactivations[i],
+                    tape: tapes[i].as_ref().map_or(&unused_out, |t| &t.preactivation),
                 },
             )?);
         }
@@ -534,19 +585,24 @@ impl ResidentDenseTraining {
         )?);
         for (i, &shape) in shapes.iter().enumerate().rev() {
             let (r, k, n) = shape.dimensions();
-            passes.push(element(
-                &delta_pipeline,
-                params(i, r, n, r * n),
-                [
-                    &preactivations[i],
-                    &gradients[i + 1],
-                    &unused_read,
-                    &unused_read,
-                    &deltas[i],
-                    &unused_aux,
-                ],
-                false,
-            )?);
+            let delta = if let Some(tape) = &tapes[i] {
+                passes.push(element(
+                    delta_pipeline.as_ref().expect("GELU pipeline"),
+                    params(i, r, n, r * n),
+                    [
+                        &tape.preactivation,
+                        &gradients[i + 1],
+                        &unused_read,
+                        &unused_read,
+                        &tape.delta,
+                        &unused_aux,
+                    ],
+                    false,
+                )?);
+                &tape.delta
+            } else {
+                &gradients[i + 1]
+            };
             passes.push(matrix_pass(
                 device,
                 &matrix_layout,
@@ -555,14 +611,14 @@ impl ResidentDenseTraining {
                     shape: MatmulShape::new(k, r, n)?,
                     tile,
                     stage: i as u32,
-                    operands: [
+                    operands: Some([
                         &activations[i],
-                        &deltas[i],
+                        delta,
                         &weight_gradients[i],
                         &unused_read,
                         &unused_read,
                         &unused_read,
-                    ],
+                    ]),
                     validation: &validation,
                     tape: &unused_out,
                 },
@@ -571,7 +627,7 @@ impl ResidentDenseTraining {
                 &bias_pipeline,
                 params(i, r, n, n),
                 [
-                    &deltas[i],
+                    delta,
                     &unused_read,
                     &unused_read,
                     &unused_read,
@@ -588,14 +644,14 @@ impl ResidentDenseTraining {
                     shape: MatmulShape::new(r, n, k)?,
                     tile,
                     stage: i as u32,
-                    operands: [
-                        &deltas[i],
+                    operands: Some([
+                        delta,
                         &weights[i],
                         &gradients[i],
                         &unused_read,
                         &unused_read,
                         &unused_read,
-                    ],
+                    ]),
                     validation: &validation,
                     tape: &unused_out,
                 },
@@ -981,7 +1037,7 @@ mod tests {
                         MatmulAccumulation::Tiled,
                         MatmulAccumulation::Compensated,
                     ] {
-                        let save = matches!(kind, TrainingMatmulKind::Forward { .. });
+                        let save = matches!(kind, TrainingMatmulKind::Forward { gelu: true });
                         let transpose = kind == TrainingMatmulKind::InputGradient;
                         let dynamic = training_dense_matmul_source(
                             tile,

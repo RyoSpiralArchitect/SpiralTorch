@@ -19,3 +19,13 @@ fn invocation(wid:vec3<u32>, lane:u32)->u32 {
     if (group>=params.groups) { return 0xffffffffu; }
     return group*256u+lane;
 }
+
+// Match pass_coverage: word zero is sticky, each pass starts on a word
+// boundary. Only in-domain invocations reach this after their last write.
+fn wave_words(visits:u32)->u32 { return (visits+31u)>>5u; }
+fn finish_wave(prefix:u32, id:u32) {
+    let slot=1u+prefix+(id>>5u);
+    let bit=1u<<(id&31u);
+    let old=atomicAnd(&flags[slot],~bit);
+    if ((old&bit)==0u) { atomicOr(&flags[0],INVALID_TENSOR_FLAG); }
+}

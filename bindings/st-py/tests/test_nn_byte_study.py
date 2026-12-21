@@ -29,7 +29,7 @@ from test_verify_byte_corpus_resume import fixture as resume_fixture, observatio
 from test_byte_corpus_optimizer import wrap as optimizer_request, recipe as optimizer_recipe
 from test_byte_corpus_gradient_clip import bind as clipping_request, learning_design
 from byte_study_diagnostics import (
-    assert_exact_detached, assert_exact_resume, assert_exact_run_resume,
+    assert_exact_detached, assert_exact_resume, assert_exact_run_resume, check_resume_reports,
     retain_resume_interruption, runtime_identity,
 )
 
@@ -46,6 +46,52 @@ def retain_segment(label, segment):
     # The segment/checkpoint already owns CPU bytes; no GPU snapshot is added.
     retain(label, lambda: {"report.json": segment.report_json,
                           "checkpoint.json": segment.checkpoint.to_json()})
+
+
+def baseline_directory(name):
+    root = os.environ.get("SPIRALTORCH_BASELINE_STUDY_DIAGNOSTICS")
+    return Path(root) / name if root else None
+
+
+def checked_segments(raw, label, directory):
+    """Compare advance vs split advance, retaining the actual restart input on failure."""
+    full = first = saved = resumed = full_checkpoint = None
+    try:
+        stage = "parse"
+        study = st.nn.ByteCorpusStudy.from_json(raw)
+        stage = "advance_full"
+        full = study.advance_wgpu()
+        stage = "retain_full"
+        retain_segment(f"{label}_full", full)
+        stage = "advance_first"
+        first = study.advance_wgpu(1)
+        stage = "retain_first"
+        retain_segment(f"{label}_partial", first)
+        stage = "encode_first"
+        saved = first.checkpoint.to_json()
+        stage = "restore"
+        restart = study.checkpoint_from_json(saved)
+        stage = "advance_resumed"
+        resumed = study.advance_wgpu(resume=restart)
+        del restart
+        stage = "retain_resumed"
+        retain_segment(f"{label}_resumed", resumed)
+        stage = "encode_full"
+        full_checkpoint = full.checkpoint.to_json()
+        stage = "encode_resumed"
+        resumed_checkpoint = resumed.checkpoint.to_json()
+    except Exception:
+        retain_resume_interruption(directory, raw, stage=stage, full=full, first=first,
+                                   saved=saved, resumed=resumed, full_checkpoint=full_checkpoint)
+        if resumed is not None:
+            check_resume_reports(full.report_json, resumed.report_json)
+        raise
+    assert_exact_resume(directory, raw, full_report=full.report_json, first_report=first.report_json,
+                        resumed_report=resumed.report_json, full_checkpoint=full_checkpoint,
+                        first_checkpoint=saved, resumed_checkpoint=resumed_checkpoint,
+                        runtime_context=lambda: runtime_identity(st), contextual=label == "contextual")
+    return study, full, first, saved
+
 
 FRESH_INFERENCE = """
 import json
@@ -554,39 +600,7 @@ class StudyGpu(unittest.TestCase):
         raw = protocol.encoded(request)
         retain("contextual_input", lambda: {"request.json": raw})
         directory = os.environ.get("SPIRALTORCH_RESUME_STUDY_DIAGNOSTICS")
-        full = first = saved = resumed = full_checkpoint = None
-        try:
-            stage = "parse"
-            study = st.nn.ByteCorpusStudy.from_json(raw)
-            stage = "advance_full"
-            full = study.advance_wgpu()
-            stage = "retain_full"
-            retain_segment("contextual_full", full)
-            stage = "advance_first"
-            first = study.advance_wgpu(1)
-            stage = "retain_first"
-            retain_segment("contextual_partial", first)
-            stage = "encode_first"
-            saved = first.checkpoint.to_json()
-            stage = "restore"
-            restart = study.checkpoint_from_json(saved)
-            stage = "advance_resumed"
-            resumed = study.advance_wgpu(resume=restart)
-            del restart
-            stage = "retain_resumed"
-            retain_segment("contextual_resumed", resumed)
-            stage = "encode_full"
-            full_checkpoint = full.checkpoint.to_json()
-            stage = "encode_resumed"
-            resumed_checkpoint = resumed.checkpoint.to_json()
-        except Exception:
-            retain_resume_interruption(directory, raw, stage=stage, full=full, first=first,
-                                       saved=saved, resumed=resumed, full_checkpoint=full_checkpoint)
-            raise
-        assert_exact_resume(directory, raw, full_report=full.report_json, first_report=first.report_json,
-                            resumed_report=resumed.report_json, full_checkpoint=full_checkpoint,
-                            first_checkpoint=saved, resumed_checkpoint=resumed_checkpoint,
-                            runtime_context=lambda: runtime_identity(st))
+        study, full, first, saved = checked_segments(raw, "contextual", directory)
         self.assertEqual(first.checkpoint.to_json(), saved)
         self.assertEqual(len(request["cases"]), 25)
         for case, row in zip(request["cases"], protocol.decode_json(full.report_json)["cases"]):
@@ -612,17 +626,10 @@ class StudyGpu(unittest.TestCase):
             disabled = json.loads(disabled_raw)
             self.assertEqual(legacy["cases"], disabled["cases"])
             request = clipping_request(v9)
-            retain("learning_input", lambda: {"request.json": protocol.encoded(request)})
-            study = st.nn.ByteCorpusStudy.from_json(protocol.encoded(request))
-            full = study.advance_wgpu()
-            retain_segment("learning_full", full)
-            partial = study.advance_wgpu(1)
-            retain_segment("learning_partial", partial)
-            saved = partial.checkpoint.to_json()
-            resumed = study.advance_wgpu(resume=study.checkpoint_from_json(saved))
-            retain_segment("learning_resumed", resumed)
-            self.assertEqual(full.report_json, resumed.report_json)
-            self.assertEqual(full.checkpoint.to_json(), resumed.checkpoint.to_json())
+            raw = protocol.encoded(request)
+            retain("learning_input", lambda: {"request.json": raw})
+            route = "clipped-sgd" if optimizer["kind"] == "stateless_sgd.v1" else "clipped-adamw"
+            study, full, partial, saved = checked_segments(raw, "learning", baseline_directory(route))
             self.assertEqual(partial.checkpoint.to_json(), saved)
             report = json.loads(full.report_json)
             self.assertEqual(report["gradient_clip"], json.loads(study.gradient_clip_recipe_json))
@@ -646,16 +653,7 @@ class StudyGpu(unittest.TestCase):
         request["rate"] = .001
         raw = protocol.encoded(request)
         retain("adamw_input", lambda: {"request.json": raw})
-        study = st.nn.ByteCorpusStudy.from_json(raw)
-        full = study.advance_wgpu()
-        retain_segment("adamw_full", full)
-        partial = study.advance_wgpu(1)
-        retain_segment("adamw_partial", partial)
-        loaded = study.checkpoint_from_json(partial.checkpoint.to_json())
-        resumed = study.advance_wgpu(resume=loaded)
-        retain_segment("adamw_resumed", resumed)
-        self.assertEqual(full.report_json, resumed.report_json)
-        self.assertEqual(full.checkpoint.to_json(), resumed.checkpoint.to_json())
+        study, full, partial, saved = checked_segments(raw, "adamw", baseline_directory("adamw"))
         ordinary = study.run_wgpu()
         retain("adamw_ordinary", lambda: {"report.json": ordinary})
         self.assertEqual(ordinary, full.report_json)
@@ -663,9 +661,10 @@ class StudyGpu(unittest.TestCase):
             protocol.load_reference("byte_corpus_optimizer").validate_state(
                 case, row["optimizer_state"], json.loads(study.optimizer_recipe_json), 2,
                 protocol.parameter_frozen)
-        model = json.loads(json.loads(partial.checkpoint.to_json())["cases"][0]["model_json"])
+        self.assertEqual(partial.checkpoint.to_json(), saved)
+        model = json.loads(json.loads(saved)["cases"][0]["model_json"])
         self.assertEqual(model["update_rule"], "adamw_zero_rate_freeze.v1")
-        corrupted = json.loads(partial.checkpoint.to_json())
+        corrupted = json.loads(saved)
         model["optimizer"]["slots"][0]["steps"] = 0
         corrupted["cases"][0]["model_json"] = json.dumps(model)
         with self.assertRaises(ValueError):
@@ -692,17 +691,43 @@ class StudyGpu(unittest.TestCase):
     def test_full_run_and_split_resume_are_identical(self):
         raw = frozen_fixture()[0]
         retain("full_input", lambda: {"request.json": raw})
-        study = st.nn.ByteCorpusStudy.from_json(raw)
-        full = study.run_wgpu()
-        retain("full_ordinary", lambda: {"report.json": full})
-        first = study.advance_wgpu(1)
-        retain_segment("full_partial", first)
-        saved = first.checkpoint.to_json()
-        same = st.nn.ByteCorpusStudy.from_json(raw)
-        loaded = same.checkpoint_from_json(saved.encode())
-        resumed = same.advance_wgpu(resume=loaded)
-        retain_segment("full_resumed", resumed)
-        self.assertEqual(resumed.report_json, full)
+        directory = baseline_directory("ordinary")
+        full = first = saved = resumed = None
+        try:
+            stage = "parse"
+            study = st.nn.ByteCorpusStudy.from_json(raw)
+            stage = "run_full"
+            full = study.run_wgpu()
+            stage = "retain_full"
+            retain("full_ordinary", lambda: {"report.json": full})
+            stage = "advance_first"
+            first = study.advance_wgpu(1)
+            stage = "retain_first"
+            retain_segment("full_partial", first)
+            stage = "encode_first"
+            saved = first.checkpoint.to_json()
+            stage = "reparse"
+            same = st.nn.ByteCorpusStudy.from_json(raw)
+            stage = "restore"
+            loaded = same.checkpoint_from_json(saved.encode())
+            stage = "advance_resumed"
+            resumed = same.advance_wgpu(resume=loaded)
+            stage = "retain_resumed"
+            retain_segment("full_resumed", resumed)
+        except Exception:
+            retain_resume_interruption(directory, raw, stage=stage, full=full, first=first,
+                                       saved=saved, resumed=resumed, full_checkpoint=None)
+            if resumed is not None:
+                check_resume_reports(full, resumed.report_json)
+            raise
+
+        def boundaries():
+            yield first.report_json
+            yield saved
+            yield resumed.checkpoint.to_json()
+
+        assert_exact_run_resume(directory, raw, full, resumed.report_json, boundaries=boundaries,
+                                runtime_context=lambda: runtime_identity(st))
         self.assertEqual(resumed.checkpoint.completed_updates, 2)
         self.assertEqual(first.checkpoint.to_json(), saved)
         complete = same.advance_wgpu(resume=resumed.checkpoint)

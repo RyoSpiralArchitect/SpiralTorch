@@ -5,7 +5,7 @@ use crate::resident_tensor::{capture::retention_limit, guard_capture::GuardCaptu
 
 struct Version {
     tensor: ResidentTensor,
-    forward: ForwardBinding,
+    forward: Option<ForwardBinding>,
     guard: wgpu::BindGroup,
 }
 
@@ -17,6 +17,61 @@ pub(super) struct PredictionOutputs {
     allocations: usize,
     #[cfg(test)]
     reuses: usize,
+}
+
+impl ResidentGraphAutograd {
+    /// Only uploads and explicit copies need a persistent input destination.
+    /// Its address remains stable if later forwards switch to borrowed inputs.
+    pub(super) fn prepare_input_slot(&mut self) -> Result<(), TrainingError> {
+        let g = &mut self.graph;
+        if g.activations.input.is_some() {
+            return Ok(());
+        }
+        let input = runtime::empty_buffer::<f32>(
+            g.device.runtime().context().device(),
+            "graph.activation",
+            g.input_layout().len(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        )?;
+        // For one stage, the version already binds both ends together.
+        if g.nodes.len() > 1 {
+            let binding = PredictionOutputs::bind(g, 0, &input, &g.activations[1]);
+            match (&mut g.nodes[0], binding) {
+                (Node::Linear { forward, .. }, ForwardBinding::Linear(b)) => {
+                    forward.binding = Some(b);
+                }
+                (Node::LayerNorm(node), ForwardBinding::LayerNorm(b)) => {
+                    node.forward = Some(b);
+                }
+                (
+                    Node::Pointwise {
+                        forward,
+                        plan,
+                        workspace,
+                        parameters,
+                    },
+                    ForwardBinding::Pointwise(b),
+                ) => {
+                    *forward = Some(b);
+                    let inputs: Vec<_> = std::iter::once(&input)
+                        .chain(parameters.iter().map(|&id| &g.parameters[id]))
+                        .collect();
+                    plan.bind_fixed_inputs(
+                        workspace,
+                        &inputs,
+                        &g.gradients[1],
+                        &g.stage_resources.empty_flags,
+                        &g.pointwise_flags,
+                    );
+                }
+                _ => unreachable!("prepared first graph stage"),
+            }
+        }
+        g.activations.input = Some(input);
+        Ok(())
+    }
 }
 
 impl PredictionOutputs {
@@ -35,42 +90,47 @@ impl PredictionOutputs {
     fn allocate(&self, g: &ResidentGraphTraining) -> Result<Version, TrainingError> {
         let tensor = g.device.allocate_output(g.output_layout())?;
         let gpu = g.device.runtime().context().device();
+        // The extra masks belong only to backward. Keep the serial forward
+        // guard independent of the number of LayerNorm rows and columns.
+        let guard = self.guard.bind_prefix(
+            gpu,
+            &g.validation,
+            (g.nodes.len() + 4) as u64 * 4,
+            tensor.flags(),
+        );
+        Ok(Version {
+            tensor,
+            forward: None,
+            guard,
+        })
+    }
+
+    fn bind(
+        g: &ResidentGraphTraining,
+        stage: usize,
+        input: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+    ) -> ForwardBinding {
+        let gpu = g.device.runtime().context().device();
         let resources = &g.stage_resources;
-        let stage = g.nodes.len() - 1;
-        let forward = match (&g.nodes[stage], &g.definition.stages()[stage]) {
-            (
-                Node::Linear {
-                    forward,
-                    preactivation,
-                    ..
-                },
-                GraphStage::Linear { weight, bias, gelu },
-            ) => {
-                let shape = &g.definition.parameters()[*weight].shape;
-                let rows = g.input_layout().len() / g.input_layout().shape().last().unwrap();
-                ForwardBinding::Linear(matrix_pass(
+        match (&g.nodes[stage], &g.definition.stages()[stage]) {
+            (Node::Linear { forward, tape, .. }, GraphStage::Linear { weight, bias, .. }) => {
+                ForwardBinding::Linear(matrix_binding(
                     gpu,
                     &resources.matrix_layout,
-                    &MatrixPipeline {
-                        pipeline: forward.pipeline.clone(),
-                        kind: TrainingMatmulKind::Forward { gelu: *gelu },
-                    },
-                    MatrixPass {
-                        shape: MatmulShape::new(rows, shape[0], shape[1])?,
-                        tile: resources.tile,
-                        stage: stage as u32,
-                        operands: [
-                            &g.activations[stage],
-                            &g.parameters[*weight],
-                            tensor.values(),
-                            &g.parameters[*bias],
-                            &resources.unused_read,
-                            &resources.unused_read,
-                        ],
-                        validation: &g.validation,
-                        tape: preactivation,
-                    },
-                )?)
+                    [
+                        input,
+                        &g.parameters[*weight],
+                        output,
+                        &g.parameters[*bias],
+                        &resources.unused_read,
+                        &resources.unused_read,
+                    ],
+                    &forward.uniform,
+                    &g.validation,
+                    tape.as_ref()
+                        .map_or(&resources.unused_out, |t| &t.preactivation),
+                ))
             }
             (
                 Node::Pointwise {
@@ -81,13 +141,13 @@ impl PredictionOutputs {
                 },
                 GraphStage::Pointwise { .. } | GraphStage::ToposResonator { .. },
             ) => {
-                let inputs: Vec<_> = std::iter::once(&g.activations[stage])
+                let inputs: Vec<_> = std::iter::once(input)
                     .chain(parameters.iter().map(|&id| &g.parameters[id]))
                     .collect();
                 ForwardBinding::Pointwise(plan.bind_forward(
                     workspace,
                     &inputs,
-                    tensor.values(),
+                    output,
                     &resources.empty_flags,
                     &g.pointwise_flags,
                 ))
@@ -97,25 +157,19 @@ impl PredictionOutputs {
                     gpu,
                     &g.layer_norm.as_ref().unwrap().forward_layout,
                     [
-                        &g.activations[stage],
+                        input,
                         &g.parameters[*gain],
                         &g.parameters[*bias],
                         &node.centered,
                         &node.row_stats,
-                        tensor.values(),
+                        output,
                         &g.validation,
                         &node.forward_params,
                     ],
                 ))
             }
-            _ => unreachable!("validated terminal stage"),
-        };
-        let guard = self.guard.bind(gpu, &g.validation, tensor.flags());
-        Ok(Version {
-            tensor,
-            forward,
-            guard,
-        })
+            _ => unreachable!("validated graph boundary"),
+        }
     }
 
     /// Retain the returned version until submission. Submitted consumers are
@@ -124,8 +178,9 @@ impl PredictionOutputs {
         &mut self,
         g: &ResidentGraphTraining,
         encoder: &mut wgpu::CommandEncoder,
+        direct: Option<&wgpu::Buffer>,
     ) -> Result<ResidentTensor, TrainingError> {
-        let version = if let Some(index) = self
+        let mut version = if let Some(index) = self
             .versions
             .iter_mut()
             .position(|v| v.tensor.exclusively_owned())
@@ -143,7 +198,26 @@ impl PredictionOutputs {
             }
             version
         };
-        g.encode_forward_to(encoder, &mut Default::default(), Some(&version.forward));
+        // Never retain a caller's input in the version pool. In a one-stage
+        // projection the same dispatch binds both input and owning destination.
+        let last = g.nodes.len() - 1;
+        let output = version.tensor.values();
+        let first = direct.map(|input| {
+            let destination = if last == 0 { output } else { &g.activations[1] };
+            Self::bind(g, 0, input, destination)
+        });
+        let terminal = match (&first, last) {
+            (Some(binding), 0) => binding,
+            _ => version
+                .forward
+                .get_or_insert_with(|| Self::bind(g, last, &g.activations[last], output)),
+        };
+        g.encode_forward_to(
+            encoder,
+            &mut Default::default(),
+            first.as_ref(),
+            Some(terminal),
+        );
         encoder.copy_buffer_to_buffer(
             &g.pointwise_flags,
             0,

@@ -27,9 +27,12 @@ fn invocation(wid:vec3<u32>,lane:u32)->u32 {
     return group*256u+lane;
 }
 
-VISIT_GUARD
-// Only live lanes reach this point. Match pending_words for each pass.
-fn finish_mixture(wid:vec3<u32>,lane:u32) {
-    if (params.groups==1u) { retire_visit(lane); }
-    else if (lane==0u) { retire_visit(wid.y*params.groups_x+wid.x); }
+// Match PassCoverage: sticky errors, router bits, dense bits, inherited
+// flags. Retire a live invocation only after its final write.
+fn router_words()->u32 { return (params.heads+31u)>>5u; }
+fn finish_visit(prefix:u32, id:u32) {
+    let slot=1u+prefix+(id>>5u);
+    let bit=1u<<(id&31u);
+    let old=atomicAnd(&flags[slot],~bit);
+    if ((old&bit)==0u) { atomicOr(&flags[0],INVALID_TENSOR_FLAG); }
 }

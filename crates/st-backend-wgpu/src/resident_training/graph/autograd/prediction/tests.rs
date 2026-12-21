@@ -1,6 +1,7 @@
 use super::*;
 use st_kernel_contracts::pointwise::{PointwiseChain, PointwiseStep};
 
+mod direct;
 mod input;
 mod residual;
 
@@ -79,6 +80,20 @@ fn read(tensor: &ResidentTensor) -> Vec<f32> {
     tensor.snapshot().unwrap().read().unwrap()
 }
 
+// Keep a separate fixed MSE workspace as the terminal-scratch oracle.
+fn fixed_tape(runtime: WgpuRuntime, rows: usize, kind: usize) -> ResidentGraphAutograd {
+    let graph = ResidentGraphTraining::new(
+        runtime,
+        definition(rows, kind),
+        GraphGradientPolicy::Exact,
+        Default::default(),
+        MatmulKernel::Register2x2,
+        Default::default(),
+    )
+    .unwrap();
+    ResidentGraphAutograd::from_prepared(graph).unwrap()
+}
+
 #[test]
 fn embedding_sum_store_guard_reaches_both_readers_and_table_pullbacks() {
     use crate::resident_tensor::TensorDevice;
@@ -149,9 +164,10 @@ fn embedding_sum_store_guard_reaches_both_readers_and_table_pullbacks() {
     }
 }
 
-// The unchanged MSE encoder's terminal scratch path is the forward oracle.
 fn reference(g: &ResidentGraphAutograd) -> Vec<f32> {
     let graph = &g.graph;
+    assert!(graph.activations.input.is_some());
+    assert_eq!(graph.activations.stages.len(), graph.stage_count());
     let context = g.tensor_device().runtime().context();
     let mut encoder = context.device().create_command_encoder(&Default::default());
     encoder.clear_buffer(&graph.validation, 0, None);
@@ -162,7 +178,7 @@ fn reference(g: &ResidentGraphAutograd) -> Vec<f32> {
         .capture_into(
             &mut encoder,
             g.output_layout(),
-            graph.activations.last().unwrap(),
+            &graph.activations[graph.stage_count()],
             &graph.validation,
         )
         .unwrap();
@@ -188,15 +204,19 @@ fn owning_predictions_bypass_terminal_scratch_and_preserve_the_vjp_tape() {
                 .permute(&[1, 2, 0])
                 .unwrap();
             g.set_input_tensor(&source).unwrap();
-            let expected = reference(&g);
-            let scratch = g.graph.activations.last().unwrap();
+            let mut fixed = fixed_tape(runtime.clone(), rows, kind);
+            fixed.set_input_tensor(&source).unwrap();
+            let expected = reference(&fixed);
+            let scratch = &fixed.graph.activations[fixed.stage_count()];
             device.runtime().context().queue().write_buffer(
                 scratch,
                 0,
                 bytemuck::cast_slice(&vec![f32::NAN; g.output_layout().len()]),
             );
             let first = g.forward().unwrap();
+            let fixed_forward = fixed.forward().unwrap();
             assert_eq!(read(first.prediction()), expected);
+            assert_eq!(read(fixed_forward.prediction()), expected);
             let seed = device
                 .upload(
                     g.output_layout().shape(),
@@ -215,8 +235,8 @@ fn owning_predictions_bypass_terminal_scratch_and_preserve_the_vjp_tape() {
                 .capture_into(
                     &mut encoder,
                     g.output_layout(),
-                    g.graph.activations.last().unwrap(),
-                    &g.graph.validation,
+                    &fixed.graph.activations[fixed.stage_count()],
+                    &fixed.graph.validation,
                 )
                 .unwrap();
             context.queue().submit(Some(encoder.finish()));
@@ -224,8 +244,21 @@ fn owning_predictions_bypass_terminal_scratch_and_preserve_the_vjp_tape() {
                 untouched.snapshot().unwrap().read(),
                 Err(TensorError::NonFinite)
             ));
-            assert_eq!(reference(&g), expected);
-            let legacy_tape = g.backward(&first, &seed).unwrap();
+            assert_eq!(reference(&fixed), expected);
+            // Even when a fixed input-gradient buffer exists, an owning
+            // backward must leave it alone and write the result version.
+            let poison = vec![0x7fc0_0026u32; g.input_layout().len()];
+            context.queue().write_buffer(
+                &fixed.graph.gradients[0],
+                0,
+                bytemuck::cast_slice(&poison),
+            );
+            let legacy_tape = fixed.backward(&fixed_forward, &seed).unwrap();
+            let raw = readback::capture_new(context, &[&fixed.graph.gradients[0]])
+                .unwrap()
+                .read()
+                .unwrap();
+            assert_eq!(raw.as_slice(), bytemuck::cast_slice::<u32, u8>(&poison));
             assert_eq!(
                 actual,
                 std::iter::once(legacy_tape.input_gradient())
@@ -244,7 +277,9 @@ fn prediction_views_pin_versions_and_pending_reads_survive_reuse() {
     for kind in 0..5 {
         let mut g = tape(runtime.clone(), 3, kind);
         g.upload(&[0.5; 6]).unwrap();
-        let expected = reference(&g);
+        let mut fixed = fixed_tape(runtime.clone(), 3, kind);
+        fixed.upload(&[0.5; 6]).unwrap();
+        let expected = reference(&fixed);
         let first = g.forward().unwrap();
         let view = first.prediction().reshape(&[6]).unwrap();
         let pending = first.prediction().snapshot().unwrap();
@@ -431,7 +466,7 @@ fn prediction_retention_is_bounded_and_input_aliases_do_not_recycle() {
     assert_eq!(read(next.prediction()), vec![4.; 6]);
     assert!(!next
         .prediction()
-        .shares_storage_with(g.input_source.as_ref().unwrap()));
+        .shares_storage_with(g.input.source().unwrap()));
     let mut g = tape(runtime, 3, 0);
     g.predictions.limit = 0;
     g.upload(&[1.; 6]).unwrap();

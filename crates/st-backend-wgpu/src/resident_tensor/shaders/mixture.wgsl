@@ -25,7 +25,7 @@ fn weights(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_index)
         mass[begin+k]=w; total=sum(total,w);
     }
     for(var k=0u;k<params.components;k++) { mass[begin+k]=checked(mass[begin+k]/total); }
-    finish_mixture(wid,lane);
+    finish_visit(0u,h);
 }
 @compute @workgroup_size(256)
 fn forward(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
@@ -36,5 +36,5 @@ fn forward(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_index)
         result=sum(result,product(checked(input[i*params.components+k]),mass[h*params.components+k]));
     }
     output[i]=result;
-    finish_mixture(wid,lane);
+    finish_visit(router_words(),i);
 }

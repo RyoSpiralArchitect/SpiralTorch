@@ -18,7 +18,161 @@ def study_method(name):
     tree = ast.parse(source.read_text())
     owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StudyGpu")
     method = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == name)
-    return compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec")
+    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+               and node.name in ("baseline_directory", "checked_segments")]
+    return compile(ast.Module(body=[*helpers, method], type_ignores=[]), str(source), "exec")
+
+
+class BaselineResumeTests(unittest.TestCase):
+    raw = b'{ "request":true }\n'
+    saved = '{ "cursor":1 }\n'
+    full = '{"cases":[{"training":[{"ce":1.0}],"final_parameters":[1234567]}]}'
+    changed = '{"cases":[{"training":[{"ce":1.5}],"final_parameters":[7654321]}]}'
+
+    def client(self, name, root, *, changed=True, terminal='{"step":2}', ordinary=False):
+        first = mock.Mock(report_json='{"partial":1}')
+        first.checkpoint.to_json.side_effect = [self.saved]
+        full = mock.Mock(report_json=self.full)
+        full.checkpoint.to_json.return_value = '{"step":2}'
+        resumed = mock.Mock(report_json=self.changed if changed else self.full)
+        resumed.checkpoint.to_json.side_effect = [terminal]
+        study = mock.Mock()
+        study.advance_wgpu.side_effect = [first, resumed] if ordinary else [full, first, resumed]
+        study.run_wgpu.return_value = self.full
+        parse = mock.Mock(return_value=study)
+        runtime = mock.Mock(return_value={"test": True})
+        recorded = []
+        env = {} if root is None else {"SPIRALTORCH_BASELINE_STUDY_DIAGNOSTICS": str(root)}
+        namespace = dict(API, Path=Path, os=SimpleNamespace(environ=env), json=json,
+                         st=SimpleNamespace(nn=SimpleNamespace(ByteCorpusStudy=SimpleNamespace(from_json=parse))),
+                         retain=lambda label, _: recorded.append(label),
+                         retain_segment=lambda label, _: recorded.append(label),
+                         runtime_identity=runtime, frozen_fixture=lambda: (self.raw,),
+                         protocol=SimpleNamespace(encoded=lambda _: self.raw, decode_json=lambda _: {}),
+                         optimizer_request=lambda *_: {}, optimizer_recipe=lambda: {"kind": "adamw.v1"},
+                         clipping_request=lambda *_: {"cases": []}, learning_design=lambda: {})
+        exec(study_method(name), namespace)
+        return SimpleNamespace(run=lambda: namespace[name](self), study=study, parse=parse,
+                               checked=namespace["checked_segments"], recorded=recorded,
+                               runtime=runtime, first=first, full=full, resumed=resumed)
+
+    def test_adamw_and_both_clip_failures_have_independent_roots_and_exact_inputs(self):
+        with tempfile.TemporaryDirectory() as root:
+            for route in ("adamw", "clipped-sgd", "clipped-adamw"):
+                with self.subTest(route=route):
+                    clipped = route != "adamw"
+                    name = ("test_clipped_learning_freeze_and_resume_are_one_rust_contract" if clipped
+                            else "test_adamw_optimizer_history_survives_study_resume")
+                    client = self.client(name, root, changed=route != "clipped-sgd", terminal='{"step":3}')
+                    if route == "clipped-adamw":
+                        # Run the real loop with a successful synthetic SGD arm first.
+                        same = mock.Mock(report_json='{"cases":[{"final_parameters":[1]}],"gradient_clip":{}}')
+                        same.checkpoint.to_json.return_value = "{}"
+                        previous = mock.Mock(gradient_clip_recipe_json="{}")
+                        previous.advance_wgpu.side_effect = [same, same, same]
+                        disabled = mock.Mock()
+                        disabled.run_wgpu.return_value = '{"cases":[{"final_parameters":[0]}]}'
+                        invalid = mock.Mock()
+                        invalid.checkpoint_from_json.side_effect = ValueError
+                        client.parse.side_effect = [disabled, disabled, previous, invalid, invalid,
+                                                    disabled, disabled, client.study]
+                    with self.assertRaisesRegex(AssertionError, "exact baseline resume") as caught:
+                        client.run()
+                    self.assertNotRegex(str(caught.exception), "1234567|7654321")
+                    target = Path(root) / route
+                    receipt = json.loads((target / "summary.json").read_bytes())
+                    self.assertEqual(receipt["comparison"], "exact_json_bytes_no_tolerance")
+                    self.assertEqual((target / "request.json").read_bytes(), self.raw)
+                    self.assertEqual((target / "first-checkpoint.json").read_bytes(), self.saved.encode())
+                    self.assertEqual((target / "full-checkpoint.json").read_text(), '{"step":2}')
+                    self.assertEqual((target / "resumed-checkpoint.json").read_text(), '{"step":3}')
+                    self.assertEqual(bool(receipt["report_differences"]), route != "clipped-sgd")
+                    self.assertTrue(receipt["checkpoint_differences"])
+                    client.study.checkpoint_from_json.assert_called_once_with(self.saved)
+                    client.first.checkpoint.to_json.assert_called_once_with()
+                    self.assertEqual(client.study.advance_wgpu.call_args_list, [
+                        mock.call(), mock.call(1), mock.call(resume=client.study.checkpoint_from_json.return_value)])
+                    client.runtime.assert_called_once()
+            self.assertEqual(len(list(Path(root).iterdir())), 3)
+
+    def test_equal_segments_keep_record_order_without_querying_runtime(self):
+        with tempfile.TemporaryDirectory() as root:
+            for label in ("adamw", "learning", "contextual"):
+                client = self.client("test_adamw_optimizer_history_survives_study_resume",
+                                     root, changed=False)
+                result = client.checked(self.raw, label, Path(root) / label)
+                self.assertEqual(result, (client.study, client.full, client.first, self.saved))
+                self.assertEqual(client.recorded, [f"{label}_{s}" for s in ("full", "partial", "resumed")])
+                for segment in (client.full, client.first, client.resumed):
+                    segment.checkpoint.to_json.assert_called_once_with()
+                client.runtime.assert_not_called()
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_ordinary_success_keeps_noop_and_repeated_run_without_diagnostic_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            client = self.client("test_full_run_and_split_resume_are_identical",
+                                 root, ordinary=True, changed=False)
+            client.first.checkpoint.to_json.side_effect = [self.saved] * 3
+            client.resumed.checkpoint.completed_updates = 2
+            client.study.advance_wgpu.side_effect = [client.first, client.resumed, client.resumed, ValueError]
+            client.run()
+            self.assertEqual(client.recorded, ["full_input", "full_ordinary", "full_partial",
+                                               "full_resumed", "full_complete_noop", "full_repeated"])
+            self.assertEqual(client.study.run_wgpu.call_count, 2)
+            self.assertEqual(client.study.advance_wgpu.call_count, 4)
+            client.resumed.checkpoint.to_json.assert_not_called()
+            client.runtime.assert_not_called()
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_report_diff_precedes_failed_terminal_conversion_but_not_on_equality(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as root:
+                error = RuntimeError("private serialization failure")
+                client = self.client("test_adamw_optimizer_history_survives_study_resume",
+                                     root, changed=changed, terminal=error)
+                with self.assertRaises(AssertionError if changed else RuntimeError) as caught:
+                    client.run()
+                if changed:
+                    self.assertIn("training[0].ce", str(caught.exception))
+                    self.assertNotIn("private", str(caught.exception))
+                else:
+                    self.assertIs(caught.exception, error)
+                target = Path(root) / "adamw"
+                self.assertEqual(json.loads((target / "interrupted.json").read_bytes())["stage"],
+                                 "encode_resumed")
+                self.assertEqual((target / "full-checkpoint.json").read_text(), '{"step":2}')
+                self.assertFalse((target / "summary.json").exists())
+                client.resumed.checkpoint.to_json.assert_called_once_with()
+                client.runtime.assert_not_called()
+
+    def test_ordinary_comparison_is_lazy_and_never_fabricates_a_checkpoint(self):
+        for enabled, interrupted in ((False, False), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, interrupted=interrupted), tempfile.TemporaryDirectory() as root:
+                client = self.client("test_full_run_and_split_resume_are_identical",
+                                     root if enabled else None, ordinary=True)
+                if interrupted:
+                    client.study.checkpoint_from_json.side_effect = ValueError("stop at restore")
+                with self.assertRaises(ValueError if interrupted else AssertionError):
+                    client.run()
+                client.study.run_wgpu.assert_called_once_with()
+                self.assertEqual(client.study.advance_wgpu.call_count, 1 if interrupted else 2)
+                client.study.checkpoint_from_json.assert_called_once_with(self.saved.encode())
+                client.first.checkpoint.to_json.assert_called_once_with()
+                self.assertEqual(client.resumed.checkpoint.to_json.call_count, int(enabled and not interrupted))
+                self.assertEqual(client.runtime.call_count, int(enabled and not interrupted))
+                if not enabled:
+                    self.assertEqual(list(Path(root).iterdir()), [])
+                    continue
+                target = Path(root) / "ordinary"
+                self.assertEqual((target / "full-report.json").read_text(), self.full)
+                self.assertEqual((target / "first-checkpoint.json").read_bytes(), self.saved.encode())
+                self.assertFalse((target / "full-checkpoint.json").exists())
+                if interrupted:
+                    self.assertFalse((target / "summary.json").exists())
+                    self.assertFalse((target / "resumed-report.json").exists())
+                else:
+                    receipt = json.loads((target / "summary.json").read_text())
+                    self.assertEqual(receipt["full_checkpoint"], "not_returned_by_run_api")
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -285,6 +439,7 @@ class DiagnosticTests(unittest.TestCase):
                                  optimizer_request=lambda x: x, retain=lambda *_: None, json=json,
                                  retain_segment=lambda label, _: step(labels[label]), runtime_identity=runtime,
                                  os=SimpleNamespace(environ={"SPIRALTORCH_RESUME_STUDY_DIAGNOSTICS": path}),
+                                 check_resume_reports=API["check_resume_reports"],
                                  assert_exact_resume=API["assert_exact_resume"],
                                  retain_resume_interruption=API["retain_resume_interruption"])
                 exec(code, namespace)

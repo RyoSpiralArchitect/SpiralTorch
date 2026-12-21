@@ -1521,6 +1521,8 @@ declare module "spiraltorch-wasm" {
         compareForwardLoss(observation_json: string, expected_sha256: string, outcome_json: string, capture_json: string): string;
         /** Pure Rust preflight; pass opaque checkpoint JSON without reserializing it. */
         selectFeedVjpDiagnostic(case_name: string, update: number, block: number, max_bytes?: number | null, resume_json?: string | null): ByteCorpusFeedVjpSelection;
+        /** Select one accepted, one-based update in a geometry case without opening a device. */
+        selectGeometryVjpDiagnostic(case_name: string, update: number, max_bytes?: number | null, resume_json?: string | null): ByteCorpusGeometryVjpSelection;
         caseArtifact(checkpoint: ByteCorpusStudyCheckpoint, case_name: string, inference_policy: string): ByteCorpusModelArtifact;
         checkpointCandidates(): ByteCorpusCheckpointCandidates;
         validateArtifact(checkpoint: ByteCorpusStudyCheckpoint, artifact: ByteCorpusModelArtifact): void;
@@ -1540,6 +1542,28 @@ declare module "spiraltorch-wasm" {
         readonly checkpoint: ByteCorpusStudyCheckpoint | undefined;
         /** Earlier single-model JSON. Consumes the retained owner even on failure. */
         readBoundaryJson(): Promise<string>;
+        free(): void;
+    }
+
+    export class ByteCorpusGeometryVjpSelection {
+        private constructor();
+        readonly caseName: string;
+        readonly update: number;
+        readonly maxBytes: number;
+        /** Exact logical staging cost, not encoded JSON size. */
+        readonly captureBytes: number;
+        readonly startAfterUpdate: number;
+        /** WebGPU only. Starts the original study once, including on rejection. */
+        runWebGpu(): Promise<ByteCorpusGeometryVjpObservation>;
+        free(): void;
+    }
+
+    /** WebGPU only. Save the outcome before consuming the pre-clip gradients. */
+    export class ByteCorpusGeometryVjpObservation {
+        private constructor();
+        readonly runOutcomeJson: string;
+        readonly reportJson: string | undefined;
+        readDiagnosticJson(): Promise<string>;
         free(): void;
     }
 

@@ -13,6 +13,10 @@ mod feed_vjp;
 #[cfg(feature = "webgpu")]
 pub use feed_vjp::WasmByteFeedVjpObservation;
 pub use feed_vjp::WasmByteFeedVjpSelection;
+mod geometry_vjp;
+#[cfg(feature = "webgpu")]
+pub use geometry_vjp::WasmByteGeometryVjpObservation;
+pub use geometry_vjp::WasmByteGeometryVjpSelection;
 #[cfg(feature = "webgpu")]
 mod gpu;
 #[cfg(feature = "webgpu")]

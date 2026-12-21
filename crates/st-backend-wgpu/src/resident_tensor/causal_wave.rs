@@ -1,4 +1,5 @@
 //! Resident causal complex-state filtering, chart coordinates and full BPTT.
+use super::pass_coverage::PassCoverage;
 use super::*;
 use st_kernel_contracts::causal_wave::{CausalWaveError, CausalWaveSpec};
 
@@ -232,29 +233,18 @@ fn params(spec: CausalWaveSpec) -> Params {
     }
 }
 
-fn guard(
-    device: &TensorDevice,
-    upstream: &ResidentTensor,
-    encoder: &mut wgpu::CommandEncoder,
-) -> Result<Shared<wgpu::Buffer>, TensorError> {
-    let flags = Shared::new(runtime::empty_buffer::<u32>(
-        device.runtime().context().device(),
-        "causal_wave.guard",
-        1,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-    )?);
-    encoder.copy_buffer_to_buffer(upstream.flags(), 0, &flags, 0, 4);
-    Ok(flags)
+fn issue(pass: &mut wgpu::ComputePass<'_>, [x, y]: [u32; 2]) {
+    pass.dispatch_workgroups(x, y, 1);
 }
 
 fn dispatch(
     device: &TensorDevice,
     encoder: &mut wgpu::CommandEncoder,
     layout: &wgpu::BindGroupLayout,
-    pipeline: &wgpu::ComputePipeline,
+    (pipeline, work): (&wgpu::ComputePipeline, usize),
     buffers: &[&wgpu::Buffer],
     mut params: Params,
-    work: usize,
+    dispatch_work: impl FnOnce(&mut wgpu::ComputePass<'_>, [u32; 2]),
 ) -> Result<(), TensorError> {
     let gpu = device.runtime().context().device();
     let [x, y, groups] = grid(work, &gpu.limits())?;
@@ -286,7 +276,7 @@ fn dispatch(
     let mut pass = encoder.begin_compute_pass(&Default::default());
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &binding, &[]);
-    pass.dispatch_workgroups(x, y, 1);
+    dispatch_work(&mut pass, [x, y]);
     Ok(())
 }
 
@@ -300,6 +290,17 @@ impl ResidentTensor {
         initial_state: &Self,
         curvature: f32,
     ) -> Result<ResidentCausalWaveForward, TensorError> {
+        self.wave_with_dispatch(raw_decay, raw_phase, initial_state, curvature, issue)
+    }
+
+    fn wave_with_dispatch(
+        &self,
+        raw_decay: &Self,
+        raw_phase: &Self,
+        initial_state: &Self,
+        curvature: f32,
+        mut dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 2]),
+    ) -> Result<ResidentCausalWaveForward, TensorError> {
         let shape =
             <[usize; 3]>::try_from(self.layout.shape()).map_err(|_| CausalWaveError::Shape)?;
         let spec = CausalWaveSpec::new(shape, curvature)?;
@@ -312,18 +313,28 @@ impl ResidentTensor {
         let inputs = [self, raw_decay, raw_phase, initial_state];
         let (len, _) = preflight(spec, &inputs)?;
         let device = &self.device;
-        let joined = device.guard_together(&inputs)?;
         let context = device.runtime().context();
         let mut encoder = context.device().create_command_encoder(&Default::default());
-        let packed_inputs = joined
+        let packed_inputs = inputs
             .iter()
             .map(|t| t.contiguous_into(&mut encoder))
             .collect::<Result<Vec<_>, _>>()?;
-        let flags = guard(device, &joined[0], &mut encoder)?;
-        let packed = device
-            .allocate_output_with_guard(&NdLayout::contiguous(&[len])?, Some(flags.clone()))?;
-        let features =
-            device.allocate_output_with_guard(&NdLayout::contiguous(&shape)?, Some(flags))?;
+        // One scan per (batch, pair), then one chart projection per row.
+        let visits = [shape[0] * spec.pairs(), shape[0] * shape[1]];
+        let coverage = PassCoverage::new(
+            device,
+            &mut encoder,
+            inputs.into_iter().chain(packed_inputs.iter()),
+            &visits,
+        )?;
+        let packed = device.allocate_output_with_guard(
+            &NdLayout::contiguous(&[len])?,
+            Some(coverage.validity.clone()),
+        )?;
+        let features = device.allocate_output_with_guard(
+            &NdLayout::contiguous(&shape)?,
+            Some(coverage.validity.clone()),
+        )?;
         let mut p = params(spec);
         p.drive_offset = packed_inputs[0].layout.offset() as u32;
         p.decay_offset = packed_inputs[1].layout.offset() as u32;
@@ -340,32 +351,21 @@ impl ResidentTensor {
             packed_inputs[3].values(),
             packed.values(),
             features.values(),
-            features.flags(),
+            &coverage.flags,
         ];
-        dispatch(
-            device,
-            &mut encoder,
-            &kernels.forward_layout,
-            &kernels.forward,
-            &buffers,
-            p,
-            shape[0] * spec.pairs(),
-        )?;
-        dispatch(
-            device,
-            &mut encoder,
-            &kernels.forward_layout,
-            &kernels.project,
-            &buffers,
-            p,
-            shape[0] * shape[1],
-        )?;
+        for pass in [&kernels.forward, &kernels.project].into_iter().zip(visits) {
+            dispatch(
+                device,
+                &mut encoder,
+                &kernels.forward_layout,
+                pass,
+                &buffers,
+                p,
+                &mut dispatch_work,
+            )?;
+        }
+        coverage.finish(device, &mut encoder);
         context.queue().submit(Some(encoder.finish()));
-        let mut family = vec![&features, &packed];
-        family.extend(packed_inputs.iter());
-        let family = device.guard_together(&family)?;
-        let features = family[0].clone();
-        let packed = family[1].clone();
         let final_state = packed
             .narrow(0, spec.len() + spec.pairs() * 5, spec.state_len())?
             .reshape(&[shape[0], shape[2]])?;
@@ -392,6 +392,15 @@ impl ResidentCausalWaveForward {
         feature_cotangent: &ResidentTensor,
         terminal_cotangent: &ResidentTensor,
     ) -> Result<ResidentCausalWaveVjp, TensorError> {
+        self.backward_with_dispatch(feature_cotangent, terminal_cotangent, issue)
+    }
+
+    fn backward_with_dispatch(
+        &self,
+        feature_cotangent: &ResidentTensor,
+        terminal_cotangent: &ResidentTensor,
+        mut dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 2]),
+    ) -> Result<ResidentCausalWaveVjp, TensorError> {
         let spec = self.spec;
         let [batch, steps, cols] = spec.shape();
         if feature_cotangent.layout.shape() != spec.shape()
@@ -405,18 +414,33 @@ impl ResidentCausalWaveForward {
         )?;
         let device = &self.features.device;
         let context = device.runtime().context();
-        let joined =
-            device.guard_together(&[&self.features, feature_cotangent, terminal_cotangent])?;
         let mut encoder = context.device().create_command_encoder(&Default::default());
-        let seed = joined[1].contiguous_into(&mut encoder)?;
-        let terminal = joined[2].contiguous_into(&mut encoder)?;
-        let flags = guard(device, &joined[0], &mut encoder)?;
+        let seed = feature_cotangent.contiguous_into(&mut encoder)?;
+        let terminal = terminal_cotangent.contiguous_into(&mut encoder)?;
+        // A new receipt per pullback. The entire forward tape shares the
+        // features guard; a failed seed must not poison later pullbacks.
+        let visits = [batch * steps, batch * spec.pairs(), spec.pairs()];
+        let coverage = PassCoverage::new(
+            device,
+            &mut encoder,
+            [
+                &self.features,
+                feature_cotangent,
+                terminal_cotangent,
+                &seed,
+                &terminal,
+            ]
+            .into_iter(),
+            &visits,
+        )?;
         let state_grad = device.allocate_output_with_guard(
             &NdLayout::contiguous(&[adjoint_len(spec)?])?,
-            Some(flags.clone()),
+            Some(coverage.validity.clone()),
         )?;
-        let packed =
-            device.allocate_output_with_guard(&NdLayout::contiguous(&[len])?, Some(flags))?;
+        let packed = device.allocate_output_with_guard(
+            &NdLayout::contiguous(&[len])?,
+            Some(coverage.validity.clone()),
+        )?;
         let mut p = params(spec);
         p.drive_offset = self.drive.layout.offset() as u32;
         p.initial_offset = self.initial.layout.offset() as u32;
@@ -435,38 +459,24 @@ impl ResidentCausalWaveForward {
             terminal.values(),
             state_grad.values(),
             packed.values(),
-            packed.flags(),
+            &coverage.flags,
         ];
-        dispatch(
-            device,
-            &mut encoder,
-            &kernels.backward_layout,
-            &kernels.project_vjp,
-            &buffers,
-            p,
-            batch * steps,
-        )?;
-        dispatch(
-            device,
-            &mut encoder,
-            &kernels.backward_layout,
-            &kernels.backward,
-            &buffers,
-            p,
-            batch * spec.pairs(),
-        )?;
-        dispatch(
-            device,
-            &mut encoder,
-            &kernels.backward_layout,
-            &kernels.reduce,
-            &buffers,
-            p,
-            spec.pairs(),
-        )?;
+        for pass in [&kernels.project_vjp, &kernels.backward, &kernels.reduce]
+            .into_iter()
+            .zip(visits)
+        {
+            dispatch(
+                device,
+                &mut encoder,
+                &kernels.backward_layout,
+                pass,
+                &buffers,
+                p,
+                &mut dispatch_work,
+            )?;
+        }
+        coverage.finish(device, &mut encoder);
         context.queue().submit(Some(encoder.finish()));
-        let family = device.guard_together(&[&packed, &seed, &terminal])?;
-        let packed = &family[0];
         let parameter_offset = spec.len() + spec.state_len();
         Ok(ResidentCausalWaveVjp {
             drive: packed.narrow(0, 0, spec.len())?.reshape(&spec.shape())?,

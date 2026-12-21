@@ -646,6 +646,59 @@ impl PyByteCorpusStudy {
         }
     }
 
+    /// Return staging bytes for one geometry VJP without opening a GPU.
+    #[pyo3(signature = (case_name, update, *, resume=None, max_bytes=None))]
+    fn validate_geometry_vjp_diagnostic(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        update: &Bound<'_, PyAny>,
+        resume: Option<&PyByteCorpusStudyCheckpoint>,
+        max_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let (update, limit) = forward_diagnostic::geometry_selection(update, max_bytes)?;
+        let cp = resume.map(|c| c.inner.as_ref());
+        py.detach(|| {
+            self.inner
+                .validate_geometry_vjp_diagnostic(cp, case_name, update, limit)
+                .map_err(value_error)
+        })
+    }
+
+    /// Observe one accepted geometry VJP before evaluation. Save the outcome before reading.
+    #[pyo3(signature = (case_name, update, *, resume=None, max_bytes=None))]
+    fn run_wgpu_with_geometry_vjp_diagnostic(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        update: &Bound<'_, PyAny>,
+        resume: Option<&PyByteCorpusStudyCheckpoint>,
+        max_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyByteCorpusForwardDiagnosticObservation> {
+        let (update, limit) = forward_diagnostic::geometry_selection(update, max_bytes)?;
+        let cp = resume.map(|c| c.inner.as_ref());
+        py.detach(|| {
+            self.inner
+                .validate_geometry_vjp_diagnostic(cp, case_name, update, limit)
+                .map_err(value_error)
+        })?;
+        #[cfg(feature = "wgpu")]
+        {
+            on_gpu(py, |runtime| {
+                let out = pollster::block_on(
+                    self.inner
+                        .run_with_geometry_vjp_diagnostic(runtime, cp, case_name, update, limit),
+                )
+                .map_err(value_error)?;
+                PyByteCorpusForwardDiagnosticObservation::from_geometry_vjp(out)
+            })
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            requires_wgpu()
+        }
+    }
+
     /// Advance every case atomically to one absolute accepted-update boundary.
     #[pyo3(signature = (stop_after=None, *, resume=None))]
     fn advance_wgpu(
@@ -770,6 +823,10 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add(
         "BYTE_CORPUS_FEED_VJP_MAX_BYTES",
         st_nn::resident::BYTE_CORPUS_FEED_VJP_MAX_BYTES,
+    )?;
+    module.add(
+        "BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES",
+        st_nn::resident::BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES,
     )?;
     preparation::register(module)
 }

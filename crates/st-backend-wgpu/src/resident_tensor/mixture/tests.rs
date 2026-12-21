@@ -4,7 +4,10 @@ use st_kernel_contracts::mixture::{QuerywiseMixtureForward, QuerywiseMixtureSpec
 
 mod exact;
 
-fn omit_last_group(which: usize) -> impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]) {
+fn omit_last_group(
+    which: usize,
+    replay_first: bool,
+) -> impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]) {
     let mut call = 0;
     move |pass, [x, y, _]| {
         assert_eq!(y, 1);
@@ -12,60 +15,73 @@ fn omit_last_group(which: usize) -> impl FnMut(&mut wgpu::ComputePass<'_>, [u32;
         if groups > 0 {
             pass.dispatch_workgroups(groups, y, 1);
         }
+        if call == which && replay_first {
+            assert!(groups > 0);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
         call += 1;
     }
 }
 
 #[test]
-fn mixture_missing_pass_or_tail_invalidates_the_whole_family_even_for_zero_results() {
+fn mixture_missing_or_replayed_work_invalidates_the_whole_family_even_for_zero_results() {
     let Some(d) = device() else { return };
-    for (heads, positions) in [(4, 4), (257, 1)] {
+    // The projection has 258 router rows and 516 component derivatives.
+    // Replacing the last group with group zero preserves the old count.
+    for (plan, replay) in [
+        (
+            MixturePlan::Grouped(HeadwiseMixtureSpec::new([1, 4, 4, 2]).unwrap()),
+            false,
+        ),
+        (
+            MixturePlan::Grouped(HeadwiseMixtureSpec::new([1, 257, 1, 2]).unwrap()),
+            false,
+        ),
+        (
+            MixturePlan::Projection(QuerywiseMixtureSpec::new([1, 2, 129, 1, 2]).unwrap()),
+            true,
+        ),
+    ] {
+        let [_, heads, positions, _] = plan.grouped().shape();
         let rows = heads * positions;
-        let input = d
-            .upload(&[1, heads, positions, 2], &[1., -1.].repeat(rows))
-            .unwrap();
-        let logits = d.upload(&[heads, 2], &vec![0.; heads * 2]).unwrap();
+        let values = [1., -1.].repeat(rows);
+        let raw = vec![0.; heads * 2];
+        let (input, logits) = match plan {
+            MixturePlan::Grouped(spec) => (
+                d.upload(&spec.shape(), &values).unwrap(),
+                d.upload(&[heads, 2], &raw).unwrap(),
+            ),
+            MixturePlan::Projection(spec) => (
+                d.upload(&spec.shape(), &values).unwrap(),
+                d.upload(&spec.projection_shape(), &raw).unwrap(),
+            ),
+        };
         let seed = d.upload(&[1, heads, positions], &vec![0.; rows]).unwrap();
-        let valid = input.headwise_mixture(&logits).unwrap();
-        let spec = HeadwiseMixtureSpec::new([1, heads, positions, 2]).unwrap();
+        let valid = input.mixture_with_dispatch(&logits, plan, issue).unwrap();
         let rejected = |tensor: &ResidentTensor| {
             assert!(matches!(
                 tensor.snapshot().unwrap().read(),
                 Err(TensorError::NonFinite)
             ));
         };
-        if heads == 257 {
-            let mut first = true;
-            let duplicated = input
-                .mixture_with_dispatch(&logits, MixturePlan::Grouped(spec), |pass, grid| {
-                    if first {
-                        assert_eq!(grid, [2, 1, 2]);
-                        pass.dispatch_workgroups(1, 1, 1);
-                        pass.dispatch_workgroups(1, 1, 1);
-                        first = false;
-                    } else {
-                        issue(pass, grid);
-                    }
-                })
-                .unwrap();
-            rejected(duplicated.weights());
-            rejected(duplicated.output());
-        }
         for pass in 0..2 {
             let incomplete = input
-                .mixture_with_dispatch(&logits, MixturePlan::Grouped(spec), omit_last_group(pass))
+                .mixture_with_dispatch(&logits, plan, omit_last_group(pass, replay))
                 .unwrap();
+            rejected(&incomplete.input);
             rejected(incomplete.weights());
             rejected(incomplete.output());
             let inherited = incomplete.backward(&seed).unwrap();
             let partial = valid
-                .backward_with_dispatch(&seed, omit_last_group(pass))
+                .backward_with_dispatch(&seed, omit_last_group(pass, replay))
                 .unwrap();
             for gradient in [inherited, partial] {
                 rejected(gradient.components());
                 rejected(gradient.logits());
             }
         }
+        assert_eq!(read(&input), values);
+        assert_eq!(read(&logits), raw);
         assert_eq!(read(valid.weights()), vec![0.5; heads * 2]);
         assert_eq!(read(valid.output()), vec![0.; rows]);
         let gradient = valid.backward(&seed).unwrap();
@@ -161,6 +177,40 @@ fn nested_router_cancellation_is_invariant_to_all_position_permutations() {
     )
     .unwrap();
     assert_eq!(cpu.backward(&seed).unwrap().logits, expected);
+}
+
+#[test]
+fn shared_params_keep_both_dispatch_domains_on_padded_grids() {
+    let limits = wgpu::Limits {
+        max_compute_workgroups_per_dimension: 5,
+        ..Default::default()
+    };
+    for heads in [1, 257, 1281] {
+        let spec = HeadwiseMixtureSpec::new([1, heads, 2, 2]).unwrap();
+        let plan = MixturePlan::Grouped(spec);
+        for work in [[heads, spec.output_len()], [spec.len(), heads]] {
+            let grids = work.map(|len| grid(len, &limits).unwrap());
+            let params = pair_params(plan, grids[0], grids[1]);
+            for ([width, height, _], len) in grids.into_iter().zip(work) {
+                let mut next = 0;
+                for y in 0..height {
+                    for x in 0..width {
+                        let group = y * params.groups_x + x;
+                        if group < params.groups {
+                            for lane in 0..256 {
+                                let id = (group * 256 + lane) as usize;
+                                if id < len {
+                                    assert_eq!(id, next);
+                                    next += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(next, len);
+            }
+        }
+    }
 }
 
 #[test]

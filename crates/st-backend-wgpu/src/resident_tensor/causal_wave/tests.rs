@@ -255,6 +255,85 @@ fn device() -> Option<TensorDevice> {
 fn read(t: &ResidentTensor) -> Vec<f32> {
     t.snapshot().unwrap().read().unwrap()
 }
+
+// Removing a tail from a single-group pass omits it entirely. With 257
+// visits only the last invocation is lost. Duplicates must also fail.
+fn corrupt_pass(which: usize, duplicate: bool) -> impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 2]) {
+    let mut next = 0;
+    move |pass, [x, y]| {
+        assert_eq!(y, 1);
+        if next != which {
+            issue(pass, [x, y]);
+        } else if duplicate {
+            issue(pass, [x, y]);
+            issue(pass, [x, y]);
+        } else if x > 1 {
+            issue(pass, [x - 1, y]);
+        }
+        next += 1;
+    }
+}
+
+#[test]
+fn wave_pass_coverage_rejects_incomplete_zero_results_and_isolates_pullbacks() {
+    let Some(device) = device() else { return };
+    let invalid = |tensor: &ResidentTensor| {
+        assert!(matches!(
+            tensor.snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+    };
+    let rejected = |g: &ResidentCausalWaveVjp| {
+        for t in [g.drive(), g.initial_state(), g.raw_decay(), g.raw_phase()] {
+            invalid(t);
+        }
+    };
+    for shape in [[1, 4, 2], [257, 1, 2], [1, 1, 514]] {
+        let [batch, steps, cols] = shape;
+        let x = device
+            .upload(&shape, &vec![0.; batch * steps * cols])
+            .unwrap();
+        let state = device
+            .upload(&[batch, cols], &vec![0.; batch * cols])
+            .unwrap();
+        let coeff = device.upload(&[cols / 2], &vec![0.; cols / 2]).unwrap();
+        let valid = x.causal_zspace_wave(&coeff, &coeff, &state, -1.).unwrap();
+        for duplicate in [false, true] {
+            for stage in 0..2 {
+                let bad = x
+                    .wave_with_dispatch(&coeff, &coeff, &state, -1., corrupt_pass(stage, duplicate))
+                    .unwrap();
+                invalid(bad.features());
+                invalid(bad.final_state());
+                rejected(&bad.backward(&x, &state).unwrap());
+            }
+            for stage in 0..3 {
+                rejected(
+                    &valid
+                        .backward_with_dispatch(&x, &state, corrupt_pass(stage, duplicate))
+                        .unwrap(),
+                );
+            }
+        }
+        let huge = device.upload(&[1], &[f32::MAX]).unwrap();
+        let failed = huge.mul(&huge).unwrap();
+        let poisoned = device.guard_together(&[&x, &state, &failed]).unwrap();
+        rejected(&valid.backward(&poisoned[0], &state).unwrap());
+        rejected(&valid.backward(&x, &poisoned[1]).unwrap());
+        let clean = valid.backward(&x, &state).unwrap();
+        for t in [
+            valid.features(),
+            valid.final_state(),
+            clean.drive(),
+            clean.initial_state(),
+            clean.raw_decay(),
+            clean.raw_phase(),
+        ] {
+            assert_eq!(read(t), vec![0.; t.layout().len()]);
+        }
+    }
+}
+
 fn close(a: &[f32], b: &[f32]) {
     assert_eq!(a.len(), b.len());
     for (&a, &b) in a.iter().zip(b) {

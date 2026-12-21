@@ -38,6 +38,7 @@ fn project_vjp(@builtin(workgroup_id) wid:vec3<u32>, @builtin(local_invocation_i
             wide_mul(scale,wide_sub(residual,wide_mul(s,projection))),
             wide_mul(radial_scale,s)));
     }
+    finish_wave(0u,row);
 }
 
 @compute @workgroup_size(256)
@@ -71,6 +72,7 @@ fn pullback(@builtin(workgroup_id) wid:vec3<u32>, @builtin(local_invocation_inde
     }
     let start=params.values+b*params.cols+2u*p;
     gradient[start]=checked(wide_float(gx));gradient[start+1u]=checked(wide_float(gy));
+    finish_wave(wave_words(params.batch*params.steps),id);
 }
 
 @compute @workgroup_size(256)
@@ -79,4 +81,5 @@ fn reduce_parameters(@builtin(workgroup_id) wid:vec3<u32>, @builtin(local_invoca
     let base=params.values+params.state_values;
     gradient[base+p]=wave_reduce(p);
     gradient[base+params.pairs+p]=wave_reduce(params.pairs+p);
+    finish_wave(wave_words(params.batch*params.steps)+wave_words(params.batch*params.pairs),p);
 }

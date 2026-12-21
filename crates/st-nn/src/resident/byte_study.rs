@@ -68,10 +68,11 @@ pub use calibration::{ByteCorpusBiasCalibration, ByteCorpusPreparedBiasStudy};
 #[cfg(feature = "wgpu")]
 pub use embedding_probe::{ByteEmbeddingObservation, ByteEmbeddingViews};
 pub use embedding_probe::{ByteEmbeddingProbe, ByteEmbeddingSelection};
+pub use forward_diagnostic::BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES;
 #[cfg(feature = "wgpu")]
 pub use forward_diagnostic::{
     ByteCorpusFeedVjpReadback, ByteCorpusForwardDiagnosticObservation,
-    ByteCorpusResidualSegmentObservation,
+    ByteCorpusGeometryVjpReadback, ByteCorpusResidualSegmentObservation,
 };
 #[cfg(feature = "wgpu")]
 pub use generation::ByteCorpusGeneration;
@@ -1042,7 +1043,7 @@ impl ByteCorpusStudy {
                 true,
                 None::<UpdateObserverFn>,
                 |_, _, model, tape, seed| Ok(model.backward(tape, seed)?),
-                |_, _, _, _| Ok(()),
+                |_, _, _| Ok(()),
             )
             .await?;
         Ok(ByteCorpusStudySegment {
@@ -1087,7 +1088,7 @@ impl ByteCorpusStudy {
                 }
                 Ok(model.backward(tape, seed)?)
             },
-            |_, _, _, _| Ok(()),
+            |_, _, _| Ok(()),
         )
         .await
     }
@@ -1106,12 +1107,7 @@ impl ByteCorpusStudy {
             &ResidentByteDecoderForward,
             &ResidentTensor,
         ) -> Result<ResidentByteDecoderVjp>,
-        mut after_accept: impl FnMut(
-            &str,
-            &TrainingPoint,
-            &ResidentByteDecoder,
-            &ResidentByteDecoderForward,
-        ) -> Result<()>,
+        mut after_accept: impl FnMut(&str, &TrainingPoint, SubmittedStep<'_>) -> Result<()>,
     ) -> Result<(Value, Option<ByteCorpusStudyCheckpoint>)>
     where
         F: FnMut(&str, usize, SubmittedStep<'_>) -> Result<()>,
@@ -1235,7 +1231,16 @@ impl ByteCorpusStudy {
                     let point = TrainingPoint::from_accepted_update(step + 1, revision, ce)?;
                     // Evaluation rebinds the graph inputs. Only this interval has
                     // both the accepted scalar and the original training buffers.
-                    after_accept(&case.name, &point, model, &submitted_values.1)?;
+                    let (gradients, tape, _) = &submitted_values;
+                    after_accept(
+                        &case.name,
+                        &point,
+                        SubmittedStep {
+                            model,
+                            tape,
+                            gradients,
+                        },
+                    )?;
                     training.push(point);
                     if self.evaluation_boundary(step + 1) {
                         evaluations.push(evaluate(model, r).await?);

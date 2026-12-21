@@ -56,13 +56,28 @@ impl GuardCapture {
         upstream: &wgpu::Buffer,
         destination: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
+        self.bind_prefix(gpu, upstream, upstream.size(), destination)
+    }
+
+    pub(crate) fn bind_prefix(
+        &self,
+        gpu: &wgpu::Device,
+        upstream: &wgpu::Buffer,
+        bytes: u64,
+        destination: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        assert!(bytes > 0 && bytes.is_multiple_of(4) && bytes <= upstream.size());
         gpu.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph.guard_capture"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: upstream.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: upstream,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(bytes),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
