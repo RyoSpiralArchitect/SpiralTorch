@@ -11,6 +11,7 @@ use std::sync::Mutex;
 pub(super) struct PyByteCorpusBoundaryObservation {
     run_outcome_json: String,
     report_json: Option<String>,
+    checkpoint: Option<PyByteCorpusStudyCheckpoint>,
     #[cfg(feature = "wgpu")]
     boundary: Mutex<Option<st_nn::resident::ByteDecoderCheckpointHandles>>,
 }
@@ -19,6 +20,7 @@ impl PyByteCorpusBoundaryObservation {
     #[cfg(feature = "wgpu")]
     pub(super) fn from_observation(
         observation: st_nn::resident::ByteCorpusBoundaryObservation,
+        checkpoint: Option<ByteCorpusStudyCheckpoint>,
     ) -> PyResult<Self> {
         Ok(Self {
             report_json: observation
@@ -29,6 +31,9 @@ impl PyByteCorpusBoundaryObservation {
                 .map_err(value_error)?,
             run_outcome_json: serde_json::to_string(&observation.run_outcome)
                 .map_err(value_error)?,
+            checkpoint: checkpoint.map(|checkpoint| PyByteCorpusStudyCheckpoint {
+                inner: Arc::new(checkpoint),
+            }),
             boundary: Mutex::new(observation.boundary),
         })
     }
@@ -47,6 +52,12 @@ impl PyByteCorpusBoundaryObservation {
     #[getter]
     fn report_json(&self) -> Option<&str> {
         self.report_json.as_deref()
+    }
+
+    /// All-case terminal checkpoint, only for a successfully completed advance.
+    #[getter]
+    fn checkpoint(&self) -> Option<PyByteCorpusStudyCheckpoint> {
+        self.checkpoint.clone()
     }
 
     /// Consume once, even on failure. Save run_outcome_json before calling this.

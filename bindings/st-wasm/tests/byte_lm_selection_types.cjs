@@ -25,6 +25,18 @@ import {ByteCorpusStudy, ByteCorpusStudyCheckpoint, ByteCorpusCheckpointCandidat
         ByteCorpusCheckpointSelection, ByteCorpusModelArtifact, ByteCorpusFeedVjpSelection} from ${JSON.stringify(module)};
 declare const study: ByteCorpusStudy;
 declare const checkpoint: ByteCorpusStudyCheckpoint;
+const owner: string = study.caseCheckpointJson(checkpoint, 'plain');
+const preflight: void = study.validateRetainedAdvance('plain', 2);
+const captureBytes: number = study.forwardComparisonCaptureBytes('plain');
+// @ts-expect-error preflight takes a case name, not an index
+study.forwardComparisonCaptureBytes(0);
+// @ts-expect-error A serialized model is not an all-case checkpoint handle.
+study.caseCheckpointJson(owner, 'plain');
+// @ts-expect-error Do not coerce string cursors.
+study.validateRetainedAdvance('plain', '2');
+const comparison: string = study.compareForwardParameters(checkpoint, '{}', 'pin', '{}', '{}');
+// @ts-expect-error Capture input must be the pinned original string.
+study.compareForwardParameters(checkpoint, '{}', 'pin', '{}', {});
 const candidates: ByteCorpusCheckpointCandidates = study.checkpointCandidates();
 candidates.appendJson(checkpoint.toJson());
 const selected: ByteCorpusCheckpointSelection = candidates.selectCheckpoint('plain', 'fixed_window_frozen.v1');
@@ -56,15 +68,29 @@ ${gpu ? `async function inspect() {
   const required: string = observation.reportJson;
   const bits: Promise<string> = observation.readDiagnosticJson();
   observation.free();
+  const retained: import(${JSON.stringify(module)}).ByteCorpusBoundaryObservation =
+    await study.advanceWebGpuWithRetainedBoundary('plain', 2);
+  const original: string = retained.runOutcomeJson;
+  const terminal: ByteCorpusStudyCheckpoint | undefined = retained.checkpoint;
+  const fullReport: string | undefined = retained.reportJson;
+  // @ts-expect-error A failed advance has no all-case terminal checkpoint.
+  const mustComplete: ByteCorpusStudyCheckpoint = retained.checkpoint;
+  // @ts-expect-error A retained handle does not imply a completed study.
+  const mustHaveReport: string = retained.reportJson;
+  const earlier: Promise<string> = retained.readBoundaryJson();
+  terminal?.free();
+  retained.free();
 }` : `// @ts-expect-error The nn-only generated package must not offer device execution.
-feed.runWebGpu();`}
+feed.runWebGpu();
+// @ts-expect-error Retained advance execution requires WebGPU.
+study.advanceWebGpuWithRetainedBoundary('plain', 2);`}
 feed.free();
 artifact.free(); selected.free(); candidates.free();
 `);
     execFileSync('tsc', ['--noEmit', '--strict', '--skipLibCheck', '--target', 'es2022',
       '--module', 'esnext', '--moduleResolution', 'bundler',
       '--lib', 'es2022,dom,esnext.disposable', source, ...declarations], {stdio: 'inherit'});
-    console.log('Byte checkpoint and feed VJP TypeScript contracts passed: ' + label);
+    console.log('Byte checkpoint, retained advance and feed VJP TypeScript contracts passed: ' + label);
   }
 } finally {
   fs.rmSync(temporary, {recursive: true, force: true});

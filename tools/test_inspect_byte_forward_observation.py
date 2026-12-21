@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from byte_forward_observation import SEGMENT, inspect_observation, save_observation
-from test_inspect_byte_residual_rows import edge, graph, with_attention
+from test_inspect_byte_residual_rows import copy_graphs, edge, graph, with_attention
 
 
 def fixture(*, residual=False, resumed=False):
@@ -126,6 +126,68 @@ class ForwardFiles(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "one"
 
+    def test_portable_parameter_fixture_matches_pinned_saved_files(self):
+        from test_verify_byte_corpus_resume import fixture as resume_fixture, parameter_observation
+
+        checkpoint = resume_fixture()[5]
+        checkpoint["request_sha256"] = "e" * 64
+        data = parameter_observation(checkpoint)
+        outcome, capture = (json.loads(data[key]) for key in ("outcome_json", "capture_json"))
+        pin = save_observation(fake(outcome, capture), self.root)
+        self.assertEqual(pin, data["expected_sha256"])
+        result = inspect_observation(self.root, pin, check_graph_copies=True)
+        self.assertEqual(result["observation"]["status"], "error")
+        self.assertEqual(result["observation"]["requested_before_update"], 2)
+        self.assertEqual(capture["submitted_forward"], "3")
+        for entry in capture["graphs"]:
+            d = entry["diagnostic"]
+            self.assertEqual((d["submitted_forward"], d["input_generation"],
+                              d["parameter_revision"], d["submitted_backwards_at_capture"]),
+                             ("3", "3", "2", "1"))
+        words = capture["graphs"][1]["diagnostic"]["parameter_bits"][0]
+        self.assertEqual(words[3] ^ words[0], 1)
+
+    def test_copy_check_rejects_mixed_forward_clocks_despite_matching_words(self):
+        from test_verify_byte_corpus_resume import fixture as resume_fixture, parameter_observation
+
+        checkpoint = resume_fixture()[5]
+        checkpoint["request_sha256"] = "e" * 64
+        data = parameter_observation(checkpoint)
+        outcome = json.loads(data["outcome_json"])
+        for key in ("submitted_forward", "input_generation", "submitted_backwards_at_capture",
+                    "parameter_revision"):
+            capture = json.loads(data["capture_json"])
+            qkv = next(g["diagnostic"] for g in capture["graphs"] if g["name"].endswith(".qkv"))
+            qkv[key] = str(int(qkv[key]) - 1)
+            path = self.root.with_name(key)
+            pin = save_observation(fake(outcome, capture), path)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "graph clocks"):
+                inspect_observation(path, pin, check_graph_copies=True)
+
+    def test_copy_check_rejects_consistent_but_impossible_resume_clocks(self):
+        from test_verify_byte_corpus_resume import fixture as resume_fixture, parameter_observation
+
+        checkpoint = resume_fixture()[5]
+        checkpoint["request_sha256"] = "e" * 64
+        data = parameter_observation(checkpoint)
+        outcome = json.loads(data["outcome_json"])
+        outcome.update(start_after_update=1, resume_checkpoint_json_sha256="a" * 64)
+        for n in ("1", "99"):
+            capture = json.loads(data["capture_json"])
+            capture["submitted_forward"] = n
+            for entry in capture["graphs"]:
+                entry["diagnostic"].update(
+                    submitted_forward=n, input_generation=n, parameter_revision="1",
+                    submitted_backwards_at_capture="0",
+                )
+            path = self.root.with_name("resumed-" + n)
+            pin = save_observation(fake(outcome, capture), path)
+            if n == "1":
+                inspect_observation(path, pin, check_graph_copies=True)
+            else:
+                with self.assertRaisesRegex(ValueError, "graph clocks"):
+                    inspect_observation(path, pin, check_graph_copies=True)
+
     def test_segment_preserves_both_checkpoint_identities_and_exact_history(self):
         for stop, resumed in [(2, False), (3, True)]:
             target = self.root.with_name(str(stop))
@@ -169,6 +231,20 @@ class ForwardFiles(unittest.TestCase):
                 pin = save_observation(segment_fake(outcome, data, saved), target)
                 with self.assertRaises(ValueError):
                     inspect_observation(target, pin)
+
+    def test_segment_rejects_matching_negative_ce_with_fresh_hashes(self):
+        for field in ("training", "validation"):
+            outcome, data, saved = segment_fixture()
+            for record in (saved, outcome["report"]):
+                case = record["cases"][0]
+                if field == "training":
+                    case[field][0]["ce"] = -(2.0**-149)
+                else:
+                    case[field][0]["batch_losses"][1] = -0.01
+            target = self.root.with_name(field)
+            pin = save_observation(segment_fake(outcome, data, saved), target)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "invalid .* loss"):
+                inspect_observation(target, pin)
 
     def test_segment_rejects_validation_only_substitution_with_fresh_hashes(self):
         for i, change in enumerate(
@@ -385,6 +461,14 @@ class ForwardFiles(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     inspect_observation(target, pin)
 
+    def test_later_study_failure_cannot_claim_a_negative_accepted_loss(self):
+        outcome, data = accepted_fixture(-1.0)
+        del outcome["report"]
+        outcome.update(status="error", all_cases_completed=False, error="later failure")
+        pin = save_observation(fake(outcome, data), self.root)
+        with self.assertRaisesRegex(ValueError, "invalid accepted loss"):
+            inspect_observation(self.root, pin)
+
     def test_later_study_failure_preserves_the_accepted_point_but_not_a_report(self):
         outcome, data = accepted_fixture(1.375)
         del outcome["report"]
@@ -406,6 +490,13 @@ class ForwardFiles(unittest.TestCase):
         pin = save_observation(fake(outcome, data), self.root)
         with self.assertRaisesRegex(ValueError, "unexpected post-acceptance"):
             inspect_observation(self.root, pin)
+
+    def test_pre_backward_graph_cannot_claim_an_accepted_update(self):
+        outcome, data = fixture()
+        data["selected_update"] = 2
+        pin = save_observation(fake(outcome, data), self.root)
+        with self.assertRaisesRegex(ValueError, "unexpected post-acceptance update"):
+            inspect_observation(self.root, pin, block=3)
 
     def test_read_failure_does_not_lose_completed_report_or_claim_completion(self):
         obs = fake(*fixture())
@@ -456,6 +547,81 @@ class ForwardFiles(unittest.TestCase):
         pin = save_observation(obs, self.root)
         with self.assertRaisesRegex(ValueError, "report bytes"):
             inspect_observation(self.root, pin, block=3)
+
+    def test_completed_graph_uses_recorded_validation_not_another_possible_schedule(self):
+        outcome, _ = fixture(resumed=True)
+        outcome.update(max_capture_bytes=65536, requested_before_update=3)
+        case = outcome["report"]["cases"][1]
+        case["training"].append({"revision": 3, "ce": 0.0})
+        case["validation"] = [{"revision": i, "batch_losses": [1.0]} for i in (0, 2, 3)]
+        outcome["report"]["cases"][0].update(
+            training=deepcopy(case["training"]), validation=deepcopy(case["validation"]),
+        )
+        for n in ("2", "3"):
+            data = copy_graphs() | {"parameter_revision": "2", "captured_bytes": 16384,
+                                    "submitted_forward": n}
+            for entry in data["graphs"]:
+                entry["diagnostic"].update(submitted_forward=n, input_generation=n,
+                                           parameter_revision="2", submitted_backwards_at_capture="1")
+            path = self.root.with_name("completed-" + n)
+            pin = save_observation(fake(outcome, data), path)
+            if n == "3":
+                inspect_observation(path, pin, check_graph_copies=True)
+                outcome["report"]["cases"][0]["validation"].pop(1)
+                different = self.root.with_name("different-history")
+                pin = save_observation(fake(outcome, data), different)
+                with self.assertRaisesRegex(ValueError, "validation schedule differs"):
+                    inspect_observation(different, pin, check_graph_copies=True)
+            else:
+                with self.assertRaisesRegex(ValueError, "forward clock"):
+                    inspect_observation(path, pin, check_graph_copies=True)
+
+    def test_pinned_and_raw_copy_checks_read_the_same_selected_batch(self):
+        outcome, _ = fixture()
+        outcome["report"]["cases"][1]["validation"] = [
+            {"revision": i, "batch_losses": [1.0]} for i in (0, 2)
+        ]
+        outcome["report"]["cases"][0].update(
+            training=deepcopy(outcome["report"]["cases"][1]["training"]),
+            validation=deepcopy(outcome["report"]["cases"][1]["validation"]),
+        )
+        outcome["max_capture_bytes"] = 65536
+        data = copy_graphs() | {"parameter_revision": "1", "captured_bytes": 16384}
+        data["submitted_forward"] = "3"
+        for entry in data["graphs"]:
+            entry["diagnostic"].update(submitted_forward="3", input_generation="3",
+                                       parameter_revision="2", submitted_backwards_at_capture="1")
+        data["graphs"][2]["diagnostic"]["activation_bits"][0][-1] ^= 1
+        pin = save_observation(fake(outcome, data), self.root)
+        results = []
+        for tool, source, extra in (
+            ("byte_forward_observation.py", self.root, ["--expect-sha256", pin]),
+            ("inspect_byte_residual_rows.py", self.root / "capture.json", []),
+        ):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-ISB",
+                    str(Path(__file__).with_name(tool)),
+                    str(source),
+                    "--batch",
+                    "1",
+                    "--check-graph-copies",
+                    "--check-graph-residuals",
+                    *extra,
+                ],
+                capture_output=True,
+                check=True,
+                timeout=10,
+            )
+            results.append(json.loads(result.stdout))
+        self.assertEqual(results[0]["observation"]["sha256"], pin)
+        self.assertEqual(results[0]["graph_copies"], results[1]["graph_copies"])
+        self.assertEqual(results[0]["graph_residuals"], results[1]["graph_residuals"])
+        self.assertEqual(results[0]["graph_residuals"]["batch"], 1)
+        self.assertEqual(results[0]["graph_residuals"]["successor"], "block.1.pre")
+        wave = results[0]["graph_copies"]["comparisons"][1]
+        self.assertEqual(wave["comparison"]["word_differences"], 1)
 
     def test_pinned_and_raw_attention_cli_read_the_same_graph(self):
         outcome, data = fixture()

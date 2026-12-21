@@ -141,6 +141,28 @@ impl WasmByteStudy {
         advance(self.inner.clone(), None, stop_after)
     }
 
+    /// Start a fresh full advance; no separate first-step run is needed.
+    #[wasm_bindgen(js_name = advanceWebGpuWithRetainedBoundary, unchecked_return_type = "Promise<ByteCorpusBoundaryObservation>")]
+    pub fn advance_webgpu_with_retained_boundary(
+        &self,
+        case_name: JsString,
+        before_update: Number,
+    ) -> Result<Promise, JsValue> {
+        let (case, update) = self.retained_selection(case_name, before_update)?;
+        let study = self.inner.clone();
+        Ok(future_to_promise(async move {
+            let segment = study
+                .advance_with_retained_boundary(ensure_runtime().await?, &case, update)
+                .await
+                .map_err(js_error)?;
+            Ok(WasmByteBoundaryObservation {
+                observation: segment.observation,
+                checkpoint: segment.checkpoint.map(Rc::new),
+            }
+            .into())
+        }))
+    }
+
     #[wasm_bindgen(js_name = resumeWebGpu, unchecked_return_type = "Promise<ByteCorpusStudySegment>")]
     pub fn resume_webgpu(
         &self,
@@ -152,6 +174,52 @@ impl WasmByteStudy {
             Some(checkpoint.inner.clone()),
             stop_after,
         )
+    }
+}
+
+#[wasm_bindgen(js_name = ByteCorpusBoundaryObservation)]
+pub struct WasmByteBoundaryObservation {
+    observation: st_nn::resident::ByteCorpusBoundaryObservation,
+    checkpoint: Option<Rc<ByteCorpusStudyCheckpoint>>,
+}
+
+#[wasm_bindgen(js_class = ByteCorpusBoundaryObservation)]
+impl WasmByteBoundaryObservation {
+    #[wasm_bindgen(getter, js_name = runOutcomeJson)]
+    pub fn run_outcome_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.observation.run_outcome).map_err(js_error)
+    }
+
+    #[wasm_bindgen(getter, js_name = reportJson)]
+    pub fn report_json(&self) -> Result<Option<String>, JsValue> {
+        self.observation
+            .run_outcome
+            .get("report")
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn checkpoint(&self) -> Option<WasmByteCheckpoint> {
+        self.checkpoint.as_ref().map(|inner| WasmByteCheckpoint {
+            inner: inner.clone(),
+        })
+    }
+
+    /// Persist the outcome and checkpoint first. Take before scheduling a map.
+    #[wasm_bindgen(js_name = readBoundaryJson, unchecked_return_type = "Promise<string>")]
+    pub fn read_boundary_json(&mut self) -> Result<Promise, JsValue> {
+        let owner = self
+            .observation
+            .boundary
+            .take()
+            .ok_or_else(|| js_error("boundary unavailable or already consumed"))?;
+        Ok(future_to_promise(async move {
+            let copy = owner.snapshot().map_err(js_error)?;
+            let checkpoint = copy.read_async().await.map_err(js_error)?;
+            Ok(JsValue::from(checkpoint.to_json().map_err(js_error)?))
+        }))
     }
 }
 

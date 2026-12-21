@@ -19,6 +19,18 @@ def fixture():
 
 
 class FirstUpdateControls(unittest.TestCase):
+    def test_matched_negative_training_and_validation_losses_are_not_evidence(self):
+        for training in (True, False):
+            args = fixture()
+            for report in args[2:]:
+                case = report["cases"][0]
+                if training:
+                    case["training"][0]["ce"] = -1.0
+                else:
+                    case["validation"][0].update(batch_losses=[-1e-8], mean_ce=0., bits_per_byte=0.)
+            with self.subTest(training=training), self.assertRaisesRegex(ValueError, "negative loss"):
+                controls.verify(*args)
+
     def test_coordinated_fabrications_do_not_replace_request_constraints(self):
         for mutation in ("truncated", "evaluation", "initialization", "seed", "scalar_count"):
             args = fixture()

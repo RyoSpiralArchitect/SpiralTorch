@@ -14,6 +14,7 @@ import random
 import statistics
 import struct
 import subprocess
+import sys
 
 REQUEST = "spiraltorch.byte_corpus.request.v1"
 RESULT = "spiraltorch.byte_corpus.result.v1"
@@ -549,6 +550,35 @@ def close(actual, expected, label):
     return maximum
 
 
+def check_loss(value, *, readback=False):
+    """A tolerance allows rounding differences, not negative CE or bits per byte."""
+    if type(value) not in (int, float):
+        raise ValueError("non-numeric scalar")
+    if not 0 <= value < math.inf:
+        raise ValueError("non-finite or negative loss")
+    if not readback and value > sys.float_info.max:
+        raise ValueError("derived score overflows float64")
+
+
+def loss_bits(value):
+    """Training CE and validation batch losses are f32, unlike derived scores."""
+    check_loss(value, readback=True)
+    try:
+        return struct.pack("!f", value)
+    except (OverflowError, struct.error) as error:
+        raise ValueError("scalar overflows float32") from error
+
+
+def check_case_losses(row):
+    for point in row["training"]:
+        loss_bits(point["ce"])
+    for point in row["validation"]:
+        for loss in point["batch_losses"]:
+            loss_bits(loss)
+        check_loss(point["mean_ce"])
+        check_loss(point["bits_per_byte"])
+
+
 def heldout_bpb(point):
     losses = point["batch_losses"]
     return math.fsum(losses) / len(losses) / math.log(2)
@@ -609,6 +639,7 @@ def compare(request_raw, reference_report, actual):
                 raise ValueError("incomplete training revisions")
             if [s["revision"] for s in row["validation"]] != checkpoints:
                 raise ValueError("incomplete held-out checkpoints")
+            check_case_losses(row)
             for point in row["validation"]:
                 losses = point["batch_losses"]
                 if len(losses) != len(request["validation_batches"]) or point["target_bytes"] != request["config"]["batch"] * request["config"]["steps"] * len(losses):

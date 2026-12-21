@@ -560,13 +560,19 @@ impl ByteDecoderCheckpoint {
         self.encode_json(ModelRecord::from_plan(&self.plan)?)
     }
 
-    /// Check the independent report readback in owner order before emitting
-    /// the checkpoint. Do not compare rounded JSON numbers or flatten tensors.
-    #[cfg(any(feature = "wgpu", test))]
-    pub(in crate::resident) fn to_json_matching_readback(
+    /// Use the checkpoint serializer's owner order, including non-graph slots.
+    pub(in crate::resident) fn parameter_values_in_order(
         &self,
-        reported: &[Vec<f32>],
-    ) -> Result<String, InferenceError> {
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        let mut record = ModelRecord::from_plan(&self.plan)?;
+        let values = record.values_mut().map(std::mem::take).collect();
+        Ok(values)
+    }
+
+    /// Check independent reads in owner order. Do not compare rounded JSON
+    /// numbers or flatten tensors, even when no checkpoint will be emitted.
+    #[cfg(any(feature = "wgpu", test))]
+    fn matching_record(&self, reported: &[Vec<f32>]) -> Result<ModelRecord, InferenceError> {
         let mut model = ModelRecord::from_plan(&self.plan)?;
         let mut tensors = reported.iter();
         if model.values_mut().any(|saved| {
@@ -582,7 +588,23 @@ impl ByteDecoderCheckpoint {
                 "checkpoint parameter bits differ from report readback",
             ));
         }
-        self.encode_json(model)
+        Ok(model)
+    }
+
+    #[cfg(any(feature = "wgpu", test))]
+    pub(in crate::resident) fn check_report_readback(
+        &self,
+        reported: &[Vec<f32>],
+    ) -> Result<(), InferenceError> {
+        self.matching_record(reported).map(drop)
+    }
+
+    #[cfg(any(feature = "wgpu", test))]
+    pub(in crate::resident) fn to_json_matching_readback(
+        &self,
+        reported: &[Vec<f32>],
+    ) -> Result<String, InferenceError> {
+        self.encode_json(self.matching_record(reported)?)
     }
 
     fn encode_json(&self, model: ModelRecord) -> Result<String, InferenceError> {

@@ -146,7 +146,7 @@ impl ResidentByteDecoder {
         if self.latest.is_some()
             || forward.parameter_revision().checked_add(1) != Some(u64::from(revision))
             || self.parameter_snapshot().revision() != u64::from(revision)
-            || !ce.is_finite()
+            || !valid_ce(ce)
         {
             return Err(TrainingError::StaleForward.into());
         }

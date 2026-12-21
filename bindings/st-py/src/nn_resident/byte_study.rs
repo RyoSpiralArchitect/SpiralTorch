@@ -24,12 +24,24 @@ fn value_error(error: impl std::fmt::Display) -> PyErr {
 }
 
 pub(super) fn json_input(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    bounded_input(
+        value,
+        BYTE_CORPUS_STUDY_MAX_BYTES,
+        "study JSON exceeds 64 MiB",
+    )
+}
+
+fn bounded_input(
+    value: &Bound<'_, PyAny>,
+    limit: usize,
+    message: &'static str,
+) -> PyResult<Vec<u8>> {
     use std::borrow::Cow;
     let bytes = if let Ok(value) = value.cast::<PyBytes>() {
         Cow::Borrowed(value.as_bytes())
     } else if let Ok(value) = value.cast::<PyString>() {
-        if value.len()? > BYTE_CORPUS_STUDY_MAX_BYTES {
-            return Err(PyValueError::new_err("study JSON exceeds 64 MiB"));
+        if value.len()? > limit {
+            return Err(PyValueError::new_err(message));
         }
         // abi3-py38 cannot borrow every Python string. Preserve strict UTF-8,
         // including an error for lone surrogates, without lossy conversion.
@@ -42,8 +54,8 @@ pub(super) fn json_input(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
             "expected exact JSON str or bytes, not a decoded object",
         ));
     };
-    if bytes.len() > BYTE_CORPUS_STUDY_MAX_BYTES {
-        return Err(PyValueError::new_err("study JSON exceeds 64 MiB"));
+    if bytes.len() > limit {
+        return Err(PyValueError::new_err(message));
     }
     Ok(bytes.into_owned())
 }
@@ -148,6 +160,48 @@ impl PyByteCorpusStudy {
                         .map_err(value_error)?,
                 ),
             })
+        })
+    }
+
+    /// Raw staging bytes for a graph capture guaranteed to fit the comparison reader.
+    /// Host-only; pass this value as max_bytes for the selected graph diagnostic.
+    fn forward_comparison_capture_bytes(&self, py: Python<'_>, case_name: &str) -> PyResult<usize> {
+        py.detach(|| {
+            self.inner
+                .forward_comparison_capture_bytes(case_name)
+                .map_err(value_error)
+        })
+    }
+
+    /// Compare archived pre-backward graph bindings to a same-cursor reference.
+    /// Returns diagnostic JSON, without loading a GPU or running the study.
+    #[pyo3(signature = (checkpoint, *, observation_json, expected_sha256, outcome_json, capture_json))]
+    fn compare_forward_parameters(
+        &self,
+        py: Python<'_>,
+        checkpoint: &PyByteCorpusStudyCheckpoint,
+        observation_json: &Bound<'_, PyAny>,
+        expected_sha256: &str,
+        outcome_json: &Bound<'_, PyAny>,
+        capture_json: &Bound<'_, PyAny>,
+    ) -> PyResult<String> {
+        let observation = bounded_input(observation_json, 1024, "receipt exceeds 1 KiB")?;
+        let outcome = json_input(outcome_json)?;
+        let capture = bounded_input(
+            capture_json,
+            ByteCorpusStudy::FORWARD_COMPARISON_MAX_JSON_BYTES,
+            "capture exceeds 16 MiB",
+        )?;
+        py.detach(|| {
+            self.inner
+                .compare_forward_parameters(
+                    &checkpoint.inner,
+                    &observation,
+                    expected_sha256,
+                    &outcome,
+                    &capture,
+                )
+                .map_err(value_error)
         })
     }
 
@@ -271,6 +325,55 @@ impl PyByteCorpusStudy {
         }
     }
 
+    /// Validate a selected forward in a fresh complete advance without a GPU.
+    fn validate_retained_advance(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        before_update: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let update = diagnostic_index(before_update)?;
+        py.detach(|| {
+            self.inner
+                .validate_retained_advance(case_name, update)
+                .map_err(value_error)
+        })
+    }
+
+    /// Retain the N-1 owner after submitting forward N, without a split run.
+    /// Save run_outcome_json and checkpoint before calling read_boundary once.
+    fn advance_wgpu_with_retained_boundary(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        before_update: &Bound<'_, PyAny>,
+    ) -> PyResult<PyByteCorpusBoundaryObservation> {
+        let update = diagnostic_index(before_update)?;
+        py.detach(|| {
+            self.inner
+                .validate_retained_advance(case_name, update)
+                .map_err(value_error)
+        })?;
+        #[cfg(feature = "wgpu")]
+        {
+            on_gpu(py, |runtime| {
+                let segment = pollster::block_on(
+                    self.inner
+                        .advance_with_retained_boundary(runtime, case_name, update),
+                )
+                .map_err(value_error)?;
+                PyByteCorpusBoundaryObservation::from_observation(
+                    segment.observation,
+                    segment.checkpoint,
+                )
+            })
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            requires_wgpu()
+        }
+    }
+
     /// Diagnostic run in this process, not ordinary run/resume qualification.
     /// Save run_outcome_json before explicitly reading the retained boundary.
     /// Retention changes host work and resource lifetimes, not the optimizer.
@@ -294,7 +397,7 @@ impl PyByteCorpusStudy {
                     case_name,
                 ))
                 .map_err(value_error)?;
-                PyByteCorpusBoundaryObservation::from_observation(observed)
+                PyByteCorpusBoundaryObservation::from_observation(observed, None)
             })
         }
         #[cfg(not(feature = "wgpu"))]

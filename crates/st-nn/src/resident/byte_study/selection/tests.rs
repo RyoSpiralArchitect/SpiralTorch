@@ -54,6 +54,73 @@ fn chooses_actual_best_saved_artifact_not_final_cursor() {
 }
 
 #[test]
+fn selection_and_training_report_score_the_same_ordered_batch_readbacks() {
+    let mut request = fixture();
+    request["validation_batches"] = json!([[[0, 0]], [[0, 0]], [[0, 0]]]);
+    let study = ByteCorpusStudy::from_json(&serde_json::to_vec(&request).unwrap()).unwrap();
+    for (losses, expected) in [
+        (
+            vec![0.1_f32, 1., 3.75],
+            (f64::from(0.1_f32) + 1. + 3.75) / 3.,
+        ),
+        // Each increment rounds away separately; regrouping them changes the mean.
+        (vec![1., 2_f32.powi(-53), 2_f32.powi(-53)], 1. / 3.),
+    ] {
+        let mut checkpoint = saved(&study, 0);
+        let point = &mut checkpoint.cases[1].validation[0];
+        point.batch_losses = losses;
+        let report = point.report(&study.request);
+        assert_eq!(report["mean_ce"], json!(expected));
+        assert_eq!(
+            report["bits_per_byte"],
+            json!(expected / std::f64::consts::LN_2)
+        );
+        assert_eq!(report["target_bytes"], 6);
+        let selected = study
+            .select_checkpoint(&[&checkpoint], "geometry", POLICY)
+            .unwrap();
+        let candidate = &selected.report["candidates"][0];
+        for key in ["mean_ce", "bits_per_byte", "target_bytes"] {
+            assert_eq!(candidate[key], report[key]);
+        }
+    }
+}
+
+#[test]
+fn rejects_negative_losses_before_resume_and_selection_even_with_positive_mean() {
+    let mut request = fixture();
+    request["validation_batches"] = json!([[[0, 0]], [[0, 0]]]);
+    let study = ByteCorpusStudy::from_json(&serde_json::to_vec(&request).unwrap()).unwrap();
+    let mut checkpoint = saved(&study, study.total_updates());
+    checkpoint.cases[1].training[0].ce = -0.0;
+    checkpoint.cases[0]
+        .validation
+        .last_mut()
+        .unwrap()
+        .batch_losses = vec![-0.0, f32::from_bits(1)];
+    study
+        .select_checkpoint(&[&checkpoint], "plain", POLICY)
+        .unwrap();
+    for training in [true, false] {
+        let mut invalid = checkpoint.clone();
+        if training {
+            // A different case is still part of the same resumable study.
+            invalid.cases[1].training[0].ce = -f32::from_bits(1);
+        } else {
+            invalid.cases[0].validation.last_mut().unwrap().batch_losses = vec![-1., 5.];
+        }
+        let raw = invalid.to_json().unwrap();
+        assert!(study.checkpoint_from_json(raw.as_bytes()).is_err());
+        assert!(study
+            .prepare_advance(Some(&invalid), study.total_updates())
+            .is_err());
+        assert!(study
+            .select_checkpoint(&[&invalid], "plain", POLICY)
+            .is_err());
+    }
+}
+
+#[test]
 fn ties_keep_earliest_and_unsaved_minima_are_not_selected() {
     let study = study();
     let candidates = snapshots(&study);

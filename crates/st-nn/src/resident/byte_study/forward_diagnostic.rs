@@ -1,6 +1,7 @@
 //! One explicitly selected forward boundary; no implicit readback or retry.
 use super::*;
 mod feed_vjp;
+mod parameters;
 use crate::resident::BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_BYTES;
 #[cfg(feature = "wgpu")]
 use crate::resident::{ByteDecoderGraphDiagnosticReadback, ByteDecoderResidualReadback};
@@ -25,7 +26,7 @@ pub struct ByteCorpusResidualSegmentObservation {
 }
 
 #[cfg(any(feature = "wgpu", test))]
-enum ForwardCapture<T> {
+pub(super) enum ForwardCapture<T> {
     NotReached,
     Captured(T),
     Failed(String),
@@ -41,7 +42,7 @@ fn resume_digest(resume: Option<&ByteCorpusStudyCheckpoint>) -> Result<Option<St
 
 #[cfg(any(feature = "wgpu", test))]
 impl<T> ForwardCapture<T> {
-    fn observe(
+    pub(super) fn observe(
         &mut self,
         name: &str,
         update: usize,
@@ -71,7 +72,7 @@ impl<T> ForwardCapture<T> {
         }
     }
 
-    fn into_snapshot(self) -> Option<T> {
+    pub(super) fn into_snapshot(self) -> Option<T> {
         match self {
             Self::Captured(snapshot) => Some(snapshot),
             Self::NotReached | Self::Failed(_) => None,
@@ -368,7 +369,8 @@ impl ByteCorpusStudy {
         run_outcome["accepted_ce_f32_bits"] = json!(accepted_ce);
         run_outcome["scope"] = json!("Post-receipt copy of training buffers, not a pre-backward sample. May affect later scheduling. Not a replay or release qualification.");
         if let Some(stop) = segment_stop {
-            self.bind_residual_segment(&mut run_outcome, stop, checkpoint.as_ref())?;
+            run_outcome["schema"] = json!("spiraltorch.byte_accepted_residual_segment.v1");
+            self.bind_diagnostic_segment(&mut run_outcome, stop, checkpoint.as_ref())?;
         }
         Ok(ByteCorpusResidualSegmentObservation {
             observation: ByteCorpusForwardDiagnosticObservation {
@@ -380,7 +382,7 @@ impl ByteCorpusStudy {
     }
 
     #[cfg(any(feature = "wgpu", test))]
-    fn bind_residual_segment(
+    pub(super) fn bind_diagnostic_segment(
         &self,
         outcome: &mut Value,
         stop: usize,
@@ -393,7 +395,6 @@ impl ByteCorpusStudy {
         {
             return Err("inconsistent diagnostic segment checkpoint".into());
         }
-        outcome["schema"] = json!("spiraltorch.byte_accepted_residual_segment.v1");
         outcome["stop_after"] = json!(stop);
         outcome["total_updates"] = json!(self.total_updates());
         outcome["output_checkpoint_json_sha256"] = json!(resume_digest(checkpoint)?);
@@ -481,11 +482,11 @@ mod tests {
         let st = study();
         let mut checkpoint = saved(&st, 1);
         let mut outcome = json!({"all_cases_completed": true, "capture_status": "error"});
-        assert!(st.bind_residual_segment(&mut outcome, 1, None).is_err());
+        assert!(st.bind_diagnostic_segment(&mut outcome, 1, None).is_err());
         assert!(st
-            .bind_residual_segment(&mut outcome, 2, Some(&checkpoint))
+            .bind_diagnostic_segment(&mut outcome, 2, Some(&checkpoint))
             .is_err());
-        st.bind_residual_segment(&mut outcome, 1, Some(&checkpoint))
+        st.bind_diagnostic_segment(&mut outcome, 1, Some(&checkpoint))
             .unwrap();
         assert_eq!(outcome["stop_after"], 1);
         assert_eq!(outcome["total_updates"], 2);
@@ -498,15 +499,15 @@ mod tests {
         );
         checkpoint.request_sha256.push('0');
         assert!(st
-            .bind_residual_segment(&mut outcome, 1, Some(&checkpoint))
+            .bind_diagnostic_segment(&mut outcome, 1, Some(&checkpoint))
             .is_err());
 
         let mut failed =
             json!({"all_cases_completed": false, "capture_status": "copies_submitted"});
         assert!(st
-            .bind_residual_segment(&mut failed, 1, Some(&saved(&st, 1)))
+            .bind_diagnostic_segment(&mut failed, 1, Some(&saved(&st, 1)))
             .is_err());
-        st.bind_residual_segment(&mut failed, 1, None).unwrap();
+        st.bind_diagnostic_segment(&mut failed, 1, None).unwrap();
         assert_eq!(
             failed.get("output_checkpoint_json_sha256"),
             Some(&Value::Null)

@@ -87,6 +87,38 @@ def metric_fixture():
 
 
 class Controls(unittest.TestCase):
+    def test_readback_must_fit_f32_but_derived_bits_per_byte_can_exceed_it(self):
+        for value in (1e50, 10**420):
+            raw, reference, actual = fixture()
+            for report in (reference, actual):
+                report["cases"][0]["training"][0]["ce"] = value
+            with self.subTest(value_type=type(value)), self.assertRaisesRegex(ValueError, "float32"):
+                study.compare(raw, reference, actual)
+
+        raw, reference, actual = fixture()
+        largest = float.fromhex("0x1.fffffep+127")
+        for report in (reference, actual):
+            report["cases"][0]["validation"][0].update(
+                batch_losses=[largest], mean_ce=largest, bits_per_byte=largest / math.log(2))
+        self.assertTrue(study.compare(raw, reference, actual)["numerical_checks_passed"])
+
+    def test_tolerance_and_matched_reports_do_not_legalize_negative_losses(self):
+        for field in ("ce", "batch_losses", "mean_ce", "bits_per_byte"):
+            for measured_only in (False, True):
+                raw, reference, actual = fixture()
+                for report in (reference, actual):
+                    case = report["cases"][1]
+                    loss = 0.0 if measured_only and report is reference else -1e-8
+                    case["training"][0]["ce"] = loss if field == "ce" else 0.0
+                    point = case["validation"][-1]
+                    point.update(batch_losses=[0.0], mean_ce=0.0, bits_per_byte=0.0)
+                    if field != "ce":
+                        point[field] = [loss] if field == "batch_losses" else loss
+                with self.subTest(field=field, measured_only=measured_only), self.assertRaisesRegex(
+                    ValueError, "negative loss"
+                ):
+                    study.compare(raw, reference, actual)
+
     def test_contrasts_do_not_use_tolerance_accepted_summary_perturbations(self):
         raw, reference, actual = metric_fixture()
         expected = study.compare(raw, reference, actual)

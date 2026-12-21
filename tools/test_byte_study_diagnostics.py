@@ -258,6 +258,84 @@ class DiagnosticTests(unittest.TestCase):
             API["assert_exact_resume"](target, b"{}", **base)
             self.assertFalse(target.exists())
 
+    def test_resume_log_keeps_both_histories_without_printing_weights_or_changing_receipts(self):
+        def payload(field, terminal, ce, loss):
+            case = {field: terminal, "training": [{"ce": 1.0}, {"ce": ce}],
+                    "validation": [{"batch_losses": [loss]}]}
+            return json.dumps({"cases": [{}, case]})
+
+        full = payload("final_parameters", [[111111.25] * 40], 2.0, 3.0)
+        resumed = payload("final_parameters", [[222222.25] * 40], 2.5, 3.5)
+        checkpoints = (payload("model_json", "private-left", 2.0, 3.0),
+                       payload("model_json", "private-right", 2.5, 3.5))
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "resume"
+            with self.assertRaises(AssertionError) as failure:
+                API["assert_exact_resume"](target, b"{}", full_report=full, resumed_report=resumed,
+                                           first_report="{}", first_checkpoint="{}",
+                                           full_checkpoint=checkpoints[0], resumed_checkpoint=checkpoints[1])
+            message = str(failure.exception)
+            self.assertNotRegex(message, "111111|222222|private-")
+            log = json.loads(message.split(": ", 1)[1])
+            for section, terminal in (("reports", "final_parameters"), ("checkpoints", "model_json")):
+                entries = log[section]
+                self.assertLessEqual(len(entries), 16)
+                self.assertEqual(entries[:2], [
+                    {"path": "$.cases[1].training[1].ce", "kind": "value", "expected": 2.0, "actual": 2.5},
+                    {"path": "$.cases[1].validation[0].batch_losses[0]", "kind": "value",
+                     "expected": 3.0, "actual": 3.5},
+                ])
+                self.assertTrue(any(terminal in entry["path"] for entry in entries))
+            receipt = json.loads((target / "summary.json").read_text())
+            self.assertEqual(receipt["report_differences"], API["exact_report_differences"](full, resumed))
+            self.assertEqual(len(receipt["report_differences"]), 16)
+            self.assertEqual(receipt["checkpoint_differences"], API["exact_report_differences"](*checkpoints))
+            self.assertEqual((target / "full-report.json").read_bytes(), full.encode())
+
+    def test_run_resume_log_is_bounded_and_does_not_trust_rendered_paths(self):
+        def payload(side, value):
+            return json.dumps({"cases": [{"final_parameters": [value], "training": [{"ce": side}],
+                                          "validation": [{"batch_losses": [value] * 12}],
+                                          "private-key": value, side: "other"}] * 20})
+
+        boundaries = mock.Mock()
+        with self.assertRaises(AssertionError) as failure:
+            API["assert_exact_run_resume"](None, b"{}", payload("private-left", 1.0),
+                                           payload("private-right", 2.0), boundaries=boundaries)
+        boundaries.assert_not_called()
+        message = str(failure.exception)
+        self.assertNotIn("private-", message)
+        entries = json.loads(message.split(": ", 1)[1])
+        self.assertLessEqual(len(entries), 16)
+        self.assertTrue(any("batch_losses" in item["path"] for item in entries))
+        for item in entries:
+            if "batch_losses" not in item["path"]:
+                self.assertEqual(set(item), {"path", "kind"})
+
+    def test_log_only_shows_numbers_for_structural_metric_paths(self):
+        def payload(value):
+            return json.dumps({"cases[0].training[0].ce": value,
+                               "cases": [{"training": [{"ce": value}, {"ce": 10**80 if value else 10**90}],
+                                          "validation": [{"batch_losses": [bool(value)]}]}]})
+
+        entries = API["_resume_log_differences"](payload(0.0), payload(1.0))
+        self.assertEqual(len(entries), 4)
+        self.assertEqual([row for row in entries if "expected" in row or "actual" in row], [
+            {"path": "$.cases[0].training[0].ce", "kind": "value", "expected": 0.0, "actual": 1.0}
+        ])
+
+    def test_resume_log_retains_non_numeric_failure_kinds(self):
+        for left, right, kind in [('{"x":1}', '{ "x":1}', "serialization_only"),
+                                  ('{"x":1,"x":2}', '{}', "invalid_json"),
+                                  ('{"cases":[]}', '{"cases":[{}]}', "length")]:
+            with self.subTest(kind=kind), self.assertRaises(AssertionError) as failure:
+                API["assert_exact_resume"](None, b"{}", full_report=left, resumed_report=right,
+                                           first_report="{}", first_checkpoint="{}",
+                                           full_checkpoint="{}", resumed_checkpoint="{}")
+            log = json.loads(str(failure.exception).split(": ", 1)[1])
+            self.assertEqual(log["reports"][0]["kind"], kind)
+            self.assertEqual(log["checkpoints"], [])
+
     def test_resume_receipt_keeps_all_boundaries_and_exact_bytes(self):
         payloads = dict(full_report='{"ce":1}', first_report='{"ce":3}',
                         resumed_report='{"ce":2}', full_checkpoint='{"moments":[1]}',

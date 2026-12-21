@@ -86,6 +86,16 @@ export async function selectionChecks(M, fixture) {
     /increasing cursors and unchanged all-case history prefixes/);
   divergent.free();
   if (fixture.source === 'synthetic_contract') {
+    const guarded = study.checkpointCandidates();
+    guarded.appendJson(fixture.checkpoint_jsons[0]);
+    for (const field of ['training', 'validation']) {
+      const record = JSON.parse(fixture.checkpoint_jsons.at(-1));
+      if (field === 'training') record.cases[1].training[0].ce = -(2 ** -149);
+      else record.cases[0].validation.at(-1).batch_losses[0] = -1;
+      await rejects(() => guarded.appendJson(JSON.stringify(record)), 'negative ' + field, /history/);
+      assert(guarded.length === 1, 'invalid loss changed the candidate set');
+    }
+    guarded.free();
     const invalid = study.checkpointCandidates(); invalid.appendJson(fixture.non_boundary_json);
     await bad('non-evaluation snapshot', () => invalid.selectCheckpoint(name, policy),
       /saved evaluation-boundary model/);

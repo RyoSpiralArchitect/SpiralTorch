@@ -1,8 +1,10 @@
 import copy
+import hashlib
 import importlib.util
 import json
 import math
 from pathlib import Path
+import struct
 import unittest
 
 SPEC = importlib.util.spec_from_file_location("resume", Path(__file__).with_name("verify_byte_corpus_resume.py"))
@@ -63,7 +65,7 @@ def fixture():
                                  "parameters": parameters})
         training = [{"revision": n, "ce": 2.0} for n in (1, 2)]
         validation = [{"revision": n, "batch_losses": [2.0], "mean_ce": 2.0,
-                       "bits_per_byte": 2.88539, "target_bytes": 2} for n in (0, 2)]
+                       "bits_per_byte": 2.0 / math.log(2), "target_bytes": 2} for n in (0, 2)]
         full["cases"].append({"name": name, "seed": 7, "geometry": geometry,
                               "parameter_tensors": len(parameters),
                               "parameter_scalars": sum(len(p["values"]) for p in parameters),
@@ -78,6 +80,61 @@ def fixture():
         case["training"] = case["training"][:1]
         case["validation"] = case["validation"][:1]
     return [request, "hash", full, partial, copy.deepcopy(full), checkpoint]
+
+
+def parameter_observation(checkpoint, *, swap_qkv_axes=False):
+    """Artificial plain-model capture shared by both client tests. No device."""
+    cursor = checkpoint["completed_updates"]
+    # Fresh two-update fixture: one initial validation, none between updates.
+    if cursor not in (0, 1):
+        raise ValueError("expected the cursor before update 1 or 2")
+    forwards = str(cursor + 2)
+    case = checkpoint["cases"][0]
+    parameters = RESUME.stored_parameters(json.loads(case["model_json"]), cursor)
+    shapes = [p["shape"] for p in parameters]
+    bits = [[struct.unpack("!I", RESUME.f32(x))[0] for x in p["values"]] for p in parameters]
+    bits[4][3] ^= 1  # one bit in the fused QKV weight, not its same-width bias
+    graphs = []
+    words = 0
+    for name, slots, widths in (
+        ("block.0.pre", [2, 3], [2, 2]),
+        ("block.0.attention.qkv", [4, 5], [2, 6]),
+        ("block.0.attention.output", [6, 7], [2, 2]),
+        ("block.0.feed_forward", list(range(8, 14)), [2, 2, 2, 2]),
+        ("head", list(range(14, 18)), [2, 2, 256]),
+    ):
+        values = [[0] * (2 * width) for width in widths]
+        flags = [0] * (len(widths) + 3)
+        words += sum(len(bits[i]) for i in slots) + sum(map(len, values)) + len(flags) + 1
+        graphs.append(dict(name=name, model_slots=slots, diagnostic=dict(
+            parameter_shapes=[shapes[i] for i in slots], parameter_bits=[bits[i] for i in slots],
+            input_generation=forwards, submitted_forward=forwards, parameter_revision=str(cursor + 1),
+            submitted_backwards_at_capture=str(cursor), forward_flags=flags, prediction_flags=0,
+            activation_shapes=[[1, 2, width] for width in widths], activation_bits=values)))
+    if swap_qkv_axes:
+        # Preserve every bit and the byte count; pin the malformed shape too.
+        graphs[1]["diagnostic"]["activation_shapes"][1] = [2, 1, 6]
+    capture = dict(schema="spiraltorch.byte_decoder_graph_diagnostic.v1", diagnostic_only=True,
+                   release_ready=False, value_encoding="f32_raw_u32_bits",
+                   counter_encoding="u64_decimal_strings", parameter_revision=str(cursor),
+                   submitted_forward=forwards, captured_bytes=4 * words, model_parameter_shapes=shapes,
+                   direct_model_slots=[0, 1], graphs=graphs)
+    outcome = dict(schema="spiraltorch.byte_forward_graph_diagnostic.v1",
+                   boundary="after_forward_and_loss_submission_before_backward",
+                   case=case["name"], request_sha256=checkpoint["request_sha256"],
+                   start_after_update=0, requested_before_update=cursor + 1,
+                   resume_checkpoint_json_sha256=None,
+                   resume_checkpoint_hash_encoding="ByteCorpusStudyCheckpoint::to_json",
+                   capture_status="copies_submitted", max_capture_bytes=4 * words,
+                   status="error", error="synthetic later failure", all_cases_completed=False,
+                   release_ready=False)
+    payload = json.dumps(capture, separators=(",", ":"))
+    raw = json.dumps(outcome, separators=(",", ":"))
+    receipt = json.dumps({"schema": "spiraltorch.byte_forward_files.v1", "files": {
+        "run-outcome.json": hashlib.sha256(raw.encode()).hexdigest(),
+        "capture.json": hashlib.sha256(payload.encode()).hexdigest()}}, sort_keys=True)
+    return dict(observation_json=receipt, expected_sha256=hashlib.sha256(receipt.encode()).hexdigest(),
+                outcome_json=raw, capture_json=payload)
 
 
 def frozen_fixture():
@@ -156,6 +213,111 @@ def calibrated_fixture():
 
 
 class ResumeVerifierTests(unittest.TestCase):
+    def test_swapped_qkv_fixture_changes_only_axes_and_pins(self):
+        saved = fixture()[5]
+        original = parameter_observation(saved)
+        changed = parameter_observation(saved, swap_qkv_axes=True)
+        self.assertEqual(original["outcome_json"], changed["outcome_json"])
+        self.assertNotEqual(original["expected_sha256"], changed["expected_sha256"])
+        receipt = json.loads(changed["observation_json"])
+        self.assertEqual(hashlib.sha256(changed["observation_json"].encode()).hexdigest(),
+                         changed["expected_sha256"])
+        self.assertEqual(hashlib.sha256(changed["capture_json"].encode()).hexdigest(),
+                         receipt["files"]["capture.json"])
+        capture = json.loads(original["capture_json"])
+        graph = capture["graphs"][1]
+        self.assertEqual(graph["name"], "block.0.attention.qkv")
+        self.assertEqual(graph["diagnostic"]["activation_shapes"][1], [1, 2, 6])
+        graph["diagnostic"]["activation_shapes"][1] = [2, 1, 6]
+        self.assertEqual(capture, json.loads(changed["capture_json"]))
+
+    def test_matching_negative_training_ce_cannot_pass_resume(self):
+        for revision in (1, 2):
+            args = fixture()
+            for record in args[2:]:
+                for point in record["cases"][1]["training"]:
+                    if point["revision"] == revision:
+                        point["ce"] = -(2.0**-149)
+            with self.subTest(revision=revision), self.assertRaisesRegex(ValueError, "negative loss"):
+                RESUME.verify(*args)
+
+    def test_positive_mean_cannot_hide_negative_batch_loss(self):
+        args = fixture()
+        args[0]["validation_batches"] = [0, 1]
+        for report in args[2:5]:
+            for case in report["cases"]:
+                for point in case["validation"]:
+                    point.update(batch_losses=[-1.0, 5.0], target_bytes=4)
+        for case in args[5]["cases"]:
+            case["validation"][0]["batch_losses"] = [-1.0, 5.0]
+        with self.assertRaisesRegex(ValueError, "negative loss"):
+            RESUME.verify(*args)
+
+    def test_signed_zero_and_smallest_positive_f32_are_valid_losses(self):
+        args = fixture()
+        for record in args[2:]:
+            case = record["cases"][1]
+            case["training"][0]["ce"] = -0.0
+            case["validation"][0]["batch_losses"] = [2.0**-149]
+        for report in args[2:5]:
+            report["cases"][1]["validation"][0].update(
+                mean_ce=2.0**-149, bits_per_byte=2.0**-149 / math.log(2))
+        self.assertTrue(RESUME.verify(*args)["passed"])
+
+    def test_evaluation_summary_checks_f64_zero_signs(self):
+        for loss in (0.0, -0.0):
+            point = dict(revision=0, batch_losses=[loss], target_bytes=2,
+                         mean_ce=loss, bits_per_byte=loss)
+            RESUME.check_evaluation(point, 0, 1, 2)
+            for field in ("mean_ce", "bits_per_byte"):
+                with self.subTest(field=field, loss=loss), self.assertRaisesRegex(ValueError, field):
+                    RESUME.check_evaluation({**point, field: -loss}, 0, 1, 2)
+
+    def test_identical_wrong_summaries_do_not_pass_exact_resume(self):
+        for revision in (0, 2):
+            for field in ("mean_ce", "bits_per_byte"):
+                args = fixture()
+                for report in args[2:5]:
+                    for point in report["cases"][1]["validation"]:
+                        if point["revision"] == revision:
+                            point[field] = math.nextafter(point[field], math.inf)
+                with self.subTest(revision=revision, field=field), self.assertRaisesRegex(
+                    ValueError, rf"{field} differs at case 1, revision {revision}$"
+                ):
+                    RESUME.verify(*args)
+
+    def test_summary_uses_ordered_f64_addition_of_f32_losses(self):
+        for losses, mean in (
+            ([0.1, 1.0, 3.75], (0.10000000149011612 + 1.0 + 3.75) / 3),
+            ([1.0, 2.0**-53, 2.0**-53], 1.0 / 3),
+        ):
+            args = fixture()
+            args[0]["validation_batches"] = [0, 1, 2]
+            for report in args[2:5]:
+                for case in report["cases"]:
+                    for point in case["validation"]:
+                        point.update(batch_losses=losses, mean_ce=mean,
+                                     bits_per_byte=mean / math.log(2), target_bytes=6)
+            for saved in args[5]["cases"]:
+                saved["validation"][0]["batch_losses"] = losses
+            with self.subTest(losses=losses):
+                result = RESUME.verify(*args)
+                self.assertEqual(result["cases"][1]["final_mean_ce"], mean)
+
+    def test_matching_reports_cannot_supply_invalid_batch_readbacks(self):
+        for losses in ([], [False], [1e100], [10**400], {"0": 2.0}):
+            args = fixture()
+            if not losses:
+                args[0]["validation_batches"] = []
+            for report in args[2:5]:
+                for case in report["cases"]:
+                    for point in case["validation"]:
+                        point.update(batch_losses=losses, target_bytes=2 * len(losses))
+            with self.subTest(losses=losses), self.assertRaisesRegex(
+                ValueError, "evaluation coverage|non-numeric scalar|scalar overflows float32"
+            ):
+                RESUME.verify(*args)
+
     def test_calibrated_resume_binds_fitted_initial_gain_and_metadata(self):
         self.assertTrue(RESUME.verify(*calibrated_fixture())["passed"])
         for mutation in ("init", "metadata", "initial_gain", "checkpoint_gain", "schema"):

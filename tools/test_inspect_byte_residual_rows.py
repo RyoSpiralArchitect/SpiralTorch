@@ -163,6 +163,345 @@ def with_attention():
     return p
 
 
+def copy_graphs(blocks=2, *, geometry=True, queries=True):
+    """Synthetic slot coverage, activations and guards, never a model or weights."""
+    graphs = []
+    shapes = [[256, 4], [3, 4]]
+    direct = [0, 1]
+
+    def add(name, *stages):
+        slot = len(shapes)
+        shapes.extend([[stages[0][0], stages[1][0]], [stages[1][0]]])
+        graphs.append(
+            {
+                "name": name,
+                "model_slots": [slot, slot + 1],
+                "diagnostic": {
+                    "activation_shapes": [[2, 3, width] for width, _ in stages],
+                    "activation_bits": [[bits(value)] * (6 * width) for width, value in stages],
+                    "forward_flags": [0] * (len(stages) + 3),
+                    "prediction_flags": 0,
+                    "parameter_revision": str(1 + len(graphs)),
+                    "submitted_forward": str(3 + len(graphs)),
+                },
+            }
+        )
+
+    if geometry:
+        add("geometry.projection", (4, 1), (2, 9))
+        direct.extend(range(len(shapes), len(shapes) + 2 + blocks))
+        shapes.extend([[1]] * (2 + blocks))
+        if queries:
+            router = len(shapes)
+            shapes.extend([[2, 2]] * blocks)
+            for i in range(blocks):
+                add(f"geometry.query.{i}", (2, 7), (4, 3), (4, 5))
+                graphs[-1]["model_slots"].append(router + i)
+    for i in range(blocks):
+        # The QKV input is the terminal prediction, not the pre graph's
+        # input or its first stage. The second block sees a different skip.
+        add(f"block.{i}.pre", (4, 1 + i), (4, 6), (3, i))
+        add(f"block.{i}.attention.qkv", (3, i), (6, 5))
+        add(f"block.{i}.attention.output", (2, 3), (4, 8))
+        add(f"block.{i}.feed_forward", (4, 9), (4, 10))
+    add("head", (4, 19), (256, 1))
+    return {
+        **header(probe.GRAPH),
+        "counter_encoding": "u64_decimal_strings",
+        "graphs": graphs,
+        "direct_model_slots": direct,
+        "model_parameter_shapes": shapes,
+    }
+
+
+class GraphCopies(unittest.TestCase):
+    def check(self, data, batch=1):
+        return probe.summarize(data, batch=batch, check_graph_copies=True)["graph_copies"]
+
+    def test_copies_use_terminal_pre_and_peer_wave_inputs_across_all_blocks(self):
+        p = copy_graphs()
+        self.assertNotIn("graph_copies", probe.summarize(p))
+        checked = self.check(p)
+        combined = probe.summarize(
+            p, block=1, batch=1, position=2, check_graph_copies=True, check_attention_values=True
+        )
+        self.assertEqual(combined["graph_copies"], checked)
+        self.assertIn("attention_values", combined)
+        self.assertEqual(checked["blocks"], 2)
+        self.assertEqual(checked["sites"]["block.1.pre.prediction"]["activation_index"], 2)
+        pairs = checked["comparisons"]
+        self.assertEqual(
+            [c["kind"] for c in pairs],
+            ["embedding_sum_consumers", "wave_consumers", "pre_to_qkv", "pre_to_qkv"],
+        )
+        self.assertEqual([c["comparison"]["words_checked"] for c in pairs], [12, 6, 9, 9])
+        for pair in pairs:
+            self.assertEqual(pair["comparison"]["word_differences"], 0)
+            self.assertIsNone(pair["comparison"]["first_difference"])
+
+    def test_no_implied_peers_for_ordinary_shared_or_single_query_models(self):
+        for p, kinds in (
+            (copy_graphs(1, geometry=False), ["pre_to_qkv"]),
+            (copy_graphs(1), ["embedding_sum_consumers", "pre_to_qkv"]),
+            (
+                copy_graphs(2, queries=False),
+                ["embedding_sum_consumers", "pre_to_qkv", "pre_to_qkv"],
+            ),
+        ):
+            self.assertEqual([c["kind"] for c in self.check(p)["comparisons"]], kinds)
+
+    def test_missing_geometry_cannot_be_mistaken_for_an_ordinary_model(self):
+        for removed in (slice(1, 3), slice(0, 3)):
+            p = copy_graphs()
+            del p["graphs"][removed]
+            with self.assertRaisesRegex(ValueError, "coverage|direct parameter slots"):
+                self.check(p)
+        for slot in (0, True, -1, 999):
+            p = copy_graphs()
+            p["graphs"][-1]["model_slots"][0] = slot
+            with self.assertRaisesRegex(ValueError, "model slot"):
+                self.check(p)
+        p = copy_graphs(queries=False)
+        for _ in range(2):
+            p["direct_model_slots"].append(len(p["model_parameter_shapes"]))
+            p["model_parameter_shapes"].append([2, 2])
+        self.assertEqual(len(self.check(p)["comparisons"]), 3)
+
+    def test_exact_word_differences_only_at_the_correct_endpoint_and_batch(self):
+        for index, name, channel in [
+            (0, "geometry.projection", 3),
+            (1, "geometry.query.1", 1),
+            (2, "block.0.attention.qkv", 2),
+            (3, "block.1.attention.qkv", 2),
+        ]:
+            p = copy_graphs()
+            g = next(e["diagnostic"] for e in p["graphs"] if e["name"] == name)
+            g["activation_bits"][0][-1] ^= 0x80000000 if index == 2 else 1
+            self.assertEqual(
+                self.check(p, 0)["comparisons"][index]["comparison"]["word_differences"], 0
+            )
+            pairs = self.check(p)["comparisons"]
+            with self.subTest(name=name):
+                self.assertEqual(
+                    [i for i, c in enumerate(pairs) if c["comparison"]["word_differences"]], [index]
+                )
+                self.assertEqual(pairs[index]["comparison"]["signed_zero_only"], int(index == 2))
+                self.assertEqual(
+                    pairs[index]["comparison"]["first_difference"],
+                    {"position": 2, "channel": channel},
+                )
+
+    def test_invalid_words_or_whole_graph_guards_suppress_affected_comparisons(self):
+        p = copy_graphs()
+        pre = p["graphs"][3]["diagnostic"]
+        pre["activation_bits"][-1][-1] = 0x7FC01234
+        self.assertIsNone(self.check(p)["comparisons"][2]["comparison"])
+        self.assertIsNotNone(self.check(p, 0)["comparisons"][2]["comparison"])
+        self.assertIsNotNone(self.check(p)["comparisons"][0]["comparison"])
+        for key in ("forward_flags", "prediction_flags"):
+            pre[key] = [1] + [0] * 5 if key == "forward_flags" else 1
+            self.assertEqual(
+                [c["comparison"] is None for c in self.check(p, 0)["comparisons"]],
+                [True, False, True, False],
+            )
+            pre[key] = [0] * 6 if key == "forward_flags" else 0
+
+    def test_rejects_unpaired_layouts_missing_copies_and_non_graph_sources(self):
+        for change in (
+            lambda g: g.pop(2),
+            lambda g: g.pop(0),
+            lambda g: g.insert(2, g[1]),
+            lambda g: g[3]["diagnostic"]["activation_shapes"].__setitem__(-1, [2, 1, 9]),
+            lambda g: g[2]["diagnostic"]["activation_shapes"].__setitem__(0, [1, 6, 2]),
+            lambda g: g[2]["diagnostic"]["activation_bits"][0].pop(),
+            lambda g: g[4]["diagnostic"].update(submitted_forward="05"),
+            lambda g: g[4]["diagnostic"]["activation_bits"][0].__setitem__(0, False),
+        ):
+            p = copy_graphs()
+            change(p["graphs"])
+            with self.assertRaises(ValueError):
+                self.check(p)
+        p = copy_graphs()
+        qkv = p["graphs"][4]["diagnostic"]
+        qkv["activation_shapes"][0][-1] = 2
+        qkv["activation_bits"][0] = [0] * 12
+        with self.assertRaisesRegex(ValueError, "widths differ"):
+            self.check(p)
+        with self.assertRaisesRegex(ValueError, "residual edges"):
+            self.check(edge())
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            probe.summarize(p, check_graph_copies=1)
+
+
+class GraphResiduals(unittest.TestCase):
+    def inspect(self, payload, batch=1, block=0):
+        return probe.summarize(payload, block=block, batch=batch, check_graph_residuals=True)[
+            "graph_residuals"
+        ]
+
+    def test_first_sum_is_a_hypothesis_not_a_captured_producer(self):
+        p = copy_graphs(1, geometry=False)
+        self.assertNotIn("graph_residuals", probe.summarize(p))
+        out = probe.summarize(p, check_graph_copies=True, check_graph_residuals=True)
+        for name in ("first_add_output", "second_add_output"):
+            self.assertIsNone(out["sites"][name])
+        self.assertTrue(all(v is None for v in out["copy_word_differences"].values()))
+        self.assertNotIn("residual_checks", out)
+        r = out["graph_residuals"]
+        self.assertEqual(r["successor"], "head")
+        self.assertEqual(r["comparison"]["counts"]["same_both_match"], 12)
+        self.assertEqual(r["comparison"]["first_by_kind"], {})
+        self.assertEqual(r["sites"]["block.0.pre.input"]["activation_index"], 0)
+        self.assertEqual(r["sites"]["block.0.attention.output.prediction"]["activation_index"], 1)
+
+    def test_skip_candidates_can_disagree_even_when_the_second_add_hides_it(self):
+        p = copy_graphs(1)
+        pre, _, attention, feed, head = [
+            g["diagnostic"]["activation_bits"] for g in p["graphs"][-5:]
+        ]
+        # Default: x=1, attention=8, feed input=9, feed prediction=10, head input=19.
+        feed[0][12:16] = [0] * 4
+        head[0][13] = bits(10)  # Only the feed input explains the successor.
+        head[0][14] = bits(15)  # Neither, but a skip of 5 would work.
+        feed[-1][15] = head[0][15] = bits(2**30)
+        feed[-1][16], head[0][16] = bits(2**30), bits(1)
+        pre[0][17] = attention[-1][17] = 0x7F7FFFFF
+        self.assertEqual(self.inspect(p, 0)["comparison"]["counts"]["same_both_match"], 12)
+        result = self.inspect(p)["comparison"]
+        self.assertEqual(result["words_checked"], 12)
+        self.assertEqual(result["finite_first_sum_word_differences"], 4)
+        self.assertEqual(
+            result["counts"],
+            dict(
+                same_both_match=6,
+                reference_only=1,
+                feed_input_only=1,
+                different_both_match=1,
+                neither_other_skip_possible=1,
+                no_finite_skip=1,
+                first_sum_overflow=1,
+            ),
+        )
+        first = result["first_by_kind"]
+        self.assertEqual(first["reference_only"]["via_reference_bits"], bits(19))
+        self.assertEqual(first["feed_input_only"]["via_feed_input_bits"], bits(10))
+        self.assertEqual(first["different_both_match"]["channel"], 3)
+        self.assertEqual(first["no_finite_skip"]["position"], 1)
+        self.assertIsNone(first["first_sum_overflow"]["via_reference_bits"])
+
+    def test_next_pre_not_head_and_only_terminal_feed_prediction(self):
+        p = copy_graphs()
+        feed, next_pre = [g["diagnostic"] for g in p["graphs"][-6:-4]]
+        feed["activation_shapes"].insert(1, [2, 3, 1])
+        feed["activation_bits"].insert(1, [bits(-25)] * 6)
+        feed["forward_flags"].append(0)
+        next_pre["activation_bits"][0][-1] = bits(19)
+        r = self.inspect(p)
+        self.assertEqual(r["successor"], "block.1.pre")
+        self.assertEqual(r["sites"]["block.0.feed_forward.prediction"]["activation_index"], 2)
+        self.assertEqual(r["comparison"]["counts"]["same_both_match"], 1)
+        self.assertEqual(self.inspect(p, block=1)["successor"], "head")
+
+    def test_signed_zero_subnormal_and_first_round_before_second(self):
+        p = copy_graphs(1, geometry=False)
+        pre, _, attention, feed, head = [g["diagnostic"]["activation_bits"] for g in p["graphs"]]
+        pre[0][-3:] = [bits(-0.0), 1, bits(1)]
+        attention[-1][-3:] = [bits(-0.0), 1, bits(2**-24)]
+        feed[0][-3:] = [0, 2, bits(1)]
+        feed[-1][-3:] = [bits(-0.0), 1, bits(-1)]
+        head[0][-3:] = [bits(-0.0), 3, 0]
+        result = self.inspect(p)["comparison"]
+        self.assertEqual(result["counts"]["same_both_match"], 11)
+        self.assertEqual(result["counts"]["reference_only"], 1)
+        self.assertEqual(result["signed_zero_only"], 1)
+        self.assertEqual(
+            result["first_by_kind"]["reference_only"]["via_reference_bits"], bits(-0.0)
+        )
+
+    def test_shared_zero_is_not_the_same_as_feed_only_or_indistinguishable_rounding(self):
+        p = copy_graphs(1, geometry=False)
+        pre, _, _, feed, head = [g["diagnostic"]["activation_bits"] for g in p["graphs"]]
+        feed[0][:] = [bits(-0.0), 0] * 12
+        head[0][:] = feed[-1][:]
+        self.assertEqual(
+            self.inspect(p)["comparison"]["zero_skip"],
+            dict(reference_words=0, feed_input_words=12, shared_matches=12, reference_disagrees=12),
+        )
+        pre[0][-1] = bits(-8)  # Exact cancellation is a normal zero.
+        feed[-1][-2] = head[0][-2] = bits(2**30)  # Both skips explain it.
+        head[0][-3] = bits(19)  # Only the ordinary skip explains it.
+        feed[-1][-4] = bits(-0.0)
+        head[0][-4] = bits(0.0)  # Here the bound -0 would have produced -0.
+        self.assertEqual(
+            self.inspect(p)["comparison"]["zero_skip"],
+            dict(reference_words=1, feed_input_words=12, shared_matches=10, reference_disagrees=8),
+        )
+
+    def test_graph_guards_and_selected_nonfinite_suppress_verdict(self):
+        for name, stage in ((0, 0), (2, 1), (3, 0), (3, 1), (4, 0)):
+            p = copy_graphs(1, geometry=False)
+            d = p["graphs"][name]["diagnostic"]
+            d["activation_bits"][stage][-1] = 0x7FC01234
+            self.assertIsNone(self.inspect(p)["comparison"])
+            self.assertIsNotNone(self.inspect(p, 0)["comparison"])
+            d["prediction_flags"] = 8
+            self.assertIsNone(self.inspect(p, 0)["comparison"])
+            self.assertTrue(any(i["nonfinite_words"] for i in self.inspect(p)["sites"].values()))
+
+    def test_no_partial_roster_bad_layout_or_direct_edges(self):
+        for mutate in (
+            lambda g: g.pop(1),
+            lambda g: g[-1]["diagnostic"]["activation_shapes"].__setitem__(0, [1, 6, 4]),
+            lambda g: g[-2]["diagnostic"]["activation_shapes"].__setitem__(-1, [2, 3, 2]),
+            lambda g: g[-3]["diagnostic"]["activation_bits"][-1].__setitem__(0, True),
+            lambda g: g[0]["diagnostic"].update(submitted_forward="01"),
+            lambda g: g[0]["model_slots"].append(0),
+        ):
+            p = copy_graphs(1, geometry=False)
+            mutate(p["graphs"])
+            with self.assertRaises(ValueError):
+                self.inspect(p)
+        with self.assertRaisesRegex(ValueError, "residual edges"):
+            self.inspect(edge(), block=3)
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            probe.summarize(copy_graphs(), check_graph_residuals=1)
+
+    def test_inverse_matches_order_search_including_zero_and_overflow(self):
+        # Independent binary search over every finite word in IEEE total order.
+        def feasible(feed, successor):
+            def rank(w):
+                return w ^ (0xFFFFFFFF if w >> 31 else 0x80000000)
+
+            lo, hi = rank(0xFF7FFFFF), rank(0x7F7FFFFF)
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                skip = mid ^ (0x80000000 if mid >> 31 else 0xFFFFFFFF)
+                got = probe._add_rne(skip, feed)
+                if got == successor:
+                    return True
+                if rank(got) < rank(successor):
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return False
+
+        words = [
+            0,
+            1,
+            0x7FFFFF,
+            0x800000,
+            bits(1) - 1,
+            bits(1),
+            bits(1) + 1,
+            bits(2**30),
+            0x7F7FFFFF,
+        ]
+        words += [w | 0x80000000 for w in words]
+        for f in words:
+            for y in words:
+                self.assertEqual(probe._finite_skip_possible(f, y), feasible(f, y), (f, y))
+
+
 class AttentionValues(unittest.TestCase):
     def inspect(self, data, batch=0):
         return probe.summarize(data, block=3, batch=batch, position=1, check_attention_values=True)[
@@ -841,6 +1180,14 @@ class ResidualRows(unittest.TestCase):
             p[k] = v
             with self.assertRaises(ValueError):
                 probe.summarize(p)
+
+    def test_loss_spelling_cannot_erase_sign_or_underflow_to_zero(self):
+        for spelling in ("-0", "-0.0", "-0.00e-400"):
+            ce = probe.decode_payload('{"ce":' + spelling + '}')["ce"]
+            self.assertEqual(bits(ce), 0x80000000)
+        for spelling in ("-1e-400", "9.0E-999"):
+            with self.assertRaisesRegex(ValueError, "underflows"):
+                probe.decode_payload('{"ce":' + spelling + '}')
 
     def test_reader_preserves_input_identity_and_rejects_duplicates(self):
         with tempfile.TemporaryDirectory() as tmp:

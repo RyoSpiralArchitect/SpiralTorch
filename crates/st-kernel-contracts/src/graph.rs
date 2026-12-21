@@ -286,6 +286,16 @@ impl GraphDefinition {
         &self.owners
     }
 
+    /// Word counts in forward-capture order: forward guards, prediction guard,
+    /// bound parameters, then the input and every lowered stage output.
+    pub fn forward_diagnostic_lengths(&self) -> impl Iterator<Item = usize> + '_ {
+        // Construction limits a graph to 4096 stages.
+        [self.stages.len() + 4, 1]
+            .into_iter()
+            .chain(self.parameters.iter().map(|p| p.values.len()))
+            .chain(self.layouts.iter().map(|layout| layout.len()))
+    }
+
     /// Whether the module-compatible update averages this owned parameter over rows.
     /// `parameter` must be an existing parameter ID of this validated graph.
     pub fn module_compatible_row_average(&self, parameter: usize) -> bool {
@@ -394,6 +404,7 @@ mod tests {
         .unwrap();
         assert_eq!(graph.output_layout(), &input);
         assert_eq!(graph.parameter_owners(), &[0, 0]);
+        assert!(graph.forward_diagnostic_lengths().eq([5, 1, 4, 4, 24, 24]));
         assert!(graph.module_compatible_row_average(0));
         assert!(graph.module_compatible_row_average(1));
         assert!(matches!(

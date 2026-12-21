@@ -14,7 +14,9 @@ from inspect_byte_residual_rows import (
     EDGES,
     GRAPH,
     MAX_EDGE_BYTES,
+    counter,
     decode_payload,
+    possible_forward,
     read_bytes,
     read_payload,
     require,
@@ -97,6 +99,7 @@ def save_observation(observed, directory):
 
 def _loss_bits(ce, kind="accepted"):
     require(type(ce) in (int, float), f"missing {kind} loss")
+    require(ce >= 0, f"invalid {kind} loss")
     try:
         return int.from_bytes(struct.pack(">f", ce), "big")
     except (OverflowError, struct.error) as exc:
@@ -282,6 +285,11 @@ def _segment(outcome, files, load, step, submitted):
             "validation schedule or batch count differs across cases",
         )
         validation_layout = layout
+    _check_validation_clock(outcome, step, submitted, validation_layout)
+    return meta
+
+
+def _check_validation_clock(outcome, step, submitted, validation_layout):
     revisions, batches = validation_layout
     start = outcome["start_after_update"]
     # A restored model skips the initial validation, including a zero-cursor
@@ -292,7 +300,32 @@ def _segment(outcome, files, load, step, submitted):
         submitted == str(step - start + batches * evaluations),
         "capture forward clock differs from validation history",
     )
-    return meta
+
+
+def _check_graph_clock(outcome, index, step, submitted):
+    start = outcome["start_after_update"]
+    restored = outcome["resume_checkpoint_json_sha256"] is not None
+    require(
+        counter(submitted)
+        and step <= 1024
+        and possible_forward(start, step, restored, int(submitted)),
+        "graph clocks cannot match the selected study update",
+    )
+    if index is not None:
+        # A completed report carries the actual schedule. There is no separate
+        # checkpoint here; validate its structure before deriving the clock.
+        cases = outcome["report"]["cases"]
+        total = len(cases[index]["training"])
+        require(total <= 1024, "invalid completed training length")
+        layout = None
+        for i, case in enumerate(cases):
+            training = case.get("training")
+            require(type(training) is list and len(training) == total, "training length differs")
+            points = case.get("validation")
+            actual = _match_validation(i, points, points, total, total)
+            require(layout is None or layout == actual, "validation schedule differs across cases")
+            layout = actual
+        _check_validation_clock(outcome, step, submitted, layout)
 
 
 def inspect_observation(directory, expected_sha256, **options):
@@ -396,6 +429,20 @@ def inspect_observation(directory, expected_sha256, **options):
         "wrong pre-update model revision",
     )
     result = summarize(capture, **options)
+    if options.get("check_graph_copies") and capture["schema"] == GRAPH:
+        # A study rebinds each graph once per local update. Validation adds
+        # forwards but neither backwards nor parameter bindings.
+        local = step - start
+        submitted = capture.get("submitted_forward")
+        _check_graph_clock(outcome, index, step, submitted)
+        for entry in capture["graphs"]:
+            graph = entry["diagnostic"]
+            require(
+                graph.get("submitted_forward") == graph.get("input_generation") == submitted
+                and graph.get("submitted_backwards_at_capture") == str(local - 1)
+                and graph.get("parameter_revision") == str(local),
+                "graph clocks differ from the selected study update",
+            )
     result["input_sha256"] = files["capture.json"]
     result["observation"] = {
         "sha256": expected_sha256,
@@ -422,6 +469,16 @@ def main():
     parser.add_argument("--batch", type=int, default=0)
     parser.add_argument("--position", type=int, default=0)
     parser.add_argument(
+        "--check-graph-copies",
+        action="store_true",
+        help="check pre-to-QKV and shared geometry input copies across all blocks of --batch",
+    )
+    parser.add_argument(
+        "--check-graph-residuals",
+        action="store_true",
+        help="compare hypothetical skips against the successor's input (full graph only)",
+    )
+    parser.add_argument(
         "--check-attention-values",
         action="store_true",
         help="compare the output projection input to the causal prefix of V (graph captures only)",
@@ -435,6 +492,8 @@ def main():
             batch=args.batch,
             position=args.position,
             check_attention_values=args.check_attention_values,
+            check_graph_copies=args.check_graph_copies,
+            check_graph_residuals=args.check_graph_residuals,
         )
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(2, f"invalid observation: {error}\n")

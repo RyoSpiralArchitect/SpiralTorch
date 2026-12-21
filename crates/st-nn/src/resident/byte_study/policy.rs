@@ -161,7 +161,6 @@ impl Request {
         }
     }
 
-    #[cfg(any(feature = "wgpu", test))]
     pub(super) fn report_schema(&self, complete: bool) -> &'static str {
         if self.gradient_clip.is_some() {
             return if complete {

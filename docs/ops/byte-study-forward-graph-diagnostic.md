@@ -37,6 +37,62 @@ An unused row need not retain its initial *weight* under AdamW decay. Neither
 equal moments nor a matching support pattern qualifies a resume or identifies
 which kernel caused a mismatch.
 
+## Keep an owner from the same uninterrupted advance
+
+To compare an earlier owner with a split reference **without running the split
+first**, use `ByteCorpusStudy::advance_with_retained_boundary(runtime, case, N)`.
+This opt-in mode follows a fresh `advance(None, total_updates)`, not the
+report-only runner. Select one case and an absolute update from 2 through
+`total_updates`. After submitting that forward and loss but before backward,
+Rust retains immutable handles to the weights and optimizer at **N-1**.
+No diagnostic copy or map is submitted in the loop. Training still uses its
+ordinary readbacks. Retention changes host work and resource lifetimes.
+It is not an uninstrumented control, or evidence of which bindings a shader read.
+
+The example below **starts one complete GPU study**. Use only with an
+independently authorized budget and a new private directory. It does not
+start a reference, resume, retry or any other study.
+
+```python
+import json
+from pathlib import Path
+
+study.validate_retained_advance(case_name, 2)  # host only
+root = Path(new_output_dir)
+root.mkdir(mode=0o700, exist_ok=False)
+
+def save_raw(name, text):
+    with (root / name).open("xb") as out:
+        out.write(text.encode("utf-8"))
+
+run = study.advance_wgpu_with_retained_boundary(case_name, 2)
+save_raw("outcome.json", run.run_outcome_json)
+if run.report_json is not None:
+    save_raw("report.json", run.report_json)
+if run.checkpoint is not None:
+    save_raw("terminal.json", run.checkpoint.to_json())
+if json.loads(run.run_outcome_json)["boundary_captured"]:
+    save_raw("owner.json", run.read_boundary().to_json())  # one attempt
+```
+
+In WASM, `study.validateRetainedAdvance(caseName, 2)` also works without
+WebGPU. With WebGPU, await `study.advanceWebGpuWithRetainedBoundary(caseName, 2)`.
+Preserve `runOutcomeJson`, optional `reportJson` and `checkpoint?.toJson()`
+before awaiting `readBoundaryJson()` once. Do not parse and re-encode JSON.
+
+In `spiraltorch.byte_retained_advance.v1`, `status` describes learning,
+`capture_status` describes retention (`not_reached`, `retained`, `error`).
+A later study failure can leave a readable owner but no terminal checkpoint.
+A retention failure does not discard a successful advance. A map failure
+consumes the handle, not the saved outcome. The output checkpoint digest
+refers to the **all-case terminal** JSON, never to the earlier single model.
+Only compare the earlier model to a separately validated split checkpoint
+at N-1 for the same request and case. Compare original UTF-8 bytes against
+`study.case_checkpoint(split, case_name).to_json()` in Python or
+`study.caseCheckpointJson(split, caseName)` in WASM. Check both final
+reports and checkpoints independently; equality at N-1 does not imply either.
+The earlier report-only retained-boundary API and its schema are unchanged.
+
 ## Python client
 
 The following assumes an already parsed `study`, an existing checkpoint if
@@ -49,11 +105,12 @@ from byte_forward_observation import save_observation
 
 case_name = "mixture-11-3-train-query-train"  # must exist in this exact request
 resume = None  # or an already saved, all-case checkpoint for this request
-study.validate_forward_diagnostic(case_name, 2, resume=resume)
+budget = study.forward_comparison_capture_bytes(case_name)
+study.validate_forward_diagnostic(case_name, 2, resume=resume, max_bytes=budget)
 
 # Only after authorizing this bounded instrumented run:
 observed = study.run_wgpu_with_forward_diagnostic(
-    case_name, 2, resume=resume, max_bytes=64 * 1024 * 1024
+    case_name, 2, resume=resume, max_bytes=budget
 )
 pin = save_observation(observed, new_output_dir)
 # Keep pin independently, together with the intended selection and run identity.
@@ -66,6 +123,14 @@ generic marker, not a copy of the exception text. A successful read writes
 `capture.json` and finally `observation.json`, which hashes the original files.
 The returned pin is the SHA-256 of this last file, **not** a validation verdict.
 These files can contain model state and errors; keep them private.
+
+For a later parameter comparison, use the host-only sizing call above (same
+name in Rust, `forwardComparisonCaptureBytes` in WASM). It returns **raw staging
+bytes**, not a JSON length. It rejects cases where the compact v1 graph capture
+could exceed the reader's 16 MiB limit even if some values would encode more
+compactly. This does not bound the outcome, checkpoint or peak memory. It is
+not a residual-copy budget. Existing files are still checked by actual size;
+larger capture-only diagnostics remain available without this optional check.
 
 Parsing and `validate_forward_diagnostic` do not select a runtime. The update
 number is absolute and one-based, and must be after the saved cursor. Both
@@ -142,9 +207,17 @@ The implementation is not covered by the historical wheel checks below.
 
 For a failure on the checkpoint-producing path, use Rust
 `advance_with_accepted_residual_diagnostic` instead of the report-only method.
-Both run the same training loop. AdamW already reads a model snapshot to
-report optimizer state in both modes. Only an advance also serializes each
-case's model and keeps its history for the study checkpoint. That host work
+Both run the same training loop. AdamW already reads a final model snapshot
+to report optimizer state in both modes. Before returning a case, Rust checks
+the snapshot revision against the study cursor, the optimizer controls and
+the accepted clock of every slot (zero for frozen slots). It compares each
+parameter's binary32 words with the independent final report readback in
+owner order, including signed zeros. A mismatch fails the study, not an
+earlier update: this check does not roll back submitted work or prove that
+two separate runs agree. Report-only SGD still needs no second readback.
+
+Only an advance also serializes each case's model and keeps its history
+for the study checkpoint. That host work
 can affect subsequent cases. The extra residual copy is still instrumentation,
 not proof of identical timing or a substitute for the ordinary resume test.
 
@@ -208,6 +281,74 @@ For additional row analyses, pass the verified `input_sha256` as the capture
 pin to the existing reader, or use `inspect_observation(directory, pin,
 check_residual_adds=True)` for a residual capture.
 
+### Were the same weights bound before backward?
+
+For a **full graph** observation before update N, use a reference checkpoint
+at N-1 from the same request. This is an offline comparison. It does not start
+a study, acquire a device or consume a diagnostic handle. First verify the
+complete file set as above. Retain the reference checkpoint's provenance
+separately. Do not re-encode any JSON.
+
+```python
+import json
+from pathlib import Path
+from spiraltorch import nn
+
+root = Path("private/run")
+study = nn.ByteCorpusStudy.from_json(Path("private/request.json").read_bytes())
+ref = study.checkpoint_from_json(Path("private/reference.json").read_bytes())
+result = json.loads(study.compare_forward_parameters(
+    ref, observation_json=(root / "observation.json").read_bytes(),
+    expected_sha256=observation_sha256,  # separately retained at collection
+    outcome_json=(root / "run-outcome.json").read_bytes(),
+    capture_json=(root / "capture.json").read_bytes(),
+))
+print(result["reference_relation"], result["guarded_graphs"], result["mismatches"])
+```
+
+Rust `ByteCorpusStudy::compare_forward_parameters` takes the same five
+arguments in that order. In WASM use
+`study.compareForwardParameters(ref, observationJson, pin, outcomeJson, captureJson)`
+with the original UTF-8 strings. All three return the same JSON string format.
+The comparison checks the receipt pin, the two consumed file hashes, selection,
+owner revision, graph order and slot layout. Rust also checks every activation
+shape and array length in lowered stage order, the guard counts and the full
+staging byte count. Exchanging batch and sequence axes is invalid even with
+the same number of words and a new receipt. Nonfinite activation bits remain
+readable evidence; the comparison does not certify their values.
+A completed outcome must embed the
+exact report bytes pinned by the receipt, with the expected request, case order
+and training revisions. It does not open the separate report file or validate
+final weights, activation semantics or the origin of a receipt. Limits are
+1 KiB for the receipt, 64 MiB for the outcome and 16 MiB for the encoded capture.
+
+`execution_counts` checks the v1 study schedule, not just the absolute model
+revision. Before update 2 with one validation batch and no intermediate
+evaluation, a fresh run has submitted three forwards and one backward.
+Restoring revision 1 submits just one forward and no backward. Restoring
+revision 0 skips the initial evaluation, so it submits two forwards and one
+backward. Each graph binds parameters once per local training revision;
+evaluation reuses that binding. These checks can reject a capture from a
+different schedule, not distinguish two runs with identical counters.
+
+- `immediate_resume_input`: the observed run started at N-1 and the input
+  checkpoint digest matches the reference's Rust serialization. A different
+  digest at this cursor is rejected.
+- `same_cursor_reference`: the observed run started from initialization or
+  an earlier cursor. Differences can already exist in the two trajectories.
+  This does **not** recover the observed run's N-1 owner state.
+
+The comparison counts raw f32 words, including zero signs, even on graphs
+listed in `guarded_graphs`. Each differing tensor reports its owner slot and
+first flat index, not the weight values. Contextual query tables are compared
+in their flattened graph order. `direct_model_slots_not_compared` excludes
+embeddings, direct geometry controls and any shared router. Equal words say
+nothing about those slots, optimizer state, or values read by shader lanes.
+An earlier submitted copy remains comparable after a later study error; check
+`run_status` independently. This is not an exact-resume or release gate.
+
+### Additional row analyses
+
 To inspect an already saved payload without starting a model or a GPU:
 
 ```sh
@@ -262,6 +403,93 @@ guards, and returns no numerical equality verdict if either value is
 nonfinite. The graph's revision can differ from the model's revision.
 Equal outputs do not prove equal inputs or a runtime fault. Edge-only
 captures lack these tensors and are rejected for this option.
+
+To check which copies of the **same tensor** agree in a single full graph:
+
+```sh
+python3 -ISB tools/byte_forward_observation.py "$dir" --expect-sha256 "$pin" --batch 0 --check-graph-copies
+python3 -ISB tools/inspect_byte_residual_rows.py graph.json --batch 0 --check-graph-copies
+```
+
+With a pinned study observation, `--check-graph-copies` also checks each graph's
+forward, input generation, local backward count and binding revision. A completed
+report fixes the observed validation schedule. If a later error prevented a report,
+the clock must fit at least one allowed schedule instead. A raw graph
+file alone has no study cursor: its copy check compares values, not execution
+identity. Only the Rust study can recompute the full validation schedule from
+the request. Equal counters cannot distinguish separate runs on that schedule.
+
+`graph_copies` covers every position of the selected batch in **all** blocks,
+independently of the row selected by `--block` and `--position`. It checks
+graph order and that the declared direct and graph-owned slots partition the
+model parameter list. It does not authenticate the supplied model or check
+the parameter values. The three comparisons have different meanings:
+
+- `pre_to_qkv`: each block's final pre-graph prediction versus the input
+  bound to its fused QKV projection. This is a producer and its consumer.
+- `embedding_sum_consumers`: with geometry, the projection and first pre
+  graph both bind the token-plus-position sum.
+- `wave_consumers`: with contextual routing, each later query graph binds
+  the same wave features as query graph zero. A single query graph has no
+  peer. The geometry projection output **precedes** the wave transform and
+  is not a reference for its values.
+
+For each pair, `word_differences` includes signed-zero changes; `signed_zero_only`
+counts that subset. The first difference gives a zero-based position and
+channel. A nonzero whole-graph guard or a nonfinite endpoint in the selected
+batch makes the affected comparison `null`, not a match. Agreement between
+two consumers cannot detect identical corruption of both or establish what
+either kernel read at dispatch time. No computation is replayed.
+
+### Residual hypotheses without a direct edge capture
+
+For a **full graph**, compare the two possible skip values at every position
+of one block and batch. Both readers accept the same option:
+
+```sh
+python3 -ISB tools/inspect_byte_residual_rows.py graph.json --block 0 --batch 0 --check-graph-residuals
+python3 -ISB tools/byte_forward_observation.py "$dir" --expect-sha256 "$pin" --block 0 --batch 0 --check-graph-residuals
+```
+
+In Rust, the first add feeds both the feed-forward input copy and the skip
+around that graph. The full graph stores neither standalone sum. The reader
+uses the input **bound** to the pre graph as a proxy for the block input,
+not the pre graph's normalized output. It compares two hypotheses:
+
+- `reference`: add the projected attention prediction to that pre input.
+- `feed_input`: use the word actually bound as the feed graph's input.
+
+Add the recorded final feed prediction to each candidate and compare with
+the next block's pre input, or the head input for the last block. Round each
+addition separately to binary32, nearest ties to even. This holds the feed
+prediction fixed; it does **not** run the feed graph on a replacement input.
+
+`graph_residuals.comparison.counts` partitions the selected batch's words:
+
+| Count | Interpretation under that reference arithmetic |
+| --- | --- |
+| `same_both_match` | Same candidate word, matching successor. |
+| `different_both_match` | Different candidates, indistinguishable after the second rounding. |
+| `reference_only`, `feed_input_only` | Only the named candidate matches. |
+| `neither_other_skip_possible` | Neither matches, but another finite binary32 skip would. |
+| `no_finite_skip` | No finite skip added to the recorded feed output could round to this successor. |
+| `first_sum_overflow` | The first reference addition overflowed; the two candidates are not compared. |
+
+`first_by_kind` gives one witness per category except `same_both_match`.
+`zero_skip` counts zero words in each candidate. `shared_matches` counts
+positions/channels where the bound word is zero and that **same signed zero**
+also explains the successor. Of these, `reference_disagrees` counts only those
+where the finite reference skip would not. For example, adding either 9 or
+0 to 2^30 gives the same binary32 result. A match does not prove a zero
+producer. Signed zeros are distinguished and subnormals are not flushed.
+
+A nonzero guard on any involved graph or a nonfinite selected endpoint
+makes the comparison `null`. The raw sums and direct copy differences stay
+`null` even when both candidates match. A discrepancy could involve a
+binding, the arithmetic model, or a different operation. Use
+`--check-residual-adds` for direct edge captures instead.
+
+### Attention and downstream inputs
 
 To inspect the attention boundary in an existing full graph, use either
 the raw capture or the directory with its separately retained receipt digest:

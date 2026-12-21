@@ -15,11 +15,18 @@ const web = typeof imported.default === 'function';
 const M = web ? imported : (imported.default ?? imported);
 if (web) await M.default({module_or_path: fs.readFileSync(modulePath.replace(/\.js$/, '_bg.wasm'))});
 const gpu = features === 'webgpu';
-for (const name of ['ResidentByteInference', 'ResidentByteServing', 'ResidentByteCandidate']) {
+for (const name of ['ResidentByteInference', 'ResidentByteServing', 'ResidentByteCandidate',
+                    'ByteCorpusBoundaryObservation']) {
   assert((typeof M[name] === 'function') === gpu, `${name} feature mismatch`);
 }
 assert((typeof M.ByteCorpusModelArtifact.prototype.restoreWebGpu === 'function') === gpu, 'restore feature mismatch');
 assert((typeof M.ByteCorpusStudy.prototype.advanceWebGpu === 'function') === gpu, 'study feature mismatch');
+assert((typeof M.ByteCorpusStudy.prototype.advanceWebGpuWithRetainedBoundary === 'function') === gpu,
+  'retained advance feature mismatch');
+if (gpu) {
+  assert(typeof M.ByteCorpusBoundaryObservation.prototype.readBoundaryJson === 'function',
+    'missing deferred owner read');
+}
 assert((typeof M.ByteCorpusServingGate.prototype.bootstrapWebGpu === 'function') === gpu, 'gate feature mismatch');
 const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
 const checks = await cpuChecks(M, fixture);

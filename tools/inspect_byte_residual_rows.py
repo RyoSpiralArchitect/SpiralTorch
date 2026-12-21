@@ -255,11 +255,11 @@ def _graph_activation(payload, name, stage, batch, feed_shape, *, packed=False):
         and stage < len(shapes) == len(buffers),
         f"missing {name} activation",
     )
-    if name != "head":
+    if name.endswith((".attention.qkv", ".attention.output")):
         # QKV and the output projection are each a single Linear in the decoder.
         require(len(shapes) == 2, "expected one attention projection")
         validate_shape(shapes[1])
-        if not packed:
+        if name.endswith(".attention.output"):
             require(shapes[1] == feed_shape, "attention output and residual layouts differ")
     validate_shape(shapes[0])
     validate_shape(shapes[stage])
@@ -303,6 +303,135 @@ def _graph_activation(payload, name, stage, batch, feed_shape, *, packed=False):
         graph_submitted_forward=g["submitted_forward"],
         graph_parameter_revision=g["parameter_revision"],
     )
+
+
+def _compare_copies(left, right):
+    a, x = left
+    b, y = right
+    require(a["width"] == b["width"], "copy endpoint widths differ")
+    if x is None or y is None:
+        return None
+    width = a["width"]
+    size = a["positions"] * width
+    start = a["batch"] * size
+    first = None
+    different = zero_signs = 0
+    for i in range(start, start + size):
+        if x[i] != y[i]:
+            different += 1
+            if (x[i] | y[i]) == 0x80000000:
+                zero_signs += 1
+            if first is None:
+                pos, channel = divmod(i - start, width)
+                first = {"position": pos, "channel": channel}
+    return {
+        "words_checked": size,
+        "word_differences": different,
+        "signed_zero_only": zero_signs,
+        "first_difference": first,
+    }
+
+
+def _check_copy_roster(payload, blocks, geometry, queries):
+    # The direct slots are the two embeddings plus, when present, decay,
+    # phase, one gain per block and any non-contextual router tables.
+    owner = payload.get("model_parameter_shapes")
+    direct = payload.get("direct_model_slots")
+    count = 4 + blocks if geometry else 2
+    require(
+        type(owner) is list
+        and type(direct) is list
+        and direct[:2] == [0, 1]
+        and (len(direct) == count or (geometry and not queries and len(direct) == count + blocks)),
+        "direct parameter slots disagree with captured geometry",
+    )
+    seen = bytearray(len(owner))
+    for slots in [direct, *(g.get("model_slots") for g in payload["graphs"])]:
+        require(type(slots) is list, "missing graph parameter slots")
+        for slot in slots:
+            require(
+                word(slot) and slot < len(seen) and not seen[slot], "invalid or repeated model slot"
+            )
+            seen[slot] = 1
+    require(all(seen), "incomplete model slot coverage")
+
+
+def _decoder_graphs(payload):
+    # Match the ordered plan in ByteDecoderGraphDiagnostic. Never infer a
+    # source from equal widths or compare local counters across graphs.
+    graphs = payload["graphs"]
+    require(1 <= len(graphs) <= 256, "invalid graph count")
+    names = [g.get("name") for g in graphs]
+    require(all(type(n) is str for n in names), "missing graph name")
+    blocks = sum(n.endswith(".pre") for n in names)
+    geometry = names[0] == "geometry.projection"
+    queries = any(n.startswith("geometry.query.") for n in names)
+    expected = ["geometry.projection"] if geometry else []
+    if queries:
+        require(geometry, "query graphs without geometry")
+        expected.extend(f"geometry.query.{i}" for i in range(blocks))
+    for i in range(blocks):
+        expected.extend(
+            f"block.{i}.{part}"
+            for part in ("pre", "attention.qkv", "attention.output", "feed_forward")
+        )
+    require(blocks and names == [*expected, "head"], "missing or reordered decoder graph")
+    _check_copy_roster(payload, blocks, geometry, queries)
+    by_name = {g["name"]: g.get("diagnostic") for g in graphs}
+    require(all(type(g) is dict for g in by_name.values()), "missing graph diagnostic")
+    return by_name, blocks, geometry, queries
+
+
+def _endpoint(payload, by_name, name, batch, feed_shape, terminal, layout):
+    shapes = by_name[name].get("activation_shapes")
+    require(type(shapes) is list and len(shapes) >= 2, f"missing {name} stage")
+    stage = len(shapes) - 1 if terminal else 0
+    info, words = _graph_activation(payload, name, stage, batch, feed_shape)
+    require(layout is None or shapes[stage] == layout, f"{name} copy layout differs")
+    return info, words
+
+
+def _graph_copies(payload, batch, feed_shape):
+    by_name, blocks, geometry, queries = _decoder_graphs(payload)
+    sites, comparisons = {}, []
+
+    def endpoint(name, terminal=False, layout=None):
+        info, words = _endpoint(payload, by_name, name, batch, feed_shape, terminal, layout)
+        key = name + (".prediction" if terminal else ".input")
+        sites[key] = info
+        return key, (info, words)
+
+    def compare(kind, left, right):
+        comparisons.append(
+            {
+                "kind": kind,
+                "left": left[0],
+                "right": right[0],
+                "comparison": _compare_copies(left[1], right[1]),
+            }
+        )
+
+    if geometry:
+        compare(
+            "embedding_sum_consumers",
+            endpoint("geometry.projection", layout=feed_shape),
+            endpoint("block.0.pre", layout=feed_shape),
+        )
+    if queries:
+        # Query projections share the *wave* output, not the preceding
+        # geometry projection's output. Only its layout is preserved.
+        wave_shape = by_name["geometry.projection"]["activation_shapes"][-1]
+        validate_shape(wave_shape)
+        first = endpoint("geometry.query.0", layout=wave_shape)
+        for i in range(1, blocks):
+            compare("wave_consumers", first, endpoint(f"geometry.query.{i}", layout=wave_shape))
+    for i in range(blocks):
+        compare(
+            "pre_to_qkv",
+            endpoint(f"block.{i}.pre", terminal=True),
+            endpoint(f"block.{i}.attention.qkv"),
+        )
+    return {"batch": batch, "blocks": blocks, "sites": sites, "comparisons": comparisons}
 
 
 def _head_position_spans(payload, stage, batch, feed_shape):
@@ -495,6 +624,119 @@ def _flush_choices(w):
     return (w,)
 
 
+def _finite_skip_possible(feed, successor):
+    """Can adding any finite binary32 word to feed round to successor?"""
+    # The rounding cell translated by -feed contains the exact difference.
+    # Only its two bracketing floats can be needed. Test the nearest and
+    # both neighbors, including max finite on overflow and both zero signs.
+    nearest = _add_rne(successor, feed ^ 0x80000000)
+    if nearest & 0x7FFFFFFF == 0:
+        candidates = (0, 0x80000000)
+    else:
+        candidates = (nearest, nearest - 1, nearest + 1)
+    return any(
+        (w & 0x7FFFFFFF) < 0x7F800000 and _add_rne(w, feed) == successor for w in candidates
+    )
+
+
+def _graph_residuals(payload, block, batch, shape):
+    by_name, blocks, _, _ = _decoder_graphs(payload)
+    prefix = f"block.{block}"
+    successor = "head" if block + 1 == blocks else f"block.{block + 1}.pre"
+    # These are graph bindings and terminal predictions, not copies of
+    # the standalone residual tensors in ResidualTape.
+    sites, buffers = {}, []
+    for name, terminal in (
+        (prefix + ".pre", False),
+        (prefix + ".attention.output", True),
+        (prefix + ".feed_forward", False),
+        (prefix + ".feed_forward", True),
+        (successor, False),
+    ):
+        info, values = _endpoint(payload, by_name, name, batch, shape, terminal, shape)
+        sites[name + (".prediction" if terminal else ".input")] = info
+        buffers.append(values)
+    result = {
+        "block": block,
+        "batch": batch,
+        "successor": successor,
+        "sites": sites,
+        "reference": "binary32_round_to_nearest_ties_even",
+        "comparison": None,
+    }
+    if any(values is None for values in buffers):
+        return result
+
+    _, length, width = shape
+    size = length * width
+    start = batch * size
+    counts = dict(
+        same_both_match=0,
+        different_both_match=0,
+        reference_only=0,
+        feed_input_only=0,
+        neither_other_skip_possible=0,
+        no_finite_skip=0,
+        first_sum_overflow=0,
+    )
+    first = {}
+    differences = zero_signs = 0
+    zero = dict(reference_words=0, feed_input_words=0, shared_matches=0, reference_disagrees=0)
+    for i in range(start, start + size):
+        x, attention, bound, feed, actual = (values[i] for values in buffers)
+        ref = _add_rne(x, attention)
+        via_bound = _add_rne(bound, feed)
+        # A zero at the feed binding alone says nothing about the bypass.
+        # Use that same signed word for the hypothetical second addition.
+        zero["reference_words"] += (ref & 0x7FFFFFFF) == 0
+        if (bound & 0x7FFFFFFF) == 0:
+            zero["feed_input_words"] += 1
+            if via_bound == actual:
+                zero["shared_matches"] += 1
+        via_ref = None
+        if ref & 0x7FFFFFFF == 0x7F800000:
+            kind = "first_sum_overflow"
+        else:
+            differences += ref != bound
+            zero_signs += (ref | bound) == 0x80000000 and ref != bound
+            via_ref = _add_rne(ref, feed)
+            if via_ref == actual == via_bound:
+                kind = "same_both_match" if ref == bound else "different_both_match"
+            elif via_ref == actual:
+                kind = "reference_only"
+            elif via_bound == actual:
+                kind = "feed_input_only"
+                zero["reference_disagrees"] += (bound & 0x7FFFFFFF) == 0
+            elif _finite_skip_possible(feed, actual):
+                kind = "neither_other_skip_possible"
+            else:
+                kind = "no_finite_skip"
+        counts[kind] += 1
+        if kind != "same_both_match" and kind not in first:
+            position, channel = divmod(i - start, width)
+            first[kind] = {
+                "position": position,
+                "channel": channel,
+                "pre_input_bits": x,
+                "projected_attention_bits": attention,
+                "reference_skip_bits": ref,
+                "feed_input_bits": bound,
+                "feed_output_bits": feed,
+                "via_reference_bits": via_ref,
+                "via_feed_input_bits": via_bound,
+                "successor_input_bits": actual,
+            }
+    result["comparison"] = {
+        "words_checked": size,
+        "finite_first_sum_word_differences": differences,
+        "signed_zero_only": zero_signs,
+        "zero_skip": zero,
+        "counts": counts,
+        "first_by_kind": first,
+    }
+    return result
+
+
 def _difference_kind(left, right, expected, actual):
     if expected & 0x7FFFFFFF == 0x7F800000:
         return "reference_overflow"
@@ -583,6 +825,8 @@ def summarize(
     head_input_rms=False,
     check_residual_adds=False,
     check_attention_values=False,
+    check_graph_copies=False,
+    check_graph_residuals=False,
     paired_input_scales=None,
 ):
     require(
@@ -603,15 +847,18 @@ def summarize(
     require(type(head_input_rms) is bool, "head_input_rms must be boolean")
     require(type(check_residual_adds) is bool, "check_residual_adds must be boolean")
     require(type(check_attention_values) is bool, "check_attention_values must be boolean")
+    require(type(check_graph_copies) is bool, "check_graph_copies must be boolean")
+    require(type(check_graph_residuals) is bool, "check_graph_residuals must be boolean")
     raw = {}
     sites = dict.fromkeys(SITES)
     extra = {}
     if payload["schema"] == ACCEPTED_EDGES:
         ce = payload.get("accepted_ce_f32_bits")
-        require(word(ce) and math.isfinite(f32_from_bits(ce)), "invalid accepted loss")
+        require(word(ce) and 0 <= f32_from_bits(ce) < math.inf, "invalid accepted loss")
         extra["accepted_ce_f32_bits"] = ce
     else:
         require("accepted_ce_f32_bits" not in payload, "unexpected post-acceptance loss")
+        require("selected_update" not in payload, "unexpected post-acceptance update")
 
     def capture(name, shape, data, scope, guards):
         require(type(guards) is list and guards and all(map(word, guards)), "invalid guard words")
@@ -622,6 +869,8 @@ def summarize(
         require(
             compare_feed_channels_at is None
             and head_position_spans_at is None
+            and not check_graph_copies
+            and not check_graph_residuals
             and not check_attention_values,
             "residual edges do not contain stage or parameter values",
         )
@@ -698,6 +947,10 @@ def summarize(
             )
         if check_attention_values:
             extra["attention_values"] = _attention_values(payload, block, batch, shape)
+        if check_graph_copies:
+            extra["graph_copies"] = _graph_copies(payload, batch, shape)
+        if check_graph_residuals:
+            extra["graph_residuals"] = _graph_residuals(payload, block, batch, shape)
         if head_input_rms or paired_input_scales is not None:
             head = _graph_activation(payload, "head", 0, batch, shape)
         if paired_input_scales is not None:
@@ -765,9 +1018,14 @@ def decode_payload(raw):
     def finite(token):
         value = float(token)
         require(math.isfinite(value), "nonfinite JSON number")
+        if value == 0 and any(c in "123456789" for c in token.lower().partition("e")[0]):
+            raise ValueError("nonzero JSON number underflows float64")
         return value
 
-    return json.loads(raw, object_pairs_hook=fields, parse_constant=invalid, parse_float=finite)
+    return json.loads(
+        raw, object_pairs_hook=fields, parse_constant=invalid, parse_float=finite,
+        parse_int=lambda token: -0.0 if token == "-0" else int(token),
+    )
 
 
 def read_payload(path, expected=None):
@@ -783,6 +1041,16 @@ def main():
     )
     parser.add_argument("--batch", type=int, default=0)
     parser.add_argument("--position", type=int, default=0)
+    parser.add_argument(
+        "--check-graph-copies",
+        action="store_true",
+        help="check pre-to-QKV and shared geometry input copies across all blocks of --batch",
+    )
+    parser.add_argument(
+        "--check-graph-residuals",
+        action="store_true",
+        help="compare hypothetical skips against the successor's input (full graph only)",
+    )
     parser.add_argument(
         "--check-attention-values",
         action="store_true",
@@ -832,6 +1100,8 @@ def main():
             head_input_rms=args.head_input_rms,
             check_residual_adds=args.check_residual_adds,
             check_attention_values=args.check_attention_values,
+            check_graph_copies=args.check_graph_copies,
+            check_graph_residuals=args.check_graph_residuals,
             paired_input_scales=args.paired_input_scales,
         )
     except (OSError, ValueError, RecursionError) as error:

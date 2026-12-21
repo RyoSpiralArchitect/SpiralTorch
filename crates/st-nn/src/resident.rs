@@ -52,7 +52,7 @@ pub use byte_study::{
 };
 #[cfg(feature = "wgpu")]
 pub use byte_study::{
-    ByteCorpusBoundaryObservation, ByteCorpusFeedVjpReadback,
+    ByteCorpusBoundaryObservation, ByteCorpusBoundarySegmentObservation, ByteCorpusFeedVjpReadback,
     ByteCorpusForwardDiagnosticObservation, ByteCorpusGeneration, ByteCorpusPreparedAdvance,
     ByteCorpusResidualSegmentObservation, ByteEmbeddingObservation, ByteEmbeddingViews,
 };

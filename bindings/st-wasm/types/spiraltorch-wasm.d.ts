@@ -1510,13 +1510,35 @@ declare module "spiraltorch-wasm" {
         readonly gradientClipRecipeJson: string;
         checkpointSizeBound(): number;
         checkpointFromJson(input: string): ByteCorpusStudyCheckpoint;
+        /** Canonical model JSON including any optimizer state. No device required. */
+        caseCheckpointJson(checkpoint: ByteCorpusStudyCheckpoint, case_name: string): string;
+        /** Host-only preflight for retaining the owner before update N (N >= 2). */
+        validateRetainedAdvance(case_name: string, before_update: number): void;
+        /** Host-only raw staging budget for a portable forward comparison. */
+        forwardComparisonCaptureBytes(case_name: string): number;
+        /** Original UTF-8 files only. Returns a diagnostic JSON string without WebGPU. */
+        compareForwardParameters(checkpoint: ByteCorpusStudyCheckpoint, observation_json: string, expected_sha256: string, outcome_json: string, capture_json: string): string;
         /** Pure Rust preflight; pass opaque checkpoint JSON without reserializing it. */
         selectFeedVjpDiagnostic(case_name: string, update: number, block: number, max_bytes?: number | null, resume_json?: string | null): ByteCorpusFeedVjpSelection;
         caseArtifact(checkpoint: ByteCorpusStudyCheckpoint, case_name: string, inference_policy: string): ByteCorpusModelArtifact;
         checkpointCandidates(): ByteCorpusCheckpointCandidates;
         validateArtifact(checkpoint: ByteCorpusStudyCheckpoint, artifact: ByteCorpusModelArtifact): void;
         advanceWebGpu(stop_after: number): Promise<ByteCorpusStudySegment>;
+        /** WebGPU only. Fresh full advance with one earlier owner retained for a deferred read. */
+        advanceWebGpuWithRetainedBoundary(case_name: string, before_update: number): Promise<ByteCorpusBoundaryObservation>;
         resumeWebGpu(checkpoint: ByteCorpusStudyCheckpoint, stop_after: number): Promise<ByteCorpusStudySegment>;
+        free(): void;
+    }
+
+    /** WebGPU only. Save the outcome and any terminal checkpoint before reading. */
+    export class ByteCorpusBoundaryObservation {
+        private constructor();
+        readonly runOutcomeJson: string;
+        readonly reportJson: string | undefined;
+        /** Each access returns a new handle on success. Free it separately. */
+        readonly checkpoint: ByteCorpusStudyCheckpoint | undefined;
+        /** Earlier single-model JSON. Consumes the retained owner even on failure. */
+        readBoundaryJson(): Promise<string>;
         free(): void;
     }
 

@@ -30,6 +30,13 @@ pub use training::{
 };
 
 pub const BYTE_LM_VOCAB: usize = 256;
+
+// Validate each CE before averaging, accepting a history or selecting a model.
+// Preserve both signed zeros for exact comparisons across resume boundaries.
+pub(super) fn valid_ce(ce: f32) -> bool {
+    ce.is_finite() && ce >= 0.
+}
+
 /// Combined graph-diagnostic staging payload ceiling, not a peak host-memory bound.
 pub const BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_GRAPHS: usize = 256;
@@ -166,6 +173,13 @@ pub struct ByteDecoderPlan {
     parameters: ByteDecoderParameterLayout,
 }
 
+/// Compact metadata in capture order, without retaining the lowered weights.
+#[derive(Default)]
+pub(super) struct DiagnosticGraphLayout {
+    pub(super) words: usize,
+    pub(super) activations: Vec<Vec<NdLayout>>,
+}
+
 fn freeze_table(table: &Tensor) -> Result<GraphParameter, InferenceError> {
     let shape = table.shape();
     let table = table.to_layout(Layout::RowMajor)?;
@@ -251,6 +265,40 @@ impl ByteDecoderPlan {
                 head: offset..end,
             },
         })
+    }
+
+    /// Include only graph-bound state, not embeddings or direct geometry slots.
+    pub(super) fn diagnostic_graph_layout(&self) -> Result<DiagnosticGraphLayout, InferenceError> {
+        let mut layout = DiagnosticGraphLayout::default();
+        let mut count = |graph: GraphDefinition| -> Result<(), InferenceError> {
+            layout.words = graph
+                .forward_diagnostic_lengths()
+                .try_fold(layout.words, usize::checked_add)
+                .ok_or(InferenceError::PortableAddressSpace)?;
+            layout.activations.push(graph.layouts().to_vec());
+            Ok(())
+        };
+        if let Some(geometry) = &self.geometry {
+            count(geometry.projection().graph_definition()?)?;
+            if let Some(mixture) = geometry.mixture() {
+                // Only contextual routing binds its logits in a graph.
+                for (projection, logits) in
+                    mixture.query_projections().iter().zip(mixture.raw_logits())
+                {
+                    count(geometry::query_graph(projection, logits)?)?;
+                }
+            }
+        }
+        for block in &self.blocks {
+            let (pre, attention, feed) = block.plan_parts();
+            count(pre.graph_definition()?)?;
+            for graph in attention.graph_parts()? {
+                count(graph)?;
+            }
+            count(feed.graph_definition()?)?;
+        }
+        count(self.head.graph_definition()?)?;
+        Ok(layout)
     }
 
     pub fn input_layout(&self) -> &NdLayout {

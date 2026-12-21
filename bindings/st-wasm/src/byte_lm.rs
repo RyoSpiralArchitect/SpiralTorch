@@ -16,7 +16,7 @@ pub use feed_vjp::WasmByteFeedVjpSelection;
 #[cfg(feature = "webgpu")]
 mod gpu;
 #[cfg(feature = "webgpu")]
-pub use gpu::{WasmByteCandidate, WasmByteInference, WasmByteServing};
+pub use gpu::{WasmByteBoundaryObservation, WasmByteCandidate, WasmByteInference, WasmByteServing};
 
 #[wasm_bindgen(inline_js = r#"
 const byteLmCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
@@ -125,6 +125,71 @@ impl WasmByteStudy {
         })
     }
 
+    /// The same canonical model JSON as a retained owner, including optimizer state.
+    #[wasm_bindgen(js_name = caseCheckpointJson)]
+    pub fn case_checkpoint_json(
+        &self,
+        checkpoint: &WasmByteCheckpoint,
+        case_name: JsString,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .case_checkpoint(
+                &checkpoint.inner,
+                &text(&case_name, BYTE_CORPUS_STUDY_MAX_BYTES, "case name")?,
+            )
+            .map_err(js_error)?
+            .to_json()
+            .map_err(js_error)
+    }
+
+    /// Validate the selection without obtaining a device or running a reference.
+    #[wasm_bindgen(js_name = validateRetainedAdvance)]
+    pub fn validate_retained_advance(
+        &self,
+        case_name: JsString,
+        before_update: js_sys::Number,
+    ) -> Result<(), JsValue> {
+        self.retained_selection(case_name, before_update).map(drop)
+    }
+
+    /// Raw staging bytes guaranteed to fit the comparison reader, without WebGPU.
+    #[wasm_bindgen(js_name = forwardComparisonCaptureBytes)]
+    pub fn forward_comparison_capture_bytes(&self, case_name: JsString) -> Result<usize, JsValue> {
+        self.inner
+            .forward_comparison_capture_bytes(&text(
+                &case_name,
+                BYTE_CORPUS_STUDY_MAX_BYTES,
+                "case name",
+            )?)
+            .map_err(js_error)
+    }
+
+    /// Compare original saved files in Rust without acquiring WebGPU.
+    #[wasm_bindgen(js_name = compareForwardParameters)]
+    pub fn compare_forward_parameters(
+        &self,
+        checkpoint: &WasmByteCheckpoint,
+        observation_json: JsString,
+        expected_sha256: JsString,
+        outcome_json: JsString,
+        capture_json: JsString,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .compare_forward_parameters(
+                &checkpoint.inner,
+                text(&observation_json, 1024, "observation receipt")?.as_bytes(),
+                &text(&expected_sha256, 64, "observation pin")?,
+                json(&outcome_json)?.as_bytes(),
+                text(
+                    &capture_json,
+                    ByteCorpusStudy::FORWARD_COMPARISON_MAX_JSON_BYTES,
+                    "graph capture",
+                )?
+                .as_bytes(),
+            )
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = caseArtifact)]
     pub fn case_artifact(
         &self,
@@ -164,6 +229,21 @@ impl WasmByteStudy {
         self.inner
             .validate_artifact(&checkpoint.inner, &artifact.inner)
             .map_err(js_error)
+    }
+}
+
+impl WasmByteStudy {
+    fn retained_selection(
+        &self,
+        case_name: JsString,
+        before_update: js_sys::Number,
+    ) -> Result<(String, usize), JsValue> {
+        let case = text(&case_name, BYTE_CORPUS_STUDY_MAX_BYTES, "case name")?;
+        let update = crate::utils::js_u32(before_update.as_ref(), "before_update")? as usize;
+        self.inner
+            .validate_retained_advance(&case, update)
+            .map_err(js_error)?;
+        Ok((case, update))
     }
 }
 
