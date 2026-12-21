@@ -1,7 +1,7 @@
 use super::*;
 use std::borrow::Cow;
 mod axis_fit;
-mod expansion;
+pub(in crate::causal_lm) mod expansion;
 mod role;
 pub use axis_fit::{CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions};
 pub use role::{

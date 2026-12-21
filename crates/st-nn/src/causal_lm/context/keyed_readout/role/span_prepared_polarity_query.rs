@@ -162,9 +162,7 @@ impl NativeCausalLmSpanKeySelector {
         horizon: usize,
     ) -> CausalLmResult<NativeCausalLmPreparedPolarityQuery> {
         self.polarity_query_input_count(head, inv, ids.len(), horizon)?;
-        if ids.iter().any(|&id| id >= head.payload.runtime.vocabulary) {
-            return Err("suffix contains a token outside the model vocabulary".into());
-        }
+        head.validate_inventory_suffix(ids)?;
         let p = head.query_span(inv.policy.query())?;
         let (layout, candidates) = Layout::inspect(inv, ids, p, true);
         let projection = candidates
@@ -230,6 +228,7 @@ impl NativeCausalLmPreparedPolarityQuery {
                 "selector does not belong to the prepared polarity query's source fit".into(),
             );
         }
+        readout.query_span(self.layout.policy.query())?;
         let selection = self
             .projection
             .as_ref()

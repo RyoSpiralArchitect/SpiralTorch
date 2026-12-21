@@ -189,6 +189,65 @@ fn parameter_free_branches_preserve_identity_residual_and_rebind_after_update() 
     assert_eq!(read(forward.prediction()), [-2.75, 0., 2.5, -6.]);
 }
 
+#[test]
+fn odd_residual_tail_preserves_strided_input_and_offset_cotangent() {
+    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+        eprintln!("st-resident-device-v1 skipped");
+        return;
+    }
+    let (runtime, _) = st_backend_wgpu::runtime::ensure_default_runtime_blocking(
+        "residual.attention.strided_tail",
+    )
+    .unwrap();
+    let info = runtime.adapter_info();
+    assert_ne!(format!("{:?}", info.device_type), "Cpu");
+    eprintln!(
+        "st-resident-device-v1 backend={:?} type={:?}",
+        info.backend, info.device_type
+    );
+    // 33 elements: two visit masks, with an inactive peer checking the tail.
+    // Zero weights and a unit output bias give y = (x+1) + relu(x+1).
+    let layout = NdLayout::contiguous(&[1, 11, 3]).unwrap();
+    let branch = InferencePlan::from_operations(layout.clone(), vec![InferenceOp::Relu]).unwrap();
+    let weight = Tensor::zeros(3, 3).unwrap();
+    let zero = row(3, 0.);
+    let one = row(3, 1.);
+    let mut projections = [(&weight, &zero); 4];
+    projections[3].1 = &one;
+    let attention =
+        AttentionInferencePlan::from_parameters(layout, 1, AttentionMask::None, projections)
+            .unwrap();
+    let mut model = ResidualAttentionPlan::from_plans(&branch, &attention, &branch)
+        .unwrap()
+        .compile_training_wgpu(runtime)
+        .unwrap();
+    let device = model.tensor_device();
+    let values: Vec<_> = (0..33)
+        .map(|i| if i % 2 == 0 { i as f32 } else { -2. - i as f32 })
+        .collect();
+    let input = device
+        .upload(&[1, 3, 11], &values)
+        .unwrap()
+        .permute(&[0, 2, 1])
+        .unwrap();
+    let seeds: Vec<_> = (0..36).map(|i| i as f32).collect();
+    let seed = device
+        .upload(&[1, 12, 3], &seeds)
+        .unwrap()
+        .narrow(1, 1, 11)
+        .unwrap();
+    let pass = model.forward(&input, None, None).unwrap();
+    let vjp = model.backward(&pass, &seed).unwrap();
+    let y = read(pass.prediction());
+    let dx = read(vjp.input_gradient());
+    for i in 0..33 {
+        let shifted = values[(i % 3) * 11 + i / 3] + 1.;
+        let scale = if shifted > 0. { 2. } else { 1. };
+        assert_eq!(y[i], shifted * scale, "prediction[{i}]");
+        assert_eq!(dx[i], seeds[i + 3] * scale, "input gradient[{i}]");
+    }
+}
+
 fn overflow_model(runtime: WgpuRuntime, output_failure: bool) -> ResidentResidualAttentionTraining {
     let layout = NdLayout::contiguous(&[1, 1, 1]).unwrap();
     let linear = |weight, bias| InferenceOp::Linear {

@@ -72,6 +72,123 @@ fn canonical_recipe_fails_closed_and_only_changes_supported_columns() {
 }
 
 #[test]
+fn delegate_accepts_resolved_delta_below_the_parent_loss_ulp() {
+    for mut logits in [[0., 2_f32.powi(60)], [10., 2_f32.powi(58)]] {
+        let bank = [Case {
+            prompt: [1; 32],
+            decisions: vec![Decision {
+                hidden: vec![0.],
+                logits: Tensor::from_vec(1, 2, logits.to_vec()).unwrap().into(),
+                target: 0,
+            }],
+        }];
+        let fit = fit(
+            &bank,
+            &identity('a'),
+            &identity('b'),
+            &identity('c'),
+            policy(),
+            1,
+            2,
+            DelegateFeatures::Bias,
+            16.,
+        )
+        .unwrap();
+        assert_eq!(fit.report.gain, 16.);
+        fit.response.unwrap().apply(&[0.], &mut logits).unwrap();
+        let deployed = f64::from(logits[1]) - f64::from(logits[0]);
+        assert_eq!(fit.report.deployed_mean_nll, deployed);
+        assert_eq!(
+            fit.report.regularized_loss,
+            (f64::from(logits[1]) - (f64::from(logits[0]) - 4.))
+        );
+        assert_eq!(fit.report.mean_nll_change, -16.);
+        assert_eq!(fit.report.regularized_loss_change, -12.);
+    }
+}
+
+#[test]
+fn delegate_never_reports_a_rounded_regression_for_a_winning_trial() {
+    let bank = [Case {
+        prompt: [1; 32],
+        decisions: (0..4)
+            .map(|i| Decision {
+                hidden: vec![0.],
+                logits: Tensor::from_vec(
+                    1,
+                    2,
+                    if i < 3 {
+                        vec![0., 2_f32.powi(60)]
+                    } else {
+                        vec![255., 0.]
+                    },
+                )
+                .unwrap()
+                .into(),
+                target: usize::from(i == 3),
+            })
+            .collect(),
+    }];
+    let fit = fit(
+        &bank,
+        &identity('a'),
+        &identity('b'),
+        &identity('c'),
+        policy(),
+        1,
+        2,
+        DelegateFeatures::Bias,
+        4.,
+    )
+    .unwrap();
+    assert!(fit.response.is_some());
+    let r = fit.report;
+    assert!(r.mean_nll_change < r.regularized_loss_change && r.regularized_loss_change < 0.);
+    assert!(r.deployed_mean_nll <= r.regularized_loss && r.regularized_loss <= r.before_mean_nll);
+}
+
+#[test]
+fn delegate_budget_depends_on_the_requested_feature_width() {
+    let capture = CapturePlan::Dense;
+    let targets: Vec<_> = (0..16).collect();
+    capture.check_collection(&[], &targets).unwrap();
+    let bank = [Case {
+        prompt: [1; 32],
+        decisions: targets
+            .into_iter()
+            .map(|target| Decision {
+                hidden: vec![0.; MAX_WIDTH],
+                logits: capture
+                    .capture(Tensor::from_vec(1, 33, vec![0.; 33]).unwrap())
+                    .unwrap(),
+                target,
+            })
+            .collect(),
+    }];
+    assert!(capture
+        .check_collection(&bank, &(16..32).collect::<Vec<_>>())
+        .is_ok());
+    assert!(capture
+        .check_collection(&bank, &(16..33).collect::<Vec<_>>())
+        .is_err());
+    let propose = |mode| {
+        fit(
+            &bank,
+            &identity('a'),
+            &identity('b'),
+            &identity('c'),
+            policy(),
+            MAX_WIDTH,
+            33,
+            mode,
+            1.,
+        )
+    };
+    assert!(propose(DelegateFeatures::Bias).unwrap().response.is_some());
+    assert!(propose(DelegateFeatures::HiddenAffine).is_err());
+}
+
+#[test]
 fn fitted_direction_and_grid_optimum_match_independent_dense_objective() {
     let ds = [
         (vec![1., -0.5], vec![-0.3, 0.2, 0.7, 1.2], 1usize, 0.5),

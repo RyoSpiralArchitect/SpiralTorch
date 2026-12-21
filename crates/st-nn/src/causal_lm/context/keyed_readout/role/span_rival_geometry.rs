@@ -156,9 +156,17 @@ impl NativeCausalLmSpanKeySelector {
             policy,
         )?;
         let mut positive = Vec::new();
+        let mut total = CausalLmSpanMarkerWork::default();
         for (i, c) in plan.cases.iter().enumerate() {
             let (prefix, keys, y) = c.observe(policy, span, model.config.vocabulary)?;
             if y < 3 {
+                self.preflight_projection(
+                    model,
+                    &keys,
+                    [&prefix, &c.header_ids],
+                    span.start,
+                    &mut total,
+                )?;
                 positive.push((i, prefix, keys, y));
             }
         }

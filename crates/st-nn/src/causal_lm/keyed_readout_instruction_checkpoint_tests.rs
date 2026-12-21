@@ -35,7 +35,7 @@ fn restored_training_is_transactional_and_charges_the_original_histories() {
         let (one, id) = live.checkpoint_with_id().unwrap();
         let mut resumed = make();
         let legacy = one.replace(
-            "instruction_pair_fit_checkpoint.v2",
+            "instruction_pair_fit_checkpoint.v3",
             "instruction_pair_fit_checkpoint.v1",
         );
         assert_ne!(legacy, one);
@@ -44,10 +44,10 @@ fn restored_training_is_transactional_and_charges_the_original_histories() {
             .is_err());
         let schema = "spiraltorch.instruction_pair_fit_checkpoint";
         let v1 = format!("{schema}.v1");
-        let v2 = format!("{schema}.v2");
+        let v3 = format!("{schema}.v3");
         let legacy_bytes = |raw: &str| {
-            raw.replace(&v2, &v1).replace(
-                &live.checkpoint_configuration_id(&v2).unwrap(),
+            raw.replace(&v3, &v1).replace(
+                &live.checkpoint_configuration_id(&v3).unwrap(),
                 &live.checkpoint_configuration_id(&v1).unwrap(),
             )
         };
@@ -61,6 +61,68 @@ fn restored_training_is_transactional_and_charges_the_original_histories() {
             .unwrap_err()
             .to_string()
             .contains("rebuild the collector from the original observations"));
+        assert_eq!(resumed.checkpoint_with_id().unwrap(), empty);
+        let v2 = format!("{schema}.v2");
+        let old = one.replace(&v3, &v2).replace(
+            &live.checkpoint_configuration_id(&v3).unwrap(),
+            &live.checkpoint_configuration_id(&v2).unwrap(),
+        );
+        let mut other = make();
+        if choice {
+            other
+                .restore_checkpoint(old.as_bytes(), &pin(&old))
+                .unwrap();
+            assert_eq!(other.checkpoint_with_id().unwrap().0, one);
+            let terminal_only = one.replace("\"answer_lengths\":[2,2]", "\"answer_lengths\":[1,1]");
+            assert!(resumed
+                .restore_checkpoint(terminal_only.as_bytes(), &pin(&terminal_only))
+                .is_err());
+        } else {
+            let rounded = format!("{}}}]}}", old.split_once(",\"corrections\":").unwrap().0);
+            assert!(other
+                .restore_checkpoint(rounded.as_bytes(), &pin(&rounded))
+                .unwrap_err()
+                .to_string()
+                .contains("rounded v2"));
+            let (left, rest) = one.split_once("\"corrections\":[[[").unwrap();
+            let right = rest
+                .strip_prefix(']')
+                .unwrap_or_else(|| rest.split_once("]]").unwrap().1);
+            let malformed = format!("{left}\"corrections\":[[[[2146959360,0]]{right}");
+            assert!(resumed
+                .restore_checkpoint(malformed.as_bytes(), &pin(&malformed))
+                .unwrap_err()
+                .to_string()
+                .contains("invalid instruction cost correction"));
+
+            // Valid canonical corrections near the wire bound. A 64th pair
+            // fits the teacher budget but must not make the bank unsavable.
+            let terms: Vec<_> = (0..8)
+                .map(|i| {
+                    let bits = 2_f64.powi(-10 - 60 * i).to_bits();
+                    [(bits >> 32) as u32, bits as u32]
+                })
+                .collect();
+            let corrections = serde_json::to_string(&vec![vec![terms; 3]; 2]).unwrap();
+            let row = [[0u32, 0], [1072693248, 0], [1072693248, 0], [1072693248, 0]];
+            let rows = serde_json::to_string(&[row; 2]).unwrap();
+            let pairs = (100..163u8).map(|i| {
+                let digest = serde_json::to_string(&[i;32]).unwrap();
+                format!(r#"{{"query_digest":{digest},"answer_lengths":[2,2],"eligible":true,"choice_concordant":null,"rows":{rows},"corrections":{corrections}}}"#)
+            }).collect::<Vec<_>>().join(",");
+            let full = format!("{}{}]}}", empty.0.strip_suffix("]}").unwrap(), pairs);
+            assert!((65300..=65536).contains(&full.len()), "{}", full.len());
+            let mut near = make();
+            near.restore_checkpoint(full.as_bytes(), &pin(&full))
+                .unwrap();
+            let before = near.checkpoint_with_id().unwrap();
+            assert_eq!(before.0, full);
+            assert!(add(&mut near, &TIE[1..])
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds byte bound"));
+            assert_eq!(near.checkpoint_with_id().unwrap(), before);
+        }
         assert_eq!(resumed.checkpoint_with_id().unwrap(), empty);
         work_counts::take_cache_rows();
         resumed.restore_checkpoint(one.as_bytes(), &id).unwrap();
@@ -131,7 +193,7 @@ fn restored_training_is_transactional_and_charges_the_original_histories() {
         }
         // Supply fresh physical identities even in forged records: exercise work limits, not duplicate rejection.
         for (count, k) in [
-            (if choice { 33 } else { 65 }, 1),
+            (if choice { 33 } else { 65 }, 2),
             (if choice { 5 } else { 9 }, 32),
         ] {
             let (_, rest) = pair.split_once("],\"answer_lengths\":[2,2]").unwrap();

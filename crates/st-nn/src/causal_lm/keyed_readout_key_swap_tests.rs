@@ -141,6 +141,22 @@ fn observed_headers_shift_and_refuse_duplicates_without_changing_fixed_checkpoin
             .prepare_suffix_key_swap_pair(ids, route(), keys, [0, 2], [4, 1])
             .unwrap();
         assert_eq!(pair.preparation_ids(), control.preparation_ids());
+        let spans = auto.with_suffix_value_spans(0, 6, 2, true).unwrap();
+        assert!(auto.suffix_pairing_preflight(&[&pair], None).is_ok());
+        assert!(spans.suffix_pairing_preflight(&[&pair], None).is_err());
+        let pair = std::sync::Arc::new(pair);
+        let begin = |parent: &NativeCausalLmBoundRoleArtifact| {
+            parent.begin_suffix_ce_track(
+                vec![pair.clone()],
+                0.125,
+                1.,
+                crate::causal_lm::CausalLmSuffixCeGate::Observe,
+                3,
+                None,
+            )
+        };
+        assert!(begin(&auto).is_ok());
+        assert!(begin(&spans).is_err());
         let u = auto.propose_suffix_pair_ce_step(&[&pair], 0.25).unwrap();
         let f = manual
             .propose_suffix_pair_ce_step(&[&control], 0.25)

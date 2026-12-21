@@ -226,6 +226,10 @@ class BoundRoleTest(unittest.TestCase):
             [view], SHARED, [0.] * 9, 0., site="normalized",
         )
         role = prior.with_source_plane()
+        self.assertEqual(role.with_source_plane_turn(0.25).to_json(), role.to_json())
+        for bad in (False, "0.25", None):
+            with self.subTest(turn=bad), self.assertRaises((TypeError, ValueError)):
+                role.with_source_plane_turn(bad)
         sample = view.prepare_continuation('{"targets":[{"token_id":5}]}')
         score = sample.score_source_plane(role, [7, 4, 5, 1])
         self.assertEqual(score["form_ids"], [1, 4, 5, 7])

@@ -13,10 +13,10 @@ impl NativeCausalLmInstructionCandidateScan {
         pre: &NativeCausalLmBoundRolePrefix,
         tail: &Uint32Array,
     ) -> Result<usize, JsValue> {
-        let n = id_count(tail, WINDOW_IDS)?;
+        let (n, tail) = stable_prompt(tail, 1, Scan::MAX_QUERY_TOKENS - 1)?;
         self.0.input_count(&pre.0, n).map_err(js_error)?;
         self.0
-            .consider(&pre.0, &snapshot_ids(id_snapshot(tail, n)?))
+            .consider(&pre.0, &take_stable_ids(tail, n)?)
             .map_err(js_error)
     }
     #[wasm_bindgen(js_name=rankingJson)]
@@ -144,19 +144,15 @@ impl NativeCausalLmInstructionPairFit {
         first: &Uint32Array,
         second: &Uint32Array,
     ) -> Result<String, JsValue> {
-        let (n, a, b) = (
-            id_count(tail, WINDOW_IDS)?,
-            id_count(first, WINDOW_IDS)?,
-            id_count(second, WINDOW_IDS)?,
-        );
+        let [(n, tail), (a, first), (b, second)] = stable_pair_inputs(tail, first, second, None)?;
         self.0.input_counts(&pre.0, n, a, b).map_err(js_error)?;
         let r = self
             .0
             .add_pair(
                 &pre.0,
-                &snapshot_ids(id_snapshot(tail, n)?),
-                &snapshot_ids(id_snapshot(first, a)?),
-                &snapshot_ids(id_snapshot(second, b)?),
+                &take_stable_ids(tail, n)?,
+                &take_stable_ids(first, a)?,
+                &take_stable_ids(second, b)?,
             )
             .map_err(js_error)?;
         serde_json::to_string(&r).map_err(js_error)
@@ -227,6 +223,32 @@ impl NativeCausalLmInstructionPairFit {
         })
     }
 }
+// Reject every invalid length before snapshotting even the first alias. Then
+// protect all three views before model admission can grow linear memory.
+fn stable_pair_inputs(
+    tail: &Uint32Array,
+    a: &Uint32Array,
+    b: &Uint32Array,
+    shared_cap: Option<usize>,
+) -> Result<[(usize, Uint32Array); 3], JsValue> {
+    let max = st_nn::causal_lm::NativeCausalLmSpanCommandFit::MAX_ANSWER;
+    let n = id_count(tail, WINDOW_IDS)?;
+    let i = id_count(a, max)?;
+    let j = id_count(b, max)?;
+    // Each frontier includes the command, tail and all but the last answer
+    // token. Even ignoring the prefix, each step needs a key and a value.
+    // The full model-specific quote follows once memory aliases are stable.
+    if shared_cap.is_some_and(|cap| cap < 2 * (2 * n + i + j)) {
+        return Err(js_error("shared choice exceeds two-frontier cache budget"));
+    }
+    let memory = wasm_bindgen::memory();
+    Ok([
+        (n, stable_ids(tail, n, &memory)?),
+        (i, stable_ids(a, i, &memory)?),
+        (j, stable_ids(b, j, &memory)?),
+    ])
+}
+
 impl NativeCausalLmInstructionPairFit {
     fn collect_choice(
         &mut self,
@@ -240,11 +262,10 @@ impl NativeCausalLmInstructionPairFit {
             js_u32(first, "first alternative index")? as usize,
             js_u32(second, "second alternative index")? as usize,
         ];
-        let (n, i, j) = (
-            id_count(tail, WINDOW_IDS)?,
-            id_count(a, WINDOW_IDS)?,
-            id_count(b, WINDOW_IDS)?,
-        );
+        if choice.iter().any(|&value| value > 1) {
+            return Err(js_error("complete-choice indices must be 0 or 1"));
+        }
+        let [(n, tail), (i, a), (j, b)] = stable_pair_inputs(tail, a, b, cap)?;
         match cap {
             Some(c) => self
                 .0
@@ -253,9 +274,9 @@ impl NativeCausalLmInstructionPairFit {
         }
         .map_err(js_error)?;
         let (tail, a, b) = (
-            snapshot_ids(id_snapshot(tail, n)?),
-            snapshot_ids(id_snapshot(a, i)?),
-            snapshot_ids(id_snapshot(b, j)?),
+            take_stable_ids(tail, n)?,
+            take_stable_ids(a, i)?,
+            take_stable_ids(b, j)?,
         );
         let result = match cap {
             Some(c) => self
@@ -461,24 +482,18 @@ impl NativeCausalLmSpanResponseRoute {
         cap: &JsValue,
         hashes: &JsValue,
     ) -> Result<String, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let h = js_u32(h, "horizon")? as usize;
         let cap = js_u32(cap, "two-frontier cache cap")? as usize;
         let hashes = hashes
             .as_bool()
             .ok_or_else(|| js_error("expected boolean hash flag"))?;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0
             .admit_comparison(&pre.0, n, h, cap, hashes)
             .map_err(js_error)?;
         let r = self
             .0
-            .compare_response(
-                &pre.0,
-                &snapshot_ids(id_snapshot(suffix, n)?),
-                h,
-                cap,
-                hashes,
-            )
+            .compare_response(&pre.0, &take_stable_ids(suffix, n)?, h, cap, hashes)
             .map_err(js_error)?;
         serde_json::to_string(&r).map_err(js_error)
     }
@@ -489,11 +504,11 @@ impl NativeCausalLmSpanResponseRoute {
         suffix: &Uint32Array,
         h: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let h = js_u32(h, "horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0.input_count(&pre.0, n, h).map_err(js_error)?;
         self.0
-            .query_without_response(&pre.0, &snapshot_ids(id_snapshot(suffix, n)?), h)
+            .query_without_response(&pre.0, &take_stable_ids(suffix, n)?, h)
             .map(NativeCausalLmSpanQueryGenerator)
             .map_err(js_error)
     }
@@ -504,11 +519,11 @@ impl NativeCausalLmSpanResponseRoute {
         suffix: &Uint32Array,
         horizon: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let step = js_u32(horizon, "generation horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0.input_count(&pre.0, n, step).map_err(js_error)?;
         self.0
-            .query_generator(&pre.0, &snapshot_ids(id_snapshot(suffix, n)?), step)
+            .query_generator(&pre.0, &take_stable_ids(suffix, n)?, step)
             .map(NativeCausalLmSpanQueryGenerator)
             .map_err(js_error)
     }

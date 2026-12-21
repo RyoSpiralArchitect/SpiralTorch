@@ -2,8 +2,8 @@
 //! Only the two instruction words differ within a training pair; experts never move.
 use super::*;
 use crate::causal_lm::{
+    context::AnswerCost,
     span_command::{axis::LearnedAxis, SpanCommandDecision, TICK_SCALE},
-    sum::Sum,
     NativeCausalLm as Model,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -231,6 +231,9 @@ pub struct CausalLmInstructionTiltReport {
     pub training_margin: Option<CausalLmInstructionMargin>,
 }
 pub(crate) struct Observation {
+    // Absolute answers retain their unrounded source, ordinary and response costs.
+    // Complete choices already have one conditional scalar per branch.
+    pub(in crate::causal_lm) precise: Option<[AnswerCost; 3]>,
     pub(crate) score: f64,
     pub(crate) cut: f64,
     pub(crate) alignment: f64,
@@ -239,6 +242,26 @@ pub(crate) struct Observation {
     pub(crate) response: f64,
 }
 impl Observation {
+    fn accumulate(&self, total: &mut AnswerCost, open: bool, objective: InstructionObjective) {
+        if let Some(costs) = &self.precise {
+            let i = match (open, objective) {
+                (true, _) => 0,
+                (false, InstructionObjective::Ordinary) => 1,
+                (false, InstructionObjective::Response) => 2,
+            };
+            total.accumulate(&costs[i]);
+        } else {
+            total.add_token(
+                1,
+                [if open {
+                    self.source
+                } else {
+                    self.closed_cost(objective)
+                }],
+            );
+        }
+    }
+
     fn open(&self, t: i16) -> bool {
         moved(self.score, self.alignment, t) > self.cut
     }
@@ -268,6 +291,7 @@ pub struct NativeCausalLmInstructionPairFit {
     pub(crate) axis: Arc<InstructionAxis>,
     pub(crate) cases: BTreeMap<[u8; 32], CollectedPair>,
     pub(crate) decisions: usize,
+    encoded_bytes: usize,
     pub(crate) concordant_choices: Option<usize>,
     limit: i16,
 }
@@ -296,6 +320,7 @@ impl Response {
             axis,
             cases: BTreeMap::new(),
             decisions: 0,
+            encoded_bytes: 0,
             concordant_choices: None,
             limit: max_ticks as i16,
         })
@@ -338,14 +363,13 @@ fn optimum<'a>(
     objective: InstructionObjective,
 ) -> Optimum {
     let risks = |t| {
-        let (mut a, mut b) = (Sum::default(), Sum::default());
+        let (mut a, mut b) = (AnswerCost::default(), AnswerCost::default());
         for x in rows.clone() {
             let on = x.open(t);
-            a.add(if on { x.source } else { x.ordinary });
-            b.add(if on { x.source } else { x.response })
+            x.accumulate(&mut a, on, InstructionObjective::Ordinary);
+            x.accumulate(&mut b, on, InstructionObjective::Response);
         }
-        let n = (2 * pairs) as u64;
-        [a.mean(n), b.mean(n)]
+        [a, b]
     };
     let trial = candidates(rows.clone(), limit);
     let base = risks(0);
@@ -353,10 +377,10 @@ fn optimum<'a>(
         InstructionObjective::Ordinary => 0,
         InstructionObjective::Response => 1,
     };
-    let (mut winner, mut best) = (0, base);
+    let (mut winner, mut best) = (0, base.clone());
     for &t in trial.iter().skip(1) {
         let r = risks(t);
-        if r[which] < best[which] {
+        if r[which].compare(&best[which]).is_lt() {
             winner = t;
             best = r;
         }
@@ -364,8 +388,8 @@ fn optimum<'a>(
     Optimum {
         trial,
         winner,
-        base,
-        best,
+        base: base.map(|x| x.answer_mean(2 * pairs)),
+        best: best.map(|x| x.answer_mean(2 * pairs)),
     }
 }
 
@@ -380,6 +404,10 @@ impl NativeCausalLmInstructionPairFit {
     ) -> CausalLmResult<()> {
         if (!self.cases.is_empty() && self.concordant_choices.is_some() != concordant.is_some())
             || (self.field_tie.is_none() && !eligible)
+            || (concordant.is_some() && lengths == [1, 1])
+            || rows
+                .iter()
+                .any(|r| r.precise.is_some() == concordant.is_some())
         {
             return Err("incompatible instruction pair supervision or eligibility".into());
         }
@@ -395,16 +423,18 @@ impl NativeCausalLmInstructionPairFit {
             )?;
             decisions += k;
         }
-        let std::collections::btree_map::Entry::Vacant(slot) = self.cases.entry(digest) else {
+        if self.cases.contains_key(&digest) {
             return Err("duplicate physical instruction pair".into());
-        };
-        slot.insert(CollectedPair {
+        }
+        let pair = CollectedPair {
             index,
             rows,
             lengths: lengths.map(|k| k as u8),
             eligible,
             concordant,
-        });
+        };
+        self.encoded_bytes = self.appended_size(digest, &pair)?;
+        self.cases.insert(digest, pair);
         self.decisions = decisions;
         self.tie_pairs += usize::from(self.field_tie.is_some() && eligible);
         if let Some(same) = concordant {
@@ -511,6 +541,82 @@ impl NativeCausalLmInstructionPairFit {
 mod tests {
     use super::*;
     #[test]
+    fn constant_controls_cannot_hide_a_choice_gain() {
+        let row = |alignment, source, ordinary| Observation {
+            alignment,
+            source,
+            ordinary,
+            score: 0.,
+            cut: 0.,
+            response: ordinary,
+            precise: None,
+        };
+        let control = || row(0., 0., libm::log(2.));
+        let small = row(
+            1.,
+            libm::log1p(libm::exp(-41.)),
+            libm::log1p(libm::exp(-40.)),
+        );
+        let rows = [small, control(), control(), control()];
+        for n in [1, 2] {
+            let opt = optimum(rows[..2 * n].iter(), n, 1, InstructionObjective::Response);
+            assert_eq!(opt.winner, 1);
+        }
+    }
+
+    #[test]
+    fn absolute_answer_corrections_preserve_the_winner_across_serialization() {
+        let h = 2_f64.powi(60);
+        let answer = |shift| {
+            let mut s = AnswerCost::default();
+            s.add_token(2, [h, shift]);
+            s
+        };
+        let exact = [answer(-4.), answer(0.), answer(0.)];
+        let restored = exact.each_ref().map(|x| {
+            let mean = x.answer_mean(1);
+            let bits = serde_json::to_string(
+                &x.corrections(mean)
+                    .into_iter()
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let parts = serde_json::from_str::<Vec<u64>>(&bits)
+                .unwrap()
+                .into_iter()
+                .map(f64::from_bits)
+                .collect::<Vec<_>>();
+            AnswerCost::from_corrections(mean, &parts).unwrap()
+        });
+        for costs in [exact, restored] {
+            let rows = [
+                Observation {
+                    score: 0.,
+                    cut: 0.,
+                    alignment: 1.,
+                    source: h / 2.,
+                    ordinary: h / 2.,
+                    response: h / 2.,
+                    precise: Some(costs),
+                },
+                Observation {
+                    score: 0.,
+                    cut: 0.,
+                    alignment: 1.,
+                    source: 2.,
+                    ordinary: 1.,
+                    response: 1.,
+                    precise: None,
+                },
+            ];
+            let opt = optimum(rows.iter(), 1, 1, InstructionObjective::Ordinary);
+            assert_eq!(opt.base, opt.best);
+            assert_eq!(opt.winner, 1);
+        }
+    }
+
+    #[test]
     fn symmetric_training_margin_matches_a_brute_force_decision_oracle() {
         let rows: Vec<_> = [
             (0., 1., 0.),
@@ -526,6 +632,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(score, alignment, cut)| Observation {
+            precise: None,
             score,
             alignment,
             cut,
@@ -597,6 +704,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(s, a)| Observation {
+            precise: None,
             score: s,
             alignment: a,
             cut: 0.,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-pub(crate) fn softplus_gain(raw: f32) -> (f64, f64) {
+/// Positive pair-score multiplier and its raw derivative, for finite input.
+pub fn softplus_gain(raw: f32) -> (f64, f64) {
     let r = f64::from(raw);
     let e = (-r.abs()).exp();
     (

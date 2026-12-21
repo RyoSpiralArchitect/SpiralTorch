@@ -1,9 +1,64 @@
 // Products of two finite f32s are exact in f64. Carry the rounding remainders
 // of their sums so that a small midpoint offset is not lost between large terms.
-#[derive(Default)]
-pub(super) struct Partials(Vec<f64>);
+#[derive(Clone, Default)]
+pub(in crate::causal_lm) struct Partials(Vec<f64>);
+
+// LCM(1..=MAX_ANSWER) makes all token weights exact integers in f64.
+// The product with any accepted answer count (<=128) is also exact.
+const DENOMINATOR: u64 = 144_403_552_893_600;
+const _: () = assert!(crate::causal_lm::NativeCausalLmSpanCommandFit::MAX_ANSWER == 32);
 
 impl Partials {
+    fn add_product(&mut self, x: f64, scale: f64) {
+        let hi = x * scale;
+        self.add(hi);
+        self.add(x.mul_add(scale, -hi));
+    }
+
+    pub(in crate::causal_lm) fn add_token<const N: usize>(&mut self, n: usize, terms: [f64; N]) {
+        debug_assert!((1..=32).contains(&n));
+        let scale = (DENOMINATOR / n as u64) as f64;
+        for x in terms {
+            self.add_product(x, scale);
+        }
+    }
+
+    pub(in crate::causal_lm) fn add_mean_penalty(&mut self, count: usize, penalty: f64) {
+        self.add_product(penalty, (DENOMINATOR * count as u64) as f64);
+    }
+
+    pub(in crate::causal_lm) fn answer_mean(&self, count: usize) -> f64 {
+        let den = (DENOMINATOR * count as u64) as f64;
+        let mut q = self.total() / den;
+        // Avoid double rounding at an f64 midpoint. Compare twice the exact
+        // remainder to a full step, including when that step is subnormal.
+        loop {
+            let mut residual = self.clone();
+            residual.add_product(-q, den);
+            let sign = residual.leading();
+            if sign == 0. {
+                return q;
+            }
+            let next = if sign > 0. {
+                q.next_up()
+            } else {
+                q.next_down()
+            };
+            for x in &mut residual.0 {
+                *x *= 2.;
+            }
+            residual.add_product(q - next, den);
+            let edge = residual.leading();
+            if edge == 0. {
+                return if q.to_bits() & 1 == 0 { q } else { next };
+            }
+            if (edge > 0.) != (sign > 0.) {
+                return q;
+            }
+            q = next;
+        }
+    }
+
     pub(super) fn add(&mut self, mut x: f64) {
         let mut used = 0;
         for i in 0..self.0.len() {
@@ -55,6 +110,60 @@ impl Partials {
 
     pub(super) fn leading(&self) -> f64 {
         self.0.last().copied().unwrap_or(0.)
+    }
+
+    pub(in crate::causal_lm) fn accumulate(&mut self, other: &Self) {
+        for &x in &other.0 {
+            self.add(x);
+        }
+    }
+
+    // Canonical largest-first remainder after the public mean. Never serialize
+    // the accumulation order or untrusted internal expansion state.
+    pub(in crate::causal_lm) fn corrections(&self, mean: f64) -> Vec<f64> {
+        let mut rest = self.clone();
+        rest.add_token(1, [-mean]);
+        let mut words = vec![];
+        while rest.leading() != 0. {
+            let x = rest.total();
+            words.push(x);
+            rest.add(-x);
+        }
+        words
+    }
+
+    pub(in crate::causal_lm) fn from_corrections(mean: f64, terms: &[f64]) -> Option<Self> {
+        // Bounded f32 logits and at most 32 token terms are far below 2^200
+        // even after scaling. A canonical remainder sheds >=52 bits per word.
+        if !(0. ..=2_f64.powi(140)).contains(&mean)
+            || terms.len() > 32
+            || terms
+                .iter()
+                .any(|x| !(0. ..=2_f64.powi(200)).contains(&x.abs()))
+        {
+            return None;
+        }
+        let mut cost = Self::default();
+        cost.add_token(1, [mean]);
+        for &x in terms {
+            cost.add(x);
+        }
+        (cost.leading() >= 0.
+            && cost.answer_mean(1).to_bits() == mean.to_bits()
+            && cost.corrections(mean) == terms)
+            .then_some(cost)
+    }
+
+    pub(in crate::causal_lm) fn difference(&self, other: &Self) -> Self {
+        let mut delta = self.clone();
+        for &x in &other.0 {
+            delta.add(-x);
+        }
+        delta
+    }
+
+    pub(in crate::causal_lm) fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.difference(other).leading().total_cmp(&0.)
     }
 
     pub(super) fn unit_ratio(mut self, denominator: &Partials) -> f32 {

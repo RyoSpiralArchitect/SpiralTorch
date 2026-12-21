@@ -208,6 +208,9 @@ impl NativeCausalLmBoundRoleArtifact {
         if self.payload.companion_link.is_some()
             || policy.boundary_id >= self.payload.runtime.vocabulary
             || [p.start, p.delimiter].contains(&policy.boundary_id)
+            || self
+                .span_successor_trust_policy()
+                .is_some_and(|(_, _, marker, _)| marker == policy.boundary_id)
             || !(1..=64).contains(&policy.max_query_tokens)
         {
             return Err("invalid span query policy or unsupported companion".into());

@@ -573,6 +573,7 @@ jobs:
           node bindings/st-wasm/tests/causal_document_windows.cjs "$RUNNER_TEMP/spiraltorch-wasm-nn-cpu/spiraltorch_wasm.js"
           node bindings/st-wasm/tests/greedy_token_decoding.cjs "$RUNNER_TEMP/spiraltorch-wasm-nn-cpu/spiraltorch_wasm.js"
           node bindings/st-wasm/tests/channel_affine.cjs "$RUNNER_TEMP/spiraltorch-wasm-nn-cpu/spiraltorch_wasm.js"
+          node bindings/st-wasm/tests/query_mixture.cjs "$RUNNER_TEMP/spiraltorch-wasm-nn-cpu/spiraltorch_wasm.js"
           node bindings/st-wasm/tests/residual_attention_plan.cjs "$RUNNER_TEMP/spiraltorch-wasm-nn-cpu/spiraltorch_wasm.js"
           python3 -I -S -B bindings/st-wasm/tests/byte_lm_fixture.py > "$RUNNER_TEMP/byte-corpus-transport.json"
           node bindings/st-wasm/tests/byte_lm_node.mjs "$RUNNER_TEMP/spiraltorch-wasm-nn-cpu/spiraltorch_wasm.js" \
@@ -607,9 +608,15 @@ jobs:
           node bindings/st-wasm/tests/residual_attention_training_types.cjs "$RUNNER_TEMP/spiraltorch-wasm-webgpu/spiraltorch_wasm.js"
           node bindings/st-wasm/tests/tensor_mean_types.cjs "$RUNNER_TEMP/spiraltorch-wasm-webgpu/spiraltorch_wasm.js"
           node bindings/st-wasm/tests/byte_lm_selection_types.cjs "$RUNNER_TEMP/spiraltorch-wasm-webgpu/spiraltorch_wasm.js"
+          node bindings/st-wasm/tests/query_projection_memory.mjs "$RUNNER_TEMP/spiraltorch-wasm-webgpu/spiraltorch_wasm.js"
+          node bindings/st-wasm/tests/query_mixture_memory.mjs "$RUNNER_TEMP/spiraltorch-wasm-webgpu/spiraltorch_wasm.js"
+          node bindings/st-wasm/tests/query_mixture_types.cjs \
+            "$RUNNER_TEMP/spiraltorch-wasm-nn-cpu/spiraltorch_wasm.js" \
+            "$RUNNER_TEMP/spiraltorch-wasm-webgpu/spiraltorch_wasm.js"
           wasm-bindgen target/wasm32-unknown-unknown/release/spiraltorch_wasm.wasm \
             --target nodejs --out-dir "$RUNNER_TEMP/vision-input-checkpoint-wasm"
           node bindings/st-wasm/tests/topos_graph_contract.cjs "$RUNNER_TEMP/vision-input-checkpoint-wasm/spiraltorch_wasm.js"
+          node bindings/st-wasm/tests/query_mixture.cjs "$RUNNER_TEMP/vision-input-checkpoint-wasm/spiraltorch_wasm.js"
           node bindings/st-wasm/tests/byte_lm_node.mjs "$RUNNER_TEMP/vision-input-checkpoint-wasm/spiraltorch_wasm.js" \
             "$RUNNER_TEMP/byte-corpus-transport.json" webgpu selection
       - name: Share the public WebGPU client for browser validation
@@ -736,6 +743,7 @@ jobs:
       - name: Portable byte corpus study contracts
         run: |
           python -I -B bindings/st-py/tests/test_nn_native_learning.py -v
+          python -I -B bindings/st-py/tests/test_nn_query_mixture.py -v
           python -I -B bindings/st-py/tests/test_native_geometry_runtime.py -v
           python -I -B bindings/st-py/tests/test_native_geometry_adamw.py -v
           python -I -B bindings/st-py/tests/test_native_weights.py -v
@@ -1138,6 +1146,7 @@ jobs:
           python -m pip install --no-deps --force-reinstall --no-cache-dir target/wheels/spiraltorch-*.whl
           python -I tools/smoke_learning_stack.py
           python -I -B bindings/st-py/tests/test_nn_native_learning.py -v
+          python -I -B bindings/st-py/tests/test_nn_query_mixture.py -v
           python -I -B bindings/st-py/tests/test_native_geometry_adamw.py -v
           python -I -B bindings/st-py/tests/test_native_causal_lm.py -v
           python -I -B bindings/st-py/tests/test_native_causal_lm_session.py -v

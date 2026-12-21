@@ -130,6 +130,10 @@ fn admit<'a>(
         if !(2..=policy.max_tokens + 1).contains(&c.target_count()) {
             return Err("invalid copy answer length".into());
         }
+        let body = (1..c.target_count())
+            .map(|d| c.point(d).map(|(_, _, t)| t.token_id))
+            .collect::<CausalLmResult<Vec<_>>>()?;
+        slot.check_copy_source(origin, &body)?;
         let mut supported = false;
         for d in 1..=c.target_count() {
             let (_, v, t) = c.point(d)?;

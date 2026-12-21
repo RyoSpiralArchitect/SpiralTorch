@@ -3,13 +3,13 @@ use super::*;
 #[test]
 fn mixed_answer_trust_is_fitted_only_from_physical_tags_and_keeps_legacy_admission() {
     let mut m = model();
-    // The duplicate-tag negative control includes four additional physical header tokens.
+    // Include a long continuation that evicts its physical tag from recent history.
     let n = m.config.positions;
     m.position = m
         .position
-        .gather_rows(&(0..n + 8).map(|i| i % n).collect::<Vec<_>>())
+        .gather_rows(&(0..n + 48).map(|i| i % n).collect::<Vec<_>>())
         .unwrap();
-    m.config.positions = n + 8;
+    m.config.positions = n + 48;
     let prefix = m
         .prepare_bound_role_prefix(
             SITE,
@@ -67,6 +67,31 @@ fn mixed_answer_trust_is_fitted_only_from_physical_tags_and_keeps_legacy_admissi
     let ordinary = source
         .with_span_successor_trust("tag_contrast", 3, [1, 7])
         .unwrap();
+    let policy = crate::causal_lm::CausalLmSpanQueryPolicy {
+        boundary_id: 3,
+        max_query_tokens: 4,
+    };
+    assert!(source.span_query_input_count(&prefix, 2, policy, 1).is_ok());
+    assert!(ordinary
+        .span_query_input_count(&prefix, 2, policy, 1)
+        .is_err());
+    assert!(ordinary
+        .span_query_input_count(
+            &prefix,
+            2,
+            crate::causal_lm::CausalLmSpanQueryPolicy {
+                boundary_id: 4,
+                ..policy
+            },
+            1
+        )
+        .is_ok());
+    let long = answers(&a, &[4; 30]);
+    let first = ordinary.observe_span_successor_trust(&long, 1).unwrap();
+    let late = ordinary.observe_span_successor_trust(&long, 30).unwrap();
+    assert_eq!((late.state, late.tag_id), ("tagged", Some(1)));
+    assert_eq!((late.coordinate, late.gain), (first.coordinate, first.gain));
+    assert!(!late.eligible && late.applied_weight == 0.);
     assert_eq!(
         ordinary.to_json().unwrap(),
         source
@@ -107,6 +132,19 @@ fn mixed_answer_trust_is_fitted_only_from_physical_tags_and_keeps_legacy_admissi
         assert!(generator.step_token_id().unwrap().is_none());
         let refs = [&reference];
         let copies = [&copy];
+        let distinct = prefix
+            .bind_suffix_from_prefix_keys(&[2, 2, 5, 3, 1, 0, 4, 7, 6, 1, 3, 6], 3)
+            .unwrap();
+        let grounded = answers(&distinct, &[4, 7, 6]);
+        let ungrounded = answers(&distinct, &[1, 3, 6]);
+        assert!(ordinary
+            .propose_span_delegation_step(&[&grounded], &refs, BypassGreedyCe, 0., 1)
+            .is_ok());
+        let err = ordinary
+            .propose_span_delegation_step(&[&ungrounded], &refs, BypassGreedyCe, 0., 1)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("not the addressed source"));
         let raw = ordinary.to_json().unwrap();
         for fit in [BypassGreedyCe, BypassMargin] {
             let r = ordinary

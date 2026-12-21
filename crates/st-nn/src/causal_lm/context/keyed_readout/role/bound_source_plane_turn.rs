@@ -8,22 +8,30 @@ fn turn(g: [f32; 2], turns: f64) -> CausalLmResult<[f32; 2]> {
     if turns == 0. || g == [0.; 2] {
         return Ok(g);
     }
-    // Signed permutations avoid a sine residual even for subnormal gains.
-    let [a, b] = g.map(f64::from);
-    let target = if turns == 0.25 {
-        [-b, a]
-    } else if turns == -0.25 {
-        [b, -a]
-    } else if turns.abs() == 0.5 {
-        [-a, -b]
-    } else {
-        let (s, c) = libm::sincos(turns * std::f64::consts::TAU);
-        [c * a - s * b, s * a + c * b]
+    // Reduce around an exact signed permutation, including at the box faces.
+    let quarter = (turns * 4.).round();
+    let [x, y] = g.map(f64::from);
+    let [a, b] = match quarter as i32 {
+        1 => [-y, x],
+        -1 => [y, -x],
+        2 | -2 => [-x, -y],
+        _ => [x, y],
     };
-    let next = target.map(|v| v as f32);
-    if next.iter().any(|v| v.abs() > StoredSourcePlane::MAX_GAIN) {
+    let remainder = turns - quarter * 0.25;
+    if remainder == 0. {
+        return Ok([a as f32, b as f32]);
+    }
+    // Compare the displacement to the available room *before* adding it.
+    // At 64 even a nonzero outward move can round back to 64 in f64.
+    let (s, c) = libm::sincos(remainder * std::f64::consts::PI);
+    let da = -2. * s * (a * s + b * c);
+    let db = 2. * s * (a * c - b * s);
+    let cap = f64::from(StoredSourcePlane::MAX_GAIN);
+    if da > cap - a || da < -cap - a || db > cap - b || db < -cap - b {
         return Err("rotated source-plane gain exceeds the stored limit".into());
     }
+    let target = [a + da, b + db];
+    let next = target.map(|v| v as f32);
     let error = libm::hypot(
         f64::from(next[0]) - target[0],
         f64::from(next[1]) - target[1],
@@ -81,6 +89,13 @@ mod tests {
             [-0.0f32, 0.].map(f32::to_bits)
         );
         assert!(turn([64., 64.], 0.125).is_err());
+        assert!(turn([64., 1.], -1e-8).is_err());
+        assert!(turn([-64., 1.], 1e-8).is_err());
+        assert!(turn([64., 1.], 1e-8).is_ok());
+        let edge = [64., 2_f32.powi(-20)];
+        assert!(turn(edge, -1e-9).is_err());
+        assert!(turn(edge, 0.25 - 1e-9).is_err());
+        assert!(turn(edge, 0.25 + 1e-9).is_ok());
         for bad in [f64::NAN, f64::NEG_INFINITY, 0.501] {
             assert!(turn([0.; 2], bad).is_err());
         }

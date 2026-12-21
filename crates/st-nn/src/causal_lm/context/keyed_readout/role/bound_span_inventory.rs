@@ -315,6 +315,13 @@ impl NativeCausalLmBoundRoleArtifact {
         c.admit_query(n, horizon)
     }
 
+    fn validate_inventory_suffix(&self, ids: &[usize]) -> CausalLmResult<()> {
+        if ids.iter().any(|&id| id >= self.payload.runtime.vocabulary) {
+            return Err("suffix contains a token outside the model vocabulary".into());
+        }
+        Ok(())
+    }
+
     pub fn inventory_query_generator(
         &self,
         inv: &NativeCausalLmSpanInventory,
@@ -343,10 +350,12 @@ impl NativeCausalLmBoundRoleArtifact {
         selector: Option<&NativeCausalLmSpanKeySelector>,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         self.inventory_query_input_count(inv, ids.len(), horizon)?;
+        self.validate_inventory_suffix(ids)?;
         if let Some(selector) = selector {
             selector.admit(self, inv.policy)?;
         }
-        let p = self.query_span(inv.policy.query())?;
+        // The deployed readout can carry trust settings not present during selection.
+        let p = readout.query_span(inv.policy.query())?;
         let (layout, candidates) = prepared::Layout::inspect(inv, ids, p, selector.is_some());
         let selection = selector
             .zip(candidates)
