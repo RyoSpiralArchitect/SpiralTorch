@@ -703,11 +703,60 @@ fn stacked_layer_norm_preserves_nd_forward_and_all_vjps() {
 }
 
 #[test]
+fn layer_norm_learner_preserves_the_final_rejection_flag_in_both_receipts() {
+    let Some(runtime) = runtime() else { return };
+    let definition = definition(1.);
+    for accumulated in [false, true] {
+        let mut learner = ResidentGraphLearner::new(
+            runtime.clone(),
+            definition.clone(),
+            GraphGradientPolicy::ModuleCompatible,
+            MatmulTile::default(),
+            MatmulKernel::Scalar,
+            MatmulAccumulation::Sequential,
+        )
+        .unwrap();
+        // Only dBias[0] overflows; columns 1 and 2 would change on a
+        // partial commit. A short receipt would miss the committed flag
+        // and turn Rejected into InvalidReadback.
+        learner.upload(&[0.; 6]).unwrap();
+        let forward = learner.forward().unwrap();
+        let seed = learner
+            .tensor_device()
+            .upload(&[2, 3], &[2e38, 1., -1., 2e38, 1., -1.])
+            .unwrap();
+        let bad = learner.backward(&forward, &seed).unwrap();
+        if accumulated {
+            let mut sum = learner.gradient_accumulator().unwrap();
+            learner.accumulate(&mut sum, &bad, 1.).unwrap();
+            learner.sgd_accumulated(&sum, 0.1).unwrap();
+        } else {
+            learner.sgd(&bad, 0.1).unwrap();
+        }
+        assert!(matches!(
+            learner.update_snapshot().unwrap().read(),
+            Err(TrainingError::Rejected { stage, flags }) if stage == learner.stage_count() + 2 && flags != 0
+        ));
+        let unchanged = learner.parameter_snapshot().unwrap().read().unwrap();
+        assert_eq!(unchanged.parameters().len(), definition.parameters().len());
+        for (now, before) in unchanged.parameters().iter().zip(definition.parameters()) {
+            assert_eq!(now.values, before.values);
+        }
+    }
+}
+
+#[test]
 fn layer_norm_learner_averages_bias_for_clipping_and_momentum() {
     let Some(runtime) = runtime() else { return };
     let definition = definition(1e-5);
     let values = [1., 2., 4., 2., 0., -1.];
-    for (clipping, momentum) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (clipping, momentum, accumulated) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let mut learner = ResidentGraphLearner::new(
             runtime.clone(),
             definition.clone(),
@@ -768,8 +817,16 @@ fn layer_norm_learner_averages_bias_for_clipping_and_momentum() {
                 *value = ema.transition(*value, 0.).unwrap();
             }
         }
-        learner.sgd(&gradients, 0.1).unwrap();
-        learner.update_snapshot().unwrap().read().unwrap();
+        let update = if accumulated {
+            let mut sum = learner.gradient_accumulator().unwrap();
+            learner.accumulate(&mut sum, &gradients, 0.5).unwrap();
+            learner.accumulate(&mut sum, &gradients, 0.5).unwrap();
+            learner.sgd_accumulated(&sum, 0.1).unwrap()
+        } else {
+            learner.sgd(&gradients, 0.1).unwrap()
+        };
+        assert_eq!(update, 1);
+        assert_eq!(learner.update_snapshot().unwrap().read().unwrap(), update);
         let updated = learner.parameter_snapshot().unwrap().read().unwrap();
         for (id, parameter) in updated.parameters().iter().enumerate() {
             let baseline = &definition.parameters()[id].values;

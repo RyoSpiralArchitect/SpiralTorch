@@ -55,6 +55,25 @@ def baseline_directory(name):
 
 def checked_segments(raw, label, directory):
     """Compare advance vs split advance, retaining the actual restart input on failure."""
+    # Keep each release payload statically enumerable without importing the
+    # native package. Select the three sinks before acquiring a device.
+    keep_full, keep_first, keep_resumed = {
+        "contextual": (
+            lambda x: retain_segment("contextual_full", x),
+            lambda x: retain_segment("contextual_partial", x),
+            lambda x: retain_segment("contextual_resumed", x),
+        ),
+        "learning": (
+            lambda x: retain_segment("learning_full", x),
+            lambda x: retain_segment("learning_partial", x),
+            lambda x: retain_segment("learning_resumed", x),
+        ),
+        "adamw": (
+            lambda x: retain_segment("adamw_full", x),
+            lambda x: retain_segment("adamw_partial", x),
+            lambda x: retain_segment("adamw_resumed", x),
+        ),
+    }[label]
     full = first = saved = resumed = full_checkpoint = None
     try:
         stage = "parse"
@@ -62,11 +81,11 @@ def checked_segments(raw, label, directory):
         stage = "advance_full"
         full = study.advance_wgpu()
         stage = "retain_full"
-        retain_segment(f"{label}_full", full)
+        keep_full(full)
         stage = "advance_first"
         first = study.advance_wgpu(1)
         stage = "retain_first"
-        retain_segment(f"{label}_partial", first)
+        keep_first(first)
         stage = "encode_first"
         saved = first.checkpoint.to_json()
         stage = "restore"
@@ -75,7 +94,7 @@ def checked_segments(raw, label, directory):
         resumed = study.advance_wgpu(resume=restart)
         del restart
         stage = "retain_resumed"
-        retain_segment(f"{label}_resumed", resumed)
+        keep_resumed(resumed)
         stage = "encode_full"
         full_checkpoint = full.checkpoint.to_json()
         stage = "encode_resumed"

@@ -660,7 +660,7 @@ impl ResidentGraphTraining {
                         shape.rows,
                         storage,
                     )?;
-                    let mut make_params =
+                    let make_params =
                         |label, groups_x, mut requested| -> Result<_, TrainingError> {
                             // Direct affine has a separate bias destination. Its packed
                             // beta offset is free to address the completion mask.

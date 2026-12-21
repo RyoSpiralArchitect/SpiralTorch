@@ -321,12 +321,14 @@ impl ResidentGraphLearner {
                 bytemuck::cast_slice(&[mantissa, exponent as f32]),
             );
         }
+        // Only the stage and update flags belong to the receipt. The
+        // trailing LayerNorm completion masks are backward scratch space.
         encoder.copy_buffer_to_buffer(
             &g.validation,
             0,
             &self.update_validation,
             0,
-            g.validation.size(),
+            self.update_validation.size(),
         );
         // Nothing fallible remains after changing a queue-visible learning rate.
         g.write_rate(rate);
