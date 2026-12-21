@@ -198,6 +198,27 @@ fn projected_onset_fits_only_the_first_selected_item_and_pins_its_route() {
 }
 
 #[test]
+fn projected_budget_counts_all_prior_answer_positions() {
+    // Scale only the vocabulary in the synthetic artifact. No decoder or
+    // external weights are needed for the preflight used by projected fits.
+    let (_, head, _, _) = fitted_parts();
+    let raw = head.to_json().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let vocab = payload["runtime"]["vocabulary"].as_u64().unwrap();
+    let raw = raw.replacen(
+        &format!(r#""vocabulary":{vocab}"#),
+        r#""vocabulary":50257"#,
+        1,
+    );
+    let pin = format!("sha256:{:x}", Sha256::digest(raw.as_bytes()));
+    let scaled = NativeCausalLmBoundRoleArtifact::from_json(raw.as_bytes(), &pin).unwrap();
+    let cap = crate::causal_lm::NativeCausalLmSpanCommandFit::DEFAULT_VOCAB_SCORES;
+    assert!(scaled.admit_command_work(28, 1, 28, cap).is_ok());
+    assert!(scaled.admit_command_work(27, 2, 56, cap).is_ok());
+    assert!(scaled.admit_command_work(28, 2, 56, cap).is_err());
+}
+
+#[test]
 fn projected_stop_scores_only_the_physical_end_and_rejects_mismatched_recipes() {
     let (pre, h, g, m) = fitted_parts();
     let reader = Reader::bind(&h, &g, &expert(&pre, &h, &g), POLICY, &PRE, 1).unwrap();

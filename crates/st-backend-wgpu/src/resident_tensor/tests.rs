@@ -35,6 +35,106 @@ fn shader_and_portable_addressing_are_checked() {
     assert!(u64::from(count - 1) * 256 + 255 <= u64::from(u32::MAX));
 }
 
+fn residual_without_last_store() -> String {
+    let store = "out[i] = checked_apply(OP_ADD, a[at.x], b[at.y]);";
+    let shader = include_str!("../shaders/resident_tensor.wgsl");
+    assert_eq!(shader.matches(store).count(), 1);
+    // Preserve the completion count and all flags, omitting only one write.
+    substitute_ops(
+        shader
+            .replace(store, &format!("if (i + 1u < params[0]) {{ {store} }}"))
+            .replace(
+                "CHECKED_ELEMENTWISE",
+                include_str!("../shaders/checked_elementwise.wgsl"),
+            ),
+    )
+}
+
+#[test]
+fn residual_store_fault_shader_is_portable() {
+    for src in [source(), residual_without_last_store()] {
+        let module = naga::front::wgsl::parse_str(&src).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        let entry = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == "residual_add")
+            .unwrap();
+        assert_eq!(entry.workgroup_size, [256, 1, 1]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TensorDevice {
+    pub(crate) fn missing_residual_store_for_test(runtime: WgpuRuntime) -> Self {
+        let device = Self::new(runtime).unwrap();
+        let pipeline = elementwise_pipeline(
+            device.runtime().context().device(),
+            &device.0.layout,
+            &residual_without_last_store(),
+            "residual_add",
+        );
+        device.0.residual_add.set(pipeline).unwrap();
+        device
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn residual_store_check_covers_odd_tails_and_offset_views() {
+    let Some(runtime) = runtime::resident_test_runtime("residual.store") else {
+        return;
+    };
+    let normal = TensorDevice::new(runtime.clone()).unwrap();
+    let base = normal.upload(&[2, 3], &[1., 2., 3., 4., 5., 6.]).unwrap();
+    let view = base.permute(&[1, 0]).unwrap();
+    let row = normal.upload(&[2], &[1., -1.]).unwrap();
+    assert!(matches!(
+        view.residual_add(&row),
+        Err(TensorError::Operands)
+    ));
+    let rhs = row.broadcast_to(&[3, 2]).unwrap();
+    assert_eq!(
+        view.residual_add(&rhs)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .read()
+            .unwrap(),
+        view.add(&row).unwrap().snapshot().unwrap().read().unwrap()
+    );
+    let device = TensorDevice::missing_residual_store_for_test(runtime);
+    let context = device.runtime().context();
+    for n in [1, 16, 255, 256, 257, 513] {
+        let mut shifted = vec![1.; n + 1];
+        shifted[0] = 42.;
+        let x = device
+            .upload(&[n + 1], &shifted)
+            .unwrap()
+            .narrow(0, 1, n)
+            .unwrap();
+        let minus = device.upload(&[n], &vec![-1.; n]).unwrap();
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let bad = x.residual_add_into(&mut encoder, &x).unwrap();
+        let valid_zero = x.residual_add_into(&mut encoder, &minus).unwrap();
+        context.queue().submit(Some(encoder.finish()));
+        assert!(matches!(
+            bad.snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+        assert_eq!(valid_zero.snapshot().unwrap().read().unwrap(), vec![0.; n]);
+        assert_eq!(
+            x.add(&x).unwrap().snapshot().unwrap().read().unwrap(),
+            vec![2.; n]
+        );
+    }
+}
+
 #[test]
 fn checked_import_shader_is_valid_wgsl() {
     let module = naga::front::wgsl::parse_str(include_str!("shaders/checked_import.wgsl")).unwrap();

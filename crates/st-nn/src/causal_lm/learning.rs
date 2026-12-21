@@ -3,6 +3,7 @@
 use super::*;
 use crate::geometry_artifact::GeometryAdapterTensorRole;
 use crate::geometry_runtime::{NativeGeometryBatch, ParameterGradients as Parameters};
+use crate::query_mixture::{ProjectedRouter, RouterGradients};
 use st_kernel_contracts::attention::attention_key_lag_vjp_reference;
 use std::collections::BTreeMap;
 
@@ -157,6 +158,11 @@ pub(super) enum DecoderTarget<'a> {
     Joint,
     Projection(&'a mut dyn projection_probe::ProjectionCapture),
     QkvWeight(&'a mut Option<Tensor>),
+    Router(
+        &'a ProjectedRouter,
+        &'a mut Option<RouterGradients>,
+        Option<query_geometry::QueryTarget<'a>>,
+    ),
 }
 
 fn geometry_pullback(
@@ -173,7 +179,10 @@ fn geometry_pullback(
     if let Some(batch) = owned.as_ref().or(tape.as_ref()) {
         if matches!(
             target,
-            DecoderTarget::Lora | DecoderTarget::Projection(_) | DecoderTarget::QkvWeight(_)
+            DecoderTarget::Lora
+                | DecoderTarget::Projection(_)
+                | DecoderTarget::QkvWeight(_)
+                | DecoderTarget::Router(..)
         ) {
             let input = batch.vjp_input(upstream.data())?;
             if let Some(t) = trace {
@@ -200,6 +209,19 @@ fn geometry_pullback(
 }
 
 impl NativeCausalLm {
+    /// Adjoint of the attention displacement, including active or frozen LoRA.
+    pub(super) fn attention_output_pullback(
+        &self,
+        index: usize,
+        upstream: &Tensor,
+    ) -> CausalLmResult<Tensor> {
+        let base = self.blocks[index].output.backward_input(upstream)?;
+        match self.output_lora_at(index) {
+            Some(adapter) => adapter.add_input_vjp(upstream, base),
+            None => Ok(base),
+        }
+    }
+
     pub(super) fn vocabulary_head_pullback(&self, seed: &Tensor) -> CausalLmResult<Tensor> {
         self.vocabulary_head_pullback_as(seed, self.readout_accumulator.backward_precision())
     }
@@ -697,12 +719,19 @@ impl NativeCausalLm {
         let mut parameters = std::array::from_fn(|_| BTreeMap::new());
         for index in (first_layer..self.config.layers).rev() {
             let input = checkpoints.pop().unwrap();
+            let pair_bias = match &target {
+                DecoderTarget::Router(router, ..) if index == first_layer => {
+                    Some(router.mixture().output())
+                }
+                _ => None,
+            };
             let mut cache = self
-                .run_block(
+                .run_block_with_bias(
                     index,
                     input.clone(),
                     shape,
                     decoder::BlockPass::BackwardReplay,
+                    pair_bias,
                 )?
                 .cache
                 .unwrap();
@@ -761,13 +790,22 @@ impl NativeCausalLm {
         // This side connection bypasses the MLP and the attention output projection.
         // A gate-only terminal update must not evaluate its unused source adjoint.
         let reach_values = index > first_layer
-            || matches!(target, DecoderTarget::QkvWeight(_))
+            || matches!(
+                target,
+                DecoderTarget::QkvWeight(_)
+                    | DecoderTarget::Router(_, _, Some(query_geometry::QueryTarget::Joint { .. }))
+            )
             || matches!(target,DecoderTarget::Projection(p) if p.site()!=CausalLmProjectionSite::Output);
-        let value_side = if reach_values {
+        // The attention-valued side read depends on the score router. A
+        // fixed or uniform read only depends on V, which stays frozen here.
+        let value_side = if reach_values || matches!(target, DecoderTarget::Router(..)) {
             cache
                 .mlp_geometry
                 .as_ref()
                 .and_then(|b| b.value_read_route().map(|r| (b, r)))
+                .filter(|(_, r)| {
+                    reach_values || *r == crate::geometry_artifact::AttentionValueRoute::Attention
+                })
                 .map(|(b, r)| b.vjp_value_source(residual.data()).map(|g| (r, g)))
                 .transpose()?
         } else {
@@ -823,25 +861,50 @@ impl NativeCausalLm {
                 return Ok(None);
             }
         }
-        let mut d_merge = block.output.backward_input(&attention)?;
-        if let Some(adapter) = self.output_lora_at(index) {
-            d_merge = adapter.add_input_vjp(&attention, d_merge)?;
-        }
+        let mut d_merge = self.attention_output_pullback(index, &attention)?;
         if let Some((crate::geometry_artifact::AttentionValueRoute::Attention, extra)) = &value_side
         {
             d_merge = d_merge.add_with_backend(extra, TensorUtilBackend::Cpu)?;
         }
         let [d_heads] = self.split_heads::<1>(&d_merge, shape)?;
-        let mut d_qkv = attention_key_lag_vjp_reference(
-            self.attention_spec(index, shape)?,
-            &cache.qkv[0],
-            &cache.qkv[1],
-            &cache.qkv[2],
-            None,
-            None,
-            &d_heads,
-            self.key_lag_at(index),
-        )?;
+        let spec = self.attention_spec(index, shape)?;
+        let lag = self.key_lag_at(index);
+        let [query, key, value] = &cache.qkv;
+        let mut d_qkv = match target {
+            DecoderTarget::Router(router, result, path) if index == first_layer => {
+                use query_geometry::QueryTarget;
+                let mix = router.mixture();
+                let (pass, controls) = match path {
+                    None => {
+                        let local =
+                            mix.backward_attention(spec, query, key, value, &d_heads, lag)?;
+                        **result = Some(router.gradients(local));
+                        return Ok(None);
+                    }
+                    Some(QueryTarget::Gate(controls)) => {
+                        let (local, ds) = mix.backward_attention_and_controls(
+                            spec, query, key, value, &d_heads, lag,
+                        )?;
+                        **controls = ds;
+                        **result = Some(router.gradients(local));
+                        return Ok(None);
+                    }
+                    Some(QueryTarget::Joint { pass, controls, .. }) => (pass, controls),
+                };
+                let (local, mut direct, scores, ds) = mix
+                    .backward_attention_with_scores_and_controls(
+                        spec, query, key, value, &d_heads, lag,
+                    )?;
+                **controls = ds;
+                let gradient = router.gradients(local);
+                pass.add_query_vjp(query, &gradient, scores, &mut direct.query)?;
+                **result = Some(gradient);
+                direct
+            }
+            _ => {
+                attention_key_lag_vjp_reference(spec, query, key, value, None, None, &d_heads, lag)?
+            }
+        };
         if let Some((route, extra)) = value_side {
             if route != crate::geometry_artifact::AttentionValueRoute::Attention {
                 let [adj] = self.split_heads::<1>(&extra, shape)?;
@@ -878,7 +941,13 @@ impl NativeCausalLm {
             ],
             shape,
         )?;
-        if let DecoderTarget::QkvWeight(slot) = target {
+        if let DecoderTarget::QkvWeight(slot)
+        | DecoderTarget::Router(
+            _,
+            _,
+            Some(query_geometry::QueryTarget::Joint { weight: slot, .. }),
+        ) = target
+        {
             if index == first_layer {
                 let source = block.first_norm.forward(input, c.norm_epsilon)?;
                 // Directly produce [Q/K/V output channel, input channel], matching PackedB.

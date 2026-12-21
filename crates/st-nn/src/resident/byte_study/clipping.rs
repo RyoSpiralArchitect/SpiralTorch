@@ -4,16 +4,13 @@ use st_kernel_contracts::gradient_clip::GlobalNormClip;
 
 pub(super) const REQUEST_SCHEMA: &str = "spiraltorch.byte_corpus.request.v10";
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "kind")]
 pub(super) enum GradientClip {
     #[serde(rename = "disabled.v1")]
     Disabled {},
     #[serde(rename = "active_global_l2.v1")]
-    ActiveGlobalL2 {
-        #[serde(deserialize_with = "optimizer::recipe_scalar")]
-        max_norm: f32,
-    },
+    ActiveGlobalL2 { max_norm: f32 },
 }
 
 impl GradientClip {
@@ -28,7 +25,19 @@ impl GradientClip {
 pub(super) fn explicit_recipe<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<GradientClip>, D::Error> {
-    GradientClip::deserialize(d).map(Some)
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        kind: String,
+        #[serde(default, deserialize_with = "optimizer::present_scalar")]
+        max_norm: Option<f32>,
+    }
+    let fields: Fields = optimizer::recipe_object(d)?;
+    Ok(Some(match (fields.kind.as_str(), fields.max_norm) {
+        ("disabled.v1", None) => GradientClip::Disabled {},
+        ("active_global_l2.v1", Some(max_norm)) => GradientClip::ActiveGlobalL2 { max_norm },
+        _ => return Err(serde::de::Error::custom("invalid clipping kind or fields")),
+    }))
 }
 
 impl Request {

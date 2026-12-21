@@ -11,6 +11,7 @@ pub struct ResidentEmbeddingIndices {
     layout: NdLayout,
     rows: usize,
     transport: Shared<wgpu::Buffer>,
+    boundaries: Shared<std::sync::OnceLock<Shared<wgpu::Buffer>>>,
 }
 
 impl ResidentEmbeddingIndices {
@@ -41,20 +42,17 @@ impl ResidentEmbeddingForward {
 
     /// Sum duplicate contributions in token order; never divide by batch size.
     /// One invocation owns each table element, with no floating-point atomics.
+    /// A peer compares the stored bits to that sum before the guard is published.
     pub fn backward(&self, cotangent: &ResidentTensor) -> Result<ResidentTensor, TensorError> {
         if cotangent.layout.shape() != self.prediction.layout.shape() {
             return Err(IndexingError::CotangentShape.into());
         }
-        let guarded = self
-            .indices
-            .device
-            .guard_together(&[cotangent, &self.prediction])?;
         execute(
             &self.indices,
-            &guarded[0],
+            cotangent,
             &NdLayout::contiguous(&self.table_shape)?,
             self.table_shape[1],
-            true,
+            Some(&self.prediction),
         )
     }
 }
@@ -103,6 +101,7 @@ impl TensorDevice {
                 &transport,
                 wgpu::BufferUsages::STORAGE,
             )?),
+            boundaries: Shared::new(std::sync::OnceLock::new()),
         })
     }
 }
@@ -110,12 +109,15 @@ impl TensorDevice {
 impl ResidentTensor {
     /// Table [V,C] and IDs [B,T] produce [B,T,C]. Views and broadcasts are
     /// supported. Values and the table VJP remain resident on this same queue.
+    /// A peer checks each gathered word against the packed table, and the
+    /// forward IDs must agree with the stable reverse grouping. These checks
+    /// propagate through the tensor guard; they do not authenticate the table.
     pub fn embedding(
         &self,
         indices: &ResidentEmbeddingIndices,
     ) -> Result<ResidentEmbeddingForward, TensorError> {
         let layout = embedding_layout(self.layout.shape(), indices.layout.shape(), indices.rows)?;
-        let prediction = execute(indices, self, &layout, self.layout.shape()[1], false)?;
+        let prediction = execute(indices, self, &layout, self.layout.shape()[1], None)?;
         Ok(ResidentEmbeddingForward {
             indices: indices.clone(),
             table_shape: self.layout.shape().to_vec(),
@@ -139,6 +141,7 @@ struct Params {
 
 fn shader_source() -> String {
     include_str!("shaders/embedding.wgsl")
+        .replace("VISIT_GUARD", visit_guard::WGSL)
         .replace("ROUNDED_ADD", include_str!("../shaders/rounded_add.wgsl"))
         .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
 }
@@ -148,13 +151,14 @@ pub(super) struct EmbeddingKernels {
     layout: wgpu::BindGroupLayout,
     forward: wgpu::ComputePipeline,
     backward: wgpu::ComputePipeline,
+    boundaries: wgpu::ComputePipeline,
 }
 
 impl EmbeddingKernels {
-    fn new(gpu: &wgpu::Device) -> Self {
+    fn new(gpu: &wgpu::Device, source: String) -> Self {
         let layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("embedding.layout"),
-            entries: &(0..6)
+            entries: &(0..7)
                 .map(|binding| wgpu::BindGroupLayoutEntry {
                     binding,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -180,7 +184,7 @@ impl EmbeddingKernels {
         });
         let module = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("embedding.shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let pipeline = |entry_point| {
             gpu.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -193,11 +197,90 @@ impl EmbeddingKernels {
         };
         let forward = pipeline("gather");
         let backward = pipeline("pullback");
+        let boundaries = gpu.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("embedding.boundaries"),
+            layout: None,
+            module: &module,
+            entry_point: "validate_boundaries",
+            compilation_options: Default::default(),
+        });
         Self {
             layout,
             forward,
             backward,
+            boundaries,
         }
+    }
+}
+
+// Short tables need at most one comparison per lane of the first gather
+// group. Larger tables have their own grid, bounded even on small adapters.
+fn boundary_grid(rows: usize, limits: &wgpu::Limits) -> Result<Option<[u32; 3]>, TensorError> {
+    if rows <= 256 {
+        return Ok(None);
+    }
+    let dim = limits.max_compute_workgroups_per_dimension;
+    let capacity = dim.saturating_mul(dim).saturating_mul(256) as usize;
+    grid(rows.min(capacity), limits).map(Some)
+}
+
+impl ResidentEmbeddingIndices {
+    fn boundary_guard(
+        &self,
+        kernels: &EmbeddingKernels,
+    ) -> Result<Option<&wgpu::Buffer>, TensorError> {
+        if let Some(guard) = self.boundaries.get() {
+            return Ok(Some(guard));
+        }
+        let context = self.device.runtime().context();
+        let gpu = context.device();
+        let Some([x, y, groups]) = boundary_grid(self.rows, &gpu.limits())? else {
+            return Ok(None);
+        };
+        let work = self.rows.min(groups as usize * 256);
+        let guard = visit_guard::VisitGuard::new(gpu, work, groups)?;
+        let params = runtime::upload_slice(
+            gpu,
+            "embedding.boundaries.params",
+            &[Params {
+                rows: self.rows as u32,
+                tokens: self.layout.len() as u32,
+                len: work as u32,
+                groups_x: x,
+                groups,
+                ..bytemuck::Zeroable::zeroed()
+            }],
+            wgpu::BufferUsages::UNIFORM,
+        )?;
+        // Submit independently of the caller's possibly abandoned encoder.
+        // Native submit can run callbacks that re-enter this same index plan;
+        // never hold the initialization lock while talking to the device.
+        let submitted = {
+            let pipeline = &kernels.boundaries;
+            let binding = gpu.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("embedding.boundaries"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[(1, &*self.transport), (4, guard.binding()), (5, &params)].map(
+                    |(binding, buffer)| wgpu::BindGroupEntry {
+                        binding,
+                        resource: buffer.as_entire_binding(),
+                    },
+                ),
+            });
+            let mut encoder = gpu.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &binding, &[]);
+                pass.dispatch_workgroups(x, y, 1);
+            }
+            guard.finish(&mut encoder);
+            context.queue().submit(Some(encoder.finish()));
+            guard.result
+        };
+        // Concurrent first callers may submit redundant checks on immutable
+        // data, but all subsequent gathers use the first published guard.
+        Ok(Some(self.boundaries.get_or_init(|| submitted)))
     }
 }
 
@@ -208,6 +291,10 @@ fn preflight(layout: &NdLayout, limits: &wgpu::Limits) -> Result<[u32; 3], Tenso
     {
         return Err(TensorError::Limit("embedding uniform"));
     }
+    // Both pipelines are built on first use, even for a forward-only call.
+    if limits.max_compute_workgroup_storage_size < 256 * 4 {
+        return Err(TensorError::Limit("embedding pullback scratch"));
+    }
     grid(layout.len(), limits)
 }
 
@@ -216,7 +303,29 @@ fn execute(
     input: &ResidentTensor,
     output_layout: &NdLayout,
     cols: usize,
-    backward: bool,
+    prediction: Option<&ResidentTensor>,
+) -> Result<ResidentTensor, TensorError> {
+    let context = indices.device.runtime().context();
+    let mut encoder = context.device().create_command_encoder(&Default::default());
+    let output = encode_embedding(
+        &mut encoder,
+        indices,
+        input,
+        output_layout,
+        cols,
+        prediction,
+    )?;
+    context.queue().submit(Some(encoder.finish()));
+    Ok(output)
+}
+
+fn encode_embedding(
+    encoder: &mut wgpu::CommandEncoder,
+    indices: &ResidentEmbeddingIndices,
+    input: &ResidentTensor,
+    output_layout: &NdLayout,
+    cols: usize,
+    prediction: Option<&ResidentTensor>,
 ) -> Result<ResidentTensor, TensorError> {
     let device = &indices.device;
     let context = device.runtime().context();
@@ -226,13 +335,13 @@ fn execute(
     validate_view(&input.layout, (input.values().size() / 4) as usize, &limits)?;
     storage_limit((input.flags().size() / 4) as usize, &limits)?;
     let [x, y, groups] = preflight(output_layout, &limits)?;
-    let output = device.allocate_output(output_layout)?;
+    let guard = visit_guard::VisitGuard::new(gpu, output_layout.len(), groups)?;
+    let output = device.allocate_output_with_guard(output_layout, Some(guard.result.clone()))?;
     let kernels = device
         .0
         .embedding
-        .get_or_init(|| EmbeddingKernels::new(gpu));
-    let mut encoder = gpu.create_command_encoder(&Default::default());
-    let input = input.contiguous_into(&mut encoder)?;
+        .get_or_init(|| EmbeddingKernels::new(gpu, shader_source()));
+    let input = input.contiguous_into(encoder)?;
     let params = Params {
         cols: cols as u32,
         tokens: indices.layout.len() as u32,
@@ -249,13 +358,18 @@ fn execute(
         &[params],
         wgpu::BufferUsages::UNIFORM,
     )?;
+    let inherited = match prediction {
+        Some(prediction) => prediction.flags(),
+        None => indices.boundary_guard(kernels)?.unwrap_or(input.flags()),
+    };
     let buffers = [
         input.values(),
         &indices.transport,
         output.values(),
         input.flags(),
-        output.flags(),
+        guard.binding(),
         &params,
+        inherited,
     ];
     let binding = gpu.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("embedding.binding"),
@@ -274,7 +388,7 @@ fn execute(
             label: Some("embedding.pass"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(if backward {
+        pass.set_pipeline(if prediction.is_some() {
             &kernels.backward
         } else {
             &kernels.forward
@@ -282,7 +396,7 @@ fn execute(
         pass.set_bind_group(0, &binding, &[]);
         pass.dispatch_workgroups(x, y, 1);
     }
-    context.queue().submit(Some(encoder.finish()));
+    guard.finish(encoder);
     Ok(output)
 }
 

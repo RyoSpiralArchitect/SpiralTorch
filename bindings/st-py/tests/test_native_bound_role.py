@@ -19,6 +19,17 @@ PLACEMENTS = ("history", "residual", "normalized")
 
 
 class BoundRoleTest(unittest.TestCase):
+    def test_projected_fit_surface(self):
+        for phase in ("Onset", "Stop", "Continuation"):
+            fit = getattr(st, f"NativeCausalLmProjected{phase}Fit")
+            self.assertTrue(callable(fit.propose))
+            self.assertTrue(callable(getattr(fit, "add_first" if phase == "Onset" else "add_answer")))
+            for method in ("fit", "generator", "teacher"):
+                name = f"projected_{phase.lower()}_{method}"
+                self.assertTrue(callable(getattr(st.NativeCausalLmSpanResponseRoute, name)))
+        self.assertTrue(callable(st.NativeCausalLmInstructionPairFit.optimal_candidate_scan))
+        self.assertTrue(callable(st.NativeCausalLmInstructionCandidateScan.refresh))
+
     @classmethod
     def setUpClass(cls):
         example = runpy.run_path(str(ROOT / "examples/learn_keyed_next_token_cue.py"))
@@ -226,6 +237,10 @@ class BoundRoleTest(unittest.TestCase):
             [view], SHARED, [0.] * 9, 0., site="normalized",
         )
         role = prior.with_source_plane()
+        self.assertEqual(role.with_source_plane_turn(0.25).to_json(), role.to_json())
+        for bad in (False, "0.25", None):
+            with self.subTest(turn=bad), self.assertRaises((TypeError, ValueError)):
+                role.with_source_plane_turn(bad)
         sample = view.prepare_continuation('{"targets":[{"token_id":5}]}')
         score = sample.score_source_plane(role, [7, 4, 5, 1])
         self.assertEqual(score["form_ids"], [1, 4, 5, 7])

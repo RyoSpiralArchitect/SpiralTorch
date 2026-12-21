@@ -4,7 +4,6 @@ use crate::causal_lm::span_delegate_response::{
     self as response, Case, CausalLmDelegateResponseUpdate, Decision, DelegateFeatures,
     DelegateResponseApplication, NativeCausalLmSpanDelegateFit, NativeCausalLmSpanDelegateResponse,
 };
-use std::collections::BTreeSet;
 
 #[path = "span_response_fork.rs"]
 mod response_fork;
@@ -196,25 +195,13 @@ impl NativeCausalLmSpanDelegateFit {
         targets: &[usize],
     ) -> CausalLmResult<usize> {
         self.input_counts(prefix, suffix.len(), targets.len())?;
-        self.capture.check_targets(targets)?;
+        self.capture.check_collection(&self.cases, targets)?;
         learning::check_ids(&self.head, self.policy, suffix, targets)?;
         let digest = prefix.physical_query_digest(suffix);
         let at = match self.cases.binary_search_by_key(&digest, |c| c.prompt) {
             Ok(_) => return Err("duplicate delegate response prompt".into()),
             Err(i) => i,
         };
-        let count = self
-            .cases
-            .iter()
-            .flat_map(|c| c.decisions.iter().map(|d| d.target))
-            .chain(targets.iter().copied())
-            .collect::<BTreeSet<_>>()
-            .len();
-        if count > response::MAX_COLUMNS
-            || count * (1 + self.head.payload.runtime.width) > response::MAX_PARAMS
-        {
-            return Err("delegate response support exceeds training bounds".into());
-        }
         let span = self.head.query_span(self.policy)?;
         let (mut obs, pair) = self.policy.locate_with_declaration(
             prefix.token_count(),

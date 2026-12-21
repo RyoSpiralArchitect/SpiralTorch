@@ -274,6 +274,43 @@ class ResumeVerifierTests(unittest.TestCase):
     def test_exact_resume_and_prefix(self):
         self.assertTrue(RESUME.verify(*fixture())["passed"])
 
+    def test_zero_update_requires_request_bits_even_if_report_and_checkpoint_agree(self):
+        for slot, initial, paused in ((0, 0.1, 0.25), (5, 0.0, -0.0)):
+            with self.subTest(slot=slot):
+                args = fixture()
+                args[0] = copy.deepcopy(args[0])
+                args[0]["cases"][1]["parameters"][slot]["values"][0] = initial
+                args[5]["completed_updates"] = 0
+                for prefix, saved in zip(args[3]["cases"], args[5]["cases"]):
+                    prefix["training"] = []
+                    saved["training"] = []
+                    model = json.loads(saved["model_json"])
+                    model["attempted_revision"] = "0"
+                    saved["model_json"] = json.dumps(model)
+                saved = args[5]["cases"][1]
+                model = json.loads(saved["model_json"])
+                value = (model["model"]["token"]["values"] if slot == 0
+                         else model["model"]["geometry"]["raw_phase"])
+                def set_paused(x):
+                    value[0] = x
+                    saved["model_json"] = json.dumps(model)
+                    args[3]["cases"][1]["final_parameters"][slot][0] = x
+
+                set_paused(initial)
+                self.assertTrue(RESUME.verify(*args)["passed"])
+                set_paused(paused)
+                with self.assertRaisesRegex(ValueError, "initial parameter bits"):
+                    RESUME.verify(*args)
+
+    def test_updated_trainable_tensor_need_not_match_initialization(self):
+        args = fixture()
+        saved = args[5]["cases"][0]
+        model = json.loads(saved["model_json"])
+        model["model"]["token"]["values"][0] = 0.25
+        saved["model_json"] = json.dumps(model)
+        args[3]["cases"][0]["final_parameters"][0][0] = 0.25
+        self.assertTrue(RESUME.verify(*args)["passed"])
+
     def test_changed_resumed_parameter_or_loss_is_rejected(self):
         for key in ("final_parameters", "training"):
             args = fixture()
@@ -283,6 +320,66 @@ class ResumeVerifierTests(unittest.TestCase):
                 args[4]["cases"][0][key][0][0] += 1e-8
             with self.assertRaises(ValueError):
                 RESUME.verify(*args)
+
+    def test_resume_difference_prefers_history_to_terminal_weights(self):
+        args = fixture()
+        row = args[4]["cases"][1]
+        row["final_parameters"][0][0] = 0.0
+        row["training"][1]["ce"] += 0.125
+        # JSON object field order must not choose between these mismatches.
+        args[4]["cases"][1] = dict(reversed(row.items()))
+        with self.assertRaises(ValueError) as error:
+            RESUME.verify(*args)
+        self.assertEqual(str(error.exception), "resumed report differs from uninterrupted report: "
+                         "report.cases[1].training[1].ce (revision 2)")
+
+    def test_noop_resume_difference_reports_terminal_index(self):
+        args = fixture()
+        args[5]["completed_updates"] = 2
+        args[3] = copy.deepcopy(args[2])
+        args[3]["cases"][0]["final_parameters"][2][1] = -0.0
+        with self.assertRaises(ValueError) as error:
+            RESUME.verify(*args)
+        self.assertEqual(str(error.exception), "completed checkpoint report differs from no-op resume: "
+                         "report.cases[0].final_parameters[2][1]")
+
+    def test_report_difference_is_bounded_and_preserves_strict_equality(self):
+        for a, b, where in (
+            ({"cases": []}, {"cases": [0]}, "report.cases (length)"),
+            ({"cases": [{}]}, {"cases": [{"untrusted": "contents"}]}, "report.cases[0] (fields)"),
+            ({"cases": [False]}, {"cases": [0]}, "report.cases[0] (type)"),
+            ({"first": [0.0]}, {"first": [-0.0]}, "report.first[0]"),
+            ({"ce": float("nan")}, {"ce": float("nan")}, "report.ce"),
+            ({"private-key": "first secret"}, {"private-key": "second secret"}, "report.<field>"),
+            ({"ce": 1, "revision": "secret"}, {"ce": 2, "revision": "secret"}, "report.ce"),
+            ({"ce": 1, "revision": 3}, {"ce": 2, "revision": 4}, "report.revision"),
+        ):
+            with self.subTest(where=where), self.assertRaises(ValueError) as error:
+                RESUME.require_matching_reports(a, b, "mismatch")
+            self.assertEqual(str(error.exception), "mismatch: " + where)
+        a, b = 0, 1
+        for _ in range(20):
+            a, b = [a], [b]
+        with self.assertRaises(ValueError) as error:
+            RESUME.require_matching_reports(a, b, "mismatch")
+        self.assertEqual(str(error.exception), "mismatch: report" + "[0]" * 10 + " (nested)")
+        self.assertIsNone(RESUME.require_matching_reports(a, a, "mismatch"))
+
+    def test_deep_cases_do_not_mask_or_overflow_the_bounded_diagnostic(self):
+        a, b = 0.0, -0.0
+        for _ in range(600):
+            a, b = [a], [b]
+        self.assertTrue(RESUME.exact(a, a))
+        self.assertFalse(RESUME.exact(a, b))
+        left = {"adapter": "a", "cases": a}
+        right = {"adapter": "b", "cases": a}
+        with self.assertRaises(ValueError) as error:
+            RESUME.require_matching_reports(left, right, "mismatch")
+        self.assertEqual(str(error.exception), "mismatch: report.adapter")
+        right["cases"] = b
+        with self.assertRaises(ValueError) as error:
+            RESUME.require_matching_reports(left, right, "mismatch")
+        self.assertEqual(str(error.exception), "mismatch: report.cases" + "[0]" * 9 + " (nested)")
 
     def test_wrong_pause_evaluation_or_saved_history_is_rejected(self):
         for variant in range(4):

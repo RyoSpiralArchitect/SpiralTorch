@@ -2,12 +2,12 @@
 use super::super::continuation::raw_score;
 use super::*;
 use crate::causal_lm::{
+    context::AnswerCost,
     span_response_route::{
         CausalLmProjectedContinuationMode as Mode, CausalLmProjectedContinuationTrace as Trace,
         ContinuationBasis, ContinuationKnob, NativeCausalLmProjectedContinuationFit as Fit,
         NativeCausalLmSpanResponseRoute as Route, ProgressPartition, StopRecipe,
     },
-    sum::Sum,
 };
 
 impl Route {
@@ -128,8 +128,8 @@ impl Fit {
             return Err("repeated projected continuation prompt".into());
         }
         let mut totals = [
-            vec![Sum::default(); self.grid.len()],
-            vec![Sum::default(); self.grid.len()],
+            vec![AnswerCost::default(); self.grid.len()],
+            vec![AnswerCost::default(); self.grid.len()],
         ];
         let mut moving = 0;
         self.route.walk_continuation_parent(
@@ -143,7 +143,7 @@ impl Fit {
                 if row.iter().any(|x| !x.is_finite()) {
                     return Err("nonfinite continuation training row".into());
                 }
-                let cost = raw_score(row, t).nll;
+                let cost = projected_terms(row, t)?;
                 let active = b.columns().next().is_some();
                 moving += usize::from(active);
                 for mode in Mode::ALL {
@@ -152,26 +152,16 @@ impl Fit {
                         .transpose()?;
                     for (&ticks, total) in self.grid.iter().zip(&mut totals[mode.index()]) {
                         let loss = match &part {
-                            Some(p) if ticks != 0 => p.nll(ticks)?,
-                            _ => cost,
+                            Some(p) if ticks != 0 => p.terms(ticks)?,
+                            _ => [cost[0], cost[1], cost[2], 0.],
                         };
-                        if !loss.is_finite() {
-                            return Err("nonfinite continuation loss".into());
-                        }
-                        total.add(loss);
+                        total.add_token(targets.len(), loss);
                     }
                 }
                 Ok(())
             },
         )?;
-        self.cases.insert(
-            key,
-            totals.map(|v| {
-                v.into_iter()
-                    .map(|s| s.mean(targets.len() as u64))
-                    .collect()
-            }),
-        );
+        self.cases.insert(key, totals);
         self.decisions += targets.len();
         self.moving += moving;
         Ok(moving)

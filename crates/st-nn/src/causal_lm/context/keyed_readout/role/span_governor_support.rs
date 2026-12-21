@@ -331,6 +331,19 @@ impl NativeCausalLmSpanKeySelector {
         {
             return Err("invalid local support controls or coordinate budget".into());
         }
+        let signed = plan.combine == Some(Combine::FieldSignedCarrier);
+        if signed {
+            // Group keys are unique (field, governor) pairs, not individual examples.
+            for field in [Field::Prefix, Field::Header] {
+                if groups.keys().filter(|(f, _)| *f == field).count() == 1 {
+                    return Err(format!(
+                        "{} field: a shared field needs at least two governors",
+                        ["prefix", "header"][field.index()]
+                    )
+                    .into());
+                }
+            }
+        }
         let policy = self.wire.policy;
         self.admit(head, policy)?;
         let (_, span) = head.inventory_admission(
@@ -340,11 +353,10 @@ impl NativeCausalLmSpanKeySelector {
             NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
             policy,
         )?;
-        let mut units = Vec::with_capacity(groups.len());
-        let signed = plan.combine == Some(Combine::FieldSignedCarrier);
-        let mut carrier_rows = BTreeMap::new();
-        for ((field, governor_id), examples) in groups {
-            let mut observations = Vec::with_capacity(arity);
+        let mut total = CausalLmSpanMarkerWork::default();
+        let mut prepared = Vec::with_capacity(groups.len());
+        for (key, examples) in groups {
+            let mut batch = Vec::with_capacity(arity);
             for e in examples {
                 let (prefix, c, y) = e.case.observe(policy, span, model.config.vocabulary)?;
                 let r = c
@@ -356,6 +368,26 @@ impl NativeCausalLmSpanKeySelector {
                 }
                 let fields: [&[usize]; 2] = [&prefix, &e.case.header_ids];
                 let j = e.field.index();
+                let markers =
+                    self.preflight_projection(model, &c, fields, span.start, &mut total)?;
+                if ![y, r].iter().all(|&i| {
+                    governor(fields[j], c[i].offsets[j], markers[i][j]) == Some(e.governor)
+                }) {
+                    return Err(
+                        "support requires two scoped occurrences of the specified governor".into(),
+                    );
+                }
+                batch.push((prefix, e.case.header_ids, c, y, r));
+            }
+            prepared.push((key, batch));
+        }
+        let mut units = Vec::with_capacity(prepared.len());
+        let mut carrier_rows = BTreeMap::new();
+        for ((field, governor_id), batch) in prepared {
+            let mut observations = Vec::with_capacity(arity);
+            for (prefix, header, c, y, r) in batch {
+                let fields: [&[usize]; 2] = [&prefix, &header];
+                let j = field.index();
                 let mut rows = None;
                 let phase = if signed {
                     Coordinates::Carrier
@@ -370,7 +402,7 @@ impl NativeCausalLmSpanKeySelector {
                     None,
                     (phase, |t, m| {
                         if [y, r].iter().all(|&i| {
-                            governor(fields[j], c[i].offsets[j], m[i][j]) == Some(e.governor)
+                            governor(fields[j], c[i].offsets[j], m[i][j]) == Some(governor_id)
                         }) {
                             let width = if signed {
                                 self.wire.width

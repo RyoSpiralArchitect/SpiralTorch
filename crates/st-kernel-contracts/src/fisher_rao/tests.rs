@@ -1,6 +1,45 @@
 use super::*;
 
 #[test]
+fn suffix_rows_match_the_full_tape_including_close_pairs_and_masked_columns() {
+    let shape = [2, 4, 2];
+    let x = [
+        0., 0., 0.125, -0.125, 0.2, 0.4, 4., -4., -0.1, 0.1, 1., 1., 0., 0., 0., 1e-10,
+    ];
+    let gains = [-1., 2., 1e19];
+    let full =
+        FisherRaoBiasForward::new(FisherRaoBiasSpec::new(shape, 3).unwrap(), &x, &gains).unwrap();
+    for q in 1..=4 {
+        let mut out = vec![f32::NAN; 2 * 3 * q * 4];
+        fisher_rao_rows(shape, q, &x, &gains, &mut out).unwrap();
+        for (i, &value) in out.iter().enumerate() {
+            let j = (i / (q * 4)) * 16 + (4 - q) * 4 + i % (q * 4);
+            assert_eq!(value.to_bits(), full.scores()[j].to_bits());
+        }
+    }
+    assert_eq!(
+        fisher_rao_rows(shape, 0, &x, &gains, &mut []),
+        Err(FisherRaoError::Shape)
+    );
+    assert_eq!(
+        fisher_rao_rows(shape, 5, &x, &gains, &mut []),
+        Err(FisherRaoError::Shape)
+    );
+    assert_eq!(
+        fisher_rao_rows(shape, 1, &x, &gains, &mut [0.; 23]),
+        Err(FisherRaoError::Length)
+    );
+    assert_eq!(
+        fisher_rao_rows([usize::MAX, 2, 2], 1, &[], &gains, &mut []),
+        Err(FisherRaoError::Overflow)
+    );
+    assert_eq!(
+        fisher_rao_rows(shape, 1, &x, &[f32::NAN], &mut [0.; 8]),
+        Err(FisherRaoError::NonFinite)
+    );
+}
+
+#[test]
 fn swapped_nearby_fisher_retains_second_order_pivot_gradients() {
     let e = f32::from_bits(1);
     let gain = 2f32.powi(127);

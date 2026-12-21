@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 
-FORMAT = "spiraltorch.native_lm_release_profile.v1"
+FORMAT = "spiraltorch.native_lm_release_profile.v2"
 FEATURES = {"cpu","python-default","portable-host-attention-exp","portable-host-gelu"}
 CRATES = {"spiraltorch":"bindings/st-py", "st_nn":"crates/st-nn", "st_tensor":"crates/st-tensor", "st_core":"crates/st-core"}
 EXT = Path("py/spiraltorch/spiraltorch.abi3.so")
@@ -28,6 +28,31 @@ def digest(p):
     h=sha256()
     with p.open("rb") as fp:
         for block in iter(lambda:fp.read(1024*1024),b""):h.update(block)
+    return h.hexdigest()
+
+
+def client_digest(client):
+    """Pin all importable bytes, including names and any additional Python modules."""
+    require(client.is_dir() and not client.is_symlink(), "invalid Python client root")
+    h = sha256(b"spiraltorch.python_client.v1\0")
+    # Do not silently skip inaccessible directories. -B prevents cache writes
+    # but does not stop Python from reading existing bytecode.
+    def files(directory):
+        for path in sorted(directory.iterdir()):
+            require(not path.is_symlink(), "symlink in Python client")
+            require(path.name != "__pycache__" and not path.name.endswith((".pyc", ".pyo")),
+                    "bytecode cache in Python client")
+            if path.is_dir():
+                yield from files(path)
+            else:
+                require(path.is_file(), "not a regular Python client file")
+                yield path
+
+    for path in files(client):
+        name = path.relative_to(client).as_posix().encode("utf-8")
+        h.update(len(name).to_bytes(8, "little"))
+        h.update(name)
+        h.update(bytes.fromhex(digest(path)))
     return h.hexdigest()
 
 
@@ -45,8 +70,10 @@ def audit_messages(log, source):
             require(k not in seen,"ambiguous Cargo artifact: "+k)
             require(p["opt_level"]=="3" and p["debug_assertions"] is False and p["test"] is False,
                     "non-release numerical artifact: "+k)
+            require(not ({"wgpu", "wgpu-rt", "cuda", "mps", "hip", "hip-real"} & set(fs)),
+                    "non-CPU backend in numerical artifact: " + k)
             if k=="spiraltorch":
-                require("cdylib" in t["crate_types"] and FEATURES.issubset(fs) and not ({"wgpu","cuda","mps"}&set(fs)),
+                require("cdylib" in t["crate_types"] and FEATURES.issubset(fs),
                         "wrong CPU extension features or crate type")
                 libs=[Path(x) for x in o["filenames"] if Path(x).name=="libspiraltorch.so"]
                 require(len(libs)==1,"expected one Linux shared library");artifact=libs[0]
@@ -74,7 +101,9 @@ def verify(rt,source_commit):
     checks,_=audit_messages(log,Path(manifest["source_directory"]))
     require(checks==manifest["profiles"],"recorded profiles do not match Cargo")
     require(digest(rt/EXT)==manifest["extension_sha256"],"installed extension differs from build receipt")
+    require(client_digest(rt / "py") == manifest["client_sha256"], "Python client differs from build receipt")
     return dict(schema=FORMAT,source_commit=source_commit,extension_sha256=manifest["extension_sha256"],
+                client_sha256=manifest["client_sha256"],
                 cargo_messages_sha256=manifest["cargo_messages_sha256"],verified_crates=sorted(checks))
 
 
@@ -102,7 +131,7 @@ def build(src,rt,toolchain,jobs):
     require(digest(rt/EXT)==checksum,"built and installed extension differ")
     require(git(src,"rev-parse","HEAD")==commit and not git(src,"status","--porcelain"),"source changed during build")
     receipt=dict(schema=FORMAT,source_directory=str(src),source_commit=commit,cargo_messages_sha256=digest(log),
-                 extension_sha256=checksum,profiles=profiles,args=args,cargo=version([*cargo,"-V"]),
+                 extension_sha256=checksum,client_sha256=client_digest(rt / "py"),profiles=profiles,args=args,cargo=version([*cargo,"-V"]),
                  rustc=version(["rustc","+"+toolchain,"-vV"]))
     with (rt/"build-profile.json").open("x") as f:json.dump(receipt,f,sort_keys=True);f.write("\n")
     return verify(rt,commit)

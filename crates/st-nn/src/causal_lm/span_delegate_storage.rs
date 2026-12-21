@@ -61,6 +61,21 @@ impl CapturePlan {
         }
         Ok(())
     }
+    pub(crate) fn check_collection(&self, cases: &[Case], targets: &[usize]) -> CausalLmResult<()> {
+        self.check_targets(targets)?;
+        // The bank is shared by Bias and HiddenAffine. Only the proposal
+        // knows the feature width and therefore the parameter count.
+        let count = cases
+            .iter()
+            .flat_map(|c| c.decisions.iter().map(|d| d.target))
+            .chain(targets.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if count > MAX_COLUMNS {
+            return Err("delegate response support exceeds training bounds".into());
+        }
+        Ok(())
+    }
     pub(crate) fn capture(&self, row: Tensor) -> CausalLmResult<CapturedOutput> {
         match self {
             Self::Dense => Ok(CapturedOutput::Dense(row)),
@@ -105,8 +120,17 @@ impl FullPartition {
     pub(crate) fn mass(&self, z: f32) -> f64 {
         libm::exp(f64::from(z) - self.high) / self.total
     }
+    #[cfg(test)]
     pub(crate) fn nll(&self, z: f32) -> f64 {
-        (self.high - f64::from(z)) + libm::log(self.total)
+        self.terms(z, 0.).into_iter().sum()
+    }
+    pub(crate) fn terms(&self, z: f32, log_mass_change: f64) -> [f64; 4] {
+        [
+            self.high,
+            -f64::from(z),
+            libm::log(self.total),
+            log_mass_change,
+        ]
     }
 }
 

@@ -143,6 +143,29 @@ def matched_witness(role_type, scheduled, view, spec, peer):
     assert f32_bytes(raw(updated, 2)) != f32_bytes(raw(base, 2))
     assert updated.without_decision_landmarks().artifact_id == base.artifact_id
     assert f32_bytes(raw(updated.with_decision_landmark_policy("angular", "muted"), 2)) == f32_bytes(raw(base, 2))
+    # Match the trained release and the actual generated prefix, not the anchor label.
+    # Only two decisions fit here. Encode the first two scales of the four-step fade.
+    prefix_release = dict(hold_steps=1, fade_steps=1, final_scale=2 / 3)
+    config = json.dumps(dict(max_new_tokens=2, role_release=prefix_release))
+    deployed = updated.generator(low, x, config)
+    emitted = deployed.step()
+    assert emitted["role_scale"] == 1
+    initial = raw(updated, 1)
+    assert emitted["token_id"] == max(range(len(initial)), key=initial.__getitem__)
+    assert emitted["logit"] == initial[emitted["token_id"]]
+    boundary = checkpoint(deployed)
+    resumed = updated.restore_generator(low, boundary["payload"], expected_id=boundary["id"], prompt_ids=x)
+    decision = resumed.step()
+    assert decision == deployed.step()
+    teacher = prepared(emitted["token_id"])
+    expected = teacher.decision_logits(updated, 2, role_release_json=release)
+    served = teacher.decision_logits(updated, 2, role_release_json=json.dumps(prefix_release))
+    assert f32_bytes(served) == f32_bytes(expected)
+    assert decision["role_scale"] == report["trial"]["role_scale"]
+    assert f32_bytes([decision["role_scale"]]) == f32_bytes([2 / 3])
+    assert decision["token_id"] == max(range(len(expected)), key=expected.__getitem__)
+    assert decision["logit"] == expected[decision["token_id"]]
+
     cursor = updated.greedy_generator(low, 2)
     step(cursor)
     cut = checkpoint(cursor)

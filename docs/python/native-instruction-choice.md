@@ -30,3 +30,18 @@ Rust exposes `add_choice_pair`; WASM exposes `addChoicePairJson` on the same
 fitter. The [self-contained Rust tests](../../crates/st-nn/src/causal_lm/keyed_readout_instruction_choice_tests.rs)
 check four independent teacher histories, cache budgets and restored route
 identity without downloaded weights.
+
+## Pinned CPU deployment
+
+The [Linux runtime builder](../../tools/native_lm_release_profile.py) records
+the native extension and the whole Python client in a v2 receipt. Keep the
+two hashes in a trusted place outside the runtime. An older extension-only
+receipt does not cover the Python code; build a new runtime instead.
+
+Run the [deployment example](../../examples/deploy_bound_role_gpt2.py) from a
+trusted checkout using `python -ISB`, with `CUDA_VISIBLE_DEVICES` empty and
+`OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and `OPENBLAS_NUM_THREADS` set to 1.
+Pass the builder's `py` directory as the client, the pinned extension hash as
+`extension_sha256` and the client hash as `--client-sha256`. Keep that directory
+immutable and free of symlinks and bytecode caches. This checks local bytes
+before import; it does not authenticate the builder or provide a signature.
