@@ -18,6 +18,7 @@ wasm-gpt2-blob-import = ["nn"]
 portable-host-gelu = ["st-tensor/portable-host-gelu"]
 portable-host-attention-exp = ["st-tensor/portable-host-attention-exp"]
 webgpu = ["dep:st-backend-wgpu", "dep:st-vision", "st-vision/nn", "dep:wasm-bindgen-futures", "nn", "st-nn/wgpu"]
+portable-host-lm = ["nn", "st-nn/portable-host-lm"]
 
 [dependencies]
 st-nn = { path = "../../crates/st-nn", optional = true, default-features = false }

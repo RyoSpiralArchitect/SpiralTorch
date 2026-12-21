@@ -48,6 +48,19 @@ fn adamw_checkpoint_preserves_full_topology_history_and_exact_float_bits() {
 }
 
 #[test]
+fn adamw_checkpoint_cannot_narrow_a_nonzero_beta_to_zero() {
+    let original: serde_json::Value =
+        serde_json::from_str(&checkpoint().to_json().unwrap()).unwrap();
+    for key in ["beta1", "beta2"] {
+        for tiny in [1e-60, -1e-60] {
+            let mut changed = original.clone();
+            changed["optimizer"][key] = json!(tiny);
+            assert!(ByteDecoderCheckpoint::from_json(&changed.to_string()).is_err());
+        }
+    }
+}
+
+#[test]
 fn adamw_checkpoint_rejects_missing_downgraded_and_malformed_state() {
     let original: serde_json::Value =
         serde_json::from_str(&checkpoint().to_json().unwrap()).unwrap();

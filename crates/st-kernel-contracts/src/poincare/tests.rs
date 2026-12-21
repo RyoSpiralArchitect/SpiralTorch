@@ -1,6 +1,88 @@
 use super::*;
 
 #[test]
+fn suffix_pairs_match_both_square_tapes_in_each_batch_and_head() {
+    use crate::euclidean::{EuclideanBiasForward, EuclideanBiasSpec};
+    let shape = [2, 5, 3];
+    let x: Vec<_> = (0..30).map(|i| (i as f32 - 11.) / 37.).collect();
+    let gains = [-1., 0., 0.75];
+    let ball =
+        PoincareBiasForward::new(PoincareBiasSpec::new(shape, 3, -0.75).unwrap(), &x, &gains)
+            .unwrap();
+    let flat = EuclideanBiasForward::new(EuclideanBiasSpec::new(shape, 3, 4.).unwrap(), &x, &gains)
+        .unwrap();
+    for q in 1..=5 {
+        let mut out = vec![f32::NAN; 2 * 3 * q * 5 * 2];
+        metric_pair_rows(shape, q, -0.75, &x, &gains, &mut out).unwrap();
+        let mut single = vec![f32::NAN; out.len() / 2];
+        poincare_rows(shape, q, -0.75, &x, &gains, &mut single).unwrap();
+        assert_eq!(
+            poincare_rows(shape, q, -0.75, &x, &gains, &mut out),
+            Err(PoincareError::Length)
+        );
+        for (i, pair) in out.as_chunks::<2>().0.iter().enumerate() {
+            let j = (i / (5 * q)) * 25 + (5 - q) * 5 + i % (5 * q);
+            assert_eq!(single[i].to_bits(), pair[0].to_bits());
+            assert_eq!(pair[0].to_bits(), ball.scores()[j].to_bits());
+            assert_eq!(pair[1].to_bits(), flat.scores()[j].to_bits());
+        }
+    }
+}
+
+#[test]
+fn signed_channels_match_the_selected_distance_including_suffix_masks() {
+    let shape = [2, 3, 1];
+    let points = [0.5, 0.25, -0.3, 0., -0.2, 0.78];
+    let gains = [-0.25, 1.3];
+    for q in 1..=3 {
+        let mut old = vec![0.; 2 * 2 * q * 3 * 2];
+        metric_pair_rows(shape, q, -1., &points, &gains, &mut old).unwrap();
+        for (i, basis) in [
+            MetricChannels::SignedPoincare,
+            MetricChannels::SignedTangent,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut out = vec![f32::NAN; old.len()];
+            metric_channel_rows(basis, shape, q, -1., &points, &gains, &mut out).unwrap();
+            for (a, &b) in old.as_chunks::<2>().0.iter().zip(out.as_chunks::<2>().0) {
+                assert_eq!(b, [a[i], -a[i]]);
+            }
+        }
+    }
+    // The unused geodesic score overflows, the tangent score does not.
+    let mut out = [0.; 4];
+    let run = |basis, o: &mut [f32]| {
+        metric_channel_rows(basis, [1, 2, 1], 1, -1., &[0., 0.99], &[f32::MAX / 8.], o)
+    };
+    assert_eq!(
+        run(MetricChannels::SignedPoincare, &mut out),
+        Err(PoincareError::NonFinite)
+    );
+    run(MetricChannels::SignedTangent, &mut out).unwrap();
+    assert!(out.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn metric_pair_admission_checks_old_coordinates_and_rectangular_counts() {
+    let mut out = [0.; 4];
+    let run = |x: &[f32], q, out: &mut [f32]| metric_pair_rows([1, 2, 1], q, -1., x, &[0.], out);
+    assert_eq!(run(&[1., 0.], 1, &mut out), Err(PoincareError::Domain));
+    assert_eq!(
+        run(&[f32::NAN, 0.], 1, &mut out),
+        Err(PoincareError::NonFinite)
+    );
+    assert_eq!(run(&[0., 0.], 1, &mut out[..3]), Err(PoincareError::Length));
+    assert_eq!(run(&[0., 0.], 3, &mut out), Err(PoincareError::Shape));
+    assert_eq!(run(&[0., 0.], 0, &mut out), Err(PoincareError::Shape));
+    assert_eq!(
+        metric_pair_rows([1, usize::MAX, 2], 1, -1., &[], &[0.], &mut out),
+        Err(PoincareError::Overflow)
+    );
+}
+
+#[test]
 fn exact_f32_open_ball_margin_survives_norm_cancellation() {
     let u = 2f32.powi(-24);
     let x = [

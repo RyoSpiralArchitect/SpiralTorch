@@ -1,46 +1,90 @@
 //! Orthogonal optimizer recipes; geometry designs keep their existing contracts.
 use super::*;
+use crate::resident::portable::recipe_scalar;
+use serde::de::Error;
 use st_kernel_contracts::adamw::{AdamWConfig, AdamWStep};
 
 pub(super) const REQUEST_SCHEMA: &str = "spiraltorch.byte_corpus.request.v9";
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "kind")]
 pub(super) enum Optimizer {
     #[serde(rename = "stateless_sgd.v1")]
     Sgd {},
     #[serde(rename = "adamw_zero_rate_freeze.v1")]
     AdamW {
-        #[serde(deserialize_with = "recipe_scalar")]
         beta1: f32,
-        #[serde(deserialize_with = "recipe_scalar")]
         beta2: f32,
-        #[serde(deserialize_with = "recipe_scalar")]
         epsilon: f32,
-        #[serde(deserialize_with = "recipe_scalar")]
         weight_decay: f32,
-        #[serde(deserialize_with = "recipe_scalar")]
         geometry_weight_decay: f32,
     },
 }
 
-pub(super) fn recipe_scalar<'de, D: serde::Deserializer<'de>>(
+// Internally tagged enums buffer numbers as f64 before visiting fields.
+// Decode the original object instead so even a late "kind" keeps raw decimals.
+pub(super) fn recipe_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
-) -> std::result::Result<f32, D::Error> {
-    let value = f64::deserialize(d)?;
-    let narrowed = value as f32;
-    if !value.is_finite() || (value != 0. && !narrowed.is_normal()) {
-        return Err(serde::de::Error::custom(
-            "training recipe scalar must be zero or normal float32",
-        ));
+) -> std::result::Result<T, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(d)?.get();
+    if !raw.starts_with('{') {
+        return Err(D::Error::custom("expected a training recipe object"));
     }
-    Ok(narrowed)
+    serde_json::from_str(raw).map_err(D::Error::custom)
+}
+
+pub(super) fn present_scalar<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<f32>, D::Error> {
+    recipe_scalar(d).map(Some)
 }
 
 pub(super) fn explicit_optimizer<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<Optimizer>, D::Error> {
-    Optimizer::deserialize(d).map(Some)
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        kind: String,
+        #[serde(default, deserialize_with = "present_scalar")]
+        beta1: Option<f32>,
+        #[serde(default, deserialize_with = "present_scalar")]
+        beta2: Option<f32>,
+        #[serde(default, deserialize_with = "present_scalar")]
+        epsilon: Option<f32>,
+        #[serde(default, deserialize_with = "present_scalar")]
+        weight_decay: Option<f32>,
+        #[serde(default, deserialize_with = "present_scalar")]
+        geometry_weight_decay: Option<f32>,
+    }
+    let f: Fields = recipe_object(d)?;
+    Ok(Some(
+        match (
+            f.kind.as_str(),
+            f.beta1,
+            f.beta2,
+            f.epsilon,
+            f.weight_decay,
+            f.geometry_weight_decay,
+        ) {
+            ("stateless_sgd.v1", None, None, None, None, None) => Optimizer::Sgd {},
+            (
+                "adamw_zero_rate_freeze.v1",
+                Some(beta1),
+                Some(beta2),
+                Some(epsilon),
+                Some(weight_decay),
+                Some(geometry_weight_decay),
+            ) => Optimizer::AdamW {
+                beta1,
+                beta2,
+                epsilon,
+                weight_decay,
+                geometry_weight_decay,
+            },
+            _ => return Err(D::Error::custom("invalid optimizer kind or fields")),
+        },
+    ))
 }
 
 pub(super) fn explicit_design<'de, D: serde::Deserializer<'de>>(
@@ -102,10 +146,13 @@ impl Optimizer {
         model: &ByteDecoderCheckpoint,
         cursor: u32,
     ) -> Result<()> {
+        // Numeric equality alone permits a changed zero sign in the saved betas.
+        let scalars = |c: AdamWConfig| [c.beta1(), c.beta2(), c.epsilon()];
         match (self.config()?, model.adamw_state()) {
             (None, None) => Ok(()),
             (Some(config), Some(state))
-                if config == state.config && state.slots.len() == case.parameters.len() =>
+                if policy::same_bits(&scalars(config), &scalars(state.config))
+                    && state.slots.len() == case.parameters.len() =>
             {
                 for (slot, parameter) in state.slots.iter().zip(&case.parameters) {
                     let expected = if case.parameter_frozen(&parameter.name) {

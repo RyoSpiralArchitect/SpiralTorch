@@ -61,6 +61,15 @@ export function causalLmIdSnapshot(value, admitted) {
     copy(result, value);
     return result;
 }
+const Signed = Int32Array;
+export function causalLmLabelSnapshot(value, admitted) {
+    if (brand(value) !== 'Int32Array') throw new TypeError('labels must be an Int32Array');
+    ordinary(buffer(value));
+    if (length(value) !== admitted) throw new RangeError('label count differs from window');
+    const result = new Signed(admitted);
+    copy(result, value);
+    return result;
+}
 export function causalLmStableIds(value, admitted, memory) {
     const backing = buffer(value);
     // Model admission and hashing may grow linear memory. Fixed host arrays can
@@ -97,6 +106,8 @@ extern "C" {
     ) -> Result<usize, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmIdSnapshot)]
     fn id_snapshot(value: &Uint32Array, admitted: usize) -> Result<Uint32Array, JsValue>;
+    #[wasm_bindgen(catch, js_name = causalLmLabelSnapshot)]
+    fn label_snapshot(value: &JsValue, admitted: usize) -> Result<js_sys::Int32Array, JsValue>;
     #[wasm_bindgen(catch, js_name = causalLmStableIds)]
     fn stable_ids(
         value: &Uint32Array,
@@ -278,6 +289,20 @@ pub struct NativeCausalLm {
 
 #[path = "causal_lm/bound_role.rs"]
 mod bound_role;
+#[path = "causal_lm/lm_router.rs"]
+mod lm_router;
+pub use lm_router::{CausalLmRouterLoss, ProjectedQueryContext};
+#[path = "causal_lm/metric_encoder.rs"]
+mod metric_encoder;
+pub use metric_encoder::{MetricEncoder, MetricEncoderContext, MetricEncoderLoss};
+#[path = "causal_lm/query_geometry.rs"]
+mod query_geometry;
+pub use query_geometry::{
+    QueryBindingCalibration, QueryBindingReadout, QueryBindingTransport, QueryFrameAlignment,
+    QueryGeometryAdamW, QueryGeometryBlend, QueryGeometryBlendContext, QueryGeometryBlendLoss,
+    QueryGeometryCalibration, QueryGeometryCheckpoint, QueryGeometryContext, QueryGeometryLoss,
+    QueryGeometryRead, QueryGeometryRouter, QueryGeometryStability, QueryPairRows,
+};
 #[path = "causal_lm/keyed_readout.rs"]
 mod keyed_readout;
 pub use bound_role::{

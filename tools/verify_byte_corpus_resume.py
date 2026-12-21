@@ -26,15 +26,81 @@ def f32(value):
 
 def exact(left, right):
     """JSON value equality with strict types and signed-zero-sensitive f64 bits."""
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(exact(left[k], right[k]) for k in left)
-    if isinstance(left, list):
-        return len(left) == len(right) and all(exact(a, b) for a, b in zip(left, right))
-    if isinstance(left, float):
-        return math.isfinite(left) and math.isfinite(right) and struct.pack("!d", left) == struct.pack("!d", right)
-    return left == right
+    # One iterator per container, not one Python call per nested value. A
+    # diagnostic can inspect an equal, deep field before the mismatching one.
+    stack = [iter(((left, right),))]
+    while stack:
+        pair = next(stack[-1], None)
+        if pair is None:
+            stack.pop()
+            continue
+        a, b = pair
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            if a.keys() != b.keys():
+                return False
+            stack.append(zip(a.values(), map(b.__getitem__, a)))
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                return False
+            stack.append(zip(a, b))
+        elif isinstance(a, float):
+            if not (math.isfinite(a) and math.isfinite(b) and struct.pack("!d", a) == struct.pack("!d", b)):
+                return False
+        elif a != b:
+            return False
+        if len(stack) > 1024:
+            raise ValueError("report exceeds JSON nesting limit")
+    return True
+
+
+def require_matching_reports(left, right, message):
+    if exact(left, right):
+        return
+
+    # A report path, not a guess at the first failing operation. Prefer histories
+    # over terminal tensors and never put arbitrary keys or payload values in CI logs.
+    fields = ("schema", "request_sha256", "cases", "name", "seed", "training", "validation",
+              "revision", "ce", "mean_ce", "batch_losses", "bits_per_byte", "target_bytes",
+              "final_parameters", "optimizer_state", "slots", "shape", "steps", "first", "second",
+              "optimizer", "kind", "beta1", "beta2", "epsilon", "weight_decay", "geometry_weight_decay",
+              "engine", "adapter")
+    path = "report"
+    revision = None
+    for _ in range(10):
+        if type(left) is not type(right):
+            path += " (type)"
+            break
+        if isinstance(left, dict):
+            if left.keys() != right.keys():
+                path += " (fields)"
+                break
+            key = next((k for k in fields if k in left and not exact(left[k], right[k])), None)
+            if key is None:
+                path += ".<field>"
+                break
+            if key in ("ce", "mean_ce", "batch_losses", "bits_per_byte", "target_bytes"):
+                a, b = left.get("revision"), right.get("revision")
+                if type(a) is int and type(b) is int and a == b and 0 <= a <= 0xffff_ffff:
+                    revision = a
+            path += "." + key
+            left, right = left[key], right[key]
+        elif isinstance(left, list):
+            if len(left) != len(right):
+                path += " (length)"
+                break
+            index = next(i for i, (a, b) in enumerate(zip(left, right)) if not exact(a, b))
+            path += f"[{index}]"
+            left, right = left[index], right[index]
+        else:
+            break
+    else:
+        if isinstance(left, (dict, list)):
+            path += " (nested)"
+    if revision is not None:
+        path += f" (revision {revision})"
+    raise ValueError(f"{message}: {path}")
 
 
 def stored_parameters(record, cursor, pair_metric=None, head_pair_metrics=None, mixture=None, optimizer=None):
@@ -121,9 +187,9 @@ def verify(request, request_hash, baseline, partial, resumed, checkpoint):
     require(type(cursor) is int and 0 <= cursor <= total, "invalid saved cursor")
     require(checkpoint["schema"] == f"spiraltorch.byte_corpus.checkpoint.v{wire_version}", "checkpoint schema")
     require(checkpoint["request_sha256"] == request_hash, "checkpoint request identity")
-    require(exact(resumed, baseline), "resumed report differs from uninterrupted report")
+    require_matching_reports(resumed, baseline, "resumed report differs from uninterrupted report")
     if cursor == total:
-        require(exact(partial, resumed), "completed checkpoint report differs from no-op resume")
+        require_matching_reports(partial, resumed, "completed checkpoint report differs from no-op resume")
     require(baseline["schema"] == f"spiraltorch.byte_corpus.result.v{wire_version}", "baseline is not complete")
     require(partial["adapter"] == baseline["adapter"], "partial runtime differs")
     require(partial["schema"] == (f"spiraltorch.byte_corpus.result.v{wire_version}" if cursor == total
@@ -209,8 +275,12 @@ def verify(request, request_hash, baseline, partial, resumed, checkpoint):
         require(len(stored) == len(case["parameters"]), "saved tensor count")
         for parameter, expected, readback in zip(stored, case["parameters"], prefix["final_parameters"]):
             require(exact(parameter["shape"], expected["shape"]), "saved tensor shape")
-            require(list(map(f32, parameter["values"])) == list(map(f32, readback)),
+            bits = list(map(f32, parameter["values"]))
+            require(bits == list(map(f32, readback)),
                     "saved tensor bits differ from paused report")
+            if cursor == 0:
+                require(bits == list(map(f32, expected["values"])),
+                        "saved initial parameter bits differ from request")
         require(len(saved["training"]) == cursor, "saved training length")
         for point, expected in zip(saved["training"], prefix["training"]):
             require(exact(point["revision"], expected["revision"]) and f32(point["ce"]) == f32(expected["ce"]),
