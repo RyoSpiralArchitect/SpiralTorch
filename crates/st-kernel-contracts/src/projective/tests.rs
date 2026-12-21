@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn causal_suffix_matches_square_scores_bit_for_bit() {
+    let shape = [2, 4, 4];
+    let gains = [-2., 0., 4.];
+    let mut x: Vec<_> = (0..32).map(|i| (i * i % 19) as f32 * 0.125 - 1.).collect();
+    x.copy_within(4..8, 8);
+    x[9] += f32::EPSILON;
+    let spec = ProjectiveBiasSpec::new(shape, gains.len()).unwrap();
+    let full = ProjectiveBiasForward::new(spec, &x, &gains).unwrap();
+    for q in 1..=4 {
+        let mut rows = vec![f32::NAN; 2 * gains.len() * q * 4];
+        projective_rows(shape, q, &x, &gains, &mut rows).unwrap();
+        let expected = full.scores().chunks(16).flat_map(|m| &m[16 - q * 4..]);
+        assert!(rows
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(expected.map(|x| x.to_bits())));
+    }
+}
+
+#[test]
+fn reject_invalid_projective_rows_before_writing() {
+    use ProjectiveError::*;
+    let mut out = [42.; 2];
+    let mut run = |shape, q, x: &[f32], g: &[f32]| projective_rows(shape, q, x, g, &mut out);
+    for q in [0, 3] {
+        assert_eq!(run([1, 2, 2], q, &[0.; 4], &[0.]), Err(Shape));
+    }
+    assert_eq!(run([1, 2, 3], 1, &[0.; 6], &[0.]), Err(Shape));
+    assert_eq!(run([1, 2, 2], 1, &[0.; 4], &[]), Err(Shape));
+    assert_eq!(run([1, 2, 2], 1, &[0.; 4], &[0.; 2]), Err(Length));
+    assert_eq!(run([1, 2, 2], 1, &[0.; 3], &[0.]), Err(Length));
+    assert_eq!(run([1, 2, 2], 1, &[f32::NAN; 4], &[0.]), Err(NonFinite));
+    assert_eq!(
+        run([1, 2, 2], 1, &[0.; 4], &[f32::INFINITY]),
+        Err(NonFinite)
+    );
+    assert_eq!(run([1, usize::MAX, 2], 1, &[], &[0.]), Err(Overflow));
+    assert_eq!(out, [42.; 2]);
+}
+
+#[test]
 fn dynamic_range_wedge_retains_primitive_product_residual() {
     let l = 2f32.powi(30);
     let spec = ProjectiveBiasSpec::new([1, 2, 4], 1).unwrap();

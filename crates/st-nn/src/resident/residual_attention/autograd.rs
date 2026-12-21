@@ -196,10 +196,10 @@ impl ResidualAutograd {
         let attention = self
             .attention
             .forward(pre.prediction(), z_bias, pair_bias)?;
-        let residual = input.add(attention.prediction())?;
+        let residual = input.residual_add(attention.prediction())?;
         self.feed_forward.set_input_tensor(&residual)?;
         let feed_forward = self.feed_forward.forward()?;
-        let prediction = residual.add(feed_forward.prediction())?;
+        let prediction = residual.residual_add(feed_forward.prediction())?;
         Ok(ResidualTape {
             pre,
             attention,
@@ -218,10 +218,10 @@ impl ResidualAutograd {
             .guard_together(&[cotangent, tape.prediction()])?;
         let cotangent = &guarded[0];
         let feed_forward = self.feed_forward.backward(&tape.feed_forward, cotangent)?;
-        let residual = cotangent.add(feed_forward.input_gradient())?;
+        let residual = cotangent.residual_add(feed_forward.input_gradient())?;
         let attention = self.attention.backward(&tape.attention, &residual)?;
         let pre = self.pre.backward(&tape.pre, &attention.input)?;
-        let input = residual.add(pre.input_gradient())?;
+        let input = residual.residual_add(pre.input_gradient())?;
         let parameters: Vec<_> = pre
             .parameter_gradients()
             .iter()

@@ -1,8 +1,29 @@
+import {sampleTokenIdF32, sampleTokenDecisionJsonF32} from 'spiraltorch-wasm';
+
+export function sampleRow(scores: Float32Array, history: Uint32Array, u: number, config: string): [number, string] {
+    return [sampleTokenIdF32(scores, history, u, config), sampleTokenDecisionJsonF32(scores, history, u, config)];
+}
+
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
 import {NativeCausalLmBoundRoleArtifact, NativeCausalLmSpanKeySelector} from 'spiraltorch-wasm';
 import type {NativeCausalLmSpanInventory, NativeCausalLmSpanQueryGenerator} from 'spiraltorch-wasm';
+import type {NativeCausalLmProjectedContinuationFit} from 'spiraltorch-wasm';
+
+export function continuationProposals(fit: NativeCausalLmProjectedContinuationFit): [string, string] {
+    // @ts-expect-error a route loss is not a continuation mode
+    fit.proposeJson("response");
+    return [fit.proposeJson("boost_successor"), fit.proposeJson("defer_delimiter")];
+}
+
+export function addressedSuccessorPolicy(head: NativeCausalLmBoundRoleArtifact, wrong: NativeCausalLmBoundRoleNllCases, spans: NativeCausalLmSourceRadiusCases): string {
+    // @ts-expect-error a token NLL bank is not a span radius bank
+    head.proposeSpanSuccessorTrustStep(wrong, 1);
+    head.proposeSpanSuccessorTrustStep(spans, 1).free();
+    const successor = head.withSpanSuccessor("addressed_logit");
+    try { return successor.spanSuccessorJson; } finally { successor.free(); }
+}
 
 export function compareEligibilityPolicy(fitted: NativeCausalLmSpanKeySelector): string | undefined {
     const gap = fitted.withScopeAdmission("gap_only");
@@ -54,6 +75,19 @@ export function firstInventoryToken(model: NativeCausalLm, head: NativeCausalLmB
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';
+import type {NativeCausalLmBoundRolePrefix} from 'spiraltorch-wasm';
+export function sourceGeometry(a: NativeCausalLmBoundRoleArtifact, prefix: NativeCausalLmBoundRolePrefix,
+    bank: NativeCausalLmBoundRoleNllCases, spans: NativeCausalLmSourceRadiusCases, prompt: Uint32Array): void {
+    prefix.bindSuffixFromPrefixKeys(prompt, 3).free();
+    a.withSourcePlaneTurn(-0.25).free();
+    a.proposeCrossedSourcePlaneStep(bank, prompt, "factorized", 0.125).free();
+    const role = a.withSuffixValueSpans(0, 6, 2, true);
+    try {
+        role.withSpanPrefixKeys(true).free();
+        role.proposeSpanTrajectoryStep(spans, 0.125, "full_answer").free();
+        role.withoutSuffixValueSpans().free();
+    } finally { role.free(); }
+}
 export function successorCredit(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string {
     const step = c.proposeSuccessorCredit(a, '{"rivals":1,"mix":0.5}', 1/64);
     try {const role=step.takeArtifact(); try{return step.reportJson();} finally {role?.free();}}
@@ -73,7 +107,28 @@ export function finiteTrialIds(c: NativeCausalLmPreparedBoundRoleContinuation, a
 export function gradientComponents(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string {
     return c.decisionGradientComponentsJson(a, '{"rivals":1,"mix":0.5}');
 }
-import type {NativeCausalLmBoundRoleNllCases} from 'spiraltorch-wasm';
+import type {NativeCausalLmBoundRoleNllCases, NativeCausalLmSourceRadiusCases} from 'spiraltorch-wasm';
+
+type NllInput = Parameters<NativeCausalLmBoundRoleArtifact['proposeCrossedSourcePlaneStep']>[0];
+type RadiusInput = Parameters<NativeCausalLmBoundRoleArtifact['fitSourcePlaneRadius']>[0];
+type OnlyHandle<T, Right, Wrong> = Right extends T ? (Wrong extends T ? false : true) : false;
+type RequireHandle<T extends true> = T;
+export type CrossedNeedsNll = RequireHandle<OnlyHandle<NllInput, NativeCausalLmBoundRoleNllCases, NativeCausalLmSourceRadiusCases>>;
+export type RadiusNeedsRadius = RequireHandle<OnlyHandle<RadiusInput, NativeCausalLmSourceRadiusCases, NativeCausalLmBoundRoleNllCases>>;
+
+import type {AutogradTensor} from 'spiraltorch-wasm';
+
+export function crossedTraining(x: AutogradTensor, a: NativeCausalLmBoundRoleArtifact,
+    bank: NativeCausalLmBoundRoleNllCases, prompt: Uint32Array,
+    one: NativeCausalLmPreparedBoundRoleContinuation, two: NativeCausalLmPreparedBoundRoleContinuation,
+    plan: string): number {
+    const loss: AutogradTensor = x.crossedRoleLoss(0, 1);
+    loss.free();
+    one.proposeRoleDoublet(two, a, plan).free();
+    a.proposeCrossedFirstStep(bank, prompt, 0.5, 1 / 64).free();
+    a.proposeCrossedFirstOutsideStep(bank, prompt, 0.5, "hardest", 0.25, 1 / 64).free();
+    return x.crossedRoleContrast(0, 1).binding;
+}
 
 export function rivalTransition(sample: NativeCausalLmPreparedBoundRoleContinuation, origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact): string {
     return sample.compareDecisionRivalsJson(origin, trial, 2);

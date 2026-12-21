@@ -29,6 +29,21 @@ print(step["status"], step["margin_gains"], step["trial_distance"])
 logits = left.role_cue_logits_at(shared, step["next_role"], 16.0, site="normalized")
 ```
 
+**Source compatibility:** the direction type now has a third case. Existing
+calls using `common` or `weakest` keep their behavior, but exhaustive Rust
+matches need a `CausalLmPairedRoleDirection::RawMaximin` arm. TypeScript
+switches and records must handle the same new case, for example:
+
+```ts
+import type { PairedRoleDirection } from "spiraltorch-wasm";
+
+const labels: Record<PairedRoleDirection, string> = {
+  common: "equal angle",
+  weakest: "weaker current margin",
+  raw_maximin: "best worst predicted gain",
+};
+```
+
 `common` bisects normalized ascent directions; `weakest` follows the smaller
 current margin. Use `raw_maximin` to maximize the **smaller predicted change**
 in raw logit-margin units per unit of role travel. For example, for gradients
@@ -75,5 +90,8 @@ if fitted is not None:  # A refused trial has no new artifact.
 
 Rust exposes `with_source_plane_turn`; WASM exposes `withSourcePlaneTurn`.
 A quarter turn sends `(common, routed)` to `(-routed, common)`. This rotates the
-stored gains, not the logits themselves. An unrepresentable turn is rejected;
-even an exact turn is not guaranteed to improve the answer.
+stored gains, not the logits themselves. Other angles can round to `f32`: the
+distance to the rotated target must not exceed `2 * f32::EPSILON` times the
+original vector length. A nonzero turn of a nonzero vector must change it.
+Out-of-range gains are rejected rather than clipped.
+Even an exact turn is not guaranteed to improve the answer.

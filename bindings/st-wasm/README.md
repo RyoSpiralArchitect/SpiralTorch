@@ -16,9 +16,13 @@ tsc --strict --noEmit --target es2022 --lib es2022,dom,esnext.disposable \
   bindings/st-wasm/tests/native_causal_lm_surface_types.ts bindings/st-wasm/tests/native_causal_lm_types.ts
 ```
 
-This checks class and member names against the generated declarations, not numerical
-equivalence. The Python/Node content bridge separately compares rotated artifact
-IDs and the actual next-token logit row after restoration.
+This checks class and member coverage and distinguishes the generated crossed NLL
+and radius bank arguments, not numerical equivalence. The Python/Node content bridge
+separately compares rotated artifact IDs and both logit rows against the actual
+generated prefix. For an older Python peer, initiate the exchange with
+`node bindings/st-wasm/tests/native_bound_role_content_node.mjs GLUE OUT --plane-version=v1`
+(or `v2`). The default is `v3`; when replying, pass the peer witness instead of a
+version flag. Replies preserve the peer's source-plane format.
 
 ## Building
 

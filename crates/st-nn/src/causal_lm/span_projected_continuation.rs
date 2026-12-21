@@ -1,6 +1,5 @@
 //! Learn how to continue a still-supported field. Both directions use the same parent KV history.
 use super::*;
-use crate::causal_lm::sum::Sum;
 use std::collections::BTreeMap;
 
 #[path = "span_continuation_basis.rs"]
@@ -76,7 +75,7 @@ pub struct NativeCausalLmProjectedContinuationFit {
     pub(crate) parent: StopRecipe,
     pub(crate) stop_id: String,
     pub(crate) grid: Vec<u16>,
-    pub(crate) cases: BTreeMap<[u8; 32], [Vec<f64>; 2]>,
+    pub(in crate::causal_lm) cases: BTreeMap<[u8; 32], [Vec<AnswerCost>; 2]>,
     pub(crate) decisions: usize,
     pub(crate) moving: usize,
 }
@@ -160,28 +159,19 @@ impl NativeCausalLmSpanResponseRoute {
 }
 impl NativeCausalLmProjectedContinuationFit {
     pub fn input_counts(&self, pre: &Prefix, n: usize, k: usize) -> CausalLmResult<()> {
-        if self.cases.len() >= 128 || self.decisions.checked_add(k).is_none_or(|d| d > 512) {
-            return Err("projected continuation training budget exceeded".into());
-        }
-        self.route.teacher_counts(pre, n, k)
+        self.route
+            .projected_counts(pre, n, k, self.cases.len(), self.decisions)
+            .map(|_| ())
     }
     pub fn propose(&self, mode: Mode) -> CausalLmResult<CausalLmProjectedContinuationReport> {
         let n = self.cases.len();
         if n == 0 {
             return Err("empty projected continuation fit".into());
         }
-        let means: Vec<_> = (0..self.grid.len())
-            .map(|i| {
-                let mut s = Sum::default();
-                for row in self.cases.values() {
-                    s.add(row[mode.index()][i]);
-                }
-                s.mean(n as u64)
-            })
-            .collect();
-        let k = (0..means.len())
-            .reduce(|a, b| if means[b] < means[a] { b } else { a })
-            .unwrap();
+        let (k, means) = projected_grid(
+            self.grid.len(),
+            self.cases.values().map(|row| row[mode.index()].as_slice()),
+        );
         let ticks = self.grid[k];
         let (recipe, artifact_id) = self.route.continuation_recipe(
             self.parent.onset_ticks,

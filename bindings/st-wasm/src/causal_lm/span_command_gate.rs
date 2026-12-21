@@ -130,7 +130,7 @@ impl NativeCausalLmSpanCommandGate {
         command_error_ticks: &JsValue,
         evidence_error_ticks: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
-        let n = id_count(suffix, WINDOW_IDS)?;
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let p =
             small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy, "span query policy")?;
         let h = js_u32(horizon, "generation horizon")? as usize;
@@ -138,13 +138,12 @@ impl NativeCausalLmSpanCommandGate {
         head.0
             .span_query_input_count(&prefix.0, n, p, h)
             .map_err(js_error)?;
-        let suffix = id_snapshot(suffix, n)?;
         head.0
             .value_consensus_query_generator(
                 &self.0,
                 bounds,
                 &prefix.0,
-                &snapshot_ids(suffix),
+                &take_stable_ids(suffix, n)?,
                 p,
                 h,
             )
@@ -169,13 +168,17 @@ fn teacher_ids(
     t: &Uint32Array,
     check: impl FnOnce(usize, usize) -> Result<(), JsValue>,
 ) -> Result<(Vec<usize>, usize), JsValue> {
+    // Reject invalid shapes before copying even a memory-backed suffix.
     let n = id_count(s, WINDOW_IDS)?;
     let k = id_count(
         t,
-        st_nn::causal_lm::NativeCausalLmSpanCommandFit::MAX_ANSWER,
+        WINDOW_IDS.min(st_nn::causal_lm::NativeCausalLmSpanCommandFit::MAX_ANSWER),
     )?;
+    let memory = wasm_bindgen::memory();
+    let s = stable_ids(s, n, &memory)?;
+    let t = stable_ids(t, k, &memory)?;
     check(n, k)?;
-    Ok((snapshot_ids(super::super::menu_snapshot(s, n, t, k)?), n))
+    Ok((snapshot_ids(super::super::menu_snapshot(&s, n, &t, k)?), n))
 }
 
 #[wasm_bindgen]

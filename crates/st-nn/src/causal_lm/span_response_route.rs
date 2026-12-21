@@ -42,7 +42,109 @@ pub use margin::CausalLmInstructionMargin;
 
 #[path = "span_field_tie.rs"]
 mod field_tie;
+use super::context::AnswerCost;
 pub(crate) use field_tie::{FieldTieScope, GradeClasses};
+
+// Compare nearby projected rows in the target frame. Separately rounded
+// partitions can be identical even when the new winner is a worse prediction.
+// `row` supplies unchanged logits; each change supplies both served f32 endpoints.
+pub(in crate::causal_lm) fn projected_loss(
+    row: &[f32],
+    target: usize,
+    changes: &[(usize, f32, f32)],
+    parent: [f64; 3],
+    candidate: [f64; 3],
+) -> [f64; 4] {
+    use crate::causal_lm::sum::Sum;
+    let delta = |a: f32, b: f32| f64::from(b) - f64::from(a);
+    let absolute = |[a, b, c]: [f64; 3]| [a, b, c, 0.];
+    // A subnormal tail times a small relative shift can underflow even
+    // when the directly evaluated partition crosses a representable step.
+    if !parent[2].is_normal() || !candidate[2].is_normal() {
+        return absolute(candidate);
+    }
+    if changes.iter().any(|&(_, a, b)| delta(a, b).abs() > 1e-5) {
+        return absolute(candidate);
+    }
+    if changes.iter().all(|&(_, a, b)| a == b) {
+        return absolute(parent);
+    }
+    let changed = |i| changes.iter().find(|&&(id, _, _)| id == i);
+    let dt = changed(target).map_or(0., |&(_, a, b)| delta(a, b));
+    let mut shift = Sum::default();
+    for (i, &v) in row.iter().enumerate() {
+        let (old, relative) = match changed(i) {
+            Some(&(_, a, b)) => (a, delta(a, b) - dt),
+            None => (v, -dt),
+        };
+        if relative != 0. {
+            shift.add(libm::exp(f64::from(old) - parent[0]) * libm::expm1(relative));
+        }
+    }
+    let correction = libm::log1p(shift.value() / libm::exp(parent[2]));
+    [parent[0], parent[1], parent[2], correction]
+}
+
+// Each answer contributes its mean token loss. Keep the exact token weights and
+// the three log-loss terms until selection, not just until each reported mean.
+fn projected_grid<'a>(
+    width: usize,
+    rows: impl ExactSizeIterator<Item = &'a [AnswerCost]>,
+) -> (usize, Vec<f64>) {
+    let count = rows.len();
+    let mut totals = vec![AnswerCost::default(); width];
+    for row in rows {
+        debug_assert_eq!(row.len(), width);
+        for (total, cost) in totals.iter_mut().zip(row) {
+            total.accumulate(cost);
+        }
+    }
+    let mut best = 0;
+    for i in 1..width {
+        if totals[i].compare(&totals[best]).is_lt() {
+            best = i;
+        }
+    }
+    (best, totals.iter().map(|s| s.answer_mean(count)).collect())
+}
+
+impl NativeCausalLmSpanResponseRoute {
+    fn projected_counts(
+        &self,
+        prefix: &Prefix,
+        n: usize,
+        k: usize,
+        prompts: usize,
+        decisions: usize,
+    ) -> CausalLmResult<usize> {
+        self.0.head.admit_command_work(
+            k,
+            prompts,
+            decisions,
+            super::NativeCausalLmSpanCommandFit::DEFAULT_VOCAB_SCORES,
+        )?;
+        self.input_count(prefix, n, k)
+    }
+}
+
+#[test]
+fn projected_choice_keeps_strict_gains_below_the_display_ulp() {
+    let mut fixed = [AnswerCost::default(), AnswerCost::default()];
+    for cost in &mut fixed {
+        cost.add_token(1, [std::f64::consts::LN_2]);
+    }
+    let moving = [40., 41.].map(|z| {
+        let mut cost = AnswerCost::default();
+        cost.add_token(2, [z, -z, libm::log1p(libm::exp(-z))]);
+        cost.add_token(2, [1.]);
+        cost
+    });
+    let (best, means) = projected_grid(2, [fixed.as_slice(), moving.as_slice()].into_iter());
+    assert_eq!(means[0].to_bits(), means[1].to_bits());
+    assert_eq!(best, 1);
+    assert_eq!(projected_grid(2, [fixed.as_slice()].into_iter()).0, 0);
+}
+
 #[path = "span_projected_onset.rs"]
 mod onset;
 pub use onset::{CausalLmProjectedOnsetReport, NativeCausalLmProjectedOnsetFit};

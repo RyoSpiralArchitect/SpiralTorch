@@ -1,6 +1,5 @@
 //! A portable first-position soft copy strength, learned independently of the source gate.
 use super::*;
-use crate::causal_lm::sum::Sum;
 use std::collections::BTreeMap;
 
 const SCHEMA: &str = "spiraltorch.projected_source_onset.v1";
@@ -27,7 +26,7 @@ pub struct CausalLmProjectedOnsetReport {
 pub struct NativeCausalLmProjectedOnsetFit {
     pub(crate) route: NativeCausalLmSpanResponseRoute,
     pub(crate) grid: Vec<u16>,
-    pub(crate) cases: BTreeMap<[u8; 32], (bool, Vec<f64>)>,
+    pub(in crate::causal_lm) cases: BTreeMap<[u8; 32], (bool, Vec<AnswerCost>)>,
 }
 
 impl NativeCausalLmSpanResponseRoute {
@@ -104,10 +103,8 @@ impl NativeCausalLmProjectedOnsetFit {
     pub const MAX_CASES: usize = 128;
 
     pub fn input_count(&self, pre: &Prefix, n: usize) -> CausalLmResult<usize> {
-        if self.cases.len() >= Self::MAX_CASES {
-            return Err("projected onset prompt budget exceeded".into());
-        }
-        self.route.input_count(pre, n, 1)
+        self.route
+            .projected_counts(pre, n, 1, self.cases.len(), self.cases.len())
     }
 
     pub fn propose(&self) -> CausalLmResult<CausalLmProjectedOnsetReport> {
@@ -115,18 +112,10 @@ impl NativeCausalLmProjectedOnsetFit {
         if n == 0 {
             return Err("projected onset fit has no prompts".into());
         }
-        let means: Vec<f64> = (0..self.grid.len())
-            .map(|i| {
-                let mut s = Sum::default();
-                for (_, row) in self.cases.values() {
-                    s.add(row[i]);
-                }
-                s.mean(n as u64)
-            })
-            .collect();
-        let best = (0..means.len())
-            .reduce(|a, b| if means[b] < means[a] { b } else { a })
-            .unwrap();
+        let (best, means) = projected_grid(
+            self.grid.len(),
+            self.cases.values().map(|(_, row)| row.as_slice()),
+        );
         let ticks = self.grid[best];
         let (recipe, artifact_id) = self.route.prescription(ticks)?;
         Ok(CausalLmProjectedOnsetReport {

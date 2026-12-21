@@ -184,11 +184,8 @@ impl NativeCausalLmBoundRoleArtifact {
         {
             return Err("invalid key swap pair count, strength or permutation length".into());
         }
+        let slot = self.single_target_slot()?;
         let cases = self.key_swap_cases(pairs)?;
-        let slot = self
-            .payload
-            .suffix_readout
-            .ok_or("missing suffix readout")?;
         let order =
             right_order.map_or_else(|| (0..pairs.len()).collect::<Vec<_>>(), |v| v.to_vec());
         let mut used = vec![false; pairs.len()];

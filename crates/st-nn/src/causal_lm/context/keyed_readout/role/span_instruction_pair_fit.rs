@@ -5,14 +5,14 @@ use crate::causal_lm::span_response_route::{
     InstructionObservation as Obs, NativeCausalLmInstructionPairFit as Fit,
 };
 impl Fit {
-    pub(super) fn instruction_teacher(
+    fn instruction_teacher(
         &self,
         pre: &NativeCausalLmBoundRolePrefix,
         wire: &[usize],
         targets: &[usize],
-    ) -> CausalLmResult<(Answer, bool)> {
+    ) -> CausalLmResult<(Answer, bool, BranchCosts)> {
         // Each candidate starts on the same frozen prompt; a rival never continues the gold history.
-        let (answer, values) = self.head.score_frozen_answer(
+        let (answer, values, costs) = self.head.score_frozen_costs(
             &self.parent,
             self.policy,
             Some(&self.response),
@@ -31,6 +31,7 @@ impl Fit {
         Ok((
             answer,
             self.field_tie.as_ref().is_none_or(|s| s.matches(values)),
+            costs,
         ))
     }
     pub fn input_counts(
@@ -87,42 +88,32 @@ impl Fit {
         learning::check_ids(&self.head, self.policy, &wire, second)?;
         let mut collect = |end, id, target: &[usize]| -> CausalLmResult<(Answer, Obs, bool)> {
             wire[0] = id;
-            let (
-                Answer {
-                    branches,
-                    response_nll,
-                },
-                eligible,
-            ) = self.instruction_teacher(pre, &wire, target)?;
-            let s = branches
+            let (answer, eligible, costs) = self.instruction_teacher(pre, &wire, target)?;
+            let s = answer
+                .branches
                 .command
                 .score
                 .ok_or("instruction command was not scored")?;
+            let precise = [
+                costs.role.ok_or("missing source teacher")?,
+                costs.ordinary,
+                costs.response.ok_or("missing response teacher")?,
+            ];
+            let [source, ordinary, response] = precise.each_ref().map(|x| x.answer_mean(1));
             let o = Obs {
                 score: s,
-                cut: f64::from(branches.command.threshold_ticks.unwrap_or(0)) / TICK_SCALE,
+                cut: f64::from(answer.branches.command.threshold_ticks.unwrap_or(0)) / TICK_SCALE,
                 alignment: if eligible {
                     self.axis.endpoints[end]
                 } else {
                     0.
                 },
-                ordinary: mean(&branches.base_nll),
-                source: mean(
-                    branches
-                        .role_nll
-                        .as_deref()
-                        .ok_or("missing source teacher")?,
-                ),
-                response: mean(response_nll.as_deref().ok_or("missing response teacher")?),
+                ordinary,
+                source,
+                response,
+                precise: Some(precise),
             };
-            Ok((
-                Answer {
-                    branches,
-                    response_nll,
-                },
-                o,
-                eligible,
-            ))
+            Ok((answer, o, eligible))
         };
         let (first_answer, x, e) = collect(0, a, first)?;
         let (second_answer, y, f) = collect(1, b, second)?;

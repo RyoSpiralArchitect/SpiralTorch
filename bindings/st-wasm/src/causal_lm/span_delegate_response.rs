@@ -121,14 +121,14 @@ impl NativeCausalLmSpanDelegateResponse {
         policy: &JsString,
         horizon: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let p =
             small_json::<st_nn::causal_lm::CausalLmSpanQueryPolicy>(policy, "span query policy")?;
         let h = js_u32(horizon, "generation horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         head.0
             .span_query_input_count(&prefix.0, n, p, h)
             .map_err(js_error)?;
-        let ids = snapshot_ids(id_snapshot(suffix, n)?);
+        let ids = take_stable_ids(suffix, n)?;
         head.0
             .delegate_response_query_generator(&gate.0, &self.0, &prefix.0, &ids, p, h)
             .map(NativeCausalLmSpanQueryGenerator)
@@ -146,12 +146,12 @@ impl NativeCausalLmSpanDelegateFit {
         ids: &Uint32Array,
         max_vocab_scores: Option<JsValue>,
     ) -> Result<(), JsValue> {
-        let n = id_count_between(ids, 1, Fit::MAX_DECLARED_OUTPUTS)?;
+        let (n, ids) = stable_prompt(ids, 1, Fit::MAX_DECLARED_OUTPUTS)?;
         let budget = max_vocab_scores
             .as_ref()
             .map(|v| js_u32(v, "max_vocab_scores").map(|u| u as usize))
             .transpose()?;
-        let ids = snapshot_ids(id_snapshot(ids, n)?);
+        let ids = take_stable_ids(ids, n)?;
         self.0
             .declare_output_support(&ids, budget)
             .map_err(js_error)

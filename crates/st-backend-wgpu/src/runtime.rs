@@ -343,6 +343,24 @@ pub fn install_default_runtime(runtime: WgpuRuntime) -> Result<(), WgpuRuntimeIn
     })
 }
 
+// Only report a device after acquisition. A gated test that returned early
+// also appears as "ok" in libtest, but has no device record in --show-output.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn resident_test_runtime(label: &str) -> Option<WgpuRuntime> {
+    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+        eprintln!("st-resident-device-v1 skipped");
+        return None;
+    }
+    let (runtime, _) = ensure_default_runtime_blocking(label).unwrap();
+    let info = runtime.adapter_info();
+    assert_ne!(info.device_type, wgpu::DeviceType::Cpu);
+    eprintln!(
+        "st-resident-device-v1 backend={:?} type={:?}",
+        info.backend, info.device_type
+    );
+    Some(runtime)
+}
+
 /// Return the native default runtime, creating it exactly once when absent.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn ensure_default_runtime_blocking(

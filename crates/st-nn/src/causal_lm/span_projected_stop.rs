@@ -1,6 +1,5 @@
 //! A soft delimiter learned on full answers, bound to the previously fitted onset and route.
 use super::*;
-use crate::causal_lm::sum::Sum;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,7 +41,7 @@ pub struct NativeCausalLmProjectedStopFit {
     pub(crate) onset_id: String,
     pub(crate) onset_ticks: u16,
     pub(crate) grid: Vec<u16>,
-    pub(crate) cases: BTreeMap<[u8; 32], Vec<f64>>,
+    pub(in crate::causal_lm) cases: BTreeMap<[u8; 32], Vec<AnswerCost>>,
     pub(crate) decisions: usize,
     pub(crate) endpoint_positions: usize,
 }
@@ -109,28 +108,16 @@ impl NativeCausalLmSpanResponseRoute {
 
 impl NativeCausalLmProjectedStopFit {
     pub fn input_counts(&self, pre: &Prefix, n: usize, k: usize) -> CausalLmResult<()> {
-        if self.cases.len() >= 128 || self.decisions.checked_add(k).is_none_or(|d| d > 512) {
-            return Err("projected stop training budget exceeded".into());
-        }
-        self.route.teacher_counts(pre, n, k)
+        self.route
+            .projected_counts(pre, n, k, self.cases.len(), self.decisions)
+            .map(|_| ())
     }
     pub fn propose(&self) -> CausalLmResult<CausalLmProjectedStopFitReport> {
         let prompts = self.cases.len();
         if prompts == 0 {
             return Err("empty projected stop fit".into());
         }
-        let mean: Vec<f64> = (0..self.grid.len())
-            .map(|i| {
-                let mut s = Sum::default();
-                for row in self.cases.values() {
-                    s.add(row[i]);
-                }
-                s.mean(prompts as u64)
-            })
-            .collect();
-        let k = (0..mean.len())
-            .reduce(|a, b| if mean[b] < mean[a] { b } else { a })
-            .unwrap();
+        let (k, mean) = projected_grid(self.grid.len(), self.cases.values().map(Vec::as_slice));
         let stop_ticks = self.grid[k];
         let (recipe, artifact_id) = self.route.stop_recipe(self.onset_ticks, stop_ticks)?;
         Ok(CausalLmProjectedStopFitReport {

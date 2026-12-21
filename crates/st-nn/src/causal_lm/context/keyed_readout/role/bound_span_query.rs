@@ -37,6 +37,19 @@ pub use risk::{
 };
 #[path = "span_command_learning.rs"]
 mod learning;
+// Keep large logit differences separate from the small centered partition.
+fn projected_terms(logits: &[f32], target: usize) -> CausalLmResult<[f64; 3]> {
+    let score = super::continuation::raw_score(logits, target);
+    if !score.nll.is_finite() {
+        return Err("nonfinite projected loss".into());
+    }
+    Ok([
+        f64::from(logits[score.top]),
+        -f64::from(logits[target]),
+        score.centered_log_partition,
+    ])
+}
+
 #[path = "span_projected_continuation_cursor.rs"]
 mod projected_continuation;
 #[path = "span_projected_onset_cursor.rs"]
@@ -214,6 +227,9 @@ impl NativeCausalLmBoundRoleArtifact {
         if self.payload.companion_link.is_some()
             || policy.boundary_id >= self.payload.runtime.vocabulary
             || [p.start, p.delimiter].contains(&policy.boundary_id)
+            || self
+                .span_successor_trust_policy()
+                .is_some_and(|(_, _, marker, _)| marker == policy.boundary_id)
             || !(1..=64).contains(&policy.max_query_tokens)
         {
             return Err("invalid span query policy or unsupported companion".into());

@@ -2,9 +2,10 @@
 use super::super::continuation::raw_score;
 use super::*;
 use crate::causal_lm::{
+    context::AnswerCost,
     span_crossover::shifted,
     span_response_route::{
-        CausalLmSpanResponseRouteAnswer, NativeCausalLmProjectedOnsetFit as Fit,
+        projected_loss, CausalLmSpanResponseRouteAnswer, NativeCausalLmProjectedOnsetFit as Fit,
         NativeCausalLmSpanResponseRoute as Route,
     },
 };
@@ -143,6 +144,8 @@ impl Fit {
             }
             let original = row.columns.map(|(i, _)| z[i]);
             let mut out = Vec::with_capacity(self.grid.len());
+            let mut first = None;
+            let mut start = [0.; 2];
             for &t in &self.grid {
                 let w = (row.weight + f64::from(t) / 1024.) * row.deployed;
                 for ((i, mass), base) in row.columns.into_iter().zip(original) {
@@ -150,16 +153,26 @@ impl Fit {
                         z[i] = shifted(base, w, mass);
                     }
                 }
-                out.push(raw_score(z, target).nll);
+                let mut cost = AnswerCost::default();
+                let candidate = projected_terms(z, target)?;
+                if t == 0 {
+                    start = row.columns.map(|(i, _)| z[i]);
+                }
+                let changes = std::array::from_fn::<_, 2, _>(|j| {
+                    let i = row.columns[j].0;
+                    (i, start[j], z[i])
+                });
+                let parent = *first.get_or_insert(candidate);
+                cost.add_token(1, projected_loss(z, target, &changes, parent, candidate));
+                out.push(cost);
             }
             out
         } else {
             let (_, z) = q.step_with_logits()?.ok_or("missing first fallback row")?;
-            vec![raw_score(z.data(), target).nll; self.grid.len()]
+            let mut cost = AnswerCost::default();
+            cost.add_token(1, projected_terms(z.data(), target)?);
+            vec![cost; self.grid.len()]
         };
-        if costs.iter().any(|x| !x.is_finite()) {
-            return Err("nonfinite projected onset loss".into());
-        }
         self.cases.insert(key, (eligible, costs));
         Ok(eligible)
     }

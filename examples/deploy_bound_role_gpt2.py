@@ -1,4 +1,8 @@
-"""Run a native GPT-2 role artifact from pinned, label-free query input."""
+"""Run a native GPT-2 role artifact from pinned, label-free query input.
+
+Use python -ISB and pass --client-sha256 from a trusted v2 build receipt.
+The driver and tools/native_lm_release_profile.py belong to the trusted checkout.
+"""
 
 import argparse
 from array import array
@@ -8,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import runpy
 from time import monotonic
 
 
@@ -103,10 +108,19 @@ def read_inputs(path, pin):
     return check_inputs(json.loads(data, object_pairs_hook=object_pairs))
 
 
-def load_native(client, extension_sha):
+def check_client(client, client_sha):
+    profile = Path(__file__).resolve().parents[1] / "tools/native_lm_release_profile.py"
+    fingerprint = runpy.run_path(str(profile))["client_digest"]
+    require(digest(client_sha) and fingerprint(client) == client_sha,
+            "Python client SHA-256 mismatch")
+
+
+def load_native(client, extension_sha, client_sha):
     require(sys.flags.isolated and sys.flags.no_site and
             os.environ.get("CUDA_VISIBLE_DEVICES") == "" and
             all(os.environ.get(k) == "1" for k in THREADS), "use isolated single-threaded CPU Python")
+    require(sys.dont_write_bytecode and "spiraltorch" not in sys.modules, "use a fresh python -ISB")
+    check_client(client, client_sha)
     ext = client.resolve() / "spiraltorch" / "spiraltorch.abi3.so"
     require(digest(extension_sha) and file_hash(ext) == extension_sha, "CPU extension SHA-256 mismatch")
     sys.path.insert(0, str(client.resolve()))
@@ -152,7 +166,7 @@ def encode_row(logits):
     return buf.tobytes()
 
 
-def deploy(request_path, query_sha, artifact_path, expected_id, extension_sha, snapshot, client, dest):
+def deploy(request_path, query_sha, artifact_path, expected_id, extension_sha, snapshot, client, dest, *, client_sha):
     started = monotonic()
     dest.mkdir(exist_ok=False)
     with (dest / "journal.jsonl").open("x", encoding="utf-8", buffering=1) as journal:
@@ -161,10 +175,10 @@ def deploy(request_path, query_sha, artifact_path, expected_id, extension_sha, s
 
         try:
             event("start", pid=os.getpid(), artifact_id=expected_id, query_sha256=query_sha,
-                  extension_sha256=extension_sha, driver_sha256=file_hash(Path(__file__)))
+                  client_sha256=client_sha, extension_sha256=extension_sha, driver_sha256=file_hash(Path(__file__)))
             request = read_inputs(request_path, query_sha)
             payload = read_limited(artifact_path, MAX_ARTIFACT)
-            st = load_native(client, extension_sha)
+            st = load_native(client, extension_sha, client_sha)
             artifact = st.NativeCausalLmBoundRoleArtifact.from_json(payload, expected_id=expected_id)
             require(artifact.artifact_id == expected_id, "wrong restored role identity")
             model = load_model(st, snapshot, request)
@@ -193,11 +207,12 @@ def main():
     parser.add_argument("artifact", type=Path)
     parser.add_argument("expected_id")
     parser.add_argument("extension_sha256")
+    parser.add_argument("--client-sha256", required=True)
     for name in ("snapshot", "client", "destination"):
         parser.add_argument(name, type=Path)
     a = parser.parse_args()
     deploy(a.request, a.query_sha256, a.artifact, a.expected_id, a.extension_sha256,
-           a.snapshot, a.client, a.destination)
+           a.snapshot, a.client, a.destination, client_sha=a.client_sha256)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,10 @@ use super::*;
 #[path = "raw_maximin.rs"]
 mod raw_maximin;
 
+/// How a pair proposes a step before checking both realized margins.
+///
+/// Source compatibility: exhaustive matches on the former two variants must
+/// add [`Self::RawMaximin`]. Its wire name is `raw_maximin`, not `common`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CausalLmPairedRoleDirection {
