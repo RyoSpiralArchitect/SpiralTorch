@@ -319,6 +319,13 @@ impl NativeCausalLmBoundRoleArtifact {
         c.admit_query(n, horizon)
     }
 
+    fn validate_inventory_suffix(&self, ids: &[usize]) -> CausalLmResult<()> {
+        if ids.iter().any(|&id| id >= self.payload.runtime.vocabulary) {
+            return Err("suffix contains a token outside the model vocabulary".into());
+        }
+        Ok(())
+    }
+
     pub fn inventory_query_generator(
         &self,
         inv: &NativeCausalLmSpanInventory,
@@ -347,6 +354,7 @@ impl NativeCausalLmBoundRoleArtifact {
         selector: Option<&NativeCausalLmSpanKeySelector>,
     ) -> CausalLmResult<NativeCausalLmSpanQueryGenerator> {
         self.inventory_query_input_count(inv, ids.len(), horizon)?;
+        self.validate_inventory_suffix(ids)?;
         if let Some(selector) = selector {
             selector.admit(self, inv.policy)?;
         }

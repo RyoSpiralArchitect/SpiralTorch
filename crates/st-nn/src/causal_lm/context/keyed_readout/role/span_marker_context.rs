@@ -96,7 +96,7 @@ impl Feature {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CausalLmSpanMarkerWork {
     pub windows: usize,
@@ -104,6 +104,28 @@ pub struct CausalLmSpanMarkerWork {
     pub block_tokens: usize,
 }
 impl CausalLmSpanMarkerWork {
+    // Distinct cases decode independently: only deduplicate within a table.
+    fn charge(&mut self, work: &Self, width: usize) -> CausalLmResult<()> {
+        if !work.valid() {
+            return Err("invalid contextual marker work".into());
+        }
+        let total = Self {
+            windows: self.windows.saturating_add(work.windows),
+            tokens: self.tokens.saturating_add(work.tokens),
+            block_tokens: self.block_tokens.saturating_add(work.block_tokens),
+        };
+        if !total.valid()
+            || total
+                .block_tokens
+                .checked_mul(width)
+                .is_none_or(|n| n > 32 * 1024 * 1024)
+        {
+            return Err("contextual marker fit or query exceeds its decoder work budget".into());
+        }
+        *self = total;
+        Ok(())
+    }
+
     pub(super) fn valid(&self) -> bool {
         self.windows <= 128 * 6 * 2
             && self.tokens >= self.windows
@@ -236,7 +258,6 @@ impl Table {
         mask: usize,
         cache: Option<&marker_cache::Local>,
     ) -> CausalLmResult<Option<CausalLmSpanMarkerWork>> {
-        let width = model.config.width;
         if self.source.is_embedding() {
             self.rows.resize_with(self.ids.len() + 1, Vec::new);
             for (k, &i) in &self.ids {
@@ -244,18 +265,26 @@ impl Table {
             }
             return Ok(None);
         }
-        let neutral = |k: &[usize]| {
-            let mut v = k.to_vec();
-            if self.source == Feature::GovernorCarrierDelta {
-                v[0] = mask;
-            } else if self.source.is_scope() {
-                let n = v.len() - 1;
-                v[..n].fill(mask);
-            } else {
-                *v.last_mut().unwrap() = mask;
-            }
-            v
-        };
+        let mut states = self.windows(mask);
+        let work = self.admit_windows(model, &states, &mut CausalLmSpanMarkerWork::default())?;
+        self.decode(model, mask, cache, &mut states)?;
+        Ok(Some(work))
+    }
+
+    fn neutral(source: Feature, k: &[usize], mask: usize) -> Vec<usize> {
+        let mut v = k.to_vec();
+        if source == Feature::GovernorCarrierDelta {
+            v[0] = mask;
+        } else if source.is_scope() {
+            let n = v.len() - 1;
+            v[..n].fill(mask);
+        } else {
+            *v.last_mut().unwrap() = mask;
+        }
+        v
+    }
+    fn windows(&self, mask: usize) -> BTreeMap<Vec<usize>, Vec<f32>> {
+        let neutral = |k: &[usize]| Self::neutral(self.source, k, mask);
         let mut states = BTreeMap::<Vec<usize>, Vec<f32>>::new();
         for k in self.ids.keys() {
             states.entry(k.clone()).or_default();
@@ -271,6 +300,28 @@ impl Table {
                 states.entry(carrier).or_default();
             }
         }
+        states
+    }
+
+    pub(super) fn preflight(
+        &self,
+        model: &NativeCausalLm,
+        mask: usize,
+        total: &mut CausalLmSpanMarkerWork,
+    ) -> CausalLmResult<()> {
+        if !self.source.is_embedding() {
+            self.admit_windows(model, &self.windows(mask), total)?;
+        }
+        Ok(())
+    }
+
+    fn admit_windows(
+        &self,
+        model: &NativeCausalLm,
+        states: &BTreeMap<Vec<usize>, Vec<f32>>,
+        total: &mut CausalLmSpanMarkerWork,
+    ) -> CausalLmResult<CausalLmSpanMarkerWork> {
+        let width = model.config.width;
         let tokens = states.keys().map(Vec::len).sum::<usize>();
         let block_tokens = tokens
             .checked_mul(model.config.layers)
@@ -280,19 +331,26 @@ impl Table {
             tokens,
             block_tokens,
         };
-        if !work.valid()
-            || block_tokens
-                .checked_mul(width)
-                .is_none_or(|n| n > 32 * 1024 * 1024)
-            || states.len() * width + (self.ids.len() + 1) * self.source.parameter_width(width)
-                > MAX_DENSE_VALUES
+        if states.len() * width + (self.ids.len() + 1) * self.source.parameter_width(width)
+            > MAX_DENSE_VALUES
         {
             return Err("contextual marker fit or query exceeds its decoder work budget".into());
         }
         for k in states.keys() {
             model.context_input_count([1, k.len()])?;
         }
-        for (k, row) in &mut states {
+        total.charge(&work, width)?;
+        Ok(work)
+    }
+
+    fn decode(
+        &mut self,
+        model: &NativeCausalLm,
+        mask: usize,
+        cache: Option<&marker_cache::Local>,
+        states: &mut BTreeMap<Vec<usize>, Vec<f32>>,
+    ) -> CausalLmResult<()> {
+        for (k, row) in states.iter_mut() {
             // Even hits go through the logical work and model input admission above.
             if let Some(c) = cache {
                 if let Some(hit) = c.get(k)? {
@@ -309,6 +367,7 @@ impl Table {
             }
         }
         self.rows.resize_with(self.ids.len() + 1, Vec::new);
+        let neutral = |k: &[usize]| Self::neutral(self.source, k, mask);
         for (k, &i) in &self.ids {
             self.rows[i] = if self.source == Feature::LocalPolarizedGoverned {
                 let carrier = modifier::carrier(k, mask);
@@ -328,13 +387,39 @@ impl Table {
                 unit(&states[k], origin)?
             };
         }
-        Ok(Some(work))
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aggregate_marker_work_charges_each_execution_before_decode() {
+        let mut total = CausalLmSpanMarkerWork::default();
+        let case = CausalLmSpanMarkerWork {
+            windows: 6,
+            tokens: 48,
+            block_tokens: 576,
+        };
+        for _ in 0..75 {
+            total.charge(&case, 768).unwrap();
+        }
+        let before = total.clone();
+        assert!(total.charge(&case, 768).is_err());
+        assert_eq!(total, before);
+        let mut total = CausalLmSpanMarkerWork::default();
+        let case = CausalLmSpanMarkerWork {
+            windows: 12,
+            tokens: 12,
+            block_tokens: 12,
+        };
+        for _ in 0..128 {
+            total.charge(&case, 1).unwrap();
+        }
+        assert!(total.charge(&case, 1).is_err());
+    }
+
     #[test]
     fn fixed_carrier_keeps_only_this_keys_ordered_modifiers() {
         let names = [8, 10, 12];
