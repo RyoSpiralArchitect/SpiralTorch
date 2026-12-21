@@ -267,6 +267,65 @@ class OptimizerStudyTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 RESUME.verify(*args)
 
+    def test_resume_cannot_erase_nonzero_moments_when_narrowing(self):
+        for case, slot in ((0, 0), (2, 2)):
+            for name, value in (("first", 1e-60), ("first", -1e-60), ("second", 2.**-150)):
+                for source in ("model", "paused"):
+                    with self.subTest(case=case, name=name, value=value, source=source):
+                        args = resume_fixture()
+                        paused = args[3]["cases"][case]["optimizer_state"]["slots"][slot]
+                        saved = args[5]["cases"][case]
+                        model = STUDY.decode_json(saved["model_json"])
+                        stored = model["optimizer"]["slots"][slot]
+                        self.assertEqual(paused["steps"], 0 if case == 2 else 1)
+                        zero = -0. if value < 0 and case == 0 else 0.
+                        stored[name][0] = value if source == "model" else zero
+                        paused[name][0] = value if source == "paused" else zero
+                        saved["model_json"] = json.dumps(model)
+                        with self.assertRaisesRegex(ValueError, "moment underflows"):
+                            RESUME.verify(*args)
+
+    def test_resume_rejects_moment_double_rounding_instead_of_claiming_bit_identity(self):
+        for field, literal in (("first", "-1.0000000596046448"), ("second", "1.0000000596046448"),
+                               ("first", str(2**80 + 2**56 + 1))):
+            with self.subTest(field=field, literal=literal):
+                args = resume_fixture()
+                saved = args[5]["cases"][0]
+                model = STUDY.decode_json(saved["model_json"])
+                paused = args[3]["cases"][0]["optimizer_state"]["slots"][0]
+                paused[field][0] = STUDY.f32(float(literal))
+                model["optimizer"]["slots"][0][field][0] = "ambiguous"
+                raw = json.dumps(model).replace('"ambiguous"', literal)
+                saved["model_json"] = raw
+                with self.assertRaisesRegex(ValueError, "ambiguous optimizer moment: " + field):
+                    RESUME.verify(*args)
+                paused[field][0] = "ambiguous"
+                with self.assertRaisesRegex(ValueError, "ambiguous optimizer moment: " + field):
+                    STUDY.decode_json(json.dumps(args[3]).replace('"ambiguous"', literal))
+
+    def test_exact_moment_tie_and_other_keys_remain_readable(self):
+        tie = "1.000000059604644775390625"
+        slot = '{"shape":[1],"steps":1,"first":[' + tie + '],"second":[1.0000000596046449]}'
+        record = STUDY.decode_json('{"first":[1.0000000596046448],"slot":' + slot + '}')
+        self.assertEqual(record["slot"]["first"][0], float(tie))
+        self.assertEqual(STUDY.f32(record["slot"]["second"][0]), 1. + 2**-23)
+
+    def test_active_moments_retain_subnormals_and_signed_zero(self):
+        args = resume_fixture()
+        paused = args[3]["cases"][0]["optimizer_state"]["slots"][0]
+        saved = args[5]["cases"][0]
+        model = STUDY.decode_json(saved["model_json"])
+        stored = model["optimizer"]["slots"][0]
+        for name, value in (("first", -0.), ("first", -2.**-149), ("second", 2.**-149)):
+            paused[name][0] = stored[name][0] = value
+            saved["model_json"] = json.dumps(model)
+            self.assertTrue(RESUME.verify(*args)["passed"])
+        stored["first"][0] = -0.
+        paused["first"][0] = 0.
+        saved["model_json"] = json.dumps(model)
+        with self.assertRaisesRegex(ValueError, "moment bits differ"):
+            RESUME.verify(*args)
+
     def test_erased_tiny_moments_cannot_hide_below_weight_tolerance(self):
         for moment in ("first", "second"):
             args = comparison_fixture()

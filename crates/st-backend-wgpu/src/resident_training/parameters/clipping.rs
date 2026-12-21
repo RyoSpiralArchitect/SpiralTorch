@@ -1,6 +1,9 @@
 //! Global active-gradient clipping without readback, before optimizer arithmetic.
 use super::*;
+use crate::resident_tensor::visit_guard;
 use st_kernel_contracts::gradient_clip::{GlobalNormClip, MAX_SCALE_FACTORS};
+
+const CLIP_GROUP_SIZE: usize = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -24,8 +27,18 @@ pub(super) struct ClippingKernels {
 
 fn source() -> String {
     (st_kernel_contracts::gradient_clip::wgsl_source()
+        + visit_guard::WGSL
         + include_str!("../shaders/parameter_clip.wgsl"))
     .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
+}
+
+// One partial and one apply per logical group, plus the single reduction.
+// Keep bit 31 independent so reporting an error never consumes a count.
+fn pending_groups(partials: u32) -> Result<u32, TrainingError> {
+    if partials == 0 || partials >= INVALID_TENSOR_FLAG / 2 {
+        return Err(TrainingError::Overflow);
+    }
+    Ok(2 * partials + 1)
 }
 
 impl ClippingKernels {
@@ -138,6 +151,18 @@ impl ResidentParameters {
         clip: GlobalNormClip,
         active: &[bool],
     ) -> Result<ResidentParameterGradients, TrainingError> {
+        self.clip_with_dispatch(gradients, clip, active, |pass, [x, y, z]| {
+            pass.dispatch_workgroups(x, y, z);
+        })
+    }
+
+    fn clip_with_dispatch(
+        &mut self,
+        gradients: &ResidentParameterGradients,
+        clip: GlobalNormClip,
+        active: &[bool],
+        mut dispatch: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
+    ) -> Result<ResidentParameterGradients, TrainingError> {
         if !self.current.version.matches(&gradients.version) {
             return Err(TrainingError::ParameterVersion);
         }
@@ -149,13 +174,14 @@ impl ResidentParameters {
         let counts: Vec<_> = gradients
             .values
             .iter()
-            .map(|g| g.layout().len().div_ceil(256))
+            .map(|g| g.layout().len().div_ceil(CLIP_GROUP_SIZE))
             .collect();
         let total = counts
             .iter()
             .try_fold(0usize, |a, &b| a.checked_add(b))
             .ok_or(TrainingError::Overflow)?;
         let total_u32 = u32::try_from(total).map_err(|_| TrainingError::Overflow)?;
+        let pending = pending_groups(total_u32)?;
         storage_limit(
             total.checked_mul(2).ok_or(TrainingError::Overflow)?,
             &gpu.limits(),
@@ -175,12 +201,9 @@ impl ResidentParameters {
             1 + MAX_SCALE_FACTORS,
             wgpu::BufferUsages::STORAGE,
         )?;
-        let guard = Shared::new(runtime::empty_buffer::<u32>(
-            gpu,
-            "parameters.clip.guard",
-            1,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        )?);
+        // A zero-filled output cannot distinguish a missing pass from a real
+        // zero gradient. Seed the shared guard independently of this encoder.
+        let guard = visit_guard::VisitGuard::for_groups(gpu, pending)?;
         let (limit_mantissa, limit_exponent) = clip.binary_parts();
         let mut encoder = gpu.create_command_encoder(&Default::default());
         let mut passes = Vec::with_capacity(active.len());
@@ -190,7 +213,7 @@ impl ResidentParameters {
             let gradient = gradient.contiguous_into(&mut encoder)?;
             let output = self
                 .device
-                .allocate_output_with_guard(gradient.layout(), Some(guard.clone()))?;
+                .allocate_output_with_guard(gradient.layout(), Some(guard.result.clone()))?;
             let grid = groups(gradient.layout().len(), &gpu.limits())?;
             let params = ClipParams {
                 len: gradient.layout().len() as u32,
@@ -217,7 +240,7 @@ impl ResidentParameters {
                     &partials,
                     &factors,
                     output.values(),
-                    &guard,
+                    guard.binding(),
                     &uniform,
                 ],
             );
@@ -229,20 +252,21 @@ impl ResidentParameters {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&kernels.partials);
             pass.set_bind_group(0, binding, &[]);
-            pass.dispatch_workgroups(grid[0], grid[1], grid[2]);
+            dispatch(&mut pass, *grid);
         }
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&kernels.reduce);
             pass.set_bind_group(0, &passes[0].0, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
+            dispatch(&mut pass, [1, 1, 1]);
         }
         for (binding, grid) in &passes {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&kernels.apply);
             pass.set_bind_group(0, binding, &[]);
-            pass.dispatch_workgroups(grid[0], grid[1], grid[2]);
+            dispatch(&mut pass, *grid);
         }
+        guard.finish(&mut encoder);
         context.queue().submit(Some(encoder.finish()));
         Ok(ResidentParameterGradients {
             version: gradients.version.clone(),

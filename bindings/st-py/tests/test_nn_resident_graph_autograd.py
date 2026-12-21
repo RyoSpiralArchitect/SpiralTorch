@@ -45,6 +45,8 @@ class Gpu(unittest.TestCase):
                 gpu = (source.compile_graph_learner_wgpu(gradient_policy="exact") if learning else
                        source.compile_graph_autograd_wgpu())
                 device = gpu.tensor_device()
+                with self.subTest(dense=dense, learning=learning):
+                    self.check_bound_forward(gpu, device, dense, learning)
                 gpu.upload_values([1.] * 6)
                 forward = gpu.forward()
                 view = forward.prediction_tensor().reshape([6])
@@ -76,6 +78,30 @@ class Gpu(unittest.TestCase):
                     self.assertEqual(read(tensor), [2. * value] * 6)
                 with self.assertRaisesRegex(ValueError, "non-finite"):
                     bad.read_values()
+
+    def check_bound_forward(self, gpu, device, dense, learning):
+        source = device.upload([1, 1, 2], [1., 3.]).broadcast_to([1, 3, 2])
+        seed = device.upload([1, 3, 2], [1.] * 6)
+        gpu.set_input_tensor(source)
+        split = gpu.forward()
+        bound = gpu.forward_with_input(source)
+        del source
+        with self.assertRaises(ValueError):
+            gpu.forward_with_input(seed.reshape([6]))
+        with self.assertRaisesRegex(ValueError, "token"):
+            gpu.backward(split, seed)
+        self.assertEqual((gpu.input_generation, gpu.submitted_forwards, gpu.submitted_backwards), (2, 2, 0))
+        self.assertEqual((bound.input_generation, bound.submitted_forward), (2, 2))
+        gradients = gpu.backward(bound, seed)
+        for token in (split, bound):
+            self.assertEqual(read(token.prediction_tensor()), [2., 6.] * 3)
+        self.assertEqual(read(gradients.input_gradient_tensor()), [2.] * 6)
+        self.assertEqual(read(gradients.parameter_gradient_tensor(0)),
+                         [3., 3., 9., 9.] if dense else [3., 9.])
+        if dense:
+            self.assertEqual(read(gradients.parameter_gradient_tensor(1)), [3., 3.])
+        if learning:
+            self.assertEqual(gpu.submitted_updates, 0)
 
     def test_resident_seed_exact_vjp_repeat_and_ownership(self):
         gpu = plan().compile_graph_autograd_wgpu()

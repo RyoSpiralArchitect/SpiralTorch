@@ -174,6 +174,18 @@ impl PyResidentGraphLearner {
         py.detach(|| self.inner.set_input_tensor(&input.inner))
             .map_err(training_error)
     }
+    /// Bind a resident input and predict in one GPU submission.
+    fn forward_with_input(
+        &mut self,
+        py: Python<'_>,
+        input: &PyWgpuTensor,
+    ) -> PyResult<PyGraphForward> {
+        Ok(PyGraphForward {
+            inner: py
+                .detach(|| self.inner.forward_with_input(&input.inner))
+                .map_err(training_error)?,
+        })
+    }
     fn forward(&mut self, py: Python<'_>) -> PyResult<PyGraphForward> {
         Ok(PyGraphForward {
             inner: py.detach(|| self.inner.forward()).map_err(training_error)?,

@@ -4,6 +4,76 @@ use st_kernel_contracts::mixture::{QuerywiseMixtureForward, QuerywiseMixtureSpec
 
 mod exact;
 
+fn omit_last_group(which: usize) -> impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]) {
+    let mut call = 0;
+    move |pass, [x, y, _]| {
+        assert_eq!(y, 1);
+        let groups = if call == which { x - 1 } else { x };
+        if groups > 0 {
+            pass.dispatch_workgroups(groups, y, 1);
+        }
+        call += 1;
+    }
+}
+
+#[test]
+fn mixture_missing_pass_or_tail_invalidates_the_whole_family_even_for_zero_results() {
+    let Some(d) = device() else { return };
+    for (heads, positions) in [(4, 4), (257, 1)] {
+        let rows = heads * positions;
+        let input = d
+            .upload(&[1, heads, positions, 2], &[1., -1.].repeat(rows))
+            .unwrap();
+        let logits = d.upload(&[heads, 2], &vec![0.; heads * 2]).unwrap();
+        let seed = d.upload(&[1, heads, positions], &vec![0.; rows]).unwrap();
+        let valid = input.headwise_mixture(&logits).unwrap();
+        let spec = HeadwiseMixtureSpec::new([1, heads, positions, 2]).unwrap();
+        let rejected = |tensor: &ResidentTensor| {
+            assert!(matches!(
+                tensor.snapshot().unwrap().read(),
+                Err(TensorError::NonFinite)
+            ));
+        };
+        if heads == 257 {
+            let mut first = true;
+            let duplicated = input
+                .mixture_with_dispatch(&logits, spec, |pass, grid| {
+                    if first {
+                        assert_eq!(grid, [2, 1, 2]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                        pass.dispatch_workgroups(1, 1, 1);
+                        first = false;
+                    } else {
+                        issue(pass, grid);
+                    }
+                })
+                .unwrap();
+            rejected(duplicated.weights());
+            rejected(duplicated.output());
+        }
+        for pass in 0..2 {
+            let incomplete = input
+                .mixture_with_dispatch(&logits, spec, omit_last_group(pass))
+                .unwrap();
+            rejected(incomplete.weights());
+            rejected(incomplete.output());
+            let inherited = incomplete.backward(&seed).unwrap();
+            let partial = valid
+                .backward_with_dispatch(&seed, omit_last_group(pass))
+                .unwrap();
+            for gradient in [inherited, partial] {
+                rejected(gradient.components());
+                rejected(gradient.logits());
+            }
+        }
+        assert_eq!(read(valid.weights()), vec![0.5; heads * 2]);
+        assert_eq!(read(valid.output()), vec![0.; rows]);
+        let gradient = valid.backward(&seed).unwrap();
+        assert_eq!(read(gradient.components()), vec![0.; rows * 2]);
+        assert_eq!(read(gradient.logits()), vec![0.; heads * 2]);
+    }
+}
+
 #[test]
 fn nested_cancellation_retains_a_finite_router_gradient() {
     let Some(d) = device() else { return };
@@ -91,6 +161,46 @@ fn nested_router_cancellation_is_invariant_to_all_position_permutations() {
     )
     .unwrap();
     assert_eq!(cpu.backward(&seed).unwrap().logits, expected);
+}
+
+#[test]
+fn querywise_decoder_projection_keeps_batch_head_and_query_local() {
+    let Some(d) = device() else { return };
+    // Decoder projections arrive in [B,Q,H,K] order before the transpose.
+    // Only batch 1, head 0, query 2 has a balanced router.
+    let mut projected = [0., -160.].repeat(12);
+    projected[2 * 10 + 1] = 0.;
+    let projection = d.upload(&[2, 3, 2, 2], &projected).unwrap();
+    let logits = projection.permute(&[0, 2, 1, 3]).unwrap();
+    let input = d
+        .upload(&[2], &[1., -1.])
+        .unwrap()
+        .broadcast_to(&[2, 2, 3, 2, 2])
+        .unwrap();
+    assert!(input.querywise_mixture(&projection).is_err());
+    let forward = input.querywise_mixture(&logits).unwrap();
+    let seed = d.upload(&[], &[1.]).unwrap();
+    assert!(forward
+        .backward(&seed.broadcast_to(&[2, 3, 2, 2]).unwrap())
+        .is_err());
+    let gradient = forward
+        .backward(&seed.broadcast_to(&[2, 2, 3, 2]).unwrap())
+        .unwrap();
+    let weights = read(forward.weights());
+    let output = read(forward.output());
+    let components = read(gradient.components());
+    let router = read(gradient.logits());
+    for group in 0..12 {
+        let (mass, value, slope) = if group == 8 {
+            ([0.5, 0.5], 0., [1., -1.])
+        } else {
+            ([1., 0.], 1., [0., 0.])
+        };
+        assert_eq!(weights[2 * group..][..2], mass);
+        assert_eq!(output[2 * group..][..2], [value; 2]);
+        assert_eq!(components[4 * group..][..4], mass.repeat(2));
+        assert_eq!(router[2 * group..][..2], slope);
+    }
 }
 
 #[test]

@@ -82,6 +82,17 @@ export async function cpuChecks(M, fixture) {
   'Rust forward binding comparison missed the synthetic QKV bit');
   await bad('changed capture bytes', () => compare(comparison.capture_json + ' '), /files differ/);
   const swapped = fixture.swapped_qkv_axes;
+  const compareLoss = (data, capture = data.capture_json) => study.compareForwardLoss(
+    data.observation_json, data.expected_sha256, data.outcome_json, capture);
+  const reference = JSON.parse(compareLoss(fixture.forward_loss));
+  assert(reference.before_update === 1 && reference.comparison.rows === 2 &&
+    reference.comparison.cpu_ce_f32_bits === 0x40b17218 &&
+    reference.comparison.reported_ce === 1.25 && !reference.comparison.same_f32_bits &&
+    !reference.release_ready, 'unexpected Rust loss comparison');
+  assert(JSON.parse(compareLoss(comparison)).comparison === null, 'invented a completed loss');
+  await bad('repinned loss QKV axes', () => compareLoss(swapped), /activation layout/);
+  await bad('coercible loss capture', () => compareLoss(comparison, trap), /bounded primitive string/);
+  checks.push('host loss from saved graph and exact embedded report');
   await bad('repinned QKV with swapped axes', () => study.compareForwardParameters(checkpoint,
     swapped.observation_json, swapped.expected_sha256, swapped.outcome_json, swapped.capture_json),
   /activation layout/);

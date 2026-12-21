@@ -25,12 +25,12 @@ from test_byte_corpus_fisher import fixture as fisher_fixture
 from test_byte_corpus_headwise import fixture as headwise_fixture
 from test_byte_corpus_mixture import fixture as mixture_fixture
 from test_byte_corpus_query import fixture as query_fixture
-from test_verify_byte_corpus_resume import fixture as resume_fixture, parameter_observation
+from test_verify_byte_corpus_resume import fixture as resume_fixture, observation_fixture, parameter_observation
 from test_byte_corpus_optimizer import wrap as optimizer_request, recipe as optimizer_recipe
 from test_byte_corpus_gradient_clip import bind as clipping_request, learning_design
 from byte_study_diagnostics import (
-    assert_exact_resume, assert_exact_run_resume, exact_report_difference_summary,
-    retain_detached_failure, runtime_identity,
+    assert_exact_detached, assert_exact_resume, assert_exact_run_resume,
+    retain_resume_interruption, runtime_identity,
 )
 
 NAMES = (
@@ -302,6 +302,32 @@ class StudyPortable(unittest.TestCase):
             with self.assertRaises(OverflowError):
                 call(case, -1)
 
+    def test_forward_loss_comparison_without_device_or_checkpoint(self):
+        study = st.nn.ByteCorpusStudy.from_json(fixture()[0])
+        record = resume_fixture()[5]
+        record["request_sha256"] = study.request_sha256
+        failed = json.loads(study.compare_forward_loss(**parameter_observation(record)))
+        self.assertIsNone(failed["comparison"])
+        for cursor in (0, 1):
+            record = observation_fixture(cursor)
+            record["request_sha256"] = study.request_sha256
+            data = parameter_observation(record, completed=True)
+            data["capture_json"] = data["capture_json"].encode()
+            result = json.loads(study.compare_forward_loss(**data))
+            self.assertEqual(result["before_update"], cursor + 1)
+            self.assertEqual(result["comparison"]["reported_ce"], 1.25 * (cursor + 1))
+            self.assertEqual(result["comparison"]["cpu_ce_f32_bits"], 0x40B17218)
+            self.assertFalse(result["comparison"]["same_f32_bits"])
+            self.assertFalse(result["release_ready"])
+            with self.assertRaisesRegex(ValueError, "files differ"):
+                study.compare_forward_loss(**{**data, "capture_json": data["capture_json"] + b" "})
+            # Rehash the invalid report and outcome, so the object check must reject it.
+            with self.assertRaisesRegex(ValueError, "expected a named report record"):
+                study.compare_forward_loss(**parameter_observation(
+                    record, completed=True, positional_training=True))
+        with self.assertRaisesRegex(ValueError, "activation layout"):
+            study.compare_forward_loss(**parameter_observation(record, swap_qkv_axes=True, completed=True))
+
     def test_forward_parameter_comparison_without_device(self):
         study = st.nn.ByteCorpusStudy.from_json(fixture()[0])
         record = resume_fixture()[5]
@@ -525,18 +551,39 @@ class StudyGpu(unittest.TestCase):
         query = st.nn.ByteCorpusQueryMixtureControls.from_json(mixed.request_json).prepare()
         request = clipping_request(optimizer_request(protocol.decode_json(query.request_json)))
         request["rate"] = .001
-        retain("contextual_input", lambda: {"request.json": protocol.encoded(request)})
-        study = st.nn.ByteCorpusStudy.from_json(protocol.encoded(request))
-        full = study.advance_wgpu()
-        retain_segment("contextual_full", full)
-        first = study.advance_wgpu(1)
-        retain_segment("contextual_partial", first)
-        saved = first.checkpoint.to_json()
-        resumed = study.advance_wgpu(resume=study.checkpoint_from_json(saved))
-        retain_segment("contextual_resumed", resumed)
-        full_checkpoint, resumed_checkpoint = full.checkpoint.to_json(), resumed.checkpoint.to_json()
-        assert_exact_resume(os.environ.get("SPIRALTORCH_RESUME_STUDY_DIAGNOSTICS"), protocol.encoded(request),
-                            full_report=full.report_json, first_report=first.report_json,
+        raw = protocol.encoded(request)
+        retain("contextual_input", lambda: {"request.json": raw})
+        directory = os.environ.get("SPIRALTORCH_RESUME_STUDY_DIAGNOSTICS")
+        full = first = saved = resumed = full_checkpoint = None
+        try:
+            stage = "parse"
+            study = st.nn.ByteCorpusStudy.from_json(raw)
+            stage = "advance_full"
+            full = study.advance_wgpu()
+            stage = "retain_full"
+            retain_segment("contextual_full", full)
+            stage = "advance_first"
+            first = study.advance_wgpu(1)
+            stage = "retain_first"
+            retain_segment("contextual_partial", first)
+            stage = "encode_first"
+            saved = first.checkpoint.to_json()
+            stage = "restore"
+            restart = study.checkpoint_from_json(saved)
+            stage = "advance_resumed"
+            resumed = study.advance_wgpu(resume=restart)
+            del restart
+            stage = "retain_resumed"
+            retain_segment("contextual_resumed", resumed)
+            stage = "encode_full"
+            full_checkpoint = full.checkpoint.to_json()
+            stage = "encode_resumed"
+            resumed_checkpoint = resumed.checkpoint.to_json()
+        except Exception:
+            retain_resume_interruption(directory, raw, stage=stage, full=full, first=first,
+                                       saved=saved, resumed=resumed, full_checkpoint=full_checkpoint)
+            raise
+        assert_exact_resume(directory, raw, full_report=full.report_json, first_report=first.report_json,
                             resumed_report=resumed.report_json, full_checkpoint=full_checkpoint,
                             first_checkpoint=saved, resumed_checkpoint=resumed_checkpoint,
                             runtime_context=lambda: runtime_identity(st))
@@ -633,15 +680,13 @@ class StudyGpu(unittest.TestCase):
         for round_index in range(4):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(lambda _: study.run_wgpu(), range(2)))
-            retain("detached_round", lambda: {f"report-{i}.json": raw for i, raw in enumerate(results)})
-            identical = results == [expected, expected]
-            if not identical:
-                directory = os.environ.get("SPIRALTORCH_DETACHED_STUDY_DIAGNOSTICS")
-                if directory:
-                    retain_detached_failure(directory, request, expected, results, round_index,
-                                            runtime_context=lambda: runtime_identity(st))
-                differences = [exact_report_difference_summary(expected, raw) for raw in results]
-                self.fail(f"exact detached comparison round {round_index}: {json.dumps(differences)}")
+            assert_exact_detached(
+                os.environ.get("SPIRALTORCH_DETACHED_STUDY_DIAGNOSTICS"),
+                request, expected, results, round_index,
+                record=lambda: retain("detached_round", lambda: {
+                    f"report-{i}.json": raw for i, raw in enumerate(results)}),
+                runtime_context=lambda: runtime_identity(st),
+            )
         self.assertEqual(study.request_sha256, hashlib.sha256(request).hexdigest())
 
     def test_full_run_and_split_resume_are_identical(self):
@@ -687,11 +732,11 @@ class StudyGpu(unittest.TestCase):
                 retain("prepared_input", lambda: {"request.json": prepared.request_json})
                 first = study.advance_wgpu(1)
                 retain_segment("prepared_partial", first)
-                resumed = study.advance_wgpu(resume=study.checkpoint_from_json(first.checkpoint.to_json()))
+                saved = first.checkpoint.to_json()
+                resumed = study.advance_wgpu(resume=study.checkpoint_from_json(saved))
                 retain_segment("prepared_resumed", resumed)
                 full_report = study.run_wgpu()
-                retain("prepared_full", lambda: {"report.json": full_report})
-                self.check_prepared_resume(version, prepared.request_json, full_report, first, resumed)
+                self.check_prepared_resume(version, prepared.request_json, full_report, first, resumed, saved=saved)
                 if version == 8:
                     self.check_fresh_case_inference(study, prepared.request_json, resumed.checkpoint)
         request = optimizer_request(protocol.decode_json(query.request_json))
@@ -701,23 +746,29 @@ class StudyGpu(unittest.TestCase):
         study = st.nn.ByteCorpusStudy.from_json(raw)
         first = study.advance_wgpu(1)
         retain_segment("prepared_partial", first)
-        resumed = study.advance_wgpu(resume=study.checkpoint_from_json(first.checkpoint.to_json()))
+        saved = first.checkpoint.to_json()
+        resumed = study.advance_wgpu(resume=study.checkpoint_from_json(saved))
         retain_segment("prepared_resumed", resumed)
         full_report = study.run_wgpu()
-        retain("prepared_full", lambda: {"report.json": full_report})
-        self.check_prepared_resume(9, raw, full_report, first, resumed)
+        self.check_prepared_resume(9, raw, full_report, first, resumed, saved=saved)
         for case, row in zip(request["cases"], protocol.decode_json(resumed.report_json)["cases"]):
             protocol.load_reference("byte_corpus_optimizer").validate_state(
                 case, row["optimizer_state"], json.loads(study.optimizer_recipe_json), 2,
                 protocol.parameter_frozen)
         self.check_fresh_case_inference(study, raw, resumed.checkpoint)
 
-    def check_prepared_resume(self, version, request, full_report, first, resumed):
+    def check_prepared_resume(self, version, request, full_report, first, resumed, *, saved):
+        def boundaries():
+            yield first.report_json
+            yield saved
+            yield resumed.checkpoint.to_json()
+
         directory = os.environ.get("SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS")
         assert_exact_run_resume(
             Path(directory) / f"version-{version}" if directory else None,
             request, full_report, resumed.report_json,
-            boundaries=lambda: (first.report_json, first.checkpoint.to_json(), resumed.checkpoint.to_json()),
+            record=lambda: retain("prepared_full", lambda: {"report.json": full_report}),
+            boundaries=boundaries,
             runtime_context=lambda: runtime_identity(st),
         )
 

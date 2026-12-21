@@ -15,6 +15,7 @@ fn components(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_ind
     let row=i/params.components;
     let h=(row/params.positions)%params.heads;
     input_grad[i]=product(checked(seed[row]),mass[h*params.components+k]);
+    finish_mixture(wid,lane);
 }
 @compute @workgroup_size(256)
 fn logits(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
@@ -37,4 +38,5 @@ fn logits(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_index) 
         }
         logits_grad[h*params.components+k]=checked(router_float(&total));
     }
+    finish_mixture(wid,lane);
 }

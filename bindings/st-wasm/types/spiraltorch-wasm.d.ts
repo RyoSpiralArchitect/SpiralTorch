@@ -1518,6 +1518,7 @@ declare module "spiraltorch-wasm" {
         forwardComparisonCaptureBytes(case_name: string): number;
         /** Original UTF-8 files only. Returns a diagnostic JSON string without WebGPU. */
         compareForwardParameters(checkpoint: ByteCorpusStudyCheckpoint, observation_json: string, expected_sha256: string, outcome_json: string, capture_json: string): string;
+        compareForwardLoss(observation_json: string, expected_sha256: string, outcome_json: string, capture_json: string): string;
         /** Pure Rust preflight; pass opaque checkpoint JSON without reserializing it. */
         selectFeedVjpDiagnostic(case_name: string, update: number, block: number, max_bytes?: number | null, resume_json?: string | null): ByteCorpusFeedVjpSelection;
         caseArtifact(checkpoint: ByteCorpusStudyCheckpoint, case_name: string, inference_policy: string): ByteCorpusModelArtifact;
@@ -2242,6 +2243,8 @@ declare module "spiraltorch-wasm" {
         tensorDevice(): WgpuTensorDevice;
         upload(data: Float32Array): void;
         setInputTensor(input: WgpuTensor): void;
+        /** Bind a resident input and predict in one GPU submission. */
+        forwardWithInput(input: WgpuTensor): GraphForward;
         forward(): GraphForward;
         backward(forward: GraphForward, cotangent: WgpuTensor): GraphGradients;
         free(): void;
@@ -2269,6 +2272,8 @@ declare module "spiraltorch-wasm" {
         tensorDevice(): WgpuTensorDevice;
         upload(input: Float32Array): void;
         setInputTensor(input: WgpuTensor): void;
+        /** Bind a resident input and predict in one GPU submission. */
+        forwardWithInput(input: WgpuTensor): GraphForward;
         forward(): GraphForward;
         backward(forward: GraphForward, cotangent: WgpuTensor): GraphGradients;
         /** Attempt number; acceptance requires reading an update snapshot. */

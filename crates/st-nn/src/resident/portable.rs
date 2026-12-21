@@ -35,6 +35,31 @@ pub(super) fn float32_word<E: serde::de::Error>(
     Ok(value)
 }
 
+pub(super) fn float32_values<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    kind: &'static str,
+) -> Result<Vec<f32>, D::Error> {
+    use serde::de::{SeqAccess, Visitor};
+
+    struct Values(&'static str);
+    impl<'de> Visitor<'de> for Values {
+        type Value = Vec<f32>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a sequence of finite float32 {}s", self.0)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut values = Vec::new();
+            while let Some(number) = seq.next_element::<&RawValue>()? {
+                values.push(float32_word::<A::Error>(number, self.0)?);
+            }
+            Ok(values)
+        }
+    }
+    d.deserialize_seq(Values(kind))
+}
+
 // Apply the same narrowing rule to a study recipe and a restored optimizer.
 // Deserializing straight to f32 could turn a nonzero beta into an allowed zero.
 pub(super) fn recipe_scalar<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {

@@ -10,14 +10,14 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> row_loss: array<f32>;
 @group(0) @binding(4) var<storage, read_write> value: array<f32>;
 @group(0) @binding(5) var<storage, read_write> active_count: atomic<u32>;
-@group(0) @binding(6) var<storage, read_write> validation: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> flags: array<atomic<u32>>;
 @group(0) @binding(7) var<uniform> p: Params;
 var<workgroup> scratch: array<f32, 256>;
 var<workgroup> indices: array<u32, 256>;
 
 fn finite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }
 fn checked(x: f32) -> f32 {
-    if (!finite(x)) { atomicOr(&validation[0], 1u); return 0.0; }
+    if (!finite(x)) { atomicOr(&flags[0], INVALID_TENSOR_FLAG); return 0.0; }
     return x;
 }
 fn integral_label(x: f32) -> bool {
@@ -29,16 +29,24 @@ fn class_label(x: f32) -> bool {
     return u32(x) < p.classes;
 }
 
+fn label_visits() -> u32 {
+    return p.rows / 256u + select(0u, 1u, p.rows % 256u != 0u);
+}
+
 @compute @workgroup_size(256)
 fn count_labels(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let i = (group.y * p.label_groups_x + group.x) * 256u + lane;
+    let index = group.y * p.label_groups_x + group.x;
+    if (index >= label_visits()) { return; }
+    let i = index * 256u + lane;
     if (i >= p.rows) { return; }
     let label = labels[i];
-    if (!integral_label(label)) { atomicOr(&validation[0], 2u); }
+    if (!integral_label(label)) { atomicOr(&flags[0], INVALID_TENSOR_FLAG); }
     else if (!ignored(label)) {
-        if (!class_label(label)) { atomicOr(&validation[0], 2u); }
+        if (!class_label(label)) { atomicOr(&flags[0], INVALID_TENSOR_FLAG); }
         else { atomicAdd(&active_count, 1u); }
     }
+    // One witness per logical group, not per active (nonignored) label.
+    if (lane == 0u) { retire_visit(index); }
 }
 
 struct Gap { fraction: f32, exponent: i32 }
@@ -63,7 +71,7 @@ fn scaled_gap(a: f32, b: f32, m: f32, e: i32, divisor: f32) -> f32 {
     if (base == 0.0) { return 0.0; }
     let parts = frexp(base);
     let exponent = parts.exp + gap.exponent + e;
-    if (exponent > 128) { atomicOr(&validation[0], 4u); return 0.0; }
+    if (exponent > 128) { atomicOr(&flags[0], INVALID_TENSOR_FLAG); return 0.0; }
     if (exponent < -149) { return 0.0; }
     let bounded = clamp(exponent, -126, 127);
     return checked(ldexp(parts.fract, bounded) * exp2(f32(exponent - bounded)));
@@ -165,13 +173,14 @@ fn classify_rows(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
     if (lane==0u) {
         row_loss[row]=scratch[0];
         if (p.reduction==0u) { value[row]=scratch[0]; }
+        retire_visit(label_visits() + row);
     }
 }
 
 @compute @workgroup_size(256)
 fn reduce_loss(@builtin(local_invocation_index) lane: u32) {
     if (p.reduction==0u) { return; }
-    if (p.reduction==2u && atomicLoad(&active_count)==0u) { atomicOr(&validation[0],8u); }
+    if (p.reduction==2u && atomicLoad(&active_count)==0u) { atomicOr(&flags[0], INVALID_TENSOR_FLAG); }
     var total=0.0;
     for (var r=lane; r<p.rows; r+=256u) { total=checked(total+row_loss[r]); }
     scratch[lane]=total; workgroupBarrier();
@@ -179,5 +188,8 @@ fn reduce_loss(@builtin(local_invocation_index) lane: u32) {
         if (lane<s) { scratch[lane]=checked(scratch[lane]+scratch[lane+s]); }
         workgroupBarrier();
     }
-    if (lane==0u) { value[0]=scratch[0]; }
+    if (lane==0u) {
+        value[0]=scratch[0];
+        retire_visit(label_visits() + p.rows);
+    }
 }

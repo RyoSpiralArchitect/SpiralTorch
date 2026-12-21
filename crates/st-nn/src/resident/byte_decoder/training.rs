@@ -1,5 +1,6 @@
 use super::*;
 use crate::resident::residual_attention::{ResidualAutograd, ResidualTape};
+use crate::resident::submission::{GraphSubmission, Joined};
 use st_backend_wgpu::{
     resident_matmul::{MatmulAccumulation, MatmulKernel, MatmulTile},
     resident_tensor::{
@@ -389,6 +390,15 @@ impl ResidentByteDecoder {
         batch: &ResidentByteBatch,
         biases: &[ByteDecoderBias<'_>],
     ) -> Result<ResidentByteDecoderForward, InferenceError> {
+        self.forward_scheduled(batch, biases, &mut Joined)
+    }
+
+    fn forward_scheduled(
+        &mut self,
+        batch: &ResidentByteBatch,
+        biases: &[ByteDecoderBias<'_>],
+        schedule: &mut impl GraphSubmission,
+    ) -> Result<ResidentByteDecoderForward, InferenceError> {
         require_uncommitted_route()?;
         if batch.shape() != &self.input_layout().shape()[..2] || biases.len() != self.blocks.len() {
             return Err(InferenceError::ByteDecoder(
@@ -430,7 +440,7 @@ impl ResidentByteDecoder {
         let geometry = self
             .geometry
             .as_mut()
-            .map(|g| g.forward(&input, parameters.values()))
+            .map(|g| g.forward(&input, parameters.values(), schedule))
             .transpose()?;
         let mut blocks = Vec::new();
         for (index, (block, bias)) in self.blocks.iter_mut().zip(biases).enumerate() {
@@ -439,12 +449,11 @@ impl ResidentByteDecoder {
                 (Some(g), None) => Some(g.bias(index).clone()),
                 (None, external) => external.cloned(),
             };
-            let tape = block.forward(&input, bias.z_bias, pair.as_ref())?;
+            let tape = block.forward(&input, bias.z_bias, pair.as_ref(), schedule)?;
             input = tape.prediction().clone();
             blocks.push(tape);
         }
-        self.head.set_input_tensor(&input)?;
-        let head = self.head.forward()?;
+        let head = schedule.bind(&mut self.head, &input)?;
         self.forwards = submission;
         self.latest = Some(submission);
         Ok(ResidentByteDecoderForward {

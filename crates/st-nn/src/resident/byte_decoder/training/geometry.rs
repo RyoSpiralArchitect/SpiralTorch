@@ -404,9 +404,9 @@ impl GeometryAutograd {
         &mut self,
         input: &ResidentTensor,
         values: &[ResidentTensor],
+        schedule: &mut impl GraphSubmission,
     ) -> Result<GeometryTape, InferenceError> {
-        self.projection.set_input_tensor(input)?;
-        let projection = self.projection.forward()?;
+        let projection = schedule.bind(&mut self.projection, input)?;
         let wave = projection.prediction().causal_zspace_wave(
             &values[self.layout.raw_decay()],
             &values[self.layout.raw_phase()],
@@ -447,8 +447,7 @@ impl GeometryAutograd {
                         .start
                         + block];
                     let (forward, scores) = if let Some(query) = mixture.queries.get_mut(block) {
-                        query.set_input_tensor(wave.features())?;
-                        let projection = query.forward()?;
+                        let projection = schedule.bind(query, wave.features())?;
                         let k = mixture.metrics.len();
                         let logits = projection
                             .prediction()

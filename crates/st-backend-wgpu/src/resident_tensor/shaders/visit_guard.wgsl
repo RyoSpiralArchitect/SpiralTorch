@@ -16,6 +16,10 @@ fn finish_visit(group: u32, lane: u32, groups: u32, len: u32) {
     } else if (lane != 0u) {
         return;
     }
+    retire_visit(visit);
+}
+
+fn retire_visit(visit: u32) {
     let counted = arrayLength(&flags) > 1u;
     if (!counted && visit >= 31u) {
         // A malformed dispatch must never clear the direct error bit.

@@ -1,6 +1,9 @@
 use super::*;
 use st_kernel_contracts::pointwise::{PointwiseChain, PointwiseStep};
 
+mod input;
+mod residual;
+
 fn runtime() -> Option<WgpuRuntime> {
     runtime::resident_test_runtime("graph.prediction.tests")
 }
@@ -296,6 +299,116 @@ fn prediction_guards_survive_masking_and_recycled_versions_recover() {
             ));
         }
         assert_eq!(read(good.prediction()), vec![0.; 6]);
+    }
+}
+
+#[test]
+fn unfinished_add_rejects_graph_updates_but_true_cancellation_trains() {
+    let Some(runtime) = runtime() else { return };
+    // Cover both live-lane counting and a partial second workgroup.
+    for rows in [8, 129] {
+        check_add_updates(runtime.clone(), rows);
+    }
+}
+
+fn check_add_updates(runtime: WgpuRuntime, rows: usize) {
+    use crate::resident_tensor::INVALID_TENSOR_FLAG;
+    use crate::resident_training::parameters::ResidentParameters;
+    use st_kernel_contracts::adamw::{AdamWConfig, AdamWStep};
+    use st_kernel_contracts::elementwise::ElementwiseOp;
+
+    let mut graph = tape(runtime, rows, 0);
+    let device = graph.tensor_device().clone();
+    let ones = device.upload(&[1, rows, 2], &vec![1.; rows * 2]).unwrap();
+    let minus_one = device.upload(&[], &[-1.]).unwrap();
+    let mut encoder = device
+        .runtime()
+        .context()
+        .device()
+        .create_command_encoder(&Default::default());
+    let missing = ones
+        .apply_into(&mut encoder, ElementwiseOp::Add, Some(&minus_one))
+        .unwrap();
+    drop(encoder);
+    let zero = ones.add(&minus_one).unwrap();
+
+    for adamw in [false, true] {
+        let mut owner = ResidentParameters::new(vec![
+            device.upload(&[2, 2], &[2., 0., 0., 2.]).unwrap(),
+            device.upload(&[2], &[0.; 2]).unwrap(),
+        ])
+        .unwrap();
+        if adamw {
+            owner
+                .enable_adamw(AdamWConfig::new(0.9, 0.999, 1e-5).unwrap())
+                .unwrap();
+        }
+        // Reject both before and after a valid step. Resetting the owner to
+        // zero would otherwise look like a successful rollback.
+        let mut accepted_bias = vec![0.; 2];
+        let mut accepted_state = None;
+        for (input, complete) in [(&missing, false), (&zero, true), (&missing, false)] {
+            let snapshot = owner.snapshot();
+            graph.set_parameter_tensors(snapshot.values()).unwrap();
+            graph.set_input_tensor(input).unwrap();
+            let forward = graph.forward().unwrap();
+            let vjp = graph.backward(&forward, &ones).unwrap();
+            let gradients = snapshot
+                .bind_gradients(vjp.parameter_gradients().to_vec())
+                .unwrap();
+            // Freeze the first tensor, but still validate its derivative.
+            let update = if adamw {
+                owner
+                    .adamw_with_steps(
+                        &gradients,
+                        &[
+                            AdamWStep::new(0., 0.).unwrap(),
+                            AdamWStep::new(0.125, 0.).unwrap(),
+                        ],
+                    )
+                    .unwrap()
+            } else {
+                owner.sgd_with_rates(&gradients, &[0., 0.125]).unwrap()
+            };
+            let plain = update.snapshot().unwrap().read();
+            let paired = update.snapshot_with_scalar(&minus_one).unwrap().read();
+            let after = owner.snapshot();
+            assert_eq!(read(&after.values()[0]), [2., 0., 0., 2.]);
+            if complete {
+                assert_eq!(plain.unwrap(), 2);
+                assert_eq!(paired.unwrap(), (2, -1.));
+                accepted_bias = read(&after.values()[1]);
+                assert!(accepted_bias.iter().all(|v| *v < 0.));
+            } else {
+                for result in [plain, paired.map(|v| v.0)] {
+                    assert!(matches!(
+                        result,
+                        Err(TrainingError::Rejected {
+                            stage: 0,
+                            flags: INVALID_TENSOR_FLAG
+                        })
+                    ));
+                }
+                assert_eq!(read(&after.values()[1]), accepted_bias);
+            }
+            if adamw {
+                let state = owner.adamw_snapshot().unwrap().unwrap().read().unwrap();
+                assert_eq!(state.slots[0].steps, 0);
+                if complete {
+                    let bias = &state.slots[1];
+                    assert_eq!(bias.steps, 1);
+                    assert!(bias.first.iter().chain(&bias.second).all(|v| *v > 0.));
+                    accepted_state = Some(state);
+                } else if let Some(expected) = &accepted_state {
+                    assert_eq!(&state, expected);
+                } else {
+                    assert_eq!(state.slots[1].steps, 0);
+                    for slot in state.slots {
+                        assert!(slot.first.iter().chain(&slot.second).all(|v| *v == 0.));
+                    }
+                }
+            }
+        }
     }
 }
 

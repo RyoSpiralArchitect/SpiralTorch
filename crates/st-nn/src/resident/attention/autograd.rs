@@ -1,6 +1,7 @@
 //! Reusable attention execution without an optimizer or parameter owner.
 use super::*;
 use crate::resident::diagnostic::GraphDiagnosticSource;
+use crate::resident::submission::GraphSubmission;
 use st_backend_wgpu::{
     resident_matmul::{MatmulAccumulation, MatmulKernel, MatmulTile},
     resident_tensor::{ResidentTensor, TensorDevice},
@@ -156,10 +157,10 @@ impl AttentionAutograd {
         input: &ResidentTensor,
         z_bias: Option<&ResidentTensor>,
         pair_bias: Option<&ResidentTensor>,
+        schedule: &mut impl GraphSubmission,
     ) -> Result<AttentionTape, InferenceError> {
         self.validate_input(input, z_bias, pair_bias)?;
-        self.qkv.set_input_tensor(input)?;
-        let qkv = self.qkv.forward()?;
+        let qkv = schedule.bind(&mut self.qkv, input)?;
         let [batch, heads, sequence, dim] = self.spec.query_shape();
         let projected = qkv
             .prediction()
@@ -174,10 +175,10 @@ impl AttentionAutograd {
             z_bias,
             pair_bias,
         )?;
-        self.output.set_input_tensor(&merged)?;
+        let output = schedule.bind(&mut self.output, &merged)?;
         Ok(AttentionTape {
             qkv,
-            output: self.output.forward()?,
+            output,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             merged: self.retain_merged_for_test.then_some(merged),
             heads,

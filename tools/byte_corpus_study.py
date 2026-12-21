@@ -67,8 +67,21 @@ def _choose_side(number, exact):
 def decode_json(raw):
     """Preserve Rust's signed zero and reject ambiguous JSON before comparison."""
     # Match by identity: two spellings can round to the same f64 midpoint
-    # while denoting different f32 controls. Do not change report values.
+    # while denoting different f32 controls or moments. Do not change report values.
     midpoints = {}
+
+    def check_rounding(value, kind, key):
+        try:
+            if id(value) in midpoints:
+                corrected = midpoints[id(value)][1]
+            elif type(value) is int and _halfway_f32(value):
+                corrected = _choose_side(float(value), value)
+            else:
+                return
+            if f32(corrected) != f32(float(value)):
+                raise ValueError(f"ambiguous {kind}: {key}")
+        except (OverflowError, struct.error) as error:
+            raise ValueError(f"{kind} overflows float32") from error
 
     def object_value(pairs):
         result = {}
@@ -76,16 +89,13 @@ def decode_json(raw):
             if key in result:
                 raise ValueError("duplicate JSON key: " + key)
             if key in {"max_norm", "weight_decay", "geometry_weight_decay", "epsilon", "beta1", "beta2"}:
-                try:
-                    if id(value) in midpoints:
-                        if f32(midpoints[id(value)][1]) != f32(value):
-                            raise ValueError("ambiguous training recipe scalar: " + key)
-                    elif type(value) is int and _halfway_f32(value):
-                        if f32(_choose_side(float(value), value)) != f32(float(value)):
-                            raise ValueError("ambiguous training recipe scalar: " + key)
-                except (OverflowError, struct.error) as error:
-                    raise ValueError("training recipe scalar overflows float32") from error
+                check_rounding(value, "training recipe scalar", key)
             result[key] = value
+        if result.keys() == {"shape", "first", "second", "steps"}:
+            for key in ("first", "second"):
+                if type(result[key]) is list:
+                    for moment in result[key]:
+                        check_rounding(moment, "optimizer moment", key)
         return result
 
     def finite_float(value):

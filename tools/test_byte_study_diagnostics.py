@@ -1,6 +1,7 @@
 """No GPU/model required for exact-comparison diagnostic regressions."""
 import ast
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -12,15 +13,24 @@ from types import SimpleNamespace
 API = runpy.run_path(str(Path(__file__).with_name("byte_study_diagnostics.py")))
 
 
+def study_method(name):
+    source = Path(__file__).resolve().parents[1] / "bindings/st-py/tests/test_nn_byte_study.py"
+    tree = ast.parse(source.read_text())
+    owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StudyGpu")
+    method = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    return compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec")
+
+
 class DiagnosticTests(unittest.TestCase):
     def test_detached_client_keeps_four_pairs_and_collects_only_after_failure(self):
-        source = Path(__file__).resolve().parents[1] / "bindings/st-py/tests/test_nn_byte_study.py"
-        tree = ast.parse(source.read_text())
-        owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StudyGpu")
-        method = next(node for node in owner.body if isinstance(node, ast.FunctionDef)
-                      and node.name == "test_detached_calls_share_a_recipe_not_mutable_models")
-        code = compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec")
-        baseline, changed = '{"x":1}', '{"x":2}'
+        name = "test_detached_calls_share_a_recipe_not_mutable_models"
+        code = study_method(name)
+        def report(value, private):
+            return json.dumps({"cases": [{"final_parameters": [private] * 40,
+                                          "training": [{"ce": value}],
+                                          "model_json": f"private-{private}", "private-key": private}]})
+
+        baseline, changed = report(5.5, 789012), report(5.25, 345678)
         for fails, retain in ((False, True), (True, True), (True, False)):
             with self.subTest(fails=fails, retain=retain), tempfile.TemporaryDirectory() as directory:
                 study = SimpleNamespace(request_sha256=hashlib.sha256(b"{}").hexdigest(),
@@ -31,27 +41,306 @@ class DiagnosticTests(unittest.TestCase):
                 pool.__enter__.return_value.map.side_effect = lambda run, items: [run(i) for i in items]
                 factory = mock.Mock(return_value=pool)
                 collect = mock.Mock(return_value={"native_library": {"sha256": "synthetic"}})
-                capture = mock.Mock(wraps=API["retain_detached_failure"])
+                events = []
                 namespace = dict(st=SimpleNamespace(nn=SimpleNamespace(ByteCorpusStudy=SimpleNamespace(from_json=parse))),
-                                 fixture=lambda: (b"{}",), retain=lambda *_: None,
-                                 ThreadPoolExecutor=factory, hashlib=hashlib, json=json,
+                                 fixture=lambda: (b"{}",), retain=lambda label, data: events.append((label, data())),
+                                 ThreadPoolExecutor=factory, hashlib=hashlib,
                                  os=SimpleNamespace(environ={"SPIRALTORCH_DETACHED_STUDY_DIAGNOSTICS": directory}
                                                     if retain else {}),
-                                 retain_detached_failure=capture, runtime_identity=collect,
-                                 exact_report_difference_summary=API["exact_report_difference_summary"])
+                                 assert_exact_detached=API["assert_exact_detached"], runtime_identity=collect)
                 exec(code, namespace)
-                run = namespace[method.name]
+                run = namespace[name]
                 if fails:
-                    with self.assertRaisesRegex(AssertionError, "exact detached comparison round 3"):
+                    with self.assertRaisesRegex(AssertionError, "exact detached comparison round 3") as caught:
                         run(self)
+                    message = str(caught.exception)
+                    self.assertNotRegex(message, r"private-|789012|345678")
+                    self.assertIn("5.25", message)
+                    self.assertIn("training[0].ce", message)
+                    summaries = json.loads(message.split(": ", 1)[1])
+                    self.assertEqual([item["raw_equal"] for item in summaries], [False, True])
+                    self.assertEqual(summaries[0]["counts"], {"final_parameters": 40, "other": 3})
+                    self.assertEqual(summaries[1]["difference_count"], 0)
+                    if retain:
+                        saved = json.loads((Path(directory) / "round-3" / "summary.json").read_text())
+                        self.assertEqual(saved["difference_summaries"][0],
+                                         API["exact_report_difference_summary"](baseline, changed))
+                        self.assertEqual((Path(directory) / "round-3" / "actual-0.json").read_text(), changed)
                 else:
                     run(self)
                 parse.assert_called_once_with(b"{}")
                 self.assertEqual(study.run_wgpu.call_count, 9)
                 self.assertEqual(factory.call_args_list, [mock.call(max_workers=2)] * 4)
-                self.assertEqual(capture.call_count, int(fails and retain))
+                self.assertEqual([label for label, _ in events],
+                                 ["detached_input", "detached_expected"] + ["detached_round"] * 4)
+                self.assertEqual(events[-1][1], {"report-0.json": changed if fails else baseline,
+                                                 "report-1.json": baseline})
                 self.assertEqual(collect.call_count, int(fails and retain))
                 self.assertEqual((Path(directory) / "round-3" / "summary.json").exists(), fails and retain)
+
+    def test_detached_collision_stops_at_first_pair_without_leaking_values(self):
+        name = "test_detached_calls_share_a_recipe_not_mutable_models"
+        baseline = '{"cases":[{"training":[{"ce":5.0}]}]}'
+        changed = '{"cases":[{"training":[{"ce":5.000000000000001}],"private-key":7}]}'
+        with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            target = Path(root) / "round-0"
+            target.write_bytes(b"first")
+            study = SimpleNamespace(run_wgpu=mock.Mock(side_effect=[baseline, baseline, changed]))
+            pool = mock.MagicMock()
+            pool.__enter__.return_value.map.side_effect = lambda run, items: [run(i) for i in items]
+            runtime = mock.Mock()
+            namespace = dict(assert_exact_detached=API["assert_exact_detached"], fixture=lambda: (b"{}",),
+                             retain=lambda *_: None, runtime_identity=runtime,
+                             ThreadPoolExecutor=mock.Mock(return_value=pool), st=mock.Mock(),
+                             os=SimpleNamespace(environ={"SPIRALTORCH_DETACHED_STUDY_DIAGNOSTICS": root}))
+            namespace["st"].nn.ByteCorpusStudy.from_json.return_value = study
+            exec(study_method(name), namespace)
+            with self.assertRaisesRegex(AssertionError, "exact detached comparison round 0") as caught:
+                namespace[name](self)
+            self.assertIn("5.000000000000001", str(caught.exception))
+            self.assertIn("FileExistsError", log.getvalue())
+            self.assertNotIn(root, log.getvalue())
+            self.assertNotIn("private-key", str(caught.exception))
+            self.assertEqual(target.read_bytes(), b"first")
+            self.assertEqual(study.run_wgpu.call_count, 3)
+            runtime.assert_not_called()
+
+    def test_required_recording_is_strict_on_success_and_secondary_on_mismatch(self):
+        for detached in (False, True):
+            for matched in (False, True):
+                with self.subTest(detached=detached, matched=matched), mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+                    baseline, result = "{}", "{}" if matched else "{ }"
+                    record = mock.Mock(side_effect=OSError("private-disk-error"))
+                    runtime, boundaries = mock.Mock(), mock.Mock()
+                    with self.assertRaises(OSError if matched else AssertionError) as caught:
+                        if detached:
+                            API["assert_exact_detached"](None, b"{}", baseline, [baseline, result], 0,
+                                                         record=record, runtime_context=runtime)
+                        else:
+                            API["assert_exact_run_resume"](None, b"{}", baseline, result, record=record,
+                                                           boundaries=boundaries, runtime_context=runtime)
+                    record.assert_called_once_with()
+                    runtime.assert_not_called()
+                    boundaries.assert_not_called()
+                    if matched:
+                        self.assertEqual(log.getvalue(), "")
+                    else:
+                        self.assertIn("serialization_only", str(caught.exception))
+                        self.assertNotIn("private-disk-error", log.getvalue() + str(caught.exception))
+                        self.assertIn("OSError", log.getvalue())
+
+    def test_prepared_client_retains_the_full_report_once_and_does_not_retry_checkpoints(self):
+        namespace = dict(assert_exact_run_resume=API["assert_exact_run_resume"], Path=Path,
+                         os=SimpleNamespace(environ={}), st=mock.Mock(), runtime_identity=mock.Mock())
+        exec(study_method("check_prepared_resume"), namespace)
+        for matched in (False, True):
+            with self.subTest(matched=matched):
+                first, resumed = mock.Mock(), mock.Mock()
+                resumed.report_json = "{}" if matched else "[]"
+                events = []
+                namespace["retain"] = lambda label, data: events.append((label, data()))
+                check = namespace["check_prepared_resume"]
+                if matched:
+                    check(self, 9, b"{}", "{}", first, resumed, saved="{}")
+                else:
+                    with self.assertRaisesRegex(AssertionError, "exact uninterrupted/resumed"):
+                        check(self, 9, b"{}", "{}", first, resumed, saved="{}")
+                self.assertEqual(events, [("prepared_full", {"report.json": "{}"})])
+                first.checkpoint.to_json.assert_not_called()
+                resumed.checkpoint.to_json.assert_not_called()
+                namespace["runtime_identity"].assert_not_called()
+
+    def test_prepared_checkpoint_failure_keeps_previous_boundaries_without_retry(self):
+        code = study_method("check_prepared_resume")
+        for failed in (False, True):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as root:
+                target = Path(root) / "version-9"
+                first = mock.Mock(report_json='{ "step":1 }')
+                resumed = mock.Mock(report_json='{"loss":2}')
+                first.checkpoint.to_json.side_effect = AssertionError("must reuse actual resume input")
+                if failed:
+                    resumed.checkpoint.to_json.side_effect = OSError("private-boundary")
+                else:
+                    resumed.checkpoint.to_json.return_value = '{"cursor":2}'
+                runtime = mock.Mock(return_value={})
+                namespace = dict(assert_exact_run_resume=API["assert_exact_run_resume"], Path=Path,
+                                 os=SimpleNamespace(environ={"SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS": root}),
+                                 retain=mock.Mock(), runtime_identity=runtime, st=mock.Mock())
+                exec(code, namespace)
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+                    with self.assertRaisesRegex(AssertionError, "exact uninterrupted/resumed") as caught:
+                        namespace["check_prepared_resume"](self, 9, b"{}", '{"loss":1}', first, resumed,
+                                                           saved='{ "cursor":1 }')
+                self.assertNotIn("private-boundary", log.getvalue() + str(caught.exception))
+                first.checkpoint.to_json.assert_not_called()
+                resumed.checkpoint.to_json.assert_called_once_with()
+                self.assertEqual(runtime.call_count, int(not failed))
+                expected = {"request.json": b"{}", "full-report.json": b'{"loss":1}',
+                            "resumed-report.json": b'{"loss":2}', "first-report.json": b'{ "step":1 }',
+                            "first-checkpoint.json": b'{ "cursor":1 }'}
+                marker = "interrupted.json" if failed else "summary.json"
+                if not failed:
+                    expected.update({"resumed-checkpoint.json": b'{"cursor":2}', "runtime.json": b"{}"})
+                self.assertEqual({p.name for p in target.iterdir()}, {*expected, marker})
+                record = json.loads((target / marker).read_bytes())
+                if failed:
+                    self.assertEqual(record["stage"], "collect_run_boundaries")
+                self.assertEqual(record["files"], {
+                    k: "sha256:" + hashlib.sha256(v).hexdigest() for k, v in expected.items()})
+                for name, raw in expected.items():
+                    self.assertEqual((target / name).read_bytes(), raw)
+
+    def test_resume_metadata_runs_only_after_numerical_files_are_closed(self):
+        for prepared in (False, True):
+            with self.subTest(prepared=prepared), tempfile.TemporaryDirectory() as root:
+                target = Path(root) / "resume"
+                expected = {"request.json": b"{}", "full-report.json": b'{"ce":1}',
+                            "resumed-report.json": b'{"ce":2}', "first-report.json": b'{ "partial":1 }',
+                            "first-checkpoint.json": b'{"cursor":1}', "resumed-checkpoint.json": b'{"cursor":2}'}
+                if not prepared:
+                    expected["full-checkpoint.json"] = b'{ "cursor":2 }'
+                seen = []
+
+                def collect():
+                    seen.append({p.name: p.read_bytes() for p in target.iterdir()} if target.exists() else None)
+                    raise OSError("private-adapter")
+
+                def retain(request):
+                    if prepared:
+                        return API["retain_run_resume_failure"](
+                            target, request, '{"ce":1}', '{"ce":2}', runtime_context=collect,
+                            boundaries=lambda: ('{ "partial":1 }', '{"cursor":1}', '{"cursor":2}'))
+                    return API["retain_resume_failure"](
+                        target, request, full_report='{"ce":1}', resumed_report='{"ce":2}',
+                        first_report='{ "partial":1 }', full_checkpoint='{ "cursor":2 }',
+                        first_checkpoint='{"cursor":1}', resumed_checkpoint='{"cursor":2}', runtime_context=collect)
+
+                result = retain(b"{}")
+                raw = (target / "runtime.json").read_bytes()
+                self.assertEqual(json.loads(raw), {"status": "collection_failed", "error_type": "OSError"})
+                self.assertEqual(result["files"]["runtime.json"], "sha256:" + hashlib.sha256(raw).hexdigest())
+                with self.assertRaises(FileExistsError):
+                    retain(b"{}")
+                with self.assertRaises(ValueError):
+                    retain({})
+                self.assertEqual(seen, [expected])
+
+    def test_contextual_interruption_retains_only_returned_bytes_and_never_retries(self):
+        name = "test_clipped_contextual_mixtures_preserve_all_frozen_clocks"
+        code = study_method(name)
+        phases = ("parse", "advance_full", "retain_full", "advance_first", "retain_first",
+                  "encode_first", "restore", "advance_resumed", "retain_resumed", "encode_full",
+                  "encode_resumed")
+        raw = b'{ "synthetic":true }\n'
+        report = json.dumps({"cases": [{"optimizer_state": {}, "final_parameters": []}] * 25})
+        first_report, saved, terminal = '{ "step":1 }', '{ "cursor":1 }', '{"cursor":2}'
+        for stop in (*phases, None):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "diagnostics"
+                events, restart = [], object()
+                failure = RuntimeError("do not serialize error details")
+
+                def step(phase, result=None):
+                    events.append(phase)
+                    if phase == stop:
+                        raise failure
+                    return result
+
+                def advance(*args, **kwargs):
+                    if kwargs:
+                        self.assertEqual((args, kwargs), ((), {"resume": restart}))
+                        label = "resumed"
+                    elif args:
+                        self.assertEqual(args, (1,))
+                        label = "first"
+                    else:
+                        label = "full"
+                    checkpoint = SimpleNamespace(to_json=lambda: step(
+                        "encode_" + label, saved if label == "first" else terminal))
+                    return step("advance_" + label, SimpleNamespace(
+                        report_json=first_report if label == "first" else report, checkpoint=checkpoint))
+
+                def restore(value):
+                    self.assertEqual(value, saved)
+                    return step("restore", restart)
+
+                def parse(value):
+                    self.assertEqual(value, raw)
+                    return step("parse", SimpleNamespace(advance_wgpu=advance, checkpoint_from_json=restore,
+                                                         optimizer_recipe_json="{}"))
+
+                preparation = SimpleNamespace(request_json="{}")
+                builder = SimpleNamespace(from_json=lambda *_a, **_k: SimpleNamespace(
+                    prepare=lambda: preparation, prepare_wgpu=lambda: preparation))
+                nn = SimpleNamespace(ByteCorpusBiasCalibration=builder, ByteCorpusMixtureControls=builder,
+                                     ByteCorpusQueryMixtureControls=builder,
+                                     ByteCorpusStudy=SimpleNamespace(from_json=parse))
+                validate, runtime = mock.Mock(), mock.Mock()
+                protocol = SimpleNamespace(decode_json=json.loads, encoded=lambda _: raw, parameter_frozen=None,
+                                           load_reference=lambda _: SimpleNamespace(validate_state=validate))
+                labels = {"contextual_full": "retain_full", "contextual_partial": "retain_first",
+                          "contextual_resumed": "retain_resumed"}
+                namespace = dict(st=SimpleNamespace(nn=nn), protocol=protocol, two_head_source=lambda: b"{}",
+                                 clipping_request=lambda _: {"cases": [{"parameters": []}] * 25},
+                                 optimizer_request=lambda x: x, retain=lambda *_: None, json=json,
+                                 retain_segment=lambda label, _: step(labels[label]), runtime_identity=runtime,
+                                 os=SimpleNamespace(environ={"SPIRALTORCH_RESUME_STUDY_DIAGNOSTICS": path}),
+                                 assert_exact_resume=API["assert_exact_resume"],
+                                 retain_resume_interruption=API["retain_resume_interruption"])
+                exec(code, namespace)
+                if stop is None:
+                    namespace[name](self)
+                    self.assertEqual(events, [*phases, "encode_first"])
+                    self.assertEqual(validate.call_count, 25)
+                    self.assertFalse(path.exists())
+                else:
+                    with self.assertRaises(RuntimeError) as caught:
+                        namespace[name](self)
+                    self.assertIs(caught.exception, failure)
+                    self.assertEqual(events, list(phases[:phases.index(stop) + 1]))
+                    expected = {"request.json": raw}
+                    for event, filename, data in (
+                            ("advance_full", "full-report.json", report),
+                            ("advance_first", "first-report.json", first_report),
+                            ("encode_first", "first-checkpoint.json", saved),
+                            ("advance_resumed", "resumed-report.json", report),
+                            ("encode_full", "full-checkpoint.json", terminal)):
+                        if event in events[:-1]:
+                            expected[filename] = data.encode()
+                    self.assertEqual({p.name for p in path.iterdir()}, {"interrupted.json", *expected})
+                    self.assertEqual(json.loads((path / "interrupted.json").read_text()), {
+                        "schema": "spiraltorch.synthetic_resume_interruption.v1", "stage": stop,
+                        "files": {k: "sha256:" + hashlib.sha256(v).hexdigest() for k, v in expected.items()}})
+                    for filename, data in expected.items():
+                        self.assertEqual((path / filename).read_bytes(), data)
+                runtime.assert_not_called()
+
+    def test_contextual_interruption_is_lazy_without_a_directory(self):
+        class Unreadable:
+            @property
+            def report_json(self):
+                raise AssertionError("disabled diagnostics must not access reports")
+
+        for disabled in (None, ""):
+            with self.subTest(directory=disabled), mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+                API["retain_resume_interruption"](disabled, b"{}", stage="advance_first", full=Unreadable(),
+                                                   first=None, saved=None, resumed=None, full_checkpoint=None)
+                self.assertEqual(log.getvalue(), "")
+
+    def test_contextual_retention_collision_preserves_the_first_evidence_and_the_diff(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            target = Path(root) / "private-existing-target"
+            target.write_bytes(b"original")
+            API["retain_resume_interruption"](target, b"{}", stage="parse", full=None, first=None,
+                                               saved=None, resumed=None, full_checkpoint=None)
+            with self.assertRaisesRegex(AssertionError, "exact contextual-mixture resume") as caught:
+                API["assert_exact_resume"](target, b"{}", full_report='{"ce":1}', first_report="{}",
+                                           resumed_report='{"ce":2}', full_checkpoint="{}",
+                                           first_checkpoint="{}", resumed_checkpoint="{}")
+            self.assertIn("$.ce", str(caught.exception))
+            self.assertEqual(target.read_bytes(), b"original")
+            self.assertEqual(log.getvalue().count("FileExistsError"), 2)
+            self.assertNotIn(str(target), log.getvalue())
 
     def test_summary_counts_late_metric_changes_without_unbounded_examples(self):
         left = {"cases": [{"final_parameters": [[0.] * 100], "training": [{"ce": 5.5}],
@@ -175,16 +464,60 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(summary["report_differences"][0]["path"], "$.w")
             for filename, digest in summary["files"].items():
                 self.assertEqual(digest, "sha256:" + hashlib.sha256((target / filename).read_bytes()).hexdigest())
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+                with self.assertRaisesRegex(AssertionError, "exact uninterrupted/resumed"):
+                    API["assert_exact_run_resume"](target, b"{}", "{}", "[]", boundaries=boundaries)
+                self.assertIn("FileExistsError", log.getvalue())
+                self.assertNotIn(str(target), log.getvalue())
             with self.assertRaises(FileExistsError):
-                API["assert_exact_run_resume"](target, b"{}", "{}", "[]", boundaries=boundaries)
+                API["retain_run_resume_failure"](target, b"{}", "{}", "[]", boundaries=boundaries)
             self.assertEqual((target / "request.json").read_bytes(), b'{ "request": true }')
+
+    def test_failed_boundary_or_stderr_does_not_replace_report_mismatch(self):
+        for closed in (False, True):
+            with self.subTest(closed=closed), tempfile.TemporaryDirectory() as root:
+                boundaries = mock.Mock(side_effect=OSError("private-boundary"))
+                runtime = mock.Mock()
+                log = io.StringIO()
+                if closed:
+                    log.close()
+                with mock.patch("sys.stderr", log), self.assertRaisesRegex(AssertionError, "serialization_only"):
+                    API["assert_exact_run_resume"](Path(root) / "diagnostic", b"{}", "{}", "{ }",
+                                                   boundaries=boundaries, runtime_context=runtime)
+                boundaries.assert_called_once_with()
+                runtime.assert_not_called()
+                target = Path(root) / "diagnostic"
+                expected = {"request.json": b"{}", "full-report.json": b"{}", "resumed-report.json": b"{ }"}
+                self.assertEqual({p.name for p in target.iterdir()}, {"interrupted.json", *expected})
+                self.assertEqual(json.loads((target / "interrupted.json").read_text()), {
+                    "schema": "spiraltorch.synthetic_resume_interruption.v1", "stage": "collect_run_boundaries",
+                    "files": {k: "sha256:" + hashlib.sha256(v).hexdigest() for k, v in expected.items()}})
+                for filename, data in expected.items():
+                    self.assertEqual((target / filename).read_bytes(), data)
+                if not closed:
+                    self.assertIn("OSError", log.getvalue())
+                    self.assertNotIn("private-boundary", log.getvalue())
+
+    def test_incomplete_or_extra_boundary_never_produces_a_complete_receipt(self):
+        for count in (0, 1, 2, 4):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as root:
+                target = Path(root) / "version-8"
+                runtime = mock.Mock()
+                with self.assertRaisesRegex(ValueError, "three resume boundaries"):
+                    API["retain_run_resume_failure"](target, b"{}", "{}", "[]", runtime_context=runtime,
+                                                     boundaries=lambda: iter(["{}"] * count))
+                runtime.assert_not_called()
+                self.assertFalse((target / "summary.json").exists())
+                record = json.loads((target / "interrupted.json").read_bytes())
+                self.assertEqual(record["stage"], "collect_run_boundaries")
+                self.assertEqual(len(record["files"]), 3 + min(count, 3))
 
     def test_uninterrupted_replay_rejects_invalid_payloads_before_retention(self):
         for raw in ({}, bytearray(b"{}"), b" " * (64 * 1024 * 1024 + 1)):
             with tempfile.TemporaryDirectory() as name:
                 target = Path(name) / "version-8"
                 with self.assertRaises(ValueError):
-                    API["assert_exact_run_resume"](target, raw, "{}", "[]", boundaries=lambda: ("{}", "{}", "{}"))
+                    API["retain_run_resume_failure"](target, raw, "{}", "[]", boundaries=lambda: ("{}", "{}", "{}"))
                 self.assertFalse(target.exists())
 
     def test_runtime_context_is_lazy_bounded_and_hash_bound(self):

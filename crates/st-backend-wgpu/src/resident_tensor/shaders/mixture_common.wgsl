@@ -16,3 +16,10 @@ fn invocation(wid:vec3<u32>,lane:u32)->u32 {
     if (group>=params.groups) { return 0xffffffffu; }
     return group*256u+lane;
 }
+
+VISIT_GUARD
+// Only live lanes reach this point. Match pending_words for each pass.
+fn finish_mixture(wid:vec3<u32>,lane:u32) {
+    if (params.groups==1u) { retire_visit(lane); }
+    else if (lane==0u) { retire_visit(wid.y*params.groups_x+wid.x); }
+}

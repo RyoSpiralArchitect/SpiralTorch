@@ -69,6 +69,8 @@ mod diagnostic;
 mod graph;
 mod residual_attention;
 #[cfg(feature = "wgpu")]
+mod submission;
+#[cfg(feature = "wgpu")]
 pub use convolution::ResidentConvolutionSpec;
 pub use residual_attention::ResidualAttentionPlan;
 #[cfg(feature = "wgpu")]

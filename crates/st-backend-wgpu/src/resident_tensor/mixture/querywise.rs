@@ -39,17 +39,7 @@ impl ResidentTensor {
         if logits.layout.shape() != [batch, heads, queries, count] {
             return Err(MixtureError::Length.into());
         }
-        let context = self.device.runtime().context();
-        logits.require_context(context)?;
-        preflight(spec.grouped_spec(), &context.device().limits())?;
-        let grouped = self
-            .contiguous()?
-            .reshape(&spec.grouped_spec().shape())?
-            .headwise_mixture(
-                &logits
-                    .contiguous()?
-                    .reshape(&[batch * heads * queries, count])?,
-            )?;
+        let grouped = self.mixture_with_dispatch(logits, spec.grouped_spec(), issue)?;
         let output = grouped.output().reshape(&[batch, heads, queries, keys])?;
         let weights = grouped.weights().reshape(&[batch, heads, queries, count])?;
         Ok(ResidentQuerywiseMixture {
@@ -77,12 +67,7 @@ impl ResidentQuerywiseMixture {
         if seed.layout.shape() != self.output.layout.shape() {
             return Err(MixtureError::Length.into());
         }
-        seed.require_context(self.output.device.runtime().context())?;
-        let grouped = self.grouped.backward(
-            &seed
-                .contiguous()?
-                .reshape(self.grouped.output().layout().shape())?,
-        )?;
+        let grouped = self.grouped.backward_with_dispatch(seed, issue)?;
         let [batch, heads, queries, _, count] = self.spec.shape();
         Ok(ResidentQuerywiseMixtureVjp {
             components: grouped.components().reshape(&self.spec.shape())?,

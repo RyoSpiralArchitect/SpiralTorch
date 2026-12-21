@@ -35,6 +35,9 @@ study.caseCheckpointJson(owner, 'plain');
 // @ts-expect-error Do not coerce string cursors.
 study.validateRetainedAdvance('plain', '2');
 const comparison: string = study.compareForwardParameters(checkpoint, '{}', 'pin', '{}', '{}');
+const lossComparison: string = study.compareForwardLoss('{}', 'pin', '{}', '{}');
+// @ts-expect-error The capture must be the original string, not a parsed object.
+study.compareForwardLoss('{}', 'pin', '{}', {});
 // @ts-expect-error Capture input must be the pinned original string.
 study.compareForwardParameters(checkpoint, '{}', 'pin', '{}', {});
 const candidates: ByteCorpusCheckpointCandidates = study.checkpointCandidates();

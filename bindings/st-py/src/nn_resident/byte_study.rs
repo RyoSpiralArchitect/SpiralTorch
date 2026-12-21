@@ -31,6 +31,28 @@ pub(super) fn json_input(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     )
 }
 
+struct ForwardFiles {
+    observation: Vec<u8>,
+    outcome: Vec<u8>,
+    capture: Vec<u8>,
+}
+
+fn forward_files(
+    observation: &Bound<'_, PyAny>,
+    outcome: &Bound<'_, PyAny>,
+    capture: &Bound<'_, PyAny>,
+) -> PyResult<ForwardFiles> {
+    Ok(ForwardFiles {
+        observation: bounded_input(observation, 1024, "receipt exceeds 1 KiB")?,
+        outcome: json_input(outcome)?,
+        capture: bounded_input(
+            capture,
+            ByteCorpusStudy::FORWARD_COMPARISON_MAX_JSON_BYTES,
+            "capture exceeds 16 MiB",
+        )?,
+    })
+}
+
 fn bounded_input(
     value: &Bound<'_, PyAny>,
     limit: usize,
@@ -185,21 +207,39 @@ impl PyByteCorpusStudy {
         outcome_json: &Bound<'_, PyAny>,
         capture_json: &Bound<'_, PyAny>,
     ) -> PyResult<String> {
-        let observation = bounded_input(observation_json, 1024, "receipt exceeds 1 KiB")?;
-        let outcome = json_input(outcome_json)?;
-        let capture = bounded_input(
-            capture_json,
-            ByteCorpusStudy::FORWARD_COMPARISON_MAX_JSON_BYTES,
-            "capture exceeds 16 MiB",
-        )?;
+        let files = forward_files(observation_json, outcome_json, capture_json)?;
         py.detach(|| {
             self.inner
                 .compare_forward_parameters(
                     &checkpoint.inner,
-                    &observation,
+                    &files.observation,
                     expected_sha256,
-                    &outcome,
-                    &capture,
+                    &files.outcome,
+                    &files.capture,
+                )
+                .map_err(value_error)
+        })
+    }
+
+    /// Compare a pinned forward's reported CE to its saved logits and request targets.
+    /// CPU only. No checkpoint, training, device access or pass/fail tolerance.
+    #[pyo3(signature = (*, observation_json, expected_sha256, outcome_json, capture_json))]
+    fn compare_forward_loss(
+        &self,
+        py: Python<'_>,
+        observation_json: &Bound<'_, PyAny>,
+        expected_sha256: &str,
+        outcome_json: &Bound<'_, PyAny>,
+        capture_json: &Bound<'_, PyAny>,
+    ) -> PyResult<String> {
+        let files = forward_files(observation_json, outcome_json, capture_json)?;
+        py.detach(|| {
+            self.inner
+                .compare_forward_loss(
+                    &files.observation,
+                    expected_sha256,
+                    &files.outcome,
+                    &files.capture,
                 )
                 .map_err(value_error)
         })

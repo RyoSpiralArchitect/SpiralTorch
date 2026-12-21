@@ -10,6 +10,28 @@ fn device() -> Option<TensorDevice> {
 }
 
 #[test]
+fn grouped_validity_is_pending_until_submitted_even_for_zero_inputs() {
+    let Some(device) = device() else { return };
+    let zero = device.upload(&[2], &[0.; 2]).unwrap();
+    let gpu = device.runtime().context().device();
+    let mut encoder = gpu.create_command_encoder(&Default::default());
+    let missing = device
+        .guard_together_into(&mut encoder, &[&zero, &zero])
+        .unwrap();
+    drop(encoder);
+    let good = device.guard_together(&[&zero, &zero]).unwrap();
+    for (pending, complete) in missing.iter().zip(&good) {
+        assert!(pending.shares_storage_with(complete));
+        assert!(matches!(
+            pending.snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+        assert_eq!(complete.snapshot().unwrap().read().unwrap(), [0.; 2]);
+    }
+    assert_eq!(zero.snapshot().unwrap().read().unwrap(), [0.; 2]);
+}
+
+#[test]
 fn grouped_validity_keeps_values_views_and_original_guards_immutable() {
     let Some(device) = device() else {
         return;

@@ -66,6 +66,14 @@ fn json(value: &JsString) -> Result<String, JsValue> {
     text(value, BYTE_CORPUS_STUDY_MAX_BYTES, "byte language JSON")
 }
 
+fn graph_capture(value: &JsString) -> Result<String, JsValue> {
+    text(
+        value,
+        ByteCorpusStudy::FORWARD_COMPARISON_MAX_JSON_BYTES,
+        "graph capture",
+    )
+}
+
 fn policy(value: &JsString) -> Result<ByteCorpusInferencePolicy, JsValue> {
     serde_json::from_value(serde_json::Value::String(text(value, 128, "policy")?)).map_err(js_error)
 }
@@ -180,12 +188,26 @@ impl WasmByteStudy {
                 text(&observation_json, 1024, "observation receipt")?.as_bytes(),
                 &text(&expected_sha256, 64, "observation pin")?,
                 json(&outcome_json)?.as_bytes(),
-                text(
-                    &capture_json,
-                    ByteCorpusStudy::FORWARD_COMPARISON_MAX_JSON_BYTES,
-                    "graph capture",
-                )?
-                .as_bytes(),
+                graph_capture(&capture_json)?.as_bytes(),
+            )
+            .map_err(js_error)
+    }
+
+    /// CPU-only loss comparison on saved graph and report files, without WebGPU.
+    #[wasm_bindgen(js_name = compareForwardLoss)]
+    pub fn compare_forward_loss(
+        &self,
+        observation_json: JsString,
+        expected_sha256: JsString,
+        outcome_json: JsString,
+        capture_json: JsString,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .compare_forward_loss(
+                text(&observation_json, 1024, "observation receipt")?.as_bytes(),
+                &text(&expected_sha256, 64, "observation pin")?,
+                json(&outcome_json)?.as_bytes(),
+                graph_capture(&capture_json)?.as_bytes(),
             )
             .map_err(js_error)
     }

@@ -4,6 +4,7 @@ mod adamw;
 mod atomicity;
 mod clipping;
 mod query_pullback;
+mod submission;
 
 fn read(t: &ResidentTensor) -> Result<Vec<f32>, GpuTensorError> {
     t.snapshot()?.read()

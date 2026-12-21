@@ -177,6 +177,15 @@ reader checks the current graph token before copying either. A zero alone
 is not an error. A matching instrumented run
 cannot retroactively identify a failure on the ordinary path.
 
+`submitted_forward` is a logical forward counter, **not** a GPU queue
+submission count. After attention projection, the resident block now records
+the first add, its copy into the feed graph, the feed forward and the second
+add in one command buffer. The second add still reads the first add's output,
+not the bound copy. The two additions remain separate f32 operations; the
+feed tape still covers only the feed graph. This changes scheduling compared
+with the previous four submissions. Preserve the build identity when comparing
+captures, even if their logical counters and shapes match.
+
 ### After the update receipt
 
 The separate, opt-in Rust method `run_with_accepted_residual_diagnostic`
@@ -280,6 +289,51 @@ origin at collection. Never attach a later capture to a historical failure.
 For additional row analyses, pass the verified `input_sha256` as the capture
 pin to the existing reader, or use `inspect_observation(directory, pin,
 check_residual_adds=True)` for a residual capture.
+
+### Does the saved head output explain the reported loss?
+
+For a **full graph** observation, compare the saved vocabulary logits to
+the loss in that run's embedded training history. This offline check needs
+the original study request, not a checkpoint, a device or another forward.
+Verify the file set first as above. Keep the independent receipt pin.
+
+```python
+import json
+from pathlib import Path
+from spiraltorch import nn
+
+root = Path("private/run")
+study = nn.ByteCorpusStudy.from_json(Path("private/request.json").read_bytes())
+result = json.loads(study.compare_forward_loss(
+    observation_json=(root / "observation.json").read_bytes(),
+    expected_sha256=pin,
+    outcome_json=(root / "run-outcome.json").read_bytes(),
+    capture_json=(root / "capture.json").read_bytes(),
+))
+print(result["case"], result["before_update"], result["comparison"])
+```
+
+Rust `ByteCorpusStudy::compare_forward_loss` and WASM
+`study.compareForwardLoss(observationJson, pin, outcomeJson, captureJson)`
+use the same four arguments in that order. The reader checks file hashes,
+the selected request, counters, graph order, layouts and embedded report
+as for the parameter comparison below. Without a checkpoint it cannot
+authenticate the model owner or the stated resume digest.
+
+The result (`spiraltorch.byte_forward_loss_comparison.v1`) uses the
+request's training windows for that update, shifted by one byte. Rust
+applies the ordinary CPU mean cross entropy to the last head activation,
+not a new projection. A later run error without a complete report, any
+guarded graph or any nonfinite graph word leaves `comparison` null.
+Check `run_status`, `guarded_graphs` and `nonfinite_graph_words`.
+Malformed files are errors, not null comparisons.
+
+`reported_minus_cpu` subtracts the two binary32 values in f64;
+`same_f32_bits` includes the sign of zero. Small differences may reflect
+device arithmetic. This is not a tolerance gate and does not relax exact
+resume. The device labels, scalar at submission, and per-lane reads are
+not captured. A disagreement cannot by itself distinguish corrupted
+logits, wrong labels, different loss arithmetic or a stale readback.
 
 ### Were the same weights bound before backward?
 

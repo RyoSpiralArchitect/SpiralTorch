@@ -1,5 +1,4 @@
 use super::*;
-use st_kernel_contracts::classification::ClassReduction;
 
 fn device() -> Option<TensorDevice> {
     if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
@@ -23,7 +22,7 @@ fn close(actual: &[f32], expected: &[f32]) {
 }
 #[test]
 fn shader_parses_and_validates_without_a_runtime() {
-    let module = naga::front::wgsl::parse_str(SHADER_SOURCE).unwrap();
+    let module = naga::front::wgsl::parse_str(&classification_shader()).unwrap();
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
@@ -31,6 +30,162 @@ fn shader_parses_and_validates_without_a_runtime() {
     .validate(&module)
     .unwrap();
 }
+
+#[test]
+fn outstanding_loss_work_counts_logical_groups_not_grid_padding() {
+    for (rows, labels) in [
+        (0, 0),
+        (1, 1),
+        (29, 1),
+        (30, 1),
+        (31, 1),
+        (32, 1),
+        (256, 1),
+        (257, 2),
+        (513, 3),
+        (65537, 257),
+    ] {
+        for reduction in [
+            ClassReduction::None,
+            ClassReduction::Sum,
+            ClassReduction::Mean,
+        ] {
+            let pending = pending_validation(rows, reduction).unwrap();
+            let visits = rows + labels + u32::from(reduction != ClassReduction::None);
+            assert!(pending.len() <= rows.max(1) as usize);
+            assert_eq!(pending[0] & INVALID_TENSOR_FLAG, 0);
+            let masks = if visits < 32 {
+                assert_eq!(pending.len(), 1);
+                &pending[..]
+            } else {
+                assert_eq!(pending[0], visits.div_ceil(32));
+                assert_eq!(pending.len(), 1 + pending[0] as usize);
+                &pending[1..]
+            };
+            for bit in 0..masks.len() * 32 {
+                assert_eq!(
+                    masks[bit / 32] & (1 << (bit % 32)) != 0,
+                    bit < visits as usize
+                );
+            }
+        }
+    }
+    assert!(matches!(
+        pending_validation(u32::MAX, ClassReduction::Mean),
+        Err(TensorError::Limit(_))
+    ));
+}
+
+#[test]
+fn missing_classification_work_invalidates_both_zero_outputs() {
+    let Some(device) = device() else { return };
+    // One class: loss and gradient are genuinely zero. The last label is
+    // ignored, so skipping its entire label group also leaves the mean intact.
+    let x = device.upload(&[257, 1], &[0.; 257]).unwrap();
+    let mut labels = [0.; 257];
+    labels[256] = -100.;
+    let y = device.upload(&[257], &labels).unwrap();
+    for reduction in [
+        ClassReduction::None,
+        ClassReduction::Sum,
+        ClassReduction::Mean,
+    ] {
+        let spec = CrossEntropySpec::new(reduction, -100, 0.).unwrap();
+        let mut omissions: Vec<fn(&mut LossPasses)> = vec![
+            |p| p.inherit_prediction = false,
+            |p| p.inherit_target = false,
+            |p| p.labels[0] -= 1,
+            |p| p.rows[0] -= 1,
+            |p| p.capture = false,
+            |p| {
+                p.labels[0] -= 1;
+                p.rows[0] -= 1;
+            },
+        ];
+        if reduction != ClassReduction::None {
+            omissions.push(|p| p.reduce = false);
+        }
+        for omit in omissions {
+            let pair = x.cross_entropy_with_passes(&y, spec, omit).unwrap();
+            for tensor in [pair.value(), pair.prediction_gradient()] {
+                assert!(matches!(
+                    tensor.snapshot().unwrap().read(),
+                    Err(TensorError::NonFinite)
+                ));
+            }
+        }
+        let pair = x
+            .cross_entropy_with_passes(&y, spec, |p| {
+                p.labels[1] += 1;
+                p.rows[1] += 1;
+            })
+            .unwrap();
+        let len = if reduction == ClassReduction::None {
+            257
+        } else {
+            1
+        };
+        assert_eq!(read(pair.value()), vec![0.; len]);
+        assert_eq!(read(pair.prediction_gradient()), vec![0.; 257]);
+    }
+}
+
+#[test]
+fn repeated_classification_work_cannot_replace_the_tail() {
+    let Some(device) = device() else { return };
+    let x = device.upload(&[257, 1], &[0.; 257]).unwrap();
+    for (labels, omit_tail) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut targets = [0.; 257];
+        if labels && omit_tail {
+            // A skipped validation would hide this out-of-range class.
+            targets[256] = 1.;
+        }
+        let y = device.upload(&[257], &targets).unwrap();
+        let spec = CrossEntropySpec::new(ClassReduction::Sum, -100, 0.).unwrap();
+        let pair = x
+            .cross_entropy_with_passes(&y, spec, |p| {
+                if labels {
+                    p.labels[0] -= u32::from(omit_tail);
+                    p.repeat_labels = true;
+                } else {
+                    p.rows[0] -= u32::from(omit_tail);
+                    p.repeat_rows = true;
+                }
+            })
+            .unwrap();
+        for tensor in [pair.value(), pair.prediction_gradient()] {
+            assert!(
+                matches!(
+                    tensor.snapshot().unwrap().read(),
+                    Err(TensorError::NonFinite)
+                ),
+                "labels={labels}, omit_tail={omit_tail}"
+            );
+        }
+    }
+}
+
+#[test]
+fn completed_classification_does_not_clear_input_failures() {
+    let Some(device) = device() else { return };
+    let x = device.upload(&[1, 2], &[0., 0.]).unwrap();
+    let y = device.upload(&[1], &[0.]).unwrap();
+    let spec = CrossEntropySpec::new(ClassReduction::Mean, -100, 0.).unwrap();
+    let bad = |shape: &[usize], len| {
+        let huge = device.upload(shape, &vec![f32::MAX; len]).unwrap();
+        huge.add(&huge).unwrap()
+    };
+    for (prediction, target) in [(bad(&[1, 2], 2), y), (x, bad(&[1], 1))] {
+        let pair = prediction.cross_entropy_with_logits(&target, spec).unwrap();
+        for tensor in [pair.value(), pair.prediction_gradient()] {
+            assert!(matches!(
+                tensor.snapshot().unwrap().read(),
+                Err(TensorError::NonFinite)
+            ));
+        }
+    }
+}
+
 #[test]
 fn reductions_smoothed_ignore_views_and_small_tails_stay_resident() {
     let Some(device) = device() else { return };

@@ -205,6 +205,13 @@ impl ResidentGraphLearner {
     pub fn set_input_tensor(&mut self, input: &ResidentTensor) -> Result<(), TrainingError> {
         self.autograd.set_input_tensor(input)
     }
+    /// Bind and predict in one submission, without changing the optimizer state.
+    pub fn forward_with_input(
+        &mut self,
+        input: &ResidentTensor,
+    ) -> Result<GraphForward, TrainingError> {
+        self.autograd.forward_with_input(input)
+    }
     pub fn forward(&mut self) -> Result<GraphForward, TrainingError> {
         self.autograd.forward()
     }

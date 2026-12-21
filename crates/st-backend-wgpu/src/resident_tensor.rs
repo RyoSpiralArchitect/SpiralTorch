@@ -27,7 +27,7 @@ pub mod pointwise;
 pub mod profile;
 pub mod projective;
 mod validity;
-mod visit_guard;
+pub(crate) mod visit_guard;
 
 /// An upstream tensor failed its finite-value contract. NN flags retain this bit.
 pub const INVALID_TENSOR_FLAG: u32 = 0x8000_0000;

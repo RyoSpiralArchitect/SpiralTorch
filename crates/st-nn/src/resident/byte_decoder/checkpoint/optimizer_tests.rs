@@ -61,6 +61,60 @@ fn adamw_checkpoint_cannot_narrow_a_nonzero_beta_to_zero() {
 }
 
 #[test]
+fn adamw_unstarted_slot_checks_the_original_decimal() {
+    let mut model: serde_json::Value =
+        serde_json::from_str(&checkpoint().to_json().unwrap()).unwrap();
+    let slot = &mut model["optimizer"]["slots"][0];
+    slot["steps"] = json!(0);
+    for field in ["first", "second"] {
+        slot[field].as_array_mut().unwrap().fill(json!(0.0));
+    }
+    for field in ["first", "second"] {
+        let mut changed = model.clone();
+        changed["optimizer"]["slots"][0][field][0] = json!("testword");
+        let text = changed.to_string();
+        let read = |s: &str| ByteDecoderCheckpoint::from_json(&text.replace("\"testword\"", s));
+        read("0e-500").unwrap();
+        for value in ["1e-400", "-1E-400"] {
+            assert!(read(value).is_err(), "{field}: {value}");
+        }
+    }
+}
+
+#[test]
+fn adamw_checkpoint_cannot_erase_nonzero_moments_when_narrowing() {
+    let original: serde_json::Value =
+        serde_json::from_str(&checkpoint().to_json().unwrap()).unwrap();
+    for steps in [0, 2] {
+        for field in ["first", "second"] {
+            for tiny in [1e-60, -1e-60, 2f64.powi(-150)] {
+                let mut changed = original.clone();
+                let slot = &mut changed["optimizer"]["slots"][0];
+                slot["steps"] = json!(steps);
+                for name in ["first", "second"] {
+                    slot[name].as_array_mut().unwrap().fill(json!(0.0));
+                }
+                assert!(ByteDecoderCheckpoint::from_json(&changed.to_string()).is_ok());
+                changed["optimizer"]["slots"][0][field][0] = json!(tiny);
+                assert!(ByteDecoderCheckpoint::from_json(&changed.to_string()).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn adamw_checkpoint_round_trips_representable_subnormal_moments() {
+    let mut c = checkpoint();
+    let slot = &mut c.optimizer.as_mut().unwrap().slots[0];
+    slot.first[0] = -f32::from_bits(1);
+    slot.second[0] = f32::from_bits(1);
+    let decoded = ByteDecoderCheckpoint::from_json(&c.to_json().unwrap()).unwrap();
+    let restored = &decoded.adamw_state().unwrap().slots[0];
+    assert_eq!(restored.first[0].to_bits(), 0x8000_0001);
+    assert_eq!(restored.second[0].to_bits(), 1);
+}
+
+#[test]
 fn adamw_checkpoint_rejects_missing_downgraded_and_malformed_state() {
     let original: serde_json::Value =
         serde_json::from_str(&checkpoint().to_json().unwrap()).unwrap();

@@ -12,6 +12,23 @@ const fail=fn=>{let caught=false;try{fn();}catch{caught=true;}if(!caught)throw E
 const f32=v=>new Float32Array(v);
 async function read(t){const s=t.snapshot();try{return [...await s.readValues()];}finally{s.free();t.free();}}
 async function rejected(t){let caught=false;try{await read(t);}catch{caught=true;}if(!caught)throw Error("invalid tensor accepted");}
+async function checkBoundForward(owner,dense,learning) {
+  const d=owner.tensorDevice(), base=d.upload([1,1,2],f32([1,3])), source=base.broadcastTo([1,3,2]);
+  const seed=d.upload([1,3,2],f32(Array(6).fill(1))), wrong=seed.reshape([6]);
+  owner.setInputTensor(source);
+  const split=owner.forward(), bound=owner.forwardWithInput(source);
+  source.free();base.free();
+  fail(()=>owner.forwardWithInput(wrong));fail(()=>owner.backward(split,seed));
+  same([owner.inputGeneration,owner.submittedForwards,owner.submittedBackwards].map(String),["2","2","0"]);
+  same([bound.inputGeneration,bound.submittedForward].map(String),["2","2"]);
+  const gradients=owner.backward(bound,seed);
+  for(const token of [split,bound])same(await read(token.predictionTensor()),[2,6,2,6,2,6]);
+  same(await read(gradients.inputGradientTensor()),Array(6).fill(2));
+  same(await read(gradients.parameterGradientTensor(0)),dense?[3,3,9,9]:[3,9]);
+  if(dense)same(await read(gradients.parameterGradientTensor(1)),[3,3]);
+  if(learning)same(String(owner.submittedUpdates),"0");
+  for(const h of [split,bound,gradients,wrong,seed,d])h.free();
+}
 try {
   await init();
   const source=InferencePlan.fromJson(JSON.stringify({schema:"spiraltorch.nn.inference_plan.v2",input_shape:[2,2,1],
@@ -59,6 +76,7 @@ try {
         [{kind:"pointwise",parameters:[0],steps:[{op:"multiply",rhs:1},{op:"relu",rhs:null}]}]}));
     for(const learning of [false,true]) {
       const owner=learning?await fixture.compileGraphLearnerWebGpu("exact"):await fixture.compileGraphAutogradWebGpu();
+      await checkBoundForward(owner,dense,learning);
       owner.upload(f32(Array(6).fill(1)));
       const initial=owner.forward(), original=initial.predictionTensor(), view=original.reshape([6]), pending=view.snapshot();
       original.free();initial.free();

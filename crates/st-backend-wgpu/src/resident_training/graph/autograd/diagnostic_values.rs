@@ -8,8 +8,8 @@ pub enum ForwardValueSource<'a> {
 }
 
 impl<'a> ForwardValueSource<'a> {
-    /// The tensor retained by set_input_tensor, not the activation it was copied
-    /// into. For a strided view this is the packed source, not the original view.
+    /// The retained source of the current binding, not the activation it was
+    /// copied into. For a strided view this is the packed source, not the view.
     pub fn input_source(
         graph: &'a ResidentGraphAutograd,
         forward: &GraphForward,

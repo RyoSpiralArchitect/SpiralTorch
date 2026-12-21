@@ -82,7 +82,22 @@ def fixture():
     return [request, "hash", full, partial, copy.deepcopy(full), checkpoint]
 
 
-def parameter_observation(checkpoint, *, swap_qkv_axes=False):
+def observation_fixture(cursor):
+    """Synthetic v1 owner for the pre-update 1 or 2 reader controls."""
+    if cursor not in (0, 1):
+        raise ValueError("expected a fixture cursor")
+    saved = fixture()[5]
+    saved["completed_updates"] = cursor
+    for case in saved["cases"]:
+        model = json.loads(case["model_json"])
+        model["attempted_revision"] = str(cursor)
+        case["model_json"] = json.dumps(model)
+        case["training"] = case["training"][:cursor]
+    return saved
+
+
+def parameter_observation(checkpoint, *, swap_qkv_axes=False, completed=False,
+                          positional_training=False):
     """Artificial plain-model capture shared by both client tests. No device."""
     cursor = checkpoint["completed_updates"]
     # Fresh two-update fixture: one initial validation, none between updates.
@@ -128,11 +143,29 @@ def parameter_observation(checkpoint, *, swap_qkv_axes=False):
                    capture_status="copies_submitted", max_capture_bytes=4 * words,
                    status="error", error="synthetic later failure", all_cases_completed=False,
                    release_ready=False)
+    files = {}
+    if completed:
+        # Minimal history only. Both head rows have uniform logits; the
+        # deliberately different CE values distinguish the two cursors.
+        report = dict(schema="spiraltorch.byte_corpus.result.v1", engine="spiraltorch",
+                      request_sha256=checkpoint["request_sha256"],
+                      cases=[dict(name=c["name"],
+                                  training=[dict(revision=1, ce=1.25), dict(revision=2, ce=2.5)],
+                                  validation=[dict(revision=n, batch_losses=[2.0], mean_ce=2.0,
+                                                   bits_per_byte=2.0 / math.log(2), target_bytes=2)
+                                              for n in (0, 2)])
+                             for c in checkpoint["cases"]])
+        if positional_training:
+            training = report["cases"][0]["training"]
+            training[cursor] = [cursor + 1, training[cursor]["ce"]]
+        del outcome["error"]
+        outcome.update(status="completed", all_cases_completed=True, report=report)
+        files["report.json"] = hashlib.sha256(json.dumps(report, separators=(",", ":")).encode()).hexdigest()
     payload = json.dumps(capture, separators=(",", ":"))
     raw = json.dumps(outcome, separators=(",", ":"))
-    receipt = json.dumps({"schema": "spiraltorch.byte_forward_files.v1", "files": {
-        "run-outcome.json": hashlib.sha256(raw.encode()).hexdigest(),
-        "capture.json": hashlib.sha256(payload.encode()).hexdigest()}}, sort_keys=True)
+    files["run-outcome.json"] = hashlib.sha256(raw.encode()).hexdigest()
+    files["capture.json"] = hashlib.sha256(payload.encode()).hexdigest()
+    receipt = json.dumps({"schema": "spiraltorch.byte_forward_files.v1", "files": files}, sort_keys=True)
     return dict(observation_json=receipt, expected_sha256=hashlib.sha256(receipt.encode()).hexdigest(),
                 outcome_json=raw, capture_json=payload)
 
@@ -213,6 +246,23 @@ def calibrated_fixture():
 
 
 class ResumeVerifierTests(unittest.TestCase):
+    def test_completed_forward_fixture_pins_exact_embedded_report(self):
+        for cursor in (0, 1):
+            data = parameter_observation(observation_fixture(cursor), completed=True)
+            raw = data["outcome_json"]
+            start = raw.index('"report":') + len('"report":')
+            report, end = json.JSONDecoder().raw_decode(raw, start)
+            history = report["cases"][0]["training"][cursor]
+            self.assertEqual(history, dict(revision=cursor + 1, ce=1.25 * (cursor + 1)))
+            for case in report["cases"]:
+                self.assertEqual([(v["revision"], v["batch_losses"]) for v in case["validation"]],
+                                 [(0, [2.0]), (2, [2.0])])
+            files = json.loads(data["observation_json"])["files"]
+            self.assertEqual(files["report.json"], hashlib.sha256(raw[start:end].encode()).hexdigest())
+            self.assertEqual(files["run-outcome.json"], hashlib.sha256(raw.encode()).hexdigest())
+            self.assertEqual(json.loads(data["capture_json"])["graphs"][-1]["diagnostic"]["activation_bits"][-1],
+                             [0] * 512)
+
     def test_swapped_qkv_fixture_changes_only_axes_and_pins(self):
         saved = fixture()[5]
         original = parameter_observation(saved)
