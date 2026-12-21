@@ -8,8 +8,30 @@ mod bound_artifact;
 mod bound_generation;
 #[path = "bound_prefix.rs"]
 mod bound_prefix;
+#[path = "bound_readout_identity.rs"]
+mod bound_readout_identity;
 #[path = "bound_role.rs"]
 mod bound_role;
+#[path = "bound_role_carrier.rs"]
+mod bound_role_carrier;
+#[path = "decision_landmarks.rs"]
+mod decision_landmarks;
+#[path = "source_plane.rs"]
+mod source_plane;
+pub use bound_role_carrier::CausalLmPrefixCueCarrier;
+pub use decision_landmarks::{
+    CausalLmCenteredDecisionPolicy, CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan,
+    CausalLmDecisionScope,
+};
+pub use source_plane::CausalLmSourcePlanePolicy;
+#[path = "bound_role_companion.rs"]
+mod bound_role_companion;
+#[path = "bound_role_content.rs"]
+mod bound_role_content;
+#[path = "bound_role_rotation.rs"]
+mod bound_role_rotation;
+#[path = "bound_role_scoped_projection.rs"]
+mod bound_role_scoped_projection;
 #[path = "common_bank.rs"]
 mod common_bank;
 #[path = "common_direction.rs"]
@@ -37,11 +59,35 @@ pub use backtrack::{
     MAX_ROLE_RADIUS_TRIALS,
 };
 pub use bound_artifact::NativeCausalLmBoundRoleArtifact;
+pub use bound_artifact::{
+    CausalLmBoundRoleContentPrecision, CausalLmBoundRoleContentPrecisionArm,
+    CausalLmBoundRoleContinuationFoil, CausalLmBoundRoleContinuationPlan,
+    CausalLmBoundRoleContinuationReport, CausalLmBoundRoleContinuationStep,
+    CausalLmBoundRoleContinuationTarget, CausalLmBoundRoleMatchReport, CausalLmBoundRoleMatchScore,
+    CausalLmBoundRoleMatchUpdate, CausalLmBoundRoleNllCase, CausalLmBoundRoleNllCheck,
+    CausalLmBoundRoleNllPlan, CausalLmBoundRoleNllReport, CausalLmBoundRoleNllUpdate,
+    CausalLmBoundRoleReleaseBankCase, CausalLmBoundRoleReleaseBankCaseReport,
+    CausalLmBoundRoleReleaseBankObservation, CausalLmBoundRoleReleaseBankPlan,
+    CausalLmBoundRoleReleaseBankReport, CausalLmBoundRoleReleaseBankUpdate,
+    CausalLmBoundRoleReleaseCalibrationReport, CausalLmBoundRoleReleaseCalibrationStatus,
+    CausalLmBoundRoleReleaseObservation, CausalLmBoundRoleReleasePlan,
+    CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
+    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
+    NativeCausalLmPreparedBoundRoleReleaseBank,
+};
+pub use bound_artifact::{
+    CausalLmCenteredPairReport, CausalLmCenteredPairScore, CausalLmCenteredPairUpdate,
+    CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
+    CausalLmSourcePlaneObjective, CausalLmSourcePlaneReport, CausalLmSourcePlaneScore,
+    CausalLmSourcePlaneUpdate,
+};
 pub use bound_generation::{
     CausalLmBoundRoleGenerationConfig, CausalLmBoundRoleGenerationStep,
     CausalLmPreparedBoundRoleGenerationInterval, CausalLmPreparedBoundRoleRestore,
     NativeCausalLmBoundRoleGenerator,
 };
+#[path = "bound_role_release.rs"]
+mod bound_role_release;
 pub use bound_prefix::NativeCausalLmBoundRolePrefix;
 pub use bound_role::{
     propose_paired_bound_role_backtracked_step, propose_paired_bound_role_common_step,
@@ -50,6 +96,8 @@ pub use bound_role::{
     CausalLmRoleBinding, NativeCausalLmBoundRoleReadout, MAX_BOUND_ROLE_AXES,
     MAX_BOUND_ROLE_VALUES,
 };
+pub use bound_role_content::{CausalLmBoundRoleContentContrast, CausalLmBoundRoleContentSpace};
+pub use bound_role_release::CausalLmBoundRoleRelease;
 pub use common_bank::{
     propose_paired_role_common_step, CausalLmPairedRoleCommonStatus, CausalLmPairedRoleCommonStep,
 };
@@ -125,6 +173,13 @@ struct RoleProjection<'a> {
 }
 
 impl NativeCausalLmKeyedReadout {
+    fn normalized_role_row(&self, residual: &Tensor) -> CausalLmResult<Tensor> {
+        Ok(self
+            .model
+            .final_norm
+            .forward(residual, self.model.config.norm_epsilon)?)
+    }
+
     fn role_project_at<'a>(
         &self,
         b: &'a [f32],
@@ -151,10 +206,7 @@ impl NativeCausalLmKeyedReadout {
         if site == CausalLmRoleSite::Residual {
             shift(&mut h, d, s)?;
         }
-        let mut norm = self
-            .model
-            .final_norm
-            .forward(&h, self.model.config.norm_epsilon)?;
+        let mut norm = self.normalized_role_row(&h)?;
         if site == CausalLmRoleSite::Normalized {
             shift(&mut norm, d, s)?;
         }
@@ -203,7 +255,21 @@ impl NativeCausalLmKeyedReadout {
         gain: f32,
         site: CausalLmRoleSite,
     ) -> CausalLmResult<([f64; 2], Vec<f64>)> {
-        let (ctx, z) = self.role_project_at(shared, role, gain, site)?;
+        self.paired_projected_margin_lane(
+            self.role_project_at(shared, role, gain, site)?,
+            tokens,
+            gain,
+            site,
+        )
+    }
+
+    fn paired_projected_margin_lane(
+        &self,
+        (ctx, z): (RoleProjection<'_>, Tensor),
+        tokens: [usize; 2],
+        gain: f32,
+        site: CausalLmRoleSite,
+    ) -> CausalLmResult<([f64; 2], Vec<f64>)> {
         let logits = tokens.map(|i| f64::from(z.data()[i]));
         drop(z);
         let scale = f64::from(self.role_route()?.scale);

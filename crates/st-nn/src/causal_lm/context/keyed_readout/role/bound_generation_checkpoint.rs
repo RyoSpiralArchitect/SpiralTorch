@@ -1,10 +1,16 @@
 //! Pinned bound-role generation state. Restoring replays only the evaluated KV suffix.
 use super::*;
-use crate::causal_lm::{checkpoint as files, generation::RNG, CausalLmTokenCueRoute};
+use crate::causal_lm::{checkpoint as files, generation::RNG};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-const SCHEMA: &str = "spiraltorch.bound_role_generation.v1";
+fn checkpoint_schema(decoding: Option<&BoundRoleDecoding>) -> &'static str {
+    if decoding.is_some_and(|p| p.role_release.is_some()) {
+        "spiraltorch.bound_role_generation.v2"
+    } else {
+        "spiraltorch.bound_role_generation.v1"
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -22,32 +28,6 @@ struct Checkpoint {
 
 fn checkpoint_id(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
-}
-
-pub(super) fn readout_id(readout: &NativeCausalLmBoundRoleReadout) -> CausalLmResult<String> {
-    let (view, _) = readout.layout();
-    let route = view.role_route()?;
-    let CausalLmTokenCueRoute {
-        position,
-        positive_id,
-        negative_id,
-    } = route.selector;
-    let mut h = Sha256::new();
-    h.update(b"spiraltorch.bound_role.readout_frontier.v1\0");
-    let (ids, segments) = readout.preparation_digests();
-    h.update(ids);
-    h.update(segments);
-    for id in [position, positive_id, negative_id, route.observed_id] {
-        h.update((id as u64).to_le_bytes());
-    }
-    h.update(route.scale.to_bits().to_le_bytes());
-    for row in [readout.features(), view.last.data()] {
-        h.update((row.len() as u64).to_le_bytes());
-        for v in row {
-            h.update(v.to_bits().to_le_bytes());
-        }
-    }
-    Ok(format!("sha256:{:x}", h.finalize()))
 }
 
 /// Validated checkpoint and origin. Only configured decoding needs the prompt IDs.
@@ -113,17 +93,19 @@ impl NativeCausalLmBoundRoleArtifact {
             return Err("bound role generation checkpoint differs from pinned identity".into());
         }
         let saved: Checkpoint = serde_json::from_slice(bytes)?;
-        if saved.schema != SCHEMA || saved.rng != RNG || saved.artifact_id != self.artifact_id() {
+        let decoding = saved.decoding.as_ref();
+        if saved.schema != checkpoint_schema(decoding)
+            || saved.rng != RNG
+            || saved.artifact_id != self.artifact_id()
+        {
             return Err("bound role checkpoint schema, RNG or artifact differs".into());
         }
         admit(
             readout,
             saved.max_new_tokens,
             &saved.eos_token_ids,
-            saved
-                .decoding
-                .as_ref()
-                .map_or(&TokenDecodingConfig::default(), |p| &p.config),
+            decoding.map_or(&TokenDecodingConfig::default(), |p| &p.config),
+            decoding.and_then(|p| p.role_release).map(Into::into),
         )?;
         let vocab = readout.layout().0.model.config.vocabulary;
         if saved.generated_ids.len() > saved.max_new_tokens
@@ -200,7 +182,7 @@ impl NativeCausalLmBoundRoleGenerator {
     /// Serialize the bounded transcript and runtime binding, not prompt IDs or KV.
     pub fn checkpoint_with_id(&self) -> CausalLmResult<(String, String)> {
         let json = serde_json::to_string(&Checkpoint {
-            schema: SCHEMA.into(),
+            schema: checkpoint_schema(self.decoding.as_deref()).into(),
             rng: RNG.into(),
             artifact_id: self.artifact_id.clone(),
             origin_id: self.origin_id.clone(),

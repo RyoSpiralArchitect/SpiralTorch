@@ -1,0 +1,9 @@
+{
+  "schema": "spiraltorch.bound_role_content_exchange.v1",
+  "full_json": "{\"space\":\"full_width\",\"radius\":0.9745365320034685}",
+  "axes_json": "{\"space\":\"binding_axes\",\"radius\":0.9745365320034685}",
+  "radius_hex": "3fef2f673cb6c9f8",
+  "max_new_tokens": 3,
+  "continuation_json": "{\"targets\":[{\"token_id\":3,\"foil_id\":9},{\"token_id\":4},{\"token_id\":1}]}",
+  "nll_plan_json": "{\"cases\":[{\"role_release\":{\"hold_steps\":1,\"fade_steps\":2,\"final_scale\":0}}],\"max_distance\":0.015625}"
+}

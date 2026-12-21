@@ -307,8 +307,10 @@ pub use query_geometry::{
 mod keyed_readout;
 pub use bound_role::{
     CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleArtifact,
-    NativeCausalLmBoundRoleGenerator, NativeCausalLmBoundRolePrefix,
-    NativeCausalLmBoundRoleReadout,
+    NativeCausalLmBoundRoleGenerator, NativeCausalLmBoundRoleNllCases,
+    NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
+    NativeCausalLmBoundRoleReleasePairs, NativeCausalLmBoundRoleReleaseUpdate,
+    NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleReleaseBank,
 };
 
 #[wasm_bindgen]
