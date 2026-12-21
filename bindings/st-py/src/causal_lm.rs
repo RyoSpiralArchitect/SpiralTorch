@@ -1,7 +1,8 @@
 //! Token transport only; model loading, execution, loss and geometry stay in Rust.
-use crate::channel_affine::{dimension, reject_bool};
+use crate::channel_affine::{dimension, reject_bool, sequence_len};
 use crate::geometry_artifact::PyGeometryAdapterArtifact;
 use crate::geometry_runtime::{adamw_step, PyNativeGeometryAdamW};
+use crate::nn::query_mixture::{PyGradients, PyMixture};
 use crate::weights::{PyNdTensor, PySafeTensorArchive};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -23,6 +24,7 @@ mod gpt2_import;
 mod groups;
 mod line_menu;
 mod line_session;
+pub(crate) mod metric_encoder;
 mod mixture_probe;
 mod output_margin;
 mod paired_gap;
@@ -31,6 +33,9 @@ mod prefix_metric;
 mod projection_probe;
 mod qkv;
 mod qkv_session;
+pub(crate) mod query_geometry;
+mod router_cache;
+pub(crate) use router_cache::PyRouterContext;
 mod scalar_output;
 mod session;
 mod session_input;
@@ -101,7 +106,7 @@ fn checkpoint_error(e: Box<dyn std::error::Error + Send + Sync>) -> PyErr {
 }
 
 fn shape(value: &Bound<'_, PyAny>) -> PyResult<[usize; 2]> {
-    if value.len()? != 2 {
+    if sequence_len(value)? != 2 {
         return Err(error("native causal LM shape must be [batch, sequence]"));
     }
     Ok([
@@ -111,7 +116,7 @@ fn shape(value: &Bound<'_, PyAny>) -> PyResult<[usize; 2]> {
 }
 
 fn tokens(value: &Bound<'_, PyAny>, count: usize) -> PyResult<Vec<usize>> {
-    if value.len()? != count {
+    if sequence_len(value)? != count {
         return Err(error("token ID count differs from shape"));
     }
     let mut result = Vec::new();
@@ -178,7 +183,7 @@ fn loss_objective(
 
 fn loss_labels(value: Option<&Bound<'_, PyAny>>, count: usize) -> PyResult<Option<Vec<i64>>> {
     let Some(value) = value else { return Ok(None) };
-    if value.len()? != count {
+    if sequence_len(value)? != count {
         return Err(error("label count differs from window shape"));
     }
     let mut result = Vec::new();
@@ -2485,6 +2490,171 @@ impl PyNativeCausalLm {
                 .next_token_loss_with_objective(&windows, shape, labels.as_deref(), objective)
         })
         .map_err(error)
+    }
+
+    /// Restore a trained router and both AdamW moment pairs together.
+    fn restore_query_adamw(
+        &self,
+        py: Python<'_>,
+        payload: &Bound<'_, PyBytes>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyQueryAdamW> {
+        let pin = session_input::pin(expected_id)?;
+        let bytes = payload.as_bytes();
+        py.detach(|| self.inner.restore_query_adamw(bytes, &pin))
+            .map(query_geometry::PyQueryAdamW)
+            .map_err(error)
+    }
+
+    fn restore_query_blend(
+        &self,
+        py: Python<'_>,
+        payload: &Bound<'_, PyBytes>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyBlend> {
+        let pin = session_input::pin(expected_id)?;
+        let bytes = payload.as_bytes();
+        py.detach(|| self.inner.restore_query_blend(bytes, &pin))
+            .map(query_geometry::PyBlend)
+            .map_err(error)
+    }
+
+    /// Restore gate and QKV weights on this base using a separately trusted digest.
+    fn restore_query_geometry(
+        &self,
+        py: Python<'_>,
+        payload: &Bound<'_, PyBytes>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyGate> {
+        let pin = session_input::pin(expected_id)?;
+        let bytes = payload.as_bytes();
+        py.detach(|| self.inner.restore_query_geometry(bytes, &pin))
+            .map(query_geometry::PyGate)
+            .map_err(error)
+    }
+
+    /// Trainable shared coordinates from token and position embeddings.
+    #[pyo3(signature=(layer, dimension, parameters, raw_gain, *, curvature, radius))]
+    fn metric_encoder(
+        &self,
+        layer: &Bound<'_, PyAny>,
+        dimension: &Bound<'_, PyAny>,
+        parameters: &Bound<'_, PyAny>,
+        raw_gain: &Bound<'_, PyAny>,
+        curvature: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+    ) -> PyResult<metric_encoder::PyEncoder> {
+        metric_encoder::bind(
+            &self.inner,
+            layer,
+            dimension,
+            parameters,
+            raw_gain,
+            curvature,
+            radius,
+        )
+    }
+
+    /// Bind [heads,1+head_dim] innovation parameters to this model snapshot.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (layer, parameters, *, curvature, radius, raw_gain, decay))]
+    fn query_geometry(
+        &self,
+        layer: &Bound<'_, PyAny>,
+        parameters: &Bound<'_, PyAny>,
+        curvature: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+        raw_gain: &Bound<'_, PyAny>,
+        decay: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyGate> {
+        query_geometry::bind(
+            &self.inner,
+            layer,
+            parameters,
+            [curvature, radius, raw_gain, decay],
+            false,
+        )
+    }
+
+    /// Bind [heads, 2] intercept and innovation-energy slope pairs.
+    #[pyo3(signature = (layer, parameters, *, curvature, radius, raw_gain, decay))]
+    fn query_energy(
+        &self,
+        layer: &Bound<'_, PyAny>,
+        parameters: &Bound<'_, PyAny>,
+        curvature: &Bound<'_, PyAny>,
+        radius: &Bound<'_, PyAny>,
+        raw_gain: &Bound<'_, PyAny>,
+        decay: &Bound<'_, PyAny>,
+    ) -> PyResult<query_geometry::PyGate> {
+        query_geometry::bind(
+            &self.inner,
+            layer,
+            parameters,
+            [curvature, radius, raw_gain, decay],
+            true,
+        )
+    }
+
+    /// Start one routed sequence. Budget includes persistent router state.
+    #[pyo3(signature = (layer, router, prompt_ids, *, max_cache_values=None))]
+    fn router_prefill(
+        &self,
+        py: Python<'_>,
+        layer: &Bound<'_, PyAny>,
+        router: &PyMixture,
+        prompt_ids: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRouterContext> {
+        PyRouterContext::prefill(&self.inner, py, layer, router, prompt_ids, max_cache_values)
+    }
+
+    /// Read [B,V] or [B*T,V] flat logits without installing the route on the model.
+    #[pyo3(signature = (layer, router, input_ids, *, last_only=true))]
+    fn router_logits(
+        &self,
+        py: Python<'_>,
+        layer: &Bound<'_, PyAny>,
+        router: &PyMixture,
+        input_ids: &Bound<'_, PyAny>,
+        last_only: bool,
+    ) -> PyResult<Vec<f32>> {
+        let plan = self
+            .inner
+            .router(dimension(layer)?, &router.inner)
+            .map_err(error)?;
+        let ids = tokens(input_ids, plan.input_count(last_only).map_err(error)?)?;
+        py.detach(|| plan.logits(&ids, last_only).map(|x| x.data().to_vec()))
+            .map_err(error)
+    }
+
+    /// Return (mean CE, selected token count, router gradients) for [B,T+1] IDs.
+    #[pyo3(signature = (layer, router, windows, *, labels=None))]
+    fn router_loss_gradients(
+        &self,
+        py: Python<'_>,
+        layer: &Bound<'_, PyAny>,
+        router: &PyMixture,
+        windows: &Bound<'_, PyAny>,
+        labels: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(f32, usize, PyGradients)> {
+        let plan = self
+            .inner
+            .router(dimension(layer)?, &router.inner)
+            .map_err(error)?;
+        let count = plan.loss_input_count(labels.is_some()).map_err(error)?;
+        let ids = tokens(windows, count)?;
+        let labels = loss_labels(labels, count)?;
+        let result = py
+            .detach(|| plan.loss_gradients(&ids, labels.as_deref()))
+            .map_err(error)?;
+        Ok((
+            result.loss,
+            result.target_tokens,
+            PyGradients {
+                inner: result.gradients,
+            },
+        ))
     }
 }
 

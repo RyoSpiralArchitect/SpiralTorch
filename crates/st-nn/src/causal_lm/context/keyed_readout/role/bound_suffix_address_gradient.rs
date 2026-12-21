@@ -1,5 +1,6 @@
 //! Training-only metric on the witness difference and its orthogonal complement.
 use super::*;
+use crate::causal_lm::context::keyed_readout::expansion::Partials;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,14 +86,39 @@ impl CausalLmSuffixAddressStepReport {
             trial_l2: None,
         })
     }
-    pub(super) fn measure(&mut self, from: &[f32], to: &[f32]) {
-        let delta = from
+    // Test the same channels that we report. Subtracting the two f32
+    // displacements independently in f64 can erase a nonzero witness leak.
+    pub(super) fn measure(&mut self, from: &[f32], to: &[f32]) -> bool {
+        let [i, j] = self.witness_slots;
+        let mut address = vec![0.; from.len()];
+        let mut complement: Vec<_> = from
             .iter()
             .zip(to)
             .map(|(&a, &b)| f64::from(b) - f64::from(a))
-            .collect::<Vec<_>>();
-        let (a, c) = components(&delta, self.witness_slots);
-        self.trial_l2 = Some([length(&a), length(&c)]);
+            .collect();
+        for k in (0..from.len()).step_by(4) {
+            let channel = |sign: f64| {
+                let mut sum = Partials::default();
+                sum.add(f64::from(to[k + i]));
+                sum.add(-f64::from(from[k + i]));
+                sum.add(sign * f64::from(to[k + j]));
+                sum.add(-sign * f64::from(from[k + j]));
+                0.5 * sum.total()
+            };
+            let odd = channel(-1.);
+            let even = channel(1.);
+            address[k + i] = odd;
+            address[k + j] = -odd;
+            complement[k + i] = even;
+            complement[k + j] = even;
+        }
+        let norms = [length(&address), length(&complement)];
+        self.trial_l2 = Some(norms);
+        match self.fit {
+            CausalLmSuffixAddressFit::AddressOnly => norms[1] == 0.,
+            CausalLmSuffixAddressFit::ComplementOnly => norms[0] == 0.,
+            _ => true,
+        }
     }
 }
 
@@ -111,6 +137,29 @@ pub(super) fn box_distance(point: &[f32], direction: &[f64], slope: f64, radius:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pure_steps_cannot_leak_through_stored_rounding() {
+        use CausalLmSuffixAddressFit::*;
+        let raw = [1., 1., -1., 1.];
+        let mut h = CausalLmSuffixAddressStepReport::new(ComplementOnly, [1, 3], &raw).unwrap();
+        let from = [0., 32., 32., 0.];
+        let r = 2_f64.powi(-20);
+        let trial = rounded_step(&from, &h.direction, 2., r, r);
+        assert_eq!(trial, [2_f32.powi(-21), 32., 32., 2_f32.powi(-21)]);
+        assert!(!h.measure(&from, &trial));
+        assert!(h.measure(&from, &[1., 33., 31., 1.]));
+        let tiny = f32::from_bits(1);
+        assert!(!h.measure(&[0., tiny, 0., 0.], &[0., 1., 0., 1.]));
+        assert!(h.trial_l2.unwrap()[0] > 0.);
+        let mut a = CausalLmSuffixAddressStepReport::new(AddressOnly, [0, 2], &[0.; 8]).unwrap();
+        let mut to = [1., 0., -1., 0., 1., 0., -1., 0.];
+        assert!(a.measure(&[0.; 8], &to));
+        to[6] = 0.;
+        assert!(!a.measure(&[0.; 8], &to));
+        to[6] = -1.;
+        to[5] = tiny;
+        assert!(!a.measure(&[0.; 8], &to));
+    }
     #[test]
     fn projection_uses_configured_slots_and_one_metric_across_blocks() {
         let v = [2., 3., -5., 4., 1., 2., 9., 5.];

@@ -312,6 +312,22 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         &self.training_example_id
     }
 
+    // Preparation IDs also seal auxiliary traces and cache segmentation.
+    // Neither those nor scoring foils supply an independent observation.
+    // Reversing the cue does change the effective role, even for the same IDs.
+    pub(super) fn same_observation(&self, other: &Self) -> CausalLmResult<bool> {
+        let a = &self.snapshots[0];
+        let b = &other.snapshots[0];
+        Ok(a.layout().1 == b.layout().1
+            && a.layout().0.role_route()?.scale == b.layout().0.role_route()?.scale
+            && a.preparation_digests().0 == b.preparation_digests().0
+            && self
+                .targets
+                .iter()
+                .map(|t| t.token_id)
+                .eq(other.targets.iter().map(|t| t.token_id)))
+    }
+
     pub fn first_prompt_token_count(&self) -> usize {
         self.snapshots[0].token_count()
     }

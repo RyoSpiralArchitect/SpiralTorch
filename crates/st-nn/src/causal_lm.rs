@@ -30,6 +30,34 @@ mod gpt2;
 mod gradient_alignment;
 mod key_lag;
 mod learning;
+mod lm_router;
+mod metric_encoder;
+mod query_geometry;
+mod query_score_basis;
+pub use context::{
+    CausalLmRouterSuffix, NativeCausalLmRouterContext, QueryGeometryBlendContext,
+    QueryGeometryContext,
+};
+pub use lm_router::{CausalLmRouter, CausalLmRouterLoss};
+pub use metric_encoder::{
+    MetricEncoder, MetricEncoderConfig, MetricEncoderContext, MetricEncoderLoss, MetricProduct,
+    MetricProductContext, ProductMetric, ProductMetricAlignment, ProductMetricBank,
+    ProductMetricBudget, ProductMetricChoice, ProductMetricFit, ProductMetricRace,
+    ProductMetricRecall, ProductMetricRefinement, ProductMetricTracker, ProjectivePlaneChoice,
+    ProjectivePlaneProbe, ProjectiveTangentStep, RankedChartSession, RankedChartStep,
+    RankedChartUpdate, RecallSource,
+};
+pub use query_geometry::{
+    QueryBindingCalibration, QueryBindingReadout, QueryBindingTransport, QueryBlendMode,
+    QueryCueLagSupport, QueryCueResponse, QueryCueStatus, QueryCueSupport, QueryFieldRule,
+    QueryFrameAlignment, QueryGeometryAdamW, QueryGeometryBlend, QueryGeometryBlendLoss,
+    QueryGeometryCalibration, QueryGeometryConfig, QueryGeometryLoss, QueryGeometryRead,
+    QueryGeometryRouter, QueryGeometryStability, QueryRecordAlias, QueryRecordBoundary,
+    QuerySourceRule, QueryValueAlignment,
+};
+pub use query_score_basis::QueryScoreBasis;
+mod embedding;
+pub use embedding::CausalEmbeddingSource;
 mod line_menu;
 mod line_session;
 mod line_set;
@@ -690,18 +718,34 @@ impl NativeCausalLm {
 
     fn full_attention_pairs(
         &self,
+        shape: [usize; 2],
+        budget: usize,
+        label: &'static str,
+    ) -> CausalLmResult<usize> {
+        self.attention_pairs_through(shape, self.config.layers, budget, label)
+    }
+
+    fn attention_pairs_through(
+        &self,
         [batch, steps]: [usize; 2],
+        blocks: usize,
         budget: usize,
         label: &'static str,
     ) -> CausalLmResult<usize> {
         product(
-            &[self.config.layers, batch, self.config.heads, steps, steps],
+            &[blocks, batch, self.config.heads, steps, steps],
             budget,
             label,
         )
     }
 
     fn context_input_count(&self, shape: [usize; 2]) -> CausalLmResult<usize> {
+        self.qkv_input_count(shape, self.config.layers)
+    }
+
+    // Charge QKV even at layer zero, but only charge attention, MLP and
+    // post-attention geometry for blocks executed in full.
+    fn qkv_input_count(&self, shape: [usize; 2], blocks: usize) -> CausalLmResult<usize> {
         let [batch, steps] = shape;
         let c = &self.config;
         if batch == 0 || steps == 0 || steps > c.positions {
@@ -715,18 +759,29 @@ impl NativeCausalLm {
             self.limits.max_activation_elements,
             "QKV activations",
         )?;
+        if blocks == 0 {
+            return Ok(rows);
+        }
         product(
             &[rows, c.intermediate],
             self.limits.max_activation_elements,
             "MLP activations",
         )?;
-        self.full_attention_pairs(
+        self.attention_pairs_through(
             shape,
+            blocks,
             self.limits.max_attention_pairs,
             "total attention pairs",
         )?;
         if let Some(runtime) = &self.geometry {
             for placement in &runtime.artifact().record().placements {
+                if blocks < c.layers
+                    && self
+                        .geometry_history_slot(&placement.path)
+                        .is_some_and(|(layer, _)| layer >= blocks)
+                {
+                    continue;
+                }
                 runtime.sequence_dimensions(&placement.path, shape)?;
             }
         }
@@ -853,15 +908,22 @@ impl NativeCausalLm {
 
     fn logits(&self, ids: &[usize], shape: [usize; 2], last_only: bool) -> CausalLmResult<Tensor> {
         self.input_count(shape, last_only)?;
-        let c = &self.config;
+        self.logits_from_hidden(self.decode_hidden(ids, shape)?, shape, last_only)
+    }
+
+    fn logits_from_hidden(
+        &self,
+        hidden: Tensor,
+        shape: [usize; 2],
+        last_only: bool,
+    ) -> CausalLmResult<Tensor> {
         let [batch, steps] = shape;
-        let hidden = self.decode_hidden(ids, shape)?;
         let hidden = if last_only {
             hidden.gather_rows(&(0..batch).map(|b| (b + 1) * steps - 1).collect::<Vec<_>>())?
         } else {
             hidden
         };
-        let normalized = self.final_norm.forward(&hidden, c.norm_epsilon)?;
+        let normalized = self.final_norm.forward(&hidden, self.config.norm_epsilon)?;
         self.project_readout(&normalized)
     }
 

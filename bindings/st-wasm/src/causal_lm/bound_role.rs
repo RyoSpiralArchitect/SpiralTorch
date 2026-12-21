@@ -893,13 +893,13 @@ impl NativeCausalLmSpanKeySelector {
         suffix: &Uint32Array,
         horizon: &JsValue,
     ) -> Result<NativeCausalLmPreparedPolarityQuery, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let h = js_u32(horizon, "prepared polarity horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0
             .polarity_query_input_count(&head.0, &inventory.0, n, h)
             .map_err(js_error)?;
         self.0
-            .prepare_polarity_query(&head.0, &inventory.0, &admitted_ids(suffix, n)?, h)
+            .prepare_polarity_query(&head.0, &inventory.0, &take_stable_ids(suffix, n)?, h)
             .map(NativeCausalLmPreparedPolarityQuery)
             .map_err(js_error)
     }
@@ -1109,13 +1109,13 @@ impl NativeCausalLmSpanKeySelector {
         suffix: &Uint32Array,
         horizon: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let h = js_u32(horizon, "span selector horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0
             .input_count(&head.0, &inventory.0, n, h)
             .map_err(js_error)?;
         self.0
-            .query_generator(&head.0, &inventory.0, &admitted_ids(suffix, n)?, h)
+            .query_generator(&head.0, &inventory.0, &take_stable_ids(suffix, n)?, h)
             .map(NativeCausalLmSpanQueryGenerator)
             .map_err(js_error)
     }
@@ -1128,10 +1128,10 @@ impl NativeCausalLmSpanInventory {
     #[wasm_bindgen(js_name=withMarkerCache)]
     pub fn with_marker_cache(
         &self,
-        max_rows: usize,
+        max_rows: &JsValue,
     ) -> Result<NativeCausalLmSpanInventory, JsValue> {
         self.0
-            .with_marker_cache(max_rows)
+            .with_marker_cache(js_u32(max_rows, "marker cache row count")? as usize)
             .map(NativeCausalLmSpanInventory)
             .map_err(js_error)
     }
@@ -1209,13 +1209,13 @@ impl NativeCausalLmSpanTapDeployment {
         suffix: &Uint32Array,
         horizon: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let h = js_u32(horizon, "span tap deployment horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0
             .query_input_count(&selector.0, &inventory.0, n, h)
             .map_err(js_error)?;
         self.0
-            .query_generator(&selector.0, &inventory.0, &admitted_ids(suffix, n)?, h)
+            .query_generator(&selector.0, &inventory.0, &take_stable_ids(suffix, n)?, h)
             .map(NativeCausalLmSpanQueryGenerator)
             .map_err(js_error)
     }
@@ -1925,18 +1925,24 @@ impl NativeCausalLmBoundRoleArtifact {
         max_cache_values: &JsValue,
         policy_json: &JsString,
     ) -> Result<NativeCausalLmSpanInventory, JsValue> {
+        let (n, prefix) = stable_prompt(prefix, 1, WINDOW_IDS)?;
         let cap = cache_value_limit(max_cache_values)?;
         let site = geometry_site(path)?;
         let policy = small_json::<st_nn::causal_lm::CausalLmSpanInventoryPolicy>(
             policy_json,
             "span inventory policy",
         )?;
-        let n = id_count(prefix, WINDOW_IDS)?;
         self.0
             .span_inventory_input_count(&model.model, &site, n, cap, policy)
             .map_err(js_error)?;
         self.0
-            .prepare_span_inventory(&model.model, &site, &admitted_ids(prefix, n)?, cap, policy)
+            .prepare_span_inventory(
+                &model.model,
+                &site,
+                &take_stable_ids(prefix, n)?,
+                cap,
+                policy,
+            )
             .map(NativeCausalLmSpanInventory)
             .map_err(js_error)
     }
@@ -1947,13 +1953,13 @@ impl NativeCausalLmBoundRoleArtifact {
         suffix: &Uint32Array,
         horizon: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let h = js_u32(horizon, "generation horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0
             .inventory_query_input_count(&inventory.0, n, h)
             .map_err(js_error)?;
         self.0
-            .inventory_query_generator(&inventory.0, &admitted_ids(suffix, n)?, h)
+            .inventory_query_generator(&inventory.0, &take_stable_ids(suffix, n)?, h)
             .map(NativeCausalLmSpanQueryGenerator)
             .map_err(js_error)
     }
@@ -1966,17 +1972,17 @@ impl NativeCausalLmBoundRoleArtifact {
         cap: &JsValue,
         horizon: &JsValue,
     ) -> Result<NativeCausalLmSpanQueryGenerator, JsValue> {
+        let (n, suffix) = stable_prompt(suffix, 1, WINDOW_IDS)?;
         let policy = st_nn::causal_lm::CausalLmSpanQueryPolicy {
             boundary_id: js_u32(boundary, "question boundary")? as usize,
             max_query_tokens: js_u32(cap, "question token cap")? as usize,
         };
         let max = js_u32(horizon, "generation horizon")? as usize;
-        let n = id_count(suffix, WINDOW_IDS)?;
         self.0
             .span_query_input_count(&prefix.0, n, policy, max)
             .map_err(js_error)?;
         self.0
-            .span_query_generator(&prefix.0, &admitted_ids(suffix, n)?, policy, max)
+            .span_query_generator(&prefix.0, &take_stable_ids(suffix, n)?, policy, max)
             .map(NativeCausalLmSpanQueryGenerator)
             .map_err(js_error)
     }
@@ -2708,7 +2714,13 @@ impl NativeCausalLmBoundRoleArtifact {
             .map_err(js_error)
     }
     #[wasm_bindgen(js_name=withSourcePlaneTurn)]
-    pub fn with_source_plane_turn(&self, turns: f64) -> Result<Self, JsValue> {
+    pub fn with_source_plane_turn(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] turns: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let turns = turns
+            .as_f64()
+            .ok_or_else(|| js_error("source-plane turn must be a number"))?;
         self.0
             .with_source_plane_turn(turns)
             .map(Self)
@@ -3006,9 +3018,15 @@ impl NativeCausalLmBoundRoleArtifact {
         &self,
         cases: &NativeCausalLmBoundRoleNllCases,
         ab_positive: &Uint32Array,
-        mix: f64,
-        max_distance: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] mix: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
     ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let mix = mix
+            .as_f64()
+            .ok_or_else(|| js_error("crossed mix must be a number"))?;
+        let max_distance = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("role distance must be a number"))?;
         let (samples, prompt) = cases.crossed(ab_positive)?;
         let u = self
             .0
@@ -3022,11 +3040,20 @@ impl NativeCausalLmBoundRoleArtifact {
         &self,
         cases: &NativeCausalLmBoundRoleNllCases,
         ab_positive: &Uint32Array,
-        mix: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] mix: &JsValue,
         outside_policy: &str,
-        outside_weight: f64,
-        max_distance: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] outside_weight: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
     ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let mix = mix
+            .as_f64()
+            .ok_or_else(|| js_error("crossed mix must be a number"))?;
+        let outside_weight = outside_weight
+            .as_f64()
+            .ok_or_else(|| js_error("outside weight must be a number"))?;
+        let max_distance = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("role distance must be a number"))?;
         let policy =
             st_nn::causal_lm::OpenOutsidePressure::from_name(outside_policy).map_err(js_error)?;
         let (samples, prompt) = cases.crossed(ab_positive)?;
@@ -3097,8 +3124,11 @@ impl NativeCausalLmBoundRoleArtifact {
         cases: &NativeCausalLmBoundRoleNllCases,
         ab_positive: &Uint32Array,
         fit: &str,
-        max_distance: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
     ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let max_distance = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("role distance must be a number"))?;
         let fit = st_nn::causal_lm::CausalLmCrossedPlaneFit::from_name(fit).map_err(js_error)?;
         let (samples, prompt) = cases.crossed(ab_positive)?;
         let u = self

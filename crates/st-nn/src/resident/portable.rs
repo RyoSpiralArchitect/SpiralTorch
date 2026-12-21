@@ -2,6 +2,7 @@
 
 use super::{InferenceError, InferenceOp, InferencePlan};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use st_tensor::{NdLayout, Tensor};
 mod graph;
 pub(crate) use graph::Record as GraphRecord;
@@ -11,6 +12,49 @@ pub use graph::{
 
 pub const INFERENCE_PLAN_SCHEMA: &str = "spiraltorch.nn.inference_plan.v1";
 pub const DEFAULT_MAX_PLAN_JSON_BYTES: usize = 64 * 1024 * 1024;
+
+// Parse the original decimal once. Going through f64 can both erase a
+// nonzero significand and round twice on either side of an f32 midpoint.
+pub(super) fn float32_word<E: serde::de::Error>(
+    number: &RawValue,
+    kind: &'static str,
+) -> Result<f32, E> {
+    let raw = number.get();
+    let value = raw.parse::<f32>().map_err(E::custom)?;
+    if !value.is_finite() {
+        return Err(E::custom(format_args!("{kind} overflows float32")));
+    }
+    if value == 0.
+        && raw
+            .bytes()
+            .take_while(|&b| b != b'e' && b != b'E')
+            .any(|b| matches!(b, b'1'..=b'9'))
+    {
+        return Err(E::custom(format_args!("{kind} underflows float32")));
+    }
+    Ok(value)
+}
+
+// Apply the same narrowing rule to a study recipe and a restored optimizer.
+// Deserializing straight to f32 could turn a nonzero beta into an allowed zero.
+pub(super) fn recipe_scalar<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let raw = <&RawValue>::deserialize(d)?;
+    let value = float32_word::<D::Error>(raw, "training recipe scalar")?;
+    // Earlier recipes narrowed the JSON f64. The request digest alone
+    // cannot tell which rounding a saved run used for these control values.
+    let old = serde_json::from_str::<f64>(raw.get()).map_err(serde::de::Error::custom)?;
+    if (old as f32).to_bits() != value.to_bits() {
+        return Err(serde::de::Error::custom(
+            "ambiguous training recipe scalar: use a round-tripping float32 spelling",
+        ));
+    }
+    if value != 0. && !value.is_normal() {
+        return Err(serde::de::Error::custom(
+            "training recipe scalar must be zero or normal float32",
+        ));
+    }
+    Ok(value)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

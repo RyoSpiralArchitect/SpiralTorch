@@ -43,6 +43,14 @@ fn suffix_taps_have_real_gradients_and_restore_exactly() {
     let warm = residual(&v);
     assert!(warm.suffix_readout_weights().is_none() && warm.without_suffix_readout().is_err());
     let c = case(&v, 1);
+    let split = case(&fork, 1);
+    let unsplit = case(&direct, 1);
+    assert_ne!(split.preparation_id(), unsplit.preparation_id());
+    let radius = set_gains(&warm.with_source_plane().unwrap(), [0.5, -0.375]);
+    assert!(radius.fit_source_plane_radius(&[&split], 2., 0.).is_ok());
+    assert!(radius
+        .fit_source_plane_radius(&[&unsplit, &split], 2., 0.)
+        .is_err());
     for mode in [Position, IdRank] {
         let zero = warm.with_suffix_readout(mode, Scope).unwrap();
         assert_eq!(zero.suffix_readout_weights(), Some([0.; 4]));
@@ -55,6 +63,9 @@ fn suffix_taps_have_real_gradients_and_restore_exactly() {
         }
         assert!(zero.with_suffix_readout(mode, Scope).is_err());
         assert!(zero.propose_suffix_readout_step(&[&c, &c], 0.1).is_err());
+        assert!(zero
+            .propose_suffix_readout_step(&[&unsplit, &split], 0.1)
+            .is_err());
         assert!(zero.propose_suffix_readout_step(&[], 0.1).is_err());
         assert!(zero.propose_suffix_readout_step(&[&c], f64::NAN).is_err());
         let u = zero.propose_suffix_readout_step(&[&c], 0.25).unwrap();

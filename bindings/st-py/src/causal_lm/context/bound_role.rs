@@ -1606,7 +1606,9 @@ impl PyBoundRoleArtifact {
             .map(Self)
             .map_err(error)
     }
-    fn with_source_plane_turn(&self, py: Python<'_>, turns: f64) -> PyResult<Self> {
+    fn with_source_plane_turn(&self, py: Python<'_>, turns: &Bound<'_, PyAny>) -> PyResult<Self> {
+        reject_bool(turns)?;
+        let turns = turns.extract::<f64>()?;
         py.detach(|| self.0.with_source_plane_turn(turns))
             .map(Self)
             .map_err(error)

@@ -63,8 +63,8 @@ fn decision(
 impl NativeCausalLmBoundRoleArtifact {
     pub const MAX_SOURCE_RADIUS_GROUPS: usize = 32;
     /// Fit one nonnegative multiplier across distinct joint parent artifacts.
-    /// The same preparation can supervise different parents; repeated IDs in
-    /// a single parent are rejected. No votes are weighted by vocabulary size.
+    /// The same observation can supervise different parents, but not a single
+    /// parent twice. No votes are weighted by vocabulary size.
     /// A regression on *any* reprojected parent vetoes the whole transaction.
     pub fn fit_source_radius_cohort(
         groups: &[(&Self, &[&NativeCausalLmPreparedBoundRoleContinuation])],
@@ -92,11 +92,10 @@ impl NativeCausalLmBoundRoleArtifact {
                 return Err("cannot fit a radius without a nonzero source direction".into());
             }
             a.with_source_plane_scale(max_scale)?;
-            let mut seen = HashSet::new();
+            a.require_distinct_observations(cases)?;
             for c in cases {
                 let (v, _, t) = c.point(1)?;
-                if c.target_count() != 1 || t.foil_id.is_some() || !seen.insert(c.preparation_id())
-                {
+                if c.target_count() != 1 || t.foil_id.is_some() {
                     return Err(
                         "source radius fitting requires distinct single targets without foils"
                             .into(),

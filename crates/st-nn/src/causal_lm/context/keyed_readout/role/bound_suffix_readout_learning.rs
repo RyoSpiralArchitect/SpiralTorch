@@ -541,6 +541,17 @@ impl NativeCausalLmBoundRoleArtifact {
         Ok(())
     }
 
+    fn single_target_slot(&self) -> CausalLmResult<StoredSuffixReadout> {
+        let slot = self
+            .payload
+            .suffix_readout
+            .ok_or("missing suffix readout")?;
+        if slot.value_spans.is_some() {
+            return Err("single-target suffix fitting cannot optimize span trajectories; fit legacy taps before transfer".into());
+        }
+        Ok(slot)
+    }
+
     fn suffix_step_inner(
         &self,
         cases: &[&NativeCausalLmPreparedBoundRoleContinuation],
@@ -568,22 +579,15 @@ impl NativeCausalLmBoundRoleArtifact {
         if let Some(r) = recipe {
             r.validate(self.payload.runtime.vocabulary)?;
         }
-        let slot = self
-            .payload
-            .suffix_readout
-            .ok_or("missing suffix readout")?;
+        let slot = self.single_target_slot()?;
         self.admit_suffix_work(cases.len())?;
-        if slot.value_spans.is_some() {
-            return Err("single-target suffix fitting cannot optimize span trajectories; fit legacy taps before transfer".into());
+        if pair_ids.is_none() {
+            self.require_distinct_observations(cases)?;
         }
         let slots = address_fit.map(|_| slot.address_witnesses()).transpose()?;
-        let mut seen = HashSet::new();
         for c in cases {
             let (v, _, t) = c.point(1)?;
-            if c.target_count() != 1
-                || t.foil_id.is_some()
-                || (pair_ids.is_none() && !seen.insert(c.preparation_id()))
-            {
+            if c.target_count() != 1 || t.foil_id.is_some() {
                 return Err("suffix readout needs distinct single targets without foils".into());
             }
             self.validate_origin(v)?;
@@ -789,13 +793,16 @@ impl NativeCausalLmBoundRoleArtifact {
                 m
             });
             let distance = role_step_distance(&point, &step);
-            if let Some(h) = &mut report.address_step {
-                h.measure(&point, &step);
-            }
+            let preserves_channel = report
+                .address_step
+                .as_mut()
+                .is_none_or(|h| h.measure(&point, &step));
             report.trial_distance = distance;
             report.trial_weights = Some(after);
             if distance == 0. {
                 report.status = CausalLmPairedRoleCommonStatus::RoundedToOrigin;
+            } else if !preserves_channel {
+                report.status = CausalLmPairedRoleCommonStatus::DirectionUnresolved;
             } else {
                 if distance > max_distance {
                     return Err("rounded suffix step exceeds radius".into());

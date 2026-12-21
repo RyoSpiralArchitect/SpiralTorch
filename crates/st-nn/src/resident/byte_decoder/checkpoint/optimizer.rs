@@ -1,11 +1,15 @@
 use super::*;
+use crate::resident::portable::recipe_scalar;
 use st_kernel_contracts::adamw::{AdamWConfig, AdamWSlot};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AdamWRecord {
+    #[serde(deserialize_with = "recipe_scalar")]
     beta1: f32,
+    #[serde(deserialize_with = "recipe_scalar")]
     beta2: f32,
+    #[serde(deserialize_with = "recipe_scalar")]
     epsilon: f32,
     pub(super) slots: Vec<SlotRecord>,
 }

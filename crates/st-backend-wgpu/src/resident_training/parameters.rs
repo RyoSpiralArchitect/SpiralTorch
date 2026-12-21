@@ -6,6 +6,7 @@ use crate::resident_tensor::{storage_limit, INVALID_TENSOR_FLAG};
 
 mod adamw;
 mod clipping;
+mod coverage;
 use adamw::AdamWWorkspace;
 pub use adamw::{AdamWSlot, AdamWState, ResidentAdamWReadback, ResidentAdamWSnapshot};
 use clipping::ClippingKernels;
@@ -92,7 +93,9 @@ struct UpdateParams {
     count: u32,
     index: u32,
     rate: f32,
-    padding: [u32; 3],
+    coverage: u32,
+    decision: u32,
+    padding: u32,
 }
 
 struct UpdateKernels {
@@ -102,18 +105,99 @@ struct UpdateKernels {
     commit: wgpu::ComputePipeline,
 }
 
-fn source() -> String {
-    include_str!("../shaders/resident_parameters.wgsl")
-        .replace(
-            "SGD_CANDIDATE",
-            &st_kernel_contracts::sgd::sgd_candidate_wgsl(),
-        )
+// Bits 12..17 carry SGD/AdamW errors and bit 31 is the upstream guard.
+// Bits 18..26 are temporary group witnesses, cleared by a complete commit.
+const INLINE_SHIFT: u32 = 18;
+const INLINE_GROUPS: usize = 9;
+const INLINE_MASK: u32 = ((1 << INLINE_GROUPS) - 1) << INLINE_SHIFT;
+// Store, group and phase bits exist only inside a parameter transaction receipt.
+const STORE_MISMATCH: u32 = 1 << 27;
+const EXCESS_GROUPS: u32 = 1 << 28;
+const PREPARED: u32 = 1 << 30;
+const COMMITTED: u32 = 1 << 29;
+const GROUP_SIZE: usize = 256;
+
+const PREPARE_DECISION_WGSL: &str = include_str!("shaders/parameter_transaction.wgsl");
+const COMMIT_WGSL: &str = include_str!("shaders/parameter_commit.wgsl");
+
+fn transaction_source(parts: &[&str]) -> String {
+    let mut source = parts.join("\n");
+    source.push('\n');
+    source.push_str(include_str!("shaders/parameter_groups.wgsl"));
+    source
+        .replace("UPDATE_INLINE_GROUPS", &format!("{INLINE_GROUPS}u"))
+        .replace("UPDATE_INLINE_SHIFT", &format!("{INLINE_SHIFT}u"))
+        .replace("UPDATE_INLINE_MASK", &format!("{INLINE_MASK}u"))
+        .replace("UPDATE_GROUP_SIZE", &format!("{GROUP_SIZE}u"))
+        .replace("UPDATE_STORE_MISMATCH", &format!("{STORE_MISMATCH}u"))
+        .replace("UPDATE_EXCESS", &format!("{EXCESS_GROUPS}u"))
+        .replace("UPDATE_PREPARED", &format!("{PREPARED}u"))
+        .replace("UPDATE_COMMITTED", &format!("{COMMITTED}u"))
         .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
+}
+
+// Only this prefix (status per tensor and two decision words) is read back.
+fn receipt_words(count: usize) -> Result<usize, TrainingError> {
+    count.checked_add(2).ok_or(TrainingError::Overflow)
+}
+
+// One bitmap word can also signal completion. Only a multiword bitmap
+// needs a separate counter. The first nine groups fit in the status itself.
+fn reserve_coverage(words: &mut usize, len: usize) -> Result<u32, TrainingError> {
+    let groups = len.div_ceil(GROUP_SIZE);
+    if groups <= INLINE_GROUPS {
+        return Ok(0);
+    }
+    let start = u32::try_from(*words).map_err(|_| TrainingError::Overflow)?;
+    let masks = groups.div_ceil(u32::BITS as usize);
+    *words = words
+        .checked_add(masks + usize::from(masks > 1))
+        .ok_or(TrainingError::Overflow)?;
+    Ok(start)
+}
+
+// One outstanding commit per tensor. Only the first complete commit for
+// each tensor can retire it; bit 31 must survive every possible decrement.
+fn pending_commits(count: usize) -> Result<u32, TrainingError> {
+    let count = u32::try_from(count).map_err(|_| TrainingError::Overflow)?;
+    if count == 0 || count >= INVALID_TENSOR_FLAG {
+        return Err(TrainingError::ParameterLayout);
+    }
+    Ok(count)
+}
+
+fn revision_guard(gpu: &wgpu::Device, count: usize) -> Result<Shared<wgpu::Buffer>, TrainingError> {
+    Ok(Shared::new(runtime::upload_slice(
+        gpu,
+        "parameters.pending_commits",
+        &[pending_commits(count)?],
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    )?))
+}
+
+fn dispatch_update(pass: &mut wgpu::ComputePass<'_>, [x, y, z]: [u32; 3]) {
+    pass.dispatch_workgroups(x, y, z);
+}
+
+fn check_store_scratch(limits: &wgpu::Limits, words_per_lane: u32) -> Result<(), TrainingError> {
+    if limits.max_compute_workgroup_storage_size < GROUP_SIZE as u32 * words_per_lane * 4 {
+        return Err(TensorError::Limit("resident candidate workgroup storage").into());
+    }
+    Ok(())
+}
+
+fn source() -> String {
+    let body = include_str!("../shaders/resident_parameters.wgsl").replace(
+        "SGD_CANDIDATE",
+        &st_kernel_contracts::sgd::sgd_candidate_wgsl(),
+    );
+    transaction_source(&[&body, PREPARE_DECISION_WGSL, COMMIT_WGSL])
 }
 
 impl UpdateKernels {
     fn new(device: &wgpu::Device) -> Result<Self, TrainingError> {
         let limits = device.limits();
+        check_store_scratch(&limits, 1)?;
         if limits.max_storage_buffers_per_shader_stage < 8
             || limits.max_bindings_per_bind_group < 9
             || limits.max_uniform_buffers_per_shader_stage < 1
@@ -169,12 +253,16 @@ impl UpdateKernels {
     }
 }
 
-/// Owns the current immutable GPU parameter version. A rejected device update
+/// Owns the current immutable GPU parameter version. A numerical rejection
 /// retains every old value, but invalidates old gradient tokens, as graph SGD does.
+/// All next values share a guard so queued consumers cannot treat an incomplete
+/// commit or a detected bad store as a usable revision. This does not replace
+/// checking the update receipt before accepting or saving a revision.
 /// SGD is stateless. Explicitly enabling AdamW makes moments and accepted clocks
 /// part of this same owner and acceptance decision; SGD then refuses to discard them.
 pub struct ResidentParameters {
     current: ResidentParameterSnapshot,
+    coverage: coverage::Layout,
     device: TensorDevice,
     kernels: UpdateKernels,
     adamw: Option<AdamWWorkspace>,
@@ -205,10 +293,13 @@ impl ResidentParameters {
                 return Err(TrainingError::ParameterLayout);
             }
         }
-        let flag_count = values.len().checked_add(2).ok_or(TrainingError::Overflow)?;
-        storage_limit(flag_count, &context.device().limits())?;
+        let coverage = coverage::Layout::plan(
+            values.iter().map(|v| v.layout().len()),
+            &context.device().limits(),
+        )?;
         let kernels = UpdateKernels::new(context.device())?;
         Ok(Self {
+            coverage,
             current: ResidentParameterSnapshot {
                 version: ParameterVersion::new(),
                 values,
@@ -242,7 +333,7 @@ impl ResidentParameters {
         rate: f32,
     ) -> Result<ResidentParameterUpdate, TrainingError> {
         let rate = SgdStep::new(rate).map_err(|_| TrainingError::LearningRate)?;
-        self.sgd_validated(gradients, |_| rate.rate())
+        self.sgd_validated(gradients, |_| rate.rate(), dispatch_update)
     }
 
     /// One rate per parameter tensor, in snapshot order, with one atomic decision.
@@ -262,13 +353,14 @@ impl ResidentParameters {
             .iter()
             .map(|&rate| SgdStep::new(rate).map_err(|_| TrainingError::LearningRate))
             .collect::<Result<Vec<_>, _>>()?;
-        self.sgd_validated(gradients, |index| rates[index].rate())
+        self.sgd_validated(gradients, |index| rates[index].rate(), dispatch_update)
     }
 
     fn sgd_validated(
         &mut self,
         gradients: &ResidentParameterGradients,
         rate: impl Fn(usize) -> f32,
+        mut dispatch: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
     ) -> Result<ResidentParameterUpdate, TrainingError> {
         if self.adamw.is_some() {
             return Err(TrainingError::OptimizerState(
@@ -288,12 +380,9 @@ impl ResidentParameters {
         let gpu = context.device();
         let count = self.current.values.len();
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let flags = Shared::new(runtime::empty_buffer::<u32>(
-            gpu,
-            "parameters.update_flags",
-            count + 2,
-            usage,
-        )?);
+        let flags = self.coverage.allocate(gpu, "parameters.update_flags")?;
+        let mut decision = None;
+        let guard = revision_guard(gpu, count)?;
         let mut outputs = Vec::with_capacity(count);
         let mut passes = Vec::with_capacity(count);
         let mut encoder = gpu.create_command_encoder(&Default::default());
@@ -308,8 +397,11 @@ impl ResidentParameters {
             let gradient = gradient.contiguous_into(&mut encoder)?;
             let len = parameter.layout().len();
             let groups = groups(len, &gpu.limits())?;
-            let output = self.device.allocate_output(parameter.layout())?;
+            let output = self
+                .device
+                .allocate_output_with_guard(parameter.layout(), Some(guard.clone()))?;
             let candidate = runtime::empty_buffer::<f32>(gpu, "parameters.candidate", len, usage)?;
+            let slot = flags.tensor(index);
             let params = runtime::upload_slice(
                 gpu,
                 "parameters.update_config",
@@ -317,64 +409,113 @@ impl ResidentParameters {
                     len: len as u32,
                     groups_x: groups[0],
                     count: count as u32,
-                    index: index as u32,
+                    index: slot.index,
                     rate: rate(index),
-                    padding: [0; 3],
+                    coverage: slot.coverage,
+                    decision: slot.decision,
+                    padding: 0,
                 }],
                 wgpu::BufferUsages::UNIFORM,
             )?;
-            let binding = binding(
-                gpu,
-                &self.kernels.layout,
-                &[
-                    parameter.values(),
-                    gradient.values(),
-                    &candidate,
-                    output.values(),
-                    parameter.flags(),
-                    gradient.flags(),
-                    output.flags(),
-                    &flags,
-                    &params,
-                ],
-            );
-            passes.push((binding, groups));
+            let bind = |status: &wgpu::Buffer| {
+                binding(
+                    gpu,
+                    &self.kernels.layout,
+                    &[
+                        parameter.values(),
+                        gradient.values(),
+                        &candidate,
+                        output.values(),
+                        parameter.flags(),
+                        gradient.flags(),
+                        output.flags(),
+                        status,
+                        &params,
+                    ],
+                )
+            };
+            if index == 0 && flags.separate_decision() {
+                decision = Some(bind(&flags.receipt));
+            }
+            passes.push((bind(slot.flags), groups));
             outputs.push(output);
         }
         for (binding, groups) in &passes {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.kernels.prepare);
             pass.set_bind_group(0, binding, &[]);
-            pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+            dispatch(&mut pass, *groups);
         }
+        flags.collect(&mut encoder);
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.kernels.decide);
-            pass.set_bind_group(0, &passes[0].0, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
+            pass.set_bind_group(0, decision.as_ref().unwrap_or(&passes[0].0), &[]);
+            dispatch(&mut pass, [1, 1, 1]);
         }
+        flags.distribute(&mut encoder);
         for (binding, groups) in &passes {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.kernels.commit);
             pass.set_bind_group(0, binding, &[]);
-            pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+            dispatch(&mut pass, *groups);
         }
+        flags.collect(&mut encoder);
         context.queue().submit(Some(encoder.finish()));
         self.current.values = outputs;
         self.current.version.revision = revision;
         Ok(ResidentParameterUpdate {
             device: self.device.clone(),
-            flags,
+            flags: flags.receipt,
+            guard,
             count,
             revision,
         })
     }
 }
 
+// Receipt: one status per tensor, then the decision's tensor count and
+// pre-commit OR. A missing pass or mismatched store is not a numerical rejection:
+// its outputs are untrusted, even when all numerical flags are clear.
+fn validate_update(bytes: &[u8], count: usize) -> Result<(), TrainingError> {
+    let (words, tail) = bytes.as_chunks::<4>();
+    if !tail.is_empty() || count == 0 || words.len().checked_sub(2) != Some(count) {
+        return Err(TrainingError::InvalidReadback);
+    }
+    let (statuses, decision) = words.split_at(count);
+    let mut all = 0;
+    let mut failure = None;
+    for (stage, &word) in statuses.iter().enumerate() {
+        let status = u32::from_le_bytes(word);
+        // A store fault can coexist with a numerical rejection. Even a
+        // matching decision in that case is not evidence of a clean copy.
+        if status & (PREPARED | COMMITTED | EXCESS_GROUPS | STORE_MISMATCH | INLINE_MASK)
+            != (PREPARED | COMMITTED)
+        {
+            return Err(TrainingError::InvalidReadback);
+        }
+        all |= status & !COMMITTED;
+        let flags = status & !(PREPARED | COMMITTED);
+        if flags != 0 && failure.is_none() {
+            failure = Some(TrainingError::Rejected { stage, flags });
+        }
+    }
+    if u32::from_le_bytes(decision[0]) as usize != count || u32::from_le_bytes(decision[1]) != all {
+        return Err(TrainingError::InvalidReadback);
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Immutable acceptance flags for one submitted update, independent of reuse.
+/// An invalid readback is not proof of rollback. Discard the unverified
+/// version rather than continuing training or checkpointing its values.
 pub struct ResidentParameterUpdate {
     device: TensorDevice,
     flags: Shared<wgpu::Buffer>,
+    guard: Shared<wgpu::Buffer>,
     count: usize,
     revision: u64,
 }
@@ -386,7 +527,11 @@ impl ResidentParameterUpdate {
 
     pub fn snapshot(&self) -> Result<ResidentParameterUpdateReadback, TrainingError> {
         Ok(ResidentParameterUpdateReadback {
-            raw: readback::capture_new(self.device.runtime().context(), &[&self.flags])?,
+            batch: runtime::ReadbackBatch::copy(
+                self.device.runtime().context(),
+                &[(&self.flags, receipt_words(self.count)?), (&self.guard, 1)],
+                "parameters.snapshot",
+            )?,
             count: self.count,
             revision: self.revision,
         })
@@ -405,14 +550,18 @@ impl ResidentParameterUpdate {
         if scalar.layout().len() != 1 {
             return Err(TensorError::Length.into());
         }
-        let count = self.count.checked_add(2).ok_or(TrainingError::Overflow)?;
+        // Unlike a kernel's fixed guard slot, a readback can take the entire
+        // source span without an intermediate reduction or a scalar copy.
+        let guard_words = crate::resident_tensor::guard_word_count(scalar.flags().size())?;
+        let count = receipt_words(self.count)?;
         let mut encoder = context.device().create_command_encoder(&Default::default());
         let batch = runtime::ReadbackBatch::encode_spans(
             context,
             &[
                 (&self.flags, 0, count),
                 (scalar.values(), scalar.layout().offset(), 1),
-                (scalar.flags(), 0, 1),
+                (scalar.flags(), 0, guard_words),
+                (&self.guard, 0, 1),
             ],
             "parameters.scalar_snapshot",
             &mut encoder,
@@ -420,16 +569,39 @@ impl ResidentParameterUpdate {
         context.queue().submit(Some(encoder.finish()));
         Ok(ResidentParameterScalarReadback {
             batch,
+            guard_words,
             count: self.count,
             revision: self.revision,
         })
     }
 }
 
+// The phase bits are recorded before the final tensor retires its outstanding
+// commit. A receipt must also observe that retirement, even for an unrelated
+// scalar. A rejected update can legitimately retain an invalid upstream guard.
+fn validate_retired_update(
+    receipt: &[u32],
+    count: usize,
+    guard: &[u32],
+) -> Result<(), TrainingError> {
+    let &[word] = guard else {
+        return Err(TrainingError::InvalidReadback);
+    };
+    if u32::from_le(word) & !INVALID_TENSOR_FLAG != 0 {
+        return Err(TrainingError::InvalidReadback);
+    }
+    validate_update(bytemuck::cast_slice(receipt), count)?;
+    if word != 0 {
+        return Err(TrainingError::InvalidReadback);
+    }
+    Ok(())
+}
+
 /// Frozen update acceptance and a finite scalar, with one map when the small
 /// combined payload fits a staging buffer. Negative finite scalars are valid.
 pub struct ResidentParameterScalarReadback {
     batch: runtime::ReadbackBatch<u32>,
+    guard_words: usize,
     count: usize,
     revision: u64,
 }
@@ -443,18 +615,20 @@ impl ResidentParameterScalarReadback {
         words: &[Vec<u32>],
         count: usize,
         revision: u64,
+        guard_words: usize,
     ) -> Result<(u64, f32), TrainingError> {
         let expected = count.checked_add(2).ok_or(TrainingError::InvalidReadback)?;
-        if words.len() != 3
+        if words.len() != 4
             || words[0].len() != expected
             || words[1].len() != 1
-            || words[2].len() != 1
+            || guard_words == 0
+            || words[2].len() != guard_words
         {
             return Err(TrainingError::InvalidReadback);
         }
-        readback::validation_flags(bytemuck::cast_slice(&words[0]), count)?;
+        validate_retired_update(&words[0], count, &words[3])?;
         let scalar = f32::from_bits(u32::from_le(words[1][0]));
-        if words[2][0] != 0 || !scalar.is_finite() {
+        if words[2].iter().any(|&word| word != 0) || !scalar.is_finite() {
             return Err(TensorError::NonFinite.into());
         }
         Ok((revision, scalar))
@@ -462,33 +636,49 @@ impl ResidentParameterScalarReadback {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(self) -> Result<(u64, f32), TrainingError> {
-        Self::decode(&self.batch.read()?, self.count, self.revision)
+        Self::decode(
+            &self.batch.read()?,
+            self.count,
+            self.revision,
+            self.guard_words,
+        )
     }
 
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(self) -> Result<(u64, f32), TrainingError> {
-        Self::decode(&self.batch.read_async().await?, self.count, self.revision)
+        Self::decode(
+            &self.batch.read_async().await?,
+            self.count,
+            self.revision,
+            self.guard_words,
+        )
     }
 }
 
 pub struct ResidentParameterUpdateReadback {
-    raw: readback::RawSnapshot,
+    batch: runtime::ReadbackBatch<u32>,
     count: usize,
     revision: u64,
 }
 
 impl ResidentParameterUpdateReadback {
+    fn decode(words: &[Vec<u32>], count: usize, revision: u64) -> Result<u64, TrainingError> {
+        let [receipt, guard] = words else {
+            return Err(TrainingError::InvalidReadback);
+        };
+        validate_retired_update(receipt, count, guard)?;
+        Ok(revision)
+    }
+
     /// Returns the attempted revision only after all parameter flags pass.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(self) -> Result<u64, TrainingError> {
-        readback::validation_flags(&self.raw.read()?, self.count)?;
-        Ok(self.revision)
+        Self::decode(&self.batch.read()?, self.count, self.revision)
     }
 
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(self) -> Result<u64, TrainingError> {
-        readback::validation_flags(&self.raw.read_async().await?, self.count)?;
-        Ok(self.revision)
+        Self::decode(&self.batch.read_async().await?, self.count, self.revision)
     }
 }
 
