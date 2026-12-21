@@ -11086,6 +11086,8 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
             "BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_BYTES",
             "BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_GRAPHS",
             "BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_JSON_BYTES",
+            "BYTE_DECODER_RESIDUAL_EDGE_MAX_BYTES",
+            "BYTE_CORPUS_FEED_VJP_MAX_BYTES",
             "ByteCorpusStudy",
             "ByteCorpusModelArtifact",
             "ResidentByteInference",

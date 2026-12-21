@@ -117,12 +117,12 @@ fn advance(
     stop: Number,
 ) -> Result<Promise, JsValue> {
     let stop = js_u32(stop.as_ref(), "stop_after")? as usize;
-    study
-        .validate_segment(checkpoint.as_deref(), stop)
+    let prepared = study
+        .prepare_advance(checkpoint.as_deref(), stop)
         .map_err(js_error)?;
     Ok(future_to_promise(async move {
         let segment = study
-            .advance(ensure_runtime().await?, checkpoint.as_deref(), stop)
+            .advance_prepared(ensure_runtime().await?, prepared)
             .await
             .map_err(js_error)?;
         Ok(WasmByteSegment {

@@ -8,6 +8,7 @@ pub use geometry::{
     ByteDecoderPairMetric,
 };
 mod checkpoint;
+mod residual_contract;
 pub use checkpoint::{
     ByteDecoderCheckpoint, BYTE_DECODER_ADAMW_CHECKPOINT_SCHEMA, BYTE_DECODER_CHECKPOINT_SCHEMA,
     BYTE_DECODER_HEADWISE_CHECKPOINT_SCHEMA, BYTE_DECODER_METRIC_CHECKPOINT_SCHEMA,
@@ -15,6 +16,8 @@ pub use checkpoint::{
 };
 #[cfg(feature = "wgpu")]
 pub use checkpoint::{ByteDecoderCheckpointHandles, ByteDecoderCheckpointReadback};
+pub(crate) use residual_contract::residual_edge_bytes;
+pub use residual_contract::BYTE_DECODER_RESIDUAL_EDGE_MAX_BYTES;
 
 #[cfg(feature = "wgpu")]
 mod training;
@@ -22,7 +25,8 @@ mod training;
 pub use training::{
     ByteDecoderBias, ByteDecoderBiasGradient, ByteDecoderGraphDiagnostic,
     ByteDecoderGraphDiagnosticReadback, ByteDecoderNamedGraphDiagnostic, ByteDecoderQueryPullback,
-    ResidentByteBatch, ResidentByteDecoder, ResidentByteDecoderForward, ResidentByteDecoderVjp,
+    ByteDecoderResidualReadback, ResidentByteBatch, ResidentByteDecoder,
+    ResidentByteDecoderForward, ResidentByteDecoderVjp,
 };
 
 pub const BYTE_LM_VOCAB: usize = 256;

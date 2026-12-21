@@ -1507,14 +1507,37 @@ declare module "spiraltorch-wasm" {
         readonly totalUpdates: number;
         readonly designSchema: string;
         readonly optimizerRecipeJson: string;
-  readonly gradientClipRecipeJson: string;
+        readonly gradientClipRecipeJson: string;
         checkpointSizeBound(): number;
         checkpointFromJson(input: string): ByteCorpusStudyCheckpoint;
+        /** Pure Rust preflight; pass opaque checkpoint JSON without reserializing it. */
+        selectFeedVjpDiagnostic(case_name: string, update: number, block: number, max_bytes?: number | null, resume_json?: string | null): ByteCorpusFeedVjpSelection;
         caseArtifact(checkpoint: ByteCorpusStudyCheckpoint, case_name: string, inference_policy: string): ByteCorpusModelArtifact;
         checkpointCandidates(): ByteCorpusCheckpointCandidates;
         validateArtifact(checkpoint: ByteCorpusStudyCheckpoint, artifact: ByteCorpusModelArtifact): void;
         advanceWebGpu(stop_after: number): Promise<ByteCorpusStudySegment>;
         resumeWebGpu(checkpoint: ByteCorpusStudyCheckpoint, stop_after: number): Promise<ByteCorpusStudySegment>;
+        free(): void;
+    }
+
+    export class ByteCorpusFeedVjpSelection {
+        private constructor();
+        readonly caseName: string;
+        readonly update: number;
+        readonly block: number;
+        readonly maxBytes: number;
+        readonly startAfterUpdate: number;
+        /** WebGPU only. Starts the original study once, including on rejection. */
+        runWebGpu(): Promise<ByteCorpusFeedVjpObservation>;
+        free(): void;
+    }
+
+    /** WebGPU only. Mapping the optional diagnostic does not replace the run outcome. */
+    export class ByteCorpusFeedVjpObservation {
+        private constructor();
+        readonly runOutcomeJson: string;
+        readonly reportJson: string | undefined;
+        readDiagnosticJson(): Promise<string>;
         free(): void;
     }
 

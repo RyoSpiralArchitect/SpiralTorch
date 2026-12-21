@@ -8,7 +8,7 @@ use st_backend_wgpu::{
         ResidentTensor, TensorDevice, TensorError as GpuTensorError,
     },
     resident_training::{
-        graph::{GraphForward, ResidentGraphAutograd},
+        graph::{GraphForward, GraphGradients, ResidentGraphAutograd},
         parameters::{
             ResidentParameterGradients, ResidentParameterSnapshot, ResidentParameterUpdate,
             ResidentParameters,
@@ -24,9 +24,11 @@ use st_kernel_contracts::gradient_clip::GlobalNormClip;
 mod geometry;
 use geometry::{GeometryAutograd, GeometryTape};
 mod diagnostic;
+mod residual_edges;
 pub use diagnostic::{
     ByteDecoderGraphDiagnostic, ByteDecoderGraphDiagnosticReadback, ByteDecoderNamedGraphDiagnostic,
 };
+pub use residual_edges::ByteDecoderResidualReadback;
 
 /// An explicit stop-gradient control, not a different forward or a freeze of
 /// router parameters. The caller must reapply its choice after checkpoint load.
@@ -476,6 +478,23 @@ impl ResidentByteDecoder {
         cotangent: &ResidentTensor,
         query_pullback: ByteDecoderQueryPullback,
     ) -> Result<ResidentByteDecoderVjp, InferenceError> {
+        self.backward_with_feed_vjp(forward, cotangent, query_pullback, |_, g, t, c| {
+            g.backward(t, c)
+        })
+    }
+
+    pub(crate) fn backward_with_feed_vjp(
+        &mut self,
+        forward: &ResidentByteDecoderForward,
+        cotangent: &ResidentTensor,
+        query_pullback: ByteDecoderQueryPullback,
+        mut feed_vjp: impl FnMut(
+            usize,
+            &mut ResidentGraphAutograd,
+            &GraphForward,
+            &ResidentTensor,
+        ) -> Result<GraphGradients, TrainingError>,
+    ) -> Result<ResidentByteDecoderVjp, InferenceError> {
         require_uncommitted_route()?;
         if self.latest != Some(forward.submission)
             || !self.parameters.is_current(&forward.parameters)
@@ -499,8 +518,15 @@ impl ResidentByteDecoder {
         let mut input = head.input_gradient().clone();
         let mut block_parameters = Vec::new();
         let mut biases = Vec::new();
-        for (block, tape) in self.blocks.iter_mut().zip(&forward.blocks).rev() {
-            let gradient = block.backward(tape, &input)?;
+        for (i, (block, tape)) in self
+            .blocks
+            .iter_mut()
+            .zip(&forward.blocks)
+            .enumerate()
+            .rev()
+        {
+            let gradient =
+                block.backward_with_feed(tape, &input, |g, t, c| feed_vjp(i, g, t, c))?;
             input = gradient.input;
             block_parameters.push(gradient.parameters);
             biases.push(ByteDecoderBiasGradient {

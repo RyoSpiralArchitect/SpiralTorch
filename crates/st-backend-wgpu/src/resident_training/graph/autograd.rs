@@ -4,7 +4,9 @@ use crate::resident_tensor::guard_capture::GuardCapture;
 use crate::resident_training::parameters::ParameterVersion as ParameterState;
 mod cotangent;
 mod diagnostic;
+mod diagnostic_values;
 mod learner;
+mod normalized_linear_trace;
 mod outputs;
 mod parameters;
 mod prediction;
@@ -13,9 +15,11 @@ mod topos_tests;
 pub use diagnostic::{
     GraphForwardDiagnostic, GraphForwardDiagnosticReadback, GRAPH_FORWARD_DIAGNOSTIC_MAX_BYTES,
 };
+pub use diagnostic_values::ForwardValueSource;
 pub use learner::{
     GraphGradientAccumulator, GraphGradientBatch, GraphUpdateReadback, ResidentGraphLearner,
 };
+pub use normalized_linear_trace::NormalizedLinearTraceReadback;
 
 struct ForwardIdentity {
     generation: u64,

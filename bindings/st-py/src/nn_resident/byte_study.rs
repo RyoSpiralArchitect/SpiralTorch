@@ -341,7 +341,7 @@ impl PyByteCorpusStudy {
     }
 
     /// CPU-only selection and all-case resume validation; no runtime selection.
-    #[pyo3(signature = (case_name, before_update, *, resume=None, max_bytes=None))]
+    #[pyo3(signature = (case_name, before_update, *, resume=None, max_bytes=None, residual_block=None))]
     fn validate_forward_diagnostic(
         &self,
         py: Python<'_>,
@@ -349,27 +349,24 @@ impl PyByteCorpusStudy {
         before_update: &Bound<'_, PyAny>,
         resume: Option<&PyByteCorpusStudyCheckpoint>,
         max_bytes: Option<&Bound<'_, PyAny>>,
+        residual_block: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let before_update = diagnostic_index(before_update)?;
-        let max_bytes = max_bytes
-            .map(diagnostic_index)
-            .transpose()?
-            .unwrap_or(BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_BYTES);
+        let selection = forward_diagnostic::Selection::parse(residual_block, max_bytes)?;
         py.detach(|| {
-            self.inner
-                .validate_forward_diagnostic(
-                    resume.map(|c| c.inner.as_ref()),
-                    case_name,
-                    before_update,
-                    max_bytes,
-                )
-                .map_err(value_error)
+            selection.validate(
+                &self.inner,
+                resume.map(|c| c.inner.as_ref()),
+                case_name,
+                before_update,
+            )
         })
     }
 
-    /// Explicit graph-only diagnostic, after forward/loss and before backward.
+    /// Copy graphs (default), or seven residual-edge buffers for one zero-based block.
+    /// The residual payload is bounded to 1 MiB including the seven guard words.
     /// Save the outcome before consuming read_diagnostic_json(). No retries.
-    #[pyo3(signature = (case_name, before_update, *, resume=None, max_bytes=None))]
+    #[pyo3(signature = (case_name, before_update, *, resume=None, max_bytes=None, residual_block=None))]
     fn run_wgpu_with_forward_diagnostic(
         &self,
         py: Python<'_>,
@@ -377,30 +374,127 @@ impl PyByteCorpusStudy {
         before_update: &Bound<'_, PyAny>,
         resume: Option<&PyByteCorpusStudyCheckpoint>,
         max_bytes: Option<&Bound<'_, PyAny>>,
+        residual_block: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyByteCorpusForwardDiagnosticObservation> {
         let before_update = diagnostic_index(before_update)?;
-        let max_bytes = max_bytes
-            .map(diagnostic_index)
-            .transpose()?
-            .unwrap_or(BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_BYTES);
+        let selection = forward_diagnostic::Selection::parse(residual_block, max_bytes)?;
         let checkpoint = resume.map(|c| c.inner.as_ref());
-        py.detach(|| {
-            self.inner
-                .validate_forward_diagnostic(checkpoint, case_name, before_update, max_bytes)
-                .map_err(value_error)
-        })?;
+        py.detach(|| selection.validate(&self.inner, checkpoint, case_name, before_update))?;
         #[cfg(feature = "wgpu")]
         {
             on_gpu(py, |runtime| {
+                if let Some(block) = selection.residual_block {
+                    let observation = pollster::block_on(self.inner.run_with_residual_diagnostic(
+                        runtime,
+                        checkpoint,
+                        case_name,
+                        before_update,
+                        block,
+                        selection.max_bytes,
+                    ))
+                    .map_err(value_error)?;
+                    return PyByteCorpusForwardDiagnosticObservation::from_residual(observation);
+                }
                 let observation = pollster::block_on(self.inner.run_with_forward_diagnostic(
                     runtime,
                     checkpoint,
                     case_name,
                     before_update,
-                    max_bytes,
+                    selection.max_bytes,
                 ))
                 .map_err(value_error)?;
                 PyByteCorpusForwardDiagnosticObservation::from_observation(observation)
+            })
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            requires_wgpu()
+        }
+    }
+
+    /// Copy seven buffers after the selected update's normal receipt, before
+    /// evaluation. No pre-backward diagnostic copy. Read the observation once.
+    #[pyo3(signature = (case_name, update, *, block, resume=None, max_bytes=None))]
+    fn run_wgpu_with_accepted_residual_diagnostic(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        update: &Bound<'_, PyAny>,
+        block: &Bound<'_, PyAny>,
+        resume: Option<&PyByteCorpusStudyCheckpoint>,
+        max_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyByteCorpusForwardDiagnosticObservation> {
+        self.accepted_residual(py, case_name, update, block, resume, max_bytes, None)
+    }
+
+    /// Observe an advance, including its all-case checkpoint, in one invocation.
+    /// Both update and stop_after are absolute accepted-update indices.
+    #[pyo3(signature = (case_name, update, *, block, stop_after=None, resume=None, max_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn advance_wgpu_with_accepted_residual_diagnostic(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        update: &Bound<'_, PyAny>,
+        block: &Bound<'_, PyAny>,
+        stop_after: Option<&Bound<'_, PyAny>>,
+        resume: Option<&PyByteCorpusStudyCheckpoint>,
+        max_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyByteCorpusForwardDiagnosticObservation> {
+        let stop = stop_after
+            .map(diagnostic_index)
+            .transpose()?
+            .unwrap_or_else(|| self.inner.total_updates());
+        self.accepted_residual(py, case_name, update, block, resume, max_bytes, Some(stop))
+    }
+
+    /// CPU-only validation of a two-phase feed-layer observation.
+    #[pyo3(signature = (case_name, update, *, block, resume=None, max_bytes=None))]
+    fn validate_feed_vjp_diagnostic(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        update: &Bound<'_, PyAny>,
+        block: &Bound<'_, PyAny>,
+        resume: Option<&PyByteCorpusStudyCheckpoint>,
+        max_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let (update, block, limit) = forward_diagnostic::feed_selection(update, block, max_bytes)?;
+        let cp = resume.map(|c| c.inner.as_ref());
+        py.detach(|| {
+            self.inner
+                .validate_feed_vjp_diagnostic(cp, case_name, update, block, limit)
+                .map_err(value_error)
+        })
+    }
+
+    /// Execute the study once, recording one selected layer before and after its actual VJP.
+    #[pyo3(signature = (case_name, update, *, block, resume=None, max_bytes=None))]
+    fn run_wgpu_with_feed_vjp_diagnostic(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        update: &Bound<'_, PyAny>,
+        block: &Bound<'_, PyAny>,
+        resume: Option<&PyByteCorpusStudyCheckpoint>,
+        max_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyByteCorpusForwardDiagnosticObservation> {
+        let (update, block, limit) = forward_diagnostic::feed_selection(update, block, max_bytes)?;
+        let cp = resume.map(|c| c.inner.as_ref());
+        py.detach(|| {
+            self.inner
+                .validate_feed_vjp_diagnostic(cp, case_name, update, block, limit)
+                .map_err(value_error)
+        })?;
+        #[cfg(feature = "wgpu")]
+        {
+            on_gpu(py, |runtime| {
+                let out = pollster::block_on(
+                    self.inner
+                        .run_with_feed_vjp_diagnostic(runtime, cp, case_name, update, block, limit),
+                )
+                .map_err(value_error)?;
+                PyByteCorpusForwardDiagnosticObservation::from_feed_vjp(out)
             })
         }
         #[cfg(not(feature = "wgpu"))]
@@ -422,22 +516,26 @@ impl PyByteCorpusStudy {
             .transpose()?
             .unwrap_or(self.inner.total_updates());
         let checkpoint = resume.map(|c| c.inner.as_ref());
-        // A bad request/checkpoint must fail before acquiring a runtime.
-        py.detach(|| {
-            self.inner
-                .validate_segment(checkpoint, stop)
-                .map_err(value_error)
-        })?;
         #[cfg(feature = "wgpu")]
         {
+            let prepared = py.detach(|| {
+                self.inner
+                    .prepare_advance(checkpoint, stop)
+                    .map_err(value_error)
+            })?;
             on_gpu(py, |runtime| {
-                let segment = pollster::block_on(self.inner.advance(runtime, checkpoint, stop))
+                let segment = pollster::block_on(self.inner.advance_prepared(runtime, prepared))
                     .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                 PyByteCorpusStudySegment::from_segment(segment)
             })
         }
         #[cfg(not(feature = "wgpu"))]
         {
+            py.detach(|| {
+                self.inner
+                    .validate_segment(checkpoint, stop)
+                    .map_err(value_error)
+            })?;
             requires_wgpu()
         }
     }
@@ -521,6 +619,14 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add(
         "BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_JSON_BYTES",
         BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_JSON_BYTES,
+    )?;
+    module.add(
+        "BYTE_DECODER_RESIDUAL_EDGE_MAX_BYTES",
+        st_nn::resident::BYTE_DECODER_RESIDUAL_EDGE_MAX_BYTES,
+    )?;
+    module.add(
+        "BYTE_CORPUS_FEED_VJP_MAX_BYTES",
+        st_nn::resident::BYTE_CORPUS_FEED_VJP_MAX_BYTES,
     )?;
     preparation::register(module)
 }

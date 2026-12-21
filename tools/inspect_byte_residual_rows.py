@@ -1,0 +1,844 @@
+"""Inspect rows and optional across-position comparisons in a saved byte-decoder diagnostic."""
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import struct
+
+
+EDGES = "spiraltorch.byte_residual_edges.v1"
+ACCEPTED_EDGES = "spiraltorch.byte_accepted_residual_edges.v1"
+GRAPH = "spiraltorch.byte_decoder_graph_diagnostic.v1"
+SITES = (
+    "block_input",
+    "projected_attention",
+    "first_add_output",
+    "feed_bound_input",
+    "feed_output",
+    "second_add_output",
+    "successor_bound_input",
+)
+MAX_INPUT = 16 * 1024**2
+MAX_EDGE_BYTES = 1024**2
+MAX_SPAN_WIDTH = 4096
+U32 = 2**32 - 1
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def word(value):
+    return type(value) is int and 0 <= value <= U32
+
+
+def f32_from_bits(value):
+    return struct.unpack(">f", struct.pack(">I", value))[0]
+
+
+def counter(value):
+    return (
+        type(value) is str
+        and 1 <= len(value) <= 20
+        and value.isascii()
+        and value.isdecimal()
+        and str(int(value)) == value
+        and int(value) < 2**64
+    )
+
+
+def possible_forward(start, step, restored, submitted):
+    """Without the full request, require at least one valid study schedule."""
+    local = step - start
+    extra = submitted - local
+    for every in range(1, 65):
+        # Training forwards include step; validation on step has not run yet.
+        evaluations = int(not restored) + (step - 1) // every - start // every
+        if not evaluations:
+            if extra == 0:
+                return True
+        elif extra % evaluations == 0 and 1 <= extra // evaluations <= 128:
+            return True
+    return False
+
+
+def validate_shape(shape):
+    require(
+        type(shape) is list and len(shape) == 3 and all(word(n) and n > 0 for n in shape),
+        "expected a nonempty [batch,time,width] tensor",
+    )
+
+
+def row_slice(shape, data, batch, position):
+    require(
+        type(data) is list and len(data) == math.prod(shape) and all(map(word, data)),
+        "value_bits do not match shape or raw u32 encoding",
+    )
+    batches, length, width = shape
+    require(
+        word(batch) and batch < batches and word(position) and position < length,
+        "row index out of range",
+    )
+    start = (batch * length + position) * width
+    return data[start : start + width]
+
+
+def describe(words, guard_scope, guards):
+    nonfinite = sum((x & 0x7F800000) == 0x7F800000 for x in words)
+    result = {
+        "width": len(words),
+        "first_bits": words[0],
+        "last_bits": words[-1],
+        "zero_words": sum((x & 0x7FFFFFFF) == 0 for x in words),
+        "negative_zero_words": words.count(0x80000000),
+        "nonfinite_words": nonfinite,
+        "guard_scope": guard_scope,
+        "guards": guards,
+        "all_guards_clear": not any(guards),
+    }
+    if nonfinite:
+        result.update(pattern="nonfinite", first_minus_last=None, distance_to_constant_linf=None)
+    else:
+        values = [f32_from_bits(x) for x in words]
+        lo, hi = min(values), max(values)
+        result.update(
+            pattern="varying" if lo != hi else ("all_zero" if lo == 0 else "constant_nonzero"),
+            first_minus_last=values[0] - values[-1],
+            distance_to_constant_linf=(hi - lo) / 2.0,
+        )
+    return result
+
+
+def _compare_feed_channels(payload, entry, selection, batch, guards):
+    """Compare a recorded activation to a channel parameter in that same feed graph."""
+    require(
+        isinstance(selection, (tuple, list)) and len(selection) == 2 and all(map(word, selection)),
+        "expected two nonnegative feed indices",
+    )
+    ai, pi = selection
+    g = entry["diagnostic"]
+    shapes, data = g["activation_shapes"], g["activation_bits"]
+    pshapes, params, slots = (
+        g.get("parameter_shapes"),
+        g.get("parameter_bits"),
+        entry.get("model_slots"),
+    )
+    require(
+        ai < len(shapes)
+        and all(type(x) is list for x in (pshapes, params, slots))
+        and pi < len(pshapes) == len(params) == len(slots),
+        "missing feed activation, parameter or slot",
+    )
+    shape = shapes[ai]
+    validate_shape(shape)
+    batches, length, width = shape
+    require(
+        shape[:2] == shapes[0][:2] and word(batch) and batch < batches,
+        "feed batch/time layout differs",
+    )
+    slot = slots[pi]
+    owner = payload.get("model_parameter_shapes")
+    direct = payload.get("direct_model_slots")
+    require(
+        type(owner) is list
+        and word(slot)
+        and slot < len(owner)
+        and type(direct) is list
+        and all(map(word, direct))
+        and slot not in direct
+        and all(map(word, slots))
+        and slots.count(slot) == 1,
+        "invalid captured feed parameter slot",
+    )
+    for other in payload["graphs"]:
+        if other is not entry:
+            used = other.get("model_slots")
+            require(
+                type(used) is list and all(map(word, used)) and slot not in used,
+                "missing or ambiguous model slot ownership",
+            )
+    for s in (pshapes[pi], owner[slot]):
+        require(
+            type(s) is list and len(s) == 1 and word(s[0]) and s[0] == width,
+            "expected a channel vector matching the activation width",
+        )
+    values, channels = data[ai], params[pi]
+    require(
+        type(values) is list
+        and len(values) == math.prod(shape)
+        and all(map(word, values))
+        and type(channels) is list
+        and len(channels) == width
+        and all(map(word, channels)),
+        "invalid captured feed comparison words",
+    )
+    require(
+        payload.get("counter_encoding") == "u64_decimal_strings"
+        and all(counter(g.get(k)) for k in ("submitted_forward", "parameter_revision")),
+        "missing feed graph counters",
+    )
+    different = finite_different = nonfinite = different_rows = 0
+    first = None
+    for t in range(length):
+        start = (batch * length + t) * width
+        mismatched = False
+        for k, channel in enumerate(channels):
+            v = values[start + k]
+            unequal = v != channel
+            if unequal and first is None:
+                first = {"position": t, "channel": k}
+            different += unequal
+            mismatched |= unequal
+            if (v & 0x7F800000) == 0x7F800000 or (channel & 0x7F800000) == 0x7F800000:
+                nonfinite += 1
+            elif unequal and (v | channel) & 0x7FFFFFFF:
+                finite_different += 1  # Opposite signed zeros compare equal numerically.
+        different_rows += mismatched
+    return {
+        "activation_index": ai,
+        "parameter_index": pi,
+        "model_slot": slot,
+        "batch": batch,
+        "positions": length,
+        "width": width,
+        "pairs": length * width,
+        "word_differences": different,
+        "positions_with_word_differences": different_rows,
+        "first_word_difference": first,
+        "unequal_finite_pairs": finite_different,
+        "nonfinite_pairs": nonfinite,
+        "all_finite_equal": None if nonfinite else not finite_different,
+        "graph_submitted_forward": g["submitted_forward"],
+        "graph_parameter_revision": g["parameter_revision"],
+        "guard_scope": "whole_feed_graph",
+        "guards": guards,
+    }
+
+
+def _batch_evidence(shape, batch, values, guards, scope, **source):
+    """The caller validates the full buffer, shape and guards before selecting a batch."""
+    _, length, width = shape
+    start = batch * length * width
+    nonfinite = sum(
+        (values[i] & 0x7F800000) == 0x7F800000 for i in range(start, start + length * width)
+    )
+    info = {
+        **source,
+        "batch": batch,
+        "positions": length,
+        "width": width,
+        "guard_scope": scope,
+        "guards": guards,
+        "nonfinite_words": nonfinite,
+    }
+    return info, None if nonfinite or any(guards) else values
+
+
+def _edge_binding(frame, shape, batch):
+    return _batch_evidence(
+        shape, batch, frame["value_bits"], [frame["guard_bits"]], "bound_input", site=frame["name"]
+    )
+
+
+def _graph_activation(payload, name, stage, batch, feed_shape, *, packed=False):
+    matches = [entry.get("diagnostic") for entry in payload["graphs"] if entry.get("name") == name]
+    require(len(matches) == 1 and type(matches[0]) is dict, f"expected one captured {name} graph")
+    g = matches[0]
+    shapes, buffers = g.get("activation_shapes"), g.get("activation_bits")
+    require(
+        type(shapes) is list
+        and type(buffers) is list
+        and word(stage)
+        and stage < len(shapes) == len(buffers),
+        f"missing {name} activation",
+    )
+    if name != "head":
+        # QKV and the output projection are each a single Linear in the decoder.
+        require(len(shapes) == 2, "expected one attention projection")
+        validate_shape(shapes[1])
+        if not packed:
+            require(shapes[1] == feed_shape, "attention output and residual layouts differ")
+    validate_shape(shapes[0])
+    validate_shape(shapes[stage])
+    batches, length, width = shapes[stage]
+    require(
+        shapes[stage][:2] == shapes[0][:2] == feed_shape[:2] and word(batch) and batch < batches,
+        f"{name} batch/time layout differs",
+    )
+    if name == "head":
+        require(shapes[0] == feed_shape, "feed and head input widths differ")
+    require(
+        width <= MAX_SPAN_WIDTH * (3 if packed else 1),
+        f"{name} feature width exceeds span budget",
+    )
+    values = buffers[stage]
+    require(
+        type(values) is list and len(values) == batches * length * width and all(map(word, values)),
+        f"invalid {name} activation words",
+    )
+    flags, prediction = g.get("forward_flags"), g.get("prediction_flags")
+    # Rust captures four fixed flags plus one per stage; activation 0 is the input.
+    require(
+        type(flags) is list
+        and len(flags) == len(shapes) + 3
+        and all(map(word, flags))
+        and word(prediction),
+        f"invalid {name} graph guards",
+    )
+    require(
+        payload.get("counter_encoding") == "u64_decimal_strings"
+        and all(counter(g.get(k)) for k in ("submitted_forward", "parameter_revision")),
+        f"missing {name} graph counters",
+    )
+    return _batch_evidence(
+        shapes[stage],
+        batch,
+        values,
+        [*flags, prediction],
+        f"whole_{name}_graph",
+        activation_index=stage,
+        graph_submitted_forward=g["submitted_forward"],
+        graph_parameter_revision=g["parameter_revision"],
+    )
+
+
+def _head_position_spans(payload, stage, batch, feed_shape):
+    info, values = _graph_activation(payload, "head", stage, batch, feed_shape)
+    info["span_by_channel"] = None
+    if values is not None:
+        length, width = info["positions"], info["width"]
+        lo, hi = [math.inf] * width, [-math.inf] * width
+        for pos in range(length):
+            start = (batch * length + pos) * width
+            for channel in range(width):
+                v = f32_from_bits(values[start + channel])
+                lo[channel] = min(lo[channel], v)
+                hi[channel] = max(hi[channel], v)
+        info["span_by_channel"] = [b - a for a, b in zip(lo, hi)]
+    return info
+
+
+def _finite_rank(w):
+    """Monotone binary32 step index with a single numerical zero."""
+    return -(w & 0x7FFFFFFF) if w >> 31 else w
+
+
+def _attention_values(payload, block, batch, feed_shape):
+    prefix = f"block.{block}.attention"
+    qkv, packed = _graph_activation(payload, f"{prefix}.qkv", 1, batch, feed_shape, packed=True)
+    bound, merged = _graph_activation(payload, f"{prefix}.output", 0, batch, feed_shape)
+    width, length = bound["width"], bound["positions"]
+    require(qkv["width"] == 3 * width, "fused QKV and merged head widths differ")
+    result = {"qkv_prediction": qkv, "projection_bound_input": bound, "comparison": None}
+    if packed is None or merged is None:
+        return result
+
+    # [B,T,3,H,D] -> V is the last H*D channels of *each row*. The full
+    # causal decoder has offset zero; future keys cannot widen this interval.
+    lo, hi = [math.inf] * width, [-math.inf] * width
+    first = None
+    outside = largest = first_row_words = first_row_values = 0
+    for pos in range(length):
+        row = (batch * length + pos) * width
+        for channel in range(width):
+            v = packed[3 * row + 2 * width + channel]
+            y = merged[row + channel]
+            value, actual = _finite_rank(v), _finite_rank(y)
+            lo[channel] = min(lo[channel], value)
+            hi[channel] = max(hi[channel], value)
+            if pos == 0:
+                first_row_words += v != y
+                first_row_values += value != actual
+            gap = max(lo[channel] - actual, actual - hi[channel], 0)
+            if gap:
+                outside += 1
+                largest = max(largest, gap)
+                if first is None:
+                    first = {"position": pos, "channel": channel, "f32_steps": gap}
+    result["comparison"] = {
+        "first_query_word_differences": first_row_words,
+        "first_query_numeric_differences": first_row_values,
+        "channels_checked": length * width,
+        "outside_prefix_range": outside,
+        "first_outside": first,
+        "max_f32_steps_outside": largest,
+    }
+    return result
+
+
+def _f32_units(w):
+    """A finite f32 as a signed integer multiple of 2^-149."""
+    exponent = (w >> 23) & 255
+    units = w & 0x7FFFFF
+    if exponent:
+        units = (units | (1 << 23)) << (exponent - 1)
+    return -units if w >> 31 else units
+
+
+def _centered_sum_numerator(row):
+    # Center before converting to float so a large common offset cannot erase a small spread.
+    total = squares = 0
+    for w in row:
+        units = _f32_units(w)
+        total += units
+        squares += units * units
+    return len(row) * squares - total * total
+
+
+def _with_centered_rms(info, values):
+    info = info.copy()
+    info["centered_rms"] = None
+    if values is None:
+        return info
+    batch = info["batch"]
+    length, width = info["positions"], info["width"]
+    low = high = None
+    flat = 0
+    for pos in range(length):
+        start = (batch * length + pos) * width
+        n = _centered_sum_numerator(values[start : start + width])
+        flat += n == 0
+        if low is None or n < low[0]:
+            low = n, pos
+        if high is None or n > high[0]:
+            high = n, pos
+
+    denominator = width * width << 298
+
+    def describe_extreme(pair):
+        n, pos = pair
+        return {"position": pos, "rms": math.sqrt(n / denominator), "variance_numerator": str(n)}
+
+    info["centered_rms"] = {
+        "flat_positions": flat,
+        "minimum": describe_extreme(low),
+        "maximum": describe_extreme(high),
+        "variance_denominator": str(denominator),
+    }
+    return info
+
+
+def _epsilon_bits(value):
+    message = "each epsilon must round to a positive finite f32"
+    require(type(value) in (float, int) and 0 < value < 2**128, message)
+    try:
+        bits = struct.unpack(">I", struct.pack(">f", value))[0]
+    except OverflowError as error:
+        raise ValueError(message) from error
+    require(0 < bits < 0x7F800000, message)
+    return bits
+
+
+def _paired_input_scales(feed, head, epsilons):
+    """Compare both normalization denominators at the same position, never two marginal minima."""
+    require(type(epsilons) in (tuple, list) and len(epsilons) == 2, "expected two epsilons")
+    ef, eh = map(_epsilon_bits, epsilons)
+    feed_info, feed_values = feed
+    head_info, head_values = head
+    require(feed_info["width"] == head_info["width"], "feed and head input widths differ")
+    result = {
+        "feed": {**feed_info, "epsilon_bits": ef},
+        "head": {**head_info, "epsilon_bits": eh},
+        "minimum": None,
+    }
+    if feed_values is None or head_values is None:
+        return result
+    width = feed_info["width"]
+    length = feed_info["positions"]
+    # Variance uses units of 2^-298 / width^2; epsilon uses units of 2^-149.
+    denominator = width * width << 298
+    ef_scaled = _f32_units(ef) * width * width << 149
+    eh_scaled = _f32_units(eh) * width * width << 149
+    best = None
+    for pos in range(length):
+        start = (feed_info["batch"] * length + pos) * width
+        f = _centered_sum_numerator(feed_values[start : start + width])
+        h = _centered_sum_numerator(head_values[start : start + width])
+        squared = (f + ef_scaled) * (h + eh_scaled)
+        if best is None or squared < best[0]:
+            best = squared, pos, f, h
+    squared, pos, f, h = best
+    result["minimum"] = {
+        "position": pos,
+        "feed_centered_rms": math.sqrt(f / denominator),
+        "head_centered_rms": math.sqrt(h / denominator),
+        "denominator_product": math.sqrt(squared / denominator**2),
+        "squared_product_numerator": str(squared),
+        "squared_product_denominator": str(denominator**2),
+    }
+    return result
+
+
+def _add_rne(left, right):
+    """Reference sum of two finite binary32 words, rounded once, ties to even."""
+    total = _f32_units(left) + _f32_units(right)
+    if not total:
+        return left & right & 0x80000000  # Only -0 + -0 yields -0.
+    sign = 0x80000000 if total < 0 else 0
+    n = abs(total)
+    shift = max(0, n.bit_length() - 24)
+    step = 1 << shift
+    sig, rem = divmod(n, step)
+    if 2 * rem > step or (2 * rem == step and sig & 1):
+        sig += 1
+    # The implicit leading bit contributes one exponent unit. A rounding
+    # carry rolls into the next exponent; subnormals have no implicit bit.
+    return sign | min((shift << 23) + sig, 0x7F800000)
+
+
+def _flush_choices(w):
+    if 0 < (w & 0x7FFFFFFF) < 0x00800000:
+        return (w, w & 0x80000000)
+    return (w,)
+
+
+def _difference_kind(left, right, expected, actual):
+    if expected & 0x7FFFFFFF == 0x7F800000:
+        return "reference_overflow"
+    if expected | actual == 0x80000000:
+        return "signed_zero_only"
+    for x in _flush_choices(left):
+        for y in _flush_choices(right):
+            if actual in _flush_choices(_add_rne(x, y)):
+                return "flush_variant_matches"
+    return "other_finite_differences"
+
+
+def _residual_checks(frames, shape, batch):
+    _, length, width = shape
+    start = batch * length * width
+    end = start + length * width
+    data = {f["name"]: f["value_bits"][start:end] for f in frames}
+    guards = {f["name"]: f["guard_bits"] for f in frames}
+    nonfinite = {
+        name: sum((w & 0x7F800000) == 0x7F800000 for w in words) for name, words in data.items()
+    }
+
+    def check(left, right, output):
+        if any(guards[n] or nonfinite[n] for n in (left, right, output)):
+            return None
+        counts = dict(
+            exact_word_matches=0,
+            signed_zero_only=0,
+            flush_variant_matches=0,
+            reference_overflow=0,
+            other_finite_differences=0,
+        )
+        first = {}
+        for i, (x, y, actual) in enumerate(zip(data[left], data[right], data[output])):
+            expected = _add_rne(x, y)
+            if expected == actual:
+                counts["exact_word_matches"] += 1
+                continue
+            kind = _difference_kind(x, y, expected, actual)
+            counts[kind] += 1
+            if kind not in first:
+                first[kind] = {
+                    "position": i // width,
+                    "channel": i % width,
+                    "left_bits": x,
+                    "right_bits": y,
+                    "expected_bits": expected,
+                    "actual_bits": actual,
+                }
+        return {"operands": [left, right], "counts": counts, "first_by_kind": first}
+
+    return {
+        "batch": batch,
+        "positions": length,
+        "words_per_site": length * width,
+        "reference": "binary32_round_to_nearest_ties_even",
+        "guards": guards,
+        "nonfinite_words": nonfinite,
+        "first_add_output": check("block_input", "projected_attention", "first_add_output"),
+        # The skip path uses the producer itself, not the feed graph's bound copy.
+        "second_add_output": check("first_add_output", "feed_output", "second_add_output"),
+        "copy_word_differences": _copy_differences(data),
+    }
+
+
+def _copy_differences(data):
+    def compare(left, right):
+        if left not in data or right not in data:
+            return None
+        return sum(x != y for x, y in zip(data[left], data[right]))
+
+    return {
+        "first_add_to_feed": compare("first_add_output", "feed_bound_input"),
+        "second_add_to_successor": compare("second_add_output", "successor_bound_input"),
+    }
+
+
+def summarize(
+    payload,
+    *,
+    block=None,
+    batch=0,
+    position=0,
+    compare_feed_channels_at=None,
+    head_position_spans_at=None,
+    head_input_rms=False,
+    check_residual_adds=False,
+    check_attention_values=False,
+    paired_input_scales=None,
+):
+    require(
+        type(payload) is dict and payload.get("schema") in (EDGES, ACCEPTED_EDGES, GRAPH),
+        "expected captured residual edges or graph values, not an outcome or training report",
+    )
+    require(
+        payload.get("diagnostic_only") is True
+        and payload.get("release_ready") is False
+        and payload.get("value_encoding") == "f32_raw_u32_bits",
+        "unsupported diagnostic encoding or status",
+    )
+    require(
+        all(counter(payload.get(k)) for k in ("submitted_forward", "parameter_revision")),
+        "expected decimal u64 forward and revision counters",
+    )
+    require(block is None or word(block), "invalid block index")
+    require(type(head_input_rms) is bool, "head_input_rms must be boolean")
+    require(type(check_residual_adds) is bool, "check_residual_adds must be boolean")
+    require(type(check_attention_values) is bool, "check_attention_values must be boolean")
+    raw = {}
+    sites = dict.fromkeys(SITES)
+    extra = {}
+    if payload["schema"] == ACCEPTED_EDGES:
+        ce = payload.get("accepted_ce_f32_bits")
+        require(word(ce) and math.isfinite(f32_from_bits(ce)), "invalid accepted loss")
+        extra["accepted_ce_f32_bits"] = ce
+    else:
+        require("accepted_ce_f32_bits" not in payload, "unexpected post-acceptance loss")
+
+    def capture(name, shape, data, scope, guards):
+        require(type(guards) is list and guards and all(map(word, guards)), "invalid guard words")
+        raw[name] = row_slice(shape, data, batch, position)
+        sites[name] = describe(raw[name], scope, guards)
+
+    if payload["schema"] in (EDGES, ACCEPTED_EDGES):
+        require(
+            compare_feed_channels_at is None
+            and head_position_spans_at is None
+            and not check_attention_values,
+            "residual edges do not contain stage or parameter values",
+        )
+        actual = payload.get("block")
+        require(word(actual) and (block is None or actual == block), "wrong block in edge capture")
+        block = actual
+        require(
+            payload.get("successor") in ("head", "next_block_pre"), "unknown residual successor"
+        )
+        frames = payload.get("sites")
+        require(
+            type(frames) is list
+            and len(frames) == len(SITES)
+            and all(type(f) is dict and f.get("name") == n for f, n in zip(frames, SITES)),
+            "missing or reordered edge",
+        )
+        shape = payload.get("shape")
+        validate_shape(shape)
+        size = 4 * len(SITES) * (math.prod(shape) + 1)
+        require(
+            word(payload.get("captured_bytes"))
+            and payload["captured_bytes"] == size <= MAX_EDGE_BYTES,
+            "inconsistent raw edge byte budget",
+        )
+        for name, frame in zip(SITES, frames):
+            capture(name, shape, frame.get("value_bits"), "site", [frame.get("guard_bits")])
+        if check_residual_adds:
+            extra["residual_checks"] = _residual_checks(frames, shape, batch)
+        if head_input_rms or paired_input_scales is not None:
+            require(payload["successor"] == "head", "these edges do not contain the head input")
+            head = _edge_binding(frames[-1], shape, batch)
+            if paired_input_scales is not None:
+                feed = _edge_binding(frames[SITES.index("feed_bound_input")], shape, batch)
+    else:
+        require(not check_residual_adds, "residual adds require a residual edge capture")
+        block = 0 if block is None else block
+        graphs = payload.get("graphs")
+        require(type(graphs) is list and all(type(g) is dict for g in graphs), "invalid graph list")
+        match = [g for g in graphs if g.get("name") == f"block.{block}.feed_forward"]
+        require(
+            len(match) == 1 and type(match[0].get("diagnostic")) is dict,
+            "expected one matching feed graph",
+        )
+        graph = match[0]["diagnostic"]
+        shapes, activations = graph.get("activation_shapes"), graph.get("activation_bits")
+        require(
+            type(shapes) is list
+            and type(activations) is list
+            and len(shapes) == len(activations) > 0,
+            "missing feed graph activations",
+        )
+        shape = shapes[0]
+        validate_shape(shape)
+        flags = graph.get("forward_flags")
+        require(type(flags) is list and len(flags) == len(shapes) + 3, "invalid feed graph guards")
+        capture(
+            "feed_bound_input",
+            shape,
+            activations[0],
+            "whole_feed_graph",
+            [*flags, graph.get("prediction_flags")],
+        )
+        if compare_feed_channels_at is not None:
+            extra["feed_channel_comparison"] = _compare_feed_channels(
+                payload,
+                match[0],
+                compare_feed_channels_at,
+                batch,
+                sites["feed_bound_input"]["guards"],
+            )
+        if head_position_spans_at is not None:
+            extra["head_position_spans"] = _head_position_spans(
+                payload, head_position_spans_at, batch, shape
+            )
+        if check_attention_values:
+            extra["attention_values"] = _attention_values(payload, block, batch, shape)
+        if head_input_rms or paired_input_scales is not None:
+            head = _graph_activation(payload, "head", 0, batch, shape)
+        if paired_input_scales is not None:
+            # Rust serializes each block's feed last, then the terminal head.
+            require(
+                len(graphs) >= 2 and graphs[-2] is match[0] and graphs[-1].get("name") == "head",
+                "expected the terminal feed graph immediately before the head",
+            )
+            require(
+                all(counter(graph.get(k)) for k in ("submitted_forward", "parameter_revision")),
+                "missing feed graph counters",
+            )
+            feed = _batch_evidence(
+                shape,
+                batch,
+                activations[0],
+                sites["feed_bound_input"]["guards"],
+                "whole_feed_graph",
+                activation_index=0,
+                graph_submitted_forward=graph["submitted_forward"],
+                graph_parameter_revision=graph["parameter_revision"],
+            )
+
+    if head_input_rms:
+        extra["head_input_rms"] = _with_centered_rms(*head)
+    if paired_input_scales is not None:
+        extra["paired_input_scales"] = _paired_input_scales(feed, head, paired_input_scales)
+
+    return {
+        "schema": "spiraltorch.byte_residual_row_summary.v1",
+        "source_schema": payload["schema"],
+        "diagnostic_only": True,
+        "release_ready": False,
+        "block": block,
+        "batch": batch,
+        "position": position,
+        "shape": shape,
+        "submitted_forward": payload["submitted_forward"],
+        "parameter_revision": payload["parameter_revision"],
+        "sites": sites,
+        "copy_word_differences": _copy_differences(raw),
+        **extra,
+    }
+
+
+def read_bytes(path, expected, limit):
+    require(type(limit) is int and limit > 0, "invalid byte limit")
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    require(0 < len(raw) <= limit, f"empty diagnostic or input exceeds {limit} bytes")
+    digest = hashlib.sha256(raw).hexdigest()
+    require(expected is None or digest == expected, "input SHA-256 mismatch")
+    return digest, raw
+
+
+def decode_payload(raw):
+    def fields(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "duplicate JSON field")
+        return obj
+
+    def invalid(constant):
+        raise ValueError("nonfinite JSON literal: " + constant)
+
+    def finite(token):
+        value = float(token)
+        require(math.isfinite(value), "nonfinite JSON number")
+        return value
+
+    return json.loads(raw, object_pairs_hook=fields, parse_constant=invalid, parse_float=finite)
+
+
+def read_payload(path, expected=None):
+    digest, raw = read_bytes(path, expected, MAX_INPUT)
+    return digest, decode_payload(raw)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path)
+    parser.add_argument(
+        "--block", type=int, help="defaults to the captured block, or 0 in a graph capture"
+    )
+    parser.add_argument("--batch", type=int, default=0)
+    parser.add_argument("--position", type=int, default=0)
+    parser.add_argument(
+        "--check-attention-values",
+        action="store_true",
+        help="compare the output projection input to the causal prefix of V (graph captures only)",
+    )
+    parser.add_argument(
+        "--compare-feed-channels",
+        type=int,
+        nargs=2,
+        metavar=("ACTIVATION", "PARAMETER"),
+        help="compare every position of --batch to one channel vector in the same saved feed graph",
+    )
+    parser.add_argument(
+        "--head-position-spans",
+        type=int,
+        metavar="ACTIVATION",
+        help="read each head channel's range over every position of --batch (0 is the head input)",
+    )
+    parser.add_argument(
+        "--head-input-rms",
+        action="store_true",
+        help="report the smallest and largest centered row RMS at the head input in --batch",
+    )
+    parser.add_argument(
+        "--check-residual-adds",
+        action="store_true",
+        help="compare both residual sums and copies over --batch (edge captures only)",
+    )
+    parser.add_argument(
+        "--paired-input-scales",
+        type=float,
+        nargs=2,
+        metavar=("FEED_EPS", "HEAD_EPS"),
+        help="minimize the same-position product of final feed and head normalization denominators",
+    )
+    parser.add_argument("--expect-sha256", help="optional digest of the exact input bytes")
+    args = parser.parse_args()
+    try:
+        digest, payload = read_payload(args.input, args.expect_sha256)
+        out = summarize(
+            payload,
+            block=args.block,
+            batch=args.batch,
+            position=args.position,
+            compare_feed_channels_at=args.compare_feed_channels,
+            head_position_spans_at=args.head_position_spans,
+            head_input_rms=args.head_input_rms,
+            check_residual_adds=args.check_residual_adds,
+            check_attention_values=args.check_attention_values,
+            paired_input_scales=args.paired_input_scales,
+        )
+    except (OSError, ValueError, RecursionError) as error:
+        parser.exit(2, f"invalid diagnostic: {error}\n")
+    out["input_sha256"] = digest
+    print(json.dumps(out, sort_keys=True, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

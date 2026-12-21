@@ -7,6 +7,8 @@ use crate::{
 };
 use thiserror::Error;
 
+pub mod normalized_linear_trace;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParameterRole {
     Weight,

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {assert, cpuChecks} from './byte_lm_boundaries.mjs';
+import {feedVjpCpuChecks} from './byte_lm_feed_vjp.mjs';
 import {selectionChecks} from './byte_lm_selection.mjs';
 
 const [modulePath, fixturePath, features, selectionMode] = process.argv.slice(2);
@@ -22,6 +23,7 @@ assert((typeof M.ByteCorpusStudy.prototype.advanceWebGpu === 'function') === gpu
 assert((typeof M.ByteCorpusServingGate.prototype.bootstrapWebGpu === 'function') === gpu, 'gate feature mismatch');
 const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
 const checks = await cpuChecks(M, fixture);
+checks.push(await feedVjpCpuChecks(M, fixture, gpu));
 const selection = selectionMode === 'selection' || fixture.selection
   ? await selectionChecks(M, fixture.selection) : undefined;
 console.log(JSON.stringify({schema: 'spiraltorch.packaged_byte_mlops.cpu.' + (selection ? 'v2' : 'v1'),

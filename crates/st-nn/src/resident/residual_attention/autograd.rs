@@ -6,7 +6,7 @@ use st_backend_wgpu::{
     resident_matmul::{MatmulAccumulation, MatmulKernel, MatmulTile},
     resident_tensor::{ResidentTensor, TensorDevice, TensorError},
     resident_training::{
-        graph::{GraphForward, ResidentGraphAutograd},
+        graph::{ForwardValueSource, GraphForward, GraphGradients, ResidentGraphAutograd},
         TrainingError,
     },
     runtime::WgpuRuntime,
@@ -218,16 +218,50 @@ impl ResidualAutograd {
         })
     }
 
+    pub(crate) fn residual_value_sources<'a>(
+        &'a self,
+        tape: &'a ResidualTape,
+    ) -> Result<[ForwardValueSource<'a>; 6], TrainingError> {
+        use ForwardValueSource::{BoundInput, Tensor};
+        // Both adds produce contiguous tensors. The graph already keeps their
+        // original storage alive separately from the bound activation copies.
+        Ok([
+            ForwardValueSource::input_source(&self.pre, &tape.pre)?,
+            Tensor(tape.attention.prediction()),
+            ForwardValueSource::input_source(&self.feed_forward, &tape.feed_forward)?,
+            BoundInput(&self.feed_forward, &tape.feed_forward),
+            Tensor(tape.feed_forward.prediction()),
+            Tensor(tape.prediction()),
+        ])
+    }
+
+    pub(crate) fn pre_input_source<'a>(&'a self, tape: &'a ResidualTape) -> ForwardValueSource<'a> {
+        ForwardValueSource::BoundInput(&self.pre, &tape.pre)
+    }
+
     pub(crate) fn backward(
         &mut self,
         tape: &ResidualTape,
         cotangent: &ResidentTensor,
     ) -> Result<ResidualGradients, InferenceError> {
+        self.backward_with_feed(tape, cotangent, ResidentGraphAutograd::backward)
+    }
+
+    pub(crate) fn backward_with_feed(
+        &mut self,
+        tape: &ResidualTape,
+        cotangent: &ResidentTensor,
+        feed_vjp: impl FnOnce(
+            &mut ResidentGraphAutograd,
+            &GraphForward,
+            &ResidentTensor,
+        ) -> Result<GraphGradients, TrainingError>,
+    ) -> Result<ResidualGradients, InferenceError> {
         let guarded = self
             .tensor_device()
             .guard_together(&[cotangent, tape.prediction()])?;
         let cotangent = &guarded[0];
-        let feed_forward = self.feed_forward.backward(&tape.feed_forward, cotangent)?;
+        let feed_forward = feed_vjp(&mut self.feed_forward, &tape.feed_forward, cotangent)?;
         let residual = cotangent.residual_add(feed_forward.input_gradient())?;
         let attention = self.attention.backward(&tape.attention, &residual)?;
         let pre = self.pre.backward(&tape.pre, &attention.input)?;

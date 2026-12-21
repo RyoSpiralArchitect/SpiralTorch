@@ -557,7 +557,35 @@ impl ByteDecoderCheckpoint {
     }
 
     pub fn to_json(&self) -> Result<String, InferenceError> {
-        let model = ModelRecord::from_plan(&self.plan)?;
+        self.encode_json(ModelRecord::from_plan(&self.plan)?)
+    }
+
+    /// Check the independent report readback in owner order before emitting
+    /// the checkpoint. Do not compare rounded JSON numbers or flatten tensors.
+    #[cfg(any(feature = "wgpu", test))]
+    pub(in crate::resident) fn to_json_matching_readback(
+        &self,
+        reported: &[Vec<f32>],
+    ) -> Result<String, InferenceError> {
+        let mut model = ModelRecord::from_plan(&self.plan)?;
+        let mut tensors = reported.iter();
+        if model.values_mut().any(|saved| {
+            !tensors.next().is_some_and(|values| {
+                saved
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(values.iter().map(|x| x.to_bits()))
+            })
+        }) || tensors.next().is_some()
+        {
+            return Err(InferenceError::ByteDecoder(
+                "checkpoint parameter bits differ from report readback",
+            ));
+        }
+        self.encode_json(model)
+    }
+
+    fn encode_json(&self, model: ModelRecord) -> Result<String, InferenceError> {
         Ok(serde_json::to_string(&CheckpointRecord {
             schema: self.schema(&model).to_owned(),
             model_schema: self

@@ -9,6 +9,10 @@ use st_nn::resident::{
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
+mod feed_vjp;
+#[cfg(feature = "webgpu")]
+pub use feed_vjp::WasmByteFeedVjpObservation;
+pub use feed_vjp::WasmByteFeedVjpSelection;
 #[cfg(feature = "webgpu")]
 mod gpu;
 #[cfg(feature = "webgpu")]
