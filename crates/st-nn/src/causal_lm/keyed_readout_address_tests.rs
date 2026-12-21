@@ -45,14 +45,23 @@ fn prefix_key_spans_require_both_bound_observations_strictly_before_the_cue() {
     )
     .unwrap()
     .with_suffix_readout(Position, Scope)
-    .unwrap()
-    .with_suffix_value_spans(0, 6, 2, true)
     .unwrap();
+    let observed = role
+        .with_observed_suffix_key_value_readout([0, 2], Aligned, CausalLmSuffixKeyValueInit::Keep)
+        .unwrap();
+    let observed_spans = observed.with_suffix_value_spans(0, 6, 2, true).unwrap();
+    let role = role.with_suffix_value_spans(0, 6, 2, true).unwrap();
     let strict = role.with_span_prefix_keys(true).unwrap();
     for v in &views[..3] {
         assert!(role.role_logits(v).is_ok());
         assert!(strict.role_logits(v).is_err());
+        assert!(v.observed_suffix_bound_keys().is_err());
+        assert!(observed.role_logits(v).is_err());
+        assert!(observed_spans.role_logits(v).is_err());
     }
+    assert!(views[3].observed_suffix_bound_keys().is_ok());
+    assert!(observed.role_logits(&views[3]).is_ok());
+    assert!(observed_spans.role_logits(&views[3]).is_ok());
     let fork = m
         .prepare_bound_role_prefix(SITE, &ids[..3], CAP, binding)
         .unwrap()
@@ -62,6 +71,73 @@ fn prefix_key_spans_require_both_bound_observations_strictly_before_the_cue() {
         strict.role_logits(&views[3]).unwrap(),
         strict.role_logits(&fork).unwrap()
     );
+}
+#[test]
+fn tail_values_cannot_select_their_own_header_keys() {
+    let m = model();
+    for first in [2, 3] {
+        let view = m
+            .prepare_bound_role_readout(
+                SITE,
+                &[2, 2, 5, 3, first, 6, 5, 6],
+                CAP,
+                CausalLmTokenCueRoute {
+                    position: 0,
+                    ..route()
+                },
+                CausalLmRoleBinding {
+                    positions: [4, 6],
+                    axes: vec![0, 1, 2, 3],
+                },
+            )
+            .unwrap();
+        assert!(view.observed_suffix_bound_keys().is_err());
+    }
+}
+#[test]
+fn cue_position_changes_a_physical_address_but_cache_segmentation_does_not() {
+    let m = model();
+    let p = prefix(&m);
+    let ids = [2, 2, 5, 2, 4, 6, 1, 6];
+    let [a, b] = [3, 4].map(|position| {
+        p.bind_suffix(
+            &ids,
+            CausalLmTokenCueRoute {
+                position,
+                ..route()
+            },
+        )
+        .unwrap()
+    });
+    let split = p
+        .bind_suffix(&ids[..2], route())
+        .unwrap()
+        .with_suffix(&ids[2..])
+        .unwrap();
+    let parent = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&a, &b],
+        &[0.; 4],
+        &[0.; 16],
+        1.,
+        CausalLmRoleSite::Residual,
+    )
+    .unwrap();
+    let role = parent
+        .with_suffix_readout(Position, Scope)
+        .unwrap()
+        .with_suffix_key_value_readout([1, 2], [0, 2], Aligned)
+        .unwrap();
+    let ray = set_gains(&parent.with_source_plane().unwrap(), [0.5, -0.375]);
+    let rows = [&a, &b, &split].map(|v| case(v, 4));
+    for (other, valid) in [(1, true), (2, false)] {
+        let pair = [&rows[0], &rows[other]];
+        assert_eq!(
+            role.propose_suffix_address_step(&pair, 0.125, CausalLmSuffixAddressFit::Joint)
+                .is_ok(),
+            valid
+        );
+        assert_eq!(ray.fit_source_plane_radius(&pair, 2., 0.).is_ok(), valid);
+    }
 }
 #[test]
 fn projected_fit_keeps_raw_credit_and_rejects_non_address_wires() {

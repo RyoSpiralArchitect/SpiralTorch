@@ -1726,7 +1726,13 @@ impl NativeCausalLmBoundRoleArtifact {
             .map_err(js_error)
     }
     #[wasm_bindgen(js_name=withSourcePlaneTurn)]
-    pub fn with_source_plane_turn(&self, turns: f64) -> Result<Self, JsValue> {
+    pub fn with_source_plane_turn(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] turns: &JsValue,
+    ) -> Result<Self, JsValue> {
+        let turns = turns
+            .as_f64()
+            .ok_or_else(|| js_error("source-plane turn must be a number"))?;
         self.0
             .with_source_plane_turn(turns)
             .map(Self)
@@ -2130,8 +2136,11 @@ impl NativeCausalLmBoundRoleArtifact {
         cases: &NativeCausalLmBoundRoleNllCases,
         ab_positive: &Uint32Array,
         fit: &str,
-        max_distance: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
     ) -> Result<NativeCausalLmBoundRoleReleaseUpdate, JsValue> {
+        let max_distance = max_distance
+            .as_f64()
+            .ok_or_else(|| js_error("role distance must be a number"))?;
         let fit = st_nn::causal_lm::CausalLmCrossedPlaneFit::from_name(fit).map_err(js_error)?;
         let (samples, prompt) = cases.crossed(ab_positive)?;
         let u = self

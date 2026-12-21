@@ -29,6 +29,13 @@ try{
  }
  own(a.proposeCrossedFirstStep(crossed,prompt,0.5,0));
  own(a.proposeCrossedFirstOutsideStep(crossed,prompt,0.5,'hardest',0.25,0));
+ const plane=own(a.withSourcePlane());
+ assert.equal(own(plane.withSourcePlaneTurn(0.25)).artifactId,plane.artifactId);
+ own(plane.proposeCrossedSourcePlaneStep(crossed,prompt,'factorized',0));
+ for(const bad of [false,'0.25',null]){
+   assert.throws(()=>plane.withSourcePlaneTurn(bad),/turn must be a number/);
+   assert.throws(()=>plane.proposeCrossedSourcePlaneStep(crossed,prompt,'full',bad),/distance must be a number/);
+ }
  for(const bad of [true,'0.5',null]){
    assert.throws(()=>a.proposeCrossedFirstStep(crossed,prompt,bad,0),/mix must be a number/);
    assert.throws(()=>a.proposeCrossedFirstStep(crossed,prompt,0,bad),/distance must be a number/);

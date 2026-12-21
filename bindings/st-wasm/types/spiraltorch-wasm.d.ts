@@ -820,6 +820,7 @@ declare module "spiraltorch-wasm" {
         readonly features: Float32Array;
         readonly cacheValues: number;
         bindSuffix(suffix: Uint32Array, routeJson: string): NativeCausalLmBoundRoleReadout;
+        bindSuffixFromPrefixKeys(suffix: Uint32Array, position: number): NativeCausalLmBoundRoleReadout;
         probeSuffixPositions(suffix: Uint32Array, positionIds: Uint32Array, routeJson: string): NativeCausalLmPositionedRoleProbe;
         prepareSuffixPositionPair(suffix: Uint32Array, left: Uint32Array, right: Uint32Array, targetId: number, routeJson: string): NativeCausalLmSuffixPositionPair;
         prepareSuffixKeySwapPair(suffix: Uint32Array, planJson: string): NativeCausalLmSuffixKeySwapPair;
@@ -960,6 +961,12 @@ declare module "spiraltorch-wasm" {
         readonly sourcePlaneGains: Float32Array | undefined;
         readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail' | undefined;
         withSourcePlaneScale(factor: number): NativeCausalLmBoundRoleArtifact;
+        proposeCrossedSourcePlaneStep(cases: NativeCausalLmBoundRoleNllCases, abPositive: Uint32Array, fit: "full" | "factorized", maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSpanTrajectoryStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, fit: "full_answer" | "first_token"): NativeCausalLmBoundRoleReleaseUpdate;
+        withSourcePlaneTurn(turns: number): NativeCausalLmBoundRoleArtifact;
+        withSpanPrefixKeys(enabled?: boolean | null): NativeCausalLmBoundRoleArtifact;
+        withSuffixValueSpans(start: number, delimiter: number, maxTokens: number, follow?: boolean | null): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixValueSpans(): NativeCausalLmBoundRoleArtifact;
         withSourcePlaneScope(scope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail'): NativeCausalLmBoundRoleArtifact;
         withSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
         withSuffixOccurrenceOrderControl(): NativeCausalLmBoundRoleArtifact;

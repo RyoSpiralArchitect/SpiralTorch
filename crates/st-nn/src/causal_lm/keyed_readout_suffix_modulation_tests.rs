@@ -183,6 +183,44 @@ fn continuous_scope_uses_the_embedding_bisector_not_just_cue_id_or_sign() {
         .prepare_bound_role_prefix(SITE, &[7, 1, 4], CAP, b)
         .unwrap();
     let first = prefix.bind_suffix(&[3, 6, 10, 8, 10], route).unwrap();
+    let saturated = prefix
+        .bind_suffix(
+            &[3, 6, 10, 8, 10],
+            CausalLmTokenCueRoute {
+                positive_id: 9,
+                negative_id: 2,
+                ..route
+            },
+        )
+        .unwrap();
+    let parent = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&first, &saturated],
+        &[0.; 4],
+        &[0.; 16],
+        1.,
+        CausalLmRoleSite::Residual,
+    )
+    .unwrap();
+    let rows = [case(&first, 6), case(&saturated, 6)];
+    let batch = rows.each_ref();
+    let ray = set_gains(&parent.with_source_plane().unwrap(), [0.5, 0.125]);
+    for scope in [
+        CausalLmSourcePlaneScope::Continuous,
+        CausalLmSourcePlaneScope::CueAnchors,
+    ] {
+        let taps = parent.with_suffix_readout(Position, scope).unwrap();
+        let fit = taps.propose_suffix_readout_step(&batch, 0.125);
+        let radius = ray
+            .with_source_plane_scope(scope)
+            .unwrap()
+            .fit_source_plane_radius(&batch, 2., 0.);
+        if scope == CausalLmSourcePlaneScope::CueAnchors {
+            assert_eq!(fit.unwrap().report.active_cases, 1);
+            assert!(radius.is_ok());
+        } else {
+            assert!(fit.is_err() && radius.is_err());
+        }
+    }
     let zero = residual(&first)
         .with_suffix_readout(Position, CausalLmSourcePlaneScope::Continuous)
         .unwrap();

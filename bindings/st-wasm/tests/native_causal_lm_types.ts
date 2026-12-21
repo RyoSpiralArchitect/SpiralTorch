@@ -5,6 +5,19 @@ import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';
+import type {NativeCausalLmBoundRolePrefix, NativeCausalLmSourceRadiusCases} from 'spiraltorch-wasm';
+export function sourceGeometry(a: NativeCausalLmBoundRoleArtifact, prefix: NativeCausalLmBoundRolePrefix,
+    bank: NativeCausalLmBoundRoleNllCases, spans: NativeCausalLmSourceRadiusCases, prompt: Uint32Array): void {
+    prefix.bindSuffixFromPrefixKeys(prompt, 3).free();
+    a.withSourcePlaneTurn(-0.25).free();
+    a.proposeCrossedSourcePlaneStep(bank, prompt, "factorized", 0.125).free();
+    const role = a.withSuffixValueSpans(0, 6, 2, true);
+    try {
+        role.withSpanPrefixKeys(true).free();
+        role.proposeSpanTrajectoryStep(spans, 0.125, "full_answer").free();
+        role.withoutSuffixValueSpans().free();
+    } finally { role.free(); }
+}
 export function successorCredit(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string {
     const step = c.proposeSuccessorCredit(a, '{"rivals":1,"mix":0.5}', 1/64);
     try {const role=step.takeArtifact(); try{return step.reportJson();} finally {role?.free();}}
