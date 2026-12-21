@@ -296,7 +296,7 @@ class ServingRuntime(unittest.TestCase):
         envelope["model_json"] = json.dumps(model)
         raw = json.dumps(envelope)
         invalid = st.nn.ByteCorpusModelArtifact.from_json(raw, expected_id="sha256:" + hashlib.sha256(raw.encode()).hexdigest())
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, r'cohort "default": candidate batch 1/2 readback: .*non-finite'):
             serving.prepare_candidate(invalid)
         self.assertEqual(serving.artifact_id, self.initial.artifact_id)
         self.assertEqual(serving.generation, 0)
