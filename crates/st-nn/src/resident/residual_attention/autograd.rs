@@ -34,6 +34,11 @@ impl ResidualTape {
             ("output", self.prediction()),
         ]
     }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::resident) fn retained_heads(&self) -> (&ResidentTensor, Option<&ResidentTensor>) {
+        self.attention.retained_heads()
+    }
 }
 
 pub(crate) struct ResidualGradients {
@@ -52,6 +57,11 @@ pub(crate) struct ResidualAutograd {
 }
 
 impl ResidualAutograd {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::resident) fn retain_merged_for_test(&mut self) {
+        self.attention.retain_merged_for_test = true;
+    }
+
     pub(crate) fn new(
         plan: &ResidualAttentionPlan,
         runtime: WgpuRuntime,
