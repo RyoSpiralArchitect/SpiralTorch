@@ -4,6 +4,56 @@ import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
 import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
+import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';
+export function successorCredit(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string {
+    const step = c.proposeSuccessorCredit(a, '{"rivals":1,"mix":0.5}', 1/64);
+    try {const role=step.takeArtifact(); try{return step.reportJson();} finally {role?.free();}}
+    finally {step.free();}
+}
+export function witnessed(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact, l: NativeCausalLmPreparedBoundRoleContinuation, r: NativeCausalLmPreparedBoundRoleContinuation): string {
+    const step=c.proposeWitnessedSuccessorCredit(a,l,r,'{"rivals":1,"mix":0.5}',1/64);
+    try {const role=step.takeArtifact();try{return step.reportJson();}finally{role?.free();}}
+    finally {step.free();}
+}
+export function finiteTrialIds(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string[] {
+    const trials = c.decisionGradientTrials(a, 1, '{"rivals":1,"mix":0.5}', 1/64);
+    if (!trials) return [];
+    try { return Object.values(trials).map(x => x.artifactId); }
+    finally { for (const t of Object.values(trials)) t.free(); }
+}
+export function gradientComponents(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string {
+    return c.decisionGradientComponentsJson(a, '{"rivals":1,"mix":0.5}');
+}
+import type {NativeCausalLmBoundRoleNllCases} from 'spiraltorch-wasm';
+import type {AutogradTensor} from 'spiraltorch-wasm';
+
+export function crossedTraining(x: AutogradTensor, a: NativeCausalLmBoundRoleArtifact,
+    bank: NativeCausalLmBoundRoleNllCases, prompt: Uint32Array,
+    one: NativeCausalLmPreparedBoundRoleContinuation, two: NativeCausalLmPreparedBoundRoleContinuation,
+    plan: string): number {
+    const loss: AutogradTensor = x.crossedRoleLoss(0, 1);
+    loss.free();
+    one.proposeRoleDoublet(two, a, plan).free();
+    a.proposeCrossedFirstStep(bank, prompt, 0.5, 1 / 64).free();
+    a.proposeCrossedFirstOutsideStep(bank, prompt, 0.5, "hardest", 0.25, 1 / 64).free();
+    return x.crossedRoleContrast(0, 1).binding;
+}
+
+export function rivalTransition(sample: NativeCausalLmPreparedBoundRoleContinuation, origin: NativeCausalLmBoundRoleArtifact, trial: NativeCausalLmBoundRoleArtifact): string {
+    return sample.compareDecisionRivalsJson(origin, trial, 2);
+}
+
+export function continuationAlternatives(artifact: NativeCausalLmBoundRoleArtifact, bank: NativeCausalLmBoundRoleNllCases, plan: string): string[] {
+    const {full, membership, conditional} = artifact.proposeContinuationNllAlternatives(bank, plan);
+    try { return [full.reportJson(), membership.reportJson(), conditional.reportJson()]; }
+    finally { full.free(); membership.free(); conditional.free(); }
+}
+
+export function compareSourceObjectives(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact, forms: Uint32Array): string[] {
+    const updates = c.proposeSourcePlaneAlternatives(a, forms, 1/8);
+    try { return [updates.full.reportJson(), updates.membership.reportJson(), updates.conditional.reportJson()]; }
+    finally { for (const update of Object.values(updates)) update.free(); }
+}
 
 export function pairedRoleScore(report: PairedRoleCueGradient): [number, boolean] {
     const {half_difference, gaps} = report.score;
@@ -90,7 +140,8 @@ export function boundRoleCursor(model: NativeCausalLm, path: string, ids: Uint32
     try {
         const cursor = artifact.generator(readout, ids, configJson);
         try {
-            const sample: string | undefined = cursor.stepJson();
+            const step: [string, Float32Array] | undefined = cursor.stepWithLogits();
+            const sample: string | undefined = step?.[0];
             const checkpoint: CausalLmBoundRoleGenerationCheckpoint = cursor.checkpoint();
             try {
                 const restored = artifact.restoreGenerator(readout, checkpoint.payload, checkpoint.id, ids);

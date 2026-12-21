@@ -24,7 +24,16 @@ export class BoundRoleGenerationComparison {
 
   // Keep configJson verbatim: a Rust u64 seed need not be a safe JS integer.
   // A finished arm contributes null while its peers continue on their own IDs.
-  *steps(readout, promptIds, configJson) {
+  steps(readout, promptIds, configJson) {
+    return this.#stream(readout, promptIds, configJson, false);
+  }
+
+  // Opt in to full vocabulary rows; the usual comparison transfers none.
+  stepsWithLogits(readout, promptIds, configJson) {
+    return this.#stream(readout, promptIds, configJson, true);
+  }
+
+  *#stream(readout, promptIds, configJson, capture) {
     if (!this.#roles.size) throw Error('bound role comparison has been freed');
     if (!(promptIds instanceof Uint32Array) || promptIds.length !== readout.tokenCount) {
       throw Error('prompt must contain the prepared readout history');
@@ -43,6 +52,10 @@ export class BoundRoleGenerationComparison {
         for (const [arm, cursor] of cursors) {
           if (cursor.finished) {
             row[arm] = null;
+          } else if (capture) {
+            const [json, logits] = cursor.stepWithLogits();
+            row[arm] = {report: JSON.parse(json), logits};
+            active = true;
           } else {
             row[arm] = JSON.parse(cursor.stepJson());
             active = true;

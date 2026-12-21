@@ -15,6 +15,7 @@ use st_core::inference::token_decoding::{
     greedy_token_id_f32, TokenDecision, TokenDecodingConfig, TokenDistribution, TokenSelection,
     MAX_HISTORY,
 };
+use st_tensor::Tensor;
 use std::sync::Arc;
 
 #[path = "bound_generation_checkpoint.rs"]
@@ -281,22 +282,34 @@ impl NativeCausalLmBoundRoleGenerator {
     }
 
     pub fn step(&mut self) -> CausalLmResult<Option<CausalLmBoundRoleGenerationStep>> {
-        Ok(self
-            .advance_one(true)?
-            .map(|d| CausalLmBoundRoleGenerationStep {
-                step: self.generated_ids().len(),
-                token_id: d.token_id,
-                logit: f64::from(d.raw_logit),
-                evaluated_tokens: self.evaluated_token_count(),
-                finish_reason: self.finish_reason(),
-                decoding: d.decoding,
-                sampling_uniform: d.uniform,
-                role_scale: d.role_scale.map(f64::from),
-            }))
+        Ok(self.step_with_logits()?.map(|(report, _)| report))
+    }
+
+    /// Advance once and return the exact (1, vocabulary) f32 row used to choose
+    /// the token, after role release and before decoding filters or sampling.
+    /// The caller owns the row; the cursor and its checkpoint never retain it.
+    pub fn step_with_logits(
+        &mut self,
+    ) -> CausalLmResult<Option<(CausalLmBoundRoleGenerationStep, Tensor)>> {
+        Ok(self.advance_one(true)?.map(|(d, logits)| {
+            (
+                CausalLmBoundRoleGenerationStep {
+                    step: self.generated_ids().len(),
+                    token_id: d.token_id,
+                    logit: f64::from(d.raw_logit),
+                    evaluated_tokens: self.evaluated_token_count(),
+                    finish_reason: self.finish_reason(),
+                    decoding: d.decoding,
+                    sampling_uniform: d.uniform,
+                    role_scale: d.role_scale.map(f64::from),
+                },
+                logits,
+            )
+        }))
     }
 
     pub fn step_token_id(&mut self) -> CausalLmResult<Option<usize>> {
-        Ok(self.advance_one(false)?.map(|d| d.token_id))
+        Ok(self.advance_one(false)?.map(|(d, _)| d.token_id))
     }
 
     /// Append up to count decisions, committing none if any query or score fails.
@@ -318,7 +331,7 @@ impl NativeCausalLmBoundRoleGenerator {
         Ok(ids)
     }
 
-    fn advance_one(&mut self, reported: bool) -> CausalLmResult<Option<Decision>> {
+    fn advance_one(&mut self, reported: bool) -> CausalLmResult<Option<(Decision, Tensor)>> {
         if self.finished() {
             return Ok(None);
         }
@@ -334,7 +347,7 @@ impl NativeCausalLmBoundRoleGenerator {
             None => self.readout.clone(),
         };
         let c = &self.cue;
-        let (_, logits) = c.mixed.at_decision(completed).project_at(
+        let (_, scores) = c.mixed.at_decision(completed).project_at(
             &next,
             &c.shared,
             c.gain,
@@ -342,7 +355,7 @@ impl NativeCausalLmBoundRoleGenerator {
             role_scale,
             &mut self.release_scratch,
         )?;
-        let logits = logits.data();
+        let logits = scores.data();
         let (id, decoding, uniform) = match &self.decoding {
             Some(p) if reported || p.config.selection == TokenSelection::Sample => {
                 let (decision, uniform) =
@@ -367,12 +380,15 @@ impl NativeCausalLmBoundRoleGenerator {
         self.tokens.try_reserve(1)?;
         self.tokens.push(id);
         self.readout = next;
-        Ok(Some(Decision {
-            token_id: id,
-            raw_logit: logits[id],
-            decoding,
-            uniform,
-            role_scale,
-        }))
+        Ok(Some((
+            Decision {
+                token_id: id,
+                raw_logit: logits[id],
+                decoding,
+                uniform,
+                role_scale,
+            },
+            scores,
+        )))
     }
 }

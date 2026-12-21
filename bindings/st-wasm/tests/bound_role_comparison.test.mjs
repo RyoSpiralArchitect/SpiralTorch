@@ -17,6 +17,9 @@ function fixture(fail = '', onOpen = () => {}) {
         return {
           get finished() { return step === (id === 'observed' ? 1 : 3); },
           stepJson() { return JSON.stringify({token_id: ++step}); },
+          stepWithLogits() {
+            return [JSON.stringify({token_id: ++step}), Float32Array.of(step, -step)];
+          },
           free() { released.push('cursor-' + id); },
         };
       },
@@ -56,6 +59,16 @@ test('partial construction, an invalid cursor, or a stopped consumer releases ow
   const it = early.steps(view, prompt, cfg); it.next(); it.return();
   assert.equal(f.released.length, 4);
   early.free();
+});
+
+test('optional score capture advances exactly once and keeps shorter arms null', () => {
+  const f = fixture(), c = new Comparison(f.base, 1);
+  try {
+    const rows = [...c.stepsWithLogits(view, prompt, cfg)];
+    assert.deepEqual(rows.map(r => r.observed?.report.token_id ?? null), [1, null, null]);
+    assert.deepEqual(rows.map(r => [...r.dense.logits]), [[1, -1], [2, -2], [3, -3]]);
+    assert.equal(f.released.length, 4);
+  } finally { c.free(); }
 });
 
 test('snapshots a prompt before native allocation can detach its backing buffer', () => {
