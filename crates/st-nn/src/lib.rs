@@ -53,6 +53,7 @@ pub mod mixed_precision;
 pub mod module;
 pub mod optim;
 pub mod plan;
+pub mod query_mixture;
 pub mod resident;
 pub mod roundtable;
 pub mod schedule;

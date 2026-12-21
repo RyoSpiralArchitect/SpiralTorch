@@ -35,7 +35,11 @@ impl CausalLmCreditWitnessScore {
     }
 
     fn protects(&self, baseline: &Self) -> bool {
-        self.mean_nll <= baseline.mean_nll && self.second_nll < baseline.second_nll
+        self.mean_nll <= baseline.mean_nll
+            && super::loss_guard::protects_successor(
+                [baseline.first_nll, baseline.second_nll],
+                [self.first_nll, self.second_nll],
+            )
     }
 }
 
@@ -78,10 +82,9 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
         max_distance: f64,
     ) -> CausalLmResult<CausalLmWitnessCreditUpdate> {
         use CausalLmSuccessorCreditChoice::*;
-        if witnesses[0].training_example_id() == witnesses[1].training_example_id()
-            || witnesses
-                .iter()
-                .any(|w| w.training_example_id() == self.training_example_id())
+        if witnesses[0].same_observation(witnesses[1])?
+            || witnesses[0].same_observation(self)?
+            || witnesses[1].same_observation(self)?
         {
             return Err("credit witnesses and source must be distinct preparations".into());
         }

@@ -91,6 +91,8 @@ pub use source_learning::{
 };
 #[path = "bound_centered_decision.rs"]
 mod centered_decision;
+#[path = "bound_loss_guard.rs"]
+mod loss_guard;
 use super::decision_landmarks::StoredLandmarks;
 pub use centered_decision::{
     CausalLmCenteredPairReport, CausalLmCenteredPairScore, CausalLmCenteredPairUpdate,
@@ -841,6 +843,13 @@ impl NativeCausalLmBoundRoleArtifact {
         let (r, binding) = readout.layout();
         let cue = r.role_route()?;
         let key = route_key(&cue.selector);
+        if self
+            .payload
+            .suffix_readout
+            .is_some_and(|s| s.uses_observed_keys())
+        {
+            readout.require_prefix_observations(cue.selector.position)?;
+        }
         let route_allowed = if self
             .payload
             .suffix_readout
@@ -872,6 +881,49 @@ impl NativeCausalLmBoundRoleArtifact {
             || !route_allowed
         {
             return Err("bound role artifact readout runtime, binding or route mismatch".into());
+        }
+        Ok(())
+    }
+
+    // These banks require one parent binding and one target. Cue position
+    // controls the header offsets; cache segment boundaries and foils do not.
+    fn require_distinct_observations(
+        &self,
+        cases: &[&NativeCausalLmPreparedBoundRoleContinuation],
+    ) -> CausalLmResult<()> {
+        let mut seen = std::collections::HashSet::with_capacity(cases.len());
+        for row in cases {
+            let (origin, _, target) = row.point(1)?;
+            let cue = origin.layout().0.role_route()?;
+            let tail = origin.post_cue_tail_repeated(cue.selector.position);
+            // Equal, saturated cue coordinates need not activate the same scopes.
+            let plane = self
+                .payload
+                .source_plane
+                .is_some_and(|p| p.scope.accepts(cue, tail));
+            let suffix = self.payload.suffix_readout.is_some_and(|s| {
+                let repeated = if s.value_spans.is_some() {
+                    Some(false)
+                } else {
+                    tail
+                };
+                s.scope.accepts(cue, repeated)
+            });
+            let key = (
+                origin.preparation_digests().0,
+                cue.selector.position,
+                if cue.scale == 0. {
+                    0
+                } else {
+                    cue.scale.to_bits()
+                },
+                plane,
+                suffix,
+                target.token_id,
+            );
+            if !seen.insert(key) {
+                return Err("duplicate bound role training observation".into());
+            }
         }
         Ok(())
     }

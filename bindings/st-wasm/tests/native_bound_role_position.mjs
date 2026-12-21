@@ -18,6 +18,31 @@ try{
  assert.deepEqual(score.steps.map(x=>'competition' in x),[false,true]);
  assert.equal(score.mean_nll,JSON.parse(sample.scoreJson(a)).mean_nll);
  const bank=own(new M.NativeCausalLmBoundRoleNllCases());bank.add(sample);
+ const prompt=Uint32Array.from([...s.prefix,...s.suffix]);
+ const crossed=own(new M.NativeCausalLmBoundRoleNllCases());
+ for(const swap of [false,true])for(const positive of [true,false]){
+   const ids=prompt.slice(), [left,right]=s.binding.positions;
+   if(swap)[ids[left],ids[right]]=[ids[right],ids[left]];
+   ids[s.route.position]=positive?s.route.positive_id:s.route.negative_id;
+   const row=own(model.prepareBoundRoleReadout(s.path,ids,s.cap,wire(s.route),wire(s.binding)));
+   crossed.add(own(row.prepareContinuation(wire({targets:[{token_id:ids[positive?left:right]}]}))));
+ }
+ own(a.proposeCrossedFirstStep(crossed,prompt,0.5,0));
+ own(a.proposeCrossedFirstOutsideStep(crossed,prompt,0.5,'hardest',0.25,0));
+ const plane=own(a.withSourcePlane());
+ assert.equal(own(plane.withSourcePlaneTurn(0.25)).artifactId,plane.artifactId);
+ own(plane.proposeCrossedSourcePlaneStep(crossed,prompt,'factorized',0));
+ for(const bad of [false,'0.25',null]){
+   assert.throws(()=>plane.withSourcePlaneTurn(bad),/turn must be a number/);
+   assert.throws(()=>plane.proposeCrossedSourcePlaneStep(crossed,prompt,'full',bad),/distance must be a number/);
+ }
+ for(const bad of [true,'0.5',null]){
+   assert.throws(()=>a.proposeCrossedFirstStep(crossed,prompt,bad,0),/mix must be a number/);
+   assert.throws(()=>a.proposeCrossedFirstStep(crossed,prompt,0,bad),/distance must be a number/);
+   assert.throws(()=>a.proposeCrossedFirstOutsideStep(crossed,prompt,bad,'hardest',0.25,0),/mix must be a number/);
+   assert.throws(()=>a.proposeCrossedFirstOutsideStep(crossed,prompt,0,'hardest',bad,0),/weight must be a number/);
+   assert.throws(()=>a.proposeCrossedFirstOutsideStep(crossed,prompt,0,'hardest',0.25,bad),/distance must be a number/);
+ }
  const u=own(a.proposeContinuationNllStep(bank,wire({cases:[{}],max_distance:1/64}),undefined,obj));
  const rep=JSON.parse(u.reportJson());assert.deepEqual(rep.checks[0].before,score);
  const c=u.takeArtifact();assert.equal(!!c,rep.status==='accepted');if(c)own(c);

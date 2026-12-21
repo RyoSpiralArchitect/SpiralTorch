@@ -295,6 +295,29 @@ try {
   assert.notDeepEqual(raw(changed, 2), raw(landmarkBase, 2));
   assert.equal(own(changed.withoutDecisionLandmarks()).artifactId, landmarkBase.artifactId);
   assert.deepEqual(raw(own(changed.withDecisionLandmarkPolicy('angular', 'muted')), 2), raw(landmarkBase, 2));
+  // The actual first decision need not match the label used to train the anchor.
+  // Only two decisions fit here. Encode the first two scales of the four-step fade.
+  const prefixRelease = {hold_steps:1, fade_steps:1, final_scale:2 / 3};
+  const deployed = own(changed.generator(low, x, JSON.stringify({
+    max_new_tokens: 2, role_release: prefixRelease,
+  })));
+  const emitted = JSON.parse(deployed.stepJson());
+  assert.equal(emitted.role_scale, 1);
+  const initialRow = raw(changed, 1);
+  assert.equal(emitted.token_id, initialRow.indexOf(Math.max(...initialRow)));
+  assert.equal(emitted.logit, initialRow[emitted.token_id]);
+  const boundary = checkpoint(deployed);
+  const resumed = own(changed.restoreGenerator(low, boundary.payload, boundary.id, x));
+  const decision = JSON.parse(resumed.stepJson());
+  assert.deepEqual(decision, JSON.parse(deployed.stepJson()));
+  const teacher = anchor(emitted.token_id);
+  const expected = teacher.decisionLogits(changed, 2, decay);
+  assert.deepEqual(teacher.decisionLogits(changed, 2, JSON.stringify(prefixRelease)), expected);
+  assert.equal(decision.role_scale, measured.trial.role_scale);
+  assert.equal(decision.role_scale, Math.fround(2 / 3));
+  assert.equal(decision.token_id, expected.indexOf(Math.max(...expected)));
+  assert.equal(decision.logit, expected[decision.token_id]);
+
   const landCursor = own(changed.greedyGenerator(low, 2));
   step(landCursor);
   const landCut = checkpoint(landCursor);

@@ -189,11 +189,21 @@ impl NativeCausalLmBoundRoleReadout {
     /// No labels, declaration offsets, vocabulary scan or additional decode.
     pub fn observed_suffix_bound_keys(&self) -> CausalLmResult<CausalLmSuffixBoundKeys> {
         let cue = self.inner.role_route()?.selector.position;
+        self.require_prefix_observations(cue)?;
         Ok(CausalLmSuffixBoundKeys::resolve(
             self.header.observed(),
             self.token_count() - cue - 1,
             self.bound_token_ids(),
         ))
+    }
+
+    pub(super) fn require_prefix_observations(&self, cue: usize) -> CausalLmResult<()> {
+        if self.binding.positions.iter().any(|&p| p >= cue) {
+            return Err(
+                "observed suffix keys require both bindings strictly before the cue".into(),
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn post_cue_tail_repeated(&self, cue_position: usize) -> Option<bool> {

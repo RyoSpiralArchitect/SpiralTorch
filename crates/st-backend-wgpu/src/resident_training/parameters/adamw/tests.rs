@@ -1,5 +1,137 @@
 use super::*;
 
+use super::super::tests::stores;
+
+#[test]
+fn snapshots_require_complete_clean_revision_guards() {
+    let slot = vec![
+        0.25f32.to_bits().to_le(),
+        0.5f32.to_bits().to_le(),
+        1u32.to_le(),
+    ];
+    let decode = |sizes: &[usize], guards: Vec<Vec<u32>>| {
+        let mut data = vec![slot.clone(), slot.clone()];
+        data.extend(guards);
+        ResidentAdamWReadback::decode(
+            AdamWConfig::default(),
+            vec![vec![1], vec![]],
+            2,
+            sizes,
+            data,
+        )
+    };
+    for (sizes, guards) in [
+        (vec![1], vec![vec![0]]),
+        (vec![1, 2], vec![vec![0], vec![0, 0]]),
+    ] {
+        let state = decode(&sizes, guards).unwrap();
+        assert_eq!(state.slots[0].first, [0.25]);
+        assert_eq!(state.slots[1].steps, 1);
+    }
+    for (sizes, guards) in [
+        (vec![], vec![]),
+        (vec![1], vec![]),
+        (vec![0], vec![vec![]]),
+        (vec![2], vec![vec![0]]),
+        (vec![1], vec![vec![0], vec![0]]),
+        (vec![1], vec![vec![1]]),
+        (vec![1, 2], vec![vec![0], vec![0, INVALID_TENSOR_FLAG]]),
+    ] {
+        assert!(matches!(
+            decode(&sizes, guards),
+            Err(TrainingError::InvalidReadback)
+        ));
+    }
+}
+
+fn missing_stores() -> Vec<(&'static str, String)> {
+    let prepare = source(false);
+    let commit = source(true);
+    let clock = |src: &str, store: &str| {
+        assert_eq!(src.matches(store).count(), 1);
+        src.replace(store, &format!("if (p.index != 0u) {{ {store} }}"))
+    };
+    let mut faults = vec![("prepare", stores::omit_last_preparation(&prepare))];
+    faults.push(("commit", stores::omit_retirement(&commit)));
+    for store in [
+        "candidates[i] = bitcast<u32>(c.value);",
+        "candidates[p.len + i] = bitcast<u32>(c.first);",
+        "candidates[2u*p.len + i] = bitcast<u32>(c.second);",
+    ] {
+        faults.push(("prepare", stores::omit(prepare.clone(), store)));
+    }
+    faults.push((
+        "prepare",
+        clock(&prepare, "candidates[3u*p.len] = c.steps;"),
+    ));
+    for store in [
+        "output[i] = select(old[i], candidates[i], accepted);",
+        "next_state[i] = select(state[i], candidates[p.len + i], accepted);",
+        "next_state[p.len + i] = select(state[p.len + i], candidates[2u*p.len + i], accepted);",
+    ] {
+        faults.push(("commit", stores::omit(commit.clone(), store)));
+    }
+    faults.push((
+        "commit",
+        clock(
+            &commit,
+            "next_state[2u*p.len] = select(state[2u*p.len], candidates[3u*p.len], accepted);",
+        ),
+    ));
+    faults
+}
+
+#[test]
+fn adamw_store_fault_shaders_validate_without_a_device() {
+    for (_, text) in missing_stores() {
+        let module = naga::front::wgsl::parse_str(&text).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
+}
+
+#[test]
+fn adamw_store_faults_invalidate_both_receipts_and_the_next_lookup() {
+    let Some(runtime) = runtime::resident_test_runtime("parameters.adamw.stores") else {
+        return;
+    };
+    let device = TensorDevice::new(runtime).unwrap();
+    let gpu = device.runtime().context().device();
+    let seed = device.upload(&[1], &[1.]).unwrap();
+    let table = device.upload(&[257, 1], &[1.; 257]).unwrap();
+    for (entry, text) in missing_stores() {
+        let mut owner = ResidentParameters::new(vec![table.clone(), seed.clone()]).unwrap();
+        owner.enable_adamw(AdamWConfig::default()).unwrap();
+        let kernels = &mut owner.adamw.as_mut().unwrap().kernels;
+        if entry == "prepare" {
+            kernels.prepare = stores::replace_pipeline(gpu, &kernels.prepare_layout, text, entry);
+        } else {
+            kernels.commit = stores::replace_pipeline(gpu, &kernels.commit_layout, text, entry);
+        }
+        let gradients = owner
+            .snapshot()
+            .bind_gradients(vec![table.clone(), seed.clone()])
+            .unwrap();
+        let update = owner
+            .adamw(&gradients, AdamWStep::new(0.125, 0.).unwrap())
+            .unwrap();
+        let direct = owner.adamw_snapshot().unwrap().unwrap();
+        let retained = owner.retain_adamw_snapshot().unwrap();
+        stores::check_fault(&update, &owner, &seed);
+        drop(owner);
+        for snapshot in [direct, retained.snapshot().unwrap()] {
+            assert!(matches!(
+                snapshot.read(),
+                Err(TrainingError::InvalidReadback)
+            ));
+        }
+    }
+}
+
 mod checks {
     use crate as st_backend_wgpu;
     include!(concat!(
@@ -20,6 +152,24 @@ mod numerics_checks {
 fn adamw_shaders_validate() {
     for commit in [false, true] {
         let module = naga::front::wgsl::parse_str(&source(commit)).unwrap();
+        let entries = module
+            .entry_points
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.workgroup_size))
+            .collect::<Vec<_>>();
+        let has_candidate = module
+            .functions
+            .iter()
+            .any(|(_, f)| f.name.as_deref() == Some("adamw_candidate"));
+        if commit {
+            assert_eq!(entries, [("commit", [256, 1, 1])]);
+            assert!(!has_candidate);
+        } else {
+            assert_eq!(entries.len(), 2);
+            assert!(entries.contains(&("prepare", [256, 1, 1])));
+            assert!(entries.contains(&("decide", [1, 1, 1])));
+            assert!(has_candidate);
+        }
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
