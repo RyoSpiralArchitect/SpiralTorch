@@ -790,9 +790,12 @@ class BoundRoleTest(unittest.TestCase):
         self.assertEqual(decoded.role_parameters, role)
         self.assertEqual(decoded.to_json(), encoded)
         for readout in (a, b, seed.bind_suffix([9, 1], **route)):
+            self.assertIsNone(decoded.validate_origin(readout))
             self.assertEqual(decoded.role_logits(readout),
                              readout.role_logits(SHARED, role, 16, site="normalized"))
         wrong = self.readout(prefix + [9, 2], route=dict(route, position=5))
+        with self.assertRaisesRegex(ValueError, "binding or route mismatch"):
+            decoded.validate_origin(wrong)
         with self.assertRaisesRegex(ValueError, "binding or route mismatch"):
             decoded.role_logits(wrong)
         with self.assertRaisesRegex(ValueError, "ID mismatch"):

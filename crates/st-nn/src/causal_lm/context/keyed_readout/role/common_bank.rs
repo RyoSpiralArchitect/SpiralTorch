@@ -1,7 +1,7 @@
 //! Propose from every active margin, then score the actual stored displacement.
 use super::super::margin::{rounded_step, stored_distance};
-use super::common_direction::{search, DirectionRefusal, Search, MAX_SEARCH_STEPS};
-use super::paired_bank::validate_role_bank;
+use super::common_direction::{search, search_pairs, DirectionRefusal, Search, MAX_SEARCH_STEPS};
+use super::paired_bank::BankLayout;
 use super::paired_step::validate_role_step_radius;
 use super::*;
 
@@ -87,11 +87,34 @@ pub fn propose_paired_role_common_step(
     site: CausalLmRoleSite,
     max_distance: f64,
 ) -> CausalLmResult<CausalLmPairedRoleCommonStep> {
+    propose_paired_role_common_step_with_route_policy(
+        pairs,
+        shared,
+        role,
+        gain,
+        site,
+        max_distance,
+        CausalLmBoundRoleRoutePolicy::BankWide,
+    )
+}
+
+/// Search over one shared role vector using the selector of each frozen pair.
+/// Only selector scope changes; runtime identity and realized gains are still checked.
+pub fn propose_paired_role_common_step_with_route_policy(
+    pairs: &[CausalLmRoleBankPair<'_>],
+    shared: &[f32],
+    role: &[f32],
+    gain: f32,
+    site: CausalLmRoleSite,
+    max_distance: f64,
+    policy: CausalLmBoundRoleRoutePolicy,
+) -> CausalLmResult<CausalLmPairedRoleCommonStep> {
     validate_role_step_radius(max_distance)?;
-    validate_role_bank(pairs, 0)?;
-    let mut checks = Vec::with_capacity(pairs.len());
-    let mut gradients = Vec::with_capacity(2 * pairs.len());
-    for (pair_index, pair) in pairs.iter().enumerate() {
+    CausalLmRoleBankPair::validate_bank_with_route_policy(pairs, 0, policy)?;
+    let layout = BankLayout::new(pairs);
+    let mut checks = Vec::with_capacity(layout.distinct.len());
+    let mut gradients = Vec::with_capacity(2 * layout.distinct.len());
+    for (pair_index, pair) in layout.distinct.iter().enumerate() {
         let [(a, first), (b, second)] = pair.lanes();
         let (x, g) = a.paired_margin_lane(shared, role, first, gain, site)?;
         let (y, h) = b.paired_margin_lane(shared, role, second, gain, site)?;
@@ -104,7 +127,8 @@ pub fn propose_paired_role_common_step(
             margin_gains: None,
         });
     }
-    guarded_common_step(
+    let direction = search_pairs(gradients, &layout.slots, MAX_SEARCH_STEPS)?;
+    let mut report = guarded_common_direction(
         role,
         CommonStepOptions {
             schema: "spiraltorch.paired_role_common_step.v1",
@@ -112,10 +136,12 @@ pub fn propose_paired_role_common_step(
             site,
             max_distance,
         },
-        gradients,
+        direction,
         checks,
-        |i, candidate| pairs[i].logits(shared, candidate, gain, site),
-    )
+        |i, candidate| layout.distinct[i].logits(shared, candidate, gain, site),
+    )?;
+    layout.restore_checks(&mut report.checks);
+    Ok(report)
 }
 
 pub(super) fn guarded_common_step(

@@ -56,6 +56,25 @@ pub(super) fn search_normalized(unit: &[Vec<f64>], max_steps: usize) -> Search {
     start(unit, &active_indices(unit), max_steps).0
 }
 
+/// Keep the exact original summation order, tie breaking and lane count.
+/// Only the immutable gradient vectors, not the votes, are shared.
+pub(super) fn search_pairs(
+    mut unit: Vec<Vec<f64>>,
+    slots: &[usize],
+    max_steps: usize,
+) -> CausalLmResult<Search> {
+    normalize(&mut unit)?;
+    let mut lanes = Vec::with_capacity(2 * slots.len());
+    for &slot in slots {
+        for i in [2 * slot, 2 * slot + 1] {
+            if active(&unit[i]) {
+                lanes.push(i);
+            }
+        }
+    }
+    Ok(start(&unit, &lanes, max_steps).0)
+}
+
 struct Boundary {
     point: Vec<f64>,
     length: f64,
@@ -225,6 +244,32 @@ fn advance(point: &mut [f64], worst: &[f64], length: f64, minimum: f64) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_pairs_match_expanded_search_including_inactive_lanes() {
+        let unique = vec![vec![0., -0.], vec![3., 0.], vec![-2., 1.], vec![0., 0.]];
+        let order = [0, 1, 0, 0];
+        let expanded = order
+            .iter()
+            .flat_map(|&i| [unique[2 * i].clone(), unique[2 * i + 1].clone()])
+            .collect::<Vec<_>>();
+        for limit in [0, MAX_SEARCH_STEPS] {
+            let a = search_pairs(unique.clone(), &order, limit).unwrap();
+            let b = search(expanded.clone(), limit).unwrap();
+            assert_eq!(a.active_lanes, 4);
+            assert_eq!(a.active_lanes, b.active_lanes);
+            assert_eq!(a.steps, b.steps);
+            match (a.ray, b.ray) {
+                (Ok(x), Ok(y)) => {
+                    assert_eq!(x.vector, y.vector);
+                    assert_eq!(x.length.to_bits(), y.length.to_bits());
+                    assert_eq!(x.min_cosine.to_bits(), y.min_cosine.to_bits());
+                }
+                (Err(x), Err(y)) => assert_eq!(x, y),
+                _ => panic!("indexed and expanded search decisions differ"),
+            }
+        }
+    }
 
     #[test]
     fn common_direction_certifies_more_than_eight_lanes_despite_scale_and_repetition() {

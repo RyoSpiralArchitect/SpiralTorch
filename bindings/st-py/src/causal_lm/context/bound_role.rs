@@ -1844,6 +1844,11 @@ impl PyBoundRoleArtifact {
         self.0.role_parameters().to_vec()
     }
 
+    /// Check a prepared origin without projecting logits or advancing the cache.
+    fn validate_origin(&self, readout: PyRef<'_, PyBoundRoleReadout>) -> PyResult<()> {
+        self.0.validate_origin(&readout.0).map_err(error)
+    }
+
     fn role_logits(
         &self,
         py: Python<'_>,

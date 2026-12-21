@@ -913,6 +913,130 @@ fn paired_role_step_keeps_origin_on_conflict_and_rescores_on_acceptance() {
 }
 
 #[test]
+fn vector_bank_reads_the_marker_at_each_pairs_position() {
+    use CausalLmBoundRoleRoutePolicy::{BankWide, PairLocal};
+    let model = attach(load(), SITE)
+        .with_readout_accumulator(CausalLmReadoutAccumulator::F32)
+        .with_forward_readout_storage(CausalLmForwardStorage::OriginalPacked);
+    let wide = model.with_readout_accumulator(CausalLmReadoutAccumulator::F64);
+    let prepare = |m: &NativeCausalLm, ids: &[usize], position| {
+        m.prepare_token_routed_readout(
+            SITE,
+            ids,
+            CAP,
+            CausalLmTokenCueRoute {
+                position,
+                positive_id: 2,
+                negative_id: 5,
+            },
+        )
+        .unwrap()
+    };
+    let a = prepare(&model, &IDS, 0);
+    let b = prepare(&model, &[5, 4, 6, 7, 3, 1], 0);
+    let primary = CausalLmRoleBankPair {
+        first: &a,
+        second: &b,
+        tokens: [7, 3],
+    };
+    // The second template has an opposite marker in its first slot.
+    let left = [5, 2, 6, 7, 3, 1];
+    let right = [2, 5, 6, 7, 3, 1];
+    let fixed = CausalLmRoleBankPair {
+        first: &prepare(&model, &left, 0),
+        second: &prepare(&model, &right, 0),
+        ..primary
+    };
+    let routed = CausalLmRoleBankPair {
+        first: &prepare(&model, &left, 1),
+        second: &prepare(&model, &right, 1),
+        ..primary
+    };
+    let foreign = CausalLmRoleBankPair {
+        first: &prepare(&wide, &left, 1),
+        second: &prepare(&wide, &right, 1),
+        ..primary
+    };
+    let shared = [0.25, -0.375, 0.125, 0.5];
+    let role = [-0., 0.0625, 0.375, 0.25];
+    let opts = CausalLmPairedRoleStepOptions {
+        gain: 16.,
+        site: CausalLmRoleSite::Normalized,
+        max_distance: 1. / 1024.,
+        direction: CausalLmPairedRoleDirection::Common,
+    };
+    let bank = [primary, routed];
+    let guarded = |pairs: &[CausalLmRoleBankPair<'_>], index, policy| {
+        propose_paired_role_bank_step_with_route_policy(pairs, index, &shared, &role, opts, policy)
+    };
+    let joint = |pairs: &[CausalLmRoleBankPair<'_>], policy| {
+        propose_paired_role_common_step_with_route_policy(
+            pairs,
+            &shared,
+            &role,
+            opts.gain,
+            opts.site,
+            opts.max_distance,
+            policy,
+        )
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    assert!(propose_paired_role_bank_step(&bank, 0, &shared, &role, opts).is_err());
+    assert!(propose_paired_role_common_step(
+        &bank,
+        &shared,
+        &role,
+        opts.gain,
+        opts.site,
+        opts.max_distance
+    )
+    .is_err());
+    for bad in [
+        foreign,
+        CausalLmRoleBankPair {
+            second: fixed.second,
+            ..routed
+        },
+    ] {
+        assert!(guarded(&[primary, bad], 1, PairLocal).is_err());
+        assert!(joint(&[primary, bad], PairLocal).is_err());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+
+    let conflict = [primary, fixed];
+    let veto = guarded(&conflict, 0, BankWide).unwrap();
+    assert_eq!(veto.status, CausalLmPairedRoleBankStatus::BankWouldRegress);
+    assert_eq!(
+        joint(&conflict, BankWide).unwrap().status,
+        CausalLmPairedRoleCommonStatus::HullNearOrigin
+    );
+    let accepted = guarded(&bank, 1, PairLocal).unwrap();
+    assert_eq!(accepted.status, CausalLmPairedRoleBankStatus::Accepted);
+    let common = joint(&bank, PairLocal).unwrap();
+    assert_eq!(common.status, CausalLmPairedRoleCommonStatus::Accepted);
+    assert_eq!(common.active_lanes, 4);
+    for (trial, checks) in [
+        (&accepted.next_role, &accepted.checks),
+        (&common.next_role, &common.checks),
+    ] {
+        for (pair, check) in bank.iter().zip(checks) {
+            let [i, j] = pair.tokens;
+            let [x, y] = [pair.first, pair.second].map(|r| {
+                r.role_cue_logits_at(&shared, trial, opts.gain, opts.site)
+                    .unwrap()
+            });
+            assert_eq!(
+                check.trial_logits,
+                Some([[x[i], x[j]], [y[j], y[i]]].map(|lane| lane.map(f64::from)))
+            );
+            assert!(check.margin_gains.unwrap().into_iter().all(|g| g > 0.));
+        }
+    }
+}
+
+#[test]
 fn paired_role_bank_checks_the_actual_rounded_candidate_and_can_veto_it() {
     use CausalLmPairedRoleBankStatus::*;
     let model =
@@ -1008,6 +1132,28 @@ fn paired_role_bank_checks_the_actual_rounded_candidate_and_can_veto_it() {
         assert_eq!(decoder::work_counts::take(), [0, 0, 8 + 12 + 2]);
         assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
     }
+    // The primary may be an alias of an earlier row. A reversed contrast
+    // must still veto it, and the caller sees the original index on refusal.
+    let repeated = propose(&[primary, conflict, primary, guard, conflict], 2);
+    assert_eq!(repeated.status, BankWouldRegress);
+    assert_eq!(repeated.primary_index, 2);
+    assert_eq!(repeated.checks.len(), 5);
+    for (i, source) in [1, 0, 1, 2, 0].into_iter().enumerate() {
+        let expected = CausalLmPairedRoleBankCheck {
+            pair_index: i,
+            ..refused.checks[source]
+        };
+        assert_eq!(
+            serde_json::to_vec(&repeated.checks[i]).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
+    let early = propose(&[opposed, primary, opposed], 2);
+    assert_eq!(early.status, PrimaryRefused);
+    assert_eq!(early.checks.len(), 1);
+    assert_eq!(early.checks[0].pair_index, 2);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 12 + 2]);
     let [x, y] = [&c, &d].map(|prefix| {
         prefix
             .role_cue_logits_at(&shared, &accepted.next_role, opts.gain, opts.site)
@@ -1062,6 +1208,9 @@ fn paired_role_bank_rejects_unmatched_guards_even_when_primary_cannot_move() {
     };
     #[cfg(not(target_arch = "wasm32"))]
     decoder::work_counts::take();
+    CausalLmRoleBankPair::validate_bank(&[pair, pair], 1).unwrap();
+    assert!(CausalLmRoleBankPair::validate_bank(&[], 0).is_err());
+    assert!(CausalLmRoleBankPair::validate_bank(&[pair], 1).is_err());
     for bad in [
         CausalLmRoleBankPair {
             first: &another_route,
@@ -1080,6 +1229,7 @@ fn paired_role_bank_rejects_unmatched_guards_even_when_primary_cannot_move() {
             ..pair
         },
     ] {
+        assert!(CausalLmRoleBankPair::validate_bank(&[pair, bad], 0).is_err());
         assert!(propose(&[pair, bad], 0).is_err());
     }
     assert!(propose(&[], 0).is_err());
@@ -1189,9 +1339,38 @@ fn paired_role_common_step_improves_the_whole_bank_when_the_primary_is_vetoed() 
     );
     #[cfg(not(target_arch = "wasm32"))]
     {
-        assert_eq!(decoder::work_counts::take(), [0, 0, 4 * bank.len()]);
+        // Two distinct pairs, each with two lanes and two evaluated states.
+        assert_eq!(decoder::work_counts::take(), [0, 0, 8]);
         assert_eq!(decoder::work_counts::take_cache_rows(), [0, 0]);
     }
+    assert_eq!(joint.checks.len(), bank.len());
+    for (i, check) in joint.checks.iter().enumerate() {
+        assert_eq!(check.pair_index, i);
+        assert_eq!(check.tokens, bank[i].tokens);
+    }
+    // Re-preparing the same text gives different handles. This is the
+    // unshared reference: compare all report fields, not just acceptance.
+    let fresh_a = prepare(&IDS);
+    let fresh_b = prepare(&[5, 4, 6, 7, 3, 1]);
+    let fresh = CausalLmRoleBankPair {
+        first: &fresh_a,
+        second: &fresh_b,
+        ..primary
+    };
+    let common = |pairs: &[CausalLmRoleBankPair<'_>]| {
+        propose_paired_role_common_step(pairs, &shared, &role, gain, site, cap).unwrap()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    let shared_report = common(&[primary, guard, primary]);
+    let fresh_report = common(&[primary, guard, fresh]);
+    assert_eq!(shared_report.status, Accepted);
+    assert_eq!(
+        serde_json::to_vec(&shared_report).unwrap(),
+        serde_json::to_vec(&fresh_report).unwrap()
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 8 + 12]);
     let z = c
         .role_cue_logits_at(&shared, &joint.next_role, gain, site)
         .unwrap();
@@ -1237,6 +1416,10 @@ fn paired_role_common_step_improves_the_whole_bank_when_the_primary_is_vetoed() 
     assert_eq!(inactive.status, NoActiveGradient);
     assert_eq!(inactive.active_lanes, 0);
     assert_eq!(inactive.checks.len(), bank.len());
+    for (i, check) in inactive.checks.iter().enumerate() {
+        assert_eq!(check.pair_index, i);
+        assert!(check.trial_logits.is_none());
+    }
 }
 
 #[test]
@@ -2768,6 +2951,131 @@ fn bound_role_continuation_scores_actual_prefixes_and_never_replays_them() {
 }
 
 #[test]
+fn continuation_rejects_guard_drift_below_the_rounded_mean() {
+    let mut cfg = config();
+    cfg["tie_word_embeddings"] = json!(false);
+    let mut weights = parameters();
+    weights.get_mut("ln_f.weight").unwrap().1.fill(0.);
+    weights
+        .get_mut("ln_f.bias")
+        .unwrap()
+        .1
+        .copy_from_slice(&[1., 0., 0., 0.]);
+    let mut head = vec![0.; 44];
+    head[4 * 7] = 56.;
+    weights.insert("lm_head.weight".into(), (vec![11, 4], head));
+    let model = attach(
+        NativeCausalLm::from_gpt2_json(
+            &serde_json::to_vec(&cfg).unwrap(),
+            &archive(&weights),
+            Default::default(),
+        )
+        .unwrap(),
+        SITE,
+    );
+    let view = model
+        .prepare_bound_role_readout(
+            SITE,
+            &IDS[..5],
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: [1, 2],
+                axes: vec![0, 2],
+            },
+        )
+        .unwrap();
+    let artifact = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&view],
+        &[0.; 4],
+        &[0.; 8],
+        16.,
+        CausalLmRoleSite::Normalized,
+    )
+    .unwrap();
+    let prepare = |ids: &[usize]| {
+        view.prepare_continuation(&CausalLmBoundRoleContinuationPlan {
+            targets: ids
+                .iter()
+                .map(|&token_id| CausalLmBoundRoleContinuationTarget {
+                    token_id,
+                    foil_id: None,
+                })
+                .collect(),
+        })
+        .unwrap()
+    };
+    // Training moves mass away from 7. The guard's second decision is
+    // unaffected by the role, but its CE hides the first decision's loss.
+    let train = prepare(&[3]);
+    let guard = prepare(&[7, 3]);
+    let plan = CausalLmBoundRoleNllPlan {
+        cases: vec![
+            CausalLmBoundRoleNllCase {
+                role_release: None,
+                guard_only: false,
+                protect_foils: false,
+            },
+            CausalLmBoundRoleNllCase {
+                role_release: Some(CausalLmBoundRoleRelease {
+                    hold_steps: 1,
+                    fade_steps: 1,
+                    final_scale: 0.,
+                }),
+                guard_only: true,
+                protect_foils: false,
+            },
+        ],
+        max_distance: 1. / 64.,
+    };
+    let update = artifact
+        .propose_continuation_nll_step(&[&train, &guard], &plan)
+        .unwrap();
+    assert!(update.report.checks[0].nll_gain.unwrap() > 0.);
+    let check = &update.report.checks[1];
+    let trial = check.trial.as_ref().unwrap();
+    assert!(trial.steps[0].nll > check.before.steps[0].nll);
+    assert_eq!(trial.steps[1].nll, check.before.steps[1].nll);
+    assert_eq!(trial.mean_nll, check.before.mean_nll);
+    assert_eq!(check.nll_gain, Some(0.));
+    assert_eq!(
+        check.hidden_nll_increase(),
+        Some(trial.steps[0].nll - check.before.steps[0].nll)
+    );
+    assert!(update.report.checks[0].hidden_nll_increase().is_none());
+    // Existing callers can still match every public field without a rest pattern.
+    let CausalLmBoundRoleNllCheck {
+        guard_only: _,
+        protect_foils: _,
+        before: _,
+        trial: _,
+        nll_gain: _,
+        objective_gain: _,
+        min_foil_gain: _,
+    } = check;
+    let wire = serde_json::to_value(&update.report.checks).unwrap();
+    assert_eq!(
+        wire[1]["hidden_nll_increase"].as_f64(),
+        check.hidden_nll_increase()
+    );
+    assert!(wire[0].get("hidden_nll_increase").is_none());
+    assert_eq!(
+        update.report.status,
+        CausalLmPairedRoleCommonStatus::WouldRegress,
+        "guard NLL: {:?} -> {:?}, mean {:?}",
+        check.before.steps[0].nll,
+        trial.steps[0].nll,
+        trial.mean_nll
+    );
+    assert!(update.artifact.is_none());
+    assert!(update.report.candidate_artifact_id.is_none());
+}
+
+#[test]
 fn continuation_nll_uses_the_readout_scores_and_keeps_guard_cases_read_only() {
     check_continuation_nll(None, false);
 }
@@ -3211,6 +3519,59 @@ fn bound_role_generation_matches_single_token_cache_queries_and_stops_without_ap
 }
 
 #[test]
+fn bound_origin_checks_host_arithmetic_before_scoring() {
+    use sha2::{Digest, Sha256};
+    let model = attach(load(), SITE);
+    let readout = model
+        .prepare_bound_role_readout(
+            SITE,
+            &IDS,
+            CAP,
+            CausalLmTokenCueRoute {
+                position: 0,
+                positive_id: 2,
+                negative_id: 5,
+            },
+            CausalLmRoleBinding {
+                positions: [0, 2],
+                axes: vec![1, 3],
+            },
+        )
+        .unwrap();
+    let artifact = NativeCausalLmBoundRoleArtifact::from_readouts(
+        &[&readout],
+        &[0.25; 4],
+        &[0.125; 8],
+        1.,
+        CausalLmRoleSite::Residual,
+    )
+    .unwrap();
+    let wire = artifact.to_json().unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    decoder::work_counts::take();
+    artifact.validate_origin(&readout).unwrap();
+    for (exp, gelu) in [(true, false), (false, true), (true, true)] {
+        let mut foreign = wire.clone();
+        if exp {
+            foreign = foreign.replace(model.host_attention_exp(), "untrusted-exp");
+        }
+        if gelu {
+            foreign = foreign.replace(model.host_gelu_tanh(), "untrusted-tanh");
+        }
+        let pin = format!("sha256:{:x}", Sha256::digest(foreign.as_bytes()));
+        assert_ne!(pin, artifact.artifact_id());
+        let other = NativeCausalLmBoundRoleArtifact::from_json(foreign.as_bytes(), &pin).unwrap();
+        let why = other.validate_origin(&readout).unwrap_err().to_string();
+        assert_eq!(why.contains("portable-host-attention-exp"), exp);
+        assert_eq!(why.contains("portable-host-gelu"), gelu);
+        assert!(!why.contains("untrusted"));
+        assert_eq!(other.role_logits(&readout).unwrap_err().to_string(), why);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(decoder::work_counts::take(), [0, 0, 0]);
+}
+
+#[test]
 fn f64_bound_artifact_and_cursor_restore_across_an_unused_warmed_pack() {
     use sha2::{Digest, Sha256};
     let m = attach(load(), SITE)
@@ -3297,6 +3658,7 @@ fn f64_bound_artifact_and_cursor_restore_across_an_unused_warmed_pack() {
     let checkpoint = bytes.replace(artifact.artifact_id(), &legacy_id);
     assert_ne!(checkpoint, bytes);
     for view in [&cold, &warm] {
+        restored.validate_origin(view).unwrap();
         let mut cursor = restored
             .restore_generator(view, checkpoint.as_bytes(), &pin(&checkpoint), IDS.to_vec())
             .unwrap();
@@ -3487,6 +3849,7 @@ fn frozen_bound_role_uses_exact_values_and_only_the_admitted_readouts() {
     #[cfg(not(target_arch = "wasm32"))]
     decoder::work_counts::take();
     for off_contract in [&unknown, &changed, &axes] {
+        assert!(restored.validate_origin(off_contract).is_err());
         assert!(restored.role_logits(off_contract).is_err());
         assert!(restored.greedy_generator(off_contract, 1, &[]).is_err());
     }

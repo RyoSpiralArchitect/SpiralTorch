@@ -1,5 +1,5 @@
 //! Reciprocal training separates a shared next-token shift from contextual retrieval.
-use super::super::super::margin::{norm, rounded_step};
+use super::super::super::margin::{nll_sum_gain, norm, rounded_step};
 use super::super::common_bank::role_step_distance;
 use super::super::paired_step::validate_role_step_radius;
 use super::continuation::raw_score;
@@ -270,6 +270,7 @@ impl NativeCausalLmPreparedBoundRoleContinuation {
                 let trial =
                     self.score_centered_decision_pair(other, &candidate, decision, release, mix)?;
                 report.status = if trial.mean_nll > report.before.mean_nll
+                    || nll_sum_gain(report.before.nll.into_iter().zip(trial.nll)) < 0.
                     || trial.objective > report.before.objective
                 {
                     WouldRegress

@@ -15,6 +15,7 @@ declare module "spiraltorch-wasm" {
     export type CausalLmForwardReadoutStorage = "auto" | "original_packed" | "prefer_cached_transpose";
     /** Exhaustive switches and records must now include "raw_maximin". */
     export type PairedRoleDirection = "common" | "weakest" | "raw_maximin";
+    export type PairedRoleRoutePolicy = "bank_wide" | "pair_local";
     export interface PairedRoleStep {
         schema: "spiraltorch.paired_role_step.v1";
         site: CausalLmRoleSite;
@@ -27,6 +28,28 @@ declare module "spiraltorch-wasm" {
         margin_gains: [number, number] | null;
         trial_distance: number;
         next_role: number[];
+    }
+    export interface PairedRoleBankCheck extends Pick<PairedRoleStep, "tokens" | "before_logits" | "trial_logits" | "margin_gains"> {
+        pair_index: number;
+    }
+    interface PairedRoleBankTrial extends Pick<PairedRoleStep, "site" | "max_distance" | "trial_distance" | "next_role"> {
+        gain: number;
+        checks: PairedRoleBankCheck[];
+    }
+    export interface PairedRoleBankStep extends PairedRoleBankTrial {
+        schema: "spiraltorch.paired_role_bank_step.v1";
+        direction: PairedRoleDirection;
+        pair_count: number;
+        primary_index: number;
+        primary_status: PairedRoleStep["status"];
+        status: "accepted" | "primary_refused" | "bank_would_regress";
+    }
+    export interface PairedRoleCommonStep extends PairedRoleBankTrial {
+        schema: "spiraltorch.paired_role_common_step.v1";
+        status: "accepted" | "no_active_gradient" | "hull_near_origin" | "direction_unresolved" | "rounded_to_origin" | "would_regress" | "no_measured_gain";
+        active_lanes: number;
+        search_steps: number;
+        min_direction_cosine: number | null;
     }
     /** Contents of pairedRoleCueGradientJson after parsing, not a second scorer. */
     export interface PairedRoleCueGradient {
@@ -794,6 +817,19 @@ declare module "spiraltorch-wasm" {
         stepDeclaredSetGeometryAtDistance(batch: CausalLmDeclaredBatch, distance: number): CausalLmDeclaredStep;
         free(): void;
     }
+    /** Retains immutable prefixes for up to 64 pairs without consuming the input handles. */
+    export class NativeCausalLmPairedRoleBank {
+        constructor();
+        static withRoutePolicy(policy: PairedRoleRoutePolicy): NativeCausalLmPairedRoleBank;
+        readonly routePolicy: PairedRoleRoutePolicy;
+        readonly pairCount: number;
+        add(first: NativeCausalLmKeyedReadout, second: NativeCausalLmKeyedReadout, firstId: number, secondId: number): void;
+        /** PairedRoleBankStep as JSON. A veto returns the original role. */
+        proposeStepJson(primaryIndex: number, shared: Float32Array, role: Float32Array, gain: number, site: CausalLmRoleSite, maxDistance: number, direction: PairedRoleDirection): string;
+        /** PairedRoleCommonStep as JSON. All active lanes determine the direction. */
+        proposeCommonStepJson(shared: Float32Array, role: Float32Array, gain: number, site: CausalLmRoleSite, maxDistance: number): string;
+        free(): void;
+    }
     /** Immutable prefix for external cue intervention on the final vocabulary readout. */
     export class NativeCausalLmKeyedReadout {
         private constructor();
@@ -1117,6 +1153,8 @@ declare module "spiraltorch-wasm" {
         readonly artifactId: string;
         readonly roleParameters: Float32Array;
         toJson(): string;
+        /** Check the prepared origin without projecting logits or advancing the cache. */
+        validateOrigin(readout: NativeCausalLmBoundRoleReadout): void;
         roleLogits(readout: NativeCausalLmBoundRoleReadout): Float32Array;
         proposeContinuationNllStep(cases: NativeCausalLmBoundRoleNllCases, planJson: string, competitionJson?: string | null, objectiveJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         proposeContinuationNllAlternatives(cases: NativeCausalLmBoundRoleNllCases, planJson: string): Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>;

@@ -1015,6 +1015,7 @@ def propose_paired_role_bank_step(
     site: _RoleSite,
     max_distance: float,
     direction: _PairedRoleDirection = "common",
+    route_policy: _BoundRoleRoutePolicy = "bank_wide",
 ) -> _PairedRoleBankStep: ...
 
 def propose_paired_role_common_step(
@@ -1025,6 +1026,7 @@ def propose_paired_role_common_step(
     *,
     site: _RoleSite,
     max_distance: float,
+    route_policy: _BoundRoleRoutePolicy = "bank_wide",
 ) -> _PairedRoleCommonStep: ...
 
 class NativeCausalLmBoundRolePrefix:
@@ -1201,6 +1203,7 @@ class _BoundRoleContinuationScore(_BoundRoleContinuationOptionalSchedule):
 
 class _BoundRoleOptionalObjectiveGain(TypedDict, total=False):
     objective_gain: float
+    hidden_nll_increase: float
 
 class _BoundRoleNllCheck(_BoundRoleOptionalObjectiveGain):
     guard_only: bool
@@ -1563,6 +1566,9 @@ class NativeCausalLmBoundRoleArtifact:
     def artifact_id(self) -> str: ...
     @property
     def role_parameters(self) -> list[float]: ...
+    def validate_origin(self, readout: NativeCausalLmBoundRoleReadout) -> None:
+        """Check the prepared origin without projecting logits or advancing the cache."""
+        ...
     def role_logits(self, readout: NativeCausalLmBoundRoleReadout) -> list[float]: ...
     def propose_release_step(
         self, first: NativeCausalLmBoundRoleReadout, second: NativeCausalLmBoundRoleReadout,

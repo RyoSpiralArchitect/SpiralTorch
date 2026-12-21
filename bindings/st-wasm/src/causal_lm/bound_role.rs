@@ -2961,6 +2961,12 @@ impl NativeCausalLmBoundRoleArtifact {
         self.0.role_parameters().to_vec()
     }
 
+    /// Check a prepared origin without projecting logits or advancing the cache.
+    #[wasm_bindgen(js_name = validateOrigin)]
+    pub fn validate_origin(&self, readout: &NativeCausalLmBoundRoleReadout) -> Result<(), JsValue> {
+        self.0.validate_origin(&readout.0).map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = roleLogits)]
     pub fn role_logits(
         &self,

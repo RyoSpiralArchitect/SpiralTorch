@@ -7,6 +7,8 @@ export function sampleRow(scores: Float32Array, history: Uint32Array, u: number,
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
+import {NativeCausalLmPairedRoleBank} from 'spiraltorch-wasm';
+import type {PairedRoleBankStep, PairedRoleCommonStep} from 'spiraltorch-wasm';
 import {NativeCausalLmBoundRoleArtifact, NativeCausalLmSpanKeySelector} from 'spiraltorch-wasm';
 import type {NativeCausalLmSpanInventory, NativeCausalLmSpanQueryGenerator} from 'spiraltorch-wasm';
 import type {NativeCausalLmProjectedContinuationFit} from 'spiraltorch-wasm';
@@ -161,6 +163,24 @@ export function pairedRoleAt(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKey
 
 export function proposePairedRole(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): string {
     return a.proposePairedRoleStepJson(c,b,d,7,4,16,"residual",1/1024,"common");
+}
+
+export function guardPairedRole(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): [number, PairedRoleBankStep, PairedRoleCommonStep] {
+    const bank = new NativeCausalLmPairedRoleBank();
+    try {
+        bank.add(a, c, 7, 4);
+        const primary: PairedRoleBankStep = JSON.parse(bank.proposeStepJson(0, b, d, 16, "normalized", 1/1024, "raw_maximin"));
+        const common: PairedRoleCommonStep = JSON.parse(bank.proposeCommonStepJson(b, d, 16, "normalized", 1/1024));
+        return [bank.pairCount, primary, common];
+    } finally {
+        bank.free();
+    }
+}
+
+export function mixedRoleRoutes(): NativeCausalLmPairedRoleBank {
+    const bank = NativeCausalLmPairedRoleBank.withRoutePolicy("pair_local");
+    if (bank.routePolicy !== "pair_local") throw new Error("missing selector scope");
+    return bank;
 }
 
 export function marginProposal(a: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): string {
