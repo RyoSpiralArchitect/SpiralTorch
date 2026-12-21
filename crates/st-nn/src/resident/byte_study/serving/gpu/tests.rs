@@ -25,6 +25,34 @@ fn output_hash(values: &[f32]) -> String {
 }
 
 #[test]
+fn repeated_windows_keep_the_model_batch_and_failure_stage() {
+    let gate = gate(&cohort_gate_value());
+    let suffix = &gate.cohorts[1];
+    for role in ["bootstrap", "incumbent", "candidate"] {
+        let mut steps = measurement_batches(suffix, role);
+        let (first, a) = steps.next().unwrap();
+        let (second, b) = steps.next().unwrap();
+        assert_eq!(a.input_bytes(), b.input_bytes());
+        assert!(std::ptr::eq(a, &suffix.batches[0]));
+        assert!(std::ptr::eq(b, &suffix.batches[1]));
+        assert!(steps.next().is_none());
+        assert_eq!(first.check("forward", Ok::<_, &str>(7)).unwrap(), 7);
+        for (i, step) in [first, second].iter().enumerate() {
+            let err = step
+                .check("readback", Err::<(), _>("non-finite"))
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "cohort \"suffix\": {role} batch {}/2 readback: non-finite",
+                    i + 1
+                )
+            );
+        }
+    }
+}
+
+#[test]
 fn observed_router_health_handles_uniform_one_hot_and_invalid_masses() {
     let uniform = router_health(2, &[0.5, 0.5, 0.5, 0.5]).unwrap();
     assert_eq!(uniform.rows, 2);

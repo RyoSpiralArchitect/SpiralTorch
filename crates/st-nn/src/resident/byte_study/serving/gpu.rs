@@ -112,7 +112,55 @@ struct Active {
     model: ResidentByteInference,
 }
 
-async fn measure_cohort(cohort: &Cohort, active: &mut Active) -> Result<Observation> {
+// A gate can repeat a window, and candidate preparation measures two models.
+// Identify the attempt without exposing bytes or re-reading a failed snapshot.
+struct MeasurementBatch<'a> {
+    cohort: &'a str,
+    role: &'static str,
+    ordinal: usize,
+    total: usize,
+}
+
+impl MeasurementBatch<'_> {
+    fn error(&self, stage: &str, cause: impl std::fmt::Display) -> Box<dyn std::error::Error> {
+        format!(
+            "cohort {:?}: {} batch {}/{} {stage}: {cause}",
+            self.cohort, self.role, self.ordinal, self.total
+        )
+        .into()
+    }
+
+    fn check<T, E: std::fmt::Display>(
+        &self,
+        stage: &str,
+        result: std::result::Result<T, E>,
+    ) -> Result<T> {
+        result.map_err(|e| self.error(stage, e))
+    }
+}
+
+fn measurement_batches<'a>(
+    cohort: &'a Cohort,
+    role: &'static str,
+) -> impl Iterator<Item = (MeasurementBatch<'a>, &'a ByteLmBatch)> {
+    cohort.batches.iter().enumerate().map(move |(index, host)| {
+        (
+            MeasurementBatch {
+                cohort: &cohort.name,
+                role,
+                ordinal: index + 1,
+                total: cohort.batches.len(),
+            },
+            host,
+        )
+    })
+}
+
+async fn measure_cohort(
+    cohort: &Cohort,
+    active: &mut Active,
+    role: &'static str,
+) -> Result<Observation> {
     let plan = active.artifact.checkpoint().plan();
     let blocks = plan.block_count();
     let geometry = plan.causal_geometry();
@@ -121,48 +169,59 @@ async fn measure_cohort(cohort: &Cohort, active: &mut Active) -> Result<Observat
     let mut router: Vec<RouterHealth> = Vec::new();
     let mut batch_ce = Vec::new();
     let mut hashes = Vec::new();
-    for host in &cohort.batches {
-        let batch = active.model.prepare_batch(host)?;
-        let tagged = active.model.forward(&batch)?;
+    for (step, host) in measurement_batches(cohort, role) {
+        let batch = step.check("prepare_batch", active.model.prepare_batch(host))?;
+        let tagged = step.check("forward", active.model.forward(&batch))?;
         let forward = tagged.forward();
         if tagged.artifact_id() != active.artifact.artifact_id()
             || forward.parameter_revision() != active.artifact.checkpoint().attempted_revision()
         {
-            return Err("serving measurement lost artifact/revision ownership".into());
+            return Err(step.error(
+                "forward",
+                "serving measurement lost artifact/revision ownership",
+            ));
         }
-        let loss =
-            forward.next_byte_loss(CrossEntropySpec::new(ClassReduction::Mean, -100, 0.)?)?;
+        let spec = step.check(
+            "loss_spec",
+            CrossEntropySpec::new(ClassReduction::Mean, -100, 0.),
+        )?;
+        let loss = step.check("next_byte_loss", forward.next_byte_loss(spec))?;
         let mut tensors = vec![forward.prediction(), loss.value()];
         if geometry.is_some() {
             for block in 0..blocks {
-                tensors.push(
-                    forward
-                        .geometry_pair_bias(block)
-                        .ok_or("missing geometry observation")?,
-                );
+                tensors.push(forward.geometry_pair_bias(block).ok_or_else(|| {
+                    step.error(
+                        "geometry",
+                        format_args!("missing geometry observation at block {block}"),
+                    )
+                })?);
             }
         }
         if mixture.is_some() {
             for block in 0..blocks {
-                tensors.push(
-                    forward
-                        .geometry_mixture_weights(block)
-                        .ok_or("missing router observation")?,
-                );
+                tensors.push(forward.geometry_mixture_weights(block).ok_or_else(|| {
+                    step.error(
+                        "router",
+                        format_args!("missing router observation at block {block}"),
+                    )
+                })?);
             }
         }
-        let snapshot = active.model.tensor_device().snapshot_many(&tensors)?;
+        let snapshot = step.check(
+            "snapshot_many",
+            active.model.tensor_device().snapshot_many(&tensors),
+        )?;
         #[cfg(not(target_arch = "wasm32"))]
-        let values = snapshot.read()?;
+        let values = step.check("readback", snapshot.read())?;
         #[cfg(target_arch = "wasm32")]
-        let values = snapshot.read_async().await?;
+        let values = step.check("readback", snapshot.read_async().await)?;
         if values[0].is_empty()
             || values[0].iter().any(|v| !v.is_finite())
             || values[1].len() != 1
             || !values[1][0].is_finite()
             || values[1][0] < 0.
         {
-            return Err("non-finite or invalid serving logits/loss".into());
+            return Err(step.error("logits/loss", "non-finite or invalid serving logits/loss"));
         }
         let mut hash = Sha256::new();
         for v in &values[0] {
@@ -172,12 +231,16 @@ async fn measure_cohort(cohort: &Cohort, active: &mut Active) -> Result<Observat
         batch_ce.push(f64::from(values[1][0]));
         if geometry.is_some() {
             for block in 0..blocks {
-                let observed = CausalBiasMoments::from_scores(
-                    tensors[2 + block].layout().shape().try_into()?,
-                    &values[2 + block],
+                let shape = step.check(
+                    "geometry_shape",
+                    tensors[2 + block].layout().shape().try_into(),
+                )?;
+                let observed = step.check(
+                    "geometry",
+                    CausalBiasMoments::from_scores(shape, &values[2 + block]),
                 )?;
                 if let Some(total) = moments.get_mut(block) {
-                    total.merge(&observed)?;
+                    step.check("geometry_merge", total.merge(&observed))?;
                 } else {
                     moments.push(observed);
                 }
@@ -186,7 +249,10 @@ async fn measure_cohort(cohort: &Cohort, active: &mut Active) -> Result<Observat
         if let Some(mixture) = mixture {
             for block in 0..blocks {
                 let index = 2 + blocks + block;
-                let observed = router_health(mixture.metrics().len(), &values[index])?;
+                let observed = step.check(
+                    "router",
+                    router_health(mixture.metrics().len(), &values[index]),
+                )?;
                 if let Some(total) = router.get_mut(block) {
                     total.rows += observed.rows;
                     total.max_mass_error = total.max_mass_error.max(observed.max_mass_error);
@@ -212,14 +278,14 @@ async fn measure_cohort(cohort: &Cohort, active: &mut Active) -> Result<Observat
     })
 }
 
-async fn measure(gate: &ByteCorpusServingGate, active: &mut Active) -> Result<Vec<Observation>> {
+async fn measure(
+    gate: &ByteCorpusServingGate,
+    active: &mut Active,
+    role: &'static str,
+) -> Result<Vec<Observation>> {
     let mut observations = Vec::with_capacity(gate.cohorts.len());
     for cohort in &gate.cohorts {
-        observations.push(
-            measure_cohort(cohort, active)
-                .await
-                .map_err(|e| format!("cohort {:?}: {e}", cohort.name))?,
-        );
+        observations.push(measure_cohort(cohort, active, role).await?);
     }
     Ok(observations)
 }
@@ -338,7 +404,7 @@ impl ResidentByteServing {
     ) -> Result<Self> {
         gate.validate_artifact(&artifact)?;
         let mut active = restore(runtime.clone(), artifact)?;
-        let observed = measure(&gate, &mut active).await?;
+        let observed = measure(&gate, &mut active, "bootstrap").await?;
         let failed = absolute_failures(&gate, &observed)?;
         if !failed.is_empty() {
             return Err(format!("bootstrap gate rejected: {failed:?}").into());
@@ -440,13 +506,13 @@ impl ResidentByteServing {
             return Err("candidate is already active".into());
         }
         let mut incumbent = restore(self.runtime.clone(), self.active.artifact.clone())?;
-        let reference = measure(&self.gate, &mut incumbent).await?;
+        let reference = measure(&self.gate, &mut incumbent, "incumbent").await?;
         if !absolute_failures(&self.gate, &reference)?.is_empty() {
             return Err("incumbent no longer meets the pinned absolute gate".into());
         }
         drop(incumbent);
         let mut candidate = restore(self.runtime.clone(), artifact)?;
-        let observed = measure(&self.gate, &mut candidate).await?;
+        let observed = measure(&self.gate, &mut candidate, "candidate").await?;
         let assessments = assess_cohorts(&self.gate, &reference, &observed)?;
         let adapter = self.runtime.adapter_info();
         let accepted = assessments.iter().all(|c| c.accepted);
