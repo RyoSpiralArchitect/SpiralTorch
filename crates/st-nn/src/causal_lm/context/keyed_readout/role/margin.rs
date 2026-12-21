@@ -61,7 +61,7 @@ pub(super) fn norm(xs: impl Iterator<Item = f64> + Clone) -> f64 {
 
 // Compare the *stored* f32 displacement, not its rounded f64 norm. For instance,
 // [1, 2^-60] lies outside the unit ball even though hypot rounds to exactly 1.
-fn inside(origin: &[f32], candidate: &[f32], radius: f64) -> bool {
+pub(super) fn inside(origin: &[f32], candidate: &[f32], radius: f64) -> bool {
     if radius < f64::from(f32::from_bits(1)) {
         return origin == candidate;
     }
@@ -160,6 +160,33 @@ fn fit_stored_radius(
         }
         write(v, f64::from_bits(lo));
     }
+}
+
+/// Cap backtracking at the endpoint without excluding it when its norm rounds down.
+pub(super) fn segment_search_radius(
+    origin: &[f32],
+    endpoint: &[f32],
+    estimate: f64,
+    cap: f64,
+) -> f64 {
+    if cap <= estimate || inside(origin, endpoint, estimate) {
+        return cap.min(estimate);
+    }
+    let next = estimate.next_up().min(cap);
+    if inside(origin, endpoint, next) {
+        return next;
+    }
+    // First admissible radius up to cap, or cap itself if the endpoint is out of reach.
+    let (mut lo, mut hi) = (next.to_bits(), cap.to_bits());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if inside(origin, endpoint, f64::from_bits(mid)) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    f64::from_bits(lo)
 }
 
 /// Retract along a finite parameter segment, with the same exact stored-radius guard as training.

@@ -14,6 +14,10 @@ pub(super) fn readout_id(readout: &NativeCausalLmBoundRoleReadout) -> CausalLmRe
     let (ids, segments) = readout.preparation_digests();
     h.update(ids);
     h.update(segments);
+    if let Some(boundary) = readout.span_boundary {
+        h.update(b"observed_query_boundary.v1\0");
+        h.update((boundary as u64).to_le_bytes());
+    }
     for id in [position, positive_id, negative_id, route.observed_id] {
         h.update((id as u64).to_le_bytes());
     }

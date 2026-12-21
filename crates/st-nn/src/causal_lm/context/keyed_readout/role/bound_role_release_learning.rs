@@ -170,14 +170,14 @@ pub(super) fn snapshot_bound(
     last: usize,
 ) -> CausalLmResult<usize> {
     let (r, binding) = view.layout();
-    let end = r
-        .token_count()
-        .checked_add(last)
-        .ok_or("role release prefix length overflow")?;
-    if last != 0 {
-        r.model.cached_query_count(end, 1, r.kv_limit)?;
-    }
-    Ok(r.model.context_cache_values(end, r.kv_limit)? + r.width() + binding.axes.len() + 1)
+    crate::causal_lm::CausalLmBoundRoleContinuationBudget::snapshot_words(
+        &r.model,
+        r.token_count(),
+        last,
+        r.kv_limit,
+        binding.axes.len(),
+    )
+    .map(|(_, words)| words)
 }
 
 impl ReleaseTrace<'_> {

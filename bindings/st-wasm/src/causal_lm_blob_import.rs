@@ -133,7 +133,7 @@ impl CausalLmGpt2BlobImport {
 
 #[wasm_bindgen]
 impl NativeCausalLm {
-    /// Import a tied GPT-2 safetensors Blob or File without copying the whole input.
+    /// Import a GPT-2 safetensors Blob or File in slices, including a declared separate head.
     /// The original byte-array importer and ordinary prefill admission are unchanged.
     #[wasm_bindgen(js_name = fromGpt2Blob, unchecked_return_type = "Promise<NativeCausalLm>")]
     pub fn from_gpt2_blob(
@@ -167,7 +167,7 @@ impl NativeCausalLm {
         }));
         let driver = Rc::clone(&state);
         let result = future_to_promise(async move {
-            let loaded = Decoder::from_gpt2_tied_stream_observed(
+            let loaded = Decoder::from_gpt2_stream_observed(
                 config.as_bytes(),
                 len,
                 BLOB_LIMITS,

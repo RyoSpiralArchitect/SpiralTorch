@@ -7,19 +7,22 @@ use super::{
     CausalLmBoundRoleRelease, NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleReadout,
 };
 use crate::causal_lm::{
-    generation::{token_decision_f32, validate_eos_ids, MAX_EOS_IDS, MAX_NEW_TOKENS},
-    CausalLmGenerationConfig, CausalLmResult,
+    decode_profile::{unobserved, Mark, Timer},
+    generation::{token_decision_f32, token_id_f32, validate_eos_ids, MAX_EOS_IDS, MAX_NEW_TOKENS},
+    CausalLmBoundRoleDecodeProfile, CausalLmGenerationConfig, CausalLmResult,
 };
 use serde::{Deserialize, Serialize};
 use st_core::inference::token_decoding::{
-    greedy_token_id_f32, TokenDecision, TokenDecodingConfig, TokenDistribution, TokenSelection,
-    MAX_HISTORY,
+    greedy_token_id_f32, TokenDecision, TokenDecodingConfig, TokenDistribution, MAX_HISTORY,
 };
 use st_tensor::Tensor;
 use std::sync::Arc;
 
 #[path = "bound_generation_checkpoint.rs"]
 mod checkpoint;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "bound_shortlist_profile.rs"]
+mod shortlist_profile;
 pub use checkpoint::{
     CausalLmPreparedBoundRoleGenerationInterval, CausalLmPreparedBoundRoleRestore,
 };
@@ -314,6 +317,26 @@ impl NativeCausalLmBoundRoleGenerator {
 
     /// Append up to count decisions, committing none if any query or score fails.
     pub fn advance_ids(&mut self, count: usize) -> CausalLmResult<Vec<usize>> {
+        self.advance_ids_marked(count, unobserved)
+    }
+
+    /// Advance the same transactional cursor with an explicit monotonic host clock
+    /// in milliseconds. Errors, including a failed clock, publish no token.
+    pub fn advance_ids_profiled(
+        &mut self,
+        count: usize,
+        mut now_ms: impl FnMut() -> CausalLmResult<f64>,
+    ) -> CausalLmResult<CausalLmBoundRoleDecodeProfile> {
+        let mut timer = Timer::new();
+        let ids = self.advance_ids_marked(count, |phase| timer.mark(phase, now_ms()?))?;
+        Ok(timer.finish(ids))
+    }
+
+    fn advance_ids_marked(
+        &mut self,
+        count: usize,
+        mut mark: impl FnMut(Mark) -> CausalLmResult<()>,
+    ) -> CausalLmResult<Vec<usize>> {
         Self::validate_length(count)?;
         if self.finished() {
             return Ok(Vec::new());
@@ -322,16 +345,156 @@ impl NativeCausalLmBoundRoleGenerator {
         let visits = count.min(self.max_new_tokens - self.generated_ids().len());
         let mut ids = Vec::with_capacity(visits);
         for _ in 0..visits {
-            let Some(id) = candidate.step_token_id()? else {
+            let Some((decision, _)) = candidate.advance_one_marked(false, &mut mark)? else {
                 break;
             };
-            ids.push(id);
+            ids.push(decision.token_id);
         }
         *self = candidate;
         Ok(ids)
     }
 
+    fn next_readout(&self) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
+        match self.generated_ids().last() {
+            Some(&id) => self.readout.with_suffix(&[id]),
+            None => Ok(self.readout.clone()),
+        }
+    }
+
+    // Only the private, unfiltered training cursor may append the observed target.
+    // Its own basis and row are computed before that target becomes history.
+    pub(super) fn teacher_direct_row(
+        &mut self,
+        target: usize,
+    ) -> CausalLmResult<(Tensor, [(usize, f64); 2])> {
+        if self.decoding.is_some() || self.finished() {
+            return Err("expected an active unfiltered teacher cursor".into());
+        }
+        let view = self.next_readout()?;
+        let c = &self.cue;
+        let row = c
+            .mixed
+            .at_decision(self.generated_ids().len())
+            .direct_fit_row(&view, &c.shared, c.gain, c.site, &mut self.release_scratch)?;
+        self.tokens.try_reserve(1)?;
+        self.tokens.push(target);
+        self.readout = view;
+        Ok(row)
+    }
+
+    pub(super) fn direct_gain_projection(
+        &self,
+        gain: f64,
+    ) -> CausalLmResult<(super::bound_role_scoped_projection::DirectGainRow, usize)> {
+        if self.decoding.is_some() {
+            return Err("direct gain inspection requires unfiltered greedy decoding".into());
+        }
+        if !(0. ..=1.).contains(&gain) {
+            return Err("successor gain must be finite and in [0,1]".into());
+        }
+        let view = self.next_readout()?;
+        let c = &self.cue;
+        Ok((
+            c.mixed
+                .at_decision(self.generated_ids().len())
+                .direct_gain_row(&view, &c.shared, c.gain, c.site, gain)?,
+            view.layout().0.token_count(),
+        ))
+    }
+
+    pub(super) fn inspect_successor_crossing(
+        &self,
+        parent: &str,
+        target: usize,
+    ) -> CausalLmResult<crate::causal_lm::span_crossover::SpanGainCrossover> {
+        use crate::causal_lm::span_crossover::{compare, GainContext};
+        if target >= self.readout.layout().0.model.config.vocabulary {
+            return Err("target outside vocabulary".into());
+        }
+        let (row, evaluated_tokens) = self.direct_gain_projection(0.)?;
+        compare(
+            row.logits.data(),
+            target,
+            row.weight,
+            row.columns,
+            row.deployed,
+            GainContext {
+                parent,
+                route: &self.artifact_id,
+                decision: self.generated_ids().len() + 1,
+                evaluated_tokens,
+            },
+        )
+    }
+
+    // The ordinary role and bypass heads read the same final hidden state. Score both
+    // before the target enters the single shared teacher cache.
+    pub(super) fn observe_route_teacher<T>(
+        &mut self,
+        target: usize,
+        observe: impl FnOnce(&Tensor, Tensor, Tensor) -> CausalLmResult<T>,
+    ) -> CausalLmResult<T> {
+        if self.decoding.is_some() || self.finished() {
+            return Err("expected an active unfiltered teacher cursor".into());
+        }
+        let view = self.next_readout()?;
+        let r = view.layout().0;
+        let base = r.model.context_readout(&r.last)?;
+        let role = self.role_logits(&view, self.generated_ids().len(), None)?;
+        let result = observe(&r.last, base, role)?;
+        self.tokens.try_reserve(1)?;
+        self.tokens.push(target);
+        self.readout = view;
+        Ok(result)
+    }
+
+    /// Two gold tokens can be scored on one row; neither is in KV until the next call.
+    pub(super) fn split_route_teacher<T>(
+        &mut self,
+        targets: [usize; 2],
+        observe: impl FnOnce(&Tensor, Tensor, Tensor) -> CausalLmResult<T>,
+    ) -> CausalLmResult<(T, Self)> {
+        let result = self.observe_route_teacher(targets[0], observe)?;
+        // Scratch belongs to the active tail, not to the shared model history.
+        let scratch = std::mem::take(&mut self.release_scratch);
+        let mut other = self.clone();
+        self.release_scratch = scratch;
+        *other
+            .tokens
+            .last_mut()
+            .expect("teacher just appended the pending ID") = targets[1];
+        Ok((result, other))
+    }
+
+    fn role_logits(
+        &mut self,
+        view: &NativeCausalLmBoundRoleReadout,
+        completed: usize,
+        scale: Option<f32>,
+    ) -> CausalLmResult<Tensor> {
+        let c = &self.cue;
+        Ok(c.mixed
+            .at_decision(completed)
+            .project_at(
+                view,
+                &c.shared,
+                c.gain,
+                c.site,
+                scale,
+                &mut self.release_scratch,
+            )?
+            .1)
+    }
+
     fn advance_one(&mut self, reported: bool) -> CausalLmResult<Option<(Decision, Tensor)>> {
+        self.advance_one_marked(reported, &mut unobserved)
+    }
+
+    fn advance_one_marked(
+        &mut self,
+        reported: bool,
+        mark: &mut impl FnMut(Mark) -> CausalLmResult<()>,
+    ) -> CausalLmResult<Option<(Decision, Tensor)>> {
         if self.finished() {
             return Ok(None);
         }
@@ -342,32 +505,20 @@ impl NativeCausalLmBoundRoleGenerator {
             .and_then(|p| p.role_release)
             .map(CausalLmBoundRoleRelease::from)
             .map(|release| release.scale(completed));
-        let next = match self.generated_ids().last() {
-            Some(&id) => self.readout.with_suffix(&[id])?,
-            None => self.readout.clone(),
-        };
-        let c = &self.cue;
-        let (_, scores) = c.mixed.at_decision(completed).project_at(
-            &next,
-            &c.shared,
-            c.gain,
-            c.site,
-            role_scale,
-            &mut self.release_scratch,
-        )?;
+        mark(Mark::Begin)?;
+        let next = self.next_readout()?;
+        mark(Mark::SuffixReady)?;
+        let scores = self.role_logits(&next, completed, role_scale)?;
+        mark(Mark::ScoresReady)?;
         let logits = scores.data();
         let (id, decoding, uniform) = match &self.decoding {
-            Some(p) if reported || p.config.selection == TokenSelection::Sample => {
+            Some(p) if reported => {
                 let (decision, uniform) =
                     token_decision_f32(logits, &self.tokens, &p.config, p.seed, completed)?;
-                (
-                    decision.token_id,
-                    reported.then_some(decision),
-                    if reported { uniform } else { None },
-                )
+                (decision.token_id, Some(decision), uniform)
             }
             Some(p) => (
-                greedy_token_id_f32(logits, &self.tokens, &p.config)?,
+                token_id_f32(logits, &self.tokens, &p.config, p.seed, completed)?,
                 None,
                 None,
             ),
@@ -377,6 +528,7 @@ impl NativeCausalLmBoundRoleGenerator {
                 None,
             ),
         };
+        mark(Mark::IdReady)?;
         self.tokens.try_reserve(1)?;
         self.tokens.push(id);
         self.readout = next;

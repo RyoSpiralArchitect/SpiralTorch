@@ -1,4 +1,6 @@
 use super::*;
+#[path = "keyed_readout_factorized_source_tests.rs"]
+mod factorized_source;
 #[path = "keyed_readout_open_outside_tests.rs"]
 mod outsiders;
 

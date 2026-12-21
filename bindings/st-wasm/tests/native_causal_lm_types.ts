@@ -1,10 +1,86 @@
+import {sampleTokenIdF32, sampleTokenDecisionJsonF32} from 'spiraltorch-wasm';
+
+export function sampleRow(scores: Float32Array, history: Uint32Array, u: number, config: string): [number, string] {
+    return [sampleTokenIdF32(scores, history, u, config), sampleTokenDecisionJsonF32(scores, history, u, config)];
+}
+
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
-import {NativeCausalLmBoundRoleArtifact} from 'spiraltorch-wasm';
+import {NativeCausalLmBoundRoleArtifact, NativeCausalLmSpanKeySelector} from 'spiraltorch-wasm';
+import type {NativeCausalLmSpanInventory, NativeCausalLmSpanQueryGenerator} from 'spiraltorch-wasm';
+
+export function addressedSuccessorPolicy(head: NativeCausalLmBoundRoleArtifact, wrong: NativeCausalLmBoundRoleNllCases, spans: NativeCausalLmSourceRadiusCases): string {
+    // @ts-expect-error a token NLL bank is not a span radius bank
+    head.proposeSpanSuccessorTrustStep(wrong, 1);
+    head.proposeSpanSuccessorTrustStep(spans, 1).free();
+    const successor = head.withSpanSuccessor("addressed_logit");
+    try { return successor.spanSuccessorJson; } finally { successor.free(); }
+}
+
+export function compareEligibilityPolicy(fitted: NativeCausalLmSpanKeySelector): string | undefined {
+    const gap = fitted.withScopeAdmission("gap_only");
+    try { return gap.eligibilityReportJson(); } finally { gap.free(); }
+}
+
+export function admissionProbe(prior: NativeCausalLmSpanKeySelector, source: NativeCausalLmSpanKeySelector,
+    head: NativeCausalLmBoundRoleArtifact, model: NativeCausalLm, plan: string): string | undefined {
+    const gate = prior.fitRankAdmission(head, model, 'transformer.h.11.mlp', plan, 'lanes');
+    try {
+        const composed = source.withRankAdmission(gate);
+        try { return composed.rankAdmissionReportJson(); } finally { composed.free(); }
+    } finally { gate.free(); }
+}
+
+export function transferScope(prior: NativeCausalLmSpanKeySelector, scope: NativeCausalLmSpanKeySelector): string | undefined {
+    const composed = prior.withFrozenScope(scope);
+    try { return composed.sourceScopeSelectorId; } finally { composed.free(); }
+}
+
+export function fitModifierResidual(base: NativeCausalLmSpanKeySelector, head: NativeCausalLmBoundRoleArtifact,
+    model: NativeCausalLm, plan: string): string | undefined {
+    const fitted = base.fitScopeResidual(head, model, 'transformer.h.11.mlp', plan);
+    try { return fitted.frozenSelectorId; } finally { fitted.free(); }
+}
+
+export function fitAndReadOmission(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact,
+    inv: NativeCausalLmSpanInventory, suffix: Uint32Array, grammar: string, labels: string) {
+    const fitted = head.fitSpanKeySelector(model, 'transformer.h.11.mlp', grammar, labels);
+    try {
+        const restored = NativeCausalLmSpanKeySelector.fromJson(fitted.toJson(), fitted.selectorId);
+        try {
+            const cursor = restored.queryGenerator(head, inv, suffix, 4);
+            try { return {features: restored.featureSource, decision: cursor.selectionJson(), token: cursor.stepTokenId(), fit: restored.fitReportJson()}; }
+            finally { cursor.free(); }
+        } finally { restored.free(); }
+    } finally { fitted.free(); }
+}
+
+export function firstInventoryToken(model: NativeCausalLm, head: NativeCausalLmBoundRoleArtifact,
+    prefix: Uint32Array, suffix: Uint32Array): number | undefined {
+    const inventory: NativeCausalLmSpanInventory = head.prepareSpanInventory(model,
+        'transformer.h.11.mlp', prefix, 65536, '{"boundary_id":13,"max_prefix_tokens":20,"max_query_tokens":5}');
+    try {
+        const cursor: NativeCausalLmSpanQueryGenerator = head.inventoryQueryGenerator(inventory, suffix, 4);
+        try { return cursor.stepTokenId(); } finally { cursor.free(); }
+    } finally { inventory.free(); }
+}
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';
+import type {NativeCausalLmBoundRolePrefix, NativeCausalLmSourceRadiusCases} from 'spiraltorch-wasm';
+export function sourceGeometry(a: NativeCausalLmBoundRoleArtifact, prefix: NativeCausalLmBoundRolePrefix,
+    bank: NativeCausalLmBoundRoleNllCases, spans: NativeCausalLmSourceRadiusCases, prompt: Uint32Array): void {
+    prefix.bindSuffixFromPrefixKeys(prompt, 3).free();
+    a.withSourcePlaneTurn(-0.25).free();
+    a.proposeCrossedSourcePlaneStep(bank, prompt, "factorized", 0.125).free();
+    const role = a.withSuffixValueSpans(0, 6, 2, true);
+    try {
+        role.withSpanPrefixKeys(true).free();
+        role.proposeSpanTrajectoryStep(spans, 0.125, "full_answer").free();
+        role.withoutSuffixValueSpans().free();
+    } finally { role.free(); }
+}
 export function successorCredit(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string {
     const step = c.proposeSuccessorCredit(a, '{"rivals":1,"mix":0.5}', 1/64);
     try {const role=step.takeArtifact(); try{return step.reportJson();} finally {role?.free();}}
@@ -151,6 +227,21 @@ export function boundRoleCursor(model: NativeCausalLm, path: string, ids: Uint32
             } finally { checkpoint.free(); }
         } finally { cursor.free(); }
     } finally { artifact.free(); readout.free(); view.free(); }
+}
+
+export function withPanels(model: NativeCausalLm, budget: number): NativeCausalLm | undefined {
+    const kernel: "portable_rust" | "wasm_simd128_x2" = model.readoutPanelLaneKernel;
+    if (model.readoutPanelBytes > budget) return undefined;
+    const view = model.withPreparedReadoutPanels(budget);
+    if (view.preparedReadoutPanelBytes !== model.readoutPanelBytes || view.readoutPanelLaneKernel !== kernel) {
+        view.free();
+        throw Error("unexpected panel view");
+    }
+    return view;
+}
+
+export function profileCursor(cursor: NativeCausalLmBoundRoleGenerator, count: number): string {
+    return cursor.advanceIdsProfiledJson(count);
 }
 
 export function initDampedTransport(model: NativeCausalLm, path: string): number {

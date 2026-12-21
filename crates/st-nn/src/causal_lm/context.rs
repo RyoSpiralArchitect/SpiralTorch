@@ -15,6 +15,7 @@ pub use router::{
     QueryGeometryContext,
 };
 mod keyed_readout;
+pub(super) use keyed_readout::expansion::Partials as AnswerCost;
 pub use keyed_readout::{
     admit_paired_role_bank, prepare_paired_bound_role_origin,
     prepare_paired_bound_role_origin_with_route_policy, propose_paired_bound_role_backtracked_step,
@@ -37,15 +38,16 @@ pub use keyed_readout::{
     CausalLmBoundRoleReleasePlan, CausalLmBoundRoleReleaseReport, CausalLmBoundRoleReleaseUpdate,
     CausalLmBoundRoleRoutePolicy, CausalLmCenteredDecisionPolicy, CausalLmCenteredPairReport,
     CausalLmCenteredPairScore, CausalLmCenteredPairUpdate, CausalLmCrossedFirstReport,
-    CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate, CausalLmCueAxisCandidate,
-    CausalLmCueAxisFit, CausalLmCueAxisOptions, CausalLmCueResponse, CausalLmCueTokenGradient,
-    CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan, CausalLmDecisionLandmarkReport,
-    CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate, CausalLmDecisionScope,
-    CausalLmNormalizedRoleContrast, CausalLmPairedRoleBacktrackedStep, CausalLmPairedRoleBankCheck,
-    CausalLmPairedRoleBankStatus, CausalLmPairedRoleBankStep, CausalLmPairedRoleCommonStatus,
-    CausalLmPairedRoleCommonStep, CausalLmPairedRoleControlledStep, CausalLmPairedRoleDirection,
-    CausalLmPairedRoleRefinedStep, CausalLmPairedRoleStep, CausalLmPairedRoleStepOptions,
-    CausalLmPairedRoleStepStatus, CausalLmPrefixCueCarrier,
+    CausalLmCrossedFirstScore, CausalLmCrossedFirstUpdate, CausalLmCrossedPlaneFit,
+    CausalLmCrossedPlaneReport, CausalLmCrossedPlaneScore, CausalLmCrossedPlaneUpdate,
+    CausalLmCueAxisCandidate, CausalLmCueAxisFit, CausalLmCueAxisOptions, CausalLmCueResponse,
+    CausalLmCueTokenGradient, CausalLmDecisionBasis, CausalLmDecisionLandmarkPlan,
+    CausalLmDecisionLandmarkReport, CausalLmDecisionLandmarkScore, CausalLmDecisionLandmarkUpdate,
+    CausalLmDecisionScope, CausalLmNormalizedRoleContrast, CausalLmPairedRoleBacktrackedStep,
+    CausalLmPairedRoleBankCheck, CausalLmPairedRoleBankStatus, CausalLmPairedRoleBankStep,
+    CausalLmPairedRoleCommonStatus, CausalLmPairedRoleCommonStep, CausalLmPairedRoleControlledStep,
+    CausalLmPairedRoleDirection, CausalLmPairedRoleRefinedStep, CausalLmPairedRoleStep,
+    CausalLmPairedRoleStepOptions, CausalLmPairedRoleStepStatus, CausalLmPrefixCueCarrier,
     CausalLmPreparedBoundRoleGenerationInterval, CausalLmPreparedBoundRoleRestore,
     CausalLmPreparedCueRoute, CausalLmRoleBacktrackOptions, CausalLmRoleBankPair,
     CausalLmRoleBinding, CausalLmRoleCueGradient, CausalLmRoleDirectionFallback,
@@ -53,13 +55,43 @@ pub use keyed_readout::{
     CausalLmRoleMarginProposal, CausalLmRoleRadiusObjective, CausalLmRoleRadiusSelection,
     CausalLmRoleRadiusTrial, CausalLmRoleRefinementStatus, CausalLmRoleSite,
     CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy, CausalLmSourcePlaneReport,
-    CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate, CausalLmTokenCueRoute,
+    CausalLmSourcePlaneScope, CausalLmSourcePlaneScore, CausalLmSourcePlaneUpdate,
+    CausalLmSourceRadiusCohortReport, CausalLmSourceRadiusCohortUpdate, CausalLmSourceRadiusMember,
+    CausalLmSourceRadiusReport, CausalLmSourceRadiusUpdate, CausalLmTokenCueRoute,
     NativeCausalLmBoundRoleArtifact, NativeCausalLmBoundRoleGenerator,
     NativeCausalLmBoundRoleOrigin, NativeCausalLmBoundRolePrefix, NativeCausalLmBoundRoleReadout,
-    NativeCausalLmBoundRoleRecovery, NativeCausalLmKeyedReadout,
+    NativeCausalLmBoundRoleRecovery, NativeCausalLmKeyedReadout, NativeCausalLmPositionedRoleProbe,
     NativeCausalLmPreparedBoundRoleContinuation, NativeCausalLmPreparedBoundRoleMatch,
-    NativeCausalLmPreparedBoundRoleReleaseBank, MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES,
-    MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+    NativeCausalLmPreparedBoundRoleReleaseBank, NativeCausalLmSuffixPositionPair,
+    MAX_BOUND_ROLE_AXES, MAX_BOUND_ROLE_VALUES, MAX_PAIRED_ROLE_BANK_PAIRS, MAX_ROLE_RADIUS_TRIALS,
+};
+pub use keyed_readout::{
+    delegation, CausalLmSpanBacktrackReport, CausalLmSpanBacktrackUpdate,
+    CausalLmSpanCommandAxisReport, CausalLmSpanCommandAxisUpdate, CausalLmSpanCommandFitAnswer,
+    CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate, CausalLmSpanCommandRiskAnswer,
+    CausalLmSpanCommandRiskReport, CausalLmSpanCommandRiskUpdate, CausalLmSpanDecisionMarginReport,
+    CausalLmSpanEligibilityDecision, CausalLmSpanEligibilityReport, CausalLmSpanFit,
+    CausalLmSpanInventoryObservation, CausalLmSpanInventoryPolicy, CausalLmSpanKeyDecision,
+    CausalLmSpanKeyFitPlan, CausalLmSpanKeyFitReport, CausalLmSpanKeyResidualPlan,
+    CausalLmSpanLoss, CausalLmSpanMarkerCacheReport, CausalLmSpanMarkerWork,
+    CausalLmSpanNullResidualReport, CausalLmSpanPolarFrameReport, CausalLmSpanQueryObservation,
+    CausalLmSpanQueryPolicy, CausalLmSpanRadiusTrial, CausalLmSpanRankAdmissionDecision,
+    CausalLmSpanRankAdmissionReport, CausalLmSpanResidualDecision, CausalLmSpanRivalPlan,
+    CausalLmSpanRivalReport, CausalLmSpanRivalRow, CausalLmSpanStep, CausalLmSpanTrustObservation,
+    CausalLmSpanUpdate, CausalLmSuffixAddressFit, CausalLmSuffixAddressStepReport,
+    CausalLmSuffixBoundKeys, CausalLmSuffixCeFloor, CausalLmSuffixCeGate,
+    CausalLmSuffixCeTrackStep, CausalLmSuffixCompetitionReport, CausalLmSuffixCompetitionScore,
+    CausalLmSuffixKeyValueAssignment, CausalLmSuffixKeyValueInit, CausalLmSuffixMassGuardReport,
+    CausalLmSuffixMassMetric, CausalLmSuffixMassProbe, CausalLmSuffixMassSearch,
+    CausalLmSuffixMassSearchReport, CausalLmSuffixMassVisit, CausalLmSuffixModulationReport,
+    CausalLmSuffixPairBiasReport, CausalLmSuffixPairBiasScore, CausalLmSuffixPairMarginReport,
+    CausalLmSuffixPairMarginScore, CausalLmSuffixPairReduction, CausalLmSuffixPairingControl,
+    CausalLmSuffixPairingPreflight, CausalLmSuffixPositionCredit, CausalLmSuffixReadoutMode,
+    CausalLmSuffixReadoutReport, CausalLmSuffixReadoutUpdate, CausalLmSuffixSignal,
+    CausalLmSuffixViewCredit, NativeCausalLmPreparedPolarityQuery, NativeCausalLmSpanCommandFit,
+    NativeCausalLmSpanCommandRiskFit, NativeCausalLmSpanFieldReader, NativeCausalLmSpanInventory,
+    NativeCausalLmSpanKeySelector, NativeCausalLmSpanQueryGenerator,
+    NativeCausalLmSpanTapDeployment, NativeCausalLmSuffixCeTrack, NativeCausalLmSuffixKeySwapPair,
 };
 pub use keyed_readout::{
     CausalLmBoundRoleDecisionGradient, CausalLmBoundRoleGradientComponents,
@@ -723,11 +755,36 @@ impl NativeCausalLmContext {
         edit: Option<(usize, usize, &[f32])>,
         work: LastBlockWork<'_>,
     ) -> CausalLmResult<(KvBranch, Option<Tensor>)> {
+        Self::suffix_hidden_with_positions(
+            model,
+            max_cache_values,
+            prefix,
+            suffix,
+            None,
+            edit,
+            work,
+        )
+    }
+
+    fn suffix_hidden_with_positions(
+        model: &NativeCausalLm,
+        max_cache_values: usize,
+        prefix: KvPrefix<'_>,
+        suffix: &[usize],
+        positions: Option<&[usize]>,
+        edit: Option<(usize, usize, &[f32])>,
+        work: LastBlockWork,
+    ) -> CausalLmResult<(KvBranch, Option<Tensor>)> {
         let c = &model.config;
         let added = suffix.len();
         let start = prefix.steps;
         let steps = checked_suffix_end(model, start, added, max_cache_values)?;
-        let mut hidden = model.embed_at(suffix, [1, added], start)?;
+        // Only the learned embedding rows change. KV slots, causal masks and geometry
+        // history below must always use the number of actual tokens, never these IDs.
+        let mut hidden = match positions {
+            Some(p) => model.embed_positioned_suffix(suffix, p)?,
+            None => model.embed_at(suffix, [1, added], start)?,
+        };
         #[cfg(all(test, not(target_arch = "wasm32")))]
         decoder::work_counts::suffix(added);
         let mut work = work;

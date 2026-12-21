@@ -23,6 +23,7 @@ impl Payload {
             prefix_rotation,
             decision_landmarks,
             source_plane,
+            suffix_readout,
         } = self;
         (
             schema,
@@ -36,7 +37,12 @@ impl Payload {
             observed_content_only,
             observed_content_prefix_steps,
             companion_link,
-            (prefix_rotation, decision_landmarks, source_plane),
+            (
+                prefix_rotation,
+                decision_landmarks,
+                source_plane,
+                suffix_readout,
+            ),
         )
     }
 }

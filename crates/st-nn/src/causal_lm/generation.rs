@@ -9,8 +9,8 @@ use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use st_core::inference::token_decoding::{
-    greedy_token_id_f32, prepare_token_candidates_f32, TokenDecision, TokenDecodingConfig,
-    TokenSelection, MAX_HISTORY,
+    greedy_token_id_f32, prepare_token_candidates_f32, sample_token_id_f32, TokenDecision,
+    TokenDecodingConfig, TokenSelection, MAX_HISTORY,
 };
 use std::path::Path;
 
@@ -262,12 +262,13 @@ impl NativeCausalLmGenerator {
     /// Same cursor and policy as step(), without constructing an unused telemetry report.
     pub fn step_token_id(&mut self) -> CausalLmResult<Option<usize>> {
         self.advance_one(|s, logits| {
-            let id = match s.config.decoding.selection {
-                TokenSelection::Greedy => {
-                    greedy_token_id_f32(logits, &s.tokens, &s.config.decoding)?
-                }
-                TokenSelection::Sample => s.reported_decision(logits)?.token_id,
-            };
+            let id = token_id_f32(
+                logits,
+                &s.tokens,
+                &s.config.decoding,
+                s.config.seed,
+                s.generated_ids().len(),
+            )?;
             Ok((id, id))
         })
     }
@@ -500,6 +501,31 @@ impl NativeCausalLmGenerator {
     }
 }
 
+fn sampling_uniform(seed: u64, decision_index: usize) -> f64 {
+    // One u64 (two ChaCha words) per accepted sampled token, including after restore.
+    let mut rng = ChaCha20Rng::seed_from_u64(seed);
+    rng.set_word_pos(decision_index as u128 * 2);
+    (rng.next_u64() >> 11) as f64 / 9_007_199_254_740_992.0
+}
+
+pub(super) fn token_id_f32(
+    logits: &[f32],
+    history: &[usize],
+    config: &TokenDecodingConfig,
+    seed: u64,
+    decision_index: usize,
+) -> CausalLmResult<usize> {
+    match config.selection {
+        TokenSelection::Greedy => greedy_token_id_f32(logits, history, config),
+        TokenSelection::Sample => sample_token_id_f32(
+            logits,
+            history,
+            config,
+            sampling_uniform(seed, decision_index),
+        ),
+    }
+}
+
 pub(super) fn token_decision_f32(
     logits: &[f32],
     history: &[usize],
@@ -511,10 +537,7 @@ pub(super) fn token_decision_f32(
     match config.selection {
         TokenSelection::Greedy => Ok((candidates.greedy(), None)),
         TokenSelection::Sample => {
-            // One u64 (two ChaCha words) per accepted sampled token.
-            let mut rng = ChaCha20Rng::seed_from_u64(seed);
-            rng.set_word_pos(decision_index as u128 * 2);
-            let uniform = (rng.next_u64() >> 11) as f64 / 9_007_199_254_740_992.0;
+            let uniform = sampling_uniform(seed, decision_index);
             Ok((candidates.sample(uniform)?, Some(uniform)))
         }
     }

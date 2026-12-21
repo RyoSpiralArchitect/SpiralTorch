@@ -110,13 +110,20 @@ where
             &[rows, cols] => (rows, cols),
             _ => return Err("invalid admitted GPT-2 tensor rank".into()),
         };
-        if !spec.prepack {
+        if matches!(spec.storage, Storage::Rows | Storage::PackedTranspose) {
             let mut tensor = Tensor::zeros(rows, cols)?;
             for (i, chunk) in tensor.data_mut().chunks_mut(CHUNK_VALUES).enumerate() {
                 self.f32(name, info.dtype, word_bytes, i * CHUNK_VALUES, chunk)
                     .await?;
             }
-            return Ok(Prepared::Rows(tensor));
+            return if matches!(spec.storage, Storage::Rows) {
+                Ok(Prepared::Rows(tensor))
+            } else {
+                Ok(Prepared::Packed(PackedB::from_tensor_transpose(
+                    &tensor,
+                    Tile::col_major(),
+                )?))
+            };
         }
         // Fill final column-major storage as windows arrive. Packing the transpose of
         // this uniquely owned row-major tensor shares its buffer rather than copying it.
@@ -171,10 +178,14 @@ impl WeightSource for PreparedWeights {
             _ => Err(format!("invalid admitted projection storage: {name}").into()),
         }
     }
+
+    fn separate_head(&mut self, vocab: usize, width: usize) -> CausalLmResult<PackedB> {
+        self.packed("lm_head.weight", width, vocab)
+    }
 }
 
 pub(in crate::causal_lm) async fn load<F, Fut, Observe>(
-    bytes: &[u8],
+    (c, lag): (CausalLmConfig, Option<CausalLmKeyLag>),
     file_len: usize,
     limits: CausalLmLimits,
     archive_limits: WeightLoadLimits,
@@ -187,10 +198,6 @@ where
     Fut: Future<Output = CausalLmResult<Vec<u8>>>,
     Observe: FnMut(CausalLmGpt2ImportProgress) -> CausalLmResult<()>,
 {
-    let (c, lag) = config(bytes, limits)?;
-    if !c.tied_head {
-        return Err("staged GPT-2 import requires tied word embeddings".into());
-    }
     archive_limits.validate()?;
     if !(8..=archive_limits.max_file_bytes).contains(&file_len) {
         return Err("invalid staged safetensors file size".into());

@@ -3,6 +3,54 @@ use super::super::margin::norm;
 use super::*;
 use crate::causal_lm::sum::Sum;
 
+/// Whether this plane also acts on non-anchor embeddings along the continuous cue route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CausalLmSourcePlaneScope {
+    #[default]
+    Continuous,
+    CueAnchors,
+    CueAnchorsRepeatTail,
+    CueAnchorsDistinctTail,
+}
+impl CausalLmSourcePlaneScope {
+    pub fn from_name(name: &str) -> CausalLmResult<Self> {
+        match name {
+            "continuous" => Ok(Self::Continuous),
+            "cue_anchors" => Ok(Self::CueAnchors),
+            "cue_anchors_repeat_tail" => Ok(Self::CueAnchorsRepeatTail),
+            "cue_anchors_distinct_tail" => Ok(Self::CueAnchorsDistinctTail),
+            _ => Err("unknown source-plane scope (expected continuous, cue_anchors, cue_anchors_repeat_tail or cue_anchors_distinct_tail)".into()),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Continuous => "continuous",
+            Self::CueAnchors => "cue_anchors",
+            Self::CueAnchorsRepeatTail => "cue_anchors_repeat_tail",
+            Self::CueAnchorsDistinctTail => "cue_anchors_distinct_tail",
+        }
+    }
+    fn is_continuous(&self) -> bool {
+        *self == Self::Continuous
+    }
+    pub(super) fn required_tail(self) -> Option<bool> {
+        match self {
+            Self::CueAnchorsRepeatTail => Some(true),
+            Self::CueAnchorsDistinctTail => Some(false),
+            _ => None,
+        }
+    }
+    pub(super) fn anchor(route: CausalLmPreparedCueRoute) -> bool {
+        route.observed_id == route.selector.positive_id
+            || route.observed_id == route.selector.negative_id
+    }
+    pub(super) fn accepts(self, route: CausalLmPreparedCueRoute, tail: Option<bool>) -> bool {
+        self == Self::Continuous
+            || (Self::anchor(route) && self.required_tail().is_none_or(|r| tail == Some(r)))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CausalLmSourcePlanePolicy {
@@ -41,6 +89,11 @@ impl CausalLmSourcePlanePolicy {
 pub(super) struct StoredSourcePlane {
     pub(super) policy: CausalLmSourcePlanePolicy,
     pub(super) gain_bits: [u32; 2],
+    #[serde(
+        default,
+        skip_serializing_if = "CausalLmSourcePlaneScope::is_continuous"
+    )]
+    pub(super) scope: CausalLmSourcePlaneScope,
 }
 
 pub(super) fn dot(a: &[f64], b: impl Iterator<Item = f64>) -> f64 {
@@ -85,6 +138,13 @@ impl StoredSourcePlane {
     ) -> CausalLmResult<Option<Vec<f32>>> {
         let gains = self.gain_bits.map(f32::from_bits);
         if self.policy == CausalLmSourcePlanePolicy::Muted || gains == [0.; 2] {
+            return Ok(None);
+        }
+        let route = v.layout().0.role_route()?;
+        if !self
+            .scope
+            .accepts(route, v.post_cue_tail_repeated(route.selector.position))
+        {
             return Ok(None);
         }
         let [a, b] = self.axes(v)?;

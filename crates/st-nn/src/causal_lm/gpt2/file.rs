@@ -7,7 +7,8 @@ use std::path::Path;
 use std::task::{Context, Poll, Waker};
 
 impl NativeCausalLm {
-    /// Import a regular tied GPT-2 safetensors file by ranges. The required pin is
+    /// Import a regular GPT-2 safetensors file by ranges, including a separate
+    /// output table when the config declares untied embeddings. The required pin is
     /// `sha256:<64 lowercase hex>` over the archive bytes, not the base model ID.
     /// The ready event and model publication both require an exact pin match.
     pub fn from_gpt2_file_observed(
@@ -52,8 +53,8 @@ impl NativeCausalLm {
             })();
             ready(result)
         };
-        let mut future = std::pin::pin!(load_tied_stream(
-            config,
+        let mut future = std::pin::pin!(load_stream(
+            super::config(config, limits)?,
             file_len,
             limits,
             archive_limits,

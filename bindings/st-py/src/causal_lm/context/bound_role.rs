@@ -5,10 +5,17 @@ use super::{
 use crate::causal_lm::{checkpoint_error, session_input};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use st_nn::causal_lm::delegation::{
+    DelegateGainConstraint, DelegationDirection, DelegationFit, GainCalibrationObjective,
+    NativeCausalLmSpanBypassReference,
+};
 use st_nn::causal_lm::{
     CausalLmBoundRoleNllUpdate, CausalLmSourcePlaneObjective, CausalLmSourcePlanePolicy,
-    CausalLmSourcePlaneUpdate,
+    CausalLmSourcePlaneScope, CausalLmSourcePlaneUpdate, CausalLmSuffixMassSearch,
 };
+
+#[path = "span_command_gate.rs"]
+mod command_gate;
 
 fn nll_plan(value: &Bound<'_, PyAny>) -> PyResult<CausalLmBoundRoleNllPlan> {
     let bytes = session_input::payload_with_limit(value, CausalLmBoundRoleNllPlan::MAX_JSON_BYTES)?;
@@ -22,6 +29,44 @@ fn nll_cases(
     let n = value.len()?;
     plan.admit_case_count(n).map_err(error)?;
     (0..n).map(|i| Ok(value.get_item(i)?.extract()?)).collect()
+}
+
+type DelegationCases = (
+    Vec<Py<PyPreparedBoundRoleContinuation>>,
+    Vec<Py<PySpanBypassReference>>,
+);
+fn delegation_cases(
+    copies: &Bound<'_, PyAny>,
+    references: &Bound<'_, PyAny>,
+) -> PyResult<DelegationCases> {
+    let count = references.len()?;
+    let total = count
+        .checked_add(copies.len()?)
+        .ok_or_else(|| error("too many delegation cases"))?;
+    if count == 0 || total > NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES {
+        return Err(error("invalid delegation case count"));
+    }
+    let c = radius_cases(copies)?;
+    let r = (0..count)
+        .map(|i| {
+            Ok(references
+                .get_item(i)?
+                .extract::<Py<PySpanBypassReference>>()?)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((c, r))
+}
+
+fn radius_cases(
+    continuations: &Bound<'_, PyAny>,
+) -> PyResult<Vec<Py<PyPreparedBoundRoleContinuation>>> {
+    let n = continuations.len()?;
+    if !(1..=NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_CASES).contains(&n) {
+        return Err(error("invalid source radius case count"));
+    }
+    (0..n)
+        .map(|i| Ok(continuations.get_item(i)?.extract()?))
+        .collect()
 }
 
 fn crossed_cases(
@@ -139,7 +184,7 @@ fn competition(value: &Bound<'_, PyAny>) -> PyResult<st_nn::causal_lm::RivalCros
 )]
 pub(in crate::causal_lm) struct PyBoundRoleReadout(NativeCausalLmBoundRoleReadout);
 
-fn role_binding(
+pub(in crate::causal_lm) fn role_binding(
     bind_positions: &Bound<'_, PyAny>,
     axes: &Bound<'_, PyAny>,
 ) -> PyResult<CausalLmRoleBinding> {
@@ -198,6 +243,101 @@ pub(in crate::causal_lm) fn prepare(
 #[pyclass(name = "NativeCausalLmBoundRolePrefix", module = "spiraltorch", frozen)]
 pub(in crate::causal_lm) struct PyBoundRolePrefix(NativeCausalLmBoundRolePrefix);
 
+#[pyclass(
+    name = "NativeCausalLmPositionedRoleProbe",
+    module = "spiraltorch",
+    frozen
+)]
+struct PyPositionedRoleProbe(st_nn::causal_lm::NativeCausalLmPositionedRoleProbe);
+
+#[pymethods]
+impl PyPositionedRoleProbe {
+    #[getter]
+    fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<Vec<f32>> {
+        let a = &artifact.0;
+        py.detach(|| self.0.role_logits(a)).map_err(error)
+    }
+}
+
+fn index_pair(v: &Bound<'_, PyAny>) -> PyResult<[usize; 2]> {
+    if v.len()? != 2 {
+        return Err(error("expected a pair of two indices"));
+    }
+    Ok([dimension(&v.get_item(0)?)?, dimension(&v.get_item(1)?)?])
+}
+#[pyclass(
+    name = "NativeCausalLmSuffixKeySwapPair",
+    module = "spiraltorch",
+    frozen
+)]
+struct PySuffixKeySwapPair(std::sync::Arc<st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair>);
+#[pymethods]
+impl PySuffixKeySwapPair {
+    #[getter]
+    fn preparation_ids(&self) -> (String, String) {
+        let [a, b] = self.0.preparation_ids();
+        (a.to_owned(), b.to_owned())
+    }
+
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        let a = &artifact.0;
+        let [left, right] = py.detach(|| self.0.role_logits(a)).map_err(error)?;
+        Ok((left, right))
+    }
+}
+
+/// Two next-token observations of one wire, in left/right order.
+#[pyclass(
+    name = "NativeCausalLmSuffixPositionPair",
+    module = "spiraltorch",
+    frozen
+)]
+struct PySuffixPositionPair(st_nn::causal_lm::NativeCausalLmSuffixPositionPair);
+
+#[pymethods]
+impl PySuffixPositionPair {
+    #[getter]
+    fn prompt_id(&self) -> &str {
+        self.0.prompt_id()
+    }
+
+    fn role_logits(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        let a = &artifact.0;
+        let [left, right] = py.detach(|| self.0.role_logits(a)).map_err(error)?;
+        Ok((left, right))
+    }
+
+    /// Inspect full-CE tap gradients (ascent sign) without training or changing the cursor.
+    fn observe_credit(
+        &self,
+        py: Python<'_>,
+        artifact: PyRef<'_, PyBoundRoleArtifact>,
+    ) -> PyResult<Py<PyAny>> {
+        let a = &artifact.0;
+        let credit = py.detach(|| self.0.observe_credit(a)).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(credit).map_err(error)?)
+    }
+}
+
 pub(in crate::causal_lm) fn prepare_prefix(
     model: &PyNativeCausalLm,
     py: Python<'_>,
@@ -245,6 +385,21 @@ impl PyBoundRolePrefix {
         self.0.cache_values()
     }
 
+    #[pyo3(signature=(suffix_ids, *, position))]
+    fn bind_suffix_from_prefix_keys(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBoundRoleReadout> {
+        let pos = dimension(position)?;
+        let n = suffix_ids.len()?;
+        self.0.prefix_key_route(n, pos).map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.bind_suffix_from_prefix_keys(&ids, pos))
+            .map(PyBoundRoleReadout)
+            .map_err(error)
+    }
     /// The route position is absolute in the combined prefix and suffix.
     #[pyo3(signature=(suffix_ids, *, position, positive_id, negative_id))]
     fn bind_suffix(
@@ -269,10 +424,141 @@ impl PyBoundRolePrefix {
             .map(PyBoundRoleReadout)
             .map_err(error)
     }
+
+    #[pyo3(signature=(suffix_ids, position_ids, *, position, positive_id, negative_id))]
+    fn probe_suffix_positions(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        position_ids: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PyPositionedRoleProbe> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        if position_ids.len()? != n {
+            return Err(error("suffix requires one position per token"));
+        }
+        let ids = tokens(suffix_ids, n)?;
+        let positions = tokens(position_ids, n)?;
+        py.detach(|| self.0.probe_suffix_positions(&ids, &positions, route))
+            .map(PyPositionedRoleProbe)
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(suffix_ids,key_offsets,value_slots,targets,*,position,positive_id,negative_id))]
+    fn prepare_suffix_key_swap_pair(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        key_offsets: &Bound<'_, PyAny>,
+        value_slots: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PySuffixKeySwapPair> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let keys = index_pair(key_offsets)?;
+        let slots = index_pair(value_slots)?;
+        let targets = index_pair(targets)?;
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_suffix_key_swap_pair(&ids, route, keys, slots, targets)
+        })
+        .map(|p| PySuffixKeySwapPair(std::sync::Arc::new(p)))
+        .map_err(error)
+    }
+    #[pyo3(signature=(suffix_ids,value_slots,targets,*,position,positive_id,negative_id))]
+    fn prepare_observed_suffix_key_swap_pair(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        value_slots: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PySuffixKeySwapPair> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let slots = index_pair(value_slots)?;
+        let targets = index_pair(targets)?;
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_observed_suffix_key_swap_pair(&ids, route, slots, targets)
+        })
+        .map(|p| PySuffixKeySwapPair(std::sync::Arc::new(p)))
+        .map_err(error)
+    }
+    #[pyo3(signature=(suffix_ids, left_positions, right_positions, target_id, *, position, positive_id, negative_id))]
+    fn prepare_suffix_position_pair(
+        &self,
+        py: Python<'_>,
+        suffix_ids: &Bound<'_, PyAny>,
+        left_positions: &Bound<'_, PyAny>,
+        right_positions: &Bound<'_, PyAny>,
+        target_id: &Bound<'_, PyAny>,
+        position: &Bound<'_, PyAny>,
+        positive_id: &Bound<'_, PyAny>,
+        negative_id: &Bound<'_, PyAny>,
+    ) -> PyResult<PySuffixPositionPair> {
+        let route = CausalLmTokenCueRoute {
+            position: dimension(position)?,
+            positive_id: dimension(positive_id)?,
+            negative_id: dimension(negative_id)?,
+        };
+        let target = dimension(target_id)?;
+        let n = self
+            .0
+            .suffix_input_count(suffix_ids.len()?, route)
+            .map_err(error)?;
+        if left_positions.len()? != n || right_positions.len()? != n {
+            return Err(error("both views require one position per token"));
+        }
+        let ids = tokens(suffix_ids, n)?;
+        let left = tokens(left_positions, n)?;
+        let right = tokens(right_positions, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_suffix_position_pair(&ids, &left, &right, route, target)
+        })
+        .map(PySuffixPositionPair)
+        .map_err(error)
+    }
 }
 
 #[pymethods]
 impl PyBoundRoleReadout {
+    fn observed_suffix_bound_keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let report = self.0.observed_suffix_bound_keys().map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
     fn prepare_continuation(
         &self,
         py: Python<'_>,
@@ -372,6 +658,21 @@ impl PyBoundRoleReadout {
     frozen
 )]
 struct PyPreparedBoundRoleContinuation(NativeCausalLmPreparedBoundRoleContinuation);
+
+#[pyclass(
+    name = "NativeCausalLmSpanBypassReference",
+    module = "spiraltorch",
+    frozen
+)]
+struct PySpanBypassReference(NativeCausalLmSpanBypassReference);
+
+#[pymethods]
+impl PySpanBypassReference {
+    #[getter]
+    fn report(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(py, &serde_json::to_value(self.0.report()).map_err(error)?)
+    }
+}
 
 #[pymethods]
 impl PyPreparedBoundRoleContinuation {
@@ -905,8 +1206,302 @@ impl PyPreparedReleaseBank {
     }
 }
 
+type SwapHandles = Vec<std::sync::Arc<st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair>>;
+type SwapInputs = (f64, f64, Option<Vec<usize>>, SwapHandles);
+fn key_swap_inputs(
+    pairs: &Bound<'_, PyAny>,
+    max_distance: &Bound<'_, PyAny>,
+    strength: &Bound<'_, PyAny>,
+    right_order: Option<&Bound<'_, PyAny>>,
+) -> PyResult<SwapInputs> {
+    reject_bool(max_distance)?;
+    reject_bool(strength)?;
+    let (d, s) = (max_distance.extract()?, strength.extract()?);
+    let (order, hs) = swap_bank(pairs, right_order)?;
+    Ok((d, s, order, hs))
+}
+fn swap_bank(
+    pairs: &Bound<'_, PyAny>,
+    right_order: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Option<Vec<usize>>, SwapHandles)> {
+    let n = pairs.len()?;
+    if !(1..=st_nn::causal_lm::NativeCausalLmSuffixKeySwapPair::MAX_PAIRS).contains(&n) {
+        return Err(error("invalid key swap pair count"));
+    }
+    let order = right_order
+        .map(|v| {
+            if v.len()? != n {
+                return Err(error("wrong right order length"));
+            }
+            tokens(v, n)
+        })
+        .transpose()?;
+    let hs = (0..n)
+        .map(|i| {
+            let p = pairs.get_item(i)?.extract::<Py<PySuffixKeySwapPair>>()?;
+            Ok(std::sync::Arc::clone(&p.get().0))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((order, hs))
+}
+#[pyclass(name = "NativeCausalLmSuffixCeTrack", module = "spiraltorch")]
+struct PySuffixCeTrack(st_nn::causal_lm::NativeCausalLmSuffixCeTrack);
+#[pymethods]
+impl PySuffixCeTrack {
+    #[getter]
+    fn attempts(&self) -> u32 {
+        self.0.attempts()
+    }
+    #[getter]
+    fn committed_steps(&self) -> u32 {
+        self.0.committed_steps()
+    }
+    #[getter]
+    fn finished(&self) -> bool {
+        self.0.finished()
+    }
+    #[getter]
+    fn checkpoint_id(&self) -> &str {
+        self.0.checkpoint_id()
+    }
+    fn student_artifact(&self) -> PyBoundRoleArtifact {
+        PyBoundRoleArtifact(self.0.student().clone())
+    }
+    fn reference_artifact(&self) -> PyBoundRoleArtifact {
+        PyBoundRoleArtifact(self.0.reference().clone())
+    }
+    fn advance(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let r = py.detach(|| self.0.advance()).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+    fn replay_to_checkpoint(
+        &mut self,
+        py: Python<'_>,
+        attempts: &Bound<'_, PyAny>,
+        expected_id: &str,
+    ) -> PyResult<()> {
+        let n = u32::try_from(dimension(attempts)?).map_err(error)?;
+        py.detach(|| self.0.replay_to_checkpoint(n, expected_id))
+            .map_err(error)
+    }
+}
+impl PyBoundRoleArtifact {
+    fn key_swap_dispatch(
+        &self,
+        guarded: Option<CausalLmSuffixMassSearch>,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let (d, s, order, hs) = key_swap_inputs(pairs, max_distance, strength, right_order)?;
+        let rows = hs.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                if let Some(policy) = guarded {
+                    self.0
+                        .propose_suffix_mass_search_step(&rows, d, s, policy, order.as_deref())
+                } else {
+                    self.0
+                        .propose_suffix_key_swap_step(&rows, d, s, order.as_deref())
+                }
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+}
+
 #[pymethods]
 impl PyBoundRoleArtifact {
+    /// Pair this selector head with a compatible span-output update. No selector is rewritten.
+    fn bind_span_tap_update(
+        &self,
+        py: Python<'_>,
+        updated: &Self,
+    ) -> PyResult<PySpanTapDeployment> {
+        py.detach(|| self.0.bind_span_tap_update(&updated.0))
+            .map(PySpanTapDeployment)
+            .map_err(error)
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(model,path,plan,*,boundary_id,max_prefix_tokens,max_query_tokens))]
+    fn fit_span_key_selector(
+        &self,
+        py: Python<'_>,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_prefix_tokens: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanKeySelector> {
+        use st_nn::causal_lm::{CausalLmSpanInventoryPolicy, CausalLmSpanKeyFitPlan};
+        let site = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(site.as_bytes()).map_err(error)?;
+        let data = session_input::payload_with_limit(plan, CausalLmSpanKeyFitPlan::MAX_BYTES)?;
+        let policy = CausalLmSpanInventoryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_prefix_tokens: dimension(max_prefix_tokens)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        let bytes = data.as_bytes();
+        py.detach(|| {
+            self.0.fit_span_key_selector(
+                &model.inner,
+                site,
+                policy,
+                &CausalLmSpanKeyFitPlan::from_json(bytes)?,
+            )
+        })
+        .map(PySpanKeySelector)
+        .map_err(error)
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(model,path,prefix_tokens,suffix_tokens,*,max_new_tokens,boundary_id,max_query_tokens))]
+    fn span_query_cache_requirement(
+        &self,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        prefix_tokens: &Bound<'_, PyAny>,
+        suffix_tokens: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let label = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(label.as_bytes()).map_err(error)?;
+        self.0
+            .span_query_cache_requirement(
+                &model.inner,
+                site,
+                dimension(prefix_tokens)?,
+                dimension(suffix_tokens)?,
+                dimension(max_new_tokens)?,
+                st_nn::causal_lm::CausalLmSpanQueryPolicy {
+                    boundary_id: dimension(boundary_id)?,
+                    max_query_tokens: dimension(max_query_tokens)?,
+                },
+            )
+            .map_err(error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(model,path,prefix_tokens,suffix_tokens,*,max_new_tokens,boundary_id,max_prefix_tokens,max_query_tokens))]
+    fn span_inventory_cache_requirement(
+        &self,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        prefix_tokens: &Bound<'_, PyAny>,
+        suffix_tokens: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_prefix_tokens: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let label = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(label.as_bytes()).map_err(error)?;
+        let policy = st_nn::causal_lm::CausalLmSpanInventoryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_prefix_tokens: dimension(max_prefix_tokens)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        self.0
+            .span_inventory_cache_requirement(
+                &model.inner,
+                site,
+                dimension(prefix_tokens)?,
+                dimension(suffix_tokens)?,
+                dimension(max_new_tokens)?,
+                policy,
+            )
+            .map_err(error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(model,path,prefix_ids,*,boundary_id,max_prefix_tokens,max_query_tokens,max_cache_values=None))]
+    fn prepare_span_inventory(
+        &self,
+        py: Python<'_>,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        prefix_ids: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_prefix_tokens: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySpanInventory> {
+        let label = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(label.as_bytes()).map_err(error)?;
+        let cap = limit(
+            max_cache_values,
+            NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+        )?;
+        let policy = st_nn::causal_lm::CausalLmSpanInventoryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_prefix_tokens: dimension(max_prefix_tokens)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        let n = self
+            .0
+            .span_inventory_input_count(&model.inner, site, prefix_ids.len()?, cap, policy)
+            .map_err(error)?;
+        let ids = tokens(prefix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_span_inventory(&model.inner, site, &ids, cap, policy)
+        })
+        .map(PySpanInventory)
+        .map_err(error)
+    }
+    #[pyo3(signature=(inventory,suffix_ids,*,max_new_tokens))]
+    fn inventory_query_generator(
+        &self,
+        py: Python<'_>,
+        inventory: &PySpanInventory,
+        suffix_ids: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let h = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .inventory_query_input_count(&inventory.0, suffix_ids.len()?, h)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.inventory_query_generator(&inventory.0, &ids, h))
+            .map(PySpanQueryGenerator)
+            .map_err(error)
+    }
+    #[pyo3(signature=(prefix, suffix_ids, *, boundary_id, max_query_tokens, max_new_tokens))]
+    fn span_query_generator(
+        &self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        boundary_id: &Bound<'_, PyAny>,
+        max_query_tokens: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let policy = st_nn::causal_lm::CausalLmSpanQueryPolicy {
+            boundary_id: dimension(boundary_id)?,
+            max_query_tokens: dimension(max_query_tokens)?,
+        };
+        let horizon = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .span_query_input_count(&prefix.0, suffix_ids.len()?, policy, horizon)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .span_query_generator(&prefix.0, &ids, policy, horizon)
+        })
+        .map(PySpanQueryGenerator)
+        .map_err(error)
+    }
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(low, high, low_ids, high_ids, *, low_target, high_target))]
     fn prepare_matched_contrast(
@@ -985,6 +1580,36 @@ impl PyBoundRoleArtifact {
         let basis = CausalLmDecisionBasis::from_name(basis).map_err(error)?;
         let scope = CausalLmDecisionScope::from_name(scope).map_err(error)?;
         py.detach(|| self.0.with_decision_landmark_policy(basis, scope))
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn source_plane_gains(&self) -> Option<(f32, f32)> {
+        self.0.source_plane_gains().map(|[c, r]| (c, r))
+    }
+    #[getter]
+    fn source_plane_scope(&self) -> Option<&'static str> {
+        self.0
+            .source_plane_scope()
+            .map(CausalLmSourcePlaneScope::as_str)
+    }
+    fn with_source_plane_scale(&self, py: Python<'_>, factor: &Bound<'_, PyAny>) -> PyResult<Self> {
+        reject_bool(factor)?;
+        let v = factor.extract()?;
+        py.detach(|| self.0.with_source_plane_scale(v))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_source_plane_scope(&self, py: Python<'_>, scope: &str) -> PyResult<Self> {
+        let s = CausalLmSourcePlaneScope::from_name(scope).map_err(error)?;
+        py.detach(|| self.0.with_source_plane_scope(s))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_source_plane_turn(&self, py: Python<'_>, turns: &Bound<'_, PyAny>) -> PyResult<Self> {
+        reject_bool(turns)?;
+        let turns = turns.extract::<f64>()?;
+        py.detach(|| self.0.with_source_plane_turn(turns))
             .map(Self)
             .map_err(error)
     }
@@ -1321,6 +1946,729 @@ impl PyBoundRoleArtifact {
         ))
     }
 
+    fn with_suffix_occurrence_contrast(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_suffix_occurrence_contrast())
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(key_offsets,value_slots,*,assignment="aligned",initialization="keep"))]
+    fn with_suffix_key_value_readout(
+        &self,
+        py: Python<'_>,
+        key_offsets: &Bound<'_, PyAny>,
+        value_slots: &Bound<'_, PyAny>,
+        assignment: &str,
+        initialization: &str,
+    ) -> PyResult<Self> {
+        let keys = index_pair(key_offsets)?;
+        let values = index_pair(value_slots)?;
+        let mode = st_nn::causal_lm::CausalLmSuffixKeyValueAssignment::from_name(assignment)
+            .map_err(error)?;
+        let init = st_nn::causal_lm::CausalLmSuffixKeyValueInit::from_name(initialization)
+            .map_err(error)?;
+        py.detach(|| {
+            self.0
+                .with_suffix_key_value_readout_init(keys, values, mode, init)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    #[pyo3(signature=(start_id, delimiter_id, max_tokens, *, follow=true))]
+    fn with_suffix_value_spans(
+        &self,
+        py: Python<'_>,
+        start_id: &Bound<'_, PyAny>,
+        delimiter_id: &Bound<'_, PyAny>,
+        max_tokens: &Bound<'_, PyAny>,
+        follow: bool,
+    ) -> PyResult<Self> {
+        let (start_id, delimiter_id, max_tokens) = (
+            dimension(start_id)?,
+            dimension(delimiter_id)?,
+            dimension(max_tokens)?,
+        );
+        py.detach(|| {
+            self.0
+                .with_suffix_value_spans(start_id, delimiter_id, max_tokens, follow)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn without_suffix_value_spans(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_value_spans())
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(enabled=true))]
+    fn with_span_prefix_keys(&self, py: Python<'_>, enabled: bool) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_prefix_keys(enabled))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_stop_phase(&self, py: Python<'_>, mode: &str) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_stop_phase(mode))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_span_stop_phase(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_span_stop_phase())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn span_stop_phase(&self) -> Option<(&'static str, Vec<f32>)> {
+        self.0.span_stop_phase().map(|(mode, w)| (mode, w.to_vec()))
+    }
+    #[pyo3(signature=(continuations, *, max_distance))]
+    fn propose_span_stop_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_stop_step(&cases, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    fn with_span_successor_trust(
+        &self,
+        py: Python<'_>,
+        feature: &str,
+        marker: &Bound<'_, PyAny>,
+        anchors: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let marker = dimension(marker)?;
+        let anchors = index_pair(anchors)?;
+        py.detach(|| self.0.with_span_successor_trust(feature, marker, anchors))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_successor_trust_transfer(
+        &self,
+        py: Python<'_>,
+        feature: &str,
+        marker: &Bound<'_, PyAny>,
+        anchors: &Bound<'_, PyAny>,
+        transfer: &str,
+    ) -> PyResult<Self> {
+        let marker = dimension(marker)?;
+        let anchors = index_pair(anchors)?;
+        py.detach(|| {
+            self.0
+                .with_span_successor_trust_transfer(feature, marker, anchors, transfer)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    #[getter]
+    fn span_successor_trust_policy(
+        &self,
+    ) -> Option<(&'static str, &'static str, usize, Vec<usize>)> {
+        self.0
+            .span_successor_trust_policy()
+            .map(|(f, t, m, a)| (f, t, m, a.to_vec()))
+    }
+    fn without_span_successor_trust(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_span_successor_trust())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn span_successor_trust_weights(&self) -> Option<Vec<f32>> {
+        self.0.span_successor_trust_weights().map(|w| w.to_vec())
+    }
+    #[getter]
+    fn span_successor_trust_window(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let window = self.0.span_successor_trust_window().map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(window).map_err(error)?)
+    }
+    fn with_span_successor_trust_midpoint(
+        &self,
+        py: Python<'_>,
+        coordinate: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        reject_bool(coordinate)?;
+        let x = coordinate.extract::<f64>()?;
+        py.detach(|| self.0.with_span_successor_trust_midpoint(x))
+            .map(Self)
+            .map_err(error)
+    }
+    fn observe_span_successor_trust(
+        &self,
+        py: Python<'_>,
+        case: &PyPreparedBoundRoleContinuation,
+        decision: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let i = dimension(decision)?;
+        let r = py
+            .detach(|| self.0.observe_span_successor_trust(&case.0, i))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+    #[pyo3(signature=(continuations, *, max_distance))]
+    fn propose_span_successor_trust_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_successor_trust_step(&cases, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, split_at, max_distance))]
+    fn propose_partitioned_span_successor_trust_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        split_at: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let (at, d) = (dimension(split_at)?, max_distance.extract()?);
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_partitioned_span_successor_trust_step(&cases, at, d)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, max_distance, max_trials, split_at=None))]
+    fn propose_backtracked_span_successor_trust_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        max_trials: &Bound<'_, PyAny>,
+        split_at: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let limit = dimension(max_trials)?;
+        let at = split_at.map(dimension).transpose()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_backtracked_span_successor_trust_step(&cases, d, limit, at)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(prompt, *, horizon))]
+    fn prepare_span_bypass_reference(
+        &self,
+        py: Python<'_>,
+        prompt: &PyBoundRoleReadout,
+        horizon: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanBypassReference> {
+        let n = dimension(horizon)?;
+        py.detach(|| self.0.prepare_span_bypass_reference(&prompt.0, n))
+            .map(PySpanBypassReference)
+            .map_err(error)
+    }
+
+    #[pyo3(signature=(copies,references,*,required_copy_margin,delegate_constraint="soft",objective="latent_mse"))]
+    fn fit_span_gain_calibration(
+        &self,
+        py: Python<'_>,
+        copies: &Bound<'_, PyAny>,
+        references: &Bound<'_, PyAny>,
+        required_copy_margin: &Bound<'_, PyAny>,
+        delegate_constraint: &str,
+        objective: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let constraint = DelegateGainConstraint::parse(delegate_constraint).map_err(error)?;
+        let objective = GainCalibrationObjective::parse(objective).map_err(error)?;
+        reject_bool(required_copy_margin)?;
+        let gap = required_copy_margin.extract::<f64>()?;
+        let (c, r) = delegation_cases(copies, references)?;
+        let cs = c.iter().map(|c| &c.get().0).collect::<Vec<_>>();
+        let rs = r.iter().map(|r| &r.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .fit_span_gain_calibration_with_objective(&cs, &rs, gap, constraint, objective)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(copies,references,*,fit,max_distance,max_trials,direction="loss_gradient"))]
+    fn propose_span_delegation_step(
+        &self,
+        py: Python<'_>,
+        copies: &Bound<'_, PyAny>,
+        references: &Bound<'_, PyAny>,
+        fit: &str,
+        max_distance: &Bound<'_, PyAny>,
+        max_trials: &Bound<'_, PyAny>,
+        direction: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let direction = DelegationDirection::from_name(direction).map_err(error)?;
+        let fit = DelegationFit::from_name(fit).map_err(error)?;
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let n = dimension(max_trials)?;
+        let (c, r) = delegation_cases(copies, references)?;
+        let cs = c.iter().map(|c| &c.get().0).collect::<Vec<_>>();
+        let rs = r.iter().map(|v| &v.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_span_delegation_step_with_direction(&cs, &rs, fit, d, n, direction)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    fn with_span_successor(&self, py: Python<'_>, mode: &str) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_successor(mode))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_span_successor(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_span_successor())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn span_successor(&self) -> Option<(&'static str, f32)> {
+        self.0.span_successor()
+    }
+    #[pyo3(signature=(continuations, *, max_distance))]
+    fn propose_span_successor_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_successor_step(&cases, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, max_distance, fit="full_answer"))]
+    fn propose_span_trajectory_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        fit: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let fit = st_nn::causal_lm::CausalLmSpanFit::from_name(fit).map_err(error)?;
+        let handles = radius_cases(continuations)?;
+        let cases = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_span_trajectory_step(&cases, d, fit))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    /// Change only declaration lookup. Keep learned weights and their original reference bits.
+    fn with_observed_suffix_key_source(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_observed_suffix_key_source())
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_key_value_readout(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_key_value_readout())
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(value_slots,*,assignment="aligned",initialization="keep"))]
+    fn with_observed_suffix_key_value_readout(
+        &self,
+        py: Python<'_>,
+        value_slots: &Bound<'_, PyAny>,
+        assignment: &str,
+        initialization: &str,
+    ) -> PyResult<Self> {
+        let slots = index_pair(value_slots)?;
+        let mode = st_nn::causal_lm::CausalLmSuffixKeyValueAssignment::from_name(assignment)
+            .map_err(error)?;
+        let init = st_nn::causal_lm::CausalLmSuffixKeyValueInit::from_name(initialization)
+            .map_err(error)?;
+        py.detach(|| {
+            self.0
+                .with_observed_suffix_key_value_readout(slots, mode, init)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn with_suffix_occurrence_order_control(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.with_suffix_occurrence_order_control())
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_occurrence_contrast(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_occurrence_contrast())
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_suffix_modulation(&self, py: Python<'_>, signal: &str) -> PyResult<Self> {
+        let signal = st_nn::causal_lm::CausalLmSuffixSignal::from_name(signal).map_err(error)?;
+        py.detach(|| self.0.with_suffix_modulation(signal))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_modulation(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_modulation())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn suffix_modulation_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_modulation_weights().map(Vec::from)
+    }
+    fn with_suffix_readout(&self, py: Python<'_>, mode: &str, scope: &str) -> PyResult<Self> {
+        let m = st_nn::causal_lm::CausalLmSuffixReadoutMode::from_name(mode).map_err(error)?;
+        let s = CausalLmSourcePlaneScope::from_name(scope).map_err(error)?;
+        py.detach(|| self.0.with_suffix_readout(m, s))
+            .map(Self)
+            .map_err(error)
+    }
+    fn without_suffix_readout(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.without_suffix_readout())
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn suffix_readout_weights(&self) -> Option<Vec<f32>> {
+        self.0.suffix_readout_weights().map(Vec::from)
+    }
+    /// Diagnose physical-row selection at this parent without proposing a step.
+    #[pyo3(signature=(pairs, *, right_order=None))]
+    fn suffix_pairing_preflight(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (order, hs) = swap_bank(pairs, right_order)?;
+        let rows = hs.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>();
+        let report = py
+            .detach(|| self.0.suffix_pairing_preflight(&rows, order.as_deref()))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+    /// Use both cached physical rows exactly once for a plain CE step.
+    #[pyo3(signature=(pairs, *, max_distance))]
+    fn propose_suffix_pair_ce_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let (_, hs) = swap_bank(pairs, None)?;
+        let rows: Vec<_> = hs.iter().map(std::sync::Arc::as_ref).collect();
+        let u = py
+            .detach(|| self.0.propose_suffix_pair_ce_step(&rows, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    /// Propose a training-only update. With reduction="worst_excess" and strength=1,
+    /// optimize two-value set NLL plus the worst header's conditional NLL.
+    #[pyo3(signature=(pairs, *, max_distance, strength, reduction, right_order=None))]
+    fn propose_suffix_pair_margin_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        reduction: &str,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let mode =
+            st_nn::causal_lm::CausalLmSuffixPairReduction::from_name(reduction).map_err(error)?;
+        let (d, s, order, hs) = key_swap_inputs(pairs, max_distance, strength, right_order)?;
+        let rows = hs.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_suffix_pair_margin_step(&rows, d, s, mode, order.as_deref())
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(pairs, *, max_distance, strength, right_order=None))]
+    fn propose_suffix_key_swap_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        self.key_swap_dispatch(None, py, pairs, max_distance, strength, right_order)
+    }
+    #[pyo3(signature=(pairs, *, max_distance, strength, right_order=None))]
+    fn propose_suffix_mass_guard_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        self.key_swap_dispatch(
+            Some(CausalLmSuffixMassSearch::Fixed),
+            py,
+            pairs,
+            max_distance,
+            strength,
+            right_order,
+        )
+    }
+    #[pyo3(signature=(pairs, *, max_distance, strength, search, right_order=None))]
+    fn propose_suffix_mass_search_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        search: &str,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        let policy = CausalLmSuffixMassSearch::from_name(search).map_err(error)?;
+        self.key_swap_dispatch(Some(policy), py, pairs, max_distance, strength, right_order)
+    }
+    #[pyo3(signature=(pairs, *, max_distance))]
+    fn propose_suffix_position_pair_step(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let n = pairs.len()?;
+        if !(1..=st_nn::causal_lm::NativeCausalLmSuffixPositionPair::MAX_PAIRS).contains(&n) {
+            return Err(error("invalid suffix position pair count"));
+        }
+        let handles = (0..n)
+            .map(|i| Ok(pairs.get_item(i)?.extract::<Py<PySuffixPositionPair>>()?))
+            .collect::<PyResult<Vec<_>>>()?;
+        let rows = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_suffix_position_pair_step(&rows, d))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    /// Project full-CE credit, in Rust, between address and complementary taps.
+    #[pyo3(signature=(pairs, *, max_distance, strength, gate, max_steps, right_order=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn begin_suffix_ce_track(
+        &self,
+        py: Python<'_>,
+        pairs: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        strength: &Bound<'_, PyAny>,
+        gate: &str,
+        max_steps: &Bound<'_, PyAny>,
+        right_order: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySuffixCeTrack> {
+        let g = st_nn::causal_lm::CausalLmSuffixCeGate::from_name(gate).map_err(error)?;
+        let limit = u32::try_from(dimension(max_steps)?).map_err(error)?;
+        let (d, s, order, hs) = key_swap_inputs(pairs, max_distance, strength, right_order)?;
+        py.detach(|| {
+            self.0
+                .begin_suffix_ce_track(hs, d, s, g, limit, order.as_deref())
+        })
+        .map(PySuffixCeTrack)
+        .map_err(error)
+    }
+    #[pyo3(signature=(continuations, *, max_distance, fit))]
+    fn propose_suffix_address_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        fit: &str,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let radius = max_distance.extract()?;
+        let fit = st_nn::causal_lm::CausalLmSuffixAddressFit::from_name(fit).map_err(error)?;
+        let handles = radius_cases(continuations)?;
+        let rows = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.propose_suffix_address_step(&rows, radius, fit))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, max_distance, competition_json=None))]
+    fn propose_suffix_readout_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_distance: &Bound<'_, PyAny>,
+        competition_json: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let d = max_distance.extract()?;
+        let recipe = competition_json.map(competition).transpose()?;
+        let handles = radius_cases(continuations)?;
+        let samples = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_suffix_readout_step_with_competition(&samples, d, recipe)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[pyo3(signature=(continuations, *, max_scale, l2))]
+    fn fit_source_plane_radius(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        max_scale: &Bound<'_, PyAny>,
+        l2: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_scale)?;
+        reject_bool(l2)?;
+        let (cap, penalty) = (max_scale.extract()?, l2.extract()?);
+        let handles = radius_cases(continuations)?;
+        let samples = handles.iter().map(|h| &h.get().0).collect::<Vec<_>>();
+        let u = py
+            .detach(|| self.0.fit_source_plane_radius(&samples, cap, penalty))
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+    #[staticmethod]
+    #[pyo3(signature=(groups, *, max_scale, l2))]
+    fn fit_source_radius_cohort(
+        py: Python<'_>,
+        groups: &Bound<'_, PyAny>,
+        max_scale: &Bound<'_, PyAny>,
+        l2: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Vec<Self>>)> {
+        reject_bool(max_scale)?;
+        reject_bool(l2)?;
+        let (cap, penalty) = (max_scale.extract()?, l2.extract()?);
+        let n = groups.len()?;
+        if !(1..=NativeCausalLmBoundRoleArtifact::MAX_SOURCE_RADIUS_GROUPS).contains(&n) {
+            return Err(error("invalid source radius cohort size"));
+        }
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let g = groups.get_item(i)?;
+            if g.len()? != 2 {
+                return Err(error(
+                    "expected (parent, continuations) per radius cohort member",
+                ));
+            }
+            handles.push((
+                g.get_item(0)?.extract::<Py<Self>>()?,
+                radius_cases(&g.get_item(1)?)?,
+            ));
+        }
+        let rows: Vec<Vec<_>> = handles
+            .iter()
+            .map(|(_, cs)| cs.iter().map(|c| &c.get().0).collect())
+            .collect();
+        let borrowed: Vec<_> = handles
+            .iter()
+            .zip(&rows)
+            .map(|((p, _), cs)| (&p.get().0, cs.as_slice()))
+            .collect();
+        let u = py
+            .detach(|| {
+                NativeCausalLmBoundRoleArtifact::fit_source_radius_cohort(&borrowed, cap, penalty)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifacts.map(|v| v.into_iter().map(Self).collect()),
+        ))
+    }
+    #[pyo3(signature=(continuations, ab_positive, *, fit, max_distance))]
+    fn propose_crossed_source_plane_step(
+        &self,
+        py: Python<'_>,
+        continuations: &Bound<'_, PyAny>,
+        ab_positive: &Bound<'_, PyAny>,
+        fit: &str,
+        max_distance: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Option<Self>)> {
+        reject_bool(max_distance)?;
+        let radius = max_distance.extract()?;
+        let fit = st_nn::causal_lm::CausalLmCrossedPlaneFit::from_name(fit).map_err(error)?;
+        let (handles, prompt) = crossed_cases(continuations, ab_positive)?;
+        let samples = handles.each_ref().map(|h| &h.get().0);
+        let u = py
+            .detach(|| {
+                self.0
+                    .propose_crossed_source_plane_step(samples, &prompt, fit, radius)
+            })
+            .map_err(error)?;
+        Ok((
+            crate::json::json_to_py(py, &serde_json::to_value(u.report).map_err(error)?)?,
+            u.artifact.map(Self),
+        ))
+    }
+
     #[pyo3(signature=(continuations, plan_json, *, competition_json=None, objective_json=None))]
     fn propose_continuation_nll_step(
         &self,
@@ -1482,6 +2830,473 @@ impl PyBoundRoleArtifact {
     }
 }
 
+#[pyclass(name = "NativeCausalLmSpanInventory", module = "spiraltorch", frozen)]
+struct PySpanInventory(st_nn::causal_lm::NativeCausalLmSpanInventory);
+#[pymethods]
+impl PySpanInventory {
+    /// New view over the identical frozen prefix; the original stays uncached.
+    fn with_marker_cache(&self, max_rows: usize) -> PyResult<Self> {
+        self.0.with_marker_cache(max_rows).map(Self).map_err(error)
+    }
+    #[getter]
+    fn marker_cache_report(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .marker_cache_report()
+            .map_err(error)?
+            .map(|r| crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?))
+            .transpose()
+    }
+    #[getter]
+    fn token_count(&self) -> usize {
+        self.0.token_count()
+    }
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+}
+
+#[pyclass(name = "NativeCausalLmSpanKeySelector", module = "spiraltorch", frozen)]
+struct PySpanKeySelector(st_nn::causal_lm::NativeCausalLmSpanKeySelector);
+
+#[pyclass(
+    name = "NativeCausalLmSpanTapDeployment",
+    module = "spiraltorch",
+    frozen
+)]
+struct PySpanTapDeployment(st_nn::causal_lm::NativeCausalLmSpanTapDeployment);
+#[pymethods]
+impl PySpanTapDeployment {
+    fn with_span_successor_trust_update(
+        &self,
+        py: Python<'_>,
+        updated: &PyBoundRoleArtifact,
+    ) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_successor_trust_update(&updated.0))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_successor_update(
+        &self,
+        py: Python<'_>,
+        updated: &PyBoundRoleArtifact,
+    ) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_successor_update(&updated.0))
+            .map(Self)
+            .map_err(error)
+    }
+    fn with_span_stop_update(
+        &self,
+        py: Python<'_>,
+        updated: &PyBoundRoleArtifact,
+    ) -> PyResult<Self> {
+        py.detach(|| self.0.with_span_stop_update(&updated.0))
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn source_head_id(&self) -> &str {
+        self.0.source_head_id()
+    }
+    #[getter]
+    fn readout_head_id(&self) -> &str {
+        self.0.readout_head_id()
+    }
+    #[pyo3(signature=(selector,inventory,suffix_ids,*,max_new_tokens))]
+    fn query_generator(
+        &self,
+        py: Python<'_>,
+        selector: &PySpanKeySelector,
+        inventory: &PySpanInventory,
+        suffix_ids: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let h = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .query_input_count(&selector.0, &inventory.0, suffix_ids.len()?, h)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.query_generator(&selector.0, &inventory.0, &ids, h))
+            .map(PySpanQueryGenerator)
+            .map_err(error)
+    }
+    fn query_prepared(
+        &self,
+        py: Python<'_>,
+        prepared: &PyPreparedPolarityQuery,
+        selector: &PySpanKeySelector,
+    ) -> PyResult<PySpanQueryGenerator> {
+        py.detach(|| self.0.query_prepared(&prepared.0, &selector.0))
+            .map(PySpanQueryGenerator)
+            .map_err(error)
+    }
+}
+
+#[pymethods]
+impl PySpanKeySelector {
+    /// Prepare a single question for this frozen signed fit and its direct polarity controls.
+    #[pyo3(signature=(head,inventory,suffix_ids,*,max_new_tokens))]
+    fn prepare_polarity_query(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        inventory: &PySpanInventory,
+        suffix_ids: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PyPreparedPolarityQuery> {
+        let h = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .polarity_query_input_count(&head.0, &inventory.0, suffix_ids.len()?, h)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| {
+            self.0
+                .prepare_polarity_query(&head.0, &inventory.0, &ids, h)
+        })
+        .map(PyPreparedPolarityQuery)
+        .map_err(error)
+    }
+    #[getter]
+    fn rank_admission_report(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .rank_admission_report()
+            .map(|r| crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?))
+            .transpose()
+    }
+    fn with_rank_admission(&self, py: Python<'_>, trained: &Self) -> PyResult<Self> {
+        py.detach(|| self.0.with_rank_admission(&trained.0))
+            .map(Self)
+            .map_err(error)
+    }
+    fn fit_rank_admission(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+        evidence: &Bound<'_, PyString>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::CausalLmSpanKeyFitPlan as Plan;
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let mode = session_input::text_bytes(evidence, 16)?;
+        let mode = std::str::from_utf8(mode.as_bytes()).map_err(error)?;
+        let p = session_input::payload_with_limit(plan, Plan::MAX_BYTES)?;
+        let raw = p.as_bytes();
+        py.detach(|| {
+            self.0
+                .fit_rank_admission(&head.0, &model.inner, site, &Plan::from_json(raw)?, mode)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn fit_scope_null_residual(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+        evidence: &Bound<'_, PyString>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::CausalLmSpanKeyFitPlan as Plan;
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let mode = session_input::text_bytes(evidence, 16)?;
+        let mode = std::str::from_utf8(mode.as_bytes()).map_err(error)?;
+        let p = session_input::payload_with_limit(plan, Plan::MAX_BYTES)?;
+        let raw = p.as_bytes();
+        py.detach(|| {
+            self.0.fit_scope_null_residual(
+                &head.0,
+                &model.inner,
+                site,
+                &Plan::from_json(raw)?,
+                mode,
+            )
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn fit_governor_support(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::NativeCausalLmSpanKeySelector as Selector;
+        let path = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(path.as_bytes()).map_err(error)?;
+        let p = session_input::payload_with_limit(plan, Selector::MAX_SUPPORT_PLAN_BYTES)?;
+        let raw = p.as_bytes();
+        py.detach(|| {
+            self.0
+                .fit_governor_support(&head.0, &model.inner, site, raw)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    fn with_governor_polarity_control(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::NativeCausalLmSpanKeySelector as Selector;
+        let p = session_input::payload_with_limit(request, Selector::MAX_POLARITY_CONTROL_BYTES)?;
+        let raw = p.as_bytes();
+        py.detach(|| self.0.with_governor_polarity_control(raw))
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn polarity_source_selector_id(&self) -> Option<&str> {
+        self.0.polarity_source_selector_id()
+    }
+    fn with_frozen_scope(&self, py: Python<'_>, scope: &Self) -> PyResult<Self> {
+        py.detach(|| self.0.with_frozen_scope(&scope.0))
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn source_scope_selector_id(&self) -> Option<&str> {
+        self.0.source_scope_selector_id()
+    }
+    #[getter]
+    fn eligibility_report(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .eligibility_report()
+            .map(|r| crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?))
+            .transpose()
+    }
+    fn with_scope_admission(&self, py: Python<'_>, policy: &Bound<'_, PyString>) -> PyResult<Self> {
+        let raw = session_input::text_bytes(policy, 16)?;
+        let name = std::str::from_utf8(raw.as_bytes()).map_err(error)?;
+        py.detach(|| self.0.with_scope_admission(name))
+            .map(Self)
+            .map_err(error)
+    }
+    #[getter]
+    fn frozen_selector_id(&self) -> Option<&str> {
+        self.0.frozen_selector_id()
+    }
+    fn scope_rival_geometry(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        use st_nn::causal_lm::CausalLmSpanRivalPlan as Plan;
+        let site = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(site.as_bytes()).map_err(error)?;
+        let data = session_input::payload_with_limit(plan, Plan::MAX_BYTES)?;
+        let raw = data.as_bytes();
+        let report = py
+            .detach(|| {
+                self.0
+                    .scope_rival_geometry(&head.0, &model.inner, site, &Plan::from_json(raw)?)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+    fn fit_scope_residual(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        model: &PyNativeCausalLm,
+        path: &Bound<'_, PyString>,
+        plan: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::CausalLmSpanKeyResidualPlan as Plan;
+        let site = session_input::text_bytes(path, NativeCausalLm::MAX_GEOMETRY_SITE_BYTES)?;
+        let site = std::str::from_utf8(site.as_bytes()).map_err(error)?;
+        let data = session_input::payload_with_limit(plan, Plan::MAX_BYTES)?;
+        let raw = data.as_bytes();
+        py.detach(|| {
+            self.0
+                .fit_scope_residual(&head.0, &model.inner, site, &Plan::from_json(raw)?)
+        })
+        .map(Self)
+        .map_err(error)
+    }
+    #[getter]
+    fn feature_source(&self) -> &'static str {
+        self.0.feature_source()
+    }
+
+    #[getter]
+    fn selector_id(&self) -> &str {
+        self.0.selector_id()
+    }
+    #[getter]
+    fn parent_id(&self) -> &str {
+        self.0.parent_id()
+    }
+    #[getter]
+    fn fit_report(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(py, &serde_json::to_value(self.0.report()).map_err(error)?)
+    }
+    fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.0.to_json()).map_err(error)
+    }
+    #[staticmethod]
+    #[pyo3(signature=(payload,*,expected_id))]
+    fn from_json(
+        py: Python<'_>,
+        payload: &Bound<'_, PyAny>,
+        expected_id: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        use st_nn::causal_lm::NativeCausalLmSpanKeySelector as Selector;
+        let pin = session_input::pin(expected_id)?;
+        let data = session_input::payload_with_limit(payload, Selector::MAX_BYTES)?;
+        let bytes = data.as_bytes();
+        py.detach(|| Selector::from_json(bytes, &pin))
+            .map(Self)
+            .map_err(error)
+    }
+    #[pyo3(signature=(head,inventory,suffix_ids,*,max_new_tokens))]
+    fn query_generator(
+        &self,
+        py: Python<'_>,
+        head: &PyBoundRoleArtifact,
+        inventory: &PySpanInventory,
+        suffix_ids: &Bound<'_, PyAny>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let h = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .input_count(&head.0, &inventory.0, suffix_ids.len()?, h)
+            .map_err(error)?;
+        let ids = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.query_generator(&head.0, &inventory.0, &ids, h))
+            .map(PySpanQueryGenerator)
+            .map_err(error)
+    }
+}
+
+#[pyclass(
+    name = "NativeCausalLmPreparedPolarityQuery",
+    module = "spiraltorch",
+    frozen
+)]
+struct PyPreparedPolarityQuery(st_nn::causal_lm::NativeCausalLmPreparedPolarityQuery);
+#[pymethods]
+impl PyPreparedPolarityQuery {
+    #[getter]
+    fn source_selector_id(&self) -> &str {
+        self.0.source_selector_id()
+    }
+    #[getter]
+    fn has_candidate_projection(&self) -> bool {
+        self.0.has_candidate_projection()
+    }
+    fn query_generator(
+        &self,
+        py: Python<'_>,
+        selector: &PySpanKeySelector,
+    ) -> PyResult<PySpanQueryGenerator> {
+        py.detach(|| self.0.query_generator(&selector.0))
+            .map(PySpanQueryGenerator)
+            .map_err(error)
+    }
+}
+
+#[pyclass(name = "NativeCausalLmSpanQueryGenerator", module = "spiraltorch")]
+struct PySpanQueryGenerator(st_nn::causal_lm::NativeCausalLmSpanQueryGenerator);
+
+#[pymethods]
+impl PySpanQueryGenerator {
+    #[getter]
+    fn command_decision(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let decision = serde_json::to_value(self.0.command_decision()).map_err(error)?;
+        crate::json::json_to_py(py, &decision)
+    }
+    fn successor_gain_crossover(
+        &self,
+        py: Python<'_>,
+        target: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let target = dimension(target)?;
+        let report = py
+            .detach(|| self.0.successor_gain_crossover(target))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+    fn successor_logits_at_gain(
+        &self,
+        py: Python<'_>,
+        gain: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<crate::tensor::PyTensor>> {
+        reject_bool(gain)?;
+        let g = gain.extract::<f64>()?;
+        Ok(py
+            .detach(|| self.0.successor_logits_at_gain(g))
+            .map_err(error)?
+            .map(crate::tensor::PyTensor::from_tensor))
+    }
+    #[getter]
+    fn selection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(
+            py,
+            &serde_json::to_value(self.0.selection()).map_err(error)?,
+        )
+    }
+    #[getter]
+    fn inventory(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(
+            py,
+            &serde_json::to_value(self.0.inventory()).map_err(error)?,
+        )
+    }
+    #[getter]
+    fn parent_id(&self) -> &str {
+        self.0.parent_id()
+    }
+    #[getter]
+    fn policy_id(&self) -> &str {
+        self.0.policy_id()
+    }
+    #[getter]
+    fn finish_reason(&self) -> Option<&'static str> {
+        self.0.finish_reason()
+    }
+    #[getter]
+    fn observation(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json::json_to_py(
+            py,
+            &serde_json::to_value(self.0.observation()).map_err(error)?,
+        )
+    }
+    fn step_with_logits(
+        &mut self,
+        py: Python<'_>,
+    ) -> PyResult<Option<(Py<PyAny>, crate::tensor::PyTensor)>> {
+        py.detach(|| self.0.step_with_logits())
+            .map_err(error)?
+            .map(|(step, row)| {
+                Ok((
+                    crate::json::json_to_py(py, &serde_json::to_value(step).map_err(error)?)?,
+                    crate::tensor::PyTensor::from_tensor(row),
+                ))
+            })
+            .transpose()
+    }
+    fn step_token_id(&mut self, py: Python<'_>) -> PyResult<Option<usize>> {
+        py.detach(|| self.0.step_token_id()).map_err(error)
+    }
+    fn advance_ids(&mut self, py: Python<'_>, count: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let count = dimension(count)?;
+        py.detach(|| self.0.advance_ids(count)).map_err(error)
+    }
+}
+
 #[pyclass(name = "NativeCausalLmBoundRoleGenerator", module = "spiraltorch")]
 struct PyBoundRoleGenerator(NativeCausalLmBoundRoleGenerator);
 
@@ -1546,6 +3361,23 @@ impl PyBoundRoleGenerator {
     fn advance_ids(&mut self, py: Python<'_>, count: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
         let count = dimension(count)?;
         py.detach(|| self.0.advance_ids(count)).map_err(error)
+    }
+
+    /// Time the real IDs-only stages without exporting logits or changing the checkpoint.
+    fn advance_ids_profiled(
+        &mut self,
+        py: Python<'_>,
+        count: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let count = dimension(count)?;
+        let profile = py
+            .detach(|| {
+                let origin = std::time::Instant::now();
+                self.0
+                    .advance_ids_profiled(count, || Ok(origin.elapsed().as_secs_f64() * 1000.))
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(profile).map_err(error)?)
     }
 
     fn checkpoint_with_id(&self, py: Python<'_>) -> PyResult<(String, String)> {
@@ -1880,9 +3712,29 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBoundRoleArtifact>()?;
     module.add_class::<PyPreparedBoundRoleMatch>()?;
     module.add_class::<PyPreparedBoundRoleContinuation>()?;
+    module.add_class::<PySpanBypassReference>()?;
     module.add_class::<PyPreparedReleaseBank>()?;
     module.add_class::<PyBoundRoleGenerator>()?;
+    module.add_class::<PySpanQueryGenerator>()?;
+    module.add_class::<command_gate::PySpanCommandGate>()?;
+    module.add_class::<command_gate::PySpanCommandFit>()?;
+    module.add_class::<command_gate::PySpanCommandRiskFit>()?;
+    module.add_class::<command_gate::PySpanDelegateFit>()?;
+    module.add_class::<command_gate::PySpanDelegateResponse>()?;
+    module.add_class::<command_gate::PySpanResponseRoute>()?;
+    module.add_class::<command_gate::PyInstructionPairFit>()?;
+    module.add_class::<command_gate::PyInstructionCandidateScan>()?;
+    module.add_class::<command_gate::PySpanFieldReader>()?;
+    module.add_class::<command_gate::PySpanResponseRouteFit>()?;
+    module.add_class::<PyPreparedPolarityQuery>()?;
+    module.add_class::<PySpanTapDeployment>()?;
+    module.add_class::<PySpanInventory>()?;
+    module.add_class::<PySpanKeySelector>()?;
     module.add_class::<PyBoundRolePrefix>()?;
+    module.add_class::<PyPositionedRoleProbe>()?;
+    module.add_class::<PySuffixPositionPair>()?;
+    module.add_class::<PySuffixKeySwapPair>()?;
+    module.add_class::<PySuffixCeTrack>()?;
     module.add_class::<PyBoundRoleReadout>()?;
     module.add_class::<PyBoundRoleOrigin>()?;
     module.add_class::<PyBoundRoleRecovery>()?;
