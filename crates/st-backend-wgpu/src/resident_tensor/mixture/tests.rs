@@ -37,7 +37,7 @@ fn mixture_missing_pass_or_tail_invalidates_the_whole_family_even_for_zero_resul
         if heads == 257 {
             let mut first = true;
             let duplicated = input
-                .mixture_with_dispatch(&logits, spec, |pass, grid| {
+                .mixture_with_dispatch(&logits, MixturePlan::Grouped(spec), |pass, grid| {
                     if first {
                         assert_eq!(grid, [2, 1, 2]);
                         pass.dispatch_workgroups(1, 1, 1);
@@ -53,7 +53,7 @@ fn mixture_missing_pass_or_tail_invalidates_the_whole_family_even_for_zero_resul
         }
         for pass in 0..2 {
             let incomplete = input
-                .mixture_with_dispatch(&logits, spec, omit_last_group(pass))
+                .mixture_with_dispatch(&logits, MixturePlan::Grouped(spec), omit_last_group(pass))
                 .unwrap();
             rejected(incomplete.weights());
             rejected(incomplete.output());
@@ -164,6 +164,69 @@ fn nested_router_cancellation_is_invariant_to_all_position_permutations() {
 }
 
 #[test]
+fn projected_router_uses_the_original_uniform_size_and_group_count() {
+    let spec = QuerywiseMixtureSpec::new([2, 3, 4, 5, 3]).unwrap();
+    let plan = MixturePlan::Projection(spec);
+    assert_eq!(std::mem::size_of::<Params>(), 32);
+    assert_eq!(plan.grouped().shape(), [1, 24, 5, 3]);
+    assert_eq!(plan.projection_axes(), [3, 4]);
+    assert_eq!(
+        MixturePlan::Grouped(spec.grouped_spec()).projection_axes(),
+        [0, 0]
+    );
+}
+
+#[test]
+fn projected_router_matches_transposed_forward_and_pullback_without_repacking() {
+    let Some(d) = device() else { return };
+    for shape in [[1, 2, 4, 4, 3], [2, 3, 5, 4, 8], [1, 2, 129, 1, 2]] {
+        let [b, h, q, s, k] = shape;
+        let spec = QuerywiseMixtureSpec::new(shape).unwrap();
+        let values = |n| {
+            (0..n)
+                .map(|i| ((i * 11 % 37) as f32 - 18.) / 16.)
+                .collect::<Vec<_>>()
+        };
+        let input = values(spec.len());
+        let upstream = values(spec.output_len());
+        let projected = values(spec.router_len());
+        let cpu = QuerywiseMixtureForward::from_projection(spec, &input, &projected).unwrap();
+        let cpu_grad = cpu.backward_projection(&upstream).unwrap();
+        let x = d.upload(&shape, &input).unwrap();
+        let seed = d.upload(&[b, h, q, s], &upstream).unwrap();
+        let projection = d.upload(&spec.projection_shape(), &projected).unwrap();
+        let logical = projection
+            .reshape(&[b, q, h, k])
+            .unwrap()
+            .permute(&[0, 2, 1, 3])
+            .unwrap();
+        assert!(x.querywise_mixture_from_projection(&logical).is_err());
+        assert!(x
+            .querywise_mixture_from_projection(&projection.reshape(&[b, h, q * k]).unwrap())
+            .is_err());
+        let reference = x.querywise_mixture(&logical).unwrap();
+        let direct = x.querywise_mixture_from_projection(&projection).unwrap();
+        assert_eq!(read(direct.weights()), read(reference.weights()));
+        assert_eq!(read(direct.output()), read(reference.output()));
+        let expected = reference.backward(&seed).unwrap();
+        let grad = direct.backward(&seed).unwrap();
+        assert_eq!(read(grad.components()), read(expected.components()));
+        assert_eq!(grad.logits().layout().shape(), [b, h, q, k]);
+        assert_eq!(read(grad.logits()), read(expected.logits()));
+        let raw = grad.projection_gradient().unwrap();
+        assert_eq!(raw.layout().shape(), projection.layout().shape());
+        assert!(raw.layout().is_contiguous());
+        assert!(raw.shares_storage_with(grad.logits()));
+        let oracle = expected.logits().permute(&[0, 2, 1, 3]).unwrap();
+        assert_eq!(read(&raw), read(&oracle));
+        close(&read(direct.weights()), cpu.weights());
+        close(&read(direct.output()), cpu.output());
+        close(&read(grad.components()), &cpu_grad.input);
+        close(&read(&raw), &cpu_grad.projection);
+    }
+}
+
+#[test]
 fn querywise_decoder_projection_keeps_batch_head_and_query_local() {
     let Some(d) = device() else { return };
     // Decoder projections arrive in [B,Q,H,K] order before the transpose.
@@ -266,6 +329,20 @@ fn querywise_wrong_shapes_and_guarded_zero_mass_components_reject() {
     assert_eq!(read(f.output()), [1.; 4]);
     let huge = d.upload(&[1], &[f32::MAX]).unwrap();
     let bad = huge.add(&huge).unwrap();
+    let projection = logits.reshape(&[2, 2, 2]).unwrap();
+    let guarded = d.guard_together(&[&projection, &bad]).unwrap();
+    let invalid = x.querywise_mixture_from_projection(&guarded[0]).unwrap();
+    let cotangent = invalid
+        .backward(&seed)
+        .unwrap()
+        .projection_gradient()
+        .unwrap();
+    for t in [invalid.weights(), invalid.output(), &cotangent] {
+        assert!(matches!(
+            t.snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+    }
     for operand in 0..3 {
         let failed = |v: &ResidentTensor| d.guard_together(&[v, &bad]).unwrap()[0].clone();
         let forward = if operand == 0 { failed(&x) } else { x.clone() }

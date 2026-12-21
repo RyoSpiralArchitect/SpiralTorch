@@ -10,6 +10,63 @@ fn device() -> Option<TensorDevice> {
 }
 
 #[test]
+fn grouped_validity_includes_later_words_and_following_inputs() {
+    let Some(d) = device() else { return };
+    let zero = d.upload(&[1], &[0.]).unwrap();
+    let gpu = d.runtime().context().device();
+    let guarded = |words: &[u32]| ResidentTensor {
+        validation: Some(Shared::new(
+            runtime::upload_slice(
+                gpu,
+                "test.multiword",
+                words,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+            .unwrap(),
+        )),
+        ..zero.clone()
+    };
+    for i in 0..=5 {
+        let mut words = [0; 5];
+        if let Some(slot) = words.get_mut(i) {
+            *slot = 1;
+        }
+        let a = guarded(&words[..3]);
+        let b = guarded(&words[3..]);
+        let inputs = [&a, &zero, &b];
+        // Exercise the pass-specific copy offsets independently of guard_together.
+        // No outstanding visits: only inherited validity can reject the result.
+        let mut encoder = gpu.create_command_encoder(&Default::default());
+        let coverage = crate::resident_tensor::pass_coverage::PassCoverage::new(
+            &d,
+            &mut encoder,
+            inputs.into_iter(),
+            &[],
+        )
+        .unwrap();
+        let covered = ResidentTensor {
+            validation: Some(coverage.validity.clone()),
+            ..zero.clone()
+        };
+        coverage.finish(&d, &mut encoder);
+        d.runtime().context().queue().submit(Some(encoder.finish()));
+        for tensor in d
+            .guard_together(&inputs)
+            .unwrap()
+            .into_iter()
+            .chain([covered])
+        {
+            let result = tensor.snapshot().unwrap().read();
+            if i < words.len() {
+                assert!(matches!(result, Err(TensorError::NonFinite)));
+            } else {
+                assert_eq!(result.unwrap(), [0.]);
+            }
+        }
+    }
+}
+
+#[test]
 fn grouped_validity_is_pending_until_submitted_even_for_zero_inputs() {
     let Some(device) = device() else { return };
     let zero = device.upload(&[2], &[0.; 2]).unwrap();

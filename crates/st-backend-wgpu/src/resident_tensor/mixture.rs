@@ -1,13 +1,38 @@
 //! Resident headwise softmax mixtures with component and router pullbacks.
 use super::*;
-use st_kernel_contracts::mixture::{HeadwiseMixtureSpec, MixtureError};
+use st_kernel_contracts::mixture::{HeadwiseMixtureSpec, MixtureError, QuerywiseMixtureSpec};
 
 mod querywise;
 pub use querywise::{ResidentQuerywiseMixture, ResidentQuerywiseMixtureVjp};
 
+#[derive(Clone, Copy, Debug)]
+enum MixturePlan {
+    Grouped(HeadwiseMixtureSpec),
+    Projection(QuerywiseMixtureSpec),
+}
+
+impl MixturePlan {
+    fn grouped(self) -> HeadwiseMixtureSpec {
+        match self {
+            Self::Grouped(spec) => spec,
+            Self::Projection(spec) => spec.grouped_spec(),
+        }
+    }
+
+    fn projection_axes(self) -> [u32; 2] {
+        match self {
+            Self::Grouped(_) => [0, 0],
+            Self::Projection(spec) => {
+                let [_, heads, queries, _, _] = spec.shape();
+                [heads as u32, queries as u32]
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ResidentHeadwiseMixture {
-    spec: HeadwiseMixtureSpec,
+    plan: MixturePlan,
     input: ResidentTensor,
     weights: ResidentTensor,
     output: ResidentTensor,
@@ -36,8 +61,8 @@ struct Params {
     components: u32,
     groups_x: u32,
     groups: u32,
-    pad0: u32,
-    pad1: u32,
+    projection_heads: u32,
+    projection_queries: u32,
 }
 
 #[derive(Debug)]
@@ -162,13 +187,14 @@ fn dispatch(
     encoder: &mut wgpu::CommandEncoder,
     (layout, pipeline): (&wgpu::BindGroupLayout, &wgpu::ComputePipeline),
     buffers: &[&wgpu::Buffer],
-    spec: HeadwiseMixtureSpec,
+    plan: MixturePlan,
     (target, grid): (&ResidentTensor, [u32; 3]),
     dispatch_work: impl FnOnce(&mut wgpu::ComputePass<'_>, [u32; 3]),
 ) -> Result<(), TensorError> {
     let gpu = device.runtime().context().device();
     let [x, _, groups] = grid;
-    let [batch, heads, positions, components] = spec.shape();
+    let [batch, heads, positions, components] = plan.grouped().shape();
+    let [projection_heads, projection_queries] = plan.projection_axes();
     let p = Params {
         batch: batch as u32,
         heads: heads as u32,
@@ -176,8 +202,8 @@ fn dispatch(
         components: components as u32,
         groups_x: x,
         groups,
-        pad0: 0,
-        pad1: 0,
+        projection_heads,
+        projection_queries,
     };
     let uniform = runtime::upload_slice(gpu, "mixture.params", &[p], wgpu::BufferUsages::UNIFORM)?;
     let mut entries: Vec<_> = buffers
@@ -218,7 +244,7 @@ impl ResidentTensor {
         if logits.layout.shape() != [shape[1], shape[3]] {
             return Err(MixtureError::Length.into());
         }
-        self.mixture_with_dispatch(logits, spec, issue)
+        self.mixture_with_dispatch(logits, MixturePlan::Grouped(spec), issue)
     }
 
     // Each public entry checks its own axes. Packing in logical order lets
@@ -226,9 +252,10 @@ impl ResidentTensor {
     fn mixture_with_dispatch(
         &self,
         logits: &Self,
-        spec: HeadwiseMixtureSpec,
+        plan: MixturePlan,
         mut dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
     ) -> Result<ResidentHeadwiseMixture, TensorError> {
+        let spec = plan.grouped();
         spec.validate_lengths(self.layout.len(), logits.layout.len())?;
         let [batch, heads, positions, components] = spec.shape();
         let device = &self.device;
@@ -256,7 +283,7 @@ impl ResidentTensor {
             &mut encoder,
             (&kernels.forward_layout, &kernels.weights),
             &buffers,
-            spec,
+            plan,
             (&weights, weights_grid),
             &mut dispatch_work,
         )?;
@@ -265,7 +292,7 @@ impl ResidentTensor {
             &mut encoder,
             (&kernels.forward_layout, &kernels.forward),
             &buffers,
-            spec,
+            plan,
             (&output, output_grid),
             dispatch_work,
         )?;
@@ -277,7 +304,7 @@ impl ResidentTensor {
         )?;
         context.queue().submit(Some(encoder.finish()));
         Ok(ResidentHeadwiseMixture {
-            spec,
+            plan,
             input: family[2].clone(),
             weights: family[1].clone(),
             output: family[0].clone(),
@@ -307,18 +334,18 @@ impl ResidentHeadwiseMixture {
         seed: &ResidentTensor,
         mut dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
     ) -> Result<ResidentHeadwiseMixtureVjp, TensorError> {
-        if seed.layout.len() != self.spec.output_len() {
+        let spec = self.plan.grouped();
+        if seed.layout.len() != spec.output_len() {
             return Err(MixtureError::Length.into());
         }
         let device = &self.output.device;
         let context = device.runtime().context();
         seed.require_context(context)?;
-        preflight(self.spec, &context.device().limits())?;
+        preflight(spec, &context.device().limits())?;
         let mut encoder = context.device().create_command_encoder(&Default::default());
         let packed_seed = seed.contiguous_into(&mut encoder)?;
-        let (components, component_grid) =
-            pending_output(device, &self.spec.shape(), self.spec.len())?;
-        let [_, heads, _, count] = self.spec.shape();
+        let (components, component_grid) = pending_output(device, &spec.shape(), spec.len())?;
+        let [_, heads, _, count] = spec.shape();
         let (logits, logits_grid) = pending_output(device, &[heads, count], heads)?;
         let kernels = device
             .0
@@ -337,7 +364,7 @@ impl ResidentHeadwiseMixture {
             &mut encoder,
             (&kernels.backward_layout, &kernels.components),
             &buffers,
-            self.spec,
+            self.plan,
             (&components, component_grid),
             &mut dispatch_work,
         )?;
@@ -346,7 +373,7 @@ impl ResidentHeadwiseMixture {
             &mut encoder,
             (&kernels.backward_layout, &kernels.logits),
             &buffers,
-            self.spec,
+            self.plan,
             (&logits, logits_grid),
             dispatch_work,
         )?;

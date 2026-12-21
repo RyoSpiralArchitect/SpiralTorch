@@ -264,6 +264,127 @@ fn complete_allocation_and_both_grids_are_preflighted() {
 }
 
 #[test]
+fn projection_moves_statistics_behind_qkv_without_moving_biases_or_growing_storage() {
+    let limits = wgpu::Limits::default();
+    for shape in [[2, 3, 5, 7], [1, 2, 128, 4], [0, 3, 5, 7], [2, 0, 5, 7]] {
+        let [batch, heads, sequence, dim] = shape;
+        let spec = AttentionSpec::new(&shape, &shape, &shape, 1., AttentionMask::None).unwrap();
+        let packed = PackedLayout::new(spec, true, true, &limits).unwrap();
+        let (output, writes) = packed.projection(spec).unwrap();
+        let width = heads * dim;
+        let rows = batch * heads * sequence;
+        assert_eq!(output, [batch, sequence, 3 * width]);
+        assert_eq!(writes.qkv, [0, width, 2 * width]);
+        assert_eq!(writes.stats, 3 * dim * rows);
+        assert_eq!(writes.stats + 14 * rows, packed.offsets[3]);
+        assert_eq!(packed.offsets[3] + rows, packed.offsets[4]);
+        assert_eq!(packed.offsets[4] + rows * sequence, packed.total);
+    }
+    let q = [1, 2, 3, 4];
+    let k = [1, 2, 5, 4];
+    let spec = AttentionSpec::new(&q, &k, &k, 1., AttentionMask::None).unwrap();
+    let packed = PackedLayout::new(spec, false, false, &limits).unwrap();
+    assert!(packed.projection(spec).is_err());
+}
+
+#[test]
+fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
+    let Some(device) = device() else { return };
+    let bits = |t: &ResidentTensor| read(t).into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    for (b, h, n, d) in [(2, 3, 5, 7), (1, 2, 3, 65), (1, 1, 128, 4)] {
+        let input = device
+            .upload(&[b, n, 3, h, d], &data(b * n * 3 * h * d, 0.1))
+            .unwrap();
+        let head = |i| input.select(2, i).unwrap().permute(&[0, 2, 1, 3]).unwrap();
+        let [q, k, v] = [0, 1, 2].map(head);
+        let u = device
+            .upload(&[b, n, h, d], &data(b * n * h * d, 0.9))
+            .unwrap()
+            .permute(&[0, 2, 1, 3])
+            .unwrap();
+        let z = device
+            .upload(&[n], &data(n, -0.4))
+            .unwrap()
+            .broadcast_to(&[b, h, n])
+            .unwrap();
+        let pair = device
+            .upload(&[n, n], &data(n * n, 0.6))
+            .unwrap()
+            .broadcast_to(&[b, h, n, n])
+            .unwrap();
+        for (mask, z, pair) in [
+            (AttentionMask::None, None, None),
+            (AttentionMask::None, Some(&z), None),
+            (AttentionMask::None, None, Some(&pair)),
+            (
+                AttentionMask::Causal { query_offset: 0 },
+                Some(&z),
+                Some(&pair),
+            ),
+        ] {
+            let direct = q
+                .scaled_dot_attention_qkv_vjp(&k, &v, &u, 0.25, mask, z, pair)
+                .unwrap();
+            let split = q
+                .scaled_dot_attention_vjp(&k, &v, &u, 0.25, mask, z, pair)
+                .unwrap();
+            let [dq, dk, dv] =
+                [&split.query, &split.key, &split.value].map(|g| g.permute(&[0, 2, 1, 3]).unwrap());
+            let joined = ResidentTensor::concatenate(&[&dq, &dk, &dv], 2).unwrap();
+            assert_eq!(direct.qkv.layout().shape(), [b, n, 3 * h * d]);
+            assert_eq!(direct.qkv.layout().offset(), 0);
+            assert!(direct
+                .qkv
+                .contiguous()
+                .unwrap()
+                .shares_storage_with(&direct.qkv));
+            assert_eq!(bits(&direct.qkv), bits(&joined));
+            for (actual, expected) in [
+                (direct.z_bias, split.z_bias),
+                (direct.pair_bias, split.pair_bias),
+            ] {
+                assert_eq!(actual.as_ref().map(bits), expected.as_ref().map(bits));
+                if let Some(t) = actual {
+                    assert!(direct.qkv.shares_storage_with(&t));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_qkv_and_both_biases_inherit_incomplete_pullback_stages() {
+    let Some(device) = device() else { return };
+    let x = device.upload(&[1, 2, 3, 1], &[0.; 6]).unwrap();
+    let z = device.upload(&[1, 2, 3], &[0.; 6]).unwrap();
+    let p = device.upload(&[1, 2, 3, 3], &[0.; 18]).unwrap();
+    for omitted in 0..3 {
+        let out = x
+            .vjp_with_dispatch::<ResidentAttentionQkvGradients>(
+                &x,
+                &x,
+                &x,
+                1.,
+                AttentionMask::None,
+                Some(&z),
+                Some(&p),
+                |index, pass, grid| {
+                    if index != omitted {
+                        coverage::issue(pass, grid);
+                    }
+                },
+            )
+            .unwrap();
+        for t in [out.qkv, out.z_bias.unwrap(), out.pair_bias.unwrap()] {
+            assert!(matches!(
+                t.snapshot().unwrap().read(),
+                Err(TensorError::NonFinite)
+            ));
+        }
+    }
+}
+
+#[test]
 fn gradients_match_shared_reference_for_biases_masks_batches_and_dimension_tails() {
     let Some(device) = device() else { return };
     for d in [1, 7, 65, 256] {
@@ -479,6 +600,98 @@ fn vjp_scores_preserve_the_forward_key_tile_reduction_under_cancellation() {
             .scaled_dot_attention_vjp(&k, &v, &u, 1., AttentionMask::None, None, None)
             .unwrap();
         close(&[read(&result.value)[0]], &[probability]);
+    }
+}
+
+#[test]
+fn missing_statistics_query_or_key_rows_reject_the_entire_zero_pullback() {
+    let Some(device) = device() else { return };
+    for (queries, keys) in [(0, 3), (0, 33), (1, 1), (2, 33), (33, 32)] {
+        let q = device
+            .upload(&[1, 1, queries, 1], &vec![0.; queries])
+            .unwrap();
+        let kv = device.upload(&[1, 1, keys, 1], &vec![0.; keys]).unwrap();
+        let z = device.upload(&[1, 1, keys], &vec![0.; keys]).unwrap();
+        let pair = device
+            .upload(&[1, 1, queries, keys], &vec![0.; queries * keys])
+            .unwrap();
+        let rows = [queries, queries, keys];
+        // Three is the positive control: omit nothing.
+        for omitted in 0..=3 {
+            if rows.get(omitted) == Some(&0) {
+                continue;
+            }
+            let g = q
+                .vjp_with_dispatch::<ResidentAttentionGradients>(
+                    &kv,
+                    &kv,
+                    &q,
+                    1.,
+                    AttentionMask::None,
+                    Some(&z),
+                    Some(&pair),
+                    |index, pass, [x, y]| {
+                        assert_eq!([x, y], [rows[index] as u32, 1]);
+                        let count = x - u32::from(index == omitted);
+                        if count > 0 {
+                            pass.dispatch_workgroups(count, y, 1);
+                        }
+                    },
+                )
+                .unwrap();
+            for gradient in [
+                g.query,
+                g.key,
+                g.value,
+                g.z_bias.unwrap(),
+                g.pair_bias.unwrap(),
+            ] {
+                let result = gradient.snapshot().unwrap().read();
+                if omitted == 3 {
+                    assert_eq!(result.unwrap(), vec![0.; gradient.layout().len()]);
+                } else {
+                    assert!(matches!(result, Err(TensorError::NonFinite)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn replaying_a_row_cannot_mask_a_missing_row_in_any_pullback_pass() {
+    let Some(device) = device() else { return };
+    // Across heads: three words for statistics, three for Q, two for K/V.
+    let q = device.upload(&[1, 3, 22, 1], &[0.; 66]).unwrap();
+    let kv = device.upload(&[1, 3, 11, 1], &[0.; 33]).unwrap();
+    let faults = (0..3).flat_map(|pass| [Some((pass, true)), Some((pass, false))]);
+    for replay in faults.chain([None]) {
+        let g = q
+            .vjp_with_dispatch::<ResidentAttentionGradients>(
+                &kv,
+                &kv,
+                &q,
+                1.,
+                AttentionMask::None,
+                None,
+                None,
+                |index, pass, [x, y]| {
+                    assert_eq!([x, y], [[66, 1], [66, 1], [33, 1]][index]);
+                    if let Some((_, omit_tail)) = replay.filter(|&(stage, _)| stage == index) {
+                        // A pure duplicate must fail even with every bit retired.
+                        pass.dispatch_workgroups(x - u32::from(omit_tail), y, 1);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    } else {
+                        pass.dispatch_workgroups(x, y, 1);
+                    }
+                },
+            )
+            .unwrap();
+        let result = g.value.snapshot().unwrap().read();
+        if replay.is_some() {
+            assert!(matches!(result, Err(TensorError::NonFinite)));
+        } else {
+            assert_eq!(result.unwrap(), [0.; 33]);
+        }
     }
 }
 

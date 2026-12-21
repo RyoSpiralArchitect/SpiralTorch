@@ -296,19 +296,7 @@ impl ByteDecoderGeometryPlan {
             .zip(&self.raw_gains)
             .zip(&mixture.raw_logits)
         {
-            let cols = gains
-                .len()
-                .checked_mul(mixture.metrics.len())
-                .ok_or(InferenceError::PortableAddressSpace)?;
-            if projection.input_layout() != self.projection.output_layout()
-                || projection.output_layout().shape() != [batch, steps, cols]
-            {
-                return Err(InferenceError::ByteDecoder(
-                    "query projection must be trainable and tokenwise on causal coordinates",
-                ));
-            }
-            query_graph(projection, logits)?;
-            st_kernel_contracts::mixture::QuerywiseMixtureSpec::new([
+            let spec = st_kernel_contracts::mixture::QuerywiseMixtureSpec::new([
                 batch,
                 gains.len(),
                 steps,
@@ -316,6 +304,14 @@ impl ByteDecoderGeometryPlan {
                 mixture.metrics.len(),
             ])
             .map_err(|_| InferenceError::PortableAddressSpace)?;
+            if projection.input_layout() != self.projection.output_layout()
+                || projection.output_layout().shape() != spec.projection_shape()
+            {
+                return Err(InferenceError::ByteDecoder(
+                    "query projection must be trainable and tokenwise on causal coordinates",
+                ));
+            }
+            query_graph(projection, logits)?;
         }
         mixture.query_projections = projections.to_vec();
         Ok(self)

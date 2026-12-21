@@ -698,6 +698,130 @@ fn euclidean_guards_and_retained_tapes_remain_atomic() {
     assert_eq!(read(f.backward(&seed).unwrap().coordinates()), saved);
 }
 
+#[derive(Clone, Copy)]
+enum Fault {
+    OmitTail,
+    ReplayInsteadOfTail,
+    Duplicate,
+}
+
+fn inject(which: usize, fault: Fault) -> impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]) {
+    let mut index = 0;
+    move |pass, [x, y, _]| {
+        assert_eq!(y, 1);
+        let selected = index == which;
+        let groups = if selected && !matches!(fault, Fault::Duplicate) {
+            x - 1
+        } else {
+            x
+        };
+        if groups > 0 {
+            pass.dispatch_workgroups(groups, y, 1);
+        }
+        if selected && !matches!(fault, Fault::OmitTail) {
+            assert!(groups > 0);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        index += 1;
+    }
+}
+
+#[test]
+fn missing_metric_pass_invalidates_zero_bias_and_both_pullbacks() {
+    let Some(d) = device() else { return };
+    let shape = [1, 2, 2];
+    let rejected = |t: &ResidentTensor| {
+        assert!(matches!(
+            t.snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+    };
+    let wide = PairSpec::FisherRao(FisherRaoBiasSpec::new([257, 1, 2], 1).unwrap());
+    for (spec, fault) in [
+        (
+            PairSpec::Poincare(PoincareBiasSpec::new(shape, 1, -1.).unwrap()),
+            Fault::OmitTail,
+        ),
+        (
+            PairSpec::Euclidean(EuclideanBiasSpec::new(shape, 1, 4.).unwrap()),
+            Fault::OmitTail,
+        ),
+        (
+            PairSpec::Projective(ProjectiveBiasSpec::new(shape, 1).unwrap()),
+            Fault::OmitTail,
+        ),
+        (
+            PairSpec::FisherRao(FisherRaoBiasSpec::new(shape, 1).unwrap()),
+            Fault::OmitTail,
+        ),
+        (wide, Fault::OmitTail),
+        (wide, Fault::ReplayInsteadOfTail),
+        // 17 * 17 pairs: a repeated first group must not retire the
+        // second group's 33 visits even when every pair is a true zero.
+        (
+            PairSpec::Poincare(PoincareBiasSpec::new([1, 17, 1], 1, -1.).unwrap()),
+            Fault::ReplayInsteadOfTail,
+        ),
+        // More than one gain group, without a quadratic sequence allocation.
+        (
+            PairSpec::Euclidean(EuclideanBiasSpec::new([1, 1, 2], 257, 1.).unwrap()),
+            Fault::ReplayInsteadOfTail,
+        ),
+        (
+            PairSpec::FisherRao(FisherRaoBiasSpec::new(shape, 1).unwrap()),
+            Fault::Duplicate,
+        ),
+    ] {
+        let gains = vec![0.; spec.heads()];
+        let gain = d.upload(&[spec.heads()], &gains).unwrap();
+        let zeros = vec![0.; spec.coordinates_len()];
+        let x = strided(&d, &spec.shape(), &zeros);
+        let seed = strided(&d, &spec.score_shape(), &vec![0.; spec.scores_len()]);
+        let valid = x.causal_pair_bias(&gain, spec).unwrap();
+        let rows = fisher_rows(spec);
+        let targets = |work: [usize; 4]| {
+            work.into_iter()
+                .filter(|&n| n > 0)
+                .enumerate()
+                .filter_map(move |(i, n)| {
+                    // Replaying group zero in place of the last group must
+                    // preserve the workgroup count yet lose live elements.
+                    (!matches!(fault, Fault::ReplayInsteadOfTail) || n > 256).then_some(i)
+                })
+        };
+        for pass in targets([rows, spec.pairs_len(), spec.scores_len(), 0]) {
+            let failed = x
+                .pair_with_dispatch(&gain, spec, inject(pass, fault))
+                .unwrap();
+            for alias in [
+                &failed.scores,
+                &failed.cache,
+                &failed.coordinates,
+                &failed.raw_gain,
+            ] {
+                rejected(alias);
+            }
+            let gradients = failed.backward(&seed).unwrap();
+            rejected(gradients.coordinates());
+            rejected(gradients.raw_gain());
+        }
+        for pass in targets([spec.pairs_len(), spec.coordinates_len(), spec.heads(), rows]) {
+            let failed = valid
+                .backward_with_dispatch(&seed, inject(pass, fault))
+                .unwrap();
+            rejected(failed.coordinates());
+            rejected(failed.raw_gain());
+        }
+        // Successful zero results must remain distinguishable from lost work.
+        assert_eq!(read(&x), zeros);
+        assert_eq!(read(&gain), gains);
+        assert_eq!(read(&valid.scores), vec![0.; spec.scores_len()]);
+        let gradients = valid.backward(&seed).unwrap();
+        assert_eq!(read(gradients.coordinates()), zeros);
+        assert_eq!(read(gradients.raw_gain()), gains);
+    }
+}
+
 #[test]
 fn shader_and_preflight_validate_without_optional_features() {
     let source = source();

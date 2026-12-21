@@ -22,6 +22,7 @@ pub(crate) mod guard_capture;
 pub mod loss;
 pub mod mixture;
 pub mod normalization;
+mod pass_coverage;
 pub mod poincare;
 pub mod pointwise;
 pub mod profile;

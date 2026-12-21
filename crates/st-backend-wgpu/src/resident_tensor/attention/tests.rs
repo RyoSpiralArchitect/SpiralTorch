@@ -205,8 +205,98 @@ fn capabilities_and_portable_grid_fail_before_pipeline_creation() {
     assert!(preflight(spec, &limits).is_err());
     limits.max_compute_workgroup_storage_size += 1;
     assert!(preflight(spec, &limits).is_ok());
+    limits.max_compute_invocations_per_workgroup = 63;
+    assert!(preflight(spec, &limits).is_err());
+    limits.max_compute_invocations_per_workgroup = 64;
+    limits.max_compute_workgroup_size_x = 63;
+    assert!(preflight(spec, &limits).is_err());
+    limits.max_compute_workgroup_size_x = 64;
+    assert!(preflight(spec, &limits).is_ok());
     limits.max_uniform_buffer_binding_size = std::mem::size_of::<Params>() as u32 - 1;
     assert!(preflight(spec, &limits).is_err());
+}
+
+#[test]
+fn zero_attention_requires_every_row_in_both_orders() {
+    let Some(device) = device() else { return };
+    let kv = device.upload(&[1, 1, 3, 1], &[0.; 3]).unwrap();
+    for rows in [1, 32, 33, 65] {
+        let q = device.upload(&[1, 1, rows, 1], &vec![0.; rows]).unwrap();
+        for order in [OutputOrder::HeadMajor, OutputOrder::MergedHeads] {
+            let run = |skip_last: bool, replay_first: bool| {
+                q.forward_with_dispatch(
+                    &kv,
+                    &kv,
+                    1.,
+                    AttentionMask::None,
+                    None,
+                    None,
+                    order,
+                    &mut PassTimestampCursor::default(),
+                    |pass, [x, y]| {
+                        assert_eq!([x, y], [rows as u32, 1]);
+                        let count = x - u32::from(skip_last);
+                        if count > 0 {
+                            pass.dispatch_workgroups(count, y, 1);
+                        }
+                        if replay_first {
+                            pass.dispatch_workgroups(1, 1, 1);
+                        }
+                    },
+                )
+                .unwrap()
+            };
+            let incomplete = run(true, false);
+            assert!(matches!(
+                incomplete.snapshot().unwrap().read(),
+                Err(TensorError::NonFinite)
+            ));
+            let empty = incomplete.narrow(0, 0, 0).unwrap();
+            assert!(matches!(
+                empty.snapshot().unwrap().read(),
+                Err(TensorError::NonFinite)
+            ));
+            if rows > 1 {
+                // Replaying row zero must fail even if the visit count is right.
+                for skip_last in [true, false] {
+                    let replayed = run(skip_last, true);
+                    assert!(matches!(
+                        replayed.snapshot().unwrap().read(),
+                        Err(TensorError::NonFinite)
+                    ));
+                }
+            }
+            assert_eq!(read(&run(false, false)), vec![0.; rows]);
+        }
+    }
+}
+
+#[test]
+fn zero_rows_do_not_hide_a_missing_guard_copy_or_capture() {
+    let Some(device) = device() else { return };
+    let context = device.runtime().context();
+    let gpu = context.device();
+    let empty = device.upload(&[1, 1, 0, 1], &[]).unwrap();
+    for (copy, reduce) in [(false, true), (true, false), (true, true)] {
+        let mut encoder = gpu.create_command_encoder(&Default::default());
+        let (output, coverage) =
+            coverage::guarded_output(&device, &mut encoder, empty.layout(), &[Some(&empty)], &[0])
+                .unwrap();
+        if !copy {
+            drop(encoder);
+            encoder = gpu.create_command_encoder(&Default::default());
+        }
+        if reduce {
+            coverage.finish(&device, &mut encoder);
+        }
+        context.queue().submit(Some(encoder.finish()));
+        let result = output.snapshot().unwrap().read();
+        if copy && reduce {
+            assert!(result.unwrap().is_empty());
+        } else {
+            assert!(matches!(result, Err(TensorError::NonFinite)));
+        }
+    }
 }
 
 #[test]

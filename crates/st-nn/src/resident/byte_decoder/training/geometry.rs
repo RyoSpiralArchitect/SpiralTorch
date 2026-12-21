@@ -116,11 +116,7 @@ impl BlockMetricTape {
                 MixtureTape::Query(t, forward) => {
                     let g = t.backward(seed)?;
                     let k = g.logits().layout().shape()[3];
-                    let cotangent = g.logits().permute(&[0, 2, 1, 3])?.contiguous()?.reshape(&[
-                        shape[0],
-                        shape[2],
-                        shape[1] * k,
-                    ])?;
+                    let cotangent = g.projection_gradient()?;
                     let gq = query
                         .ok_or(TrainingError::ParameterLayout)?
                         .backward(forward, &cotangent)?;
@@ -449,13 +445,9 @@ impl GeometryAutograd {
                     let (forward, scores) = if let Some(query) = mixture.queries.get_mut(block) {
                         let projection = schedule.bind(query, wave.features())?;
                         let k = mixture.metrics.len();
-                        let logits = projection
-                            .prediction()
-                            .reshape(&[shape[0], shape[2], shape[1], k])?
-                            .permute(&[0, 2, 1, 3])?;
                         let forward = components
                             .reshape(&[shape[0], shape[1], shape[2], shape[3], k])?
-                            .querywise_mixture(&logits)?;
+                            .querywise_mixture_from_projection(projection.prediction())?;
                         let scores = forward.output().clone();
                         (MixtureTape::Query(Box::new(forward), projection), scores)
                     } else {

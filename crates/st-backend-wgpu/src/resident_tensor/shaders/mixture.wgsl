@@ -9,11 +9,12 @@ COMMON
 fn weights(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
     let h=invocation(wid,lane); if (h>=params.heads) { return; }
     let begin=h*params.components;
-    var maximum=checked(raw_logits[begin]);
-    for(var k=1u;k<params.components;k++) { maximum=max(maximum,checked(raw_logits[begin+k])); }
+    let source_begin=router_row(h)*params.components;
+    var maximum=checked(raw_logits[source_begin]);
+    for(var k=1u;k<params.components;k++) { maximum=max(maximum,checked(raw_logits[source_begin+k])); }
     var total=0.0;
     for(var k=0u;k<params.components;k++) {
-        let v=raw_logits[begin+k];
+        let v=raw_logits[source_begin+k];
         var w=0.0;
         // Opposite-sign extremes can overflow before exp. In this branch the
         // gap is at least 128, so its exponential rounds to zero even in f32

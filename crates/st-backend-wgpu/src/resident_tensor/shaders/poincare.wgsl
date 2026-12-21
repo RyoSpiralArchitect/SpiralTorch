@@ -29,6 +29,11 @@ fn invocation(w:vec3<u32>,lane:u32)->u32 {
     if (group>=p.groups) { return 0xffffffffu; }
     return group*256u+lane;
 }
+PASS_COVERAGE
+// Only the Fisher forward pass has a chart before the pair cache.
+fn chart_words()->u32 {
+    return select(0u,coverage_words(p.batch*p.steps),p.metric_kind==2u);
+}
 fn coordinate(row:u32,col:u32)->Wide {
     if (p.metric_kind==2u) {
         let offset=p.coordinates_offset+5u*(row*p.cols+col);
@@ -120,9 +125,7 @@ fn gain(head:u32)->Gain {
     if (raw>=0.0) { return Gain(wide_add(parts(raw),log_one_plus),wide_div(parts(1.0),denominator)); }
     return Gain(log_one_plus,wide_div(e,denominator));
 }
-@compute @workgroup_size(256)
-fn prepare_pairs(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
-    let id=invocation(w,lane);if (id>=p.pairs) { return; }
+fn prepare_pair(id:u32) {
     let k=id%p.steps;let q=(id/p.steps)%p.steps;let b=id/(p.steps*p.steps);
     if (k>q) { for(var j=0u;j<4u;j++) { cache[4u*id+j]=parts(0.0); }return; }
     if (p.metric_kind==2u) {fisher_prepare(b*p.steps+q,b*p.steps+k,id);return;}
@@ -182,11 +185,18 @@ fn prepare_pairs(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_in
     cache[4u*id+3u]=wide_div(wide_mul(eight,v),d);
 }
 @compute @workgroup_size(256)
+fn prepare_pairs(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+    let id=invocation(w,lane);if (id>=p.pairs) { return; }
+    prepare_pair(id);
+    finish_visit(chart_words(),id);
+}
+@compute @workgroup_size(256)
 fn scores(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
     let id=invocation(w,lane);if(id>=p.scores) { return; }
     let pair=id%(p.steps*p.steps);let h=(id/(p.steps*p.steps))%p.heads;
     let b=id/(p.heads*p.steps*p.steps);let g=gain(h);
     output[id]=bitcast<u32>(checked(wide_float(wide_neg(wide_mul(g.value,cache[4u*(b*p.steps*p.steps+pair)])))));
+    finish_visit(chart_words()+coverage_words(p.pairs),id);
 }
 fn pair_seed(b:u32,q:u32,k:u32)->Wide {
     var scale=parts(0.0);
@@ -207,6 +217,7 @@ fn prepare_pair_seeds(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocati
     output[offset+1u]=bitcast<u32>(scale.lo);
     output[offset+2u]=bitcast<u32>(scale.exponent);
     output[offset+3u]=bitcast<u32>(scale.tail);
+    finish_visit(0u,id);
 }
 fn pair_scale(pair:u32)->Wide {
     let offset=p.coordinates+p.heads+4u*pair;
@@ -267,6 +278,7 @@ fn coordinates_vjp(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_
         output[close_offset]=bitcast<u32>(projected.hi);output[close_offset+1u]=bitcast<u32>(projected.lo);
         output[close_offset+2u]=bitcast<u32>(projected.exponent);output[close_offset+3u]=bitcast<u32>(projected.tail);
     } else { output[id]=bitcast<u32>(checked(wide_float(gradient))); }
+    finish_visit(coverage_words(p.pairs),id);
 }
 fn root_gradient(id:u32)->Wide {
     let offset=p.root_gradient_offset+4u*id;
@@ -296,6 +308,7 @@ fn fisher_logits_vjp(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocatio
             bitcast<i32>(output[offset+2u]),bitcast<f32>(output[offset+3u]));
         output[row*p.cols+i]=bitcast<u32>(checked(wide_float(wide_add(dz,projected))));
     }
+    finish_visit(coverage_words(p.pairs)+coverage_words(p.coordinates)+coverage_words(p.heads),row);
 }
 @compute @workgroup_size(256)
 fn gain_vjp(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
@@ -311,4 +324,5 @@ fn gain_vjp(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) 
         }
     }
     output[p.coordinates+h]=bitcast<u32>(checked(wide_float(gradient)));
+    finish_visit(coverage_words(p.pairs)+coverage_words(p.coordinates),h);
 }

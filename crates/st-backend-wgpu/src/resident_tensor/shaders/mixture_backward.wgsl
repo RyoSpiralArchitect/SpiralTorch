@@ -20,6 +20,7 @@ fn components(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_ind
 @compute @workgroup_size(256)
 fn logits(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
     let h=invocation(wid,lane); if(h>=params.heads) { return; }
+    let destination_begin=router_row(h)*params.components;
     for(var k=0u;k<params.components;k++) {
         var total=RouterSum();
         for(var b=0u;b<params.batch;b++) {
@@ -36,7 +37,7 @@ fn logits(@builtin(workgroup_id) wid:vec3<u32>,@builtin(local_invocation_index) 
                 }
             }
         }
-        logits_grad[h*params.components+k]=checked(router_float(&total));
+        logits_grad[destination_begin+k]=checked(router_float(&total));
     }
     finish_mixture(wid,lane);
 }

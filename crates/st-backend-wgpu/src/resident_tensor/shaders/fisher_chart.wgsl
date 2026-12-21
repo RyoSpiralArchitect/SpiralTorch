@@ -8,6 +8,7 @@ struct Params { rows:u32, cols:u32, input_offset:u32, groups_x:u32,
 @group(0) @binding(1) var<storage,read_write> output:array<FisherCoordinate>;
 @group(0) @binding(2) var<storage,read_write> flags:array<atomic<u32>>;
 @group(0) @binding(3) var<uniform> p:Params;
+PASS_COVERAGE
 fn checked(v:f32)->f32 {
     if ((bitcast<u32>(v)&0x7f800000u)==0x7f800000u) {
         atomicOr(&flags[0],INVALID_TENSOR_FLAG); return 0.0;
@@ -48,4 +49,5 @@ fn forward(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) l
         let r=root_weight(checked(input[p.input_offset+row*p.cols+i]),maximum);
         output[row*p.cols+i]=FisherCoordinate(wide_div(r,norm),bitcast<u32>(input[p.input_offset+row*p.cols+i]));
     }
+    finish_visit(0u,row);
 }
