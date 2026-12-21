@@ -171,7 +171,7 @@ class ForwardFiles(unittest.TestCase):
             qkv[key] = str(int(qkv[key]) - 1)
             path = self.root.with_name(key)
             pin = save_observation(fake(outcome, capture), path)
-            for mode in ("check_graph_copies", "check_graph_residuals", "residual_contrasts"):
+            for mode in ("check_graph_copies", "check_graph_residuals", "residual_contrasts", "skip_constraints"):
                 with self.subTest(key=key, mode=mode), self.assertRaisesRegex(ValueError, "graph clocks"):
                     inspect_observation(path, pin, **{mode: True})
 
@@ -656,6 +656,7 @@ class ForwardFiles(unittest.TestCase):
                 "1",
                 "--check-residual-adds",
                 "--residual-contrasts",
+                "--skip-constraints",
             ],
             capture_output=True,
             check=True,
@@ -665,6 +666,7 @@ class ForwardFiles(unittest.TestCase):
         self.assertEqual(summary["observation"]["sha256"], pin)
         self.assertEqual(summary["shared_value_spans"], data["shared_value_spans"])
         self.assertIn("first_add_output", summary["residual_contrasts"]["comparison"])
+        self.assertIn("second_add_output", summary["skip_constraints"])
         check = summary["residual_checks"]["binding_checks"]["second_add_to_successor"]
         self.assertTrue(check["shared_value_span"])
         self.assertEqual(check["first_word_difference"]["position"], 0)
@@ -735,6 +737,7 @@ class ForwardFiles(unittest.TestCase):
                     "--check-graph-copies",
                     "--check-graph-residuals",
                     "--residual-contrasts",
+                    "--skip-constraints",
                     *extra,
                 ],
                 capture_output=True,
@@ -746,6 +749,9 @@ class ForwardFiles(unittest.TestCase):
         self.assertEqual(results[0]["graph_copies"], results[1]["graph_copies"])
         self.assertEqual(results[0]["graph_residuals"], results[1]["graph_residuals"])
         self.assertEqual(results[0]["residual_contrasts"], results[1]["residual_contrasts"])
+        self.assertEqual(results[0]["skip_constraints"], results[1]["skip_constraints"])
+        self.assertNotIn("second_add_output", results[0]["skip_constraints"])
+        self.assertTrue(results[0]["skip_constraints"]["successor_bound_input"]["possible"])
         c = results[0]["residual_contrasts"]["comparison"]
         self.assertEqual(c["successor_bound_input"]["reference"]["linf"], 17)
         self.assertEqual(results[0]["graph_residuals"]["batch"], 1)

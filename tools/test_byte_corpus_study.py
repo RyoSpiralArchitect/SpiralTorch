@@ -155,6 +155,13 @@ class Controls(unittest.TestCase):
         large = (1 << 64) + (1 << 40) + 1
         self.assertEqual(study.scalar_bits(large).hex(), "5f800001")
 
+    def test_ambiguous_request_controls_fail_before_narrowing(self):
+        for field in ("max_norm", "weight_decay", "geometry_weight_decay", "epsilon", "beta1", "beta2"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "ambiguous training recipe"):
+                study.decode_json('{"kind":"active_global_l2.v1","' + field + '":1.0000000596046448}')
+        self.assertEqual(study.decode_json('{"max_norm":1.00000011920928955078125}')["max_norm"],
+                         1.0 + 2.0**-23)
+
     def test_integer_and_decimal_controls_share_words_and_cannot_fake_learning(self):
         raw, reference, actual = frozen_fixture()
         request = study.decode_json(raw)
@@ -207,6 +214,20 @@ class Controls(unittest.TestCase):
             report["cases"][0]["validation"][0].update(
                 batch_losses=[largest], mean_ce=largest, bits_per_byte=largest / math.log(2))
         self.assertTrue(study.compare(raw, reference, actual)["numerical_checks_passed"])
+
+    def test_matching_loss_underflow_is_not_a_zero_readback(self):
+        for field in ("ce", "batch_losses"):
+            raw, reference, actual = fixture()
+            for report in (reference, actual):
+                row = report["cases"][0]
+                if field == "ce":
+                    row["training"][0]["ce"] = 1e-50
+                else:
+                    row["validation"][0].update(batch_losses=[1e-50], mean_ce=0., bits_per_byte=0.)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "loss underflows float32"):
+                study.compare(raw, reference, actual)
+        self.assertEqual(study.loss_bits(-0.0), bytes.fromhex("80000000"))
+        self.assertEqual(study.loss_bits(2.0**-149), bytes.fromhex("00000001"))
 
     def test_tolerance_and_matched_reports_do_not_legalize_negative_losses(self):
         for field in ("ce", "batch_losses", "mean_ce", "bits_per_byte"):

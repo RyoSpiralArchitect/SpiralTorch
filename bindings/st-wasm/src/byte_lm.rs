@@ -137,6 +137,31 @@ impl WasmByteStudy {
         })
     }
 
+    /// Same-cursor state comparison; no WebGPU device or JSON round trip in JS.
+    #[wasm_bindgen(js_name = compareCheckpoints)]
+    pub fn compare_checkpoints(
+        &self,
+        left: &WasmByteCheckpoint,
+        right: &WasmByteCheckpoint,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .compare_checkpoints(&left.inner, &right.inner)
+            .map_err(js_error)
+    }
+
+    /// Compare a saved boundary and both completed histories without WebGPU.
+    #[wasm_bindgen(js_name = compareResumeCheckpoints)]
+    pub fn compare_resume_checkpoints(
+        &self,
+        saved: &WasmByteCheckpoint,
+        full: &WasmByteCheckpoint,
+        resumed: &WasmByteCheckpoint,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .compare_resume_checkpoints(&saved.inner, &full.inner, &resumed.inner)
+            .map_err(js_error)
+    }
+
     /// The same canonical model JSON as a retained owner, including optimizer state.
     #[wasm_bindgen(js_name = caseCheckpointJson)]
     pub fn case_checkpoint_json(

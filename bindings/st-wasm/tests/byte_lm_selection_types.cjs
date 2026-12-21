@@ -26,6 +26,14 @@ import {ByteCorpusStudy, ByteCorpusStudyCheckpoint, ByteCorpusCheckpointCandidat
 declare const study: ByteCorpusStudy;
 declare const checkpoint: ByteCorpusStudyCheckpoint;
 const owner: string = study.caseCheckpointJson(checkpoint, 'plain');
+const checkpointDiff: string = study.compareCheckpoints(checkpoint, checkpoint);
+const resumeDiff: string = study.compareResumeCheckpoints(checkpoint, checkpoint, checkpoint);
+// @ts-expect-error The restart boundary must also be a typed handle.
+study.compareResumeCheckpoints(checkpoint.toJson(), checkpoint, checkpoint);
+// @ts-expect-error Both terminal owners are required.
+study.compareResumeCheckpoints(checkpoint, checkpoint);
+// @ts-expect-error Comparison takes two typed study checkpoint handles.
+study.compareCheckpoints(checkpoint, checkpoint.toJson());
 const preflight: void = study.validateRetainedAdvance('plain', 2);
 const captureBytes: number = study.forwardComparisonCaptureBytes('plain');
 // @ts-expect-error preflight takes a case name, not an index

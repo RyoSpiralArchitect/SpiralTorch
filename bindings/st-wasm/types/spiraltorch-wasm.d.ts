@@ -1510,6 +1510,9 @@ declare module "spiraltorch-wasm" {
         readonly gradientClipRecipeJson: string;
         checkpointSizeBound(): number;
         checkpointFromJson(input: string): ByteCorpusStudyCheckpoint;
+        /** Same cursor, all cases. Counts and first differing positions without WebGPU. */
+        compareCheckpoints(left: ByteCorpusStudyCheckpoint, right: ByteCorpusStudyCheckpoint): string;
+        compareResumeCheckpoints(saved: ByteCorpusStudyCheckpoint, full: ByteCorpusStudyCheckpoint, resumed: ByteCorpusStudyCheckpoint): string;
         /** Canonical model JSON including any optimizer state. No device required. */
         caseCheckpointJson(checkpoint: ByteCorpusStudyCheckpoint, case_name: string): string;
         /** Host-only preflight for retaining the owner before update N (N >= 2). */

@@ -44,6 +44,7 @@ mod artifact;
 mod boundary;
 mod calibration;
 mod clipping;
+mod comparison;
 mod embedding_probe;
 mod forward_diagnostic;
 #[cfg(any(feature = "wgpu", test))]

@@ -607,6 +607,36 @@ Any involved guard or nonfinite endpoint in the selected batch makes the
 comparison `null`; see `unavailable_sites`. A reference overflow makes only
 the affected candidates `null`. Missing required endpoints reject the capture.
 
+### Could a different bypass give the same sum?
+
+Use the recorded feed **output**, not its input, to constrain the bypass.
+This does not assume that the feed and the bypass saw the same first sum.
+
+```sh
+python3 -ISB tools/inspect_byte_residual_rows.py capture.json --batch 0 --position 0 --skip-constraints
+python3 -ISB tools/byte_forward_observation.py "$dir" --expect-sha256 "$pin" --batch 0 --position 0 --skip-constraints
+```
+
+For each channel, the reader finds the entire interval of finite binary32
+words that round to the recorded sum when added to the feed output. Addition
+uses nearest ties to even, preserves subnormals and distinguishes signed
+zeros. Edge captures report the direct `second_add_output` and the
+`successor_bound_input` separately. A graph capture has only the latter:
+interpreting it as the sum assumes the binding copied it faithfully.
+
+- `possible: false` identifies the first channel with no such finite word.
+- `zero_row_possible` means every channel admits a zero. Only
+  `zero_row_required` rules out every nonzero alternative. For example,
+  adding either zero or one to 2^30 yields the same binary32 word.
+- `constant_row_possible` allows any common numeric value, including mixed
+  zero signs. `min_channel_range` is the smallest possible maximum minus
+  minimum across the bypass channels. It is the positive gap, if any,
+  between the largest lower endpoint and smallest upper endpoint.
+
+These are constraints on one row, not recovered activations. A guard or
+nonfinite value in the selected batch of either operand makes that comparison
+`null`. Width is limited to 4096. This check never changes training acceptance.
+
 ### Attention and downstream inputs
 
 To inspect the attention boundary in an existing full graph, use either

@@ -770,6 +770,70 @@ def _finite_skip_possible(feed, successor):
     )
 
 
+def _skip_interval(feed, observed):
+    """Inclusive extreme skip words for add_rne(skip, feed) == observed."""
+
+    # Unlike _finite_rank, keep -0 immediately before +0. Addition by a
+    # fixed finite word is monotone in this order, including at overflow.
+    def rank(w):
+        return ~(w & 0x7FFFFFFF) if w >> 31 else w
+
+    def bits(index):
+        return (0x80000000 | ~index) if index < 0 else index
+
+    def lower_bound(target):
+        # Half-open interval from -max_finite through +max_finite.
+        low, high = -0x7F800000, 0x7F800000
+        while low < high:
+            mid = (low + high) // 2
+            if rank(_add_rne(bits(mid), feed)) < target:
+                low = mid + 1
+            else:
+                high = mid
+        return low
+
+    target = rank(observed)
+    left, end = lower_bound(target), lower_bound(target + 1)
+    return (bits(left), bits(end - 1)) if left < end else None
+
+
+def _skip_constraints(buffers, shape, batch, position):
+    """Constrain the unobserved bypass independently of the feed input copy."""
+    _, length, width = shape
+    require(width <= MAX_SPAN_WIDTH, "skip constraint width exceeds limit")
+    start = (batch * length + position) * width
+    feed = buffers["feed_output"]
+    result = {"reference": "binary32_round_to_nearest_ties_even"}
+    for site in ("second_add_output", "successor_bound_input"):
+        if site not in buffers:
+            continue
+        observed = buffers[site]
+        if feed is None or observed is None:
+            result[site] = None
+            continue
+        lows, highs = [], []
+        for i in range(start, start + width):
+            interval = _skip_interval(feed[i], observed[i])
+            if interval is None:
+                result[site] = {"possible": False, "first_impossible_channel": i - start}
+                break
+            lo, hi = interval
+            lows.append(_f32_units(lo))
+            highs.append(_f32_units(hi))
+        else:
+            # Every endpoint is representable. If the cells do not intersect,
+            # the gap between the extreme endpoints is attained by clamping.
+            low, high = max(lows), min(highs)
+            result[site] = {
+                "possible": True,
+                "zero_row_possible": low <= 0 <= high,
+                "zero_row_required": not any(lows) and not any(highs),
+                "constant_row_possible": low <= high,
+                "min_channel_range": max(0, low - high) / (1 << 149),
+            }
+    return result
+
+
 def _graph_residual_endpoints(payload, block, batch, shape):
     by_name, blocks, _, _ = _decoder_graphs(payload)
     prefix = f"block.{block}"
@@ -1033,6 +1097,7 @@ def summarize(
     check_graph_copies=False,
     check_graph_residuals=False,
     residual_contrasts=False,
+    skip_constraints=False,
     paired_input_scales=None,
 ):
     require(
@@ -1056,6 +1121,7 @@ def summarize(
     require(type(check_graph_copies) is bool, "check_graph_copies must be boolean")
     require(type(check_graph_residuals) is bool, "check_graph_residuals must be boolean")
     require(type(residual_contrasts) is bool, "residual_contrasts must be boolean")
+    require(type(skip_constraints) is bool, "skip_constraints must be boolean")
     raw = {}
     sites = dict.fromkeys(SITES)
     extra = {}
@@ -1115,7 +1181,7 @@ def summarize(
         )
         for name, frame in zip(SITES, frames):
             capture(name, shape, frame.get("value_bits"), "site", [frame.get("guard_bits")])
-        if residual_contrasts:
+        if residual_contrasts or skip_constraints:
             buffers = {f["name"]: _edge_binding(f, shape, batch)[1] for f in frames}
         if check_residual_adds:
             extra["residual_checks"] = _residual_checks(
@@ -1175,7 +1241,7 @@ def summarize(
             extra["attention_values"] = _attention_values(payload, block, batch, shape)
         if check_graph_copies:
             extra["graph_copies"] = _graph_copies(payload, batch, shape)
-        if check_graph_residuals or residual_contrasts:
+        if check_graph_residuals or residual_contrasts or skip_constraints:
             successor, endpoints, buffers = _graph_residual_endpoints(payload, block, batch, shape)
         if check_graph_residuals:
             extra["graph_residuals"] = _graph_residuals(
@@ -1206,6 +1272,8 @@ def summarize(
 
     if residual_contrasts:
         extra["residual_contrasts"] = _residual_contrasts(buffers, shape, batch, position)
+    if skip_constraints:
+        extra["skip_constraints"] = _skip_constraints(buffers, shape, batch, position)
     if head_input_rms:
         extra["head_input_rms"] = _with_centered_rms(*head)
     if paired_input_scales is not None:
@@ -1284,6 +1352,11 @@ def main():
         help="compare skips at the selected row, with and without a common channel shift",
     )
     parser.add_argument(
+        "--skip-constraints",
+        action="store_true",
+        help="test whether the selected row requires, permits or excludes a zero bypass",
+    )
+    parser.add_argument(
         "--check-graph-residuals",
         action="store_true",
         help="compare hypothetical skips against the successor's input (full graph only)",
@@ -1348,6 +1421,7 @@ def main():
             check_graph_copies=args.check_graph_copies,
             check_graph_residuals=args.check_graph_residuals,
             residual_contrasts=args.residual_contrasts,
+            skip_constraints=args.skip_constraints,
             paired_input_scales=args.paired_input_scales,
         )
     except (OSError, ValueError, RecursionError) as error:

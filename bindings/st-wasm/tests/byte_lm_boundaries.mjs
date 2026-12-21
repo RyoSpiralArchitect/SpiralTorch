@@ -55,6 +55,34 @@ export async function cpuChecks(M, fixture) {
   }
   checks.push('Rust-owned explicit clipping metadata');
   const checkpoint = study.checkpointFromJson(fixture.checkpoint_json);
+  const same = JSON.parse(study.compareCheckpoints(checkpoint, checkpoint));
+  assert(same.state_bits_equal && same.training.compared === 0 && same.geometry.compared > 0,
+    'identical study boundaries differ');
+  // Only alter a synthetic evaluation; keep the model strings opaque.
+  const modified = JSON.parse(fixture.checkpoint_json);
+  modified.cases[1].validation[0].batch_losses[0] = 0.25;
+  const changed = study.checkpointFromJson(JSON.stringify(modified));
+  const diff = JSON.parse(study.compareCheckpoints(checkpoint, changed));
+  changed.free();
+  assert(!diff.state_bits_equal && diff.model_json_differences === 0 &&
+    diff.validation.differing === 1 && diff.validation.first.case_index === 1 &&
+    diff.validation.first.revision === 0 && diff.validation.first.batch_index === 0,
+    'lost a validation-only difference');
+  checks.push('Rust all-case checkpoint comparison');
+  modified.cases[1].validation[0].batch_losses[0] = 'testword';
+  const loss = word => study.checkpointFromJson(JSON.stringify(modified).replace('"testword"', word));
+  for (const word of ['1e-50', '-1e-50', '1e-400', '-1E-400']) {
+    await bad('erased checkpoint loss', () => loss(word), /cross entropy underflows float32/);
+  }
+  const zero = loss('0');
+  for (const word of ['-0e-500', '1.401298464324817e-45']) {
+    const other = loss(word);
+    const delta = JSON.parse(study.compareCheckpoints(zero, other));
+    other.free();
+    assert(delta.validation.differing === 1 && delta.validation.first.case_index === 1,
+      'lost the sign or subnormal value of a checkpoint loss');
+  }
+  zero.free();
   const selectedCase = fixture.case_names[0];
   study.validateRetainedAdvance(selectedCase, 2);
   for (const update of [0, 1, 3, -1, 1.5, NaN, true, '2']) {
@@ -109,6 +137,7 @@ export async function cpuChecks(M, fixture) {
   const foreignCheckpoint = /checkpoint schema, request identity, cursor or case count differs/;
   await bad('foreign checkpoint request', () => foreign.checkpointFromJson(fixture.checkpoint_json), foreignCheckpoint);
   await bad('foreign owner export', () => foreign.caseCheckpointJson(checkpoint, selectedCase), foreignCheckpoint);
+  await bad('foreign checkpoint comparison', () => foreign.compareCheckpoints(checkpoint, checkpoint), foreignCheckpoint);
   foreign.free();
   const name = fixture.case_names[0];
   const artifact = study.caseArtifact(checkpoint, name, 'fixed_window_frozen.v1');

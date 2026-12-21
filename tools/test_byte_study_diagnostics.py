@@ -95,6 +95,59 @@ class BaselineResumeTests(unittest.TestCase):
                     client.runtime.assert_called_once()
             self.assertEqual(len(list(Path(root).iterdir())), 3)
 
+    @unittest.skipUnless(hasattr(AssertionError, "add_note"), "exception notes require Python 3.11")
+    def test_checkpoint_comparison_follows_retention_and_never_replaces_exact_failure(self):
+        for unavailable in (False, True):
+            with self.subTest(unavailable=unavailable), tempfile.TemporaryDirectory() as root:
+                client = self.client("test_adamw_optimizer_history_survives_study_resume", root)
+                retained = []
+
+                def compare(saved, left, right):
+                    retained.append((Path(root) / "comparison" / "summary.json").is_file())
+                    if unavailable:
+                        raise ValueError("internal comparison details")
+                    # A state match must never override the exact report gate.
+                    return json.dumps({"schema": "spiraltorch.byte_corpus.resume_comparison.v1",
+                                       "checkpoint_loss_history": {"status": "compared", "cursor": 1},
+                                       "terminal": {"state_bits_equal": True}})
+
+                client.study.compare_resume_checkpoints.side_effect = compare
+                with self.assertRaisesRegex(AssertionError, "exact contextual-mixture resume") as caught:
+                    client.checked(self.raw, "contextual", Path(root) / "comparison")
+                client.study.compare_resume_checkpoints.assert_called_once_with(
+                    client.first.checkpoint, client.full.checkpoint, client.resumed.checkpoint)
+                client.study.compare_checkpoints.assert_not_called()
+                history = json.loads(str(caught.exception).split(": ", 1)[1])["checkpoint_loss_history"]
+                self.assertEqual(history, {"status": "unavailable"} if unavailable else
+                                 {"status": "compared", "cursor": 1})
+                self.assertEqual(retained, [True])
+                self.assertEqual(client.study.advance_wgpu.call_count, 3)
+                note, = caught.exception.__notes__
+                if unavailable:
+                    self.assertIn("unavailable", note)
+                    self.assertNotIn("retained", note)
+                    self.assertNotIn("internal comparison details", note)
+                else:
+                    self.assertEqual(json.loads(note), {"state_bits_equal": True})
+
+    @unittest.skipUnless(hasattr(AssertionError, "add_note"), "exception notes require Python 3.11")
+    def test_terminal_restore_note_keeps_a_saved_only_difference(self):
+        complete = '{"step":2}'
+        comparison = {
+            "schema": "spiraltorch.byte_corpus.resume_comparison.v1",
+            "checkpoint_loss_history": {"status": "compared", "cursor": 2},
+            "terminal": {"state_bits_equal": True},
+            "saved_vs_resumed_terminal": {"state_bits_equal": False, "backbone": {"differing": 1}},
+        }
+        with self.assertRaisesRegex(AssertionError, "exact .*resume") as caught:
+            API["assert_exact_resume"](
+                None, self.raw, first_report="{}", full_report="{}", resumed_report="[]",
+                full_checkpoint=complete, resumed_checkpoint=complete, first_checkpoint='{"step":1}',
+                resume_comparison=lambda: json.dumps(comparison))
+        note, = caught.exception.__notes__
+        self.assertEqual(json.loads(note), {key: comparison[key]
+                         for key in ("terminal", "saved_vs_resumed_terminal")})
+
     def test_equal_segments_keep_record_order_without_querying_runtime(self):
         with tempfile.TemporaryDirectory() as root:
             for label in ("adamw", "learning", "contextual"):
@@ -105,6 +158,8 @@ class BaselineResumeTests(unittest.TestCase):
                 self.assertEqual(client.recorded, [f"{label}_{s}" for s in ("full", "partial", "resumed")])
                 for segment in (client.full, client.first, client.resumed):
                     segment.checkpoint.to_json.assert_called_once_with()
+                client.study.compare_checkpoints.assert_not_called()
+                client.study.compare_resume_checkpoints.assert_not_called()
                 client.runtime.assert_not_called()
             self.assertEqual(list(Path(root).iterdir()), [])
 

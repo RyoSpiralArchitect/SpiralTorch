@@ -439,7 +439,7 @@ def inspect_observation(directory, expected_sha256, **options):
         capture.get("parameter_revision") == str(step - 1),
         "wrong pre-update model revision",
     )
-    cross_graph = ("check_graph_copies", "check_graph_residuals", "residual_contrasts")
+    cross_graph = ("check_graph_copies", "check_graph_residuals", "residual_contrasts", "skip_constraints")
     if capture["schema"] == GRAPH and (
         any(options.get(key) for key in cross_graph) or options.get("head_layer_norm_epsilon") is not None
     ):
@@ -508,6 +508,11 @@ def main():
         help="compare skips at the selected row, with and without a common channel shift",
     )
     parser.add_argument(
+        "--skip-constraints",
+        action="store_true",
+        help="test whether the selected row requires, permits or excludes a zero bypass",
+    )
+    parser.add_argument(
         "--check-graph-residuals",
         action="store_true",
         help="compare hypothetical skips against the successor's input (full graph only)",
@@ -531,6 +536,7 @@ def main():
             check_graph_copies=args.check_graph_copies,
             check_graph_residuals=args.check_graph_residuals,
             residual_contrasts=args.residual_contrasts,
+            skip_constraints=args.skip_constraints,
         )
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(2, f"invalid observation: {error}\n")

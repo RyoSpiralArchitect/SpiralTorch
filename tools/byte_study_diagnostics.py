@@ -342,7 +342,7 @@ def retain_resume_failure(directory, request, *, full_report, first_report, resu
 
 
 def _checkpoint_loss_history(request, first, full, resumed):
-    """Compare recorded losses only. Equal prefixes say nothing about step-one weights.
+    """Offline JSON-only fallback for callers without native checkpoint handles.
 
     The resumed prefix is copied history, not a second observation of those steps.
     Inspect only returned checkpoint strings, never the runtime or nested models.
@@ -442,7 +442,7 @@ def _checkpoint_loss_history(request, first, full, resumed):
 
 def assert_exact_resume(directory, request, *, full_report, first_report, resumed_report,
                         full_checkpoint, first_checkpoint, resumed_checkpoint, runtime_context=None,
-                        contextual=True):
+                        contextual=True, resume_comparison=None):
     """Fail either exact comparison, whether or not retention is enabled."""
     if full_report == resumed_report and full_checkpoint == resumed_checkpoint:
         return
@@ -451,13 +451,37 @@ def assert_exact_resume(directory, request, *, full_report, first_report, resume
                     first_report=first_report, resumed_report=resumed_report,
                     full_checkpoint=full_checkpoint, first_checkpoint=first_checkpoint,
                     resumed_checkpoint=resumed_checkpoint, runtime_context=runtime_context)
+    # Inspect existing CPU handles only after attempting to retain the originals.
+    # A rejected native record must not be reinterpreted by the offline reader.
+    note = None
+    if resume_comparison is None:
+        history = _checkpoint_loss_history(request, first_checkpoint, full_checkpoint, resumed_checkpoint)
+    else:
+        try:
+            comparison = json.loads(resume_comparison(), object_pairs_hook=_unique_object,
+                                    parse_float=_finite_float, parse_constant=_reject_constant)
+            if comparison["schema"] != "spiraltorch.byte_corpus.resume_comparison.v1":
+                raise ValueError("unexpected resume comparison")
+            history = comparison["checkpoint_loss_history"]
+            terminal = comparison["terminal"]
+            saved = comparison.get("saved_vs_resumed_terminal")
+            # At a terminal cursor the saved model can disagree even when
+            # the two complete runs agree. Keep the ordinary note otherwise.
+            if saved is not None:
+                terminal = {"terminal": terminal, "saved_vs_resumed_terminal": saved}
+            note = json.dumps(terminal, allow_nan=False)
+        except Exception:
+            history = {"status": "unavailable"}
+            note = "Checkpoint comparison unavailable; the exact resume check still failed."
     label = "contextual-mixture" if contextual else "baseline"
-    raise AssertionError(f"exact {label} resume comparison: " + json.dumps({
+    error = AssertionError(f"exact {label} resume comparison: " + json.dumps({
         "reports": _resume_log_differences(full_report, resumed_report),
         "checkpoints": _resume_log_differences(full_checkpoint, resumed_checkpoint),
-        "checkpoint_loss_history": _checkpoint_loss_history(
-            request, first_checkpoint, full_checkpoint, resumed_checkpoint),
+        "checkpoint_loss_history": history,
     }))
+    if note is not None and hasattr(error, "add_note"):
+        error.add_note(note)
+    raise error
 
 
 def retain_run_resume_failure(directory, request, full_report, resumed_report, *,

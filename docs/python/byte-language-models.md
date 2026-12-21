@@ -156,6 +156,51 @@ Direct-model continuation tests and local passes do not resolve the separately
 recorded [contextual study CI discrepancy](byte-study-runs.md#exact-resume-qualification).
 This API exposure is not a numerical repair or a new PyPI release.
 
+### Where did the resumed study first differ?
+
+With a source build, compare three **study** checkpoints on the CPU. Keep the
+original request bytes and load the exact files retained by the split-resume
+test. Do not parse and re-encode the inputs in Python or JavaScript.
+
+```python
+import json
+from pathlib import Path
+import spiraltorch as st
+
+root = Path("byte-study-resume")
+study = st.nn.ByteCorpusStudy.from_json((root / "request.json").read_bytes())
+
+def load(arm):
+    return study.checkpoint_from_json((root / f"{arm}-checkpoint.json").read_bytes())
+
+diff = json.loads(study.compare_resume_checkpoints(load("first"), load("full"), load("resumed")))
+print(diff["checkpoint_loss_history"]["after_cursor"]["first"])
+print(diff["terminal"]["geometry"], diff["terminal"]["adamw_first"])
+```
+
+Rust's `compare_resume_checkpoints` and WASM's `compareResumeCheckpoints`
+take the same three handles in that order. Only the first may be partial.
+In `checkpoint_loss_history`, `saved_vs_full` checks the independent prefix,
+`saved_vs_resumed` checks the copied prefix, and `after_cursor` compares new
+losses. The first difference is by revision, training before validation,
+then zero-based case and batch. A missing difference is JSON `null`.
+
+`terminal` is the same binary32 state comparison as `compare_checkpoints`
+on the two final handles. Equal losses do not establish that the two runs had
+equal intermediate weights. Keep the original report and checkpoint byte
+comparisons as separate gates.
+
+If the saved checkpoint is already at the final update, resuming should not
+change its model. Check `saved_vs_resumed_terminal` as well as `terminal`:
+the two final handles can agree with each other while disagreeing with the
+saved input. For earlier cursors this extra comparison is `null`.
+
+The reader rejects ambiguous optimizer and clipping controls when the
+previous float64-to-float32 conversion differs from direct float32 parsing.
+Do not rewrite a saved request to bypass this check: it would no longer
+identify the same run. For new requests, serialize the intended float32
+control with a decimal spelling that round-trips through both readers.
+
 ## Geometry And Interventions
 
 `ByteDecoderGeometryPlan` composes a tokenwise `InferencePlan` projection,
@@ -331,6 +376,19 @@ gradients, frozen parameter bits, mean next-byte CE and final A/B margins.
 native run. This is a routing check, not an evaluation of language quality.
 
 ## Validation Scope
+
+With the Python extension installed and the WASM `nn` package built from the
+same revision, run the CPU-only bridge from the repository root (Node 24):
+
+```bash
+python -IB bindings/st-wasm/tests/byte_lm_checkpoint_bridge.py bindings/st-wasm/pkg/spiraltorch_wasm.js
+```
+
+The clients independently select checkpoints for plain and geometry cases.
+The test compares their complete selection reports, serialized models and
+five resume reports, including a one-bit change to each checkpoint in turn.
+Inputs are synthetic. The test does not check build provenance, device
+execution or model quality.
 
 The installed-wheel learning-stack smoke covers CPU plan construction, all
 eight example routes and exact checkpoint round-trips without dispatching a GPU.

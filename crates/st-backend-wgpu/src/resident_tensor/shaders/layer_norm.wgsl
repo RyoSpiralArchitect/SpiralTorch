@@ -63,8 +63,6 @@ fn compute_row(group: vec3<u32>, lane: u32, emit_value: bool, lanes: u32) {
         let denominator = wide_sqrt(wide_div(square_sum, parts(f32(params.cols))));
         if (denominator.hi == 0.0) { atomicOr(&flags[params.flag_slot], 1u); }
         row_inverse = wide_div(parts(1.0), denominator);
-        // Retain the variance separately so epsilon survives cancellation in dx.
-        row_stats[row] = LayerNormRow(row_inverse, sums[0]);
     }
     workgroupBarrier();
     if (emit_value) {
@@ -79,6 +77,25 @@ fn compute_row(group: vec3<u32>, lane: u32, emit_value: bool, lanes: u32) {
             let normed = wide_mul(centered, row_inverse);
             let product = wide_float(wide_mul(parts(wide_float(normed)), parts(gamma[col])));
             output[base + col] = checked(rounded_add(product, beta[col]));
+        }
+    }
+    // Publish only after all lanes have finished the centered tape and, when
+    // requested, the affine stores. Keep variance separate for cancellation in dx.
+    storageBarrier();
+    if (lane == 0u) {
+        row_stats[row] = LayerNormRow(row_inverse, sums[0]);
+    }
+}
+
+// A valid inverse has a nonzero Wide significand even if its f32 conversion
+// would underflow. Zero affine output, on the other hand, can be legitimate.
+@compute @workgroup_size(256)
+fn check_rows(@builtin(global_invocation_id) id: vec3<u32>,
+              @builtin(num_workgroups) groups: vec3<u32>) {
+    for (var row = id.x; row < params.rows; row += 256u * groups.x) {
+        if (row_stats[row].inverse_std.hi == 0.0) {
+            atomicOr(&flags[params.flag_slot], 1u);
+            return;
         }
     }
 }
