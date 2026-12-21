@@ -3,6 +3,8 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -149,6 +151,95 @@ class OptimizerStudyTests(unittest.TestCase):
         args[2]["cases"][2]["optimizer_state"]["slots"][2]["first"][0] = -0.
         with self.assertRaises(ValueError):
             STUDY.compare(*args)
+
+    def test_saved_beta_must_not_underflow_during_json_decode(self):
+        for zero, literal in ((0.0, "1e-400"), (-0.0, "-1E-400")):
+            args = resume_fixture({**recipe(), "beta1": zero})
+            saved = args[5]["cases"][0]
+            model = json.loads(saved["model_json"])
+            model["optimizer"]["beta1"] = "transport_value"
+            template = json.dumps(model)
+            saved["model_json"] = template.replace('"transport_value"', str(zero) + "e-400")
+            self.assertTrue(RESUME.verify(*args)["passed"])
+            saved["model_json"] = template.replace('"transport_value"', literal)
+            with self.subTest(literal=literal), self.assertRaisesRegex(ValueError, "underflows float64"):
+                RESUME.verify(*args)
+
+    def test_recipe_midpoint_is_unambiguous_or_rejected_before_narrowing(self):
+        halfway = "1.000000059604644775390625"
+        for key in (*sorted(OPT.FIELDS), "max_norm"):
+            def read(number):
+                return STUDY.decode_json('{"other":1.0000000596046448,"' + key + '":' + number + '}')
+
+            with self.subTest(field=key):
+                self.assertEqual(read(halfway)[key], float(halfway))
+                self.assertEqual(read("1.0000000596046447753906249")[key], float(halfway))
+                self.assertEqual(STUDY.f32(read("1.0000000596046449")[key]), 1. + 2**-23)
+                with self.assertRaisesRegex(ValueError, "ambiguous training recipe"):
+                    read("1.0000000596046448")
+                with self.assertRaisesRegex(ValueError, "ambiguous training recipe"):
+                    read(str(2**80 + 2**56 + 1))
+
+    def test_bound_recipes_roundtrip_midpoints_without_rewriting_other_controls(self):
+        halfway = "1.000000059604644775390625"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            design = FIXTURE.fixture()[0]
+            (root / "design").write_bytes(design)
+            raw = json.dumps({**recipe(), "weight_decay": "value"}).replace('"value"', halfway)
+            (root / "adam").write_text(raw, encoding="utf-8")
+            (root / "clip").write_text('{"kind":"active_global_l2.v1","max_norm":' + halfway + '}',
+                                       encoding="utf-8")
+            cli = [sys.executable, "-ISB", STUDY.__file__]
+            subprocess.run([*cli, "bind-optimizer", "design", "adam", "v9"], cwd=root, check=True)
+            v9 = STUDY.decode_json((root / "v9").read_bytes())
+            self.assertEqual(v9["optimizer"], {**recipe(), "weight_decay": 1.})
+            v9["optimizer"]["weight_decay"] = "value"
+            (root / "legacy").write_text(json.dumps(v9).replace('"value"', halfway), encoding="utf-8")
+            subprocess.run([*cli, "bind-gradient-clip", "legacy", "clip", "v10"], cwd=root, check=True)
+            v10 = STUDY.decode_json((root / "v10").read_bytes())
+            self.assertEqual(v10["optimizer"], {**recipe(), "weight_decay": 1.})
+            self.assertEqual(v10["gradient_clip"]["max_norm"], 1.)
+            self.assertEqual(STUDY.request_version(v10), 10)
+
+    def test_resume_difference_names_only_known_optimizer_fields(self):
+        for name in sorted(OPT.FIELDS):
+            args = resume_fixture()
+            args[4]["optimizer"] = {**args[4]["optimizer"], name: .125}
+            with self.subTest(field=name), self.assertRaises(ValueError) as error:
+                RESUME.verify(*args)
+            self.assertEqual(str(error.exception), "resumed report differs from uninterrupted report: "
+                             "report.optimizer." + name)
+        args = resume_fixture()
+        args[4]["cases"][0]["optimizer_state"]["beta1"] = .125
+        with self.assertRaises(ValueError) as error:
+            RESUME.verify(*args)
+        self.assertEqual(str(error.exception), "resumed report differs from uninterrupted report: "
+                         "report.cases[0].optimizer_state.beta1")
+
+    def test_resume_preserves_signed_zero_in_adamw_controls(self):
+        for name in ("beta1", "beta2", "weight_decay", "geometry_weight_decay"):
+            for zero in (0.0, -0.0):
+                args = resume_fixture({**recipe(), name: zero})
+                self.assertTrue(RESUME.verify(*args)["passed"])
+                changed = copy.deepcopy(args)
+                changed[3]["optimizer"] = {**changed[3]["optimizer"], name: -zero}
+                with self.subTest(name=name, zero=zero, source="recipe"), self.assertRaisesRegex(
+                        ValueError, "optimizer/design report identity"):
+                    RESUME.verify(*changed)
+                if name in ("beta1", "beta2"):
+                    changed = copy.deepcopy(args)
+                    changed[3]["cases"][0]["optimizer_state"][name] = -zero
+                    with self.subTest(name=name, zero=zero, source="paused"), self.assertRaisesRegex(
+                            ValueError, "optimizer configuration"):
+                        RESUME.verify(*changed)
+                    saved = args[5]["cases"][0]
+                    model = json.loads(saved["model_json"])
+                    model["optimizer"][name] = -zero
+                    saved["model_json"] = json.dumps(model)
+                    with self.subTest(name=name, zero=zero, source="saved"), self.assertRaisesRegex(
+                            ValueError, "optimizer configuration"):
+                        RESUME.verify(*args)
 
     def test_resume_binds_model_history_to_paused_readback(self):
         for controls in (recipe(), {"kind": OPT.SGD}):

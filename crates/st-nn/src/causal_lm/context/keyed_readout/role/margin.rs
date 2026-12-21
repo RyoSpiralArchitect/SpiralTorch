@@ -61,7 +61,7 @@ pub(super) fn norm(xs: impl Iterator<Item = f64> + Clone) -> f64 {
 
 // Compare the *stored* f32 displacement, not its rounded f64 norm. For instance,
 // [1, 2^-60] lies outside the unit ball even though hypot rounds to exactly 1.
-fn inside(origin: &[f32], candidate: &[f32], radius: f64) -> bool {
+pub(super) fn inside(origin: &[f32], candidate: &[f32], radius: f64) -> bool {
     if radius < f64::from(f32::from_bits(1)) {
         return origin == candidate;
     }

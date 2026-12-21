@@ -1,7 +1,7 @@
 //! Cross-fit on cached teacher costs: a physical record and its two commands are indivisible.
 use super::{
-    optimum, CollectedPair, InstructionObjective, NativeCausalLmInstructionPairFit, Observation,
-    Sum,
+    optimum, AnswerCost, CollectedPair, InstructionObjective, NativeCausalLmInstructionPairFit,
+    Observation,
 };
 use crate::causal_lm::span_response_route::{margin, CausalLmInstructionMargin};
 use crate::causal_lm::CausalLmResult;
@@ -89,7 +89,11 @@ fn cross_fit(
         return Err("holdout radius exceeds the fitted tick budget".into());
     }
     let train = cases.len() - 1;
-    let mut totals = [Sum::default(); 3];
+    let mut totals = [
+        AnswerCost::default(),
+        AnswerCost::default(),
+        AnswerCost::default(),
+    ];
     let mut folds = Vec::with_capacity(cases.len());
     for (key, record) in cases {
         let pair = &record.rows;
@@ -100,8 +104,8 @@ fn cross_fit(
         let nearest = held(pair, opt.winner, objective);
         let stable = held(pair, ticks, objective);
         for (sum, point) in totals.iter_mut().zip([&parent, &nearest, &stable]) {
-            for cost in point.costs {
-                sum.add(cost);
+            for (row, open) in pair.iter().zip(point.allow_source) {
+                row.accumulate(sum, open, objective);
             }
         }
         let mut pair_id = String::with_capacity(71);
@@ -120,7 +124,7 @@ fn cross_fit(
         });
     }
     let [parent_mean_cost, nearest_mean_cost, stable_mean_cost] =
-        totals.map(|s| s.mean((2 * cases.len()) as u64));
+        totals.map(|s| s.answer_mean(2 * cases.len()));
     Ok(CausalLmInstructionPairHoldout {
         schema: "spiraltorch.instruction_pair_holdout.v2",
         objective,
@@ -171,6 +175,7 @@ mod tests {
                         concordant: None,
                         rows: [
                             Observation {
+                                precise: None,
                                 score: -b / 1024.,
                                 cut: 0.,
                                 alignment: a,
@@ -179,6 +184,7 @@ mod tests {
                                 response: 4.,
                             },
                             Observation {
+                                precise: None,
                                 score: (b + 1.) / 1024.,
                                 cut: 0.,
                                 alignment: -a,

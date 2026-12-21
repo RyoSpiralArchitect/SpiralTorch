@@ -4,6 +4,7 @@ No SpiralTorch import is used by the reference. Rust/native and browser clients
 consume the request only, never the expected outputs or reference gradients.
 """
 import argparse
+from decimal import Decimal
 import hashlib
 import importlib.util
 import json
@@ -48,13 +49,41 @@ def f32(value):
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
+def _halfway_f32(number):
+    """Only an exact f32 midpoint can double-round via a binary64 value."""
+    fraction, exponent = math.frexp(abs(number))
+    if exponent < -125:
+        return math.ldexp(abs(number), 150) % 2 == 1
+    return exponent <= 128 and (fraction * (1 << 25)) % 2 == 1
+
+
+def _choose_side(number, exact):
+    if exact == number:
+        return number
+    return math.nextafter(number, math.inf if exact > number else -math.inf)
+
+
 def decode_json(raw):
     """Preserve Rust's signed zero and reject ambiguous JSON before comparison."""
+    # Match by identity: two spellings can round to the same f64 midpoint
+    # while denoting different f32 controls. Do not change report values.
+    midpoints = {}
+
     def object_value(pairs):
         result = {}
         for key, value in pairs:
             if key in result:
                 raise ValueError("duplicate JSON key: " + key)
+            if key in {"max_norm", "weight_decay", "geometry_weight_decay", "epsilon", "beta1", "beta2"}:
+                try:
+                    if id(value) in midpoints:
+                        if f32(midpoints[id(value)][1]) != f32(value):
+                            raise ValueError("ambiguous training recipe scalar: " + key)
+                    elif type(value) is int and _halfway_f32(value):
+                        if f32(_choose_side(float(value), value)) != f32(float(value)):
+                            raise ValueError("ambiguous training recipe scalar: " + key)
+                except (OverflowError, struct.error) as error:
+                    raise ValueError("training recipe scalar overflows float32") from error
             result[key] = value
         return result
 
@@ -62,11 +91,29 @@ def decode_json(raw):
         number = float(value)
         if not math.isfinite(number):
             raise ValueError("non-finite JSON number")
+        if number == 0 and any(c in "123456789" for c in value.lower().partition("e")[0]):
+            raise ValueError("nonzero JSON number underflows float64")
+        if _halfway_f32(number):
+            corrected = _choose_side(number, Decimal(value))
+            if corrected != number:
+                midpoints[id(number)] = (number, corrected)
         return number
 
     return json.loads(raw, object_pairs_hook=object_value, parse_float=finite_float,
                       parse_int=lambda value: -0.0 if value == "-0" else int(value),
                       parse_constant=finite_float)
+
+
+def _write_bound_request(path, request):
+    request_version(request)
+    # A shortest f64 spelling can move an exact midpoint to the other side
+    # when Rust reads f32 directly. Leave other controls unchanged.
+    for section in ("optimizer", "gradient_clip"):
+        controls = request.get(section, {})
+        for key, value in controls.items():
+            if key != "kind" and _halfway_f32(value):
+                controls[key] = f32(value)
+    write_new(path, request)
 
 
 def frozen(case):
@@ -762,16 +809,14 @@ def main():
         request["design_schema"] = request["schema"]
         request["schema"] = REQUEST_V9
         request["optimizer"] = decode_json(args.optimizer.read_bytes())
-        request_version(request)
-        write_new(args.output, request)
+        _write_bound_request(args.output, request)
     elif args.command == "bind-gradient-clip":
         request = decode_json(args.request.read_bytes())
         if request_version(request) != 9:
             raise ValueError("bind-gradient-clip requires a v9 request")
         request["schema"] = REQUEST_V10
         request["gradient_clip"] = decode_json(args.gradient_clip.read_bytes())
-        request_version(request)
-        write_new(args.output, request)
+        _write_bound_request(args.output, request)
     else:
         result = compare(args.request.read_bytes(), decode_json(args.reference.read_bytes()), decode_json(args.actual.read_bytes()))
         write_new(args.output, result)

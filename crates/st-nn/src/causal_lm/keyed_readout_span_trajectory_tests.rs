@@ -982,6 +982,27 @@ fn check_selector_runtime(coincident: bool) {
         assert_eq!(work_counts::take(), [0, 0, 0]);
         let p = Plan::new(fit(false), "aligned", vec![[0, 1]]).unwrap();
         let sel = s.fit_scope_residual(&head, &m, SITE, &p).unwrap();
+        let interaction = p.with_modifier_basis("governor_interaction").unwrap();
+        let probe = s.fit_scope_residual(&head, &m, SITE, &interaction).unwrap();
+        let mut rivals = crate::causal_lm::CausalLmSpanRivalPlan::default();
+        // Two lengths in both fields, each with seven unique windows.
+        // Each case runs independently, even when the fields repeat.
+        for _ in 0..110 {
+            rivals
+                .add_case(
+                    vec![0, 1, 1, 2, 1, 1, 1, 5, 7, 3],
+                    vec![4, 4, 2, 4, 4, 4, 5, 7],
+                    Some(2),
+                )
+                .unwrap();
+        }
+        work_counts::take();
+        let err = probe
+            .scope_rival_geometry(&head, &m, SITE, &rivals)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("decoder work budget"));
+        assert_eq!(work_counts::take(), [0, 0, 0]);
         let saved = sel.to_json().unwrap();
         let restored =
             NativeCausalLmSpanKeySelector::from_json(saved.as_bytes(), sel.selector_id()).unwrap();
@@ -1067,7 +1088,32 @@ fn check_selector_runtime(coincident: bool) {
             let inv = head
                 .prepare_span_inventory(&m, SITE, &pre, CAP, policy)
                 .unwrap();
+            let cached = inv.with_marker_cache(3).unwrap();
+            let before = cached.marker_cache_report().unwrap().unwrap();
+            let mut bad = hdr;
+            bad[6] = m.config.vocabulary;
+            work_counts::take();
+            assert!(restored.query_generator(&head, &cached, &bad, 1).is_err());
+            assert_eq!(work_counts::take(), [0, 0, 0]);
+            assert_eq!(cached.marker_cache_report().unwrap(), Some(before));
             let a = restored.query_generator(&head, &inv, &hdr, 1).unwrap();
+            let cold = restored.query_generator(&head, &cached, &hdr, 1).unwrap();
+            assert_eq!(
+                cold.selection().unwrap().scores,
+                a.selection().unwrap().scores
+            );
+            let loaded = cached.marker_cache_report().unwrap().unwrap();
+            assert_eq!(loaded.misses, 3);
+            assert!(restored.query_generator(&head, &cached, &bad, 1).is_err());
+            assert_eq!(cached.marker_cache_report().unwrap(), Some(loaded));
+            let hit = restored.query_generator(&head, &cached, &hdr, 1).unwrap();
+            assert_eq!(
+                hit.selection().unwrap().scores,
+                a.selection().unwrap().scores
+            );
+            let warm = cached.marker_cache_report().unwrap().unwrap();
+            assert_eq!(warm.misses, loaded.misses);
+            assert_eq!(warm.hits, loaded.hits + 3);
             let d = a.selection().unwrap();
             let decomp = d.residual.as_ref().unwrap();
             assert!(d.feature_work.as_ref().unwrap().windows > 0);

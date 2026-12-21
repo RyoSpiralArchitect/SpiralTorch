@@ -452,6 +452,33 @@ impl NativeCausalLmSpanKeySelector {
         self.finish_projection(projected, Some((&table, markers)), collect_null)
     }
 
+    // Mirror project(): the serving prior and a distinct orientation prior
+    // each run a separate table, even when they use identical input tokens.
+    fn preflight_projection(
+        &self,
+        model: &NativeCausalLm,
+        c: &[Shared; 3],
+        fields: [&[usize]; 2],
+        mask: usize,
+        total: &mut CausalLmSpanMarkerWork,
+    ) -> CausalLmResult<[[usize; 2]; 3]> {
+        let mut table = Table::new(self.wire.width, self.wire.features);
+        let markers = table.markers(c, fields, mask);
+        table.preflight(model, mask, total)?;
+        let serving = self.transfer_base.as_deref().or(self.base.as_deref());
+        let orientation = self.base.as_deref().filter(|fit| {
+            self.wire.report.polar_frame.is_some() && !serving.is_some_and(|b| b.id == fit.id)
+        });
+        for owner in [serving, orientation].into_iter().flatten() {
+            if !owner.wire.features.is_embedding() {
+                let mut table = Table::new(self.wire.width, owner.wire.features);
+                table.markers(c, fields, mask);
+                table.preflight(model, mask, total)?;
+            }
+        }
+        Ok(markers)
+    }
+
     fn project(
         &self,
         model: &NativeCausalLm,

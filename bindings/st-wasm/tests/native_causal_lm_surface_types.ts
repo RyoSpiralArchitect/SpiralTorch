@@ -17,6 +17,29 @@ export type ExportCoverage = AssertNever<Missing>;
 type Ref = import("spiraltorch-wasm").NativeCausalLmSpanBypassReference;
 type Update = import("spiraltorch-wasm").NativeCausalLmBoundRoleReleaseUpdate;
 export type RejectWrongHandle = AssertTrue<Update extends Ref ? false : true>;
+type Query = import("spiraltorch-wasm").NativeCausalLmPreparedPolarityQuery;
+type Tap = import("spiraltorch-wasm").NativeCausalLmSpanTapDeployment;
+export type AcceptReadonlyTap = AssertTrue<Readonly<Tap> extends Tap ? true : false>;
+export type AcceptReadonlyQuery = AssertTrue<Readonly<Query> extends Parameters<Tap["queryPrepared"]>[0] ? true : false>;
+
+// wasm-bindgen emits structurally identical banks. Brand them only in this
+// compile test so a renamed parameter type in generated glue cannot go unnoticed.
+declare const caseKind: unique symbol;
+declare module "../pkg/spiraltorch_wasm" {
+    interface NativeCausalLmBoundRoleNllCases { readonly [caseKind]: "nll"; }
+    interface NativeCausalLmSourceRadiusCases { readonly [caseKind]: "radius"; }
+}
+type Built<K extends Name> = Wasm[K] extends {prototype: infer P} ? P : never;
+export function generatedBanks(head: Built<"NativeCausalLmBoundRoleArtifact">,
+    nll: Built<"NativeCausalLmBoundRoleNllCases">, radius: Built<"NativeCausalLmSourceRadiusCases">) {
+    const ab = new Uint32Array([0, 1]);
+    head.proposeCrossedSourcePlaneStep(nll, ab, "full", 1 / 64).free();
+    head.fitSourcePlaneRadius(radius, 1, 0).free();
+    // @ts-expect-error a radius bank is not a crossed NLL bank
+    head.proposeCrossedSourcePlaneStep(radius, ab, "full", 1 / 64);
+    // @ts-expect-error an NLL bank is not a radius bank
+    head.fitSourcePlaneRadius(nll, 1, 0);
+}
 
 export function sourceGeometry(head: import("spiraltorch-wasm").NativeCausalLmBoundRoleArtifact) {
     const turned = head.withSourcePlaneTurn(0.25);

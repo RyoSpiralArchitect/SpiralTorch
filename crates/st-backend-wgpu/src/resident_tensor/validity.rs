@@ -11,18 +11,22 @@ impl TensorDevice {
         tensors: &[&ResidentTensor],
     ) -> Result<Vec<ResidentTensor>, TensorError> {
         let context = self.runtime().context();
+        let mut words = 0usize;
         for tensor in tensors {
             tensor.require_context(context)?;
+            words = words
+                .checked_add(guard_word_count(tensor.flags().size())?)
+                .ok_or(TensorError::Limit("group guard"))?;
         }
-        if tensors.len() <= 1 {
+        if words <= 1 {
             return Ok(tensors.iter().map(|tensor| (*tensor).clone()).collect());
         }
         let gpu = context.device();
-        storage_limit(tensors.len(), &gpu.limits())?;
+        storage_limit(words, &gpu.limits())?;
         let inherited = runtime::empty_buffer::<u32>(
             gpu,
             "tensor.group.inherited",
-            tensors.len(),
+            words,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
         let validation = Shared::new(runtime::empty_buffer::<u32>(
@@ -37,8 +41,11 @@ impl TensorDevice {
             .get_or_init(|| guard_capture::GuardCapture::new(gpu));
         let binding = capture.bind(gpu, &inherited, &validation);
         let mut encoder = gpu.create_command_encoder(&Default::default());
-        for (i, tensor) in tensors.iter().enumerate() {
-            encoder.copy_buffer_to_buffer(tensor.flags(), 0, &inherited, i as u64 * 4, 4);
+        let mut offset = 0;
+        for tensor in tensors {
+            let flags = tensor.flags();
+            encoder.copy_buffer_to_buffer(flags, 0, &inherited, offset, flags.size());
+            offset += flags.size();
         }
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());

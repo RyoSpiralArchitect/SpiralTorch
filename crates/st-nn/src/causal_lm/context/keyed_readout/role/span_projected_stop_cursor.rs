@@ -1,13 +1,12 @@
 //! Compare the endpoint on a single physical teacher trajectory; serving only ever sees its own IDs.
-use super::super::continuation::raw_score;
 use super::*;
 use crate::causal_lm::{
+    context::AnswerCost,
     span_crossover::shifted,
     span_response_route::{
-        CausalLmProjectedStopTrace as Trace, NativeCausalLmProjectedStopFit as Fit,
+        projected_loss, CausalLmProjectedStopTrace as Trace, NativeCausalLmProjectedStopFit as Fit,
         NativeCausalLmSpanResponseRoute as Route,
     },
-    sum::Sum,
 };
 
 impl Route {
@@ -93,14 +92,14 @@ impl Route {
         onset: u16,
         pin: &str,
         grid: &[u16],
-    ) -> CausalLmResult<(Trace, Vec<f64>)> {
+    ) -> CausalLmResult<(Trace, Vec<AnswerCost>)> {
         self.teacher_counts(pre, wire.len(), targets.len())?;
         let (head, _, _, policy) = self.components();
         learning::check_ids(head, policy, wire, targets)?;
         let delimiter = head.query_span(policy)?.delimiter;
         let mut q = self.onset_cursor(pre, wire, targets.len(), onset, pin)?;
         let eligible = self.stop_eligible(pre, wire, &q)?;
-        let mut sums = vec![Sum::default(); grid.len()];
+        let mut sums = vec![AnswerCost::default(); grid.len()];
         let mut out = Trace {
             schema: "spiraltorch.projected_addressed_stop_teacher.v1",
             eligible,
@@ -119,30 +118,31 @@ impl Route {
                 return Err("nonfinite projected stop row".into());
             }
             let base = z[delimiter];
-            let cost = raw_score(z, target).nll;
+            let cost = projected_terms(z, target)?;
             let mut candidate = cost;
             for (&ticks, total) in grid.iter().zip(&mut sums) {
                 candidate = if mass == 0. || ticks == 0 {
                     cost
                 } else {
                     z[delimiter] = shifted(base, f64::from(ticks) / 1024., mass);
-                    raw_score(z, target).nll
+                    projected_terms(z, target)?
                 };
-                if !candidate.is_finite() {
-                    return Err("nonfinite projected stop loss".into());
-                }
-                total.add(candidate);
+                total.add_token(
+                    targets.len(),
+                    projected_loss(
+                        z,
+                        target,
+                        &[(delimiter, base, z[delimiter])],
+                        cost,
+                        candidate,
+                    ),
+                );
             }
             out.end_mass.push(mass);
-            out.parent_nll.push(cost);
-            out.nll.push(candidate);
+            out.parent_nll.push((cost[0] + cost[1]) + cost[2]);
+            out.nll.push((candidate[0] + candidate[1]) + candidate[2]);
         }
-        Ok((
-            out,
-            sums.into_iter()
-                .map(|s| s.mean(targets.len() as u64))
-                .collect(),
-        ))
+        Ok((out, sums))
     }
 }
 
@@ -158,7 +158,7 @@ impl Fit {
         if self.cases.contains_key(&key) {
             return Err("repeated projected stop prompt".into());
         }
-        let (trace, means) = self.route.stop_rows(
+        let (trace, costs) = self.route.stop_rows(
             pre,
             wire,
             targets,
@@ -167,7 +167,7 @@ impl Fit {
             &self.grid,
         )?;
         let active = trace.end_mass.iter().filter(|&&m| m > 0.).count();
-        self.cases.insert(key, means);
+        self.cases.insert(key, costs);
         self.decisions += targets.len();
         self.endpoint_positions += active;
         Ok(active)

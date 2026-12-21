@@ -174,6 +174,7 @@ impl Fit {
                 ordinary: c.conditional_nll.ordinary,
                 source: c.conditional_nll.source,
                 response: c.conditional_nll.response,
+                precise: None,
             };
             Ok((c, x, eligible))
         };

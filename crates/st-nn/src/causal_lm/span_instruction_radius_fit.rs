@@ -24,19 +24,13 @@ pub struct CausalLmInstructionRadiusFitReport {
     pub deployed_fit: CausalLmInstructionTiltReport,
 }
 
-struct Path {
+struct Path<'a> {
     at_zero: bool,
     flip: Option<u16>,
-    costs: [f64; 2],
+    row: &'a Observation,
 }
-impl Path {
-    fn new(
-        row: &Observation,
-        objective: InstructionObjective,
-        nearest: i16,
-        cell: [i16; 2],
-        cap: u16,
-    ) -> Self {
+impl<'a> Path<'a> {
+    fn new(row: &'a Observation, nearest: i16, cell: [i16; 2], cap: u16) -> Self {
         let open = |r| row.open(margin::within(nearest, cell, r).0);
         let at_zero = open(0);
         // The coefficient moves monotonically toward the cell centre, then stays there.
@@ -53,11 +47,7 @@ impl Path {
             }
             lo
         });
-        Self {
-            at_zero,
-            flip,
-            costs: [row.closed_cost(objective), row.source],
-        }
+        Self { at_zero, flip, row }
     }
 }
 
@@ -78,7 +68,7 @@ fn calibrate(
             .1
             .decision_interval;
         for row in &p.rows {
-            let path = Path::new(row, objective, opt.winner, cell, cap);
+            let path = Path::new(row, opt.winner, cell, cap);
             if let Some(first) = path.flip {
                 starts.insert(first);
             }
@@ -87,19 +77,19 @@ fn calibrate(
     }
     let starts: Vec<_> = starts.into_iter().collect();
     let mut bands = Vec::with_capacity(starts.len());
-    let mut best = f64::INFINITY;
+    let mut best = None;
     let mut chosen = 0;
     for (i, &start) in starts.iter().enumerate() {
-        let mut sum = Sum::default();
+        let mut sum = AnswerCost::default();
         let mut changed = 0;
         for p in &paths {
             let flipped = p.flip.is_some_and(|at| at <= start);
             changed += usize::from(flipped);
-            sum.add(p.costs[usize::from(p.at_zero ^ flipped)]);
+            p.row.accumulate(&mut sum, p.at_zero ^ flipped, objective);
         }
-        let cost = sum.mean(paths.len() as u64);
-        if cost < best {
-            best = cost;
+        let cost = sum.answer_mean(paths.len());
+        if best.as_ref().is_none_or(|b| sum.compare(b).is_lt()) {
+            best = Some(sum);
             chosen = start;
         }
         bands.push(CausalLmInstructionRadiusBand {

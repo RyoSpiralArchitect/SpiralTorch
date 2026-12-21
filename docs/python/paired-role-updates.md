@@ -70,5 +70,8 @@ if fitted is not None:  # A refused trial has no new artifact.
 
 Rust exposes `with_source_plane_turn`; WASM exposes `withSourcePlaneTurn`.
 A quarter turn sends `(common, routed)` to `(-routed, common)`. This rotates the
-stored gains, not the logits themselves. An unrepresentable turn is rejected;
-even an exact turn is not guaranteed to improve the answer.
+stored gains, not the logits themselves. Other angles can round to `f32`: the
+distance to the rotated target must not exceed `2 * f32::EPSILON` times the
+original vector length. A nonzero turn of a nonzero vector must change it.
+Out-of-range gains are rejected rather than clipped.
+Even an exact turn is not guaranteed to improve the answer.

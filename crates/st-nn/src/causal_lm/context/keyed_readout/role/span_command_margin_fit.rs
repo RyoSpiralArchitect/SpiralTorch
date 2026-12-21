@@ -1,6 +1,7 @@
 //! Select among actual discrete serving partitions. Score uncertainty is a training model,
 //! not noise applied at inference. Never trade either parent loss for the other.
-use super::{axis, Case, Sum, TICK_SCALE};
+use super::{axis, Case, TICK_SCALE};
+use crate::causal_lm::context::keyed_readout::expansion::Partials;
 use crate::causal_lm::span_command::{
     SpanCommandMarginReport, SpanValueReliability, SpanValueReliabilityFitReport,
 };
@@ -51,25 +52,20 @@ pub(super) fn first_change_at(score: f64, slope: f64, cut: f64, limit: u16) -> O
     Some(hi)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Loss {
-    hard: f64,
-    worst: f64,
+    hard: Partials,
+    worst: Partials,
     ambiguous: usize,
 }
 
 fn measure(cases: &[Case], slopes: &[f64], ticks: u16, window: Window) -> Loss {
-    let (mut hard, mut worst) = (Sum::default(), Sum::default());
+    let (mut hard, mut worst) = (Partials::default(), Partials::default());
     let mut ambiguous = 0;
     for (c, &slope) in cases.iter().zip(slopes) {
         let score = c.score.map(|s| axis::adjusted(s, slope, ticks));
-        let role = c.role_nll.unwrap_or(c.closed_nll);
-        let cost = if score.is_some_and(|s| s > 0.) {
-            role
-        } else {
-            c.closed_nll
-        };
-        hard.add(cost);
+        let cost = c.cost(score.is_some_and(|s| s > 0.));
+        hard.accumulate(cost);
         if window.active() {
             if c.score.is_some_and(|s| {
                 let [low, high] = window
@@ -78,17 +74,19 @@ fn measure(cases: &[Case], slopes: &[f64], ticks: u16, window: Window) -> Loss {
                 !low && high
             }) {
                 ambiguous += 1;
-                worst.add(role.max(c.closed_nll));
+                let role_is_worse = c.cost(true).compare(c.cost(false)).is_gt();
+                worst.accumulate(c.cost(role_is_worse));
             } else {
-                worst.add(cost);
+                worst.accumulate(cost);
             }
         }
     }
-    let n = cases.len() as u64;
-    let hard = hard.mean(n);
+    if !window.active() {
+        worst = hard.clone();
+    }
     Loss {
         hard,
-        worst: if window.active() { worst.mean(n) } else { hard },
+        worst,
         ambiguous,
     }
 }
@@ -131,33 +129,43 @@ pub(super) fn choose(cases: &[Case], slopes: &[f64], limit: u16, window: Window)
     trials.sort_unstable();
     trials.dedup();
     let base = measure(cases, slopes, 0, window);
-    let (mut best, mut winner) = (base, 0);
+    let (mut best, mut winner) = (base.clone(), 0);
     for &t in &trials {
         let next = measure(cases, slopes, t, window);
-        if next.hard <= base.hard
-            && next.worst <= base.worst
-            && (next.hard < best.hard || (next.hard == best.hard && next.worst < best.worst))
+        // All partitions contain the same cases. Compare unrounded sums,
+        // not display means that can conceal a regression on one row.
+        if next.hard.compare(&base.hard).is_le()
+            && next.worst.compare(&base.worst).is_le()
+            && next
+                .hard
+                .compare(&best.hard)
+                .then_with(|| next.worst.compare(&best.worst))
+                .is_lt()
         {
             best = next;
             winner = t;
         }
     }
-    let selection = match (best.hard < base.hard, best.worst < base.worst) {
+    let selection = match (
+        best.hard.compare(&base.hard).is_lt(),
+        best.worst.compare(&base.worst).is_lt(),
+    ) {
         (true, true) => "nominal_and_robust",
         (true, false) => "nominal_only",
         (false, true) => "robust_only",
         (false, false) => "kept_parent",
     };
+    let mean = |loss: &Partials| super::display(loss, cases.len());
     Choice {
         ticks: winner,
         partitions: 1 + trials.len(),
-        before: base.hard,
-        best: best.hard,
+        before: mean(&base.hard),
+        best: mean(&best.hard),
         margin: if let Window::Additive(r) = window {
             Some(SpanCommandMarginReport {
                 score_radius_ticks: r,
-                before_worst_mean_nll: base.worst,
-                deployed_worst_mean_nll: best.worst,
+                before_worst_mean_nll: mean(&base.worst),
+                deployed_worst_mean_nll: mean(&best.worst),
                 before_ambiguous: base.ambiguous,
                 deployed_ambiguous: best.ambiguous,
                 selection,
@@ -168,8 +176,8 @@ pub(super) fn choose(cases: &[Case], slopes: &[f64], limit: u16, window: Window)
         reliability: if let Window::Relative(bounds) = window {
             Some(SpanValueReliabilityFitReport {
                 bounds,
-                before_worst_mean_nll: base.worst,
-                deployed_worst_mean_nll: best.worst,
+                before_worst_mean_nll: mean(&base.worst),
+                deployed_worst_mean_nll: mean(&best.worst),
                 before_ambiguous: base.ambiguous,
                 deployed_ambiguous: best.ambiguous,
                 selection,
@@ -182,6 +190,7 @@ pub(super) fn choose(cases: &[Case], slopes: &[f64], limit: u16, window: Window)
 
 #[cfg(test)]
 mod tests {
+    use super::super::{display, mean};
     use super::*;
     fn case(s: Option<f64>, b: f64, r: f64) -> Case {
         Case {
@@ -190,8 +199,69 @@ mod tests {
             score: s,
             slot: None,
             values: None,
-            closed_nll: b,
-            role_nll: s.map(|_| r),
+            closed_nll: mean(&[b]),
+            role_nll: s.map(|_| mean(&[r])),
+        }
+    }
+    #[test]
+    fn token_logit_terms_guard_unequal_length_answer_risk() {
+        use super::super::{loss, Tensor};
+        let score = |xs: &[[f32; 2]], id| {
+            let mut cost = Partials::default();
+            for row in xs {
+                loss(
+                    &Tensor::from_vec(1, 2, row.to_vec()).unwrap(),
+                    id,
+                    xs.len(),
+                    &mut cost,
+                )
+                .unwrap();
+            }
+            cost
+        };
+        let h = 2_f32.powi(60);
+        let mut a = case(Some(0.), 0., 0.);
+        a.closed_nll = score(&[[4., h], [0., 0.]], 0);
+        a.role_nll = Some(score(&[[0., h], [0., 0.]], 0));
+        let mut b = case(Some(0.), 0., 0.);
+        b.closed_nll = score(&[[0., 0.]], 1);
+        b.role_nll = Some(score(&[[-4., 0.]], 1));
+        let cases = [a, b];
+        assert!(cases[0].change(true).is_gt() && cases[1].change(true).is_lt());
+        assert_eq!(select(&cases, &[1., 1.], 1024, None).ticks, 0);
+        let bounds = SpanValueReliability::new(64, 64).unwrap();
+        assert_eq!(
+            choose(&cases, &[1., 1.], 1024, Window::Relative(bounds)).ticks,
+            0
+        );
+    }
+
+    #[test]
+    fn final_division_rounds_once_for_supported_answer_sizes() {
+        let h = 2_f64.powi(60);
+        for n in 1..=32 {
+            for x in [h - 128., h, 0.1, f64::from_bits(1), f64::from_bits(3)] {
+                assert_eq!(display(&mean(&vec![x; n]), 1), x);
+            }
+        }
+        assert_eq!(display(&mean(&[h - 128., h]), 1), h);
+        assert_eq!(display(&mean(&[h - 256., h - 128.]), 1), h - 256.);
+        assert_eq!(display(&mean(&[f64::from_bits(1), 0.]), 1), 0.);
+    }
+
+    #[test]
+    fn paired_token_costs_survive_answer_and_partition_rounding() {
+        let large = 2_f64.powi(60);
+        let mut a = case(Some(0.), 0., 0.);
+        a.closed_nll = mean(&[large, 0.]);
+        let mut cases = [a, case(Some(0.), 2., 1.)];
+        for (increase, expected) in [(4., 0), (2., 0), (1., 1)] {
+            cases[0].role_nll = Some(mean(&[large, increase]));
+            assert_eq!(select(&cases, &[1., 1.], 1024, None).ticks, expected);
+            assert_eq!(
+                super::super::super::select(&cases, 1, |_| true).0,
+                -(expected as i16)
+            );
         }
     }
     #[test]
@@ -210,6 +280,13 @@ mod tests {
                 .before_ambiguous,
             0
         );
+    }
+    #[test]
+    fn robust_gain_cannot_hide_a_nominal_regression_below_display_precision() {
+        let cases = [case(Some(0.), 2e-22, 5e-22), case(Some(0.0625), 3., 1.)];
+        let result = select(&cases, &[1., 0.998], 1024, Some(128));
+        assert_eq!(result.ticks, 0);
+        assert_eq!(result.margin.unwrap().selection, "kept_parent");
     }
     #[test]
     fn reject_a_nominal_gain_that_would_increase_parent_worst_loss() {
@@ -234,17 +311,11 @@ mod tests {
                     let mut ambiguous = 0;
                     for (c, d) in cases.iter().zip(slopes) {
                         let Some(s) = c.score else {
-                            hard += c.closed_nll;
-                            worst += c.closed_nll;
+                            hard += display(c.cost(false), 1);
+                            worst += display(c.cost(false), 1);
                             continue;
                         };
-                        let cost = |open| {
-                            if open {
-                                c.role_nll.unwrap()
-                            } else {
-                                c.closed_nll
-                            }
-                        };
+                        let cost = |open| display(c.cost(open), 1);
                         let k = f64::from(t) / 1024.;
                         hard += cost(s + k * d > 0.);
                         let mut any = false;
@@ -309,13 +380,10 @@ mod tests {
                         let mut w = 0.;
                         for (c, slope) in cases.iter().zip(slopes) {
                             let cost = |delta| {
-                                if c.score
-                                    .is_some_and(|s| s + f64::from(t) / 1024. * slope + delta > 0.)
-                                {
-                                    c.role_nll.unwrap()
-                                } else {
-                                    c.closed_nll
-                                }
+                                let open = c
+                                    .score
+                                    .is_some_and(|s| s + f64::from(t) / 1024. * slope + delta > 0.);
+                                display(c.cost(open), 1)
                             };
                             a += cost(0.);
                             w += cost(-radius).max(cost(radius));

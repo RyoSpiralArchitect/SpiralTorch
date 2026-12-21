@@ -130,6 +130,7 @@ mod tests {
     #[test]
     fn exact_optima_can_have_a_hole_and_a_flat_loss_need_not_constrain_a_tick() {
         let row = |a, src, base, resp| Observation {
+            precise: None,
             score: 0.,
             alignment: a,
             cut: 0.,

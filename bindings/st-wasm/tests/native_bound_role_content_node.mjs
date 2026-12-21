@@ -5,8 +5,12 @@ import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {BoundRoleGenerationComparison} from '../examples/bound-role-comparison.mjs';
 
-const [gluePath, output, peerPath] = process.argv.slice(2);
-if (!gluePath || !output) throw Error('usage: node ...mjs GLUE OUT [PYTHON_WITNESS]');
+const [gluePath, output, peerOrVersion, ...extra] = process.argv.slice(2);
+const outbound = peerOrVersion?.startsWith('--');
+if (!gluePath || !output || extra.length || (outbound && !/^--plane-version=v[123]$/.test(peerOrVersion))) {
+  throw Error('usage: node ...mjs GLUE OUT [PYTHON_WITNESS | --plane-version=v1|v2|v3]');
+}
+const peerPath = outbound ? undefined : peerOrVersion;
 const glue = pathToFileURL(resolve(gluePath));
 const M = await import(glue);
 await M.default({module_or_path: readFileSync(new URL(glue.href.replace(/\.js$/, '_bg.wasm')))});
@@ -33,6 +37,7 @@ const scoredStep = cursor => {
   const [text, row] = cursor.stepWithLogits();
   const {token_id, evaluated_tokens, logit} = JSON.parse(text);
   const words = rowWords(row);
+  assert.equal(token_id, row.indexOf(Math.max(...row)));
   assert.equal(words[token_id], rowWords([logit])[0]);
   return {token_id, evaluated_tokens, row_words: words};
 };
@@ -56,6 +61,13 @@ try {
     view, Float32Array.from(spec.shared), Float32Array.from(spec.role), spec.gain, 'normalized',
   ));
   const full = own(original.withContentContrast(c.full_json));
+  const suffix = own(original.withSuffixReadout('position', 'continuous'));
+  const spans = own(suffix.withSuffixValueSpans(0, 6, 2));
+  assert.equal(spans.artifactId, own(suffix.withSuffixValueSpans(0, 6, 2, true)).artifactId);
+  assert.notEqual(spans.artifactId, own(suffix.withSuffixValueSpans(0, 6, 2, false)).artifactId);
+  const keyed = own(spans.withSpanPrefixKeys());
+  assert.equal(keyed.artifactId, own(spans.withSpanPrefixKeys(true)).artifactId);
+  assert.notEqual(keyed.artifactId, own(spans.withSpanPrefixKeys(false)).artifactId);
   const axes = own(original.withContentContrast(c.axes_json));
   const wires = {original: roleWire(original), full: roleWire(full), axes: roleWire(axes)};
   assert.equal(JSON.parse(wires.original.payload).schema, 'spiraltorch.bound_role_artifact.v1');
@@ -304,6 +316,29 @@ try {
   assert.notDeepEqual(raw(changed, 2), raw(landmarkBase, 2));
   assert.equal(own(changed.withoutDecisionLandmarks()).artifactId, landmarkBase.artifactId);
   assert.deepEqual(raw(own(changed.withDecisionLandmarkPolicy('angular', 'muted')), 2), raw(landmarkBase, 2));
+  // The actual first decision need not match the label used to train the anchor.
+  // Only two decisions fit here. Encode the first two scales of the four-step fade.
+  const prefixRelease = {hold_steps:1, fade_steps:1, final_scale:2 / 3};
+  const deployed = own(changed.generator(low, x, JSON.stringify({
+    max_new_tokens: 2, role_release: prefixRelease,
+  })));
+  const emitted = JSON.parse(deployed.stepJson());
+  assert.equal(emitted.role_scale, 1);
+  const initialRow = raw(changed, 1);
+  assert.equal(emitted.token_id, initialRow.indexOf(Math.max(...initialRow)));
+  assert.equal(emitted.logit, initialRow[emitted.token_id]);
+  const boundary = checkpoint(deployed);
+  const resumed = own(changed.restoreGenerator(low, boundary.payload, boundary.id, x));
+  const decision = JSON.parse(resumed.stepJson());
+  assert.deepEqual(decision, JSON.parse(deployed.stepJson()));
+  const teacher = anchor(emitted.token_id);
+  const expected = teacher.decisionLogits(changed, 2, decay);
+  assert.deepEqual(teacher.decisionLogits(changed, 2, JSON.stringify(prefixRelease)), expected);
+  assert.equal(decision.role_scale, measured.trial.role_scale);
+  assert.equal(decision.role_scale, Math.fround(2 / 3));
+  assert.equal(decision.token_id, expected.indexOf(Math.max(...expected)));
+  assert.equal(decision.logit, expected[decision.token_id]);
+
   const landCursor = own(changed.greedyGenerator(low, 2));
   step(landCursor);
   const landCut = checkpoint(landCursor);
@@ -312,6 +347,11 @@ try {
   const sourcePlane = (() => {
     const forms=Uint32Array.from([...new Set([a,b,0,1,2,3])].slice(0,4));
     const zero=own(changed.withSourcePlane());
+    const radii = own(new M.NativeCausalLmSourceRadiusCases());
+    assert.throws(() => own(zero.proposeCrossedSourcePlaneStep(radii, forms, 'full', 1/64)),
+      /expected instance of NativeCausalLmBoundRoleNllCases/);
+    assert.throws(() => own(zero.fitSourcePlaneRadius(anchors, 1, 0)),
+      /expected instance of NativeCausalLmSourceRadiusCases/);
     assert.deepEqual(raw(zero,1),raw(changed,1));
     assert.throws(()=>trainAnchor.scoreSourcePlaneJson(zero,new Uint32Array([a,a]),'membership'));
     assert.throws(()=>trainAnchor.proposeSourcePlaneStep(zero,forms,'full',true,decay));
@@ -326,7 +366,7 @@ try {
     assert.notDeepEqual(raw(learned,1),raw(changed,1));
     assert.deepEqual(raw(own(learned.withSourcePlanePolicy('muted')),1),raw(changed,1));
     assert.deepEqual(raw(learned,2),raw(changed,2));
-    for (const invalid of [false, '0', NaN, 0.501]) {
+    for (const invalid of [false, '0', NaN, 0.501, 0.5000000000000001]) {
       assert.throws(() => own(learned.withSourcePlaneTurn(invalid)));
     }
     const quarter = own(learned.withSourcePlaneTurn(0.25));
@@ -334,11 +374,24 @@ try {
     assert.deepEqual([...quarter.sourcePlaneGains], [-routed,common]);
     assert.equal(own(quarter.withSourcePlaneTurn(-0.25)).toJson(), learned.toJson());
     const rotated = own(quarter.greedyGenerator(low,2));
-    const turn = {role:roleWire(quarter), cut:checkpoint(rotated), first:scoredStep(rotated), after:checkpoint(rotated)};
+    const turn = {role:roleWire(quarter), cut:checkpoint(rotated), first:scoredStep(rotated),
+      after:checkpoint(rotated), second:scoredStep(rotated)};
     assert.deepEqual(turn.first.row_words, rowWords(raw(quarter,1)));
+    // Greedy generation has no release schedule. Recompute the entire second
+    // row from the actual prefix, independent of generator state and replay.
+    const nextRow = anchor(turn.first.token_id).decisionLogits(quarter, 2);
+    assert.deepEqual(turn.second.row_words, rowWords(nextRow));
+    const angle = own(learned.withSourcePlaneTurn(0.1));
+    const sin = Math.sin(2 * Math.PI * 0.1), cos = Math.cos(2 * Math.PI * 0.1);
+    const [u, v] = angle.sourcePlaneGains;
+    const error = Math.hypot(u - (cos * common - sin * routed), v - (sin * common + cos * routed));
+    assert(error <= 2 ** -22 * Math.hypot(common, routed));
+    const oblique = {id:angle.artifactId, row_words:rowWords(raw(angle,1))};
+    assert(![quarter.artifactId, learned.artifactId].includes(oblique.id));
+    assert.deepEqual(scoredStep(own(angle.greedyGenerator(low,1))).row_words, oblique.row_words);
     const c=own(learned.greedyGenerator(low,2)),cut=checkpoint(c);
     const first=step(c),after=checkpoint(c);
-    return {role:roleWire(learned),prior:changed.artifactId,first_row:raw(learned,1),cut,first,after,next:step(c),turn};
+    return {role:roleWire(learned),prior:changed.artifactId,first_row:raw(learned,1),cut,first,after,next:step(c),turn,oblique};
   })();
   const centered = (() => {
     const sample=(k,t,f)=>own(low.prepareContinuation(JSON.stringify({targets:[{token_id:k},{token_id:t,foil_id:f}]})));
@@ -459,19 +512,41 @@ try {
   }
 
   let peerReplay = false;
+  const planeVersion = outbound ? peerOrVersion.split('=')[1] : 'v3';
+  let planeContract = 'spiraltorch.first_source_plane_bridge.' + planeVersion;
+  const {turn, oblique, ...legacy} = sourcePlane;
+  const {second, ...oldTurn} = turn;
+  function planeFor(contract) {
+    switch (contract) {
+      case 'spiraltorch.first_source_plane_bridge.v1': return legacy;
+      case 'spiraltorch.first_source_plane_bridge.v2': return {...legacy, turn:oldTurn};
+      case 'spiraltorch.first_source_plane_bridge.v3': return sourcePlane;
+      default: throw Error('unknown source plane contract');
+    }
+  }
+  let planeReply = planeFor(planeContract);
   if (peerPath) {
     const peer = JSON.parse(readFileSync(peerPath));
     if ('source_plane' in peer || 'source_plane_contract' in peer) {
       const v=peer.source_plane_contract;
-      const {turn,...legacy}=sourcePlane;
-      assert(['spiraltorch.first_source_plane_bridge.v1','spiraltorch.first_source_plane_bridge.v2'].includes(v));
       const x=peer.source_plane;
-      assert.deepEqual(x,v.endsWith('.v1') ? legacy : sourcePlane);
+      const expected = planeFor(v);
+      assert.deepEqual(x,expected);
+      // Old clients expect a reply in the same format as their witness.
+      planeContract = v;
+      planeReply = expected;
       if (x.turn) {
         const art = own(Type.fromJson(x.turn.role.payload,x.turn.role.id));
         const replay = own(art.restoreGenerator(low,x.turn.cut.payload,x.turn.cut.id));
         assert.deepEqual(scoredStep(replay), turn.first);
         assert.deepEqual(checkpoint(replay), x.turn.after);
+        const {payload,id} = x.turn.after;
+        const resumed = own(art.restoreGenerator(low,payload,id));
+        assert.deepEqual(scoredStep(resumed), second);
+        const unturned = own(Type.fromJson(x.role.payload,x.role.id));
+        for (const state of [x.turn.cut, x.turn.after]) {
+          assert.throws(() => own(unturned.restoreGenerator(low,state.payload,state.id)), /artifact differs/);
+        }
       }
       const role=own(Type.fromJson(x.role.payload,x.role.id));
       assert.deepEqual(step(own(role.restoreGenerator(low,x.cut.payload,x.cut.id))),x.first);
@@ -563,7 +638,7 @@ try {
     cue_carrier_contract: 'spiraltorch.prefix_cue_carrier_bridge.v1', cue_carrier: carrier,
     decision_landmark_contract: 'spiraltorch.decision_landmark_bridge.v1', decision_landmarks: landmarks,
     centered_contract:'spiraltorch.centered_pair_bridge.v1',centered_decision:centered,
-    source_plane_contract:'spiraltorch.first_source_plane_bridge.v2',source_plane:sourcePlane,
+    source_plane_contract:planeContract,source_plane:planeReply,
   }) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({artifact: wires.full.id, checkpoint: cut.id, shifts, peer_replay: peerReplay}));
 } finally {

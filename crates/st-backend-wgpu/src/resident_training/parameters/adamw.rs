@@ -14,7 +14,9 @@ struct AdamWParams {
     beta1: f32,
     beta2: f32,
     epsilon: f32,
-    padding: [u32; 3],
+    coverage: u32,
+    decision: u32,
+    padding: u32,
 }
 
 struct AdamWKernels {
@@ -26,18 +28,27 @@ struct AdamWKernels {
 }
 
 fn source(commit: bool) -> String {
-    let body = if commit {
-        include_str!("../shaders/adamw_commit.wgsl")
+    let params = include_str!("../shaders/adamw_params.wgsl");
+    if commit {
+        transaction_source(&[
+            params,
+            include_str!("../shaders/adamw_commit.wgsl"),
+            COMMIT_WGSL,
+        ])
     } else {
-        include_str!("../shaders/adamw_prepare.wgsl")
-    };
-    (ADAMW_CANDIDATE_WGSL.to_owned() + include_str!("../shaders/adamw_params.wgsl") + body)
-        .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
+        transaction_source(&[
+            ADAMW_CANDIDATE_WGSL,
+            params,
+            include_str!("../shaders/adamw_prepare.wgsl"),
+            PREPARE_DECISION_WGSL,
+        ])
+    }
 }
 
 impl AdamWKernels {
     fn new(device: &wgpu::Device) -> Result<Self, TrainingError> {
         let limits = device.limits();
+        check_store_scratch(&limits, 4)?;
         if limits.max_storage_buffers_per_shader_stage < 8
             || limits.max_bindings_per_bind_group < 9
             || limits.max_uniform_buffers_per_shader_stage < 1
@@ -75,7 +86,9 @@ impl AdamWKernels {
         };
         let prepare_layout = layout(false);
         let commit_layout = layout(true);
-        let pipeline = |layout: &wgpu::BindGroupLayout, commit: bool, entry_point| {
+        // Prepare and decide use the same bindings and module. Commit has a
+        // different layout and needs neither candidate math nor the vote.
+        let pipelines = |layout: &wgpu::BindGroupLayout, commit: bool| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("parameters.adamw.pipeline"),
                 bind_group_layouts: &[layout],
@@ -85,18 +98,22 @@ impl AdamWKernels {
                 label: Some("parameters.adamw.shader"),
                 source: wgpu::ShaderSource::Wgsl(source(commit).into()),
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry_point),
-                layout: Some(&layout),
-                module: &module,
-                entry_point,
-                compilation_options: Default::default(),
-            })
+            move |entry_point: &str| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry_point),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point,
+                    compilation_options: Default::default(),
+                })
+            }
         };
+        let prepare = pipelines(&prepare_layout, false);
+        let commit = pipelines(&commit_layout, true);
         Ok(Self {
-            prepare: pipeline(&prepare_layout, false, "prepare"),
-            decide: pipeline(&prepare_layout, false, "decide"),
-            commit: pipeline(&commit_layout, true, "commit"),
+            prepare: prepare("prepare"),
+            decide: prepare("decide"),
+            commit: commit("commit"),
             prepare_layout,
             commit_layout,
         })
@@ -198,40 +215,30 @@ impl ResidentParameters {
         Ok(())
     }
 
+    /// Copy moments, clocks and the effective guards of this parameter revision
+    /// together. A clean rollback remains readable; this is not an update receipt.
     pub fn adamw_snapshot(&self) -> Result<Option<ResidentAdamWReadback>, TrainingError> {
-        let Some(state) = &self.adamw else {
-            return Ok(None);
-        };
-        let shapes: Vec<_> = self
-            .current
-            .values
-            .iter()
-            .map(|p| p.layout().shape().to_vec())
-            .collect();
-        let sources = state
-            .slots
-            .iter()
-            .zip(&self.current.values)
-            .map(|(s, p)| Ok((s.as_ref(), words(p.layout().len(), 2)?)))
-            .collect::<Result<Vec<_>, TrainingError>>()?;
-        Ok(Some(ResidentAdamWReadback {
-            config: state.config,
-            shapes,
-            revision: self.current.version.revision,
-            batch: runtime::ReadbackBatch::copy(
-                self.device.runtime().context(),
-                &sources,
-                "adamw.snapshot",
-            )?,
-        }))
+        self.retain_adamw_snapshot()
+            .map(|snapshot| snapshot.copy("adamw.snapshot"))
+            .transpose()
     }
 
     /// Retain immutable optimizer buffers without submitting GPU commands or
     /// mapping memory. Later updates replace, rather than mutate, these buffers.
     /// This extends resource lifetimes; it is not an unperturbed observation.
     pub fn retain_adamw_snapshot(&self) -> Option<ResidentAdamWSnapshot> {
-        self.adamw.as_ref().map(|state| ResidentAdamWSnapshot {
+        let state = self.adamw.as_ref()?;
+        // Initial tensors may have distinct guards. Updated tensors share one.
+        let mut guards: Vec<_> = self
+            .current
+            .values
+            .iter()
+            .map(|p| p.shared_flags().clone())
+            .collect();
+        guards.dedup_by(|a, b| Shared::ptr_eq(a, b));
+        Some(ResidentAdamWSnapshot {
             device: self.device.clone(),
+            guards,
             config: state.config,
             shapes: self
                 .current
@@ -265,6 +272,15 @@ impl ResidentParameters {
         gradients: &ResidentParameterGradients,
         steps: &[AdamWStep],
     ) -> Result<ResidentParameterUpdate, TrainingError> {
+        self.adamw_with_dispatch(gradients, steps, dispatch_update)
+    }
+
+    pub(super) fn adamw_with_dispatch(
+        &mut self,
+        gradients: &ResidentParameterGradients,
+        steps: &[AdamWStep],
+        mut dispatch: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
+    ) -> Result<ResidentParameterUpdate, TrainingError> {
         let state = self
             .adamw
             .as_ref()
@@ -285,13 +301,10 @@ impl ResidentParameters {
         let context = self.device.runtime().context();
         let gpu = context.device();
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let flags = Shared::new(runtime::empty_buffer::<u32>(
-            gpu,
-            "adamw.flags",
-            count + 2,
-            usage,
-        )?);
+        let flags = self.coverage.allocate(gpu, "adamw.flags")?;
+        let mut decision = None;
         let mut encoder = gpu.create_command_encoder(&Default::default());
+        let guard = revision_guard(gpu, count)?;
         let mut values = Vec::with_capacity(count);
         let mut slots = Vec::with_capacity(count);
         let mut passes = Vec::with_capacity(count);
@@ -308,7 +321,9 @@ impl ResidentParameters {
             let candidate_words = words(len, 3)?;
             storage_limit(candidate_words, &gpu.limits())?;
             let groups = groups(len, &gpu.limits())?;
-            let next = self.device.allocate_output(p.layout())?;
+            let next = self
+                .device
+                .allocate_output_with_guard(p.layout(), Some(guard.clone()))?;
             let next_slot = Shared::new(runtime::empty_buffer::<u32>(
                 gpu,
                 "adamw.next_state",
@@ -317,6 +332,7 @@ impl ResidentParameters {
             )?);
             let candidate =
                 runtime::empty_buffer::<u32>(gpu, "adamw.candidate", candidate_words, usage)?;
+            let slot = flags.tensor(index);
             let config = runtime::upload_slice(
                 gpu,
                 "adamw.config",
@@ -324,30 +340,38 @@ impl ResidentParameters {
                     len: len as u32,
                     groups_x: groups[0],
                     count: count as u32,
-                    index: index as u32,
+                    index: slot.index,
                     rate: steps[index].rate(),
                     decay: steps[index].weight_decay(),
                     beta1: state.config.beta1(),
                     beta2: state.config.beta2(),
                     epsilon: state.config.epsilon(),
-                    padding: [0; 3],
+                    coverage: slot.coverage,
+                    decision: slot.decision,
+                    padding: 0,
                 }],
                 wgpu::BufferUsages::UNIFORM,
             )?;
-            let prepare = binding(
-                gpu,
-                &state.kernels.prepare_layout,
-                &[
-                    p.values(),
-                    g.values(),
-                    &state.slots[index],
-                    &candidate,
-                    p.flags(),
-                    g.flags(),
-                    &flags,
-                    &config,
-                ],
-            );
+            let bind = |status: &wgpu::Buffer| {
+                binding(
+                    gpu,
+                    &state.kernels.prepare_layout,
+                    &[
+                        p.values(),
+                        g.values(),
+                        &state.slots[index],
+                        &candidate,
+                        p.flags(),
+                        g.flags(),
+                        status,
+                        &config,
+                    ],
+                )
+            };
+            if index == 0 && flags.separate_decision() {
+                decision = Some(bind(&flags.receipt));
+            }
+            let prepare = bind(slot.flags);
             let commit = binding(
                 gpu,
                 &state.kernels.commit_layout,
@@ -359,7 +383,7 @@ impl ResidentParameters {
                     &next_slot,
                     p.flags(),
                     next.flags(),
-                    &flags,
+                    slot.flags,
                     &config,
                 ],
             );
@@ -371,27 +395,31 @@ impl ResidentParameters {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&state.kernels.prepare);
             pass.set_bind_group(0, prepare, &[]);
-            pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+            dispatch(&mut pass, *groups);
         }
+        flags.collect(&mut encoder);
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&state.kernels.decide);
-            pass.set_bind_group(0, &passes[0].0, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
+            pass.set_bind_group(0, decision.as_ref().unwrap_or(&passes[0].0), &[]);
+            dispatch(&mut pass, [1, 1, 1]);
         }
+        flags.distribute(&mut encoder);
         for (_, commit, groups) in &passes {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&state.kernels.commit);
             pass.set_bind_group(0, commit, &[]);
-            pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+            dispatch(&mut pass, *groups);
         }
+        flags.collect(&mut encoder);
         context.queue().submit(Some(encoder.finish()));
         self.current.values = values;
         self.current.version.revision = revision;
         self.adamw.as_mut().unwrap().slots = slots;
         Ok(ResidentParameterUpdate {
             device: self.device.clone(),
-            flags,
+            flags: flags.receipt,
+            guard,
             count,
             revision,
         })
@@ -404,6 +432,7 @@ impl ResidentParameters {
 /// handle alone does not establish update acceptance or checkpoint completeness.
 pub struct ResidentAdamWSnapshot {
     device: TensorDevice,
+    guards: Vec<Shared<wgpu::Buffer>>,
     config: AdamWConfig,
     shapes: Vec<Vec<usize>>,
     revision: u64,
@@ -412,20 +441,27 @@ pub struct ResidentAdamWSnapshot {
 
 impl ResidentAdamWSnapshot {
     pub fn snapshot(self) -> Result<ResidentAdamWReadback, TrainingError> {
-        let sources = self
+        self.copy("adamw.retained_snapshot")
+    }
+
+    fn copy(self, label: &'static str) -> Result<ResidentAdamWReadback, TrainingError> {
+        let mut sources = self
             .slots
             .iter()
             .map(|(slot, len)| Ok((slot.as_ref(), words(*len, 2)?)))
             .collect::<Result<Vec<_>, TrainingError>>()?;
+        let mut guard_words = Vec::with_capacity(self.guards.len());
+        for guard in &self.guards {
+            let len = crate::resident_tensor::guard_word_count(guard.size())?;
+            sources.push((guard.as_ref(), len));
+            guard_words.push(len);
+        }
         Ok(ResidentAdamWReadback {
             config: self.config,
+            guard_words,
             shapes: self.shapes,
             revision: self.revision,
-            batch: runtime::ReadbackBatch::copy(
-                self.device.runtime().context(),
-                &sources,
-                "adamw.retained_snapshot",
-            )?,
+            batch: runtime::ReadbackBatch::copy(self.device.runtime().context(), &sources, label)?,
         })
     }
 }
@@ -434,6 +470,7 @@ impl ResidentAdamWSnapshot {
 /// owner revision by a complete training-checkpoint API, not inferred from this.
 pub struct ResidentAdamWReadback {
     config: AdamWConfig,
+    guard_words: Vec<usize>,
     shapes: Vec<Vec<usize>>,
     revision: u64,
     batch: runtime::ReadbackBatch<u32>,
@@ -444,14 +481,26 @@ impl ResidentAdamWReadback {
         config: AdamWConfig,
         shapes: Vec<Vec<usize>>,
         revision: u64,
+        guard_words: &[usize],
         data: Vec<Vec<u32>>,
     ) -> Result<AdamWState, TrainingError> {
-        if data.len() != shapes.len() {
+        if guard_words.is_empty()
+            || guard_words.len() > shapes.len()
+            || data.len().checked_sub(shapes.len()) != Some(guard_words.len())
+        {
             return Err(TrainingError::InvalidReadback);
+        }
+        for (flags, &expected) in data[shapes.len()..].iter().zip(guard_words) {
+            if expected == 0 || flags.len() != expected || flags.iter().any(|&word| word != 0) {
+                return Err(TrainingError::InvalidReadback);
+            }
         }
         let mut slots = Vec::new();
         for (shape, data) in shapes.iter().zip(data) {
-            let len: usize = shape.iter().product();
+            let len = shape
+                .iter()
+                .try_fold(1usize, |size, &axis| size.checked_mul(axis))
+                .ok_or(TrainingError::InvalidReadback)?;
             if data.len() != words(len, 2)? {
                 return Err(TrainingError::InvalidReadback);
             }
@@ -474,7 +523,13 @@ impl ResidentAdamWReadback {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(self) -> Result<AdamWState, TrainingError> {
-        Self::decode(self.config, self.shapes, self.revision, self.batch.read()?)
+        Self::decode(
+            self.config,
+            self.shapes,
+            self.revision,
+            &self.guard_words,
+            self.batch.read()?,
+        )
     }
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(self) -> Result<AdamWState, TrainingError> {
@@ -482,6 +537,7 @@ impl ResidentAdamWReadback {
             self.config,
             self.shapes,
             self.revision,
+            &self.guard_words,
             self.batch.read_async().await?,
         )
     }

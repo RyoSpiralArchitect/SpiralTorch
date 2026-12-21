@@ -13,6 +13,7 @@ fn cases(spec: &[(f64, f64, f64, f64)]) -> BTreeMap<[u8; 32], CollectedPair> {
                     concordant: None,
                     rows: [
                         Observation {
+                            precise: None,
                             score: s / 1024.,
                             alignment: a,
                             cut: 0.,
@@ -21,6 +22,7 @@ fn cases(spec: &[(f64, f64, f64, f64)]) -> BTreeMap<[u8; 32], CollectedPair> {
                             response: closed,
                         },
                         Observation {
+                            precise: None,
                             score: 0.,
                             alignment: 0.,
                             cut: 0.,

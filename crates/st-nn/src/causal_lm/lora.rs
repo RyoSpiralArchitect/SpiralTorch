@@ -351,7 +351,30 @@ impl NativeCausalLm {
         index: usize,
         input: &Tensor,
     ) -> CausalLmResult<Tensor> {
-        let mut output = self.blocks[index].output.forward(input)?;
+        let output = self.blocks[index].output.forward(input)?;
+        self.add_attention_lora(index, input, output)
+    }
+
+    /// Apply just the linear map. A value contrast is a displacement, not a
+    /// second decoder activation; adding and subtracting a large bias loses it.
+    pub(super) fn project_attention_displacement(
+        &self,
+        index: usize,
+        input: &Tensor,
+    ) -> CausalLmResult<Tensor> {
+        let output = input.matmul_prepacked_with_backend(
+            &self.blocks[index].output.weight,
+            MatmulBackend::CpuSimd,
+        )?;
+        self.add_attention_lora(index, input, output)
+    }
+
+    fn add_attention_lora(
+        &self,
+        index: usize,
+        input: &Tensor,
+        mut output: Tensor,
+    ) -> CausalLmResult<Tensor> {
         if let Some(adapter) = self.output_lora_at(index).filter(|a| !a.zero_delta) {
             let delta = low_rank_forward(input, &adapter.a, &adapter.b, MatmulBackend::CpuSimd)?;
             output.add_scaled_with_backend(

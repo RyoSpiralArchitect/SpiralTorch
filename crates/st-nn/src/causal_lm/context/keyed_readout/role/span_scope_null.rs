@@ -270,9 +270,21 @@ impl NativeCausalLmSpanKeySelector {
             NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
             policy,
         )?;
-        let mut rows = Vec::new();
+        let mut total = CausalLmSpanMarkerWork::default();
+        let mut prepared = Vec::with_capacity(plan.cases.len());
         for case in &plan.cases {
             let (prefix, c, y) = case.observe(policy, span, model.config.vocabulary)?;
+            self.preflight_projection(
+                model,
+                &c,
+                [&prefix, &case.header_ids],
+                span.start,
+                &mut total,
+            )?;
+            prepared.push((case, prefix, c, y));
+        }
+        let mut rows = Vec::new();
+        for (case, prefix, c, y) in prepared {
             let (s, obs) = self.decide_inner(
                 model,
                 &c,
