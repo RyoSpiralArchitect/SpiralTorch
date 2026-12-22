@@ -106,6 +106,12 @@ struct UpdateKernels {
 }
 
 // Bits 12..17 carry SGD/AdamW errors and bit 31 is the upstream guard.
+const SGD_REJECTION_FLAGS: u32 = st_kernel_contracts::sgd::SGD_INVALID_GRADIENT
+    | st_kernel_contracts::sgd::SGD_INVALID_CHANGE
+    | st_kernel_contracts::sgd::SGD_INVALID_CANDIDATE;
+pub(super) const ADAMW_REJECTION_FLAGS: u32 = st_kernel_contracts::adamw::ADAMW_INVALID_INPUT
+    | st_kernel_contracts::adamw::ADAMW_INVALID_ARITHMETIC
+    | st_kernel_contracts::adamw::ADAMW_EXHAUSTED_CLOCK;
 // Bits 18..26 are temporary group witnesses, cleared by a complete commit.
 const INLINE_SHIFT: u32 = 18;
 const INLINE_GROUPS: usize = 9;
@@ -468,16 +474,104 @@ impl ResidentParameters {
             device: self.device.clone(),
             flags: flags.receipt,
             guard,
+            submission: ParameterSubmission::sgd(count, revision),
+        })
+    }
+}
+
+// Freeze the host-side constraints with the submitted buffers, not the
+// owner's current state when a delayed readback eventually runs.
+#[derive(Clone)]
+struct ParameterSubmission {
+    count: usize,
+    revision: u64,
+    writer: ParameterWriter,
+}
+
+#[derive(Clone)]
+enum ParameterWriter {
+    Sgd,
+    AdamW {
+        slots: Option<Shared<[AdamWReceiptRule]>>,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+struct AdamWReceiptRule {
+    frozen: bool,
+    single: bool,
+}
+
+impl ParameterSubmission {
+    fn sgd(count: usize, revision: u64) -> Self {
+        Self {
             count,
             revision,
-        })
+            writer: ParameterWriter::Sgd,
+        }
+    }
+
+    fn adamw(
+        steps: &[st_kernel_contracts::adamw::AdamWStep],
+        revision: u64,
+        single: impl Fn(usize) -> bool,
+    ) -> Self {
+        // Avoid allocating slot metadata for the common all-active matrix case.
+        let mut rules = None;
+        for (i, step) in steps.iter().enumerate() {
+            let rule = AdamWReceiptRule {
+                frozen: step.rate() == 0.0,
+                single: single(i),
+            };
+            if rule.frozen || rule.single {
+                rules.get_or_insert_with(|| vec![AdamWReceiptRule::default(); steps.len()])[i] =
+                    rule;
+            }
+        }
+        Self {
+            count: steps.len(),
+            revision,
+            writer: ParameterWriter::AdamW {
+                slots: rules.map(Shared::from),
+            },
+        }
+    }
+
+    fn allows(&self, slot: usize, flags: u32) -> bool {
+        use st_kernel_contracts::adamw::{
+            ADAMW_EXHAUSTED_CLOCK, ADAMW_INVALID_ARITHMETIC, ADAMW_INVALID_INPUT,
+        };
+        let candidate = flags & !INVALID_TENSOR_FLAG;
+        match &self.writer {
+            ParameterWriter::Sgd => candidate & !SGD_REJECTION_FLAGS == 0,
+            ParameterWriter::AdamW { slots } => {
+                let rule = slots.as_ref().map(|slots| slots[slot]).unwrap_or_default();
+                // One lane returns at most one candidate bit. The inherited
+                // guard is separate and may accompany any candidate result.
+                if rule.single && candidate.count_ones() > 1 {
+                    return false;
+                }
+                // Input validation precedes the zero-rate and clock exits.
+                if rule.frozen {
+                    return candidate & !ADAMW_INVALID_INPUT == 0;
+                }
+                // The previous accepted clock is at most revision - 1. This
+                // is a bound, not a reconstruction of device-resident clocks.
+                if candidate & ADAMW_EXHAUSTED_CLOCK != 0 {
+                    return self.revision > u64::from(u32::MAX)
+                        && candidate & !(ADAMW_EXHAUSTED_CLOCK | ADAMW_INVALID_INPUT) == 0;
+                }
+                candidate & !(ADAMW_INVALID_ARITHMETIC | ADAMW_INVALID_INPUT) == 0
+            }
+        }
     }
 }
 
 // Receipt: one status per tensor, then the decision's tensor count and
 // pre-commit OR. A missing pass or mismatched store is not a numerical rejection:
 // its outputs are untrusted, even when all numerical flags are clear.
-fn validate_update(bytes: &[u8], count: usize) -> Result<(), TrainingError> {
+fn validate_update(bytes: &[u8], submission: &ParameterSubmission) -> Result<(), TrainingError> {
+    let count = submission.count;
     let (words, tail) = bytes.as_chunks::<4>();
     if !tail.is_empty() || count == 0 || words.len().checked_sub(2) != Some(count) {
         return Err(TrainingError::InvalidReadback);
@@ -487,15 +581,14 @@ fn validate_update(bytes: &[u8], count: usize) -> Result<(), TrainingError> {
     let mut failure = None;
     for (stage, &word) in statuses.iter().enumerate() {
         let status = u32::from_le_bytes(word);
-        // A store fault can coexist with a numerical rejection. Even a
-        // matching decision in that case is not evidence of a clean copy.
-        if status & (PREPARED | COMMITTED | EXCESS_GROUPS | STORE_MISMATCH | INLINE_MASK)
-            != (PREPARED | COMMITTED)
-        {
+        // A matching vote cannot legitimize an unknown bit, a group witness
+        // left behind, or a store fault alongside a numerical rejection.
+        let phases = PREPARED | COMMITTED;
+        let flags = status & !phases;
+        if status & phases != phases || (flags != 0 && !submission.allows(stage, flags)) {
             return Err(TrainingError::InvalidReadback);
         }
         all |= status & !COMMITTED;
-        let flags = status & !(PREPARED | COMMITTED);
         if flags != 0 && failure.is_none() {
             failure = Some(TrainingError::Rejected { stage, flags });
         }
@@ -516,24 +609,25 @@ pub struct ResidentParameterUpdate {
     device: TensorDevice,
     flags: Shared<wgpu::Buffer>,
     guard: Shared<wgpu::Buffer>,
-    count: usize,
-    revision: u64,
+    submission: ParameterSubmission,
 }
 
 impl ResidentParameterUpdate {
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.submission.revision
     }
 
     pub fn snapshot(&self) -> Result<ResidentParameterUpdateReadback, TrainingError> {
         Ok(ResidentParameterUpdateReadback {
             batch: runtime::ReadbackBatch::copy(
                 self.device.runtime().context(),
-                &[(&self.flags, receipt_words(self.count)?), (&self.guard, 1)],
+                &[
+                    (&self.flags, receipt_words(self.submission.count)?),
+                    (&self.guard, 1),
+                ],
                 "parameters.snapshot",
             )?,
-            count: self.count,
-            revision: self.revision,
+            submission: self.submission.clone(),
         })
     }
 
@@ -553,7 +647,7 @@ impl ResidentParameterUpdate {
         // Unlike a kernel's fixed guard slot, a readback can take the entire
         // source span without an intermediate reduction or a scalar copy.
         let guard_words = crate::resident_tensor::guard_word_count(scalar.flags().size())?;
-        let count = receipt_words(self.count)?;
+        let count = receipt_words(self.submission.count)?;
         let mut encoder = context.device().create_command_encoder(&Default::default());
         let batch = runtime::ReadbackBatch::encode_spans(
             context,
@@ -570,8 +664,7 @@ impl ResidentParameterUpdate {
         Ok(ResidentParameterScalarReadback {
             batch,
             guard_words,
-            count: self.count,
-            revision: self.revision,
+            submission: self.submission.clone(),
         })
     }
 }
@@ -581,7 +674,7 @@ impl ResidentParameterUpdate {
 // scalar. A rejected update can legitimately retain an invalid upstream guard.
 fn validate_retired_update(
     receipt: &[u32],
-    count: usize,
+    submission: &ParameterSubmission,
     guard: &[u32],
 ) -> Result<(), TrainingError> {
     let &[word] = guard else {
@@ -590,11 +683,44 @@ fn validate_retired_update(
     if u32::from_le(word) & !INVALID_TENSOR_FLAG != 0 {
         return Err(TrainingError::InvalidReadback);
     }
-    validate_update(bytemuck::cast_slice(receipt), count)?;
     if word != 0 {
-        return Err(TrainingError::InvalidReadback);
+        // A retired output can inherit an old parameter guard only if prepare
+        // also saw it. A gradient alone can invalidate the vote, not the copy.
+        let &vote = receipt.last().ok_or(TrainingError::InvalidReadback)?;
+        if u32::from_le(vote) & INVALID_TENSOR_FLAG == 0 {
+            return Err(TrainingError::InvalidReadback);
+        }
     }
-    Ok(())
+    validate_update(bytemuck::cast_slice(receipt), submission)
+}
+
+/// Observations from a frozen rejection receipt after structural validation.
+/// These are reported flags, not independent evidence of the numerical cause.
+/// A shared guard can mark several slots; this does not localize the producer
+/// of the fault or establish that the scalar seeded the gradients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParameterRejectionSummary {
+    pub attempted_revision: u64,
+    pub parameter_count: usize,
+    /// Number of parameter statuses carrying the inherited invalid bit.
+    pub inherited_count: usize,
+    /// Union of the remaining rejection bits, excluding protocol bits.
+    pub other_flags: u32,
+    pub scalar_finite: bool,
+    pub scalar_guard_clear: bool,
+    pub output_guard_clear: bool,
+}
+
+impl std::fmt::Display for ParameterRejectionSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "attempted_revision={}, inherited_slots={}/{}, other_flags={:#x}, scalar_finite={}, scalar_guard_clear={}, output_guard_clear={}",
+            self.attempted_revision, self.inherited_count, self.parameter_count, self.other_flags,
+            self.scalar_finite, self.scalar_guard_clear, self.output_guard_clear
+        )
+    }
 }
 
 /// Frozen update acceptance and a finite scalar, with one map when the small
@@ -602,8 +728,7 @@ fn validate_retired_update(
 pub struct ResidentParameterScalarReadback {
     batch: runtime::ReadbackBatch<u32>,
     guard_words: usize,
-    count: usize,
-    revision: u64,
+    submission: ParameterSubmission,
 }
 
 impl ResidentParameterScalarReadback {
@@ -613,11 +738,13 @@ impl ResidentParameterScalarReadback {
 
     fn decode(
         words: &[Vec<u32>],
-        count: usize,
-        revision: u64,
+        submission: &ParameterSubmission,
         guard_words: usize,
     ) -> Result<(u64, f32), TrainingError> {
-        let expected = count.checked_add(2).ok_or(TrainingError::InvalidReadback)?;
+        let expected = submission
+            .count
+            .checked_add(2)
+            .ok_or(TrainingError::InvalidReadback)?;
         if words.len() != 4
             || words[0].len() != expected
             || words[1].len() != 1
@@ -626,30 +753,68 @@ impl ResidentParameterScalarReadback {
         {
             return Err(TrainingError::InvalidReadback);
         }
-        validate_retired_update(&words[0], count, &words[3])?;
+        validate_retired_update(&words[0], submission, &words[3])?;
         let scalar = f32::from_bits(u32::from_le(words[1][0]));
         if words[2].iter().any(|&word| word != 0) || !scalar.is_finite() {
             return Err(TensorError::NonFinite.into());
         }
-        Ok((revision, scalar))
+        Ok((submission.revision, scalar))
+    }
+
+    fn decode_observing_rejection(
+        words: &[Vec<u32>],
+        submission: &ParameterSubmission,
+        guard_words: usize,
+        inspect: impl FnOnce(ParameterRejectionSummary),
+    ) -> Result<(u64, f32), TrainingError> {
+        Self::decode(words, submission, guard_words).inspect_err(|error| {
+            // Only Rejected proves that *all* slots, the vote and retirement
+            // were checked. Never index a malformed receipt or infer rollback.
+            if matches!(error, TrainingError::Rejected { .. }) {
+                let count = submission.count;
+                let statuses = &words[0][..count];
+                let inherited_count = statuses
+                    .iter()
+                    .filter(|&&s| u32::from_le(s) & INVALID_TENSOR_FLAG != 0)
+                    .count();
+                let decision = u32::from_le(words[0][count + 1]);
+                inspect(ParameterRejectionSummary {
+                    attempted_revision: submission.revision,
+                    parameter_count: count,
+                    inherited_count,
+                    other_flags: decision & !(PREPARED | INVALID_TENSOR_FLAG),
+                    scalar_finite: f32::from_bits(u32::from_le(words[1][0])).is_finite(),
+                    scalar_guard_clear: words[2].iter().all(|&word| word == 0),
+                    output_guard_clear: words[3][0] == 0,
+                });
+            }
+        })
+    }
+
+    /// Read once, observing only validated rejections. The original error and
+    /// rejection-before-scalar priority are unchanged. Like `read`, the native
+    /// path blocks; the browser path awaits the map.
+    pub async fn read_observing_rejection(
+        self,
+        inspect: impl FnOnce(ParameterRejectionSummary),
+    ) -> Result<(u64, f32), TrainingError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let words = self.batch.read()?;
+        #[cfg(target_arch = "wasm32")]
+        let words = self.batch.read_async().await?;
+        Self::decode_observing_rejection(&words, &self.submission, self.guard_words, inspect)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(self) -> Result<(u64, f32), TrainingError> {
-        Self::decode(
-            &self.batch.read()?,
-            self.count,
-            self.revision,
-            self.guard_words,
-        )
+        Self::decode(&self.batch.read()?, &self.submission, self.guard_words)
     }
 
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(self) -> Result<(u64, f32), TrainingError> {
         Self::decode(
             &self.batch.read_async().await?,
-            self.count,
-            self.revision,
+            &self.submission,
             self.guard_words,
         )
     }
@@ -657,28 +822,27 @@ impl ResidentParameterScalarReadback {
 
 pub struct ResidentParameterUpdateReadback {
     batch: runtime::ReadbackBatch<u32>,
-    count: usize,
-    revision: u64,
+    submission: ParameterSubmission,
 }
 
 impl ResidentParameterUpdateReadback {
-    fn decode(words: &[Vec<u32>], count: usize, revision: u64) -> Result<u64, TrainingError> {
+    fn decode(words: &[Vec<u32>], submission: &ParameterSubmission) -> Result<u64, TrainingError> {
         let [receipt, guard] = words else {
             return Err(TrainingError::InvalidReadback);
         };
-        validate_retired_update(receipt, count, guard)?;
-        Ok(revision)
+        validate_retired_update(receipt, submission, guard)?;
+        Ok(submission.revision)
     }
 
     /// Returns the attempted revision only after all parameter flags pass.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(self) -> Result<u64, TrainingError> {
-        Self::decode(&self.batch.read()?, self.count, self.revision)
+        Self::decode(&self.batch.read()?, &self.submission)
     }
 
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(self) -> Result<u64, TrainingError> {
-        Self::decode(&self.batch.read_async().await?, self.count, self.revision)
+        Self::decode(&self.batch.read_async().await?, &self.submission)
     }
 }
 

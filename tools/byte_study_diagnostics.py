@@ -1,5 +1,6 @@
 """Bounded diagnostics for exact synthetic native-byte-study comparisons."""
 
+from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib
 import importlib.util
@@ -260,6 +261,46 @@ def _try_retain(writer, *args, **kwargs):
             pass  # Even stderr can be closed during failure handling.
 
 
+def guard_prepared_chain(directory):
+    """Reserve every version before a subtest can leave a selectable mismatch.
+
+    Storage is optional when no directory is requested. An explicit diagnostics
+    run requires writable reservations before starting any prepared device work.
+    """
+    if not directory:
+        return lambda version: nullcontext()
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink() or any(root.iterdir()):
+        raise FileExistsError("prepared diagnostics require an empty directory")
+    pending = {}
+    for version in range(4, 10):
+        path = root / f"version-{version}.pending"
+        with path.open("xb") as stream:
+            stream.write(b"prepared comparison incomplete\n")
+        pending[version] = path
+
+    @contextmanager
+    def guard(version):
+        marker = pending.pop(version)
+        try:
+            yield
+        except BaseException:
+            # A terminal manifest transfers responsibility to the supervisor,
+            # which checks the whole archive. No manifest, no permission to run.
+            def finish_if_recorded():
+                target = root / f"version-{version}"
+                if any((target / name).is_file() for name in ("summary.json", "interrupted.json")):
+                    marker.unlink()
+
+            _try_retain(finish_if_recorded)
+            raise
+        else:
+            marker.unlink()
+
+    return guard
+
+
 def _record_comparison(record, matched):
     # A required recording failure must still fail an otherwise passing run.
     if record is not None:
@@ -473,6 +514,10 @@ def retain_run_resume_failure(directory, request, full_report, resumed_report, *
             if name is missing or raw is missing:
                 raise ValueError("expected three resume boundaries")
             payloads[name] = raw
+    except KeyboardInterrupt:
+        # A storage failure must not turn cancellation into a comparison error.
+        _try_retain(_write_interrupted_payloads, directory, payloads, "collect_run_boundaries")
+        raise
     except Exception:
         _write_interrupted_payloads(directory, payloads, "collect_run_boundaries")
         raise

@@ -301,6 +301,9 @@ impl ResidentParameters {
         let context = self.device.runtime().context();
         let gpu = context.device();
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let submission = ParameterSubmission::adamw(steps, revision, |i| {
+            self.current.values[i].layout().len() == 1
+        });
         let flags = self.coverage.allocate(gpu, "adamw.flags")?;
         let mut decision = None;
         let mut encoder = gpu.create_command_encoder(&Default::default());
@@ -420,8 +423,7 @@ impl ResidentParameters {
             device: self.device.clone(),
             flags: flags.receipt,
             guard,
-            count,
-            revision,
+            submission,
         })
     }
 }

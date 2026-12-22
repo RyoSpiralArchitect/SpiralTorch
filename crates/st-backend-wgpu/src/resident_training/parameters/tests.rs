@@ -2,6 +2,13 @@ use super::*;
 
 pub(super) mod stores;
 
+fn active_adamw(count: usize, revision: u64) -> ParameterSubmission {
+    let step = st_kernel_contracts::adamw::AdamWStep::new(0.1, 0.0).unwrap();
+    ParameterSubmission::adamw(&vec![step; count], revision, |_| false)
+}
+
+const FIRST_EXHAUSTED: u64 = u32::MAX as u64 + 1;
+
 #[test]
 fn coverage_fits_small_bindings_and_changes_only_at_mask_boundaries() {
     let limits = wgpu::Limits {
@@ -42,7 +49,9 @@ fn group_scratch_is_never_part_of_a_receipt() {
     assert!(reserve_coverage(&mut overflow, INLINE_GROUPS * GROUP_SIZE + 1).is_err());
     let done = PREPARED | COMMITTED;
     let valid = [done, done, 2, PREPARED].map(u32::to_le).to_vec();
-    let decode = |segments: &[Vec<u32>]| ResidentParameterUpdateReadback::decode(segments, 2, 17);
+    let decode = |segments: &[Vec<u32>]| {
+        ResidentParameterUpdateReadback::decode(segments, &ParameterSubmission::sgd(2, 17))
+    };
     assert_eq!(decode(&[valid.clone(), vec![0]]).unwrap(), 17);
     let mut extra = valid.clone();
     extra.extend([4u32.to_le(), 6u32.to_le()]);
@@ -75,7 +84,7 @@ fn group_scratch_is_never_part_of_a_receipt() {
         ));
         let scalar = [receipt, vec![0], vec![0], vec![0]];
         assert!(matches!(
-            ResidentParameterScalarReadback::decode(&scalar, 2, 17, 1),
+            ResidentParameterScalarReadback::decode(&scalar, &ParameterSubmission::sgd(2, 17), 1),
             Err(TrainingError::InvalidReadback)
         ));
     }
@@ -96,11 +105,11 @@ fn both_receipts_require_the_same_completed_revision() {
         let plain = [valid.clone(), guard.clone()];
         let scalar = [valid.clone(), vec![0], vec![0], guard];
         assert!(matches!(
-            ResidentParameterUpdateReadback::decode(&plain, 1, 5),
+            ResidentParameterUpdateReadback::decode(&plain, &ParameterSubmission::sgd(1, 5)),
             Err(TrainingError::InvalidReadback)
         ));
         assert!(matches!(
-            ResidentParameterScalarReadback::decode(&scalar, 1, 5, 1),
+            ResidentParameterScalarReadback::decode(&scalar, &ParameterSubmission::sgd(1, 5), 1),
             Err(TrainingError::InvalidReadback)
         ));
     }
@@ -111,11 +120,15 @@ fn both_receipts_require_the_same_completed_revision() {
     ]
     .map(u32::to_le);
     assert!(matches!(
-        validate_retired_update(&rejected, 1, &[INVALID_TENSOR_FLAG.to_le()]),
+        validate_retired_update(
+            &rejected,
+            &ParameterSubmission::sgd(1, 5),
+            &[INVALID_TENSOR_FLAG.to_le()]
+        ),
         Err(TrainingError::Rejected { .. })
     ));
     assert!(matches!(
-        validate_retired_update(&rejected, 1, &[1u32.to_le()]),
+        validate_retired_update(&rejected, &ParameterSubmission::sgd(1, 5), &[1u32.to_le()]),
         Err(TrainingError::InvalidReadback)
     ));
 }
@@ -124,7 +137,12 @@ fn both_receipts_require_the_same_completed_revision() {
 fn update_receipts_require_both_phases_for_every_tensor_and_a_matching_decision() {
     let done = PREPARED | COMMITTED;
     let valid = [done, done, done, 3, PREPARED];
-    let decode = |words: [u32; 5]| validate_update(bytemuck::cast_slice(&words.map(u32::to_le)), 3);
+    let decode = |words: [u32; 5]| {
+        validate_update(
+            bytemuck::cast_slice(&words.map(u32::to_le)),
+            &ParameterSubmission::sgd(3, 5),
+        )
+    };
     assert!(decode(valid).is_ok());
     assert!(matches!(
         decode([0; 5]),
@@ -150,14 +168,60 @@ fn update_receipts_require_both_phases_for_every_tensor_and_a_matching_decision(
     }
     for size in [0, 8, 16, 19, 21, 24] {
         assert!(matches!(
-            validate_update(&vec![0; size], 3),
+            validate_update(&vec![0; size], &ParameterSubmission::sgd(3, 1)),
             Err(TrainingError::InvalidReadback)
         ));
     }
     assert!(matches!(
-        validate_update(&[0; 8], 0),
+        validate_update(&[0; 8], &ParameterSubmission::sgd(0, 1)),
         Err(TrainingError::InvalidReadback)
     ));
+}
+
+#[test]
+fn clock_exhaustion_does_not_claim_non_finite_training_values() {
+    let clock = st_kernel_contracts::adamw::ADAMW_EXHAUSTED_CLOCK;
+    let done = PREPARED | COMMITTED;
+    let message = |flags| {
+        let receipt = [done, done | flags, 2, PREPARED | flags].map(u32::to_le);
+        let submission = if flags & ADAMW_REJECTION_FLAGS == 0 {
+            ParameterSubmission::sgd(2, 1)
+        } else {
+            active_adamw(2, FIRST_EXHAUSTED)
+        };
+        let err = validate_update(bytemuck::cast_slice(&receipt), &submission).unwrap_err();
+        assert!(matches!(err, TrainingError::Rejected { stage: 1, flags: f } if f == flags));
+        err.to_string()
+    };
+    assert_eq!(
+        message(clock),
+        "training update rejected at stage 1, mask 0x20000; no parameters were committed"
+    );
+    assert_eq!(
+        message(clock | INVALID_TENSOR_FLAG),
+        "training update rejected at stage 1, mask 0x80020000; no parameters were committed"
+    );
+    for flag in [
+        st_kernel_contracts::adamw::ADAMW_INVALID_INPUT,
+        st_kernel_contracts::adamw::ADAMW_INVALID_ARITHMETIC,
+    ] {
+        assert!(message(flag).starts_with("training update rejected at stage 1,"));
+    }
+    assert_eq!(
+        message(INVALID_TENSOR_FLAG),
+        "inherited guard (possible non-finite training value) at stage 1, mask 0x80000000; no parameters were committed"
+    );
+    assert_eq!(
+        message(st_kernel_contracts::sgd::SGD_INVALID_GRADIENT),
+        "non-finite training value at stage 1, mask 0x1000; no parameters were committed"
+    );
+    let dense = [clock, 0, clock].map(u32::to_le);
+    let err = crate::resident_training::readback::validation_flags(bytemuck::cast_slice(&dense), 1)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "training update rejected at stage 0, mask 0x20000; no parameters were committed"
+    );
 }
 
 #[test]
@@ -171,7 +235,12 @@ fn update_receipts_preserve_first_error_but_check_later_stages() {
         3,
         PREPARED | first | INVALID_TENSOR_FLAG,
     ];
-    let decode = |words: [u32; 5]| validate_update(bytemuck::cast_slice(&words.map(u32::to_le)), 3);
+    let decode = |words: [u32; 5]| {
+        validate_update(
+            bytemuck::cast_slice(&words.map(u32::to_le)),
+            &active_adamw(3, FIRST_EXHAUSTED),
+        )
+    };
     assert!(
         matches!(decode(rejected), Err(TrainingError::Rejected { stage: 1, flags }) if flags == first)
     );
@@ -188,6 +257,284 @@ fn update_receipts_preserve_first_error_but_check_later_stages() {
 }
 
 #[test]
+fn malformed_parameter_masks_do_not_produce_rejection_evidence() {
+    let done = PREPARED | COMMITTED;
+    let sgd = st_kernel_contracts::sgd::SGD_INVALID_GRADIENT;
+    let adamw = st_kernel_contracts::adamw::ADAMW_INVALID_INPUT;
+    let invalid = |flags: &[u32]| {
+        let count = flags.len();
+        let mut receipt: Vec<_> = flags.iter().map(|&f| (done | f).to_le()).collect();
+        let vote = flags.iter().fold(PREPARED, |v, &f| v | f);
+        receipt.extend([(count as u32).to_le(), vote.to_le()]);
+        let words = [receipt.clone(), vec![0], vec![0], vec![0]];
+        for submission in [
+            ParameterSubmission::sgd(count, 3),
+            active_adamw(count, FIRST_EXHAUSTED),
+        ] {
+            assert!(matches!(
+                ResidentParameterUpdateReadback::decode(&[receipt.clone(), vec![0]], &submission),
+                Err(TrainingError::InvalidReadback)
+            ));
+            assert!(matches!(
+                ResidentParameterScalarReadback::decode_observing_rejection(
+                    &words,
+                    &submission,
+                    1,
+                    |_| { panic!("unknown or mixed optimizer masks cannot establish a rejection") }
+                ),
+                Err(TrainingError::InvalidReadback)
+            ));
+        }
+    };
+    for bit in 0..12 {
+        invalid(&[1 << bit]);
+        invalid(&[sgd, INVALID_TENSOR_FLAG | (1 << bit)]);
+    }
+    invalid(&[sgd | adamw]);
+    invalid(&[sgd, adamw]);
+    let clock = st_kernel_contracts::adamw::ADAMW_EXHAUSTED_CLOCK;
+    let arithmetic = st_kernel_contracts::adamw::ADAMW_INVALID_ARITHMETIC;
+    invalid(&[clock | arithmetic]);
+    invalid(&[adamw, clock | arithmetic | INVALID_TENSOR_FLAG]);
+
+    // An input rejection can precede either branch on another lane. The vote
+    // may contain both clock and arithmetic bits from different slots.
+    let receipt = [
+        done | clock | adamw,
+        done | arithmetic | adamw,
+        2,
+        PREPARED | clock | arithmetic | adamw,
+    ]
+    .map(u32::to_le);
+    assert!(matches!(
+        validate_retired_update(&receipt, &active_adamw(2, FIRST_EXHAUSTED), &[0]),
+        Err(TrainingError::Rejected { stage: 0, flags }) if flags == (clock | adamw)
+    ));
+}
+
+#[test]
+fn parameter_receipts_bind_optimizer_revision_and_frozen_rates() {
+    use st_kernel_contracts::adamw::{
+        AdamWStep, ADAMW_EXHAUSTED_CLOCK as CLOCK, ADAMW_INVALID_ARITHMETIC as ARITHMETIC,
+        ADAMW_INVALID_INPUT as INPUT,
+    };
+    use st_kernel_contracts::sgd::SGD_INVALID_GRADIENT;
+
+    let check = |submission: &ParameterSubmission, slot: usize, flags: u32, plausible: bool| {
+        let mut receipt = vec![PREPARED | COMMITTED; submission.count];
+        receipt[slot] |= flags;
+        receipt.extend([submission.count as u32, PREPARED | flags]);
+        let receipt: Vec<_> = receipt.into_iter().map(u32::to_le).collect();
+        let plain =
+            ResidentParameterUpdateReadback::decode(&[receipt.clone(), vec![0]], submission);
+        let mut observed = None;
+        let words = [receipt, vec![0], vec![0], vec![0]];
+        let scalar = ResidentParameterScalarReadback::decode_observing_rejection(
+            &words,
+            submission,
+            1,
+            |summary| observed = Some(summary),
+        );
+        for error in [plain.unwrap_err(), scalar.unwrap_err()] {
+            if plausible {
+                assert!(matches!(error, TrainingError::Rejected { stage, flags: f }
+                    if stage == slot && f == flags));
+            } else {
+                assert!(matches!(error, TrainingError::InvalidReadback));
+            }
+        }
+        assert_eq!(
+            observed.map(|s| s.attempted_revision),
+            plausible.then_some(submission.revision)
+        );
+    };
+    let sgd = ParameterSubmission::sgd(1, FIRST_EXHAUSTED);
+    check(&sgd, 0, ARITHMETIC, false);
+    check(&sgd, 0, CLOCK, false);
+    check(
+        &active_adamw(1, FIRST_EXHAUSTED),
+        0,
+        SGD_INVALID_GRADIENT,
+        false,
+    );
+    for revision in [7, FIRST_EXHAUSTED - 1] {
+        check(&active_adamw(1, revision), 0, CLOCK, false);
+    }
+
+    let active = AdamWStep::new(0.1, 0.0).unwrap();
+    let frozen = AdamWStep::new(0.0, 0.0).unwrap();
+    let mut steps = [active, frozen];
+    let submission = ParameterSubmission::adamw(&steps, FIRST_EXHAUSTED, |_| false);
+    steps.swap(0, 1);
+    let later = ParameterSubmission::adamw(&steps, FIRST_EXHAUSTED + 1, |_| false);
+    for flags in [CLOCK, ARITHMETIC] {
+        check(&submission, 0, flags, true);
+        check(&submission, 1, flags, false);
+        check(&later, 0, flags, false);
+        check(&later, 1, flags, true);
+    }
+    check(&submission, 1, INPUT, true);
+    check(&submission, 1, INVALID_TENSOR_FLAG, true);
+    let one = ParameterSubmission::adamw(&[active], 1, |_| true);
+    check(&one, 0, INPUT | ARITHMETIC, false);
+    let mixed = ParameterSubmission::adamw(&[active; 2], FIRST_EXHAUSTED, |i| i == 1);
+    for flags in [CLOCK, ARITHMETIC] {
+        check(&mixed, 0, INPUT | flags, true);
+        check(&mixed, 1, INPUT | flags, false);
+        check(&mixed, 1, INVALID_TENSOR_FLAG | flags, true);
+    }
+}
+
+#[test]
+fn retired_output_guard_requires_an_inherited_vote() {
+    let done = PREPARED | COMMITTED;
+    let inherited = INVALID_TENSOR_FLAG;
+    for (flags, submission) in [
+        (0x1000, ParameterSubmission::sgd(1, 7)),
+        (
+            st_kernel_contracts::adamw::ADAMW_EXHAUSTED_CLOCK,
+            active_adamw(1, FIRST_EXHAUSTED),
+        ),
+    ] {
+        let receipt = [done | flags, 1, PREPARED | flags].map(u32::to_le).to_vec();
+        let guard = vec![inherited.to_le()];
+        assert!(matches!(
+            ResidentParameterUpdateReadback::decode(&[receipt.clone(), guard.clone()], &submission),
+            Err(TrainingError::InvalidReadback)
+        ));
+        let mut words = [receipt, vec![0], vec![0], guard];
+        assert!(matches!(
+            ResidentParameterScalarReadback::decode_observing_rejection(
+                &words,
+                &submission,
+                1,
+                |_| { panic!("a contradictory guard must not produce rejection evidence") }
+            ),
+            Err(TrainingError::InvalidReadback)
+        ));
+        // A numerical rejection can still leave a clean copy of old values.
+        words[3][0] = 0;
+        assert!(matches!(
+            ResidentParameterScalarReadback::decode(&words, &submission, 1),
+            Err(TrainingError::Rejected { stage: 0, flags: f }) if f == flags
+        ));
+    }
+    // The inherited bit may come from a later slot than the first rejection.
+    let receipt = [
+        done | 0x1000,
+        done | inherited,
+        2,
+        PREPARED | 0x1000 | inherited,
+    ]
+    .map(u32::to_le);
+    assert!(matches!(
+        validate_retired_update(
+            &receipt,
+            &ParameterSubmission::sgd(2, 7),
+            &[inherited.to_le()]
+        ),
+        Err(TrainingError::Rejected {
+            stage: 0,
+            flags: 0x1000
+        })
+    ));
+}
+
+#[test]
+fn rejected_scalar_summary_is_bound_to_the_complete_receipt() {
+    let done = PREPARED | COMMITTED;
+    let other = st_kernel_contracts::adamw::ADAMW_INVALID_ARITHMETIC;
+    let mut words = vec![
+        [
+            done | INVALID_TENSOR_FLAG,
+            done | other,
+            done | INVALID_TENSOR_FLAG,
+            3,
+            PREPARED | INVALID_TENSOR_FLAG | other,
+        ]
+        .map(u32::to_le)
+        .to_vec(),
+        vec![1.0f32.to_bits().to_le()],
+        vec![0, 0, INVALID_TENSOR_FLAG.to_le()],
+        vec![0],
+    ];
+    let mut observed = None;
+    let result = ResidentParameterScalarReadback::decode_observing_rejection(
+        &words,
+        &active_adamw(3, 7),
+        3,
+        |summary| observed = Some(summary),
+    );
+    assert!(matches!(
+        result,
+        Err(TrainingError::Rejected {
+            stage: 0,
+            flags: INVALID_TENSOR_FLAG
+        })
+    ));
+    let summary = observed.unwrap();
+    assert_eq!(
+        summary,
+        ParameterRejectionSummary {
+            attempted_revision: 7,
+            parameter_count: 3,
+            inherited_count: 2,
+            other_flags: other,
+            scalar_finite: true,
+            scalar_guard_clear: false,
+            output_guard_clear: true,
+        }
+    );
+    words[1][0] = f32::NAN.to_bits().to_le();
+    words[2][2] = 0;
+    words[3][0] = INVALID_TENSOR_FLAG.to_le();
+    let mut second = None;
+    let result = ResidentParameterScalarReadback::decode_observing_rejection(
+        &words,
+        &active_adamw(3, 9),
+        3,
+        |summary| second = Some(summary),
+    );
+    assert!(matches!(result, Err(TrainingError::Rejected { .. })));
+    assert_eq!(
+        second.unwrap(),
+        ParameterRejectionSummary {
+            attempted_revision: 9,
+            scalar_finite: false,
+            scalar_guard_clear: true,
+            output_guard_clear: false,
+            ..summary
+        }
+    );
+    let unobserved = |words: &[Vec<u32>]| {
+        ResidentParameterScalarReadback::decode_observing_rejection(
+            words,
+            &active_adamw(3, 7),
+            3,
+            |_| panic!("only a validated rejection may produce evidence"),
+        )
+    };
+    assert!(matches!(
+        unobserved(&[]),
+        Err(TrainingError::InvalidReadback)
+    ));
+    // A later missing commit invalidates even a plausible first rejection.
+    words[0][2] &= !COMMITTED.to_le();
+    assert!(matches!(
+        unobserved(&words),
+        Err(TrainingError::InvalidReadback)
+    ));
+    words[0] = [done, done, done, 3, PREPARED].map(u32::to_le).to_vec();
+    words[3][0] = 0;
+    assert!(matches!(
+        unobserved(&words),
+        Err(TrainingError::Tensor(TensorError::NonFinite))
+    ));
+    words[1][0] = 2.5f32.to_bits().to_le();
+    assert_eq!(unobserved(&words).unwrap(), (7, 2.5));
+}
+
+#[test]
 fn scalar_receipt_decoding_preserves_rejection_priority_and_finite_guards() {
     let valid = vec![
         vec![
@@ -200,18 +547,24 @@ fn scalar_receipt_decoding_preserves_rejection_priority_and_finite_guards() {
         vec![0],
     ];
     assert_eq!(
-        ResidentParameterScalarReadback::decode(&valid, 1, 7, 1).unwrap(),
+        ResidentParameterScalarReadback::decode(&valid, &ParameterSubmission::sgd(1, 7), 1)
+            .unwrap(),
         (7, -2.0)
     );
     let mut wide = valid.clone();
     wide[1][0] = (-0.0f32).to_bits().to_le();
     wide[2] = vec![0; 3];
-    let (revision, scalar) = ResidentParameterScalarReadback::decode(&wide, 1, 7, 3).unwrap();
+    let (revision, scalar) =
+        ResidentParameterScalarReadback::decode(&wide, &ParameterSubmission::sgd(1, 7), 3).unwrap();
     assert_eq!(revision, 7);
     assert_eq!(scalar.to_bits(), (-0.0f32).to_bits());
     for expected in [0, 1, 2, 4, usize::MAX] {
         assert!(matches!(
-            ResidentParameterScalarReadback::decode(&wide, 1, 7, expected),
+            ResidentParameterScalarReadback::decode(
+                &wide,
+                &ParameterSubmission::sgd(1, 7),
+                expected
+            ),
             Err(TrainingError::InvalidReadback)
         ));
     }
@@ -219,7 +572,7 @@ fn scalar_receipt_decoding_preserves_rejection_priority_and_finite_guards() {
         for bit in [1, INVALID_TENSOR_FLAG] {
             wide[2][i] = bit.to_le();
             assert!(matches!(
-                ResidentParameterScalarReadback::decode(&wide, 1, 7, 3),
+                ResidentParameterScalarReadback::decode(&wide, &ParameterSubmission::sgd(1, 7), 3),
                 Err(TrainingError::Tensor(TensorError::NonFinite))
             ));
         }
@@ -227,40 +580,41 @@ fn scalar_receipt_decoding_preserves_rejection_priority_and_finite_guards() {
     }
     wide[2].clear();
     assert!(matches!(
-        ResidentParameterScalarReadback::decode(&wide, 1, 7, 0),
+        ResidentParameterScalarReadback::decode(&wide, &ParameterSubmission::sgd(1, 7), 0),
         Err(TrainingError::InvalidReadback)
     ));
     for scalar in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut words = valid.clone();
         words[1][0] = scalar.to_bits().to_le();
         assert!(matches!(
-            ResidentParameterScalarReadback::decode(&words, 1, 7, 1),
+            ResidentParameterScalarReadback::decode(&words, &ParameterSubmission::sgd(1, 7), 1),
             Err(TrainingError::Tensor(TensorError::NonFinite))
         ));
     }
     let mut rejected = valid.clone();
-    rejected[0][0] |= 1u32.to_le();
-    rejected[0][2] |= 1u32.to_le();
+    let flag = st_kernel_contracts::sgd::SGD_INVALID_GRADIENT;
+    rejected[0][0] |= flag.to_le();
+    rejected[0][2] |= flag.to_le();
     rejected[1][0] = f32::NAN.to_bits().to_le();
     rejected[2][0] = INVALID_TENSOR_FLAG.to_le();
     assert!(matches!(
-        ResidentParameterScalarReadback::decode(&rejected, 1, 7, 1),
-        Err(TrainingError::Rejected { stage: 0, flags: 1 })
+        ResidentParameterScalarReadback::decode(&rejected, &ParameterSubmission::sgd(1, 7), 1),
+        Err(TrainingError::Rejected { stage: 0, flags }) if flags == flag
     ));
     rejected[0][2] = PREPARED.to_le();
     assert!(matches!(
-        ResidentParameterScalarReadback::decode(&rejected, 1, 7, 1),
+        ResidentParameterScalarReadback::decode(&rejected, &ParameterSubmission::sgd(1, 7), 1),
         Err(TrainingError::InvalidReadback)
     ));
     let mut guarded = valid.clone();
     guarded[2][0] = 16u32.to_le();
     assert!(matches!(
-        ResidentParameterScalarReadback::decode(&guarded, 1, 7, 1),
+        ResidentParameterScalarReadback::decode(&guarded, &ParameterSubmission::sgd(1, 7), 1),
         Err(TrainingError::Tensor(TensorError::NonFinite))
     ));
     guarded[2][0] = INVALID_TENSOR_FLAG.to_le();
     assert!(matches!(
-        ResidentParameterScalarReadback::decode(&guarded, 1, 7, 1),
+        ResidentParameterScalarReadback::decode(&guarded, &ParameterSubmission::sgd(1, 7), 1),
         Err(TrainingError::Tensor(TensorError::NonFinite))
     ));
     for words in [
@@ -270,12 +624,16 @@ fn scalar_receipt_decoding_preserves_rejection_priority_and_finite_guards() {
         vec![vec![0; 4], vec![0], vec![0], vec![0]],
     ] {
         assert!(matches!(
-            ResidentParameterScalarReadback::decode(&words, 1, 7, 1),
+            ResidentParameterScalarReadback::decode(&words, &ParameterSubmission::sgd(1, 7), 1),
             Err(TrainingError::InvalidReadback)
         ));
     }
     assert!(matches!(
-        ResidentParameterScalarReadback::decode(&valid, usize::MAX, 7, 1),
+        ResidentParameterScalarReadback::decode(
+            &valid,
+            &ParameterSubmission::sgd(usize::MAX, 7),
+            1
+        ),
         Err(TrainingError::InvalidReadback)
     ));
 }
