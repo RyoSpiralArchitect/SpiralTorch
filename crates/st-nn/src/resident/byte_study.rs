@@ -123,6 +123,14 @@ pub struct ByteCorpusStudySegment {
     pub checkpoint: ByteCorpusStudyCheckpoint,
 }
 
+#[cfg(feature = "wgpu")]
+#[derive(Clone, Copy)]
+enum StudyOutput {
+    Report,
+    ReportWithRejectionContext,
+    Checkpoint,
+}
+
 /// Owned, single-use preflight for a study advance. No device is acquired.
 /// The checked models and histories can outlive the client's checkpoint handle.
 #[cfg(any(feature = "wgpu", test))]
@@ -1006,12 +1014,26 @@ impl ByteCorpusStudy {
     /// Run without returning a checkpoint, accepting each update before the next forward.
     #[cfg(feature = "wgpu")]
     pub async fn run(&self, runtime: WgpuRuntime) -> Result<Value> {
+        self.run_report(runtime, StudyOutput::Report).await
+    }
+
+    /// Run without checkpoint capture, annotating validated update rejections
+    /// as in [`ByteCorpusPreparedAdvance::with_rejection_context`]. The usual
+    /// [`Self::run`] returns the underlying training error directly instead.
+    #[cfg(feature = "wgpu")]
+    pub async fn run_with_rejection_context(&self, runtime: WgpuRuntime) -> Result<Value> {
+        self.run_report(runtime, StudyOutput::ReportWithRejectionContext)
+            .await
+    }
+
+    #[cfg(feature = "wgpu")]
+    async fn run_report(&self, runtime: WgpuRuntime, output: StudyOutput) -> Result<Value> {
         Ok(self
             .execute(
                 runtime,
                 None,
                 self.total_updates(),
-                false,
+                output,
                 None::<UpdateObserverFn>,
                 None::<ForwardObserverFn>,
             )
@@ -1043,7 +1065,7 @@ impl ByteCorpusStudy {
                 runtime,
                 None,
                 self.total_updates(),
-                false,
+                StudyOutput::Report,
                 Some(|name: &str, update, step: SubmittedStep<'_>| {
                     observer(name, update, step.model)
                 }),
@@ -1093,21 +1115,18 @@ impl ByteCorpusStudy {
     }
 
     #[cfg(feature = "wgpu")]
-    async fn execute<F, G>(
+    fn prepare_execution(
         &self,
-        runtime: WgpuRuntime,
         resume: Option<&ByteCorpusStudyCheckpoint>,
         stop_after: usize,
-        capture: bool,
-        observer: Option<F>,
-        mut forward_observer: Option<G>,
-    ) -> Result<(Value, Option<ByteCorpusStudyCheckpoint>)>
-    where
-        F: FnMut(&str, usize, SubmittedStep<'_>) -> Result<()>,
-        G: FnMut(&str, usize, &ResidentByteDecoder, &ResidentByteDecoderForward) -> Result<()>,
-    {
-        // Legacy report-only SGD studies need not fit a checkpoint.
-        let prepared = if !capture && resume.is_none() && self.request.optimizer.is_none() {
+        output: StudyOutput,
+    ) -> Result<ByteCorpusPreparedAdvance> {
+        // Legacy report-only SGD studies need not fit a checkpoint. Reporting
+        // a rejected update must not turn a full run into a segment advance.
+        let prepared = if !matches!(output, StudyOutput::Checkpoint)
+            && resume.is_none()
+            && self.request.optimizer.is_none()
+        {
             ByteCorpusPreparedAdvance {
                 request_sha256: self.request_sha256.clone(),
                 start: 0,
@@ -1118,10 +1137,31 @@ impl ByteCorpusStudy {
         } else {
             self.prepare_advance(resume, stop_after)?
         };
+        Ok(match output {
+            StudyOutput::ReportWithRejectionContext => prepared.with_rejection_context(),
+            StudyOutput::Report | StudyOutput::Checkpoint => prepared,
+        })
+    }
+
+    #[cfg(feature = "wgpu")]
+    async fn execute<F, G>(
+        &self,
+        runtime: WgpuRuntime,
+        resume: Option<&ByteCorpusStudyCheckpoint>,
+        stop_after: usize,
+        output: StudyOutput,
+        observer: Option<F>,
+        mut forward_observer: Option<G>,
+    ) -> Result<(Value, Option<ByteCorpusStudyCheckpoint>)>
+    where
+        F: FnMut(&str, usize, SubmittedStep<'_>) -> Result<()>,
+        G: FnMut(&str, usize, &ResidentByteDecoder, &ResidentByteDecoderForward) -> Result<()>,
+    {
+        let prepared = self.prepare_execution(resume, stop_after, output)?;
         self.execute_with_training_vjp(
             runtime,
             prepared,
-            capture,
+            matches!(output, StudyOutput::Checkpoint),
             observer,
             |name, update, model, tape, seed| {
                 if let Some(observe) = forward_observer.as_mut() {
@@ -1581,6 +1621,33 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn report_rejection_context_is_opt_in_and_preserves_resume_preflight() {
+        let study = study();
+        let checkpoint = saved(&study, 1);
+        for (output, annotated) in [
+            (StudyOutput::Report, false),
+            (StudyOutput::ReportWithRejectionContext, true),
+            (StudyOutput::Checkpoint, false),
+        ] {
+            let end = study.total_updates();
+            let fresh = study.prepare_execution(None, end, output).unwrap();
+            assert_eq!((fresh.start, fresh.stop_after), (0, end));
+            assert_eq!(fresh.rejection_context, annotated);
+            assert!(fresh.restored.is_none());
+            let resumed = study
+                .prepare_execution(Some(&checkpoint), end, output)
+                .unwrap();
+            assert_eq!((resumed.start, resumed.stop_after), (1, end));
+            assert_eq!(resumed.rejection_context, annotated);
+            assert!(resumed.restored.is_some());
+            assert!(study
+                .prepare_execution(Some(&checkpoint), 0, output)
+                .is_err());
+        }
+    }
+
     #[test]
     fn prepared_advance_distinguishes_fresh_from_restored_even_at_zero() {
         let study = study();
@@ -1883,6 +1950,16 @@ mod tests {
         let error = study.validate_segment(None, 0).unwrap_err();
         assert!(error.to_string().contains("worst-case size"));
         assert!(study.prepare_advance(None, 0).is_err());
+        #[cfg(feature = "wgpu")]
+        {
+            let end = study.total_updates();
+            for output in [StudyOutput::Report, StudyOutput::ReportWithRejectionContext] {
+                assert!(study.prepare_execution(None, end, output).is_ok());
+            }
+            assert!(study
+                .prepare_execution(None, end, StudyOutput::Checkpoint)
+                .is_err());
+        }
     }
 
     #[test]

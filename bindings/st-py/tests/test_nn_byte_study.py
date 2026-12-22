@@ -773,14 +773,9 @@ class StudyGpu(unittest.TestCase):
                 self.assertEqual(protocol.decode_json(prepared.request_json)["schema"],
                                  f"spiraltorch.byte_corpus.request.v{version}")
                 study = prepared.study()
-                retain("prepared_input", lambda: {"request.json": prepared.request_json})
-                first = study.advance_wgpu(1)
-                retain_segment("prepared_partial", first)
-                saved = first.checkpoint.to_json()
-                resumed = study.advance_wgpu(resume=study.checkpoint_from_json(saved))
-                retain_segment("prepared_resumed", resumed)
-                full_report = study.run_wgpu()
-                self.check_prepared_resume(version, prepared.request_json, full_report, first, resumed, saved=saved)
+                raw = prepared.request_json
+                retain("prepared_input", lambda: {"request.json": raw})
+                resumed = self.prepared_pair(version, raw, study)
                 if version == 8:
                     self.check_fresh_case_inference(study, prepared.request_json, resumed.checkpoint)
         request = optimizer_request(protocol.decode_json(query.request_json))
@@ -788,18 +783,43 @@ class StudyGpu(unittest.TestCase):
         raw = protocol.encoded(request)
         retain("prepared_input", lambda: {"request.json": raw})
         study = st.nn.ByteCorpusStudy.from_json(raw)
-        first = study.advance_wgpu(1)
-        retain_segment("prepared_partial", first)
-        saved = first.checkpoint.to_json()
-        resumed = study.advance_wgpu(resume=study.checkpoint_from_json(saved))
-        retain_segment("prepared_resumed", resumed)
-        full_report = study.run_wgpu()
-        self.check_prepared_resume(9, raw, full_report, first, resumed, saved=saved)
+        resumed = self.prepared_pair(9, raw, study)
         for case, row in zip(request["cases"], protocol.decode_json(resumed.report_json)["cases"]):
             protocol.load_reference("byte_corpus_optimizer").validate_state(
                 case, row["optimizer_state"], json.loads(study.optimizer_recipe_json), 2,
                 protocol.parameter_frozen)
         self.check_fresh_case_inference(study, raw, resumed.checkpoint)
+
+    def prepared_pair(self, version, request, study):
+        """Never turn a failed run into a new attempt or a fabricated comparison."""
+        first = saved = resumed = None
+        try:
+            stage = "advance_first"
+            first = study.advance_wgpu(1)
+            stage = "retain_first"
+            retain_segment("prepared_partial", first)
+            stage = "encode_first"
+            saved = first.checkpoint.to_json()
+            stage = "restore"
+            restart = study.checkpoint_from_json(saved)
+            stage = "advance_resumed"
+            resumed = study.advance_wgpu(resume=restart)
+            del restart
+            stage = "retain_resumed"
+            retain_segment("prepared_resumed", resumed)
+            stage = "run_full"
+            full_report = study.run_wgpu()
+        except Exception:
+            root = os.environ.get("SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS")
+            if root:
+                # Only already returned host values. No runtime queries, fresh
+                # checkpoint serialization or device work during error handling.
+                retain_resume_interruption(
+                    Path(root) / f"version-{version}", request, stage=stage, full=None,
+                    first=first, saved=saved, resumed=resumed, full_checkpoint=None)
+            raise
+        self.check_prepared_resume(version, request, full_report, first, resumed, saved=saved)
+        return resumed
 
     def check_prepared_resume(self, version, request, full_report, first, resumed, *, saved):
         def boundaries():

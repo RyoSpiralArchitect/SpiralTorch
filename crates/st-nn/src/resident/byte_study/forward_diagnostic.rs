@@ -165,7 +165,7 @@ impl ByteCorpusStudy {
                 runtime,
                 resume,
                 self.total_updates(),
-                false,
+                StudyOutput::Report,
                 None::<UpdateObserverFn>,
                 Some(
                     |name: &str,
@@ -217,7 +217,7 @@ impl ByteCorpusStudy {
                 runtime,
                 resume,
                 self.total_updates(),
-                false,
+                StudyOutput::Report,
                 None::<UpdateObserverFn>,
                 Some(
                     |name: &str,

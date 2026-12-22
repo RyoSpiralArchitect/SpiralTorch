@@ -59,7 +59,67 @@ def rewrite(folder, name, mutate):
     (folder / "summary.json").write_bytes(encoded(manifest))
 
 
+def interrupted_fixture(folder, stage="run_full", *, checkpoint=b"not a restored model"):
+    from byte_study_diagnostics import _write_interrupted_payloads
+    payloads = {"request.json": b"{}", "first-report.json": b"{}",
+                "first-checkpoint.json": checkpoint}
+    if stage != "restore":
+        payloads["resumed-report.json"] = b"{}"
+    if stage == "collect_run_boundaries":
+        payloads["full-report.json"] = b"{}"
+    _write_interrupted_payloads(folder, payloads, stage)
+
+
 class Selection(unittest.TestCase):
+    def test_every_partial_stage_is_failure_evidence_only(self):
+        from byte_study_diagnostics import _write_interrupted_payloads
+        prefix = ("request.json", "first-report.json", "first-checkpoint.json", "resumed-report.json")
+        for stage, names in (
+                ("advance_first", prefix[:1]), ("retain_first", prefix[:2]), ("encode_first", prefix[:2]),
+                ("restore", prefix[:3]), ("advance_resumed", prefix[:3]), ("retain_resumed", prefix),
+                ("run_full", prefix), *(("collect_run_boundaries", API.FILES[:n]) for n in range(3, 7))):
+            with self.subTest(stage=stage, names=names), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write_interrupted_payloads(root / "version-8", {n: b"{}" for n in names}, stage)
+                with self.assertRaises(API.PreparedInterruption) as error:
+                    API.select(root)
+                self.assertEqual(error.exception.reported_stage, stage)
+
+    def test_repinned_interruption_never_validates_payloads(self):
+        for stage in ("restore", "run_full", "collect_run_boundaries"):
+            for checkpoint in (b"{}", b'{"request_sha256":"foreign"}', "{}".encode("utf-16")):
+                with self.subTest(stage=stage, raw=checkpoint), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    interrupted_fixture(root / "version-9", stage, checkpoint=checkpoint)
+                    with self.assertRaises(API.PreparedInterruption) as error:
+                        API.select(root)
+                    self.assertEqual(error.exception.reported_stage, stage)
+
+    def test_malformed_interruption_is_never_a_valid_nonselection(self):
+        from byte_study_diagnostics import retain_resume_interruption
+        for fault in ("summary", "digest", "encoding", "stage", "extra", "symlink"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "failures"
+                folder = root / "version-9"
+                retain_resume_interruption(folder, b"{}", stage="run_full" if fault == "stage" else "advance_first",
+                                           full=None, first=None, saved=None, resumed=None, full_checkpoint=None)
+                if fault == "summary":
+                    (folder / "summary.json").write_bytes(b"{}")
+                if fault == "extra":
+                    (folder / "extra").write_bytes(b"{}")
+                if fault == "digest":
+                    (folder / "request.json").write_bytes(b"{} ")
+                if fault == "encoding":
+                    manifest = folder / "interrupted.json"
+                    manifest.write_bytes(manifest.read_text().encode("utf-16"))
+                if fault == "symlink":
+                    request = folder / "request.json"
+                    outside = request.rename(Path(tmp) / "outside")
+                    request.symlink_to(outside)
+                with self.assertRaises(OSError if fault == "symlink" else ValueError) as error:
+                    API.select(root)
+                self.assertNotIsInstance(error.exception, API.PreparedInterruption)
+
     def test_selects_first_retained_version_then_first_differing_case(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -243,6 +303,70 @@ class Supervision(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(json.loads((self.output / "result.json").read_bytes())["status"],
                          "not_selected")
+
+    def test_first_interruption_never_launches_or_falls_through_to_a_later_mismatch(self):
+        # setUp already supplied a real comparison mismatch at version 6.
+        original = self.failures / "version-4"
+        interrupted_fixture(original)
+        before = {p.name: p.read_bytes() for p in original.iterdir()}
+        with mock.patch.object(API, "owned_run") as run:
+            self.assertEqual(API.supervise(self.failures, self.output), 2)
+        run.assert_not_called()
+        result = json.loads((self.output / "result.json").read_bytes())
+        self.assertEqual(result["status"], "source_interrupted")
+        self.assertEqual(result["source_directory"], "version-4")
+        self.assertEqual(result["reported_stage"], "run_full")
+        self.assertEqual(result["manifest_sha256"], API.digest(before["interrupted.json"]))
+        self.assertIs(result["payloads_validated"], False)
+        self.assertIs(result["release_ready"], False)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in original.iterdir()})
+        self.assertFalse((self.output / "original").exists())
+        self.assertFalse((original / "summary.json").exists())
+
+    def test_later_interruption_blocks_an_earlier_comparison_or_nonselection(self):
+        for differing in (True, False):
+            with self.subTest(differing=differing):
+                root = self.root / str(differing)
+                fixture(root, version=4, differing=differing)
+                interrupted_fixture(root / "version-9", stage="restore")
+                output = self.root / f"result-{differing}"
+                with mock.patch.object(API, "owned_run") as run:
+                    self.assertEqual(API.supervise(root, output), 2)
+                run.assert_not_called()
+                result = json.loads((output / "result.json").read_bytes())
+                self.assertEqual(result["status"], "source_interrupted")
+                self.assertEqual(result["source_directory"], "version-9")
+                self.assertIs(result["payloads_validated"], False)
+
+    def test_later_unfinished_archive_without_manifest_also_blocks_the_probe(self):
+        (self.failures / "version-7").mkdir()
+        with mock.patch.object(API, "owned_run") as run:
+            self.assertEqual(API.supervise(self.failures, self.output), 2)
+        run.assert_not_called()
+        self.assertEqual(json.loads((self.output / "result.json").read_bytes())["status"], "error")
+
+    def test_later_incomplete_comparison_cannot_authorize_an_earlier_probe(self):
+        for fault in ("interruption", "truncated", "missing", "extra", "modified"):
+            with self.subTest(fault=fault):
+                root = self.root / fault
+                fixture(root, version=4)
+                folder = fixture(root, version=9)
+                if fault == "interruption":
+                    (folder / "summary.json").write_bytes(encoded({
+                        "schema": "spiraltorch.synthetic_resume_interruption.v1", "stage": "restore", "files": {}}))
+                elif fault == "truncated":
+                    (folder / "summary.json").write_bytes(b"{")
+                elif fault == "missing":
+                    (folder / "first-report.json").unlink()
+                elif fault == "extra":
+                    (folder / "extra").write_bytes(b"{}")
+                else:
+                    (folder / "first-checkpoint.json").write_bytes(b"{}")
+                output = self.root / f"result-{fault}"
+                with mock.patch.object(API, "owned_run") as run:
+                    self.assertEqual(API.supervise(root, output), 2)
+                run.assert_not_called()
+                self.assertEqual(json.loads((output / "result.json").read_bytes())["status"], "error")
 
     def test_build_failure_prevents_probe(self):
         with mock.patch.object(API, "owned_run", return_value=subprocess.CompletedProcess([], 1)) as run:

@@ -353,7 +353,7 @@ impl PyByteCorpusStudy {
         #[cfg(feature = "wgpu")]
         {
             on_gpu(py, |runtime| {
-                let report = pollster::block_on(self.inner.run(runtime))
+                let report = pollster::block_on(self.inner.run_with_rejection_context(runtime))
                     .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                 serde_json::to_string(&report).map_err(value_error)
             })

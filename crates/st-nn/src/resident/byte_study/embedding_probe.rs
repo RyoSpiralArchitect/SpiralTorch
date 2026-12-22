@@ -88,7 +88,7 @@ impl ByteEmbeddingProbe<'_> {
                 runtime,
                 None,
                 self.study.total_updates(),
-                false,
+                StudyOutput::Report,
                 Some(|case: &str, update, step: SubmittedStep<'_>| {
                     if case == selection.case && update == selection.update {
                         if capture.is_some() {

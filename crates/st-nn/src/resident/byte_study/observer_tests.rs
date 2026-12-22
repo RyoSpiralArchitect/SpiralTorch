@@ -19,7 +19,7 @@ fn forward_observer_accepts_locally_owned_state_without_running_a_future() {
             runtime,
             None,
             study.total_updates(),
-            false,
+            StudyOutput::Report,
             None::<UpdateObserverFn>,
             Some(
                 move |_: &str, _, _: &ResidentByteDecoder, _: &ResidentByteDecoderForward| {
@@ -385,7 +385,7 @@ fn retained_boundary_keeps_real_study_errors_before_and_after_capture() {
                 runtime.clone(),
                 None,
                 study.total_updates(),
-                false,
+                StudyOutput::Report,
                 None::<UpdateObserverFn>,
                 Some(
                     |name: &str,

@@ -77,6 +77,76 @@ def save(path, value):
         os.fsync(stream.fileno())
 
 
+class PreparedInterruption(ValueError):
+    """The failure artifact is not a completed comparison or a replay input."""
+
+    def __init__(self, source, stage, manifest):
+        super().__init__("prepared study did not retain a completed comparison")
+        self.directory = source.name
+        self.reported_stage = stage
+        self.manifest_sha256 = digest(manifest)
+
+
+def reject_interruption(source):
+    # Check only the inventory and hashes. Even a perfectly repinned archive
+    # fails: its payloads can be malformed (notably a failed restore) and are
+    # never parsed as evidence of accepted updates by this supervisor.
+    raw = read(source / "interrupted.json", 64 * 1024)
+    manifest = decode(raw.decode("utf-8"))
+    if (not isinstance(manifest, dict)
+            or manifest.get("schema") != "spiraltorch.synthetic_resume_interruption.v1"
+            or set(manifest) != {"schema", "stage", "files"}
+            or not isinstance(manifest["files"], dict)
+            or not isinstance(manifest["stage"], str)):
+        raise ValueError("invalid prepared interruption manifest")
+    stage = manifest["stage"]
+    files = manifest["files"]
+    # The first checkpoint is the original serialized restart input. Never
+    # require the terminal checkpoint to be serialized during error handling.
+    prefix = ("request.json", "first-report.json", "first-checkpoint.json", "resumed-report.json")
+    lengths = {"advance_first": 1, "retain_first": 2, "encode_first": 2,
+               "restore": 3, "advance_resumed": 3, "retain_resumed": 4, "run_full": 4}
+    if stage == "collect_run_boundaries":
+        # Both reports were returned, but collecting the comparison failed.
+        allowed = [set(FILES[:n]) for n in range(3, len(FILES) + 1)]
+    elif stage in lengths:
+        allowed = [set(prefix[:lengths[stage]])]
+    else:
+        raise ValueError("unknown prepared interruption stage")
+    if (set(files) not in allowed
+            or {p.name for p in source.iterdir()} != {"interrupted.json", *files}):
+        raise ValueError("interruption payloads do not match the recorded stage")
+
+    for name in sorted(files):
+        if files[name] != "sha256:" + digest(read(source / name)):
+            raise ValueError(f"interruption digest differs: {name}")
+    raise PreparedInterruption(source, stage, raw)
+
+
+def read_comparison(source, *, keep):
+    """Verify every declared byte; retain payloads only for the first version."""
+    manifest_bytes = read(source / "summary.json", 64 * 1024)
+    manifest = decode(manifest_bytes.decode("utf-8"))
+    if (not isinstance(manifest, dict)
+            or manifest.get("schema") != "spiraltorch.synthetic_run_resume_diagnostic.v1"
+            or manifest.get("comparison") != "exact_report_bytes_no_tolerance"
+            or not isinstance(manifest.get("files"), dict)):
+        raise ValueError("expected original uninterrupted/resumed failure manifest")
+    names = set(manifest["files"])
+    if (names not in (set(FILES), set(FILES) | {"runtime.json"})
+            or {p.name for p in source.iterdir()} != {"summary.json", *names}):
+        raise ValueError("failure manifest has missing or unexpected payloads")
+    payloads = {}
+    for name in sorted(names):
+        raw = read(source / name)
+        if manifest["files"][name] != "sha256:" + digest(raw):
+            raise ValueError(f"original failure digest differs: {name}")
+        if keep:
+            payloads[name] = raw
+    payloads["summary.json"] = manifest_bytes
+    return payloads
+
+
 def select(directory):
     """Select the first retained version, then first differing case in request order."""
     if directory.is_symlink():
@@ -92,24 +162,17 @@ def select(directory):
         raise ValueError("unexpected prepared failure entry")
     if not entries:
         return None, "no_prepared_failure"
-    source = min(entries, key=lambda path: int(path.name.removeprefix("version-")))
+    # A subtest can fail after a previous version retained a comparison.
+    # No interruption or incomplete archive may enable a probe of another.
+    entries.sort(key=lambda path: int(path.name.removeprefix("version-")))
+    for entry in entries:
+        if any(p.name == "interrupted.json" for p in entry.iterdir()):
+            reject_interruption(entry)
+    for entry in entries[1:]:
+        read_comparison(entry, keep=False)
+    source = entries[0]
     version = int(source.name.removeprefix("version-"))
-    manifest_bytes = read(source / "summary.json", 64 * 1024)
-    manifest = decode(manifest_bytes)
-    if (manifest.get("schema") != "spiraltorch.synthetic_run_resume_diagnostic.v1"
-            or manifest.get("comparison") != "exact_report_bytes_no_tolerance"
-            or not isinstance(manifest.get("files"), dict)):
-        raise ValueError("expected original uninterrupted/resumed failure manifest")
-    names = set(manifest["files"])
-    if names not in (set(FILES), set(FILES) | {"runtime.json"}):
-        raise ValueError("failure manifest has missing or unexpected payloads")
-    payloads = {}
-    for name in sorted(names):
-        raw = read(source / name)
-        if manifest["files"][name] != "sha256:" + digest(raw):
-            raise ValueError(f"original failure digest differs: {name}")
-        payloads[name] = raw
-    payloads["summary.json"] = manifest_bytes
+    payloads = read_comparison(source, keep=True)
     request = decode(payloads["request.json"])
     first = decode(payloads["first-checkpoint.json"])
     full = decode(payloads["full-report.json"])
@@ -304,6 +367,11 @@ def supervise(failures, output, build_timeout=900, probe_timeout=900):
         record["observation"] = analyze(output / "attempt", selected, executable_hash, code)
         record["status"] = "observed" if code == 0 else "probe_failed_with_evidence"
         return 0 if code == 0 else 1
+    except PreparedInterruption as error:
+        record.update(status="source_interrupted", source_directory=error.directory,
+                      reported_stage=error.reported_stage, manifest_sha256=error.manifest_sha256,
+                      payloads_validated=False)
+        return 2
     except Exception as error:
         record.update(status="timeout" if isinstance(error, subprocess.TimeoutExpired) else "error",
                       error_type=type(error).__name__, error=str(error))
