@@ -1148,7 +1148,18 @@ impl TensorReadback {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(mut self) -> Result<Vec<f32>, TensorError> {
         let bytes = self.staging.read(&self.context, "tensor.snapshot")?;
-        Self::decode(&bytes, self.layout.len(), self.guard_words)
+        let result = Self::decode(&bytes, self.layout.len(), self.guard_words);
+        #[cfg(test)]
+        if matches!(result, Err(TensorError::NonFinite)) {
+            use std::io::Write;
+            let (guard, value) = readback_tests::failure_indices(&bytes, self.layout.len());
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{} snapshot: first_nonzero_guard={guard:?}, first_nonfinite_value={value:?}",
+                std::thread::current().name().unwrap_or("unnamed test")
+            );
+        }
+        result
     }
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(self) -> Result<Vec<f32>, TensorError> {

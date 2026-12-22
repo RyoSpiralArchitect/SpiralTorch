@@ -4,6 +4,35 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
+// Decode has already checked the span. Inspect both regions of that same map:
+// a failed aggregate guard can coexist with non-finite output values.
+pub(super) fn failure_indices(bytes: &[u8], len: usize) -> (Option<usize>, Option<usize>) {
+    let (values, guards) = bytes.split_at(len * 4);
+    let guard = guards.iter().position(|&b| b != 0).map(|i| i / 4);
+    let (words, _) = values.as_chunks::<4>();
+    let value = words
+        .iter()
+        .position(|&b| !f32::from_le_bytes(b).is_finite());
+    (guard, value)
+}
+
+#[test]
+fn failed_snapshot_distinguishes_guard_and_value_indices() {
+    let nan = f32::NAN.to_bits();
+    for (words, len, indices) in [
+        ([0, 0, 0, 0x8000_0000], 0, (Some(3), None)),
+        ([0, nan, 0, 0], 2, (None, Some(1))),
+        ([nan, 0, 0, 0x100], 2, (Some(1), Some(0))),
+    ] {
+        let data = bytes(&words);
+        assert!(matches!(
+            TensorReadback::decode(&data, len, words.len() - len),
+            Err(TensorError::NonFinite)
+        ));
+        assert_eq!(failure_indices(&data, len), indices);
+    }
+}
+
 #[test]
 fn every_guard_word_matters_even_for_empty_values() {
     for len in [0, 1, 5] {
