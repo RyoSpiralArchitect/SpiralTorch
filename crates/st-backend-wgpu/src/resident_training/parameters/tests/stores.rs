@@ -36,6 +36,7 @@ fn verify_store_scratch_before_creating_optimizer_pipelines() {
 #[test]
 fn store_faults_override_numerical_rejection_even_with_a_matching_vote() {
     let done = PREPARED | COMMITTED;
+    let submission = active_adamw(2, FIRST_EXHAUSTED);
     for error in [
         0,
         INVALID_TENSOR_FLAG,
@@ -52,12 +53,12 @@ fn store_faults_override_numerical_rejection_even_with_a_matching_vote() {
             .map(u32::to_le)
             .to_vec();
             assert!(matches!(
-                ResidentParameterUpdateReadback::decode(&[receipt.clone(), vec![0]], 2, 9),
+                ResidentParameterUpdateReadback::decode(&[receipt.clone(), vec![0]], &submission),
                 Err(TrainingError::InvalidReadback)
             ));
             let scalar = [receipt, vec![1f32.to_bits().to_le()], vec![0], vec![0]];
             assert!(matches!(
-                ResidentParameterScalarReadback::decode(&scalar, 2, 9, 1),
+                ResidentParameterScalarReadback::decode(&scalar, &submission, 1),
                 Err(TrainingError::InvalidReadback)
             ));
         }

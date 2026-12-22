@@ -122,7 +122,7 @@ fn advance(
         .map_err(js_error)?;
     Ok(future_to_promise(async move {
         let segment = study
-            .advance_prepared(ensure_runtime().await?, prepared)
+            .advance_prepared(ensure_runtime().await?, prepared.with_rejection_context())
             .await
             .map_err(js_error)?;
         Ok(WasmByteSegment {
