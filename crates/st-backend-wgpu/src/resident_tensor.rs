@@ -88,6 +88,7 @@ struct Kernels {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     residual_add: std::sync::OnceLock<wgpu::ComputePipeline>,
+    readback_stamp: std::sync::OnceLock<runtime::ReadbackStamp>,
     runtime: WgpuRuntime,
     attention: std::sync::OnceLock<attention::AttentionKernels>,
     attention_vjp: std::sync::OnceLock<attention::vjp::AttentionVjpKernels>,
@@ -285,6 +286,7 @@ impl TensorDevice {
             layout,
             pipeline,
             residual_add: std::sync::OnceLock::new(),
+            readback_stamp: std::sync::OnceLock::new(),
             runtime,
             attention: std::sync::OnceLock::new(),
             attention_vjp: std::sync::OnceLock::new(),
@@ -654,11 +656,12 @@ impl TensorDevice {
                 guard_words.push(*words);
             }
         }
-        let batch = runtime::ReadbackBatch::<u32>::encode_spans(
+        let batch = runtime::ReadbackBatch::<u32>::encode_snapshot(
             context,
             &spans,
             "tensor.snapshot_many",
             &mut encoder,
+            || self.readback_stamp(),
         )?;
         if !tensors.is_empty() {
             context.queue().submit(Some(encoder.finish()));
@@ -668,6 +671,12 @@ impl TensorDevice {
             layouts,
             guard_words,
         })
+    }
+
+    fn readback_stamp(&self) -> &runtime::ReadbackStamp {
+        self.0
+            .readback_stamp
+            .get_or_init(|| runtime::ReadbackStamp::new(self.runtime().context().device()))
     }
 }
 
@@ -996,27 +1005,31 @@ impl ResidentTensor {
         let (packed, guard_words) = self.snapshot_source(&mut encoder)?;
         let layout = NdLayout::contiguous(self.layout.shape())?;
         let len = self.layout.len();
-        let staging = runtime::empty_buffer::<u32>(
+        let words = len
+            .checked_add(guard_words)
+            .ok_or(TensorError::Limit("readback"))?;
+        let staging = runtime::StagingChunk::new(
             context.device(),
             "tensor.snapshot",
-            len.checked_add(guard_words)
-                .ok_or(TensorError::Limit("readback"))?,
-            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            runtime::checked_byte_len::<u32>("tensor.snapshot", words)?,
+            context.device().limits().max_buffer_size,
+            true,
         )?;
         if len > 0 {
-            encoder.copy_buffer_to_buffer(
+            staging.copy_from(
+                &mut encoder,
                 packed.values(),
                 packed.layout.offset() as u64 * 4,
-                &staging,
                 0,
                 len as u64 * 4,
             );
         }
         let flags = packed.flags();
-        encoder.copy_buffer_to_buffer(flags, 0, &staging, len as u64 * 4, flags.size());
+        staging.copy_from(&mut encoder, flags, 0, len as u64 * 4, flags.size());
+        staging.stamp(&mut encoder, self.device.readback_stamp());
         context.queue().submit(Some(encoder.finish()));
         Ok(TensorReadback {
-            staging: runtime::ReadbackLease::unpooled(staging),
+            staging,
             layout,
             guard_words,
             context: context.clone(),
@@ -1102,7 +1115,7 @@ impl TensorReadbackBatch {
 }
 
 pub struct TensorReadback {
-    staging: runtime::ReadbackLease,
+    staging: runtime::StagingChunk,
     layout: NdLayout,
     guard_words: usize,
     context: WgpuContext,
@@ -1134,11 +1147,7 @@ impl TensorReadback {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(mut self) -> Result<Vec<f32>, TensorError> {
-        let bytes = self.staging.read(
-            &self.context,
-            std::time::Duration::from_secs(30),
-            "tensor.snapshot",
-        )?;
+        let bytes = self.staging.read(&self.context, "tensor.snapshot")?;
         Self::decode(&bytes, self.layout.len(), self.guard_words)
     }
     #[cfg(target_arch = "wasm32")]

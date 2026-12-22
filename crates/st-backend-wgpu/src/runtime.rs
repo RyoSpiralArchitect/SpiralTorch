@@ -19,8 +19,10 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 
 mod readback_batch;
+mod staging;
 pub mod timestamps;
 pub use readback_batch::{read_buffers, ReadbackBatch};
+pub(crate) use staging::{ReadbackStamp, StagingChunk};
 
 #[cfg(not(target_arch = "wasm32"))]
 const READBACK_TIMEOUT: Duration = Duration::from_secs(30);

@@ -75,13 +75,26 @@ pub enum TrainingError {
     #[error("training counter or snapshot size exhausted")]
     Overflow,
     #[error(
-        "non-finite training value at stage {stage}, mask {flags:#x}; no parameters were committed"
+        "{reason} at stage {stage}, mask {flags:#x}; no parameters were committed",
+        reason = rejection_reason(*flags)
     )]
     Rejected { stage: usize, flags: u32 },
     #[error("invalid or non-finite training readback")]
     InvalidReadback,
     #[error("training shader specialization failed: {0}")]
     Shader(&'static str),
+}
+
+fn rejection_reason(flags: u32) -> &'static str {
+    // Clock limits, negative second moments and conservative arithmetic bounds
+    // can reject finite operands. Dense readbacks can also copy these bits.
+    if flags & parameters::ADAMW_REJECTION_FLAGS != 0 {
+        "training update rejected"
+    } else if flags == crate::resident_tensor::INVALID_TENSOR_FLAG {
+        "inherited guard (possible non-finite training value)"
+    } else {
+        "non-finite training value"
+    }
 }
 
 #[derive(Clone, Copy)]

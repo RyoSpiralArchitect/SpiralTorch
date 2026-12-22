@@ -464,6 +464,81 @@ class DiagnosticTests(unittest.TestCase):
                         self.assertNotIn("private-disk-error", log.getvalue() + str(caught.exception))
                         self.assertIn("OSError", log.getvalue())
 
+    def test_prepared_pair_keeps_only_the_returned_host_prefix(self):
+        code = study_method("prepared_pair")
+        stages = ["advance_first", "retain_first", "encode_first", "restore",
+                  "advance_resumed", "retain_resumed", "run_full"]
+        payloads = [("request.json", b'{ "request":1 }'), ("first-report.json", b'{"a":1}'),
+                    ("first-checkpoint.json", b'{ "cursor":1 }'), ("resumed-report.json", b'{"a":2}')]
+        counts = [1, 2, 2, 3, 3, 4, 4, None]
+        self.assertEqual(len(counts), len(stages) + 1)
+        for stop, count in zip(stages + [None], counts):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as root:
+                target = Path(root) / "version-9"
+                env = {"SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS": root}
+                calls, problem = [], RuntimeError("original rejection")
+
+                def step(name, value=None):
+                    calls.append(name)
+                    if name == stop:
+                        raise problem
+                    return value
+
+                study, restart, owner = mock.Mock(), object(), mock.Mock()
+                first, resumed = mock.Mock(report_json='{"a":1}'), mock.Mock(report_json='{"a":2}')
+                first.checkpoint.to_json.side_effect = lambda: step("encode_first", '{ "cursor":1 }')
+                study.checkpoint_from_json.side_effect = lambda saved: step("restore", restart)
+                study.advance_wgpu.side_effect = lambda n=None, *, resume=None: (
+                    step("advance_first", first) if n == 1 else step("advance_resumed", resumed))
+                study.run_wgpu.side_effect = lambda: step("run_full", "full")
+                labels = {"prepared_partial": "retain_first", "prepared_resumed": "retain_resumed"}
+                namespace = dict(API, os=SimpleNamespace(environ=env),
+                                 retain_segment=lambda label, _: step(labels[label]))
+                exec(code, namespace)
+                pair = namespace["prepared_pair"]
+                if stop is None:
+                    self.assertIs(pair(owner, 9, payloads[0][1], study), resumed)
+                    self.assertFalse(target.exists())
+                    owner.check_prepared_resume.assert_called_once_with(
+                        9, payloads[0][1], "full", first, resumed, saved='{ "cursor":1 }')
+                    self.assertEqual(study.advance_wgpu.call_args_list,
+                                     [mock.call(1), mock.call(resume=restart)])
+                    self.assertEqual(calls, stages)
+                else:
+                    with self.assertRaises(RuntimeError) as caught:
+                        pair(owner, 9, payloads[0][1], study)
+                    self.assertIs(caught.exception, problem)
+                    self.assertEqual(calls, stages[:stages.index(stop) + 1])
+                    owner.check_prepared_resume.assert_not_called()
+                    expected = dict(payloads[:count])
+                    self.assertEqual({p.name for p in target.iterdir()}, {"interrupted.json", *expected})
+                    for name, raw in expected.items():
+                        self.assertEqual((target / name).read_bytes(), raw)
+                    self.assertEqual(json.loads((target / "interrupted.json").read_bytes()), {
+                        "schema": "spiraltorch.synthetic_resume_interruption.v1", "stage": stop,
+                        "files": {name: "sha256:" + hashlib.sha256(raw).hexdigest()
+                                  for name, raw in expected.items()}})
+                resumed.checkpoint.to_json.assert_not_called()
+
+    def test_prepared_run_error_survives_disabled_or_unwritable_retention(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "version-4"
+            target.mkdir()
+            (target / "request.json").write_bytes(b"first")
+            for enabled in (False, True):
+                env = {"SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS": root} if enabled else {}
+                study = mock.Mock()
+                study.advance_wgpu.side_effect = RuntimeError("original")
+                namespace = dict(API, os=SimpleNamespace(environ=env))
+                exec(study_method("prepared_pair"), namespace)
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+                    with self.assertRaisesRegex(RuntimeError, "^original$"):
+                        namespace["prepared_pair"](self, 4, b"second", study)
+                self.assertEqual("FileExistsError" in log.getvalue(), enabled)
+                self.assertEqual((target / "request.json").read_bytes(), b"first")
+                study.advance_wgpu.assert_called_once_with(1)
+                study.run_wgpu.assert_not_called()
+
     def test_prepared_client_retains_the_full_report_once_and_does_not_retry_checkpoints(self):
         namespace = dict(assert_exact_run_resume=API["assert_exact_run_resume"], Path=Path,
                          os=SimpleNamespace(environ={}), st=mock.Mock(), runtime_identity=mock.Mock())

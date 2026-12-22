@@ -56,7 +56,7 @@ impl ByteCorpusStudy {
                 runtime,
                 None,
                 self.total_updates(),
-                true,
+                StudyOutput::Checkpoint,
                 None::<UpdateObserverFn>,
                 Some(
                     |name: &str,
