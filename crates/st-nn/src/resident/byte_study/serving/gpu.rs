@@ -218,8 +218,7 @@ async fn measure_cohort(
         if values[0].is_empty()
             || values[0].iter().any(|v| !v.is_finite())
             || values[1].len() != 1
-            || !values[1][0].is_finite()
-            || values[1][0] < 0.
+            || !valid_ce(values[1][0])
         {
             return Err(step.error("logits/loss", "non-finite or invalid serving logits/loss"));
         }

@@ -71,7 +71,13 @@ def _finite_float(value):
     return value
 
 
-def _report_differences(expected, actual):
+def _case_field(parts):
+    if len(parts) >= 3 and parts[0] == "cases" and type(parts[1]) is int:
+        return parts[2]
+    return None
+
+
+def _report_differences(expected, actual, *, sample_terminal=False):
     if expected == actual:
         return
     try:
@@ -79,37 +85,40 @@ def _report_differences(expected, actual):
                                  parse_float=_finite_float)
                        for raw in (expected, actual))
     except RecursionError:
-        yield False, {"path": "$", "kind": "analysis_limit"}
+        yield (), {"path": "$", "kind": "analysis_limit"}
         return
     except (ValueError, TypeError):
-        yield False, {"path": "$", "kind": "invalid_json"}
+        yield (), {"path": "$", "kind": "invalid_json"}
         return
 
     def compare(a, b, path, parts):
         if len(parts) > 128:
             raise RecursionError("difference traversal depth exceeded")
-        parameter = (len(parts) >= 3 and parts[0] == "cases" and type(parts[1]) is int
-                     and parts[2] == "final_parameters")
         if type(a) is not type(b):
-            yield parameter, {"path": path, "kind": "type", "expected": type(a).__name__,
-                              "actual": type(b).__name__}
+            yield parts, {"path": path, "kind": "type", "expected": type(a).__name__,
+                          "actual": type(b).__name__}
         elif isinstance(a, dict):
             if a.keys() != b.keys():
                 missing, extra = sorted(a.keys() - b.keys()), sorted(b.keys() - a.keys())
-                yield parameter, {"path": path, "kind": "keys", "missing": missing[:16],
-                                  "extra": extra[:16], "missing_count": len(missing),
-                                  "extra_count": len(extra)}
+                yield parts, {"path": path, "kind": "keys", "missing": missing[:16],
+                              "extra": extra[:16], "missing_count": len(missing),
+                              "extra_count": len(extra)}
             for key in sorted(a.keys() & b.keys()):
-                yield from compare(a[key], b[key], f"{path}.{key}", (*parts, key))
+                child = (*parts, key)
+                differences = compare(a[key], b[key], f"{path}.{key}", child)
+                if sample_terminal and len(child) == 3 and _case_field(child) in ("final_parameters", "model_json"):
+                    yield from itertools.islice(differences, 1)
+                else:
+                    yield from differences
         elif isinstance(a, list):
             if len(a) != len(b):
-                yield parameter, {"path": path, "kind": "length", "expected": len(a), "actual": len(b)}
+                yield parts, {"path": path, "kind": "length", "expected": len(a), "actual": len(b)}
             for index, (x, y) in enumerate(zip(a, b)):
                 yield from compare(x, y, f"{path}[{index}]", (*parts, index))
         elif a != b or (isinstance(a, float) and math.copysign(1., a) != math.copysign(1., b)):
-            yield parameter, {"path": path, "kind": "value",
-                              "expected": a[:160] if isinstance(a, str) else a,
-                              "actual": b[:160] if isinstance(b, str) else b}
+            yield parts, {"path": path, "kind": "value",
+                          "expected": a[:160] if isinstance(a, str) else a,
+                          "actual": b[:160] if isinstance(b, str) else b}
 
     found = False
     try:
@@ -117,10 +126,50 @@ def _report_differences(expected, actual):
             found = True
             yield item
     except RecursionError:
-        yield False, {"path": "$", "kind": "analysis_limit"}
+        yield (), {"path": "$", "kind": "analysis_limit"}
         return
     if not found:
-        yield False, {"path": "$", "kind": "serialization_only"}
+        yield (), {"path": "$", "kind": "serialization_only"}
+
+
+def _resume_log_differences(expected, actual):
+    """Bound public examples independently of the raw first-16 receipt.
+
+    Order by evidence type, not presumed causal order. Only numeric losses at
+    known structural paths may carry values; JSON keys can imitate dotted paths.
+    """
+    groups = {name: [] for name in ("training", "validation", "terminal", "other")}
+    fields = {"cases", "training", "validation", "ce", "batch_losses", "revision",
+              "final_parameters", "model_json", "mean_ce", "bits_per_byte", "target_bytes"}
+    for parts, item in _report_differences(expected, actual, sample_terminal=True):
+        field = _case_field(parts)
+        if field == "training" and len(parts) == 5 and type(parts[3]) is int and parts[4] == "ce":
+            group = "training"
+        elif (field == "validation" and len(parts) == 6 and type(parts[3]) is int
+              and parts[4] == "batch_losses" and type(parts[5]) is int):
+            group = "validation"
+        elif field in ("final_parameters", "model_json"):
+            group = "terminal"
+        else:
+            group = "other"
+        if len(groups[group]) >= 4:
+            continue
+        path = "$"
+        for part in parts[:6]:
+            if type(part) is int:
+                path += f"[{part}]"
+            elif part in fields:
+                path += f".{part}"
+            else:
+                path += ".<other>"
+                break
+        entry = {"path": path, "kind": item["kind"]}
+        if group in ("training", "validation") and item["kind"] == "value":
+            values = item["expected"], item["actual"]
+            if all(type(v) is float or (type(v) is int and abs(v) < 2**32) for v in values):
+                entry["expected"], entry["actual"] = values
+        groups[group].append(entry)
+    return [entry for group in groups.values() for entry in group]
 
 
 def exact_report_differences(expected, actual, *, limit=16):
@@ -140,10 +189,10 @@ def exact_report_difference_summary(expected, actual, *, limit=16):
     groups = {name: {"count": 0, "examples": [], "truncated": False}
               for name in ("final_parameters", "other")}
     incomplete = None
-    for parameter, item in _report_differences(expected, actual):
+    for parts, item in _report_differences(expected, actual):
         if item["kind"] in ("invalid_json", "analysis_limit"):
             incomplete = item["kind"]
-        group = groups["final_parameters" if parameter else "other"]
+        group = groups["final_parameters" if _case_field(parts) == "final_parameters" else "other"]
         group["count"] += 1
         if len(group["examples"]) < limit:
             group["examples"].append(item)
@@ -236,8 +285,8 @@ def assert_exact_resume(directory, request, *, full_report, first_report, resume
                               first_checkpoint=first_checkpoint, resumed_checkpoint=resumed_checkpoint,
                               runtime_context=runtime_context)
     raise AssertionError("exact contextual-mixture resume comparison: " + json.dumps({
-        "reports": exact_report_differences(full_report, resumed_report),
-        "checkpoints": exact_report_differences(full_checkpoint, resumed_checkpoint),
+        "reports": _resume_log_differences(full_report, resumed_report),
+        "checkpoints": _resume_log_differences(full_checkpoint, resumed_checkpoint),
     }))
 
 
@@ -250,8 +299,8 @@ def assert_exact_run_resume(directory, request, full_report, resumed_report, *,
     """
     if full_report == resumed_report:
         return
-    differences = exact_report_differences(full_report, resumed_report)
     if directory:
+        differences = exact_report_differences(full_report, resumed_report)
         first_report, first_checkpoint, resumed_checkpoint = boundaries()
         payloads = {"request.json": request, "full-report.json": full_report,
                     "resumed-report.json": resumed_report, "first-report.json": first_report,
@@ -275,4 +324,5 @@ def assert_exact_run_resume(directory, request, full_report, resumed_report, *,
         with (target / "summary.json").open("x") as stream:
             json.dump(report, stream, indent=2, allow_nan=False)
             stream.write("\n")
-    raise AssertionError("exact uninterrupted/resumed study comparison: " + json.dumps(differences))
+    raise AssertionError("exact uninterrupted/resumed study comparison: " + json.dumps(
+        _resume_log_differences(full_report, resumed_report)))

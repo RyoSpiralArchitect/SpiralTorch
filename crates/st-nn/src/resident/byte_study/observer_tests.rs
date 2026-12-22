@@ -33,19 +33,58 @@ fn forward_observer_accepts_locally_owned_state_without_running_a_future() {
 
 #[test]
 #[ignore = "Requires a separately authorized real-GPU diagnostic run"]
+fn retained_advance_reads_the_previous_owner_after_full_checkpoint() {
+    let (runtime, _) =
+        st_backend_wgpu::runtime::ensure_default_runtime_blocking("byte.retained.advance").unwrap();
+    let study = request(true);
+    let segment =
+        pollster::block_on(study.advance_with_retained_boundary(runtime.clone(), "geometry", 2))
+            .unwrap();
+    let outcome = &segment.observation.run_outcome;
+    assert_eq!(outcome["status"], "completed");
+    assert_eq!(outcome["capture_status"], "retained");
+    let terminal = segment.checkpoint.unwrap();
+    assert_eq!(terminal.completed_updates(), study.total_updates());
+    let first = pollster::block_on(study.advance(runtime.clone(), None, 1)).unwrap();
+    let resumed =
+        pollster::block_on(study.advance(runtime, Some(&first.checkpoint), study.total_updates()))
+            .unwrap();
+    let owner = segment
+        .observation
+        .boundary
+        .unwrap()
+        .snapshot()
+        .unwrap()
+        .read()
+        .unwrap();
+    assert_eq!(owner.attempted_revision(), 1);
+    assert!(owner.adamw_state().is_some());
+    assert_eq!(
+        owner.to_json().unwrap(),
+        study
+            .case_checkpoint(&first.checkpoint, "geometry")
+            .unwrap()
+            .to_json()
+            .unwrap()
+    );
+    assert_eq!(outcome["report"], resumed.report);
+    assert_eq!(
+        terminal.to_json().unwrap(),
+        resumed.checkpoint.to_json().unwrap()
+    );
+}
+
+#[test]
+#[ignore = "Requires a separately authorized real-GPU diagnostic run"]
 fn forward_diagnostic_captures_before_second_backward_and_reads_after_model_drop() {
     let (runtime, _) =
         st_backend_wgpu::runtime::ensure_default_runtime_blocking("byte.forward.diagnostic")
             .unwrap();
     let study = request(true);
-    let observation = pollster::block_on(study.run_with_forward_diagnostic(
-        runtime,
-        None,
-        "frozen",
-        2,
-        crate::resident::BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_BYTES,
-    ))
-    .unwrap();
+    let budget = study.forward_comparison_capture_bytes("frozen").unwrap();
+    let observation =
+        pollster::block_on(study.run_with_forward_diagnostic(runtime, None, "frozen", 2, budget))
+            .unwrap();
     assert_eq!(observation.run_outcome["status"], "completed");
     assert_eq!(
         observation.run_outcome["capture_status"],
@@ -55,6 +94,10 @@ fn forward_diagnostic_captures_before_second_backward_and_reads_after_model_drop
     let original = observation.run_outcome.to_string();
     drop(study);
     let diagnostic = observation.diagnostic.unwrap().read().unwrap();
+    assert_eq!(diagnostic.captured_bytes, budget);
+    assert!(
+        diagnostic.to_json().unwrap().len() <= ByteCorpusStudy::FORWARD_COMPARISON_MAX_JSON_BYTES
+    );
     assert_eq!(diagnostic.parameter_revision, 1);
     assert_eq!(diagnostic.graphs.len(), 6);
     for graph in diagnostic.graphs {

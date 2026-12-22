@@ -15,6 +15,142 @@ fn bind(mut request: Value, clip: Value) -> Value {
 }
 
 #[test]
+fn prepared_contextual_advance_owns_exact_checked_models_and_histories() {
+    let design = designs().pop().unwrap();
+    let request = bind(wrap(design, recipe()), active()).to_string();
+    let study = ByteCorpusStudy::from_json(request.as_bytes()).unwrap();
+    let mut saved = synthetic(&study, 1);
+    assert_eq!(saved.cases.len(), 25);
+    saved.cases[23].training[0].ce = -0.0;
+    saved.cases[23].validation[0].batch_losses[0] = f32::from_bits(1);
+    let original = saved.to_json().unwrap();
+    let prepared = study.prepare_advance(Some(&saved), 2).unwrap();
+    assert_eq!(saved.to_json().unwrap(), original);
+    assert_eq!((prepared.start, prepared.stop_after), (1, 2));
+    study.check_prepared(&prepared).unwrap();
+
+    // Request identity is over the original bytes, not equivalent decoded JSON.
+    let other = ByteCorpusStudy::from_json(format!(" {request}").as_bytes()).unwrap();
+    assert!(other.check_prepared(&prepared).is_err());
+    let cases = prepared.restored.unwrap();
+    assert_eq!(cases.len(), saved.cases.len());
+    for (case, expected) in cases.iter().zip(&saved.cases) {
+        assert_eq!(case.model.to_json().unwrap(), expected.model_json);
+        assert_eq!(case.model.attempted_revision(), 1);
+        assert!(case.model.adamw_state().is_some());
+    }
+    saved.cases.last_mut().unwrap().model_json.clear();
+    assert!(study.prepare_advance(Some(&saved), 2).is_err());
+    drop(saved);
+    assert_eq!(cases[23].training[0].ce.to_bits(), (-0.0f32).to_bits());
+    assert_eq!(cases[23].validation[0].batch_losses[0].to_bits(), 1);
+}
+
+#[test]
+fn captured_contextual_models_bind_readback_clock_and_noop_optimizer() {
+    let request = bind(wrap(designs().pop().unwrap(), recipe()), active());
+    let study = ByteCorpusStudy::from_json(request.to_string().as_bytes()).unwrap();
+    let saved = synthetic(&study, 1);
+    let r = &study.request;
+    for (case, record) in r.cases.iter().zip(&saved.cases) {
+        let values: Vec<_> = case.parameters.iter().map(|p| p.values.clone()).collect();
+        let prior = ByteDecoderCheckpoint::from_json(&record.model_json).unwrap();
+        let observed = r
+            .checked_final_model(
+                case,
+                1,
+                Some(&prior),
+                &values,
+                FinalModel::Save {
+                    unchanged: Some(&prior),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, record.model_json);
+        assert!(r
+            .checked_final_model(case, 1, Some(&prior), &values, FinalModel::ReportOnly)
+            .unwrap()
+            .is_none());
+    }
+
+    let case = &r.cases[23];
+    let values: Vec<_> = case.parameters.iter().map(|p| p.values.clone()).collect();
+    let json = &saved.cases[23].model_json;
+    let prior = ByteDecoderCheckpoint::from_json(json).unwrap();
+    let mut record: Value = serde_json::from_str(json).unwrap();
+    record["optimizer"]["slots"][0]["steps"] = json!(0);
+    let stale = ByteDecoderCheckpoint::from_json(&record.to_string()).unwrap();
+    let mut different = values.clone();
+    different[0][0] = f32::from_bits(different[0][0].to_bits() ^ 1);
+    let frozen = case
+        .parameters
+        .iter()
+        .position(|p| case.parameter_frozen(&p.name))
+        .unwrap();
+    record["optimizer"]["slots"][frozen]["steps"] = json!(1);
+    record["optimizer"]["slots"][0]["steps"] = json!(1);
+    let thawed = ByteDecoderCheckpoint::from_json(&record.to_string()).unwrap();
+    record["optimizer"]["slots"][frozen]["steps"] = json!(0);
+    record["optimizer"]["beta1"] = json!(0.5);
+    let foreign = ByteDecoderCheckpoint::from_json(&record.to_string()).unwrap();
+    for output in [FinalModel::ReportOnly, FinalModel::Save { unchanged: None }] {
+        let verify = |cursor, snapshot: Option<&ByteDecoderCheckpoint>, words: &[Vec<f32>]| {
+            r.checked_final_model(case, cursor, snapshot, words, output)
+        };
+        assert!(verify(1, None, &values).is_err());
+        assert!(verify(2, Some(&prior), &values).is_err());
+        assert!(verify(1, Some(&stale), &values).is_err());
+        assert!(verify(1, Some(&thawed), &values).is_err());
+        assert!(verify(1, Some(&foreign), &values).is_err());
+        assert!(verify(1, Some(&prior), &different).is_err());
+    }
+    record["optimizer"]["beta1"] = recipe()["beta1"].clone();
+    record["optimizer"]["slots"][0]["first"][0] = json!(0.25);
+    let changed = ByteDecoderCheckpoint::from_json(&record.to_string()).unwrap();
+    r.checked_final_model(
+        case,
+        1,
+        Some(&changed),
+        &values,
+        FinalModel::Save { unchanged: None },
+    )
+    .unwrap();
+    assert!(r
+        .checked_final_model(
+            case,
+            1,
+            Some(&changed),
+            &values,
+            FinalModel::Save {
+                unchanged: Some(&prior)
+            }
+        )
+        .is_err());
+}
+
+#[test]
+fn only_stateless_reports_can_omit_the_second_readback() {
+    let design = designs().remove(0);
+    for request in [
+        design.clone(),
+        bind(wrap(design, json!({"kind":"stateless_sgd.v1"})), active()),
+    ] {
+        let study = ByteCorpusStudy::from_json(request.to_string().as_bytes()).unwrap();
+        let r = &study.request;
+        let case = &r.cases[0];
+        let values: Vec<_> = case.parameters.iter().map(|p| p.values.clone()).collect();
+        assert!(r
+            .checked_final_model(case, 1, None, &values, FinalModel::ReportOnly)
+            .unwrap()
+            .is_none());
+        assert!(r
+            .checked_final_model(case, 1, None, &values, FinalModel::Save { unchanged: None })
+            .is_err());
+    }
+}
+
+#[test]
 fn explicit_clipping_is_orthogonal_to_all_geometry_designs_and_optimizers() {
     for design in designs() {
         let legacy = ByteCorpusStudy::from_json(design.to_string().as_bytes()).unwrap();

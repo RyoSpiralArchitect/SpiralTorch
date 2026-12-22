@@ -14,6 +14,9 @@ use st_backend_wgpu::{
 pub(crate) struct AttentionTape {
     qkv: GraphForward,
     output: GraphForward,
+    // Opt-in only: the output graph replaces its input on the next forward.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    merged: Option<ResidentTensor>,
     heads: [ResidentTensor; 3],
     z_bias: Option<ResidentTensor>,
     pair_bias: Option<ResidentTensor>,
@@ -22,6 +25,11 @@ pub(crate) struct AttentionTape {
 impl AttentionTape {
     pub(crate) fn prediction(&self) -> &ResidentTensor {
         self.output.prediction()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::resident) fn retained_heads(&self) -> (&ResidentTensor, Option<&ResidentTensor>) {
+        (self.qkv.prediction(), self.merged.as_ref())
     }
 }
 
@@ -36,6 +44,8 @@ pub(crate) struct AttentionAutograd {
     qkv: ResidentGraphAutograd,
     output: ResidentGraphAutograd,
     spec: AttentionSpec,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::resident) retain_merged_for_test: bool,
 }
 
 impl AttentionAutograd {
@@ -55,6 +65,8 @@ impl AttentionAutograd {
             qkv: ResidentGraphAutograd::new(runtime.clone(), qkv, tile, kernel, accumulation)?,
             output: ResidentGraphAutograd::new(runtime, output, tile, kernel, accumulation)?,
             spec: plan.spec,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            retain_merged_for_test: false,
         })
     }
 
@@ -166,6 +178,8 @@ impl AttentionAutograd {
         Ok(AttentionTape {
             qkv,
             output: self.output.forward()?,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            merged: self.retain_merged_for_test.then_some(merged),
             heads,
             z_bias: z_bias.cloned(),
             pair_bias: pair_bias.cloned(),

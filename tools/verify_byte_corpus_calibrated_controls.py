@@ -49,13 +49,11 @@ def validate_report(report, request, request_hash, cursor):
                 and resume.exact(row["parameter_scalars"], sum(len(p["values"]) for p in spec["parameters"]))
                 and resume.exact(row["trainable_parameter_scalars"], study.trainable_scalars(spec)), "request-derived parameter counts")
         require(resume.exact([p["revision"] for p in row["training"]], list(range(1, cursor + 1))), "request-derived complete training history")
-        for point in row["training"]:
-            bits([point["ce"]])
+        study.check_case_losses(row)
         require(resume.exact([p["revision"] for p in row["validation"]], revisions), "request-derived evaluation schedule")
         for point in row["validation"]:
             losses = point["batch_losses"]
             require(len(losses) == len(request["validation_batches"]), "request-derived evaluation coverage")
-            bits(losses)
             require(resume.exact(point["target_bytes"], request["config"]["batch"] * request["config"]["steps"] * len(losses)), "request-derived target count")
             mean = math.fsum(losses) / len(losses)
             study.close([point["mean_ce"], point["bits_per_byte"]], [mean, mean / math.log(2)], "evaluation aggregation")

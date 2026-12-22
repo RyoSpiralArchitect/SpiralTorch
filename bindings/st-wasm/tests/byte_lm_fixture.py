@@ -11,7 +11,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 from test_byte_corpus_study import fixture as study_fixture, study
-from test_verify_byte_corpus_resume import fixture as resume_fixture
+from test_verify_byte_corpus_resume import fixture as resume_fixture, parameter_observation
 
 
 def fixture():
@@ -58,6 +58,8 @@ def fixture():
                      expected_indices={case["name"]: 1 if i == 0 else 0
                                        for i, case in enumerate(request["cases"])})
     return dict(request_json=raw.decode(), checkpoint_json=study.encoded(checkpoint).decode(),
+                forward_parameters=parameter_observation(checkpoint),
+                swapped_qkv_axes=parameter_observation(checkpoint, swap_qkv_axes=True),
                 case_names=[case["name"] for case in request["cases"]],
                 serving=dict(gate_json=study.encoded(gate).decode()), selection=selection)
 

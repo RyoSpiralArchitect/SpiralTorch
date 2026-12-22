@@ -62,16 +62,7 @@ impl CaptureLayout {
             .iter()
             .map(|l| l.shape().to_vec())
             .collect();
-        let flags = definition
-            .stages()
-            .len()
-            .checked_add(4)
-            .ok_or(TrainingError::Overflow)?;
-        let lengths: Vec<_> = [flags, 1]
-            .into_iter()
-            .chain(definition.parameters().iter().map(|p| p.values.len()))
-            .chain(definition.layouts().iter().map(|l| l.len()))
-            .collect();
+        let lengths: Vec<_> = definition.forward_diagnostic_lengths().collect();
         let bytes = capture_bytes(&lengths, max_bytes)?;
         Ok(Self {
             parameter_shapes,

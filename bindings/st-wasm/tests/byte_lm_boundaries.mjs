@@ -51,9 +51,45 @@ export async function cpuChecks(M, fixture) {
   }
   checks.push('Rust-owned explicit clipping metadata');
   const checkpoint = study.checkpointFromJson(fixture.checkpoint_json);
+  const selectedCase = fixture.case_names[0];
+  study.validateRetainedAdvance(selectedCase, 2);
+  for (const update of [0, 1, 3, -1, 1.5, NaN, true, '2']) {
+    await bad('invalid retained advance cursor', () => study.validateRetainedAdvance(selectedCase, update));
+  }
+  await bad('unknown retained case', () => study.validateRetainedAdvance('unknown', 2), /unknown retained/);
+  await bad('non-string retained case', () => study.validateRetainedAdvance(trap, 2), /bounded primitive string/);
+  const initial = JSON.parse(study.caseCheckpointJson(checkpoint, selectedCase));
+  assert(initial.attempted_revision === '0', 'wrong selected owner revision');
+  await bad('unknown owner', () => study.caseCheckpointJson(checkpoint, 'unknown'), /unknown study case/);
+  checks.push('Rust retained advance selection and owner export');
+  const comparison = fixture.forward_parameters;
+  assert(study.forwardComparisonCaptureBytes(selectedCase) === JSON.parse(comparison.capture_json).captured_bytes,
+    'Rust graph sizing differs from the saved capture');
+  await bad('unknown comparison case', () => study.forwardComparisonCaptureBytes('unknown'), /unknown forward comparison/);
+  await bad('non-string comparison case', () => study.forwardComparisonCaptureBytes(trap), /bounded primitive string/);
+  const compare = (capture) => study.compareForwardParameters(checkpoint,
+    comparison.observation_json, comparison.expected_sha256, comparison.outcome_json, capture);
+  const difference = JSON.parse(compare(comparison.capture_json));
+  assert(difference.reference_relation === 'same_cursor_reference' && difference.run_status === 'error' &&
+    difference.execution_counts.submitted_forward === '2' &&
+    difference.execution_counts.submitted_backwards_at_capture === '0' &&
+    difference.execution_counts.graph_parameter_revision === '1' &&
+    difference.release_ready === false && difference.word_differences === 1 &&
+    difference.mismatches.length === 1 && difference.mismatches[0].model_slot === 4 &&
+    difference.mismatches[0].parameter === 'block.0.qkv.weight' &&
+    difference.mismatches[0].first_flat_index === 3 &&
+    JSON.stringify(difference.direct_model_slots_not_compared) === '[0,1]',
+  'Rust forward binding comparison missed the synthetic QKV bit');
+  await bad('changed capture bytes', () => compare(comparison.capture_json + ' '), /files differ/);
+  const swapped = fixture.swapped_qkv_axes;
+  await bad('repinned QKV with swapped axes', () => study.compareForwardParameters(checkpoint,
+    swapped.observation_json, swapped.expected_sha256, swapped.outcome_json, swapped.capture_json),
+  /activation layout/);
+  await bad('coercible capture', () => compare(trap), /bounded primitive string/);
   const foreign = M.ByteCorpusStudy.fromJson(fixture.request_json + ' ');
   const foreignCheckpoint = /checkpoint schema, request identity, cursor or case count differs/;
   await bad('foreign checkpoint request', () => foreign.checkpointFromJson(fixture.checkpoint_json), foreignCheckpoint);
+  await bad('foreign owner export', () => foreign.caseCheckpointJson(checkpoint, selectedCase), foreignCheckpoint);
   foreign.free();
   const name = fixture.case_names[0];
   const artifact = study.caseArtifact(checkpoint, name, 'fixed_window_frozen.v1');
@@ -73,6 +109,10 @@ export async function cpuChecks(M, fixture) {
   assert(gate.schemaVersion === 2 && gate.cohortNames.length >= 2, 'missing cohort API');
   await bad('gate JSON object', () => M.ByteCorpusServingGate.fromJson(JSON.parse(fixture.serving.gate_json)));
   if (typeof study.advanceWebGpu === 'function') {
+    await bad('unavailable retained cursor', () => study.advanceWebGpuWithRetainedBoundary(selectedCase, 1),
+      /after the first/);
+    await bad('unknown retained case', () => study.advanceWebGpuWithRetainedBoundary('unknown', 2),
+      /unknown retained advance case/);
     for (const value of ['1', true, 0.5, -1, NaN, Infinity, 2 ** 32 + 1, trap]) {
       const expected = typeof value === 'number'
         ? /stop_after must be a finite nonnegative u32 integer/

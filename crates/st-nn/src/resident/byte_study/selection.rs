@@ -11,20 +11,24 @@ pub struct ByteCorpusCheckpointSelection {
     pub report: Value,
 }
 
-fn extends(previous: &CaseCheckpoint, next: &CaseCheckpoint) -> bool {
-    previous.training.len() <= next.training.len()
-        && previous.validation.len() <= next.validation.len()
+pub(super) fn extends_history<'a>(
+    previous: &CaseCheckpoint,
+    training: &[TrainingPoint],
+    validation: impl ExactSizeIterator<Item = (u32, &'a [f32])>,
+) -> bool {
+    previous.training.len() <= training.len()
+        && previous.validation.len() <= validation.len()
         && previous
             .training
             .iter()
-            .zip(&next.training)
+            .zip(training)
             .all(|(a, b)| a.revision == b.revision && a.ce.to_bits() == b.ce.to_bits())
         && previous
             .validation
             .iter()
-            .zip(&next.validation)
-            .all(|(a, b)| {
-                a.revision == b.revision && policy::same_bits(&a.batch_losses, &b.batch_losses)
+            .zip(validation)
+            .all(|(a, (revision, losses))| {
+                a.revision == revision && policy::same_bits(&a.batch_losses, losses)
             })
 }
 
@@ -69,11 +73,15 @@ impl ByteCorpusStudy {
             if index > 0 {
                 let previous = checkpoints[index - 1];
                 if previous.completed_updates >= checkpoint.completed_updates
-                    || previous
-                        .cases
-                        .iter()
-                        .zip(&checkpoint.cases)
-                        .any(|(a, b)| !extends(a, b))
+                    || previous.cases.iter().zip(&checkpoint.cases).any(|(a, b)| {
+                        !extends_history(
+                            a,
+                            &b.training,
+                            b.validation
+                                .iter()
+                                .map(|p| (p.revision, p.batch_losses.as_slice())),
+                        )
+                    })
                 {
                     return Err("selection needs increasing cursors and unchanged all-case history prefixes".into());
                 }
@@ -83,21 +91,16 @@ impl ByteCorpusStudy {
                 .last()
                 .filter(|p| p.revision == checkpoint.completed_updates)
                 .ok_or("selection score does not describe the saved model revision")?;
-            let mean_ce = point
-                .batch_losses
-                .iter()
-                .map(|&v| f64::from(v))
-                .sum::<f64>()
-                / point.batch_losses.len() as f64;
-            if mean_ce < best_ce {
+            let score = point.summary(&self.request);
+            if score.mean_ce < best_ce {
                 best = index;
-                best_ce = mean_ce;
+                best_ce = score.mean_ce;
             }
             candidates.push(json!({
                 "completed_updates":checkpoint.completed_updates,
                 "study_checkpoint_sha256":format!("{:x}", Sha256::digest(json.as_bytes())),
-                "mean_ce":mean_ce, "bits_per_byte":mean_ce / std::f64::consts::LN_2,
-                "target_bytes":self.request.config.batch * self.request.config.steps * point.batch_losses.len()
+                "mean_ce":score.mean_ce, "bits_per_byte":score.bits_per_byte,
+                "target_bytes":score.target_bytes
             }));
         }
         let artifact = self.case_artifact(checkpoints[best], case_name, policy)?;

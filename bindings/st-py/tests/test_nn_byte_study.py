@@ -25,7 +25,7 @@ from test_byte_corpus_fisher import fixture as fisher_fixture
 from test_byte_corpus_headwise import fixture as headwise_fixture
 from test_byte_corpus_mixture import fixture as mixture_fixture
 from test_byte_corpus_query import fixture as query_fixture
-from test_verify_byte_corpus_resume import fixture as resume_fixture
+from test_verify_byte_corpus_resume import fixture as resume_fixture, parameter_observation
 from test_byte_corpus_optimizer import wrap as optimizer_request, recipe as optimizer_recipe
 from test_byte_corpus_gradient_clip import bind as clipping_request, learning_design
 from byte_study_diagnostics import (
@@ -142,6 +142,14 @@ class StudyPortable(unittest.TestCase):
                     case["validation"].append({"revision": cursor, "batch_losses": [1.0]})
             records.append(record)
         checkpoints = [study.checkpoint_from_json(protocol.encoded(r)) for r in records]
+        for field in ("training", "validation"):
+            invalid = copy.deepcopy(records[1])
+            if field == "training":
+                invalid["cases"][1]["training"][0]["ce"] = -(2.0**-149)
+            else:
+                invalid["cases"][0]["validation"][-1]["batch_losses"][0] = -1.0
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "history"):
+                study.checkpoint_from_json(protocol.encoded(invalid))
         artifact, report_json = study.select_checkpoint(checkpoints, "plain", policy="fixed_window_frozen.v1")
         report = json.loads(report_json)
         self.assertEqual(report["selected"]["completed_updates"], 2)
@@ -234,7 +242,7 @@ class StudyPortable(unittest.TestCase):
                 getattr(st.nn, name)()
         self.assertEqual(st.nn.BYTE_CORPUS_STUDY_MAX_BYTES, 64 * 1024 * 1024)
         self.assertIn("BYTE_CORPUS_STUDY_MAX_BYTES", namespace)
-        for method in ("case_checkpoint", "select_checkpoint", "gradient_clip_recipe_json"):
+        for method in ("case_checkpoint", "select_checkpoint", "gradient_clip_recipe_json", "compare_forward_parameters"):
             self.assertIn(method, {n.name for n in classes["_NnByteCorpusStudy"].body
                                   if isinstance(n, ast.FunctionDef)})
 
@@ -276,6 +284,63 @@ class StudyPortable(unittest.TestCase):
                 call(-1)
         with self.assertRaises(ValueError):
             study.checkpoint_from_json("{}")
+
+    def test_retained_advance_preflight_without_reference_or_device(self):
+        raw = fixture()[0]
+        study = st.nn.ByteCorpusStudy.from_json(raw)
+        case = json.loads(raw)["cases"][0]["name"]
+        self.assertIsNone(study.validate_retained_advance(case, 2))
+        for call in (study.validate_retained_advance, study.advance_wgpu_with_retained_boundary):
+            for invalid in (0, 1, 3):
+                with self.assertRaisesRegex(ValueError, "after the first"):
+                    call(case, invalid)
+            with self.assertRaisesRegex(ValueError, "unknown retained advance case"):
+                call("not-a-study-case", 2)
+            for value in (True, 1.5, "1"):
+                with self.assertRaises(TypeError):
+                    call(case, value)
+            with self.assertRaises(OverflowError):
+                call(case, -1)
+
+    def test_forward_parameter_comparison_without_device(self):
+        study = st.nn.ByteCorpusStudy.from_json(fixture()[0])
+        record = resume_fixture()[5]
+        record["request_sha256"] = study.request_sha256
+        saved = study.checkpoint_from_json(protocol.encoded(record))
+        data = parameter_observation(record)
+        budget = study.forward_comparison_capture_bytes("plain")
+        self.assertEqual(budget, json.loads(data["capture_json"])["captured_bytes"])
+        study.validate_forward_diagnostic("plain", 2, max_bytes=budget)
+        with self.assertRaisesRegex(ValueError, "unknown forward comparison case"):
+            study.forward_comparison_capture_bytes("unknown")
+        before = saved.to_json()
+        result = json.loads(study.compare_forward_parameters(saved, **data))
+        self.assertEqual(result["word_differences"], 1)
+        self.assertEqual(result["mismatches"], [dict(graph="block.0.attention.qkv", model_slot=4,
+            parameter="block.0.qkv.weight", word_differences=1, first_flat_index=3, signed_zero_only=0)])
+        self.assertEqual(result["direct_model_slots_not_compared"], [0, 1])
+        self.assertEqual(result["reference_relation"], "same_cursor_reference")
+        self.assertEqual(result["execution_counts"], dict(submitted_forward="3",
+            submitted_backwards_at_capture="1", graph_parameter_revision="2"))
+        self.assertEqual(result["run_status"], "error")
+        self.assertFalse(result["release_ready"])
+        for field in data:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                study.compare_forward_parameters(saved, **{**data, field: data[field] + " "})
+        with self.assertRaisesRegex(ValueError, "activation layout"):
+            study.compare_forward_parameters(saved, **parameter_observation(record, swap_qkv_axes=True))
+        # Same model revision, valid hashes and a real checkpoint reference,
+        # but the original capture was not taken immediately after resume.
+        outcome = json.loads(data["outcome_json"])
+        outcome.update(start_after_update=1, resume_checkpoint_json_sha256=hashlib.sha256(before.encode()).hexdigest())
+        data["outcome_json"] = json.dumps(outcome)
+        receipt = json.loads(data["observation_json"])
+        receipt["files"]["run-outcome.json"] = hashlib.sha256(data["outcome_json"].encode()).hexdigest()
+        data["observation_json"] = json.dumps(receipt)
+        data["expected_sha256"] = hashlib.sha256(data["observation_json"].encode()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "submission differs"):
+            study.compare_forward_parameters(saved, **data)
+        self.assertEqual(saved.to_json(), before)
 
     def test_checkpoint_transport_and_foreign_rejection_without_device(self):
         raw = fixture()[0]
@@ -445,6 +510,8 @@ class StudyPortable(unittest.TestCase):
         for call in (study.run_wgpu, study.advance_wgpu):
             with self.assertRaisesRegex(NotImplementedError, "wgpu"):
                 call()
+        with self.assertRaisesRegex(NotImplementedError, "wgpu"):
+            study.advance_wgpu_with_retained_boundary("plain", 2)
 
 
 @unittest.skipUnless(os.environ.get("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS") == "1", "real WGPU opt-in")

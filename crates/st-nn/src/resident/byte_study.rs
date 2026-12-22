@@ -1,5 +1,6 @@
 //! Bounded matched corpus studies with request-bound, all-case resume.
 //! Native and browser clients share model math, data order and acceptance gates.
+use super::byte_decoder::valid_ce;
 #[cfg(feature = "wgpu")]
 use crate::resident::{ResidentByteDecoder, ResidentByteDecoderForward, ResidentByteDecoderVjp};
 use crate::{
@@ -62,13 +63,16 @@ pub use artifact::{
 #[cfg(feature = "wgpu")]
 pub use artifact::{ResidentByteInference, ResidentByteInferenceForward};
 #[cfg(feature = "wgpu")]
-pub use boundary::ByteCorpusBoundaryObservation;
+pub use boundary::{ByteCorpusBoundaryObservation, ByteCorpusBoundarySegmentObservation};
 pub use calibration::{ByteCorpusBiasCalibration, ByteCorpusPreparedBiasStudy};
 #[cfg(feature = "wgpu")]
 pub use embedding_probe::{ByteEmbeddingObservation, ByteEmbeddingViews};
 pub use embedding_probe::{ByteEmbeddingProbe, ByteEmbeddingSelection};
 #[cfg(feature = "wgpu")]
-pub use forward_diagnostic::ByteCorpusForwardDiagnosticObservation;
+pub use forward_diagnostic::{
+    ByteCorpusFeedVjpReadback, ByteCorpusForwardDiagnosticObservation,
+    ByteCorpusResidualSegmentObservation,
+};
 #[cfg(feature = "wgpu")]
 pub use generation::ByteCorpusGeneration;
 pub use headwise::ByteCorpusHeadwiseControls;
@@ -118,6 +122,23 @@ pub struct ByteCorpusStudySegment {
     pub checkpoint: ByteCorpusStudyCheckpoint,
 }
 
+/// Owned, single-use preflight for a study advance. No device is acquired.
+/// The checked models and histories can outlive the client's checkpoint handle.
+#[cfg(any(feature = "wgpu", test))]
+pub struct ByteCorpusPreparedAdvance {
+    request_sha256: String,
+    start: usize,
+    stop_after: usize,
+    restored: Option<Vec<RestoredCase>>,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+struct RestoredCase {
+    model: ByteDecoderCheckpoint,
+    training: Vec<TrainingPoint>,
+    validation: Vec<EvaluationPoint>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CaseCheckpoint {
@@ -131,14 +152,37 @@ struct CaseCheckpoint {
 #[serde(deny_unknown_fields)]
 struct TrainingPoint {
     revision: u32,
+    #[serde(deserialize_with = "loss_word")]
     ce: f32,
+}
+
+fn loss_word<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f32, D::Error> {
+    if !d.is_human_readable() {
+        return f32::deserialize(d);
+    }
+    // The public checkpoint also supports owned serde_json::Value inputs.
+    let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+    super::portable::float32_word(&raw, "cross entropy")
+}
+
+fn loss_words<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<f32>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Loss(#[serde(deserialize_with = "loss_word")] f32);
+    Ok(Vec::<Loss>::deserialize(d)?
+        .into_iter()
+        .map(|v| v.0)
+        .collect())
 }
 
 #[cfg(any(feature = "wgpu", test))]
 impl TrainingPoint {
     fn from_accepted_update(expected: usize, revision: u64, ce: f32) -> Result<Self> {
-        if revision != u64::try_from(expected)? || !ce.is_finite() {
-            return Err("unexpected revision or non-finite training loss".into());
+        if revision != u64::try_from(expected)? {
+            return Err("unexpected training revision".into());
+        }
+        if !valid_ce(ce) {
+            return Err("non-finite or negative training loss".into());
         }
         Ok(Self {
             revision: revision.try_into()?,
@@ -165,18 +209,35 @@ async fn run_accepted_updates<S, B, U>(
 #[serde(deny_unknown_fields)]
 struct EvaluationPoint {
     revision: u32,
+    #[serde(deserialize_with = "loss_words")]
     batch_losses: Vec<f32>,
 }
 
-#[cfg(feature = "wgpu")]
+struct EvaluationSummary {
+    mean_ce: f64,
+    bits_per_byte: f64,
+    target_bytes: usize,
+}
+
 impl EvaluationPoint {
-    fn report(&self, r: &Request) -> Value {
-        // Recompute f64 summaries from the original f32 readbacks on both paths.
-        let mean = self.batch_losses.iter().map(|&v| f64::from(v)).sum::<f64>()
+    // Training, resume and saved-model selection all score the same f32
+    // readbacks in batch order. The checked request guarantees a nonempty set.
+    fn summary(&self, r: &Request) -> EvaluationSummary {
+        let mean_ce = self.batch_losses.iter().map(|&v| f64::from(v)).sum::<f64>()
             / self.batch_losses.len() as f64;
+        EvaluationSummary {
+            mean_ce,
+            bits_per_byte: mean_ce / std::f64::consts::LN_2,
+            target_bytes: r.config.batch * r.config.steps * self.batch_losses.len(),
+        }
+    }
+
+    #[cfg(any(feature = "wgpu", test))]
+    fn report(&self, r: &Request) -> Value {
+        let score = self.summary(r);
         json!({"revision":self.revision,"batch_losses":self.batch_losses,
-            "mean_ce":mean,"bits_per_byte":mean / std::f64::consts::LN_2,
-            "target_bytes":r.config.batch * r.config.steps * self.batch_losses.len()})
+            "mean_ce":score.mean_ce,"bits_per_byte":score.bits_per_byte,
+            "target_bytes":score.target_bytes})
     }
 }
 
@@ -579,13 +640,86 @@ async fn evaluate(model: &mut ResidentByteDecoder, r: &Request) -> Result<Evalua
     }
     let values = read_many(model, &losses).await?;
     let losses: Vec<_> = values.iter().map(|v| v[0]).collect();
-    if losses.iter().any(|v| !v.is_finite()) {
-        return Err("non-finite validation loss".into());
+    if losses.iter().any(|&ce| !valid_ce(ce)) {
+        return Err("non-finite or negative validation loss".into());
     }
     Ok(EvaluationPoint {
         revision: model.parameter_snapshot().revision().try_into()?,
         batch_losses: losses,
     })
+}
+
+#[cfg(any(feature = "wgpu", test))]
+impl Case {
+    fn check_readback(&self, values: &[Vec<f32>], cursor: usize) -> Result<()> {
+        if self.parameters.len() != values.len() {
+            return Err("parameter readback count differs from request".into());
+        }
+        for (parameter, actual) in self.parameters.iter().zip(values) {
+            if parameter.values.len() != actual.len() {
+                return Err("parameter readback length differs from request".into());
+            }
+            if (cursor == 0 || self.parameter_frozen(&parameter.name))
+                && !policy::same_bits(&parameter.values, actual)
+            {
+                if cursor == 0 {
+                    return Err("compiled parameter order or initial values differ".into());
+                }
+                return Err("frozen geometry/router changed during the study".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "wgpu", test))]
+#[derive(Clone, Copy)]
+enum FinalModel<'a> {
+    ReportOnly,
+    Save {
+        unchanged: Option<&'a ByteDecoderCheckpoint>,
+    },
+}
+
+#[cfg(any(feature = "wgpu", test))]
+impl Request {
+    fn checked_final_model(
+        &self,
+        case: &Case,
+        cursor: usize,
+        checkpoint: Option<&ByteDecoderCheckpoint>,
+        reported: &[Vec<f32>],
+        output: FinalModel<'_>,
+    ) -> Result<Option<String>> {
+        // Report-only SGD needs no second read. AdamW already takes one
+        // to report its moments; check it before publishing either result.
+        let Some(checkpoint) = checkpoint else {
+            return if matches!(output, FinalModel::ReportOnly)
+                && self.optimizer().config()?.is_none()
+            {
+                Ok(None)
+            } else {
+                Err("missing model checkpoint".into())
+            };
+        };
+        if checkpoint.attempted_revision() != cursor as u64 {
+            return Err("captured model revision differs from study cursor".into());
+        }
+        self.optimizer()
+            .validate_model(case, checkpoint, cursor.try_into()?)?;
+        let FinalModel::Save { unchanged } = output else {
+            checkpoint.check_report_readback(reported)?;
+            return Ok(None);
+        };
+        let json = checkpoint.to_json_matching_readback(reported)?;
+        if let Some(previous) = unchanged {
+            // Compare canonical models, not the caller's JSON formatting.
+            if previous.to_json()? != json {
+                return Err("model or optimizer changed without an update".into());
+            }
+        }
+        Ok(Some(json))
+    }
 }
 
 impl ByteCorpusStudy {
@@ -696,6 +830,28 @@ impl ByteCorpusStudy {
         revision.is_multiple_of(self.request.checkpoint_every) || revision == self.total_updates()
     }
 
+    // Both checkpoint and report histories must cover the entire claimed
+    // interval. Matching a saved prefix alone says nothing about the suffix.
+    fn history_matches<'a>(
+        &self,
+        cursor: usize,
+        training: &[TrainingPoint],
+        mut validation: impl Iterator<Item = (u32, &'a [f32])>,
+    ) -> bool {
+        let mut expected = (0..=cursor).filter(|&n| self.evaluation_boundary(n));
+        training.len() == cursor
+            && training
+                .iter()
+                .enumerate()
+                .all(|(i, point)| point.revision as usize == i + 1 && valid_ce(point.ce))
+            && validation.all(|(revision, losses)| {
+                expected.next() == Some(revision as usize)
+                    && losses.len() == self.request.validation_batches.len()
+                    && losses.iter().copied().all(valid_ce)
+            })
+            && expected.next().is_none()
+    }
+
     fn checked_models(
         &self,
         checkpoint: &ByteCorpusStudyCheckpoint,
@@ -708,28 +864,19 @@ impl ByteCorpusStudy {
         {
             return Err("checkpoint schema, request identity, cursor or case count differs".into());
         }
-        let expected_evaluations: Vec<_> = (0..=cursor)
-            .filter(|&n| self.evaluation_boundary(n))
-            .collect();
         checkpoint
             .cases
             .iter()
             .zip(&self.request.cases)
             .map(|(saved, case)| {
                 if saved.name != case.name
-                    || saved.training.len() != cursor
-                    || saved
-                        .training
-                        .iter()
-                        .enumerate()
-                        .any(|(i, point)| point.revision as usize != i + 1 || !point.ce.is_finite())
-                    || saved.validation.len() != expected_evaluations.len()
-                    || saved.validation.iter().zip(&expected_evaluations).any(
-                        |(point, &revision)| {
-                            point.revision as usize != revision
-                                || point.batch_losses.len() != self.request.validation_batches.len()
-                                || point.batch_losses.iter().any(|v| !v.is_finite())
-                        },
+                    || !self.history_matches(
+                        cursor,
+                        &saved.training,
+                        saved
+                            .validation
+                            .iter()
+                            .map(|p| (p.revision, p.batch_losses.as_slice())),
                     )
                 {
                     return Err("checkpoint case identity or history differs".into());
@@ -760,6 +907,14 @@ impl ByteCorpusStudy {
         resume: Option<&ByteCorpusStudyCheckpoint>,
         stop_after: usize,
     ) -> Result<()> {
+        self.checked_segment(resume, stop_after).map(drop)
+    }
+
+    fn checked_segment(
+        &self,
+        resume: Option<&ByteCorpusStudyCheckpoint>,
+        stop_after: usize,
+    ) -> Result<Option<Vec<ByteDecoderCheckpoint>>> {
         if stop_after > self.total_updates()
             || resume.is_some_and(|c| c.completed_updates() > stop_after)
         {
@@ -768,8 +923,41 @@ impl ByteCorpusStudy {
         if self.checkpoint_size_bound()? > BYTE_CORPUS_STUDY_MAX_BYTES {
             return Err("study checkpoint worst-case size exceeds 64 MiB; reduce the study before requesting a GPU".into());
         }
-        if let Some(checkpoint) = resume {
-            self.checked_models(checkpoint)?;
+        resume.map(|c| self.checked_models(c)).transpose()
+    }
+
+    /// Check all cases before requesting a runtime. Pass the result to
+    /// `advance_prepared` instead of decoding every model again after setup.
+    #[cfg(any(feature = "wgpu", test))]
+    pub fn prepare_advance(
+        &self,
+        resume: Option<&ByteCorpusStudyCheckpoint>,
+        stop_after: usize,
+    ) -> Result<ByteCorpusPreparedAdvance> {
+        let models = self.checked_segment(resume, stop_after)?;
+        let restored = resume.zip(models).map(|(checkpoint, models)| {
+            models
+                .into_iter()
+                .zip(&checkpoint.cases)
+                .map(|(model, case)| RestoredCase {
+                    model,
+                    training: case.training.clone(),
+                    validation: case.validation.clone(),
+                })
+                .collect()
+        });
+        Ok(ByteCorpusPreparedAdvance {
+            request_sha256: self.request_sha256.clone(),
+            start: resume.map_or(0, ByteCorpusStudyCheckpoint::completed_updates),
+            stop_after,
+            restored,
+        })
+    }
+
+    #[cfg(any(feature = "wgpu", test))]
+    fn check_prepared(&self, prepared: &ByteCorpusPreparedAdvance) -> Result<()> {
+        if prepared.request_sha256 != self.request_sha256 {
+            return Err("prepared advance belongs to a different study request".into());
         }
         Ok(())
     }
@@ -835,14 +1023,26 @@ impl ByteCorpusStudy {
         resume: Option<&ByteCorpusStudyCheckpoint>,
         stop_after: usize,
     ) -> Result<ByteCorpusStudySegment> {
+        let prepared = self.prepare_advance(resume, stop_after)?;
+        self.advance_prepared(runtime, prepared).await
+    }
+
+    /// Consume exactly the previously checked segment for this request. No
+    /// caller-supplied cursor or checkpoint can override the checked inputs.
+    #[cfg(feature = "wgpu")]
+    pub async fn advance_prepared(
+        &self,
+        runtime: WgpuRuntime,
+        prepared: ByteCorpusPreparedAdvance,
+    ) -> Result<ByteCorpusStudySegment> {
         let (report, checkpoint) = self
-            .execute(
+            .execute_with_training_vjp(
                 runtime,
-                resume,
-                stop_after,
+                prepared,
                 true,
                 None::<UpdateObserverFn>,
-                None::<ForwardObserverFn>,
+                |_, _, model, tape, seed| Ok(model.backward(tape, seed)?),
+                |_, _, _, _| Ok(()),
             )
             .await?;
         Ok(ByteCorpusStudySegment {
@@ -858,17 +1058,72 @@ impl ByteCorpusStudy {
         resume: Option<&ByteCorpusStudyCheckpoint>,
         stop_after: usize,
         capture: bool,
-        mut observer: Option<F>,
+        observer: Option<F>,
         mut forward_observer: Option<G>,
     ) -> Result<(Value, Option<ByteCorpusStudyCheckpoint>)>
     where
         F: FnMut(&str, usize, SubmittedStep<'_>) -> Result<()>,
         G: FnMut(&str, usize, &ResidentByteDecoder, &ResidentByteDecoderForward) -> Result<()>,
     {
-        if capture || self.request.optimizer.is_some() {
-            self.validate_segment(resume, stop_after)?;
-        }
-        let restored = resume.map(|c| self.checked_models(c)).transpose()?;
+        // Legacy report-only SGD studies need not fit a checkpoint.
+        let prepared = if !capture && resume.is_none() && self.request.optimizer.is_none() {
+            ByteCorpusPreparedAdvance {
+                request_sha256: self.request_sha256.clone(),
+                start: 0,
+                stop_after,
+                restored: None,
+            }
+        } else {
+            self.prepare_advance(resume, stop_after)?
+        };
+        self.execute_with_training_vjp(
+            runtime,
+            prepared,
+            capture,
+            observer,
+            |name, update, model, tape, seed| {
+                if let Some(observe) = forward_observer.as_mut() {
+                    observe(name, update, model, tape)?;
+                }
+                Ok(model.backward(tape, seed)?)
+            },
+            |_, _, _, _| Ok(()),
+        )
+        .await
+    }
+
+    #[cfg(feature = "wgpu")]
+    async fn execute_with_training_vjp<F>(
+        &self,
+        runtime: WgpuRuntime,
+        prepared: ByteCorpusPreparedAdvance,
+        capture: bool,
+        mut observer: Option<F>,
+        mut training_vjp: impl FnMut(
+            &str,
+            usize,
+            &mut ResidentByteDecoder,
+            &ResidentByteDecoderForward,
+            &ResidentTensor,
+        ) -> Result<ResidentByteDecoderVjp>,
+        mut after_accept: impl FnMut(
+            &str,
+            &TrainingPoint,
+            &ResidentByteDecoder,
+            &ResidentByteDecoderForward,
+        ) -> Result<()>,
+    ) -> Result<(Value, Option<ByteCorpusStudyCheckpoint>)>
+    where
+        F: FnMut(&str, usize, SubmittedStep<'_>) -> Result<()>,
+    {
+        self.check_prepared(&prepared)?;
+        let ByteCorpusPreparedAdvance {
+            start,
+            stop_after,
+            restored,
+            ..
+        } = prepared;
+        let mut restored = restored.map(Vec::into_iter);
         if format!("{:?}", runtime.adapter_info().device_type) == "Cpu" {
             return Err("real GPU required for this resident learning study".into());
         }
@@ -877,16 +1132,19 @@ impl ByteCorpusStudy {
         // This only verifies the frozen initialization on the selected device.
         // Fitting is a separate preparation API; resume never changes gains.
         calibration::verify_initial(r, &runtime).await?;
-        let start = resume.map_or(0, ByteCorpusStudyCheckpoint::completed_updates);
         let documents: Vec<_> = r.train_documents.iter().map(Vec::as_slice).collect();
         let mut reports = Vec::new();
         let mut saved_cases = Vec::new();
-        for (index, case) in r.cases.iter().enumerate() {
-            let mut model = match &restored {
-                Some(models) => models[index].restore_wgpu(runtime.clone())?,
+        for case in &r.cases {
+            let saved = restored
+                .as_mut()
+                .map(|cases| cases.next().ok_or("missing prepared case"))
+                .transpose()?;
+            let mut model = match &saved {
+                Some(saved) => saved.model.restore_wgpu(runtime.clone())?,
                 None => plan(&r.config, case)?.compile_training_wgpu(runtime.clone())?,
             };
-            if restored.is_none() {
+            if saved.is_none() {
                 if let Some(config) = r.optimizer().config()? {
                     model.enable_adamw(config)?;
                 }
@@ -912,22 +1170,14 @@ impl ByteCorpusStudy {
                 .config()?
                 .map(|_| r.optimizer().steps(case, r.rate))
                 .transpose()?;
-            let (mut training, mut evaluations) = if let Some(checkpoint) = resume {
-                let saved = &checkpoint.cases[index];
-                (saved.training.clone(), saved.validation.clone())
+            let (mut training, mut evaluations, unchanged) = if let Some(saved) = saved {
+                let unchanged = (capture && start == stop_after).then_some(saved.model);
+                (saved.training, saved.validation, unchanged)
             } else {
                 let initial = model.parameter_snapshot();
                 let initial_values = read_many(&model, initial.values()).await?;
-                if initial_values
-                    != case
-                        .parameters
-                        .iter()
-                        .map(|p| p.values.clone())
-                        .collect::<Vec<_>>()
-                {
-                    return Err("compiled parameter order or initial values differ".into());
-                }
-                (Vec::new(), vec![evaluate(&mut model, r).await?])
+                case.check_readback(&initial_values, 0)?;
+                (Vec::new(), vec![evaluate(&mut model, r).await?], None)
             };
             run_accepted_updates(
                 &mut model,
@@ -946,10 +1196,13 @@ impl ByteCorpusStudy {
                         -100,
                         0.,
                     )?)?;
-                    if let Some(observe) = forward_observer.as_mut() {
-                        observe(&case.name, step + 1, model, &tape)?;
-                    }
-                    let gradients = model.backward(&tape, loss.prediction_gradient())?;
+                    let gradients = training_vjp(
+                        &case.name,
+                        step + 1,
+                        model,
+                        &tape,
+                        loss.prediction_gradient(),
+                    )?;
                     let update = match (&adamw_steps, gradient_clip) {
                         (Some(steps), Some(clip)) => {
                             model.adamw_with_steps_clipped(&gradients, steps, clip)?
@@ -979,7 +1232,11 @@ impl ByteCorpusStudy {
                     let (revision, ce) = receipt.read()?;
                     #[cfg(target_arch = "wasm32")]
                     let (revision, ce) = receipt.read_async().await?;
-                    training.push(TrainingPoint::from_accepted_update(step + 1, revision, ce)?);
+                    let point = TrainingPoint::from_accepted_update(step + 1, revision, ce)?;
+                    // Evaluation rebinds the graph inputs. Only this interval has
+                    // both the accepted scalar and the original training buffers.
+                    after_accept(&case.name, &point, model, &submitted_values.1)?;
+                    training.push(point);
                     if self.evaluation_boundary(step + 1) {
                         evaluations.push(evaluate(model, r).await?);
                     }
@@ -990,16 +1247,7 @@ impl ByteCorpusStudy {
             )
             .await?;
             let final_values = read_many(&model, model.parameter_snapshot().values()).await?;
-            if case
-                .parameters
-                .iter()
-                .zip(&final_values)
-                .any(|(p, values)| {
-                    case.parameter_frozen(&p.name) && !policy::same_bits(&p.values, values)
-                })
-            {
-                return Err("frozen geometry/router changed during the study".into());
-            }
+            case.check_readback(&final_values, stop_after)?;
             let mut report = json!({"name":case.name,"seed":case.seed,"geometry":case.geometry,
                 "parameter_tensors":case.parameters.len(),
                 "parameter_scalars":case.parameters.iter().map(|p| p.values.len()).sum::<usize>(),
@@ -1034,6 +1282,19 @@ impl ByteCorpusStudy {
             } else {
                 None
             };
+            let model_json = r.checked_final_model(
+                case,
+                stop_after,
+                checkpoint.as_ref(),
+                &final_values,
+                if capture {
+                    FinalModel::Save {
+                        unchanged: unchanged.as_ref(),
+                    }
+                } else {
+                    FinalModel::ReportOnly
+                },
+            )?;
             if r.optimizer.is_some() {
                 report["optimizer_state"] = checkpoint
                     .as_ref()
@@ -1042,10 +1303,10 @@ impl ByteCorpusStudy {
                     .unwrap_or(Value::Null);
             }
             reports.push(report);
-            if capture {
+            if let Some(model_json) = model_json {
                 saved_cases.push(CaseCheckpoint {
                     name: case.name.clone(),
-                    model_json: checkpoint.ok_or("missing model checkpoint")?.to_json()?,
+                    model_json,
                     training,
                     validation: evaluations,
                 });
@@ -1080,14 +1341,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn training_point_requires_an_exact_accepted_revision_and_finite_ce() {
+    fn training_point_requires_an_exact_accepted_revision_and_valid_ce() {
         let point = TrainingPoint::from_accepted_update(2, 2, 5.25).unwrap();
         assert_eq!((point.revision, point.ce), (2, 5.25));
         for revision in [0, 1, 3] {
             assert!(TrainingPoint::from_accepted_update(2, revision, 5.25).is_err());
         }
-        for ce in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        for ce in [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::from_bits(1),
+        ] {
             assert!(TrainingPoint::from_accepted_update(2, 2, ce).is_err());
+        }
+        for ce in [-0.0, 0.0, f32::from_bits(1), f32::MAX] {
+            let point = TrainingPoint::from_accepted_update(2, 2, ce).unwrap();
+            assert_eq!(point.ce.to_bits(), ce.to_bits());
         }
     }
 
@@ -1201,6 +1471,72 @@ mod tests {
 
     fn study() -> ByteCorpusStudy {
         ByteCorpusStudy::from_json(&serde_json::to_vec(&fixture()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn readback_binds_initial_bits_and_each_report_tensor() {
+        let mut study = study();
+        let case = &mut study.request.cases[0];
+        case.parameters[0].values[0] = -0.0;
+        let model = plan(&study.request.config, case)
+            .unwrap()
+            .initial_checkpoint();
+        let mut values: Vec<_> = case.parameters.iter().map(|p| p.values.clone()).collect();
+        case.check_readback(&values, 0).unwrap();
+        assert_eq!(
+            model.to_json_matching_readback(&values).unwrap(),
+            model.to_json().unwrap()
+        );
+        values[0][0] = 0.0;
+        assert!(case.check_readback(&values, 0).is_err());
+        case.check_readback(&values, 1).unwrap();
+        assert!(model.to_json_matching_readback(&values).is_err());
+        values[0][0] = -0.0;
+        values.push(vec![]);
+        assert!(model.to_json_matching_readback(&values).is_err());
+        values.pop();
+        let last = values.pop().unwrap();
+        assert!(model.to_json_matching_readback(&values).is_err());
+        // Even an unchanged flattened stream must not cross tensor boundaries.
+        values.last_mut().unwrap().extend(last);
+        values.push(vec![]);
+        assert!(case.check_readback(&values, 1).is_err());
+        assert!(model.to_json_matching_readback(&values).is_err());
+    }
+
+    #[test]
+    fn evaluation_summary_keeps_the_sign_of_an_all_negative_zero_batch() {
+        let study = ByteCorpusStudy::from_json(fixture().to_string().as_bytes()).unwrap();
+        for loss in [0.0_f32, -0.0] {
+            let point = EvaluationPoint {
+                revision: 0,
+                batch_losses: vec![loss; study.request.validation_batches.len()],
+            };
+            let summary = point.summary(&study.request);
+            assert_eq!(summary.mean_ce.to_bits(), f64::from(loss).to_bits());
+            assert_eq!(summary.bits_per_byte.to_bits(), f64::from(loss).to_bits());
+        }
+    }
+
+    #[test]
+    fn prepared_advance_distinguishes_fresh_from_restored_even_at_zero() {
+        let study = study();
+        let fresh = study.prepare_advance(None, 0).unwrap();
+        assert_eq!((fresh.start, fresh.stop_after), (0, 0));
+        assert!(fresh.restored.is_none());
+        for cursor in 0..=study.total_updates() {
+            let checkpoint = saved(&study, cursor);
+            let paused = study.prepare_advance(Some(&checkpoint), cursor).unwrap();
+            assert_eq!((paused.start, paused.stop_after), (cursor, cursor));
+            let cases = paused.restored.unwrap();
+            assert_eq!(cases.len(), checkpoint.cases.len());
+            for case in cases {
+                assert_eq!(case.training.len(), cursor);
+                assert_eq!(case.validation.len(), if cursor == 2 { 2 } else { 1 });
+            }
+        }
+        assert!(study.prepare_advance(Some(&saved(&study, 1)), 0).is_err());
+        assert!(study.prepare_advance(None, 3).is_err());
     }
 
     #[test]
@@ -1483,6 +1819,7 @@ mod tests {
         assert!(study.checkpoint_size_bound().unwrap() > BYTE_CORPUS_STUDY_MAX_BYTES);
         let error = study.validate_segment(None, 0).unwrap_err();
         assert!(error.to_string().contains("worst-case size"));
+        assert!(study.prepare_advance(None, 0).is_err());
     }
 
     #[test]

@@ -20,8 +20,30 @@ def require(condition, message):
 
 
 def f32(value):
-    require(type(value) in (int, float) and math.isfinite(value), "non-finite scalar")
-    return struct.pack("!f", value)
+    require(type(value) in (int, float), "non-numeric scalar")
+    try:
+        require(math.isfinite(value), "non-finite scalar")
+        return struct.pack("!f", value)
+    except (OverflowError, struct.error) as error:
+        raise ValueError("scalar overflows float32") from error
+
+
+def check_evaluation(point, case_index, batch_count, targets):
+    losses = point["batch_losses"]
+    require(type(losses) is list and len(losses) == batch_count > 0, "evaluation coverage")
+    require(exact(point["target_bytes"], targets), "evaluation target count")
+    # Mirror Rust's ordered f64 reduction of f32 readbacks, not Python's
+    # compensated sum or the decimal spelling of the checkpoint's scalars.
+    # Rust's floating-point Iterator::sum starts at -0.0.
+    total = -0.0
+    for loss in losses:
+        total += struct.unpack("!f", STUDY.loss_bits(loss))[0]
+    mean = total / batch_count
+    for field, expected in (("mean_ce", mean), ("bits_per_byte", mean / math.log(2))):
+        value = point[field]
+        require(type(value) in (int, float) and value == expected
+                and struct.pack("!d", value) == struct.pack("!d", expected),
+                f"{field} differs at case {case_index}, revision {point['revision']}")
 
 
 def exact(left, right):
@@ -204,8 +226,10 @@ def verify(request, request_hash, baseline, partial, resumed, checkpoint):
             require(exact(report.get("bias_calibration"), request["bias_calibration"]), "calibration recipe differs")
     require(len(checkpoint["cases"]) == len(request["cases"]), "missing checkpoint cases")
     summaries = []
-    for case, full, prefix, resumed_case, saved in zip(request["cases"], baseline["cases"],
-                                                    partial["cases"], resumed["cases"], checkpoint["cases"]):
+    batch_count = len(request["validation_batches"])
+    targets = request["config"]["batch"] * request["config"]["steps"] * batch_count
+    rows = zip(request["cases"], baseline["cases"], partial["cases"], resumed["cases"], checkpoint["cases"])
+    for case_index, (case, full, prefix, resumed_case, saved) in enumerate(rows):
         for report in (full, prefix, resumed_case):
             if wire_version >= 9:
                 require("optimizer_state" in report, "missing optimizer state")
@@ -245,18 +269,12 @@ def verify(request, request_hash, baseline, partial, resumed, checkpoint):
         require(exact([p["revision"] for p in full["training"]], list(range(1, total + 1))),
                 "baseline revision sequence")
         for point in full["training"]:
-            f32(point["ce"])
+            STUDY.loss_bits(point["ce"])
         evaluations = [n for n in range(total + 1)
                        if n % request["checkpoint_every"] == 0 or n == total]
         require(exact([p["revision"] for p in full["validation"]], evaluations), "evaluation schedule")
         for point in full["validation"]:
-            require(len(point["batch_losses"]) == len(request["validation_batches"]), "evaluation coverage")
-            require(exact(point["target_bytes"], request["config"]["batch"] * request["config"]["steps"]
-                          * len(request["validation_batches"])), "evaluation target count")
-            require(all(type(point[key]) in (int, float) and math.isfinite(point[key])
-                        for key in ("mean_ce", "bits_per_byte")), "non-finite evaluation summary")
-            for value in point["batch_losses"]:
-                f32(value)
+            check_evaluation(point, case_index, batch_count, targets)
         require(exact(prefix["training"], full["training"][:cursor]), "training prefix differs")
         require(exact(prefix["validation"], [p for p in full["validation"] if p["revision"] <= cursor]),
                 "evaluation prefix differs or extra pause evaluation")
@@ -283,12 +301,14 @@ def verify(request, request_hash, baseline, partial, resumed, checkpoint):
                         "saved initial parameter bits differ from request")
         require(len(saved["training"]) == cursor, "saved training length")
         for point, expected in zip(saved["training"], prefix["training"]):
-            require(exact(point["revision"], expected["revision"]) and f32(point["ce"]) == f32(expected["ce"]),
+            require(exact(point["revision"], expected["revision"])
+                    and STUDY.loss_bits(point["ce"]) == STUDY.loss_bits(expected["ce"]),
                     "saved training scalar differs")
         require(len(saved["validation"]) == len(prefix["validation"]), "saved evaluation length")
         for point, expected in zip(saved["validation"], prefix["validation"]):
             require(exact(point["revision"], expected["revision"]), "saved evaluation revision")
-            require(list(map(f32, point["batch_losses"])) == list(map(f32, expected["batch_losses"])),
+            require(list(map(STUDY.loss_bits, point["batch_losses"]))
+                    == list(map(STUDY.loss_bits, expected["batch_losses"])),
                     "saved evaluation scalar differs")
         summaries.append({"name": case["name"], "updates": total,
                           "pause": cursor, "evaluation_revisions": evaluations,

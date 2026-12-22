@@ -28,8 +28,8 @@ pub use attention::{
 pub use byte_decoder::{
     ByteDecoderBias, ByteDecoderBiasGradient, ByteDecoderCheckpointHandles,
     ByteDecoderCheckpointReadback, ByteDecoderGraphDiagnostic, ByteDecoderGraphDiagnosticReadback,
-    ByteDecoderNamedGraphDiagnostic, ByteDecoderQueryPullback, ResidentByteBatch,
-    ResidentByteDecoder, ResidentByteDecoderForward, ResidentByteDecoderVjp,
+    ByteDecoderNamedGraphDiagnostic, ByteDecoderQueryPullback, ByteDecoderResidualReadback,
+    ResidentByteBatch, ResidentByteDecoder, ResidentByteDecoderForward, ResidentByteDecoderVjp,
 };
 pub use byte_decoder::{
     ByteDecoderCheckpoint, ByteDecoderGeometryMixture, ByteDecoderGeometryParameterLayout,
@@ -38,7 +38,8 @@ pub use byte_decoder::{
     BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_BYTES, BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_GRAPHS,
     BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_JSON_BYTES, BYTE_DECODER_HEADWISE_CHECKPOINT_SCHEMA,
     BYTE_DECODER_METRIC_CHECKPOINT_SCHEMA, BYTE_DECODER_MIXTURE_CHECKPOINT_SCHEMA,
-    BYTE_DECODER_QUERY_MIXTURE_CHECKPOINT_SCHEMA, BYTE_LM_VOCAB,
+    BYTE_DECODER_QUERY_MIXTURE_CHECKPOINT_SCHEMA, BYTE_DECODER_RESIDUAL_EDGE_MAX_BYTES,
+    BYTE_LM_VOCAB,
 };
 pub use byte_study::ByteCorpusServingGate;
 pub use byte_study::{
@@ -51,14 +52,16 @@ pub use byte_study::{
 };
 #[cfg(feature = "wgpu")]
 pub use byte_study::{
-    ByteCorpusBoundaryObservation, ByteCorpusForwardDiagnosticObservation, ByteCorpusGeneration,
-    ByteEmbeddingObservation, ByteEmbeddingViews,
+    ByteCorpusBoundaryObservation, ByteCorpusBoundarySegmentObservation, ByteCorpusFeedVjpReadback,
+    ByteCorpusForwardDiagnosticObservation, ByteCorpusGeneration, ByteCorpusPreparedAdvance,
+    ByteCorpusResidualSegmentObservation, ByteEmbeddingObservation, ByteEmbeddingViews,
 };
 #[cfg(feature = "wgpu")]
 pub use byte_study::{ResidentByteCandidate, ResidentByteServing};
 #[cfg(feature = "wgpu")]
 pub use byte_study::{ResidentByteInference, ResidentByteInferenceForward};
 pub use st_kernel_contracts::attention::{AttentionMask, AttentionSpec};
+pub use st_kernel_contracts::graph::normalized_linear_trace::MAX_BYTES as BYTE_CORPUS_FEED_VJP_MAX_BYTES;
 #[cfg(feature = "wgpu")]
 mod convolution;
 #[cfg(feature = "wgpu")]

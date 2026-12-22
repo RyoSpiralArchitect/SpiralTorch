@@ -2,19 +2,41 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
-const generated = path.resolve(process.argv[2]);
+const supplied = process.argv[2] === '--handwritten-only' ? undefined : path.resolve(process.argv[2]);
+function declarationPath(module) {
+  if (module.endsWith('.d.ts')) return module;
+  if (fs.existsSync(module) && fs.statSync(module).isDirectory()) return path.join(module, 'index.d.ts');
+  return module.replace(/\.js$/, '') + '.d.ts';
+}
 const handwritten = path.resolve(__dirname, '../types/spiraltorch-wasm.d.ts');
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'byte-selection-types-'));
 try {
+  // wasm-bindgen emits a self-contained declaration. Resolve the requested
+  // file first, then isolate it so a sibling .ts or directory cannot win.
+  const generated = supplied && path.join(temporary, 'generated_module');
+  if (generated) fs.copyFileSync(declarationPath(supplied), generated + '.d.ts');
   for (const [label, module, declarations] of [
-    ['generated', generated, []], ['handwritten', 'spiraltorch-wasm', [handwritten]],
+    ...(generated ? [['generated', generated, []]] : []), ['handwritten', 'spiraltorch-wasm', [handwritten]],
   ]) {
+    const gpu = label === 'handwritten' || /\badvanceWebGpu\(/.test(fs.readFileSync(declarationPath(module), 'utf8'));
     const source = path.join(temporary, label + '.ts');
     fs.writeFileSync(source, `
 import {ByteCorpusStudy, ByteCorpusStudyCheckpoint, ByteCorpusCheckpointCandidates,
-        ByteCorpusCheckpointSelection, ByteCorpusModelArtifact} from ${JSON.stringify(module)};
+        ByteCorpusCheckpointSelection, ByteCorpusModelArtifact, ByteCorpusFeedVjpSelection} from ${JSON.stringify(module)};
 declare const study: ByteCorpusStudy;
 declare const checkpoint: ByteCorpusStudyCheckpoint;
+const owner: string = study.caseCheckpointJson(checkpoint, 'plain');
+const preflight: void = study.validateRetainedAdvance('plain', 2);
+const captureBytes: number = study.forwardComparisonCaptureBytes('plain');
+// @ts-expect-error preflight takes a case name, not an index
+study.forwardComparisonCaptureBytes(0);
+// @ts-expect-error A serialized model is not an all-case checkpoint handle.
+study.caseCheckpointJson(owner, 'plain');
+// @ts-expect-error Do not coerce string cursors.
+study.validateRetainedAdvance('plain', '2');
+const comparison: string = study.compareForwardParameters(checkpoint, '{}', 'pin', '{}', '{}');
+// @ts-expect-error Capture input must be the pinned original string.
+study.compareForwardParameters(checkpoint, '{}', 'pin', '{}', {});
 const candidates: ByteCorpusCheckpointCandidates = study.checkpointCandidates();
 candidates.appendJson(checkpoint.toJson());
 const selected: ByteCorpusCheckpointSelection = candidates.selectCheckpoint('plain', 'fixed_window_frozen.v1');
@@ -30,12 +52,45 @@ candidates.appendJson([]);
 new ByteCorpusCheckpointCandidates();
 // @ts-expect-error Selection results are not caller-constructible.
 new ByteCorpusCheckpointSelection();
+const feed: ByteCorpusFeedVjpSelection = study.selectFeedVjpDiagnostic('plain', 2, 0, null, checkpoint.toJson());
+const cursor: number = feed.startAfterUpdate;
+// @ts-expect-error Checkpoint handles cannot be substituted for opaque JSON.
+study.selectFeedVjpDiagnostic('plain', 2, 0, 1024, checkpoint);
+// @ts-expect-error The layer is required.
+study.selectFeedVjpDiagnostic('plain', 2);
+// @ts-expect-error Selection must originate from an actual study.
+new ByteCorpusFeedVjpSelection();
+${gpu ? `async function inspect() {
+  const observation: import(${JSON.stringify(module)}).ByteCorpusFeedVjpObservation = await feed.runWebGpu();
+  const outcome: string = observation.runOutcomeJson;
+  const report: string | undefined = observation.reportJson;
+  // @ts-expect-error A failed study need not have a report.
+  const required: string = observation.reportJson;
+  const bits: Promise<string> = observation.readDiagnosticJson();
+  observation.free();
+  const retained: import(${JSON.stringify(module)}).ByteCorpusBoundaryObservation =
+    await study.advanceWebGpuWithRetainedBoundary('plain', 2);
+  const original: string = retained.runOutcomeJson;
+  const terminal: ByteCorpusStudyCheckpoint | undefined = retained.checkpoint;
+  const fullReport: string | undefined = retained.reportJson;
+  // @ts-expect-error A failed advance has no all-case terminal checkpoint.
+  const mustComplete: ByteCorpusStudyCheckpoint = retained.checkpoint;
+  // @ts-expect-error A retained handle does not imply a completed study.
+  const mustHaveReport: string = retained.reportJson;
+  const earlier: Promise<string> = retained.readBoundaryJson();
+  terminal?.free();
+  retained.free();
+}` : `// @ts-expect-error The nn-only generated package must not offer device execution.
+feed.runWebGpu();
+// @ts-expect-error Retained advance execution requires WebGPU.
+study.advanceWebGpuWithRetainedBoundary('plain', 2);`}
+feed.free();
 artifact.free(); selected.free(); candidates.free();
 `);
     execFileSync('tsc', ['--noEmit', '--strict', '--skipLibCheck', '--target', 'es2022',
       '--module', 'esnext', '--moduleResolution', 'bundler',
       '--lib', 'es2022,dom,esnext.disposable', source, ...declarations], {stdio: 'inherit'});
-    console.log('Byte checkpoint selection TypeScript contract passed: ' + label);
+    console.log('Byte checkpoint, retained advance and feed VJP TypeScript contracts passed: ' + label);
   }
 } finally {
   fs.rmSync(temporary, {recursive: true, force: true});

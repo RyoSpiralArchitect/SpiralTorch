@@ -11,7 +11,51 @@ fn read(t: &ResidentTensor) -> Result<Vec<f32>, GpuTensorError> {
 
 #[test]
 fn every_parameter_candidate_participates_in_one_atomic_update() {
-    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+    check_atomic_update(false);
+}
+
+// Holding the merged heads past the first forward changes buffer lifetimes.
+// Keep this instrumented run separate from the ordinary atomicity test.
+#[test]
+#[ignore = "Requires SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS=1 and SPIRALTORCH_RETAIN_ATOMICITY_HEADS=1"]
+fn atomic_update_with_retained_attention_heads() {
+    check_atomic_update(true);
+}
+
+fn atomicity_enabled(retain: bool, runtime: Option<&str>, heads: Option<&str>) -> bool {
+    runtime == Some("1") && (!retain || heads == Some("1"))
+}
+
+#[test]
+fn retaining_heads_requires_both_explicit_opt_ins() {
+    for runtime in [None, Some("0"), Some("1"), Some("true")] {
+        for heads in [None, Some("0"), Some("1"), Some("true")] {
+            assert_eq!(
+                atomicity_enabled(false, runtime, heads),
+                runtime == Some("1")
+            );
+            assert_eq!(
+                atomicity_enabled(true, runtime, heads),
+                (runtime, heads) == (Some("1"), Some("1"))
+            );
+        }
+    }
+}
+
+fn check_atomic_update(retain_merged: bool) {
+    if !atomicity_enabled(
+        retain_merged,
+        std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS")
+            .ok()
+            .as_deref(),
+        std::env::var("SPIRALTORCH_RETAIN_ATOMICITY_HEADS")
+            .ok()
+            .as_deref(),
+    ) {
+        assert!(
+            !retain_merged,
+            "Retained-head diagnostic requires SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS=1 and SPIRALTORCH_RETAIN_ATOMICITY_HEADS=1"
+        );
         return;
     }
     let (runtime, _) =
@@ -29,6 +73,11 @@ fn every_parameter_candidate_participates_in_one_atomic_update() {
         };
         for fault in 0..plan.parameter_layout().len() {
             let mut model = plan.compile_training_wgpu(runtime.clone()).unwrap();
+            if retain_merged {
+                for block in &mut model.blocks {
+                    block.retain_merged_for_test();
+                }
+            }
             let batch = model.prepare_batch(&host).unwrap();
             let forward = model.forward(&batch).unwrap();
             let seed = model
