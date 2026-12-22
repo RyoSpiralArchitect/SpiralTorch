@@ -400,8 +400,11 @@ jobs:
           SPIRALTORCH_STRICT_GPU: "1"
           SPIRALTORCH_DETACHED_STUDY_DIAGNOSTICS: ${{ runner.temp }}/byte-study-detached
           SPIRALTORCH_RESUME_STUDY_DIAGNOSTICS: ${{ runner.temp }}/byte-study-resume
-          SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS: ${{ runner.temp }}/byte-study-prepared
         run: |
+          # Only this invocation's fresh directory can feed the post-failure probe.
+          prepared_dir="$(mktemp -d "$RUNNER_TEMP/byte-study-prepared.XXXXXXXX")"
+          printf 'prepared_dir=%s\n' "$prepared_dir" >> "$GITHUB_OUTPUT"
+          export SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS="$prepared_dir"
           python -m pip install --no-deps --no-compile --force-reinstall --no-cache-dir "$RUNNER_TEMP/attention-wheel/"*.whl
           python -I -B tools/wheel_build_provenance.py verify-install \
             --wheel-dir "$RUNNER_TEMP/attention-wheel" --evidence "$RUNNER_TEMP/wheel-build-evidence"
@@ -432,11 +435,11 @@ jobs:
 
       - name: Retain exact prepared-study replay failure diagnostics
         id: prepared_evidence
-        if: failure()
+        if: failure() && steps.byte_python.outputs.prepared_dir != ''
         uses: actions/upload-artifact@v7
         with:
           name: synthetic-byte-study-prepared-failure
-          path: ${{ runner.temp }}/byte-study-prepared/
+          path: ${{ steps.byte_python.outputs.prepared_dir }}/
           if-no-files-found: ignore
           retention-days: 1
 
@@ -453,9 +456,11 @@ jobs:
         id: byte_boundary
         if: failure() && steps.byte_python.outcome == 'failure' && steps.prepared_evidence.outcome == 'success'
         timeout-minutes: 35
+        env:
+          PREPARED_FAILURES: ${{ steps.byte_python.outputs.prepared_dir }}
         run: |
           python -I -S -B tools/run_byte_study_boundary.py \
-            --failures "$RUNNER_TEMP/byte-study-prepared" \
+            --failures "${PREPARED_FAILURES:?missing prepared directory}" \
             --output "$RUNNER_TEMP/byte-study-boundary" \
             --build-timeout-seconds 900 --probe-timeout-seconds 900
 

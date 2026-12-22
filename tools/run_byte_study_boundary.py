@@ -157,11 +157,12 @@ def select(directory):
         raise ValueError("failure root must be a directory")
     entries = list(directory.iterdir())
     allowed = {f"version-{version}" for version in VERSIONS}
+    pending = {f"{name}.pending" for name in allowed}
+    reserved = {path.stem for path in entries if path.name in pending}
+    entries = [path for path in entries if path.name not in pending]
     if any(path.name not in allowed or path.is_symlink() or not path.is_dir()
            for path in entries):
         raise ValueError("unexpected prepared failure entry")
-    if not entries:
-        return None, "no_prepared_failure"
     # A subtest can fail after a previous version retained a comparison.
     # No interruption or incomplete archive may enable a probe of another.
     entries.sort(key=lambda path: int(path.name.removeprefix("version-")))
@@ -170,9 +171,15 @@ def select(directory):
             reject_interruption(entry)
     for entry in entries[1:]:
         read_comparison(entry, keep=False)
+    # A process can die between closing a manifest and retiring its marker.
+    # Check every archive, but never start a probe with a reservation outstanding.
+    payloads = read_comparison(entries[0], keep=True) if entries else None
+    if reserved.difference(entry.name for entry in entries):
+        raise ValueError("prepared comparison incomplete; cannot probe another version")
+    if not entries:
+        return None, "no_prepared_failure"
     source = entries[0]
     version = int(source.name.removeprefix("version-"))
-    payloads = read_comparison(source, keep=True)
     request = decode(payloads["request.json"])
     first = decode(payloads["first-checkpoint.json"])
     full = decode(payloads["full-report.json"])
@@ -200,6 +207,8 @@ def select(directory):
             raise ValueError("report identity, schema or case order differs")
     for index, (left, right) in enumerate(zip(full["cases"], resumed["cases"])):
         if canonical_case(left) != canonical_case(right):
+            if reserved:
+                raise ValueError("prepared comparison incomplete; cannot start a probe")
             return {"version": version, "case": case_names[index], "case_index": index,
                     "request_sha256": identity, "payloads": payloads,
                     "full": full, "resumed": resumed}, None

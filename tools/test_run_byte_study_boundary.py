@@ -71,6 +71,91 @@ def interrupted_fixture(folder, stage="run_full", *, checkpoint=b"not a restored
 
 
 class Selection(unittest.TestCase):
+    def test_reserved_chain_allows_complete_comparisons_and_preserves_interruptions(self):
+        from byte_study_diagnostics import guard_prepared_chain
+
+        for outcome in ("clean", "comparison", "interrupted"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "prepared"
+                guard = guard_prepared_chain(root)
+                self.assertEqual({p.name for p in root.iterdir()},
+                                 {f"version-{v}.pending" for v in API.VERSIONS})
+                for version in API.VERSIONS:
+                    with self.assertRaisesRegex(ValueError, "prepared comparison incomplete"):
+                        API.select(root)
+                    if version == 4 and outcome != "clean":
+                        with self.assertRaisesRegex(AssertionError, "comparison"), guard(version):
+                            fixture(root, version)
+                            raise AssertionError("comparison")
+                    elif version == 9 and outcome == "interrupted":
+                        with self.assertRaisesRegex(RuntimeError, "rejected"), guard(version):
+                            interrupted_fixture(root / "version-9")
+                            raise RuntimeError("rejected")
+                    else:
+                        with guard(version):
+                            pass
+                self.assertEqual(list(root.glob("*.pending")), [])
+                if outcome == "interrupted":
+                    with self.assertRaises(API.PreparedInterruption):
+                        API.select(root)
+                elif outcome == "comparison":
+                    self.assertEqual(API.select(root)[0]["version"], 4)
+                else:
+                    self.assertEqual(API.select(root), (None, "no_prepared_failure"))
+
+    def test_reservations_cannot_overwrite_evidence_or_hide_the_primary_error(self):
+        from byte_study_diagnostics import guard_prepared_chain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "prepared"
+            with mock.patch.object(Path, "mkdir") as mkdir:
+                with guard_prepared_chain(None)(4), guard_prepared_chain("")(4):
+                    mkdir.assert_not_called()
+            guard = guard_prepared_chain(root)
+            before = {p.name: p.read_bytes() for p in root.iterdir()}
+            with self.assertRaises(FileExistsError):
+                guard_prepared_chain(root)
+            self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
+            problem = AssertionError("original")
+            with mock.patch.object(Path, "unlink", side_effect=OSError("private")), \
+                    mock.patch("sys.stderr"), self.assertRaises(AssertionError) as caught, guard(4):
+                fixture(root, 4)
+                raise problem
+            self.assertIs(caught.exception, problem)
+            self.assertTrue((root / "version-4.pending").is_file())
+            with self.assertRaisesRegex(ValueError, "prepared comparison incomplete"):
+                API.select(root)
+
+    def test_interrupt_after_manifest_preserves_specific_interruption_evidence(self):
+        from byte_study_diagnostics import guard_prepared_chain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard = guard_prepared_chain(root)
+            for version in API.VERSIONS[:-1]:
+                with guard(version):
+                    pass
+            problem = KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt) as caught, guard(9):
+                interrupted_fixture(root / "version-9", stage="restore")
+                raise problem
+            self.assertIs(caught.exception, problem)
+            with self.assertRaises(API.PreparedInterruption) as retained:
+                API.select(root)
+            self.assertEqual(retained.exception.reported_stage, "restore")
+
+    def test_explicit_reservation_failure_stops_before_entering_a_comparison(self):
+        from byte_study_diagnostics import guard_prepared_chain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = mock.Mock()
+            with mock.patch.object(Path, "open", side_effect=PermissionError("read-only")):
+                with self.assertRaises(PermissionError), guard_prepared_chain(root)(4):
+                    device()
+            device.assert_not_called()
+            self.assertEqual(API.select(root), (None, "no_prepared_failure"))
+
     def test_every_partial_stage_is_failure_evidence_only(self):
         from byte_study_diagnostics import _write_interrupted_payloads
         prefix = ("request.json", "first-report.json", "first-checkpoint.json", "resumed-report.json")
@@ -338,6 +423,216 @@ class Supervision(unittest.TestCase):
                 self.assertEqual(result["source_directory"], "version-9")
                 self.assertIs(result["payloads_validated"], False)
 
+    def test_death_between_interruption_manifest_and_marker_removal(self):
+        from byte_study_diagnostics import guard_prepared_chain
+
+        root = self.root / "terminated"
+        guard_prepared_chain(root)
+        fixture(root, version=4)
+        interrupted_fixture(root / "version-9", stage="restore")
+        # No context manager unwinds, just as on forced process termination.
+        original = (root / "version-9" / "interrupted.json").read_bytes()
+        with mock.patch.object(API, "owned_run") as run:
+            self.assertEqual(API.supervise(root, self.output), 2)
+        run.assert_not_called()
+        result = json.loads((self.output / "result.json").read_bytes())
+        self.assertEqual(result["status"], "source_interrupted")
+        self.assertEqual(result["source_directory"], "version-9")
+        self.assertEqual(result["reported_stage"], "restore")
+        self.assertEqual(result["manifest_sha256"], API.digest(original))
+        self.assertTrue((root / "version-9.pending").exists())
+
+    def test_death_after_comparison_checks_bytes_but_never_authorizes_a_probe(self):
+        from byte_study_diagnostics import guard_prepared_chain
+
+        for outcome in ("serialization", "difference", "corrupt", "earlier"):
+            with self.subTest(outcome=outcome):
+                root = self.root / outcome
+                guard = guard_prepared_chain(root)
+                for version in API.VERSIONS[:-1]:
+                    with guard(version):
+                        pass
+                if outcome == "earlier":
+                    fixture(root, version=4)
+                folder = fixture(root, version=9, differing=outcome == "difference")
+                if outcome == "serialization":
+                    report = folder / "resumed-report.json"
+                    report.write_bytes(report.read_bytes() + b"\n")
+                    summary = folder / "summary.json"
+                    manifest = json.loads(summary.read_bytes())
+                    manifest["files"][report.name] = "sha256:" + API.digest(report.read_bytes())
+                    summary.write_bytes(encoded(manifest))
+                if outcome == "corrupt":
+                    (folder / "request.json").write_bytes(b"corrupt")
+                output = self.root / f"{outcome}-attempt"
+                with mock.patch.object(API, "owned_run") as run:
+                    code = API.supervise(root, output)
+                run.assert_not_called()
+                record = json.loads((output / "result.json").read_bytes())
+                self.assertTrue((root / "version-9.pending").is_file())
+                if outcome == "serialization":
+                    self.assertEqual(code, 0)
+                    self.assertEqual(record["status"], "not_selected")
+                    self.assertEqual(record["reason"], "no_canonical_case_difference_in_first_failure")
+                else:
+                    self.assertEqual(code, 2)
+                    self.assertIn("digest differs" if outcome == "corrupt" else "incomplete",
+                                  record["error"])
+
+    def test_keyboard_interrupt_retains_returned_boundaries_when_storage_is_available(self):
+        from test_byte_study_diagnostics import API as diagnostics, study_method
+
+        root = self.root / "writable"
+        guard = diagnostics["guard_prepared_chain"](root)
+        for version in API.VERSIONS[:-1]:
+            with guard(version):
+                pass
+        problem = KeyboardInterrupt()
+        study, first, resumed = mock.Mock(), mock.Mock(), mock.Mock()
+        first.report_json, resumed.report_json = '{"a":1}', '{"a":2}'
+        first.checkpoint.to_json.return_value = '{"cursor":1}'
+        study.advance_wgpu.side_effect = [first, resumed]
+        study.run_wgpu.side_effect = problem
+        ns = dict(diagnostics, os=os, retain_segment=mock.Mock())
+        exec(study_method("prepared_pair"), ns)
+        env = {"SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS": str(root)}
+        with mock.patch.dict(os.environ, env), self.assertRaises(KeyboardInterrupt) as caught, guard(9):
+            ns["prepared_pair"](self, 9, b"{}", study)
+        self.assertIs(caught.exception, problem)
+        self.assertEqual(study.advance_wgpu.call_count, 2)
+        study.run_wgpu.assert_called_once_with()
+        first.checkpoint.to_json.assert_called_once_with()
+        resumed.checkpoint.to_json.assert_not_called()
+        folder = root / "version-9"
+        expected = {"request.json": b"{}", "first-report.json": b'{"a":1}',
+                    "first-checkpoint.json": b'{"cursor":1}', "resumed-report.json": b'{"a":2}'}
+        self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()
+                          if p.name != "interrupted.json"}, expected)
+        with mock.patch.object(API, "owned_run") as run:
+            self.assertEqual(API.supervise(root, self.output), 2)
+        run.assert_not_called()
+        result = json.loads((self.output / "result.json").read_bytes())
+        self.assertEqual(result["status"], "source_interrupted")
+        self.assertEqual(result["reported_stage"], "run_full")
+
+    def test_interrupted_boundary_collection_never_repeats_a_conversion(self):
+        from byte_study_diagnostics import assert_exact_run_resume, guard_prepared_chain
+
+        for writable in (True, False):
+            with self.subTest(writable=writable):
+                root = self.root / f"collect-{writable}"
+                guard = guard_prepared_chain(root)
+                for version in API.VERSIONS[:-1]:
+                    with guard(version):
+                        pass
+                problem = KeyboardInterrupt()
+                calls = []
+
+                def boundaries():
+                    calls.append("first")
+                    yield b'{"a":1}'
+                    calls.append("saved")
+                    yield b'{"cursor":1}'
+                    raise problem
+
+                folder = root / "version-9"
+                if not writable:
+                    folder.write_bytes(b"untouched")
+                runtime = mock.Mock()
+                with mock.patch("sys.stderr"), self.assertRaises(KeyboardInterrupt) as caught, guard(9):
+                    assert_exact_run_resume(folder, b"{}", '{"a":2}', '{"a":3}',
+                                            boundaries=boundaries, runtime_context=runtime)
+                self.assertIs(caught.exception, problem)
+                self.assertEqual(calls, ["first", "saved"])
+                runtime.assert_not_called()
+                if writable:
+                    expected = {"request.json": b"{}", "full-report.json": b'{"a":2}',
+                                "resumed-report.json": b'{"a":3}', "first-report.json": b'{"a":1}',
+                                "first-checkpoint.json": b'{"cursor":1}'}
+                    self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()
+                                      if p.name != "interrupted.json"}, expected)
+                    with self.assertRaises(API.PreparedInterruption) as retained:
+                        API.select(root)
+                    self.assertEqual(retained.exception.reported_stage, "collect_run_boundaries")
+                else:
+                    self.assertEqual(folder.read_bytes(), b"untouched")
+                    self.assertTrue((root / "version-9.pending").exists())
+                    with self.assertRaises(ValueError):
+                        API.select(root)
+
+    def test_prepared_chain_without_a_final_archive_cannot_replay_an_earlier_version(self):
+        from test_byte_study_diagnostics import API as diagnostics, study_method
+
+        # Exercise the real unittest subtest control flow, replacing the device
+        # and the numerical contents of the first mismatch with synthetic data.
+        for failure in ("keyboard", "storage"):
+            with self.subTest(failure=failure):
+                root = self.root / failure
+                env = {"SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS": str(root)}
+                st, study, protocol = mock.Mock(), mock.Mock(), mock.Mock()
+                protocol.decode_json.side_effect = json.loads
+                protocol.encoded.side_effect = encoded
+                controls = [mock.Mock(request_json=encoded({
+                    "schema": f"spiraltorch.byte_corpus.request.v{v}"})) for v in range(4, 9)]
+                st.nn.ByteCorpusBiasCalibration.from_json.return_value.prepare_wgpu.side_effect = controls[:2]
+                st.nn.ByteCorpusHeadwiseControls.from_json.return_value.prepare_wgpu.return_value = controls[2]
+                st.nn.ByteCorpusMixtureControls.from_json.return_value.prepare_wgpu.return_value = controls[3]
+                st.nn.ByteCorpusQueryMixtureControls.from_json.return_value.prepare.return_value = controls[4]
+                st.nn.ByteCorpusStudy.from_json.return_value = study
+                study.advance_wgpu.return_value.report_json = "{}"
+                study.advance_wgpu.return_value.checkpoint.to_json.return_value = "{}"
+                problem = KeyboardInterrupt() if failure == "keyboard" else RuntimeError("original")
+                study.run_wgpu.side_effect = problem
+                ns = dict(diagnostics, os=os, st=st, protocol=protocol, two_head_source=lambda: b"{}",
+                          retain=mock.Mock(), retain_segment=mock.Mock(), optimizer_request=lambda _: {})
+                name = "test_preparation_chain_uses_one_shared_runner"
+                exec(study_method(name), ns)
+                exec(study_method("prepared_pair"), ns)
+                case = unittest.TestCase()
+                versions = []
+
+                def pair(version, raw, client):
+                    versions.append(version)
+                    if version == 4:
+                        fixture(root, version)
+                        raise AssertionError("v4 mismatch")
+                    if version == 9:
+                        return ns["prepared_pair"](case, version, raw, client)
+                    return mock.Mock()
+
+                case.prepared_pair = pair
+                case.check_fresh_case_inference = mock.Mock()
+                case.runTest = lambda: ns[name](case)
+                result = unittest.TestResult()
+                with mock.patch.dict(os.environ, env), mock.patch.dict(
+                        ns["retain_resume_interruption"].__globals__,
+                        _write_resume_payloads=mock.Mock(side_effect=OSError("no space"))), \
+                        mock.patch("sys.stderr"):
+                    if failure == "keyboard":
+                        with self.assertRaises(KeyboardInterrupt) as caught:
+                            case.run(result)
+                        self.assertIs(caught.exception, problem)
+                    else:
+                        case.run(result)
+                        self.assertEqual(len(result.errors), 1)
+                        self.assertIn("RuntimeError: original", result.errors[0][1])
+                self.assertEqual(len(result.failures), 1)
+                self.assertIn("v4 mismatch", result.failures[0][1])
+                self.assertEqual(versions, list(API.VERSIONS))
+                study.run_wgpu.assert_called_once_with()
+                self.assertTrue((root / "version-4" / "summary.json").is_file())
+                self.assertFalse((root / "version-9").exists())
+                self.assertEqual([p.name for p in root.glob("*.pending")], ["version-9.pending"])
+                output = self.root / f"{failure}-attempt"
+                with mock.patch.object(API, "owned_run") as run:
+                    code = API.supervise(root, output)
+                run.assert_not_called()
+                self.assertEqual(code, 2)
+                self.assertFalse((output / "selection.json").exists())
+                result = json.loads((output / "result.json").read_bytes())
+                self.assertEqual(result["status"], "error")
+                self.assertIn("prepared comparison incomplete", result["error"])
+
     def test_later_unfinished_archive_without_manifest_also_blocks_the_probe(self):
         (self.failures / "version-7").mkdir()
         with mock.patch.object(API, "owned_run") as run:
@@ -523,6 +818,40 @@ class Supervision(unittest.TestCase):
 
 
 class WorkflowContract(unittest.TestCase):
+    def test_automatic_probe_is_bound_to_a_fresh_directory_even_on_a_reused_runner(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        block = workflow.split("id: byte_python\n", 1)[1].split("id: byte_boundary\n", 1)[0]
+        setup = block.split("        run: |\n", 1)[1].split("          python -m pip", 1)[0]
+        # Never execute arbitrary text extracted from a workflow.
+        commands = (
+            'prepared_dir="$(mktemp -d "$RUNNER_TEMP/byte-study-prepared.XXXXXXXX")"',
+            "printf 'prepared_dir=%s\\n' \"$prepared_dir\" >> \"$GITHUB_OUTPUT\"",
+            'export SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS="$prepared_dir"',
+        )
+        self.assertEqual(tuple(line.strip() for line in setup.splitlines()
+                               if line.strip() and not line.lstrip().startswith("#")), commands)
+        self.assertIn("if: failure() && steps.byte_python.outputs.prepared_dir != ''", block)
+        self.assertIn("path: ${{ steps.byte_python.outputs.prepared_dir }}/", block)
+        probe = workflow.split("id: byte_boundary\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("PREPARED_FAILURES: ${{ steps.byte_python.outputs.prepared_dir }}", probe)
+        self.assertIn('--failures "${PREPARED_FAILURES:?missing prepared directory}"', probe)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "runner temp"
+            previous = fixture(root / "byte-study-prepared", version=4)
+            folders = []
+            for step in (1, 2):
+                out = root / f"step-{step}"
+                env = {"PATH": os.defpath, "RUNNER_TEMP": str(root), "GITHUB_OUTPUT": str(out)}
+                command = "\n".join((*commands, 'printf "%s" "$SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS"'))
+                path = Path(subprocess.check_output(["bash", "-eu", "-c", command], env=env, text=True))
+                self.assertEqual(path.parent, root)
+                self.assertEqual(out.read_text(), f"prepared_dir={path}\n")
+                self.assertEqual(API.select(path), (None, "no_prepared_failure"))
+                self.assertNotIn(path, folders)
+                folders.append(path)
+                fixture(path, version=6)
+            self.assertEqual(API.select(previous.parent)[0]["version"], 4)
+
     def test_diagnostic_is_after_successful_retention_and_cannot_clear_original_failure(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
         gpu = workflow.split("  wgpu-macos:\n", 1)[1].split("\n  wasm-build:", 1)[0]
