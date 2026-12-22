@@ -127,6 +127,62 @@ fn malformed_guard_and_value_spans_fail_closed() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn stamped_snapshot_distinguishes_blank_maps_from_zero_values_on_real_gpu() {
+    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let (runtime, _) = runtime::ensure_default_runtime_blocking("snapshot.blank").unwrap();
+    assert_ne!(runtime.adapter_info().device_type, wgpu::DeviceType::Cpu);
+    let device = TensorDevice::new(runtime).unwrap();
+    let empty = device.snapshot_many(&[]).unwrap();
+    assert_eq!(empty.staging_buffer_count(), 0);
+    assert!(empty.read().unwrap().is_empty());
+    assert!(device.0.readback_stamp.get().is_none());
+    let zero = device.upload(&[1], &[0.0]).unwrap();
+    let context = device.runtime().context();
+    let original = zero.snapshot().unwrap();
+    let damaged = zero.snapshot().unwrap();
+    let damaged_batch = device.snapshot_many(&[&zero, &zero]).unwrap();
+    let mut encoder = context.device().create_command_encoder(&Default::default());
+    encoder.clear_buffer(damaged.staging.buffer(), 0, None);
+    damaged_batch.batch.clear_first_map_for_test(&mut encoder);
+    context.queue().submit(Some(encoder.finish()));
+    assert_eq!(original.read().unwrap(), [0.0]);
+    assert!(
+        matches!(damaged.read(), Err(TensorError::Runtime(WgpuRuntimeError::Map { message, .. }))
+        if message.contains("missing tensor readback stamp"))
+    );
+    assert!(
+        matches!(damaged_batch.read(), Err(TensorError::Runtime(WgpuRuntimeError::Map { message, .. }))
+        if message.contains("missing tensor readback stamp"))
+    );
+
+    // Force the guard copy to straddle two maps without a device-sized allocation.
+    let split = |last: u32| {
+        let gpu = context.device();
+        let source = runtime::upload_slice(
+            gpu,
+            "snapshot.split",
+            &[(-3.5f32).to_bits().to_le(), 0, last.to_le()],
+            wgpu::BufferUsages::COPY_SRC,
+        )
+        .unwrap();
+        let mut staging = runtime::StagingChunk::new(gpu, "split", 12, 12, true).unwrap();
+        assert_eq!(staging.maps(), 2);
+        let mut encoder = gpu.create_command_encoder(&Default::default());
+        staging.copy_from(&mut encoder, &source, 0, 0, 4);
+        staging.copy_from(&mut encoder, &source, 4, 4, 8);
+        staging.stamp(&mut encoder, device.readback_stamp());
+        context.queue().submit(Some(encoder.finish()));
+        let bytes = staging.read(context, "split").unwrap();
+        TensorReadback::decode(&bytes, 1, 2)
+    };
+    assert_eq!(split(0).unwrap(), [-3.5]);
+    assert!(matches!(split(1), Err(TensorError::NonFinite)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn snapshots_share_only_effective_guards_on_real_gpu() {
     if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
         return;
