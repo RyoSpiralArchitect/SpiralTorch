@@ -279,7 +279,7 @@ fn malformed_parameter_masks_do_not_produce_rejection_evidence() {
                 ResidentParameterScalarReadback::decode_observing_rejection(
                     &words,
                     &submission,
-                    1,
+                    ScalarSnapshotLayout::Scalar(1),
                     |_| { panic!("unknown or mixed optimizer masks cannot establish a rejection") }
                 ),
                 Err(TrainingError::InvalidReadback)
@@ -332,7 +332,7 @@ fn parameter_receipts_bind_optimizer_revision_and_frozen_rates() {
         let scalar = ResidentParameterScalarReadback::decode_observing_rejection(
             &words,
             submission,
-            1,
+            ScalarSnapshotLayout::Scalar(1),
             |summary| observed = Some(summary),
         );
         for error in [plain.unwrap_err(), scalar.unwrap_err()] {
@@ -407,7 +407,7 @@ fn retired_output_guard_requires_an_inherited_vote() {
             ResidentParameterScalarReadback::decode_observing_rejection(
                 &words,
                 &submission,
-                1,
+                ScalarSnapshotLayout::Scalar(1),
                 |_| { panic!("a contradictory guard must not produce rejection evidence") }
             ),
             Err(TrainingError::InvalidReadback)
@@ -462,7 +462,7 @@ fn rejected_scalar_summary_is_bound_to_the_complete_receipt() {
     let result = ResidentParameterScalarReadback::decode_observing_rejection(
         &words,
         &active_adamw(3, 7),
-        3,
+        ScalarSnapshotLayout::Scalar(3),
         |summary| observed = Some(summary),
     );
     assert!(matches!(
@@ -483,6 +483,7 @@ fn rejected_scalar_summary_is_bound_to_the_complete_receipt() {
             scalar_finite: true,
             scalar_guard_clear: false,
             output_guard_clear: true,
+            cross_entropy: None,
         }
     );
     words[1][0] = f32::NAN.to_bits().to_le();
@@ -492,7 +493,7 @@ fn rejected_scalar_summary_is_bound_to_the_complete_receipt() {
     let result = ResidentParameterScalarReadback::decode_observing_rejection(
         &words,
         &active_adamw(3, 9),
-        3,
+        ScalarSnapshotLayout::Scalar(3),
         |summary| second = Some(summary),
     );
     assert!(matches!(result, Err(TrainingError::Rejected { .. })));
@@ -510,7 +511,7 @@ fn rejected_scalar_summary_is_bound_to_the_complete_receipt() {
         ResidentParameterScalarReadback::decode_observing_rejection(
             words,
             &active_adamw(3, 7),
-            3,
+            ScalarSnapshotLayout::Scalar(3),
             |_| panic!("only a validated rejection may produce evidence"),
         )
     };
@@ -532,6 +533,125 @@ fn rejected_scalar_summary_is_bound_to_the_complete_receipt() {
     ));
     words[1][0] = 2.5f32.to_bits().to_le();
     assert_eq!(unobserved(&words).unwrap(), (7, 2.5));
+}
+
+#[test]
+fn ce_rejection_exposes_pre_capture_words_only_with_a_valid_vote() {
+    let bad = INVALID_TENSOR_FLAG;
+    let mut words = vec![
+        [PREPARED | COMMITTED | bad, 1, PREPARED | bad]
+            .map(u32::to_le)
+            .to_vec(),
+        vec![0],
+        vec![bad.to_le()],
+        vec![0],
+        [bad | 2, bad, 0].map(u32::to_le).to_vec(),
+    ];
+    let submission = ParameterSubmission::sgd(1, 2);
+    let mut observed = None;
+    let rejected = ResidentParameterScalarReadback::decode_observing_rejection(
+        &words,
+        &submission,
+        ScalarSnapshotLayout::CrossEntropy,
+        |summary| observed = Some(summary),
+    );
+    assert!(matches!(rejected, Err(TrainingError::Rejected { stage: 0, flags }) if flags == bad));
+    let summary = observed.unwrap();
+    assert!(!summary.scalar_guard_clear && summary.scalar_finite);
+    assert_eq!(
+        summary.cross_entropy,
+        Some(CrossEntropyGuardWords {
+            local: bad | 2,
+            prediction: bad,
+            target: 0,
+        })
+    );
+    assert!(summary
+        .to_string()
+        .ends_with("ce_local=0x80000002, ce_prediction=0x80000000, ce_target=0x0"));
+    let malformed = |data: &[Vec<u32>], layout| {
+        assert!(matches!(
+            ResidentParameterScalarReadback::decode_observing_rejection(
+                data,
+                &submission,
+                layout,
+                |_| panic!("untrusted receipt")
+            ),
+            Err(TrainingError::InvalidReadback)
+        ));
+    };
+    use ScalarSnapshotLayout::{CrossEntropy, Scalar};
+    malformed(&words, Scalar(1));
+    for len in 0..5 {
+        malformed(&words[..len], CrossEntropy);
+    }
+    words[0][2] = PREPARED.to_le();
+    malformed(&words, CrossEntropy);
+    words[0][2] = (PREPARED | bad).to_le();
+    words[3][0] = 1u32.to_le();
+    malformed(&words, CrossEntropy);
+    words[3][0] = 0;
+    for len in [0, 1, 2, 4] {
+        words[4] = vec![0; len];
+        malformed(&words, CrossEntropy);
+    }
+}
+
+#[test]
+fn contradictory_ce_sources_never_hide_a_validated_rejection() {
+    let bad = INVALID_TENSOR_FLAG;
+    for (guard, target) in [(0, bad), (bad, 0)] {
+        let words = [
+            [PREPARED | COMMITTED | bad, 1, PREPARED | bad]
+                .map(u32::to_le)
+                .to_vec(),
+            vec![0],
+            vec![guard.to_le()],
+            vec![0],
+            vec![0, 0, target.to_le()],
+        ];
+        let mut observed = None;
+        let result = ResidentParameterScalarReadback::decode_observing_rejection(
+            &words,
+            &ParameterSubmission::sgd(1, 2),
+            ScalarSnapshotLayout::CrossEntropy,
+            |summary| observed = Some(summary),
+        );
+        assert!(matches!(result, Err(TrainingError::Rejected { stage: 0, flags }) if flags == bad));
+        let summary = observed.unwrap();
+        assert_eq!(summary.scalar_guard_clear, guard == 0);
+        assert_eq!(summary.cross_entropy.unwrap().target, target);
+    }
+}
+
+#[test]
+fn ce_acceptance_requires_clear_sources_and_clear_summary() {
+    let mut words = vec![
+        [PREPARED | COMMITTED, 1, PREPARED].map(u32::to_le).to_vec(),
+        vec![1.25f32.to_bits().to_le()],
+        vec![0],
+        vec![0],
+        vec![0; 3],
+    ];
+    let read = |data: &[Vec<u32>]| {
+        ResidentParameterScalarReadback::decode_observing_rejection(
+            data,
+            &ParameterSubmission::sgd(1, 3),
+            ScalarSnapshotLayout::CrossEntropy,
+            |_| panic!("no rejection"),
+        )
+    };
+    assert_eq!(read(&words).unwrap(), (3, 1.25));
+    for i in 0..3 {
+        words[4][i] = 1u32.to_le();
+        assert!(matches!(read(&words), Err(TrainingError::InvalidReadback)));
+        words[4][i] = 0;
+    }
+    words[2][0] = INVALID_TENSOR_FLAG.to_le();
+    assert!(matches!(
+        read(&words),
+        Err(TrainingError::Tensor(TensorError::NonFinite))
+    ));
 }
 
 #[test]

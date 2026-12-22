@@ -2,6 +2,7 @@
 //! Values are immutable snapshots; submitting an update never maps a buffer.
 
 use super::*;
+use crate::resident_tensor::loss::ResidentLoss;
 use crate::resident_tensor::{storage_limit, INVALID_TENSOR_FLAG};
 
 mod adamw;
@@ -639,6 +640,29 @@ impl ResidentParameterUpdate {
         &self,
         scalar: &ResidentTensor,
     ) -> Result<ResidentParameterScalarReadback, TrainingError> {
+        self.snapshot_scalar(scalar, None)
+    }
+
+    /// Like [`Self::snapshot_with_scalar`], but also freeze the three words
+    /// feeding a cross-entropy loss's guard in the same submission. MSE uses
+    /// the ordinary scalar path. The caller still associates loss and update.
+    /// A clear CE guard with a nonzero source invalidates an otherwise successful
+    /// readback. A verified rejection still takes precedence. To observe both
+    /// the summary and its inputs, use
+    /// [`ResidentParameterScalarReadback::read_observing_rejection`]. Ordinary
+    /// reads return only the original error.
+    pub fn snapshot_with_loss(
+        &self,
+        loss: &ResidentLoss,
+    ) -> Result<ResidentParameterScalarReadback, TrainingError> {
+        self.snapshot_scalar(loss.value(), loss.ce_guards.as_deref())
+    }
+
+    fn snapshot_scalar(
+        &self,
+        scalar: &ResidentTensor,
+        ce: Option<&wgpu::Buffer>,
+    ) -> Result<ResidentParameterScalarReadback, TrainingError> {
         let context = self.device.runtime().context();
         scalar.require_context(context)?;
         if scalar.layout().len() != 1 {
@@ -647,23 +671,36 @@ impl ResidentParameterUpdate {
         // Unlike a kernel's fixed guard slot, a readback can take the entire
         // source span without an intermediate reduction or a scalar copy.
         let guard_words = crate::resident_tensor::guard_word_count(scalar.flags().size())?;
-        let count = receipt_words(self.submission.count)?;
+        let receipt = (&*self.flags, 0, receipt_words(self.submission.count)?);
+        let value = (scalar.values(), scalar.layout().offset(), 1);
+        let guard = (scalar.flags(), 0, guard_words);
+        let retired = (&*self.guard, 0, 1);
+        let (layout, spans): (_, &[_]) = match ce {
+            Some(source) => {
+                if guard_words != 1 || source.size() != 12 {
+                    return Err(TrainingError::InvalidReadback);
+                }
+                (
+                    ScalarSnapshotLayout::CrossEntropy,
+                    &[receipt, value, guard, retired, (source, 0, 3)],
+                )
+            }
+            None => (
+                ScalarSnapshotLayout::Scalar(guard_words),
+                &[receipt, value, guard, retired],
+            ),
+        };
         let mut encoder = context.device().create_command_encoder(&Default::default());
         let batch = runtime::ReadbackBatch::encode_spans(
             context,
-            &[
-                (&self.flags, 0, count),
-                (scalar.values(), scalar.layout().offset(), 1),
-                (scalar.flags(), 0, guard_words),
-                (&self.guard, 0, 1),
-            ],
+            spans,
             "parameters.scalar_snapshot",
             &mut encoder,
         )?;
         context.queue().submit(Some(encoder.finish()));
         Ok(ResidentParameterScalarReadback {
             batch,
-            guard_words,
+            layout,
             submission: self.submission.clone(),
         })
     }
@@ -694,6 +731,16 @@ fn validate_retired_update(
     validate_update(bytemuck::cast_slice(receipt), submission)
 }
 
+/// Raw cross-entropy guard inputs before their final OR. A nonzero word
+/// may also mean missing work or a missing copy, not a numerical error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrossEntropyGuardWords {
+    /// Outstanding visits (mask or count) and sticky invalid bit.
+    pub local: u32,
+    pub prediction: u32,
+    pub target: u32,
+}
+
 /// Observations from a frozen rejection receipt after structural validation.
 /// These are reported flags, not independent evidence of the numerical cause.
 /// A shared guard can mark several slots; this does not localize the producer
@@ -710,6 +757,9 @@ pub struct ParameterRejectionSummary {
     pub scalar_finite: bool,
     pub scalar_guard_clear: bool,
     pub output_guard_clear: bool,
+    /// Present only for cross entropy captured with
+    /// [`ResidentParameterUpdate::snapshot_with_loss`].
+    pub cross_entropy: Option<CrossEntropyGuardWords>,
 }
 
 impl std::fmt::Display for ParameterRejectionSummary {
@@ -719,15 +769,28 @@ impl std::fmt::Display for ParameterRejectionSummary {
             "attempted_revision={}, inherited_slots={}/{}, other_flags={:#x}, scalar_finite={}, scalar_guard_clear={}, output_guard_clear={}",
             self.attempted_revision, self.inherited_count, self.parameter_count, self.other_flags,
             self.scalar_finite, self.scalar_guard_clear, self.output_guard_clear
-        )
+        )?;
+        if let Some(ce) = self.cross_entropy {
+            write!(
+                f,
+                ", ce_local={:#x}, ce_prediction={:#x}, ce_target={:#x}",
+                ce.local, ce.prediction, ce.target
+            )?;
+        }
+        Ok(())
     }
+}
+
+enum ScalarSnapshotLayout {
+    Scalar(usize),
+    CrossEntropy,
 }
 
 /// Frozen update acceptance and a finite scalar, with one map when the small
 /// combined payload fits a staging buffer. Negative finite scalars are valid.
 pub struct ResidentParameterScalarReadback {
     batch: runtime::ReadbackBatch<u32>,
-    guard_words: usize,
+    layout: ScalarSnapshotLayout,
     submission: ParameterSubmission,
 }
 
@@ -764,10 +827,30 @@ impl ResidentParameterScalarReadback {
     fn decode_observing_rejection(
         words: &[Vec<u32>],
         submission: &ParameterSubmission,
-        guard_words: usize,
+        layout: ScalarSnapshotLayout,
         inspect: impl FnOnce(ParameterRejectionSummary),
     ) -> Result<(u64, f32), TrainingError> {
-        Self::decode(words, submission, guard_words).inspect_err(|error| {
+        let (words, guard_words, cross_entropy) = match layout {
+            ScalarSnapshotLayout::Scalar(n) => (words, n, None),
+            ScalarSnapshotLayout::CrossEntropy => {
+                let Some((source, receipt)) = words.split_last() else {
+                    return Err(TrainingError::InvalidReadback);
+                };
+                let &[local, prediction, target] = source.as_slice() else {
+                    return Err(TrainingError::InvalidReadback);
+                };
+                (
+                    receipt,
+                    1,
+                    Some(CrossEntropyGuardWords {
+                        local: u32::from_le(local),
+                        prediction: u32::from_le(prediction),
+                        target: u32::from_le(target),
+                    }),
+                )
+            }
+        };
+        let accepted = Self::decode(words, submission, guard_words).inspect_err(|error| {
             // Only Rejected proves that *all* slots, the vote and retirement
             // were checked. Never index a malformed receipt or infer rollback.
             if matches!(error, TrainingError::Rejected { .. }) {
@@ -786,9 +869,16 @@ impl ResidentParameterScalarReadback {
                     scalar_finite: f32::from_bits(u32::from_le(words[1][0])).is_finite(),
                     scalar_guard_clear: words[2].iter().all(|&word| word == 0),
                     output_guard_clear: words[3][0] == 0,
+                    cross_entropy,
                 });
             }
-        })
+        })?;
+        // A validated rejection above retains its original priority. Never
+        // accept a clear summary that contradicts its own frozen inputs.
+        if cross_entropy.is_some_and(|ce| ce.local | ce.prediction | ce.target != 0) {
+            return Err(TrainingError::InvalidReadback);
+        }
+        Ok(accepted)
     }
 
     /// Read once, observing only validated rejections. The original error and
@@ -802,21 +892,17 @@ impl ResidentParameterScalarReadback {
         let words = self.batch.read()?;
         #[cfg(target_arch = "wasm32")]
         let words = self.batch.read_async().await?;
-        Self::decode_observing_rejection(&words, &self.submission, self.guard_words, inspect)
+        Self::decode_observing_rejection(&words, &self.submission, self.layout, inspect)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(self) -> Result<(u64, f32), TrainingError> {
-        Self::decode(&self.batch.read()?, &self.submission, self.guard_words)
+        Self::decode_observing_rejection(&self.batch.read()?, &self.submission, self.layout, |_| {})
     }
 
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(self) -> Result<(u64, f32), TrainingError> {
-        Self::decode(
-            &self.batch.read_async().await?,
-            &self.submission,
-            self.guard_words,
-        )
+        self.read_observing_rejection(|_| {}).await
     }
 }
 

@@ -424,6 +424,8 @@ fn retained_boundary_keeps_real_study_errors_before_and_after_capture() {
             assert_eq!(rejected.summary.attempted_revision, 1);
             assert!(rejected.summary.scalar_finite);
             assert!(rejected.summary.scalar_guard_clear);
+            let ce = rejected.summary.cross_entropy.unwrap();
+            assert_eq!((ce.local, ce.prediction, ce.target), (0, 0, 0));
             assert!(context.to_string().contains("byte study case 1, update 1:"));
             assert!(matches!(
                 context.source().and_then(

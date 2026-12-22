@@ -131,6 +131,57 @@ fn missing_classification_work_invalidates_both_zero_outputs() {
 }
 
 #[test]
+fn rejected_loss_snapshot_keeps_original_ce_guard_order_after_drop() {
+    use crate::resident_training::{parameters::ResidentParameters, TrainingError};
+    let Some(device) = device() else { return };
+    let x = device.upload(&[1, 1], &[0.]).unwrap();
+    let y = device.upload(&[1], &[0.]).unwrap();
+    let spec = CrossEntropySpec::new(ClassReduction::Mean, -100, 0.).unwrap();
+    // The local visits in order are label group, row, reduction. Skipping
+    // the row leaves bit one pending even though both outputs are zero.
+    for (slot, word) in [2, INVALID_TENSOR_FLAG, INVALID_TENSOR_FLAG]
+        .into_iter()
+        .enumerate()
+    {
+        let snapshot = {
+            let loss = x
+                .cross_entropy_with_passes(&y, spec, |p| match slot {
+                    0 => p.rows[0] = 0,
+                    1 => p.inherit_prediction = false,
+                    _ => p.inherit_target = false,
+                })
+                .unwrap();
+            let mut owner = ResidentParameters::new(vec![x.clone()]).unwrap();
+            let grads = owner
+                .snapshot()
+                .bind_gradients(vec![loss.prediction_gradient().clone()])
+                .unwrap();
+            owner
+                .sgd(&grads, 0.)
+                .unwrap()
+                .snapshot_with_loss(&loss)
+                .unwrap()
+        };
+        assert_eq!(snapshot.staging_buffer_count(), 1);
+        let mut observed = None;
+        let result = pollster::block_on(snapshot.read_observing_rejection(|s| observed = Some(s)));
+        assert!(matches!(
+            result,
+            Err(TrainingError::Rejected {
+                stage: 0,
+                flags: INVALID_TENSOR_FLAG
+            })
+        ));
+        let summary = observed.unwrap();
+        assert!(summary.scalar_finite && !summary.scalar_guard_clear);
+        let guards = summary.cross_entropy.unwrap();
+        let mut expected = [0; 3];
+        expected[slot] = word;
+        assert_eq!([guards.local, guards.prediction, guards.target], expected);
+    }
+}
+
+#[test]
 fn repeated_classification_work_cannot_replace_the_tail() {
     let Some(device) = device() else { return };
     let x = device.upload(&[257, 1], &[0.; 257]).unwrap();

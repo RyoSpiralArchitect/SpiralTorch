@@ -212,7 +212,7 @@ impl ResidentTensor {
             gpu,
             "loss.ce.validation",
             &[INVALID_TENSOR_FLAG; 3],
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage | wgpu::BufferUsages::COPY_DST,
         )?;
         let ignore = spec.ignore_transport();
         let nll = spec.nll_scale();
@@ -318,6 +318,7 @@ impl ResidentTensor {
         Ok(loss::ResidentLoss {
             value,
             prediction_gradient: gradient,
+            ce_guards: Some(Shared::new(validation)),
         })
     }
 }
