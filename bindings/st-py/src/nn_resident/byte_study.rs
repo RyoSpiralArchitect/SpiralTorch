@@ -720,8 +720,11 @@ impl PyByteCorpusStudy {
                     .map_err(value_error)
             })?;
             on_gpu(py, |runtime| {
-                let segment = pollster::block_on(self.inner.advance_prepared(runtime, prepared))
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                let segment = pollster::block_on(
+                    self.inner
+                        .advance_prepared(runtime, prepared.with_rejection_context()),
+                )
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                 PyByteCorpusStudySegment::from_segment(segment)
             })
         }

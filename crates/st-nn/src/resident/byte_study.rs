@@ -131,6 +131,31 @@ pub struct ByteCorpusPreparedAdvance {
     start: usize,
     stop_after: usize,
     restored: Option<Vec<RestoredCase>>,
+    #[cfg(feature = "wgpu")]
+    rejection_context: bool,
+}
+
+#[cfg(feature = "wgpu")]
+impl ByteCorpusPreparedAdvance {
+    /// Annotate a validated rejection with the 1-based request case and absolute
+    /// update, plus evidence from the original map. No data or model values are
+    /// included. The original training error remains the source. By default it
+    /// is returned directly, as before, for callers that downcast it.
+    pub fn with_rejection_context(mut self) -> Self {
+        self.rejection_context = true;
+        self
+    }
+}
+
+#[cfg(feature = "wgpu")]
+#[derive(Debug, thiserror::Error)]
+#[error("byte study case {case}, update {update}: {source} ({summary})")]
+struct RejectedStudyUpdate {
+    case: usize,
+    update: usize,
+    summary: st_backend_wgpu::resident_training::parameters::ParameterRejectionSummary,
+    #[source]
+    source: st_backend_wgpu::resident_training::TrainingError,
 }
 
 #[cfg(any(feature = "wgpu", test))]
@@ -193,15 +218,28 @@ impl TrainingPoint {
 }
 
 #[cfg(any(feature = "wgpu", all(test, not(target_arch = "wasm32"))))]
+#[derive(Clone, Copy)]
+struct StudyUpdateOrdinal {
+    case: usize,
+    update: usize,
+}
+
+#[cfg(any(feature = "wgpu", all(test, not(target_arch = "wasm32"))))]
 async fn run_accepted_updates<S, B, U>(
     state: &mut S,
+    case_index: usize,
     batches: impl Iterator<Item = (usize, B)>,
-    mut submit: impl FnMut(&mut S, usize, B) -> Result<U>,
-    mut accept: impl AsyncFnMut(&mut S, usize, U) -> Result<()>,
+    mut submit: impl FnMut(&mut S, StudyUpdateOrdinal, B) -> Result<U>,
+    mut accept: impl AsyncFnMut(&mut S, StudyUpdateOrdinal, U) -> Result<()>,
 ) -> Result<()> {
     for (step, batch) in batches {
-        let submitted = submit(state, step, batch)?;
-        accept(state, step, submitted).await?;
+        // The iterator is enumerated before skipping the restored prefix.
+        let at = StudyUpdateOrdinal {
+            case: case_index + 1,
+            update: step + 1,
+        };
+        let submitted = submit(state, at, batch)?;
+        accept(state, at, submitted).await?;
     }
     Ok(())
 }
@@ -952,6 +990,8 @@ impl ByteCorpusStudy {
             start: resume.map_or(0, ByteCorpusStudyCheckpoint::completed_updates),
             stop_after,
             restored,
+            #[cfg(feature = "wgpu")]
+            rejection_context: false,
         })
     }
 
@@ -1073,6 +1113,7 @@ impl ByteCorpusStudy {
                 start: 0,
                 stop_after,
                 restored: None,
+                rejection_context: false,
             }
         } else {
             self.prepare_advance(resume, stop_after)?
@@ -1117,6 +1158,7 @@ impl ByteCorpusStudy {
             start,
             stop_after,
             restored,
+            rejection_context,
             ..
         } = prepared;
         let mut restored = restored.map(Vec::into_iter);
@@ -1131,7 +1173,7 @@ impl ByteCorpusStudy {
         let documents: Vec<_> = r.train_documents.iter().map(Vec::as_slice).collect();
         let mut reports = Vec::new();
         let mut saved_cases = Vec::new();
-        for case in &r.cases {
+        for (case_index, case) in r.cases.iter().enumerate() {
             let saved = restored
                 .as_mut()
                 .map(|cases| cases.next().ok_or("missing prepared case"))
@@ -1177,12 +1219,13 @@ impl ByteCorpusStudy {
             };
             run_accepted_updates(
                 &mut model,
+                case_index,
                 r.train_batches
                     .iter()
                     .enumerate()
                     .take(stop_after)
                     .skip(start),
-                |model, step, selections| {
+                |model, at, selections| {
                     let batch =
                         ByteLmBatch::from_documents(&documents, selections, r.config.steps)?;
                     let resident = model.prepare_batch(&batch)?;
@@ -1194,7 +1237,7 @@ impl ByteCorpusStudy {
                     )?)?;
                     let gradients = training_vjp(
                         &case.name,
-                        step + 1,
+                        at.update,
                         model,
                         &tape,
                         loss.prediction_gradient(),
@@ -1212,7 +1255,7 @@ impl ByteCorpusStudy {
                     if let Some(observe) = observer.as_mut() {
                         observe(
                             &case.name,
-                            step + 1,
+                            at.update,
                             SubmittedStep {
                                 model,
                                 tape: &tape,
@@ -1222,13 +1265,25 @@ impl ByteCorpusStudy {
                     }
                     Ok((update, loss, (gradients, tape, resident)))
                 },
-                async |model, step, (update, loss, submitted_values)| {
+                async |model, at, (update, loss, submitted_values)| {
                     let receipt = update.snapshot_with_scalar(loss.value())?;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let (revision, ce) = receipt.read()?;
-                    #[cfg(target_arch = "wasm32")]
-                    let (revision, ce) = receipt.read_async().await?;
-                    let point = TrainingPoint::from_accepted_update(step + 1, revision, ce)?;
+                    let mut evidence = None;
+                    let result = receipt
+                        .read_observing_rejection(|summary| evidence = Some(summary))
+                        .await;
+                    let (revision, ce) = match (result, evidence) {
+                        (Err(source), Some(summary)) if rejection_context => {
+                            return Err(Box::new(RejectedStudyUpdate {
+                                case: at.case,
+                                update: at.update,
+                                summary,
+                                source,
+                            })
+                                as Box<dyn std::error::Error>);
+                        }
+                        (result, _) => result?,
+                    };
+                    let point = TrainingPoint::from_accepted_update(at.update, revision, ce)?;
                     // Evaluation rebinds the graph inputs. Only this interval has
                     // both the accepted scalar and the original training buffers.
                     let (gradients, tape, _) = &submitted_values;
@@ -1242,7 +1297,7 @@ impl ByteCorpusStudy {
                         },
                     )?;
                     training.push(point);
-                    if self.evaluation_boundary(step + 1) {
+                    if self.evaluation_boundary(at.update) {
                         evaluations.push(evaluate(model, r).await?);
                     }
                     // Keep the original forward and VJP resources alive through the readback.
@@ -1373,13 +1428,16 @@ mod tests {
             let mut evidence = Vec::new();
             let result = pollster::block_on(run_accepted_updates(
                 &mut evidence,
-                (start..start + 2).map(|step| (step, ())),
-                |evidence, step, ()| {
-                    evidence.push(("forward", step + 1));
-                    Ok(step + 1)
+                1,
+                [(); 4].into_iter().enumerate().skip(start),
+                |evidence, at, ()| {
+                    assert_eq!((at.case, at.update), (2, start + 1));
+                    evidence.push(("forward", at.update));
+                    Ok(at.update)
                 },
-                async |evidence, step, revision| {
-                    assert_eq!(revision, step + 1);
+                async |evidence, at, revision| {
+                    assert_eq!((at.case, at.update), (2, start + 1));
+                    assert_eq!(revision, at.update);
                     evidence.push(("rejected", revision));
                     Err("rejected update".into())
                 },
