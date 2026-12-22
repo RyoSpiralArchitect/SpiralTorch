@@ -1844,6 +1844,11 @@ impl PyBoundRoleArtifact {
         self.0.role_parameters().to_vec()
     }
 
+    /// Check a prepared origin without projecting logits or advancing the cache.
+    fn validate_origin(&self, readout: PyRef<'_, PyBoundRoleReadout>) -> PyResult<()> {
+        self.0.validate_origin(&readout.0).map_err(error)
+    }
+
     fn role_logits(
         &self,
         py: Python<'_>,
@@ -3724,6 +3729,9 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<command_gate::PySpanResponseRoute>()?;
     module.add_class::<command_gate::PyInstructionPairFit>()?;
     module.add_class::<command_gate::PyInstructionCandidateScan>()?;
+    module.add_class::<command_gate::PyProjectedOnsetFit>()?;
+    module.add_class::<command_gate::PyProjectedStopFit>()?;
+    module.add_class::<command_gate::PyProjectedContinuationFit>()?;
     module.add_class::<command_gate::PySpanFieldReader>()?;
     module.add_class::<command_gate::PySpanResponseRouteFit>()?;
     module.add_class::<PyPreparedPolarityQuery>()?;

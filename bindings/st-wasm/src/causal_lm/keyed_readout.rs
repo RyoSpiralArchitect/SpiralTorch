@@ -1,11 +1,16 @@
 use super::*;
 use st_nn::causal_lm::{
-    CausalLmCueResponse, CausalLmRoleSite, CausalLmTokenCueRoute,
-    NativeCausalLmKeyedReadout as CoreReadout,
+    CausalLmCueResponse, CausalLmPairedRoleDirection, CausalLmPairedRoleStepOptions,
+    CausalLmRoleSite, CausalLmTokenCueRoute, NativeCausalLmKeyedReadout as CoreReadout,
 };
+use std::rc::Rc;
+
+#[path = "paired_bank.rs"]
+mod paired_bank;
+pub use paired_bank::NativeCausalLmPairedRoleBank;
 
 #[wasm_bindgen]
-pub struct NativeCausalLmKeyedReadout(CoreReadout);
+pub struct NativeCausalLmKeyedReadout(Rc<CoreReadout>);
 
 pub(super) fn gain_value(v: &JsValue) -> Result<f32, JsValue> {
     v.as_f64()
@@ -46,6 +51,31 @@ fn optional_number(v: &JsValue) -> Result<Option<f64>, JsValue> {
 pub(super) fn role_site(site: &JsString) -> Result<CausalLmRoleSite, JsValue> {
     CausalLmRoleSite::from_name(&bounded_json_string_from_js(site, 16, "role site")?)
         .map_err(js_error)
+}
+
+fn step_distance(value: &JsValue) -> Result<f64, JsValue> {
+    value
+        .as_f64()
+        .ok_or_else(|| js_error("maximum distance must be a number"))
+}
+
+fn paired_options(
+    gain: &JsValue,
+    site: &JsString,
+    max_distance: &JsValue,
+    direction: &JsString,
+) -> Result<CausalLmPairedRoleStepOptions, JsValue> {
+    let direction = bounded_json_string_from_js(
+        direction,
+        CausalLmPairedRoleDirection::MAX_NAME_BYTES as u64,
+        "paired role direction",
+    )?;
+    Ok(CausalLmPairedRoleStepOptions {
+        gain: gain_value(gain)?,
+        site: role_site(site)?,
+        max_distance: step_distance(max_distance)?,
+        direction: CausalLmPairedRoleDirection::from_name(&direction).map_err(js_error)?,
+    })
 }
 
 #[wasm_bindgen]
@@ -164,7 +194,7 @@ impl NativeCausalLm {
             Some(r) => self.model.prepare_token_routed_readout(&path, &ids, cap, r),
             None => self.model.prepare_keyed_readout(&path, &ids, cap),
         }
-        .map(NativeCausalLmKeyedReadout)
+        .map(|r| NativeCausalLmKeyedReadout(Rc::new(r)))
         .map_err(js_error)
     }
 }
@@ -200,7 +230,10 @@ impl NativeCausalLmKeyedReadout {
             .into_iter()
             .map(|v| v as usize)
             .collect::<Vec<_>>();
-        self.0.with_suffix(&ids).map(Self).map_err(js_error)
+        self.0
+            .with_suffix(&ids)
+            .map(|r| Self(Rc::new(r)))
+            .map_err(js_error)
     }
     pub fn logits(
         &self,
@@ -338,17 +371,8 @@ impl NativeCausalLmKeyedReadout {
         #[wasm_bindgen(unchecked_param_type = "number")] max_distance: &JsValue,
         direction: &JsString,
     ) -> Result<String, JsValue> {
-        use st_nn::causal_lm::{CausalLmPairedRoleDirection, CausalLmPairedRoleStepOptions};
         let (b, d) = role_vectors(shared, role, self.width())?;
-        let direction = bounded_json_string_from_js(direction, 8, "paired role direction")?;
-        let options = CausalLmPairedRoleStepOptions {
-            gain: gain_value(gain)?,
-            site: role_site(site)?,
-            max_distance: max_distance
-                .as_f64()
-                .ok_or_else(|| js_error("maximum distance must be a number"))?,
-            direction: CausalLmPairedRoleDirection::from_name(&direction).map_err(js_error)?,
-        };
+        let options = paired_options(gain, site, max_distance, direction)?;
         let ids = [
             js_u32(first_id, "first ID")? as usize,
             js_u32(second_id, "second ID")? as usize,

@@ -7,8 +7,17 @@ export function sampleRow(scores: Float32Array, history: Uint32Array, u: number,
 import {CausalLmDeclaredBatch, GeometryAdapterArtifact, NativeCausalLm, NativeCausalLmContext, NativeCausalLmLineTrainingSession} from 'spiraltorch-wasm';
 import type {CausalLmLineGradients} from 'spiraltorch-wasm';
 import type {NativeCausalLmKeyedReadout} from 'spiraltorch-wasm';
+import {NativeCausalLmPairedRoleBank} from 'spiraltorch-wasm';
+import type {PairedRoleBankStep, PairedRoleCommonStep} from 'spiraltorch-wasm';
 import {NativeCausalLmBoundRoleArtifact, NativeCausalLmSpanKeySelector} from 'spiraltorch-wasm';
 import type {NativeCausalLmSpanInventory, NativeCausalLmSpanQueryGenerator} from 'spiraltorch-wasm';
+import type {NativeCausalLmProjectedContinuationFit} from 'spiraltorch-wasm';
+
+export function continuationProposals(fit: NativeCausalLmProjectedContinuationFit): [string, string] {
+    // @ts-expect-error a route loss is not a continuation mode
+    fit.proposeJson("response");
+    return [fit.proposeJson("boost_successor"), fit.proposeJson("defer_delimiter")];
+}
 
 export function addressedSuccessorPolicy(head: NativeCausalLmBoundRoleArtifact, wrong: NativeCausalLmBoundRoleNllCases, spans: NativeCausalLmSourceRadiusCases): string {
     // @ts-expect-error a token NLL bank is not a span radius bank
@@ -68,7 +77,7 @@ export function firstInventoryToken(model: NativeCausalLm, head: NativeCausalLmB
 import type {CausalLmBoundRoleGenerationCheckpoint, NativeCausalLmBoundRoleGenerator} from 'spiraltorch-wasm';
 import type {CausalLmRoleSite, PairedRoleCueGradient} from 'spiraltorch-wasm';
 import type {NativeCausalLmPreparedBoundRoleContinuation} from 'spiraltorch-wasm';
-import type {NativeCausalLmBoundRolePrefix, NativeCausalLmSourceRadiusCases} from 'spiraltorch-wasm';
+import type {NativeCausalLmBoundRolePrefix} from 'spiraltorch-wasm';
 export function sourceGeometry(a: NativeCausalLmBoundRoleArtifact, prefix: NativeCausalLmBoundRolePrefix,
     bank: NativeCausalLmBoundRoleNllCases, spans: NativeCausalLmSourceRadiusCases, prompt: Uint32Array): void {
     prefix.bindSuffixFromPrefixKeys(prompt, 3).free();
@@ -100,7 +109,15 @@ export function finiteTrialIds(c: NativeCausalLmPreparedBoundRoleContinuation, a
 export function gradientComponents(c: NativeCausalLmPreparedBoundRoleContinuation, a: NativeCausalLmBoundRoleArtifact): string {
     return c.decisionGradientComponentsJson(a, '{"rivals":1,"mix":0.5}');
 }
-import type {NativeCausalLmBoundRoleNllCases} from 'spiraltorch-wasm';
+import type {NativeCausalLmBoundRoleNllCases, NativeCausalLmSourceRadiusCases} from 'spiraltorch-wasm';
+
+type NllInput = Parameters<NativeCausalLmBoundRoleArtifact['proposeCrossedSourcePlaneStep']>[0];
+type RadiusInput = Parameters<NativeCausalLmBoundRoleArtifact['fitSourcePlaneRadius']>[0];
+type OnlyHandle<T, Right, Wrong> = Right extends T ? (Wrong extends T ? false : true) : false;
+type RequireHandle<T extends true> = T;
+export type CrossedNeedsNll = RequireHandle<OnlyHandle<NllInput, NativeCausalLmBoundRoleNllCases, NativeCausalLmSourceRadiusCases>>;
+export type RadiusNeedsRadius = RequireHandle<OnlyHandle<RadiusInput, NativeCausalLmSourceRadiusCases, NativeCausalLmBoundRoleNllCases>>;
+
 import type {AutogradTensor} from 'spiraltorch-wasm';
 
 export function crossedTraining(x: AutogradTensor, a: NativeCausalLmBoundRoleArtifact,
@@ -146,6 +163,24 @@ export function pairedRoleAt(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKey
 
 export function proposePairedRole(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): string {
     return a.proposePairedRoleStepJson(c,b,d,7,4,16,"residual",1/1024,"common");
+}
+
+export function guardPairedRole(a: NativeCausalLmKeyedReadout, c: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): [number, PairedRoleBankStep, PairedRoleCommonStep] {
+    const bank = new NativeCausalLmPairedRoleBank();
+    try {
+        bank.add(a, c, 7, 4);
+        const primary: PairedRoleBankStep = JSON.parse(bank.proposeStepJson(0, b, d, 16, "normalized", 1/1024, "raw_maximin"));
+        const common: PairedRoleCommonStep = JSON.parse(bank.proposeCommonStepJson(b, d, 16, "normalized", 1/1024));
+        return [bank.pairCount, primary, common];
+    } finally {
+        bank.free();
+    }
+}
+
+export function mixedRoleRoutes(): NativeCausalLmPairedRoleBank {
+    const bank = NativeCausalLmPairedRoleBank.withRoutePolicy("pair_local");
+    if (bank.routePolicy !== "pair_local") throw new Error("missing selector scope");
+    return bank;
 }
 
 export function marginProposal(a: NativeCausalLmKeyedReadout, b: Float32Array, d: Float32Array): string {

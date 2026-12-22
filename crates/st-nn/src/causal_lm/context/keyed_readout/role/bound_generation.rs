@@ -361,6 +361,93 @@ impl NativeCausalLmBoundRoleGenerator {
         }
     }
 
+    pub(super) fn active_projected_onset(&self) -> CausalLmResult<bool> {
+        self.cue
+            .mixed
+            .at_decision(0)
+            .active_projected_onset(&self.readout)
+    }
+
+    pub(super) fn set_projected_stop_ticks(&mut self, ticks: u16) -> CausalLmResult<()> {
+        if self.readout.span_field_start == 0 || !self.generated_ids().is_empty() {
+            return Err("stop requires an unconsumed projected source".into());
+        }
+        self.readout.projected_stop_ticks = ticks;
+        Ok(())
+    }
+
+    // Consume a teacher ID only after computing the deployed full-vocabulary row and phase.
+    pub(super) fn endpoint_teacher_row(
+        &mut self,
+        target: usize,
+        observe: bool,
+    ) -> CausalLmResult<(Tensor, f64)> {
+        self.teacher_basis_row(target, |mix, view| {
+            if observe {
+                Ok(mix.projected_stop_mass(view)?.map_or(0., |(_, p)| p))
+            } else {
+                Ok(0.)
+            }
+        })
+    }
+
+    pub(super) fn continuation_teacher_row(
+        &mut self,
+        target: usize,
+        observe: bool,
+    ) -> CausalLmResult<(
+        Tensor,
+        crate::causal_lm::span_response_route::ContinuationBasis,
+    )> {
+        self.teacher_basis_row(target, |mix, view| {
+            if observe {
+                mix.continuation_basis(view)
+            } else {
+                Ok(Default::default())
+            }
+        })
+    }
+
+    pub(super) fn set_continuation(
+        &mut self,
+        knob: crate::causal_lm::span_response_route::ContinuationKnob,
+    ) -> CausalLmResult<()> {
+        if self.readout.span_field_start == 0 || !self.generated_ids().is_empty() {
+            return Err("continuation requires an unconsumed projected source".into());
+        }
+        self.readout.projected_continuation = Some(knob);
+        Ok(())
+    }
+
+    fn teacher_basis_row<T>(
+        &mut self,
+        target: usize,
+        observe: impl FnOnce(
+            super::bound_role_scoped_projection::DecisionMix<'_>,
+            &NativeCausalLmBoundRoleReadout,
+        ) -> CausalLmResult<T>,
+    ) -> CausalLmResult<(Tensor, T)> {
+        if self.decoding.is_some() || self.finished() {
+            return Err("expected active greedy teacher".into());
+        }
+        let view = self.next_readout()?;
+        let completed = self.generated_ids().len();
+        let basis = observe(self.cue.mixed.at_decision(completed), &view)?;
+        let row = self.role_logits(&view, completed, None)?;
+        self.tokens.try_reserve(1)?;
+        self.tokens.push(target);
+        self.readout = view;
+        Ok((row, basis))
+    }
+
+    pub(super) fn set_projected_onset_ticks(&mut self, ticks: u16) -> CausalLmResult<()> {
+        if self.readout.span_field_start == 0 || !self.generated_ids().is_empty() {
+            return Err("onset requires an unconsumed projected source".into());
+        }
+        self.readout.projected_onset_ticks = ticks;
+        Ok(())
+    }
+
     // Only the private, unfiltered training cursor may append the observed target.
     // Its own basis and row are computed before that target becomes history.
     pub(super) fn teacher_direct_row(
@@ -382,22 +469,34 @@ impl NativeCausalLmBoundRoleGenerator {
         Ok(row)
     }
 
-    pub(super) fn direct_gain_projection(
-        &self,
-        gain: f64,
-    ) -> CausalLmResult<(super::bound_role_scoped_projection::DirectGainRow, usize)> {
+    fn direct_gain_view(&self, gain: f64) -> CausalLmResult<NativeCausalLmBoundRoleReadout> {
         if self.decoding.is_some() {
             return Err("direct gain inspection requires unfiltered greedy decoding".into());
         }
         if !(0. ..=1.).contains(&gain) {
             return Err("successor gain must be finite and in [0,1]".into());
         }
-        let view = self.next_readout()?;
+        self.next_readout()
+    }
+
+    fn direct_gain_row(
+        &self,
+        view: &NativeCausalLmBoundRoleReadout,
+        gain: f64,
+    ) -> CausalLmResult<super::bound_role_scoped_projection::DirectGainRow> {
         let c = &self.cue;
+        c.mixed
+            .at_decision(self.generated_ids().len())
+            .direct_gain_row(view, &c.shared, c.gain, c.site, gain)
+    }
+
+    pub(super) fn direct_gain_projection(
+        &self,
+        gain: f64,
+    ) -> CausalLmResult<(super::bound_role_scoped_projection::DirectGainRow, usize)> {
+        let view = self.direct_gain_view(gain)?;
         Ok((
-            c.mixed
-                .at_decision(self.generated_ids().len())
-                .direct_gain_row(&view, &c.shared, c.gain, c.site, gain)?,
+            self.direct_gain_row(&view, gain)?,
             view.layout().0.token_count(),
         ))
     }
@@ -411,18 +510,37 @@ impl NativeCausalLmBoundRoleGenerator {
         if target >= self.readout.layout().0.model.config.vocabulary {
             return Err("target outside vocabulary".into());
         }
-        let (row, evaluated_tokens) = self.direct_gain_projection(0.)?;
+        let mut view = self.direct_gain_view(0.)?;
+        let completed = self.generated_ids().len();
+        // The stop term only moves the delimiter (zero direct mass). Continuation
+        // can overlap the direct columns, so detach it from this inspection view.
+        let after = if let Some(knob) = view
+            .projected_continuation
+            .take()
+            .filter(|_| completed != 0)
+        {
+            self.cue
+                .mixed
+                .at_decision(completed)
+                .continuation_basis(&view)?
+                .direction(knob.mode, knob.delimiter)
+                .map(|(id, w)| (id, f64::from(knob.ticks) / 1024. * w))
+        } else {
+            [(0, 0.); 2]
+        };
+        let row = self.direct_gain_row(&view, 0.)?;
         compare(
             row.logits.data(),
             target,
             row.weight,
             row.columns,
+            after,
             row.deployed,
             GainContext {
                 parent,
                 route: &self.artifact_id,
-                decision: self.generated_ids().len() + 1,
-                evaluated_tokens,
+                decision: completed + 1,
+                evaluated_tokens: view.layout().0.token_count(),
             },
         )
     }

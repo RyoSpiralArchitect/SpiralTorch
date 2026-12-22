@@ -1,6 +1,7 @@
 use super::*;
 
 mod adamw;
+mod atomicity;
 mod clipping;
 mod query_pullback;
 
@@ -74,9 +75,7 @@ fn every_parameter_candidate_participates_in_one_atomic_update() {
                 Err(InferenceError::Training(TrainingError::StaleForward))
             ));
             let recovered = model.forward(&batch).unwrap();
-            let old = forward.prediction().snapshot().unwrap().read().unwrap();
-            let new = recovered.prediction().snapshot().unwrap().read().unwrap();
-            assert_eq!(old, new);
+            atomicity::check(&forward, &recovered, host.shape(), enable_geometry, fault);
         }
     }
 }

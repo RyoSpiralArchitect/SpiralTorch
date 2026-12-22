@@ -37,6 +37,25 @@ pub use risk::{
 };
 #[path = "span_command_learning.rs"]
 mod learning;
+// Keep large logit differences separate from the small centered partition.
+fn projected_terms(logits: &[f32], target: usize) -> CausalLmResult<[f64; 3]> {
+    let score = super::continuation::raw_score(logits, target);
+    if !score.nll.is_finite() {
+        return Err("nonfinite projected loss".into());
+    }
+    Ok([
+        f64::from(logits[score.top]),
+        -f64::from(logits[target]),
+        score.centered_log_partition,
+    ])
+}
+
+#[path = "span_projected_continuation_cursor.rs"]
+mod projected_continuation;
+#[path = "span_projected_onset_cursor.rs"]
+mod projected_onset;
+#[path = "span_projected_stop_cursor.rs"]
+mod projected_stop;
 pub use learning::{
     CausalLmSpanCommandFitAnswer, CausalLmSpanCommandFitReport, CausalLmSpanCommandFitUpdate,
     NativeCausalLmSpanCommandFit,

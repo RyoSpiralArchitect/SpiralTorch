@@ -23,6 +23,17 @@ impl ResidualTape {
     pub(crate) fn prediction(&self) -> &ResidentTensor {
         &self.prediction
     }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn retained_test_predictions(&self) -> [(&'static str, &ResidentTensor); 4] {
+        // Unlike graph scratch, these outputs still belong to this particular forward.
+        [
+            ("pre", self.pre.prediction()),
+            ("attention", self.attention.prediction()),
+            ("feed_forward", self.feed_forward.prediction()),
+            ("output", self.prediction()),
+        ]
+    }
 }
 
 pub(crate) struct ResidualGradients {

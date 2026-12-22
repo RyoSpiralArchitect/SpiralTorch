@@ -25,6 +25,16 @@ try{
  };
  ({memory}=await M.default({module_or_path:readFileSync(new URL(glue.href.replace(/\.js$/,'_bg.wasm')))}));
 }finally{WebAssembly.instantiate=instantiate;}
+for (const phase of ['Onset', 'Stop', 'Continuation']) {
+  const fit = M[`NativeCausalLmProjected${phase}Fit`].prototype;
+  assert.equal(typeof fit.proposeJson, 'function');
+  assert.equal(typeof fit[phase === 'Onset' ? 'addFirst' : 'addAnswer'], 'function');
+  for (const method of ['Fit', 'Generator', 'TeacherJson']) {
+    assert.equal(typeof M.NativeCausalLmSpanResponseRoute.prototype[`projected${phase}${method}`], 'function');
+  }
+}
+assert.equal(typeof M.NativeCausalLmInstructionPairFit.prototype.optimalCandidateScan, 'function');
+assert.equal(typeof M.NativeCausalLmInstructionCandidateScan.prototype.refresh, 'function');
 const read=f=>JSON.parse(readFileSync(new URL(f,import.meta.url)));
 const fixture=read('./native_causal_lm_cache_fixture.json'),s=read('./native_bound_role_case.json');
 const owned=[],own=x=>(owned.push(x),x),wire=JSON.stringify;

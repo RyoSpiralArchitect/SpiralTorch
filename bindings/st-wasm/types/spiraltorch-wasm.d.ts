@@ -13,7 +13,9 @@ declare module "spiraltorch-wasm" {
     export type CausalLmRoleSite = "history" | "residual" | "normalized";
     export type CausalLmReadoutAccumulator = "f32" | "f64" | "f32_wide_backward";
     export type CausalLmForwardReadoutStorage = "auto" | "original_packed" | "prefer_cached_transpose";
-    export type PairedRoleDirection = "common" | "weakest";
+    /** Exhaustive switches and records must now include "raw_maximin". */
+    export type PairedRoleDirection = "common" | "weakest" | "raw_maximin";
+    export type PairedRoleRoutePolicy = "bank_wide" | "pair_local";
     export interface PairedRoleStep {
         schema: "spiraltorch.paired_role_step.v1";
         site: CausalLmRoleSite;
@@ -26,6 +28,28 @@ declare module "spiraltorch-wasm" {
         margin_gains: [number, number] | null;
         trial_distance: number;
         next_role: number[];
+    }
+    export interface PairedRoleBankCheck extends Pick<PairedRoleStep, "tokens" | "before_logits" | "trial_logits" | "margin_gains"> {
+        pair_index: number;
+    }
+    interface PairedRoleBankTrial extends Pick<PairedRoleStep, "site" | "max_distance" | "trial_distance" | "next_role"> {
+        gain: number;
+        checks: PairedRoleBankCheck[];
+    }
+    export interface PairedRoleBankStep extends PairedRoleBankTrial {
+        schema: "spiraltorch.paired_role_bank_step.v1";
+        direction: PairedRoleDirection;
+        pair_count: number;
+        primary_index: number;
+        primary_status: PairedRoleStep["status"];
+        status: "accepted" | "primary_refused" | "bank_would_regress";
+    }
+    export interface PairedRoleCommonStep extends PairedRoleBankTrial {
+        schema: "spiraltorch.paired_role_common_step.v1";
+        status: "accepted" | "no_active_gradient" | "hull_near_origin" | "direction_unresolved" | "rounded_to_origin" | "would_regress" | "no_measured_gain";
+        active_lanes: number;
+        search_steps: number;
+        min_direction_cosine: number | null;
     }
     /** Contents of pairedRoleCueGradientJson after parsing, not a second scorer. */
     export interface PairedRoleCueGradient {
@@ -793,6 +817,19 @@ declare module "spiraltorch-wasm" {
         stepDeclaredSetGeometryAtDistance(batch: CausalLmDeclaredBatch, distance: number): CausalLmDeclaredStep;
         free(): void;
     }
+    /** Retains immutable prefixes for up to 64 pairs without consuming the input handles. */
+    export class NativeCausalLmPairedRoleBank {
+        constructor();
+        static withRoutePolicy(policy: PairedRoleRoutePolicy): NativeCausalLmPairedRoleBank;
+        readonly routePolicy: PairedRoleRoutePolicy;
+        readonly pairCount: number;
+        add(first: NativeCausalLmKeyedReadout, second: NativeCausalLmKeyedReadout, firstId: number, secondId: number): void;
+        /** PairedRoleBankStep as JSON. A veto returns the original role. */
+        proposeStepJson(primaryIndex: number, shared: Float32Array, role: Float32Array, gain: number, site: CausalLmRoleSite, maxDistance: number, direction: PairedRoleDirection): string;
+        /** PairedRoleCommonStep as JSON. All active lanes determine the direction. */
+        proposeCommonStepJson(shared: Float32Array, role: Float32Array, gain: number, site: CausalLmRoleSite, maxDistance: number): string;
+        free(): void;
+    }
     /** Immutable prefix for external cue intervention on the final vocabulary readout. */
     export class NativeCausalLmKeyedReadout {
         private constructor();
@@ -826,12 +863,12 @@ declare module "spiraltorch-wasm" {
     }
     /** Frozen content observation before a late absolute route position is supplied. */
     export class NativeCausalLmBoundRolePrefix {
+        bindSuffixFromPrefixKeys(suffix: Uint32Array, position: number): NativeCausalLmBoundRoleReadout;
         private constructor();
         readonly tokenCount: number;
         readonly features: Float32Array;
         readonly cacheValues: number;
         bindSuffix(suffix: Uint32Array, routeJson: string): NativeCausalLmBoundRoleReadout;
-        bindSuffixFromPrefixKeys(suffix: Uint32Array, position: number): NativeCausalLmBoundRoleReadout;
         probeSuffixPositions(suffix: Uint32Array, positionIds: Uint32Array, routeJson: string): NativeCausalLmPositionedRoleProbe;
         prepareSuffixPositionPair(suffix: Uint32Array, left: Uint32Array, right: Uint32Array, targetId: number, routeJson: string): NativeCausalLmSuffixPositionPair;
         prepareSuffixKeySwapPair(suffix: Uint32Array, planJson: string): NativeCausalLmSuffixKeySwapPair;
@@ -918,8 +955,8 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmPreparedBoundRoleContinuation {
-        readonly trainingExampleId: string;
         proposeRoleDoublet(other: NativeCausalLmPreparedBoundRoleContinuation, artifact: NativeCausalLmBoundRoleArtifact, planJson: string): NativeCausalLmBoundRoleReleaseUpdate;
+        readonly trainingExampleId: string;
         decisionGradientComponentsJson(artifact: NativeCausalLmBoundRoleArtifact, competitionJson: string, releaseJson?: string | null): string;
         proposeSuccessorCredit(artifact: NativeCausalLmBoundRoleArtifact, competitionJson: string, maxDistance: number, policy?: 'baseline_protected' | 'origin_guarded' | null, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         proposeWitnessedSuccessorCredit(artifact: NativeCausalLmBoundRoleArtifact, left: NativeCausalLmPreparedBoundRoleContinuation, right: NativeCausalLmPreparedBoundRoleContinuation, competitionJson: string, maxDistance: number, releaseJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
@@ -956,6 +993,49 @@ declare module "spiraltorch-wasm" {
         add(sample: NativeCausalLmPreparedBoundRoleContinuation): void;
         free(): void;
     }
+    export class NativeCausalLmBoundRoleReleasePairs {
+        private readonly __nativeHandle: void;
+        constructor();
+        free(): void;
+        addPair(first: NativeCausalLmBoundRoleReadout, second: NativeCausalLmBoundRoleReadout): void;
+    }
+    export class NativeCausalLmPreparedBoundRoleReleaseBank {
+        private readonly __nativeHandle: void;
+        private constructor();
+        free(): void;
+        propose(artifact: NativeCausalLmBoundRoleArtifact, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        readonly caseCount: number;
+    }
+    export class NativeCausalLmPreparedPolarityQuery {
+        private constructor();
+        free(): void;
+        queryGenerator(selector: NativeCausalLmSpanKeySelector): NativeCausalLmSpanQueryGenerator;
+        readonly hasCandidateProjection: boolean;
+        readonly sourceSelectorId: string;
+    }
+    export class NativeCausalLmSpanBypassReference {
+        private readonly __nativeHandle: void;
+        private constructor();
+        free(): void;
+        reportJson(): string;
+    }
+    export class NativeCausalLmSpanBypassReferences {
+        private readonly __nativeHandle: void;
+        constructor();
+        free(): void;
+        add(r: NativeCausalLmSpanBypassReference): void;
+    }
+    export class NativeCausalLmSpanTapDeployment {
+        private constructor();
+        free(): void;
+        queryGenerator(selector: NativeCausalLmSpanKeySelector, inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
+        queryPrepared(prepared: NativeCausalLmPreparedPolarityQuery, selector: NativeCausalLmSpanKeySelector): NativeCausalLmSpanQueryGenerator;
+        withSpanStopUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
+        withSpanSuccessorTrustUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
+        withSpanSuccessorUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
+        readonly readoutHeadId: string;
+        readonly sourceHeadId: string;
+    }
     export class NativeCausalLmBoundRoleNllCases {
         private readonly __nativeHandle: void;
         constructor();
@@ -970,33 +1050,43 @@ declare module "spiraltorch-wasm" {
     }
     /** One frozen role and its runtime and admitted routes. */
     export class NativeCausalLmBoundRoleArtifact {
+        bindSpanTapUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
         fitSpanGainCalibrationWithConstraint(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, requiredCopyMargin: number, delegateConstraint: "soft" | "zero_interval"): NativeCausalLmBoundRoleReleaseUpdate;
         fitSpanGainCalibrationWithObjective(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, requiredCopyMargin: number, delegateConstraint: "soft" | "zero_interval", objective: "latent_mse" | "deployed_mse"): NativeCausalLmBoundRoleReleaseUpdate;
         fitSpanGainCalibration(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, requiredCopyMargin: number): NativeCausalLmBoundRoleReleaseUpdate;
         observeSpanSuccessorTrust(sample: NativeCausalLmPreparedBoundRoleContinuation, decision: number): string;
+        prepareReleaseBank(pairs: NativeCausalLmBoundRoleReleasePairs, planJson: string): NativeCausalLmPreparedBoundRoleReleaseBank;
         prepareSpanBypassReference(prompt: NativeCausalLmBoundRoleReadout, horizon: number): NativeCausalLmSpanBypassReference;
         proposeBacktrackedSpanSuccessorTrustStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, maxTrials: number, splitAt?: number | null): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeCrossedFirstOutsideStep(cases: NativeCausalLmBoundRoleNllCases, abPositive: Uint32Array, mix: number, outsidePolicy: "hardest" | "uniform", outsideWeight: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeCrossedFirstStep(cases: NativeCausalLmBoundRoleNllCases, abPositive: Uint32Array, mix: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeCrossedSourcePlaneStep(cases: NativeCausalLmBoundRoleNllCases, abPositive: Uint32Array, fit: "full" | "factorized", maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
         proposePartitionedSpanSuccessorTrustStep(cases: NativeCausalLmSourceRadiusCases, splitAt: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeReleaseStep(first: NativeCausalLmBoundRoleReadout, second: NativeCausalLmBoundRoleReadout, planJson: string): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSpanDelegationStepWithDirection(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, fit: "bypass_greedy_ce" | "bypass_margin", maxDistance: number, maxTrials: number, direction: "loss_gradient" | "training_bipolar" | "training_oriented"): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSpanDelegationStep(copies: NativeCausalLmSourceRadiusCases, references: NativeCausalLmSpanBypassReferences, fit: "bypass_greedy_ce" | "bypass_margin", maxDistance: number, maxTrials: number): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSpanStopStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSpanSuccessorStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
         proposeSpanSuccessorTrustStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
+        proposeSpanTrajectoryStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, fit: "full_answer" | "first_token"): NativeCausalLmBoundRoleReleaseUpdate;
+        spanQueryCacheRequirement(model: NativeCausalLm, path: string, prefixTokens: number, suffixTokens: number, maxNewTokens: number, policyJson: string): number;
+        withSourcePlaneTurn(turns: number): NativeCausalLmBoundRoleArtifact;
+        withSpanPrefixKeys(enabled?: boolean | null): NativeCausalLmBoundRoleArtifact;
         withSpanStopPhase(mode: "addressed_endpoint" | "length_progress"): NativeCausalLmBoundRoleArtifact;
         withSpanSuccessorTrustMidpoint(coordinate: number): NativeCausalLmBoundRoleArtifact;
         withSpanSuccessorTrustTransfer(feature: "constant" | "tag_contrast" | "tag_identity", marker: number, anchors: Uint32Array, transfer: "sigmoid" | "simplex_projection"): NativeCausalLmBoundRoleArtifact;
         withSpanSuccessorTrust(feature: "constant" | "tag_contrast" | "tag_identity", marker: number, anchors: Uint32Array): NativeCausalLmBoundRoleArtifact;
         withSpanSuccessor(mode: "uniform_embedding" | "addressed_embedding" | "uniform_logit" | "addressed_logit"): NativeCausalLmBoundRoleArtifact;
+        withSuffixValueSpans(start: number, delimiter: number, maxTokens: number, follow?: boolean | null): NativeCausalLmBoundRoleArtifact;
         withoutSpanStopPhase(): NativeCausalLmBoundRoleArtifact;
         withoutSpanSuccessorTrust(): NativeCausalLmBoundRoleArtifact;
         withoutSpanSuccessor(): NativeCausalLmBoundRoleArtifact;
+        withoutSuffixValueSpans(): NativeCausalLmBoundRoleArtifact;
         readonly spanStopPhaseJson: string;
         readonly spanSuccessorJson: string;
         readonly spanSuccessorTrustPolicyJson: string;
         readonly spanSuccessorTrustWeightsJson: string;
         readonly spanSuccessorTrustWindowJson: string;
-        bindSpanTapUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
-        spanQueryCacheRequirement(model: NativeCausalLm, path: string, prefixTokens: number, suffixTokens: number, maxNewTokens: number, policyJson: string): number;
         fitSpanKeySelector(model: NativeCausalLm, path: string, policyJson: string, planJson: string): NativeCausalLmSpanKeySelector;
         /** Minimum persistent cache in f32-sized words; no token data or decoding. */
         spanInventoryCacheRequirement(model: NativeCausalLm, path: string, prefixTokens: number, suffixTokens: number, maxNewTokens: number, policyJson: string): number;
@@ -1007,12 +1097,6 @@ declare module "spiraltorch-wasm" {
         readonly sourcePlaneGains: Float32Array | undefined;
         readonly sourcePlaneScope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail' | undefined;
         withSourcePlaneScale(factor: number): NativeCausalLmBoundRoleArtifact;
-        proposeCrossedSourcePlaneStep(cases: NativeCausalLmBoundRoleNllCases, abPositive: Uint32Array, fit: "full" | "factorized", maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
-        proposeSpanTrajectoryStep(cases: NativeCausalLmSourceRadiusCases, maxDistance: number, fit: "full_answer" | "first_token"): NativeCausalLmBoundRoleReleaseUpdate;
-        withSourcePlaneTurn(turns: number): NativeCausalLmBoundRoleArtifact;
-        withSpanPrefixKeys(enabled?: boolean | null): NativeCausalLmBoundRoleArtifact;
-        withSuffixValueSpans(start: number, delimiter: number, maxTokens: number, follow?: boolean | null): NativeCausalLmBoundRoleArtifact;
-        withoutSuffixValueSpans(): NativeCausalLmBoundRoleArtifact;
         withSourcePlaneScope(scope: 'continuous' | 'cue_anchors' | 'cue_anchors_repeat_tail' | 'cue_anchors_distinct_tail'): NativeCausalLmBoundRoleArtifact;
         withSuffixOccurrenceContrast(): NativeCausalLmBoundRoleArtifact;
         withSuffixOccurrenceOrderControl(): NativeCausalLmBoundRoleArtifact;
@@ -1069,45 +1153,15 @@ declare module "spiraltorch-wasm" {
         readonly artifactId: string;
         readonly roleParameters: Float32Array;
         toJson(): string;
+        /** Check the prepared origin without projecting logits or advancing the cache. */
+        validateOrigin(readout: NativeCausalLmBoundRoleReadout): void;
         roleLogits(readout: NativeCausalLmBoundRoleReadout): Float32Array;
-        proposeCrossedFirstStep(cases: NativeCausalLmBoundRoleNllCases, abPositive: Uint32Array, mix: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
-        proposeCrossedFirstOutsideStep(cases: NativeCausalLmBoundRoleNllCases, abPositive: Uint32Array, mix: number, outsidePolicy: "hardest" | "uniform", outsideWeight: number, maxDistance: number): NativeCausalLmBoundRoleReleaseUpdate;
         proposeContinuationNllStep(cases: NativeCausalLmBoundRoleNllCases, planJson: string, competitionJson?: string | null, objectiveJson?: string | null): NativeCausalLmBoundRoleReleaseUpdate;
         proposeContinuationNllAlternatives(cases: NativeCausalLmBoundRoleNllCases, planJson: string): Record<'full' | 'membership' | 'conditional', NativeCausalLmBoundRoleReleaseUpdate>;
         greedyGenerator(readout: NativeCausalLmBoundRoleReadout, maxNewTokens: number, eosIds?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
         generator(readout: NativeCausalLmBoundRoleReadout, prompt: Uint32Array, configJson: string): NativeCausalLmBoundRoleGenerator;
         /** Keep the payload and its independent pin verbatim. Configured decoding needs the original IDs. */
         restoreGenerator(readout: NativeCausalLmBoundRoleReadout, payload: string, expectedId: string, prompt?: Uint32Array | null): NativeCausalLmBoundRoleGenerator;
-        free(): void;
-    }
-    export class NativeCausalLmSpanBypassReference {
-        private readonly __nativeHandle: void;
-        private constructor();
-        free(): void;
-        reportJson(): string;
-    }
-    export class NativeCausalLmSpanBypassReferences {
-        private readonly __nativeHandle: void;
-        constructor();
-        free(): void;
-        add(r: NativeCausalLmSpanBypassReference): void;
-    }
-    export class NativeCausalLmSpanTapDeployment {
-        withSpanStopUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
-        withSpanSuccessorTrustUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
-        withSpanSuccessorUpdate(updated: NativeCausalLmBoundRoleArtifact): NativeCausalLmSpanTapDeployment;
-        private constructor();
-        readonly sourceHeadId: string;
-        readonly readoutHeadId: string;
-        queryGenerator(selector: NativeCausalLmSpanKeySelector, inventory: NativeCausalLmSpanInventory, suffix: Uint32Array, horizon: number): NativeCausalLmSpanQueryGenerator;
-        queryPrepared(prepared: NativeCausalLmPreparedPolarityQuery, selector: NativeCausalLmSpanKeySelector): NativeCausalLmSpanQueryGenerator;
-        free(): void;
-    }
-    export class NativeCausalLmPreparedPolarityQuery {
-        private constructor();
-        readonly sourceSelectorId: string;
-        readonly hasCandidateProjection: boolean;
-        queryGenerator(selector: NativeCausalLmSpanKeySelector): NativeCausalLmSpanQueryGenerator;
         free(): void;
     }
     export class NativeCausalLmSpanInventory {
@@ -1194,12 +1248,14 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
     export class NativeCausalLmInstructionCandidateScan {
+        refresh(fit: NativeCausalLmInstructionPairFit): number;
         private constructor();
         consider(prefix: NativeCausalLmBoundRolePrefix, tail: Uint32Array): number;
         rankingJson(): string;
         free(): void;
     }
     export class NativeCausalLmInstructionPairFit {
+        optimalCandidateScan(objective: "ordinary" | "response"): NativeCausalLmInstructionCandidateScan;
         candidateScan(objective: "ordinary" | "response"): NativeCausalLmInstructionCandidateScan;
         proposeCrossFitStep(objective: "ordinary" | "response"): NativeCausalLmSpanResponseRouteUpdate;
         checkpoint(): CausalLmInstructionFitCheckpoint;
@@ -1230,7 +1286,36 @@ declare module "spiraltorch-wasm" {
         takeRoute(): NativeCausalLmSpanResponseRoute | undefined;
         free(): void;
     }
+    export class NativeCausalLmProjectedContinuationFit {
+        private constructor();
+        addAnswer(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): number;
+        proposeJson(mode: "boost_successor" | "defer_delimiter"): string;
+        free(): void;
+    }
+
+    export class NativeCausalLmProjectedStopFit {
+        private constructor();
+        addAnswer(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): number;
+        proposeJson(): string;
+        free(): void;
+    }
+    export class NativeCausalLmProjectedOnsetFit {
+        private constructor();
+        addFirst(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, target: number): boolean;
+        proposeJson(): string;
+        free(): void;
+    }
     export class NativeCausalLmSpanResponseRoute {
+        projectedContinuationFit(stop: string, pin: string, ticks: Uint32Array): NativeCausalLmProjectedContinuationFit;
+        projectedContinuationGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number, recipe: string, pin: string): NativeCausalLmSpanQueryGenerator;
+        projectedContinuationTeacherJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array, recipe: string, pin: string): string;
+
+        projectedStopFit(onset: string, pin: string, ticks: Uint32Array): NativeCausalLmProjectedStopFit;
+        projectedStopGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number, recipe: string, pin: string): NativeCausalLmSpanQueryGenerator;
+        projectedStopTeacherJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array, recipe: string, pin: string): string;
+        projectedOnsetFit(ticks: Uint32Array): NativeCausalLmProjectedOnsetFit;
+        projectedOnsetGenerator(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, horizon: number, recipe: string, pin: string): NativeCausalLmSpanQueryGenerator;
+        projectedOnsetTeacherJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array, recipe: string, pin: string): string;
         sharedTeacherAnswerJson(other: NativeCausalLmSpanResponseRoute, prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
         teacherAnswerJson(prefix: NativeCausalLmBoundRolePrefix, suffix: Uint32Array, targets: Uint32Array): string;
         private constructor();

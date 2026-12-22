@@ -21,17 +21,22 @@ class PairedRoleBankTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         api = runpy.run_path(str(ROOT / "examples/learn_keyed_next_token_cue.py"))
+        readout = CASE["readout"]
         cls.model = api["public_model"]().with_forward_readout_storage(
-            "original_packed"
+            readout["storage"]
         )
         a, b = [
             cls.model.prepare_token_routed_readout(
-                CASE["site"], ids, **CASE["selector"]
+                CASE["site"],
+                ids,
+                max_cache_values=readout["max_cache_values"],
+                **CASE["selector"],
             )
             for ids in CASE["prompts"]
         ]
         cls.primary = (a, b, *CASE["tokens"])
-        cls.role = [-0.0, *CASE["role"][1:]]
+        guard = ROOT / "bindings/st-wasm/tests/native_paired_role_guard_case.json"
+        cls.role = json.loads(guard.read_bytes())["origin_role"]
 
     def propose(self, pairs, primary=0, **options):
         return propose_paired_role_bank_step(
@@ -47,7 +52,7 @@ class PairedRoleBankTest(unittest.TestCase):
         self.assertIn("propose_paired_role_bank_step", spiraltorch.__all__)
         a, b, i, j = self.primary
         for site in ("history", "residual", "normalized"):
-            for direction in ("common", "weakest"):
+            for direction in ("common", "weakest", "raw_maximin"):
                 with self.subTest(site=site, direction=direction):
                     local = a.propose_paired_role_step(
                         b,

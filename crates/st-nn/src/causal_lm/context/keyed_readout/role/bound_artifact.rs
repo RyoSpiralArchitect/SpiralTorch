@@ -901,7 +901,25 @@ impl NativeCausalLmBoundRoleArtifact {
             || binding != &self.payload.binding
             || !route_allowed
         {
-            return Err("bound role artifact readout runtime, binding or route mismatch".into());
+            // Report only trusted field names, not values supplied by the artifact.
+            let runtime = &self.payload.runtime;
+            let features = match (
+                runtime.host_attention_exp != r.model.host_attention_exp(),
+                runtime.host_gelu_tanh != r.model.host_gelu_tanh(),
+            ) {
+                (true, true) => "portable-host-attention-exp and portable-host-gelu",
+                (true, false) => "portable-host-attention-exp",
+                (false, true) => "portable-host-gelu",
+                (false, false) => {
+                    return Err(
+                        "bound role artifact readout runtime, binding or route mismatch".into(),
+                    )
+                }
+            };
+            return Err(format!(
+                "bound role host arithmetic mismatch: align {features} across clients"
+            )
+            .into());
         }
         Ok(())
     }
@@ -949,7 +967,10 @@ impl NativeCausalLmBoundRoleArtifact {
         Ok(())
     }
 
-    fn validate_origin(&self, readout: &NativeCausalLmBoundRoleReadout) -> CausalLmResult<()> {
+    /// Check the runtime, binding, route and companion origin before handing off
+    /// a prepared readout. This performs no projection or decoding. It does not
+    /// validate a checkpoint, generation budget or continuation targets.
+    pub fn validate_origin(&self, readout: &NativeCausalLmBoundRoleReadout) -> CausalLmResult<()> {
         self.validate_readout(readout)?;
         if self.payload.companion_link.is_some()
             && readout

@@ -52,7 +52,7 @@ impl StopPhase {
         }
         Ok(())
     }
-    fn endpoint(
+    pub(in super::super) fn endpoint(
         left: bool,
         right: bool,
         address: impl FnOnce() -> CausalLmResult<f64>,
@@ -94,6 +94,80 @@ impl StopPhase {
 }
 
 impl StoredSuffixReadout {
+    pub(in super::super) fn projected_stop_mass(
+        self,
+        view: &NativeCausalLmBoundRoleReadout,
+        completed: usize,
+    ) -> CausalLmResult<Option<(usize, f64)>> {
+        let Some(p) = self.value_spans else {
+            return Ok(None);
+        };
+        let route = view.layout().0.role_route()?;
+        if !self.scope.accepts(route, Some(false)) {
+            return Ok(None);
+        }
+        let Some((before, ends)) = view
+            .post_cue_recent(route.selector.position)
+            .and_then(|r| p.projected_ends(r, completed, view.span_field_start))
+        else {
+            return Ok(None);
+        };
+        let Some(keys) = view.bound_keys_before(before) else {
+            return Ok(None);
+        };
+        let mass = StopPhase::endpoint(ends[0], ends[1], || {
+            self.occurrence_origin
+                .and_then(|o| o.key_value)
+                .ok_or("missing projected stop key address")?
+                .address(view, keys)
+        })?;
+        if !(0. ..=1.).contains(&mass) {
+            return Err("invalid projected endpoint mass".into());
+        }
+        Ok(Some((p.delimiter, mass)))
+    }
+
+    pub(in super::super) fn projected_continuation_basis(
+        self,
+        view: &NativeCausalLmBoundRoleReadout,
+        completed: usize,
+    ) -> CausalLmResult<crate::causal_lm::span_response_route::ContinuationBasis> {
+        use crate::causal_lm::span_response_route::ContinuationBasis as Basis;
+        let Some(p) = self.value_spans else {
+            return Ok(Basis::default());
+        };
+        let route = view.layout().0.role_route()?;
+        if !self.scope.accepts(route, Some(false)) {
+            return Ok(Basis::default());
+        }
+        let Some((before, ids)) = view
+            .post_cue_recent(route.selector.position)
+            .and_then(|r| p.projected_column(r, completed, view.span_field_start))
+        else {
+            return Ok(Basis::default());
+        };
+        let next = ids.map(|id| id.filter(|&t| t != p.delimiter));
+        if next == [None, None] {
+            return Ok(Basis::default());
+        }
+        let Some(keys) = view.bound_keys_before(before) else {
+            return Ok(Basis::default());
+        };
+        let trust = self
+            .successor_trust
+            .map(|s| s.signal(self, view, completed))
+            .transpose()?
+            .map_or(1., |s| s.gain);
+        Basis::addressed(next, trust, || {
+            StopPhase::endpoint(true, false, || {
+                self.occurrence_origin
+                    .and_then(|o| o.key_value)
+                    .ok_or("missing continuation key address")?
+                    .address(view, keys)
+            })
+        })
+    }
+
     pub(in super::super) fn stop_basis(
         self,
         view: &NativeCausalLmBoundRoleReadout,

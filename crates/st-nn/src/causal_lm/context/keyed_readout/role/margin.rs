@@ -265,12 +265,28 @@ mod endpoint_radius_tests {
     }
 }
 
-pub(super) fn exact_sum<const N: usize>(xs: [f64; N]) -> f64 {
+pub(super) fn exact_sum(xs: impl IntoIterator<Item = f64>) -> f64 {
     let mut s = Partials::default();
     for x in xs {
         s.add(x);
     }
     s.total()
+}
+
+/// Positive means lower total full-vocabulary NLL. Compare the stored
+/// per-decision scores, not rounded means or individually rounded deltas.
+pub(super) fn nll_sum_gain(pairs: impl Iterator<Item = (f64, f64)>) -> f64 {
+    exact_sum(pairs.flat_map(|(before, after)| [before, -after]))
+}
+
+#[test]
+fn nll_guard_preserves_cancellation_and_allows_offsetting_gains() {
+    let tiny = f64::from_bits(1);
+    let gain = |a: [f64; 2], b| nll_sum_gain(a.into_iter().zip(b));
+    assert_eq!(gain([0., 56.], [tiny, 56.]), -tiny);
+    assert_eq!(gain([tiny, 56.], [56., 0.]), tiny);
+    assert_eq!(gain([1., 2.], [2., 1.]), 0.);
+    assert_eq!(gain([1., 2.], [1.5, 1.]), 0.5);
 }
 
 impl NativeCausalLmKeyedReadout {

@@ -5,7 +5,8 @@ pub(crate) use field::PySpanFieldReader;
 #[path = "span_response_route.rs"]
 mod route;
 pub(crate) use route::{
-    PyInstructionCandidateScan, PyInstructionPairFit, PySpanResponseRoute, PySpanResponseRouteFit,
+    PyInstructionCandidateScan, PyInstructionPairFit, PyProjectedContinuationFit,
+    PyProjectedOnsetFit, PyProjectedStopFit, PySpanResponseRoute, PySpanResponseRouteFit,
 };
 use st_nn::causal_lm::span_delegate_response::{
     DelegateFeatures, NativeCausalLmSpanDelegateFit, NativeCausalLmSpanDelegateResponse as Response,

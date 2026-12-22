@@ -362,6 +362,16 @@ fn optimum<'a>(
     limit: i16,
     objective: InstructionObjective,
 ) -> Optimum {
+    optimum_and_ties(rows, pairs, limit, objective, None)
+}
+
+fn optimum_and_ties<'a>(
+    rows: impl Iterator<Item = &'a Observation> + Clone,
+    pairs: usize,
+    limit: i16,
+    objective: InstructionObjective,
+    mut ties: Option<&mut Vec<i16>>,
+) -> Optimum {
     let risks = |t| {
         let (mut a, mut b) = (AnswerCost::default(), AnswerCost::default());
         for x in rows.clone() {
@@ -378,11 +388,24 @@ fn optimum<'a>(
         InstructionObjective::Response => 1,
     };
     let (mut winner, mut best) = (0, base.clone());
+    if let Some(v) = &mut ties {
+        v.clear();
+        v.push(0);
+    }
     for &t in trial.iter().skip(1) {
         let r = risks(t);
-        if r[which].compare(&best[which]).is_lt() {
+        let order = r[which].compare(&best[which]);
+        if order.is_lt() {
             winner = t;
             best = r;
+            if let Some(v) = &mut ties {
+                v.clear();
+            }
+        }
+        if let Some(v) = &mut ties {
+            if order.is_le() {
+                v.push(t);
+            }
         }
     }
     Optimum {

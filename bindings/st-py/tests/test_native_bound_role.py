@@ -1,5 +1,6 @@
 """Native preparation, matrix inference and guarded learning share one binding."""
 
+import ast
 import json
 import math
 from pathlib import Path
@@ -19,6 +20,17 @@ PLACEMENTS = ("history", "residual", "normalized")
 
 
 class BoundRoleTest(unittest.TestCase):
+    def test_projected_fit_surface(self):
+        for phase in ("Onset", "Stop", "Continuation"):
+            fit = getattr(st, f"NativeCausalLmProjected{phase}Fit")
+            self.assertTrue(callable(fit.propose))
+            self.assertTrue(callable(getattr(fit, "add_first" if phase == "Onset" else "add_answer")))
+            for method in ("fit", "generator", "teacher"):
+                name = f"projected_{phase.lower()}_{method}"
+                self.assertTrue(callable(getattr(st.NativeCausalLmSpanResponseRoute, name)))
+        self.assertTrue(callable(st.NativeCausalLmInstructionPairFit.optimal_candidate_scan))
+        self.assertTrue(callable(st.NativeCausalLmInstructionCandidateScan.refresh))
+
     @classmethod
     def setUpClass(cls):
         example = runpy.run_path(str(ROOT / "examples/learn_keyed_next_token_cue.py"))
@@ -31,6 +43,32 @@ class BoundRoleTest(unittest.TestCase):
         return self.model.prepare_bound_role_readout(
             SITE, ids, **route, **{**config, **kwargs}
         )
+
+    def test_native_causal_lm_exports_are_public_and_declared_in_the_shipped_stub(self):
+        native = st._rs  # The facade also accepts a spiraltorch_native extension.
+        self.assertIsNotNone(native)
+
+        stub = ast.parse(Path(st.__file__).with_name("__init__.pyi").read_bytes())
+        declared = {
+            node.name: {
+                member.name for member in node.body if isinstance(member, ast.FunctionDef)
+            } | {
+                member.target.id for member in node.body
+                if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+            }
+            for node in stub.body if isinstance(node, ast.ClassDef)
+        }
+        classes = {
+            name: cls for name, cls in vars(native).items()
+            if name.startswith("NativeCausalLm") and isinstance(cls, type)
+        }
+        self.assertIn("NativeCausalLmBoundRoleArtifact", classes)
+        for name, cls in classes.items():
+            with self.subTest(name=name):
+                self.assertIs(getattr(st, name, None), cls)
+                self.assertIn(name, declared)
+                members = {key for key in vars(cls) if not key.startswith("_")}
+                self.assertEqual(members - declared[name], set())
 
     def test_scored_step_returns_an_owned_spiraltorch_tensor(self):
         ids = [2, 1, 7, 0, 4]
@@ -752,9 +790,12 @@ class BoundRoleTest(unittest.TestCase):
         self.assertEqual(decoded.role_parameters, role)
         self.assertEqual(decoded.to_json(), encoded)
         for readout in (a, b, seed.bind_suffix([9, 1], **route)):
+            self.assertIsNone(decoded.validate_origin(readout))
             self.assertEqual(decoded.role_logits(readout),
                              readout.role_logits(SHARED, role, 16, site="normalized"))
         wrong = self.readout(prefix + [9, 2], route=dict(route, position=5))
+        with self.assertRaisesRegex(ValueError, "binding or route mismatch"):
+            decoded.validate_origin(wrong)
         with self.assertRaisesRegex(ValueError, "binding or route mismatch"):
             decoded.role_logits(wrong)
         with self.assertRaisesRegex(ValueError, "ID mismatch"):

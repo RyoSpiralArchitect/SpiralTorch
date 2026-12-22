@@ -57,6 +57,11 @@ export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
       && !eq(logits,zero.roleLogits(view)) && eq(artifact.roleParameters,d), 'inactive role or wrong logits');
     const rebuiltPrefix = own(model.prepareBoundRolePrefix(spec.path,pre,spec.cap,binding));
     const rebuilt = own(rebuiltPrefix.bindSuffix(suffix,route));
+    need(artifact.validateOrigin(rebuilt) === undefined, 'origin preflight');
+    const otherRoute = own(rebuiltPrefix.bindSuffix(suffix,JSON.stringify({
+      ...spec.route, positive_id:spec.route.negative_id, negative_id:spec.route.positive_id,
+    })));
+    reject(() => artifact.validateOrigin(otherRoute));
     const windowConfig = n => JSON.stringify({max_new_tokens:1,decoding:{distribution:{
       kind:'zspace',config:{repression_window:n}}}});
     const maxWindow = own(artifact.generator(view,ids,windowConfig(0xffffffff)));
@@ -346,6 +351,7 @@ export function checkBoundRole(M, fixture, spec, native, handoff, wasm) {
         && eq(native.logits,logits) && native.cut === spec.cut && native.reports.length === new_tokens
         && identical(native.checkpoint,cut), 'native artifact, logits or saved cursor differ');
       const transferred = own(roleType.fromJson(native.artifact.payload,native.artifact.id));
+      transferred.validateOrigin(rebuilt);
       const restored = own(transferred.restoreGenerator(rebuilt,native.checkpoint.payload,native.checkpoint.id,ids));
       const received = step(restored);
       const transferPoint = checkpoint(restored);

@@ -151,12 +151,14 @@ pub use bound_role::{
 pub use bound_role_content::{CausalLmBoundRoleContentContrast, CausalLmBoundRoleContentSpace};
 pub use bound_role_release::CausalLmBoundRoleRelease;
 pub use common_bank::{
-    propose_paired_role_common_step, CausalLmPairedRoleCommonStatus, CausalLmPairedRoleCommonStep,
+    propose_paired_role_common_step, propose_paired_role_common_step_with_route_policy,
+    CausalLmPairedRoleCommonStatus, CausalLmPairedRoleCommonStep,
 };
 pub use direction_control::{CausalLmRoleDirectionFallback, CausalLmRoleFirstSearch};
 pub use direction_refinement::{CausalLmRoleHullRefinement, CausalLmRoleRefinementStatus};
 pub use paired_bank::{
-    admit_paired_role_bank, propose_paired_role_bank_step, CausalLmPairedRoleBankCheck,
+    admit_paired_role_bank, propose_paired_role_bank_step,
+    propose_paired_role_bank_step_with_route_policy, CausalLmPairedRoleBankCheck,
     CausalLmPairedRoleBankStatus, CausalLmPairedRoleBankStep, CausalLmRoleBankPair,
     MAX_PAIRED_ROLE_BANK_PAIRS,
 };

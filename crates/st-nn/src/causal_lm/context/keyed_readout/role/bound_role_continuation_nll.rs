@@ -1,5 +1,5 @@
 //! Propose bounded role updates using the evaluation path's full-vocabulary NLL.
-use super::super::super::margin::rounded_step;
+use super::super::super::margin::{nll_sum_gain, rounded_step};
 use super::super::{
     common_bank::{direction_refusal, role_step_distance},
     common_direction::{search, MAX_SEARCH_STEPS},
@@ -62,7 +62,7 @@ impl CausalLmBoundRoleNllPlan {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct CausalLmBoundRoleNllCheck {
     pub guard_only: bool,
     pub protect_foils: bool,
@@ -70,10 +70,62 @@ pub struct CausalLmBoundRoleNllCheck {
     pub trial: Option<CausalLmBoundRoleContinuationReport>,
     /// Before minus trial mean NLL, positive for a measured improvement.
     pub nll_gain: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub objective_gain: Option<f64>,
     /// Worst trial-minus-before change across all declared foil margins, if any.
     pub min_foil_gain: Option<f64>,
+}
+
+fn decision_gain(
+    before: &CausalLmBoundRoleContinuationReport,
+    trial: &CausalLmBoundRoleContinuationReport,
+) -> f64 {
+    nll_sum_gain(
+        before
+            .steps
+            .iter()
+            .zip(&trial.steps)
+            .map(|(a, b)| (a.nll, b.nll)),
+    )
+}
+
+impl CausalLmBoundRoleNllCheck {
+    /// Increase in summed decision NLL when the rounded means hide a regression.
+    pub fn hidden_nll_increase(&self) -> Option<f64> {
+        let trial = self.trial.as_ref()?;
+        if self.before.mean_nll < trial.mean_nll || self.before.steps.len() != trial.steps.len() {
+            return None;
+        }
+        let gain = decision_gain(&self.before, trial);
+        (gain < 0.).then_some(-gain)
+    }
+}
+
+// Keep the public fields and binary layout unchanged; only text reports gain
+// the optional diagnostic derived from their stored scores.
+impl Serialize for CausalLmBoundRoleNllCheck {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let hidden = if serializer.is_human_readable() {
+            self.hidden_nll_increase()
+        } else {
+            None
+        };
+        let len = 6 + usize::from(hidden.is_some()) + usize::from(self.objective_gain.is_some());
+        let mut check = serializer.serialize_struct("CausalLmBoundRoleNllCheck", len)?;
+        check.serialize_field("guard_only", &self.guard_only)?;
+        check.serialize_field("protect_foils", &self.protect_foils)?;
+        check.serialize_field("before", &self.before)?;
+        check.serialize_field("trial", &self.trial)?;
+        check.serialize_field("nll_gain", &self.nll_gain)?;
+        if let Some(increase) = hidden {
+            check.serialize_field("hidden_nll_increase", &increase)?;
+        }
+        if self.objective_gain.is_some() {
+            check.serialize_field("objective_gain", &self.objective_gain)?;
+        }
+        check.serialize_field("min_foil_gain", &self.min_foil_gain)?;
+        check.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -133,8 +185,9 @@ fn minimum_foil_gain(
 impl NativeCausalLmBoundRoleArtifact {
     /// Propose one role-only common ascent step for mean log-probability.
     /// Each training continuation supplies one direction. Guard-only cases
-    /// never differentiate. No case's rounded mean NLL may rise, all opted-in
-    /// foil margins must be nondecreasing, and a training case must improve.
+    /// never differentiate. Neither the rounded mean nor the sum of stored
+    /// decision NLLs may rise for any case. All opted-in foil margins must be
+    /// nondecreasing, and a training case must improve on both NLL checks.
     pub fn propose_continuation_nll_step(
         &self,
         continuations: &[&NativeCausalLmPreparedBoundRoleContinuation],
@@ -310,6 +363,7 @@ impl NativeCausalLmBoundRoleArtifact {
         {
             let trial = sample.score_with_objective(&candidate, options.role_release, recipe)?;
             let gain = check.before.mean_nll - trial.mean_nll;
+            let sum_gain = decision_gain(&check.before, &trial);
             if let Some((before, after)) = check
                 .before
                 .mean_objective_nll
@@ -321,8 +375,10 @@ impl NativeCausalLmBoundRoleArtifact {
                 check.objective_gain = Some(delta);
             }
             let foil_gain = minimum_foil_gain(&check.before, &trial);
-            regressed |= gain < 0. || (options.protect_foils && foil_gain.is_some_and(|x| x < 0.));
-            improved |= !options.guard_only && gain > 0.;
+            regressed |= gain < 0.
+                || sum_gain < 0.
+                || (options.protect_foils && foil_gain.is_some_and(|x| x < 0.));
+            improved |= !options.guard_only && gain > 0. && sum_gain > 0.;
             check.nll_gain = Some(gain);
             check.min_foil_gain = foil_gain;
             check.trial = Some(trial);

@@ -335,6 +335,7 @@ pub use bound_role::{
     NativeCausalLmSpanResponseRoute, NativeCausalLmSpanResponseRouteFit,
     NativeCausalLmSpanResponseRouteUpdate,
 };
+pub use keyed_readout::{NativeCausalLmKeyedReadout, NativeCausalLmPairedRoleBank};
 
 #[wasm_bindgen]
 impl NativeCausalLm {

@@ -1,5 +1,5 @@
 //! Train the change in a two-prefix preference, not a lexical bias shared by both rows.
-use super::super::super::margin::{norm, rounded_step};
+use super::super::super::margin::{nll_sum_gain, norm, rounded_step};
 use super::super::bound_readout_identity::readout_id;
 use super::super::common_bank::role_step_distance;
 use super::super::paired_step::validate_role_step_radius;
@@ -357,6 +357,7 @@ impl NativeCausalLmPreparedBoundRoleMatch {
         let trial = self.pass(&candidate, mix, false)?.0;
         report.trial_distance = role_step_distance(&a.role, &role);
         report.status = if trial.mean_nll > report.before.mean_nll
+            || nll_sum_gain(report.before.nll.into_iter().zip(trial.nll)) < 0.
             || trial.objective > report.before.objective
         {
             WouldRegress

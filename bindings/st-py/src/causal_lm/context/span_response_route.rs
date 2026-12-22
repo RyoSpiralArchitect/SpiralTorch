@@ -1,8 +1,91 @@
 use super::*;
+use st_nn::causal_lm::span_response_route::NativeCausalLmProjectedOnsetFit as OnsetFit;
 use st_nn::causal_lm::span_response_route::{
     NativeCausalLmInstructionCandidateScan as Scan, NativeCausalLmSpanResponseRoute as Route,
     NativeCausalLmSpanResponseRouteFit as Fit,
 };
+
+#[pyclass(
+    name = "NativeCausalLmProjectedContinuationFit",
+    module = "spiraltorch"
+)]
+pub(crate) struct PyProjectedContinuationFit(
+    st_nn::causal_lm::span_response_route::NativeCausalLmProjectedContinuationFit,
+);
+#[pymethods]
+impl PyProjectedContinuationFit {
+    fn add_answer(
+        &mut self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        target_ids: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let (s, t) = teacher_ids(suffix_ids, target_ids, |n, k| {
+            self.0.input_counts(&prefix.0, n, k).map_err(error)
+        })?;
+        py.detach(|| self.0.add_answer(&prefix.0, &s, &t))
+            .map_err(error)
+    }
+    fn propose(&self, py: Python<'_>, mode: &str) -> PyResult<Py<PyAny>> {
+        let mode =
+            st_nn::causal_lm::span_response_route::CausalLmProjectedContinuationMode::parse(mode)
+                .map_err(error)?;
+        let r = py.detach(|| self.0.propose(mode)).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+}
+
+#[pyclass(name = "NativeCausalLmProjectedStopFit", module = "spiraltorch")]
+pub(crate) struct PyProjectedStopFit(
+    st_nn::causal_lm::span_response_route::NativeCausalLmProjectedStopFit,
+);
+#[pymethods]
+impl PyProjectedStopFit {
+    fn add_answer(
+        &mut self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        target_ids: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let (s, t) = teacher_ids(suffix_ids, target_ids, |n, k| {
+            self.0.input_counts(&prefix.0, n, k).map_err(error)
+        })?;
+        py.detach(|| self.0.add_answer(&prefix.0, &s, &t))
+            .map_err(error)
+    }
+    fn propose(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let r = py.detach(|| self.0.propose()).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+}
+
+#[pyclass(name = "NativeCausalLmProjectedOnsetFit", module = "spiraltorch")]
+pub(crate) struct PyProjectedOnsetFit(OnsetFit);
+#[pymethods]
+impl PyProjectedOnsetFit {
+    fn add_first(
+        &mut self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let n = self
+            .0
+            .input_count(&prefix.0, suffix_ids.len()?)
+            .map_err(error)?;
+        let target = dimension(target)?;
+        let s = tokens(suffix_ids, n)?;
+        py.detach(|| self.0.add_first(&prefix.0, &s, target))
+            .map_err(error)
+    }
+    fn propose(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let r = py.detach(|| self.0.propose()).map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(r).map_err(error)?)
+    }
+}
 
 #[pyclass(
     name = "NativeCausalLmInstructionCandidateScan",
@@ -11,6 +94,10 @@ use st_nn::causal_lm::span_response_route::{
 pub(crate) struct PyInstructionCandidateScan(Scan);
 #[pymethods]
 impl PyInstructionCandidateScan {
+    fn refresh(&mut self, py: Python<'_>, fit: &PyInstructionPairFit) -> PyResult<usize> {
+        py.detach(|| self.0.refresh(&fit.0)).map_err(error)
+    }
+
     fn consider(
         &mut self,
         py: Python<'_>,
@@ -36,6 +123,18 @@ pub(crate) struct PyInstructionPairFit(
 );
 #[pymethods]
 impl PyInstructionPairFit {
+    fn optimal_candidate_scan(
+        &self,
+        py: Python<'_>,
+        objective: &str,
+    ) -> PyResult<PyInstructionCandidateScan> {
+        let kind = st_nn::causal_lm::span_response_route::InstructionObjective::parse(objective)
+            .map_err(error)?;
+        py.detach(|| self.0.optimal_candidate_scan(kind))
+            .map(PyInstructionCandidateScan)
+            .map_err(error)
+    }
+
     fn candidate_scan(
         &self,
         py: Python<'_>,
@@ -326,6 +425,217 @@ impl PySpanResponseRouteFit {
 pub(crate) struct PySpanResponseRoute(pub(super) Route);
 #[pymethods]
 impl PySpanResponseRoute {
+    #[pyo3(signature=(stop,ticks,*,expected_id))]
+    fn projected_continuation_fit(
+        &self,
+        stop: &Bound<'_, PyString>,
+        ticks: &Bound<'_, PyAny>,
+        expected_id: &Bound<'_, PyString>,
+    ) -> PyResult<PyProjectedContinuationFit> {
+        let raw = session_input::text_bytes(stop, Route::MAX_STOP_BYTES)?;
+        let pin = session_input::text_bytes(expected_id, 71)?;
+        let id = std::str::from_utf8(pin.as_bytes()).map_err(error)?;
+        let n = ticks.len()?;
+        if n > OnsetFit::MAX_GRID {
+            return Err(error("too many continuation weights"));
+        }
+        let grid = tokens(ticks, n)?
+            .into_iter()
+            .map(u16::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        self.0
+            .projected_continuation_fit(raw.as_bytes(), id, &grid)
+            .map(PyProjectedContinuationFit)
+            .map_err(error)
+    }
+    #[pyo3(signature=(prefix,suffix_ids,recipe,*,expected_id,max_new_tokens))]
+    fn projected_continuation_generator(
+        &self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        recipe: &Bound<'_, PyString>,
+        expected_id: &Bound<'_, PyString>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let raw = session_input::text_bytes(recipe, Route::MAX_CONTINUATION_BYTES)?;
+        let pin = session_input::text_bytes(expected_id, 71)?;
+        let id = std::str::from_utf8(pin.as_bytes()).map_err(error)?;
+        let h = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .input_count(&prefix.0, suffix_ids.len()?, h)
+            .map_err(error)?;
+        let s = tokens(suffix_ids, n)?;
+        let bytes = raw.as_bytes();
+        py.detach(|| {
+            self.0
+                .projected_continuation_generator(&prefix.0, &s, h, bytes, id)
+        })
+        .map(PySpanQueryGenerator)
+        .map_err(error)
+    }
+    #[pyo3(signature=(prefix,suffix_ids,target_ids,recipe,*,expected_id))]
+    fn projected_continuation_teacher(
+        &self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        target_ids: &Bound<'_, PyAny>,
+        recipe: &Bound<'_, PyString>,
+        expected_id: &Bound<'_, PyString>,
+    ) -> PyResult<Py<PyAny>> {
+        let raw = session_input::text_bytes(recipe, Route::MAX_CONTINUATION_BYTES)?;
+        let pin = session_input::text_bytes(expected_id, 71)?;
+        let id = std::str::from_utf8(pin.as_bytes()).map_err(error)?;
+        let (s, t) = teacher_ids(suffix_ids, target_ids, |n, k| {
+            self.0.teacher_counts(&prefix.0, n, k).map_err(error)
+        })?;
+        let bytes = raw.as_bytes();
+        let a = py
+            .detach(|| {
+                self.0
+                    .projected_continuation_teacher(&prefix.0, &s, &t, bytes, id)
+            })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(a).map_err(error)?)
+    }
+
+    #[pyo3(signature=(onset,ticks,*,expected_id))]
+    fn projected_stop_fit(
+        &self,
+        onset: &Bound<'_, PyString>,
+        ticks: &Bound<'_, PyAny>,
+        expected_id: &Bound<'_, PyString>,
+    ) -> PyResult<PyProjectedStopFit> {
+        let raw = session_input::text_bytes(onset, Route::MAX_ONSET_BYTES)?;
+        let pin = session_input::text_bytes(expected_id, 71)?;
+        let id = std::str::from_utf8(pin.as_bytes()).map_err(error)?;
+        let n = ticks.len()?;
+        if n > OnsetFit::MAX_GRID {
+            return Err(error("too many stop weights"));
+        }
+        let grid = tokens(ticks, n)?
+            .into_iter()
+            .map(u16::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        self.0
+            .projected_stop_fit(raw.as_bytes(), id, &grid)
+            .map(PyProjectedStopFit)
+            .map_err(error)
+    }
+    #[pyo3(signature=(prefix,suffix_ids,recipe,*,expected_id,max_new_tokens))]
+    fn projected_stop_generator(
+        &self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        recipe: &Bound<'_, PyString>,
+        expected_id: &Bound<'_, PyString>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let raw = session_input::text_bytes(recipe, Route::MAX_STOP_BYTES)?;
+        let pin = session_input::text_bytes(expected_id, 71)?;
+        let id = std::str::from_utf8(pin.as_bytes()).map_err(error)?;
+        let h = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .input_count(&prefix.0, suffix_ids.len()?, h)
+            .map_err(error)?;
+        let s = tokens(suffix_ids, n)?;
+        let bytes = raw.as_bytes();
+        py.detach(|| self.0.projected_stop_generator(&prefix.0, &s, h, bytes, id))
+            .map(PySpanQueryGenerator)
+            .map_err(error)
+    }
+    #[pyo3(signature=(prefix,suffix_ids,target_ids,recipe,*,expected_id))]
+    fn projected_stop_teacher(
+        &self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        target_ids: &Bound<'_, PyAny>,
+        recipe: &Bound<'_, PyString>,
+        expected_id: &Bound<'_, PyString>,
+    ) -> PyResult<Py<PyAny>> {
+        let raw = session_input::text_bytes(recipe, Route::MAX_STOP_BYTES)?;
+        let pin = session_input::text_bytes(expected_id, 71)?;
+        let id = std::str::from_utf8(pin.as_bytes()).map_err(error)?;
+        let (s, t) = teacher_ids(suffix_ids, target_ids, |n, k| {
+            self.0.teacher_counts(&prefix.0, n, k).map_err(error)
+        })?;
+        let bytes = raw.as_bytes();
+        let a = py
+            .detach(|| self.0.projected_stop_teacher(&prefix.0, &s, &t, bytes, id))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(a).map_err(error)?)
+    }
+    fn projected_onset_fit(&self, ticks: &Bound<'_, PyAny>) -> PyResult<PyProjectedOnsetFit> {
+        let n = ticks.len()?;
+        if n > OnsetFit::MAX_GRID {
+            return Err(error("too many onset weights"));
+        }
+        let grid = tokens(ticks, n)?
+            .into_iter()
+            .map(u16::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        self.0
+            .projected_onset_fit(&grid)
+            .map(PyProjectedOnsetFit)
+            .map_err(error)
+    }
+    #[pyo3(signature=(prefix,suffix_ids,recipe,*,expected_id,max_new_tokens))]
+    fn projected_onset_generator(
+        &self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        recipe: &Bound<'_, PyString>,
+        expected_id: &Bound<'_, PyString>,
+        max_new_tokens: &Bound<'_, PyAny>,
+    ) -> PyResult<PySpanQueryGenerator> {
+        let raw = session_input::text_bytes(recipe, Route::MAX_ONSET_BYTES)?;
+        let pin = session_input::text_bytes(expected_id, 71)?;
+        let id = std::str::from_utf8(pin.as_bytes()).map_err(error)?;
+        let h = dimension(max_new_tokens)?;
+        let n = self
+            .0
+            .input_count(&prefix.0, suffix_ids.len()?, h)
+            .map_err(error)?;
+        let s = tokens(suffix_ids, n)?;
+        let bytes = raw.as_bytes();
+        py.detach(|| {
+            self.0
+                .projected_onset_generator(&prefix.0, &s, h, bytes, id)
+        })
+        .map(PySpanQueryGenerator)
+        .map_err(error)
+    }
+    #[pyo3(signature=(prefix,suffix_ids,target_ids,recipe,*,expected_id))]
+    fn projected_onset_teacher(
+        &self,
+        py: Python<'_>,
+        prefix: &PyBoundRolePrefix,
+        suffix_ids: &Bound<'_, PyAny>,
+        target_ids: &Bound<'_, PyAny>,
+        recipe: &Bound<'_, PyString>,
+        expected_id: &Bound<'_, PyString>,
+    ) -> PyResult<Py<PyAny>> {
+        let raw = session_input::text_bytes(recipe, Route::MAX_ONSET_BYTES)?;
+        let pin = session_input::text_bytes(expected_id, 71)?;
+        let id = std::str::from_utf8(pin.as_bytes()).map_err(error)?;
+        let (s, t) = teacher_ids(suffix_ids, target_ids, |n, k| {
+            self.0.teacher_counts(&prefix.0, n, k).map_err(error)
+        })?;
+        let bytes = raw.as_bytes();
+        let a = py
+            .detach(|| self.0.projected_onset_teacher(&prefix.0, &s, &t, bytes, id))
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(a).map_err(error)?)
+    }
     fn shared_teacher_answer(
         &self,
         py: Python<'_>,

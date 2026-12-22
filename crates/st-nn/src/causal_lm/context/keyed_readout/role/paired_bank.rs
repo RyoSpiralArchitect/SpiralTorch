@@ -13,7 +13,68 @@ pub struct CausalLmRoleBankPair<'a> {
     pub tokens: [usize; 2],
 }
 
+/// One call, one shared cue and operating point. Do not equate independently
+/// prepared prefixes or different token orderings, even on the same model.
+pub(super) struct BankLayout<'a> {
+    pub(super) distinct: Vec<CausalLmRoleBankPair<'a>>,
+    pub(super) slots: Vec<usize>,
+}
+
+impl<'a> BankLayout<'a> {
+    pub(super) fn new(pairs: &[CausalLmRoleBankPair<'a>]) -> Self {
+        // At most 64 entries. First occurrence order keeps pack warm-up unchanged.
+        let mut distinct: Vec<CausalLmRoleBankPair<'a>> = Vec::with_capacity(pairs.len());
+        let mut slots = Vec::with_capacity(pairs.len());
+        for &pair in pairs {
+            let old = distinct.iter().position(|p| {
+                p.tokens == pair.tokens
+                    && std::ptr::eq(p.first, pair.first)
+                    && std::ptr::eq(p.second, pair.second)
+            });
+            slots.push(old.unwrap_or_else(|| {
+                distinct.push(pair);
+                distinct.len() - 1
+            }));
+        }
+        Self { distinct, slots }
+    }
+
+    pub(super) fn restore_checks(&self, checks: &mut Vec<CausalLmPairedRoleBankCheck>) {
+        debug_assert_eq!(checks.len(), self.distinct.len());
+        if self.slots.len() != checks.len() {
+            *checks = self
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(pair_index, &slot)| CausalLmPairedRoleBankCheck {
+                    pair_index,
+                    ..checks[slot]
+                })
+                .collect();
+        }
+    }
+}
+
 impl<'a> CausalLmRoleBankPair<'a> {
+    /// Check size, primary index, runtime, selectors and token contrasts without
+    /// evaluating logits. Builders can validate a bank before retaining readouts.
+    pub fn validate_bank(pairs: &[Self], primary_index: usize) -> CausalLmResult<()> {
+        Self::validate_bank_with_route_policy(
+            pairs,
+            primary_index,
+            CausalLmBoundRoleRoutePolicy::BankWide,
+        )
+    }
+
+    /// Pair-local selectors may differ between pairs, never within one pair.
+    pub fn validate_bank_with_route_policy(
+        pairs: &[Self],
+        primary_index: usize,
+        policy: CausalLmBoundRoleRoutePolicy,
+    ) -> CausalLmResult<()> {
+        super::route_bank::validate_role_routes(pairs, primary_index, policy)
+    }
+
     pub(super) fn lanes(self) -> [(&'a NativeCausalLmKeyedReadout, [usize; 2]); 2] {
         [
             (self.first, self.tokens),
@@ -96,17 +157,6 @@ pub fn admit_paired_role_bank(pair_count: usize, primary_index: usize) -> Causal
     Ok(())
 }
 
-pub(super) fn validate_role_bank(
-    pairs: &[CausalLmRoleBankPair<'_>],
-    primary_index: usize,
-) -> CausalLmResult<()> {
-    super::route_bank::validate_role_routes(
-        pairs,
-        primary_index,
-        CausalLmBoundRoleRoutePolicy::BankWide,
-    )
-}
-
 /// Let the primary pair propose one step; apply it only if neither margin
 /// falls on any supplied pair. No decoder replay, weight mutation, or search.
 /// The guarantee applies only to these prefixes, tokens, gain and placement.
@@ -117,7 +167,27 @@ pub fn propose_paired_role_bank_step(
     role: &[f32],
     options: CausalLmPairedRoleStepOptions,
 ) -> CausalLmResult<CausalLmPairedRoleBankStep> {
-    validate_role_bank(pairs, primary_index)?;
+    propose_paired_role_bank_step_with_route_policy(
+        pairs,
+        primary_index,
+        shared,
+        role,
+        options,
+        CausalLmBoundRoleRoutePolicy::BankWide,
+    )
+}
+
+/// As in [`propose_paired_role_bank_step`], with explicit selector scope.
+/// Every guard scores the same trial through its own frozen route.
+pub fn propose_paired_role_bank_step_with_route_policy(
+    pairs: &[CausalLmRoleBankPair<'_>],
+    primary_index: usize,
+    shared: &[f32],
+    role: &[f32],
+    options: CausalLmPairedRoleStepOptions,
+    policy: CausalLmBoundRoleRoutePolicy,
+) -> CausalLmResult<CausalLmPairedRoleBankStep> {
+    CausalLmRoleBankPair::validate_bank_with_route_policy(pairs, primary_index, policy)?;
     let primary = pairs[primary_index];
     let step = primary.first.propose_paired_role_step(
         primary.second,
@@ -152,9 +222,10 @@ pub fn propose_paired_role_bank_step(
         return Ok(report);
     }
     report.status = CausalLmPairedRoleBankStatus::Accepted;
-    report.checks.reserve_exact(pairs.len());
-    for (pair_index, pair) in pairs.iter().enumerate() {
-        if pair_index == primary_index {
+    let layout = BankLayout::new(pairs);
+    report.checks.reserve_exact(layout.distinct.len());
+    for (pair_index, pair) in layout.distinct.iter().enumerate() {
+        if pair_index == layout.slots[primary_index] {
             report.checks.push(primary_check);
             continue;
         }
@@ -173,6 +244,7 @@ pub fn propose_paired_role_bank_step(
         }
         report.checks.push(check);
     }
+    layout.restore_checks(&mut report.checks);
     if report.status == CausalLmPairedRoleBankStatus::BankWouldRegress {
         report.next_role.copy_from_slice(role);
     }

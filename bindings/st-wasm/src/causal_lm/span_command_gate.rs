@@ -168,12 +168,15 @@ fn teacher_ids(
     t: &Uint32Array,
     check: impl FnOnce(usize, usize) -> Result<(), JsValue>,
 ) -> Result<(Vec<usize>, usize), JsValue> {
-    let (n, s) = stable_prompt(s, 1, WINDOW_IDS)?;
-    let (k, t) = stable_prompt(
+    // Reject invalid shapes before copying even a memory-backed suffix.
+    let n = id_count(s, WINDOW_IDS)?;
+    let k = id_count(
         t,
-        1,
-        st_nn::causal_lm::NativeCausalLmSpanCommandFit::MAX_ANSWER,
+        WINDOW_IDS.min(st_nn::causal_lm::NativeCausalLmSpanCommandFit::MAX_ANSWER),
     )?;
+    let memory = wasm_bindgen::memory();
+    let s = stable_ids(s, n, &memory)?;
+    let t = stable_ids(t, k, &memory)?;
     check(n, k)?;
     Ok((snapshot_ids(super::super::menu_snapshot(&s, n, &t, k)?), n))
 }
