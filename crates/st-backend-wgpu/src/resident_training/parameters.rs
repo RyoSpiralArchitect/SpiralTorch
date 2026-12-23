@@ -2,6 +2,7 @@
 //! Values are immutable snapshots; submitting an update never maps a buffer.
 
 use super::*;
+pub use crate::resident_tensor::loss::CrossEntropyGuardWords;
 use crate::resident_tensor::loss::ResidentLoss;
 use crate::resident_tensor::{storage_limit, INVALID_TENSOR_FLAG};
 
@@ -731,16 +732,6 @@ fn validate_retired_update(
     validate_update(bytemuck::cast_slice(receipt), submission)
 }
 
-/// Raw cross-entropy guard inputs before their final OR. A nonzero word
-/// may also mean missing work or a missing copy, not a numerical error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CrossEntropyGuardWords {
-    /// Outstanding visits (mask or count) and sticky invalid bit.
-    pub local: u32,
-    pub prediction: u32,
-    pub target: u32,
-}
-
 /// Observations from a frozen rejection receipt after structural validation.
 /// These are reported flags, not independent evidence of the numerical cause.
 /// A shared guard can mark several slots; this does not localize the producer
@@ -771,11 +762,7 @@ impl std::fmt::Display for ParameterRejectionSummary {
             self.scalar_finite, self.scalar_guard_clear, self.output_guard_clear
         )?;
         if let Some(ce) = self.cross_entropy {
-            write!(
-                f,
-                ", ce_local={:#x}, ce_prediction={:#x}, ce_target={:#x}",
-                ce.local, ce.prediction, ce.target
-            )?;
+            write!(f, ", {ce}")?;
         }
         Ok(())
     }
@@ -836,18 +823,9 @@ impl ResidentParameterScalarReadback {
                 let Some((source, receipt)) = words.split_last() else {
                     return Err(TrainingError::InvalidReadback);
                 };
-                let &[local, prediction, target] = source.as_slice() else {
-                    return Err(TrainingError::InvalidReadback);
-                };
-                (
-                    receipt,
-                    1,
-                    Some(CrossEntropyGuardWords {
-                        local: u32::from_le(local),
-                        prediction: u32::from_le(prediction),
-                        target: u32::from_le(target),
-                    }),
-                )
+                let guards =
+                    CrossEntropyGuardWords::decode(source).ok_or(TrainingError::InvalidReadback)?;
+                (receipt, 1, Some(guards))
             }
         };
         let accepted = Self::decode(words, submission, guard_words).inspect_err(|error| {
@@ -875,7 +853,7 @@ impl ResidentParameterScalarReadback {
         })?;
         // A validated rejection above retains its original priority. Never
         // accept a clear summary that contradicts its own frozen inputs.
-        if cross_entropy.is_some_and(|ce| ce.local | ce.prediction | ce.target != 0) {
+        if cross_entropy.is_some_and(|ce| !ce.is_clear()) {
             return Err(TrainingError::InvalidReadback);
         }
         Ok(accepted)

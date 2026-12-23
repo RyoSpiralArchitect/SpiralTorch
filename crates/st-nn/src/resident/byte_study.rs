@@ -15,7 +15,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "wgpu")]
-use st_backend_wgpu::{resident_tensor::ResidentTensor, runtime::WgpuRuntime};
+use st_backend_wgpu::{
+    resident_tensor::{
+        loss::{CrossEntropyScalar, CrossEntropyScalarIssue},
+        ResidentTensor,
+    },
+    runtime::WgpuRuntime,
+};
 #[cfg(feature = "wgpu")]
 use st_kernel_contracts::classification::{ClassReduction, CrossEntropySpec};
 use st_tensor::NdLayout;
@@ -148,8 +154,9 @@ impl ByteCorpusPreparedAdvance {
     /// Annotate a validated rejection with the 1-based request case and absolute
     /// update, plus the three pre-capture CE guards in the original map. No data
     /// or model values are included. A clear CE guard with nonzero inputs fails
-    /// closed. The original rejection remains the source. By default it is
-    /// returned directly, as before, for callers that downcast it.
+    /// closed. Also locate readback errors, including the first failed
+    /// validation batch when available. The original error remains the source.
+    /// By default it is returned directly for callers that downcast it.
     pub fn with_rejection_context(mut self) -> Self {
         self.rejection_context = true;
         self
@@ -165,6 +172,51 @@ struct RejectedStudyUpdate {
     summary: st_backend_wgpu::resident_training::parameters::ParameterRejectionSummary,
     #[source]
     source: st_backend_wgpu::resident_training::TrainingError,
+}
+
+#[cfg(feature = "wgpu")]
+#[derive(Debug, thiserror::Error)]
+#[error("byte study {location}: {source}")]
+struct StudyReadbackError {
+    location: String,
+    #[source]
+    source: Box<dyn std::error::Error>,
+}
+
+#[cfg(feature = "wgpu")]
+fn readback_error(
+    enabled: bool,
+    source: Box<dyn std::error::Error>,
+    location: impl FnOnce() -> String,
+) -> Box<dyn std::error::Error> {
+    if enabled {
+        Box::new(StudyReadbackError {
+            location: location(),
+            source,
+        })
+    } else {
+        source
+    }
+}
+
+#[cfg(feature = "wgpu")]
+fn validation_location(
+    case: usize,
+    revision: u32,
+    issue: Option<CrossEntropyScalarIssue>,
+) -> String {
+    let prefix = format!("case {case}, validation at revision {revision}");
+    match issue {
+        None => prefix,
+        Some(item) => format!(
+            "{prefix}, batch {} (scalar_finite={}, scalar_negative={}, ce_guard={:#x}, {})",
+            item.index + 1,
+            item.scalar_finite,
+            item.scalar_negative,
+            item.guard,
+            item.sources,
+        ),
+    }
 }
 
 #[cfg(any(feature = "wgpu", test))]
@@ -661,22 +713,31 @@ fn plan(c: &Config, case: &Case) -> Result<ByteDecoderPlan> {
 }
 
 #[cfg(feature = "wgpu")]
-async fn read_many(
+async fn read_case_parameters(
     model: &ResidentByteDecoder,
-    tensors: &[ResidentTensor],
+    case: &Case,
+    revision: usize,
 ) -> Result<Vec<Vec<f32>>> {
+    let parameters = model.parameter_snapshot();
     let snapshot = model
         .tensor_device()
-        .snapshot_many(&tensors.iter().collect::<Vec<_>>())?;
+        .snapshot_many(&parameters.values().iter().collect::<Vec<_>>())?;
     #[cfg(not(target_arch = "wasm32"))]
     let values = snapshot.read()?;
     #[cfg(target_arch = "wasm32")]
     let values = snapshot.read_async().await?;
+    case.check_readback(&values, revision)?;
     Ok(values)
 }
 
 #[cfg(feature = "wgpu")]
-async fn evaluate(model: &mut ResidentByteDecoder, r: &Request) -> Result<EvaluationPoint> {
+async fn evaluate(
+    model: &mut ResidentByteDecoder,
+    r: &Request,
+    case: usize,
+    rejection_context: bool,
+) -> Result<EvaluationPoint> {
+    let revision = model.parameter_snapshot().revision().try_into()?;
     let docs: Vec<_> = r.validation_documents.iter().map(Vec::as_slice).collect();
     let mut losses = Vec::new();
     let spec = CrossEntropySpec::new(ClassReduction::Mean, -100, 0.)?;
@@ -684,16 +745,44 @@ async fn evaluate(model: &mut ResidentByteDecoder, r: &Request) -> Result<Evalua
         let batch = ByteLmBatch::from_documents(&docs, selections, r.config.steps)?;
         let resident = model.prepare_batch(&batch)?;
         let tape = model.forward(&resident)?;
-        losses.push(tape.next_byte_loss(spec)?.value().clone());
+        losses.push(
+            tape.next_byte_loss(spec)?
+                .into_cross_entropy_scalar()
+                .ok_or("validation requires a scalar cross-entropy loss")?,
+        );
     }
-    let values = read_many(model, &losses).await?;
-    let losses: Vec<_> = values.iter().map(|v| v[0]).collect();
-    if losses.iter().any(|&ce| !valid_ce(ce)) {
-        return Err("non-finite or negative validation loss".into());
-    }
+    let mut issue = None;
+    let batch_losses = CrossEntropyScalar::read_batch(&losses, |item| issue = Some(item))
+        .await
+        .map_err(|source| validation_error(case, revision, rejection_context, source, issue))?;
     Ok(EvaluationPoint {
-        revision: model.parameter_snapshot().revision().try_into()?,
-        batch_losses: losses,
+        revision,
+        batch_losses,
+    })
+}
+
+#[cfg(feature = "wgpu")]
+fn validation_error(
+    case: usize,
+    revision: u32,
+    enabled: bool,
+    source: st_backend_wgpu::resident_tensor::TensorError,
+    issue: Option<CrossEntropyScalarIssue>,
+) -> Box<dyn std::error::Error> {
+    // The first failing batch need not be the one that determines the
+    // collection-wide error. Preserve the latter for typed Rust callers.
+    let source: Box<dyn std::error::Error> = if matches!(
+        source,
+        st_backend_wgpu::resident_tensor::TensorError::Readback
+    ) && issue
+        .is_some_and(CrossEntropyScalarIssue::negative_only)
+    {
+        "non-finite or negative validation loss".into()
+    } else {
+        Box::new(source)
+    };
+    readback_error(enabled, source, || {
+        validation_location(case, revision, issue)
     })
 }
 
@@ -1210,7 +1299,11 @@ impl ByteCorpusStudy {
         let gradient_clip = r.gradient_clip_recipe().clip()?;
         // This only verifies the frozen initialization on the selected device.
         // Fitting is a separate preparation API; resume never changes gains.
-        calibration::verify_initial(r, &runtime).await?;
+        calibration::verify_initial(r, &runtime)
+            .await
+            .map_err(|source| {
+                readback_error(rejection_context, source, || "initial calibration".into())
+            })?;
         let documents: Vec<_> = r.train_documents.iter().map(Vec::as_slice).collect();
         let mut reports = Vec::new();
         let mut saved_cases = Vec::new();
@@ -1253,10 +1346,18 @@ impl ByteCorpusStudy {
                 let unchanged = (capture && start == stop_after).then_some(saved.model);
                 (saved.training, saved.validation, unchanged)
             } else {
-                let initial = model.parameter_snapshot();
-                let initial_values = read_many(&model, initial.values()).await?;
-                case.check_readback(&initial_values, 0)?;
-                (Vec::new(), vec![evaluate(&mut model, r).await?], None)
+                read_case_parameters(&model, case, 0)
+                    .await
+                    .map_err(|source| {
+                        readback_error(rejection_context, source, || {
+                            format!("case {}, initial parameters", case_index + 1)
+                        })
+                    })?;
+                (
+                    Vec::new(),
+                    vec![evaluate(&mut model, r, case_index + 1, rejection_context).await?],
+                    None,
+                )
             };
             run_accepted_updates(
                 &mut model,
@@ -1326,7 +1427,11 @@ impl ByteCorpusStudy {
                             })
                                 as Box<dyn std::error::Error>);
                         }
-                        (result, _) => result?,
+                        (result, _) => result.map_err(|source| {
+                            readback_error(rejection_context, Box::new(source), || {
+                                format!("case {}, update {} receipt", at.case, at.update)
+                            })
+                        })?,
                     };
                     let point = TrainingPoint::from_accepted_update(at.update, revision, ce)?;
                     // Evaluation rebinds the graph inputs. Only this interval has
@@ -1343,7 +1448,7 @@ impl ByteCorpusStudy {
                     )?;
                     training.push(point);
                     if self.evaluation_boundary(at.update) {
-                        evaluations.push(evaluate(model, r).await?);
+                        evaluations.push(evaluate(model, r, at.case, rejection_context).await?);
                     }
                     // Keep the original forward and VJP resources alive through the readback.
                     drop(submitted_values);
@@ -1351,8 +1456,16 @@ impl ByteCorpusStudy {
                 },
             )
             .await?;
-            let final_values = read_many(&model, model.parameter_snapshot().values()).await?;
-            case.check_readback(&final_values, stop_after)?;
+            let final_values = read_case_parameters(&model, case, stop_after)
+                .await
+                .map_err(|source| {
+                    readback_error(rejection_context, source, || {
+                        format!(
+                            "case {}, final parameters at revision {stop_after}",
+                            case_index + 1
+                        )
+                    })
+                })?;
             let mut report = json!({"name":case.name,"seed":case.seed,"geometry":case.geometry,
                 "parameter_tensors":case.parameters.len(),
                 "parameter_scalars":case.parameters.iter().map(|p| p.values.len()).sum::<usize>(),
@@ -1380,26 +1493,42 @@ impl ByteCorpusStudy {
             let checkpoint = if capture || adamw_steps.is_some() {
                 let readback = model.checkpoint_snapshot()?;
                 #[cfg(not(target_arch = "wasm32"))]
-                let checkpoint = readback.read()?;
+                let checkpoint = readback.read();
                 #[cfg(target_arch = "wasm32")]
-                let checkpoint = readback.read_async().await?;
-                Some(checkpoint)
+                let checkpoint = readback.read_async().await;
+                Some(checkpoint.map_err(|source| {
+                    readback_error(rejection_context, source.into(), || {
+                        format!(
+                            "case {}, checkpoint at revision {stop_after}",
+                            case_index + 1
+                        )
+                    })
+                })?)
             } else {
                 None
             };
-            let model_json = r.checked_final_model(
-                case,
-                stop_after,
-                checkpoint.as_ref(),
-                &final_values,
-                if capture {
-                    FinalModel::Save {
-                        unchanged: unchanged.as_ref(),
-                    }
-                } else {
-                    FinalModel::ReportOnly
-                },
-            )?;
+            let model_json = r
+                .checked_final_model(
+                    case,
+                    stop_after,
+                    checkpoint.as_ref(),
+                    &final_values,
+                    if capture {
+                        FinalModel::Save {
+                            unchanged: unchanged.as_ref(),
+                        }
+                    } else {
+                        FinalModel::ReportOnly
+                    },
+                )
+                .map_err(|source| {
+                    readback_error(rejection_context, source, || {
+                        format!(
+                            "case {}, final model at revision {stop_after}",
+                            case_index + 1
+                        )
+                    })
+                })?;
             if r.optimizer.is_some() {
                 report["optimizer_state"] = checkpoint
                     .as_ref()
@@ -1444,6 +1573,76 @@ impl ByteCorpusStudy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn negative_validation_loss_keeps_the_study_error_without_losing_its_batch() {
+        use st_backend_wgpu::resident_tensor::{loss::CrossEntropyGuardWords, TensorError};
+        let issue = CrossEntropyScalarIssue {
+            index: 2,
+            scalar_finite: true,
+            scalar_negative: true,
+            guard: 0,
+            sources: CrossEntropyGuardWords {
+                local: 0,
+                prediction: 0,
+                target: 0,
+            },
+        };
+        let original = validation_error(5, 3, false, TensorError::Readback, Some(issue));
+        assert_eq!(
+            original.to_string(),
+            "non-finite or negative validation loss"
+        );
+        let located = validation_error(5, 3, true, TensorError::Readback, Some(issue));
+        assert!(located.to_string().starts_with("byte study case 5, validation at revision 3, batch 3 (scalar_finite=true, scalar_negative=true,"));
+        assert_eq!(located.source().unwrap().to_string(), original.to_string());
+        let mixed = validation_error(5, 3, false, TensorError::NonFinite, Some(issue));
+        assert!(matches!(
+            mixed.downcast_ref::<TensorError>(),
+            Some(TensorError::NonFinite)
+        ));
+        let located = validation_error(5, 3, true, TensorError::NonFinite, Some(issue));
+        assert!(located
+            .to_string()
+            .contains("batch 3 (scalar_finite=true, scalar_negative=true,"));
+        assert!(matches!(
+            located.source().unwrap().downcast_ref::<TensorError>(),
+            Some(TensorError::NonFinite)
+        ));
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn validation_reports_one_based_batch_and_absolute_revision_only_on_request() {
+        use st_backend_wgpu::resident_tensor::{loss::CrossEntropyGuardWords, TensorError};
+        let issue = CrossEntropyScalarIssue {
+            index: 1,
+            scalar_finite: true,
+            scalar_negative: false,
+            guard: 1 << 31,
+            sources: CrossEntropyGuardWords {
+                local: 2,
+                prediction: 0,
+                target: 0,
+            },
+        };
+        let raw = readback_error(false, Box::new(TensorError::NonFinite), || panic!());
+        assert!(raw.is::<TensorError>());
+        let annotated = readback_error(true, raw, || validation_location(13, 7, Some(issue)));
+        assert_eq!(
+            annotated.to_string(),
+            format!("byte study case 13, validation at revision 7, batch 2 (scalar_finite=true, scalar_negative=false, ce_guard=0x80000000, ce_local=0x2, ce_prediction=0x0, ce_target=0x0): {}", TensorError::NonFinite)
+        );
+        assert!(matches!(
+            annotated.source().unwrap().downcast_ref::<TensorError>(),
+            Some(TensorError::NonFinite)
+        ));
+        assert_eq!(
+            validation_location(1, 0, None),
+            "case 1, validation at revision 0"
+        );
+    }
 
     #[test]
     fn training_point_requires_an_exact_accepted_revision_and_valid_ce() {

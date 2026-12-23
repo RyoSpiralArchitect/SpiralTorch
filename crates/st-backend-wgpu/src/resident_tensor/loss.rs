@@ -1,10 +1,14 @@
 //! Owning resident loss/seed pairs and shared training MSE kernels.
 use super::*;
 
+mod validation;
+pub use validation::{CrossEntropyGuardWords, CrossEntropyScalar, CrossEntropyScalarIssue};
+
 /// Loss and prediction cotangent, with one shared whole-loss guard.
 /// Both stay resident and survive reuse/drop. A submission is not acceptance.
 /// A CE pair also retains its original three-word guard input buffer until
-/// the last pair is dropped. Reading either tensor alone does not map it.
+/// the last pair or checked scalar is dropped. Reading either tensor alone
+/// does not map it.
 #[derive(Clone)]
 pub struct ResidentLoss {
     pub(super) value: ResidentTensor,

@@ -182,6 +182,41 @@ fn rejected_loss_snapshot_keeps_original_ce_guard_order_after_drop() {
 }
 
 #[test]
+fn validation_batch_keeps_each_guard_after_dropping_the_loss_pair() {
+    let Some(device) = device() else { return };
+    let x = device.upload(&[1, 2], &[0., 1.]).unwrap();
+    let y = device.upload(&[1], &[0.]).unwrap();
+    let spec = CrossEntropySpec::new(ClassReduction::Mean, -100, 0.).unwrap();
+    let good = x.cross_entropy_with_logits(&y, spec).unwrap();
+    let expected = read(good.value());
+    let mut items = vec![good.into_cross_entropy_scalar().unwrap()];
+    let result = pollster::block_on(loss::CrossEntropyScalar::read_batch(&items, |_| panic!()));
+    assert_eq!(result.unwrap(), expected);
+    let bad = x
+        .cross_entropy_with_passes(&y, spec, |p| p.inherit_target = false)
+        .unwrap();
+    items.push(bad.into_cross_entropy_scalar().unwrap());
+    let mut observed = None;
+    let result = pollster::block_on(loss::CrossEntropyScalar::read_batch(&items, |i| {
+        observed = Some(i)
+    }));
+    assert!(matches!(result, Err(TensorError::NonFinite)));
+    let issue = observed.unwrap();
+    assert_eq!(issue.index, 1);
+    assert!(issue.scalar_finite);
+    assert_eq!(issue.guard, INVALID_TENSOR_FLAG);
+    assert_eq!(issue.sources.target, INVALID_TENSOR_FLAG);
+    assert_eq!(issue.sources.prediction | issue.sources.local, 0);
+    let mse = y.mean_squared_error(&y).unwrap();
+    assert!(mse.into_cross_entropy_scalar().is_none());
+    let rows = device.upload(&[2, 1], &[0.; 2]).unwrap();
+    let labels = device.upload(&[2], &[0.; 2]).unwrap();
+    let none = CrossEntropySpec::new(ClassReduction::None, -100, 0.).unwrap();
+    let multiple = rows.cross_entropy_with_logits(&labels, none).unwrap();
+    assert!(multiple.into_cross_entropy_scalar().is_none());
+}
+
+#[test]
 fn repeated_classification_work_cannot_replace_the_tail() {
     let Some(device) = device() else { return };
     let x = device.upload(&[257, 1], &[0.; 257]).unwrap();
