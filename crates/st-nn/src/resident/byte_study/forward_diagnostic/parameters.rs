@@ -4,6 +4,8 @@ use super::*;
 use crate::resident::{ByteDecoderParameterLayout, BYTE_DECODER_GRAPH_DIAGNOSTIC_MAX_GRAPHS};
 use serde_json::value::RawValue;
 
+mod loss;
+
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -134,7 +136,7 @@ impl Selection<'_> {
         study: &ByteCorpusStudy,
         pin: Option<&str>,
         reference: Option<&ByteCorpusStudyCheckpoint>,
-    ) -> Result<()> {
+    ) -> Result<Option<f32>> {
         // A successful copy may precede a later study error. Never require or
         // invent a final report on that path.
         if self.status == "error"
@@ -143,7 +145,7 @@ impl Selection<'_> {
             && self.report.is_none()
             && pin.is_none()
         {
-            return Ok(());
+            return Ok(None);
         }
         let raw = self.report.ok_or("missing embedded forward report")?.get();
         if self.status != "completed"
@@ -199,7 +201,17 @@ impl Selection<'_> {
                 return Err("forward report differs from resumed checkpoint history".into());
             }
         }
-        Ok(())
+        let index = self
+            .requested_before_update
+            .checked_sub(1)
+            .ok_or("missing training revision")?;
+        let point = report
+            .cases
+            .iter()
+            .find(|row| row.name == self.case)
+            .and_then(|row| row.training.get(index))
+            .ok_or("missing selected training loss")?;
+        Ok(Some(point.ce))
     }
 }
 
@@ -244,6 +256,14 @@ struct Capture {
     model_parameter_shapes: Vec<Vec<usize>>,
     direct_model_slots: Vec<usize>,
     graphs: Vec<Graph>,
+}
+
+struct ForwardObservation<'a> {
+    selected: Selection<'a>,
+    case: &'a Case,
+    reported_ce: Option<f32>,
+    capture: Capture,
+    counts: ExecutionCounts,
 }
 
 #[derive(Deserialize)]
@@ -382,6 +402,55 @@ impl ByteCorpusStudy {
         outcome_json: &[u8],
         capture_json: &[u8],
     ) -> Result<String> {
+        let observation = self.forward_observation(
+            observation_json,
+            expected_sha256,
+            outcome_json,
+            capture_json,
+            Some(checkpoint),
+        )?;
+        let selected = &observation.selected;
+        let cursor = checkpoint.completed_updates();
+        if cursor.checked_add(1) != Some(selected.requested_before_update) {
+            return Err("forward observation is not at the next study update".into());
+        }
+        let reference = digest(checkpoint.to_json()?.as_bytes());
+        let relation = match &selected.resume_checkpoint_json_sha256 {
+            Value::Null => "same_cursor_reference",
+            Value::String(hash) if hash != &reference && selected.start_after_update < cursor => {
+                "same_cursor_reference"
+            }
+            Value::String(hash) if hash == &reference && selected.start_after_update == cursor => {
+                "immediate_resume_input"
+            }
+            _ => return Err("forward observation resume identity differs".into()),
+        };
+        let model = self.case_checkpoint(checkpoint, &selected.case)?;
+        observation.validate_graphs(model.plan())?;
+        let values = model.parameter_values_in_order()?;
+        let comparison = observation.capture.compare(observation.case, &values)?;
+        Ok(json!({
+            "schema": "spiraltorch.byte_forward_parameter_comparison.v1",
+            "observation_sha256": expected_sha256, "request_sha256": self.request_sha256(),
+            "reference_checkpoint_json_sha256": reference, "reference_relation": relation,
+            "case": selected.case, "before_update": selected.requested_before_update,
+            "execution_counts": observation.counts,
+            "run_status": selected.status, "direct_model_slots_not_compared":observation.capture.direct_model_slots,
+            "guarded_graphs": observation.capture.guarded_graphs(), "words_compared": comparison.words,
+            "word_differences": comparison.differences, "mismatches": comparison.mismatches,
+            "scope":"Raw bound parameter words only. Not owner, optimizer, activation or run equivalence.",
+            "release_ready":false
+        }).to_string())
+    }
+
+    fn forward_observation<'a>(
+        &'a self,
+        observation_json: &[u8],
+        expected_sha256: &str,
+        outcome_json: &'a [u8],
+        capture_json: &[u8],
+        reference: Option<&ByteCorpusStudyCheckpoint>,
+    ) -> Result<ForwardObservation<'a>> {
         if observation_json.len() > 1024
             || outcome_json.len() > BYTE_CORPUS_STUDY_MAX_BYTES
             || capture_json.len() > Self::FORWARD_COMPARISON_MAX_JSON_BYTES
@@ -397,36 +466,25 @@ impl ByteCorpusStudy {
             return Err("forward observation files differ".into());
         }
         let selected: Selection<'_> = serde_json::from_slice(outcome_json)?;
-        let cursor = checkpoint.completed_updates();
         if selected.schema != "spiraltorch.byte_forward_graph_diagnostic.v1"
             || selected.boundary != "after_forward_and_loss_submission_before_backward"
             || selected.request_sha256 != self.request_sha256()
             || selected.capture_status != "copies_submitted"
             || selected.release_ready
             || selected.resume_checkpoint_hash_encoding != "ByteCorpusStudyCheckpoint::to_json"
-            || selected.start_after_update > cursor
-            || cursor.checked_add(1) != Some(selected.requested_before_update)
+            || selected.start_after_update >= selected.requested_before_update
             || selected.requested_before_update > self.total_updates()
         {
             return Err("forward observation is not at the next study update".into());
         }
-        selected.check_report(self, receipt.files.report.as_deref(), Some(checkpoint))?;
-        let reference = digest(checkpoint.to_json()?.as_bytes());
-        let relation = match &selected.resume_checkpoint_json_sha256 {
-            Value::Null if selected.start_after_update == 0 => "same_cursor_reference",
-            Value::String(hash)
-                if is_digest(hash)
-                    && hash != &reference
-                    && selected.start_after_update < cursor =>
-            {
-                "same_cursor_reference"
-            }
-            Value::String(hash) if hash == &reference && selected.start_after_update == cursor => {
-                "immediate_resume_input"
-            }
+        let cursor = selected.requested_before_update - 1;
+        let reported_ce =
+            selected.check_report(self, receipt.files.report.as_deref(), reference)?;
+        match &selected.resume_checkpoint_json_sha256 {
+            Value::Null if selected.start_after_update == 0 => (),
+            Value::String(hash) if is_digest(hash) => (),
             _ => return Err("forward observation resume identity differs".into()),
-        };
-        let model = self.case_checkpoint(checkpoint, &selected.case)?;
+        }
         let case = self
             .request
             .cases
@@ -443,7 +501,23 @@ impl ByteCorpusStudy {
         if capture.submitted_forward != counts.submitted_forward {
             return Err("forward submission differs from study schedule".into());
         }
-        let (direct, graphs) = roster(model.plan().parameter_layout());
+        Ok(ForwardObservation {
+            selected,
+            case,
+            reported_ce,
+            capture,
+            counts,
+        })
+    }
+}
+
+impl ForwardObservation<'_> {
+    fn validate_graphs(&self, model: &ByteDecoderPlan) -> Result<()> {
+        let capture = &self.capture;
+        let selected = &self.selected;
+        let case = self.case;
+        let cursor = selected.requested_before_update - 1;
+        let (direct, graphs) = roster(model.parameter_layout());
         if capture.schema != "spiraltorch.byte_decoder_graph_diagnostic.v1"
             || capture.value_encoding != "f32_raw_u32_bits"
             || capture.counter_encoding != "u64_decimal_strings"
@@ -464,7 +538,7 @@ impl ByteCorpusStudy {
             return Err("forward capture layout, revision or encoding differs".into());
         }
 
-        let layout = model.plan().diagnostic_graph_layout()?;
+        let layout = model.diagnostic_graph_layout()?;
         if layout.words.checked_mul(size_of::<u32>()) != Some(capture.captured_bytes)
             || layout.activations.len() != capture.graphs.len()
         {
@@ -475,43 +549,24 @@ impl ByteCorpusStudy {
                 return Err("forward activation layout or guards differ".into());
             }
         }
-        let values = model.parameter_values_in_order()?;
-        let comparison = capture.compare(case, graphs, &values, &counts)?;
-        Ok(json!({
-            "schema": "spiraltorch.byte_forward_parameter_comparison.v1",
-            "observation_sha256": expected_sha256, "request_sha256": self.request_sha256(),
-            "reference_checkpoint_json_sha256": reference, "reference_relation": relation,
-            "case": selected.case, "before_update": selected.requested_before_update,
-            "execution_counts": counts,
-            "run_status": selected.status, "direct_model_slots_not_compared":direct,
-            "guarded_graphs": comparison.guarded, "words_compared": comparison.words,
-            "word_differences": comparison.differences, "mismatches": comparison.mismatches,
-            "scope":"Raw bound parameter words only. Not owner, optimizer, activation or run equivalence.",
-            "release_ready":false
-        }).to_string())
+        capture.validate_bindings(case, graphs, &self.counts)
     }
 }
 
 #[derive(Default)]
-struct Comparison<'a> {
-    guarded: Vec<&'a str>,
+struct Comparison {
     mismatches: Vec<Value>,
     words: usize,
     differences: usize,
 }
 
 impl Capture {
-    fn compare(
+    fn validate_bindings(
         &self,
         case: &Case,
         graphs: Vec<ExpectedGraph>,
-        values: &[Vec<f32>],
         counts: &ExecutionCounts,
-    ) -> Result<Comparison<'_>> {
-        if values.len() != case.parameters.len() {
-            return Err("checkpoint owner layout differs".into());
-        }
-        let mut result = Comparison::default();
+    ) -> Result<()> {
         for (graph, expected) in self.graphs.iter().zip(graphs) {
             let d = &graph.diagnostic;
             if d.input_generation != counts.submitted_forward
@@ -531,20 +586,49 @@ impl Capture {
             {
                 return Err("forward graph binding differs".into());
             }
-            if d.prediction_flags != 0 || d.forward_flags.iter().any(|&x| x != 0) {
-                result.guarded.push(&graph.name);
-            }
             for (i, &slot) in graph.model_slots.iter().enumerate() {
-                let saved = values.get(slot).ok_or("missing owner slot")?;
-                let parameter = &case.parameters[slot];
+                let parameter = case.parameters.get(slot).ok_or("missing owner slot")?;
+                let len = parameter.values.len();
                 let actual = &d.parameter_bits[i];
                 // Only the appended query router changes rank on binding.
                 let shape_ok = if expected.router == Some(slot) {
-                    parameter.shape.len() == 2 && d.parameter_shapes[i] == [saved.len()]
+                    parameter.shape.len() == 2 && d.parameter_shapes[i] == [len]
                 } else {
                     d.parameter_shapes[i] == parameter.shape
                 };
-                if !shape_ok || actual.len() != saved.len() {
+                if !shape_ok || actual.len() != len {
+                    return Err("forward graph parameter shape or length differs".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn guarded_graphs(&self) -> Vec<&str> {
+        self.graphs
+            .iter()
+            .filter_map(|graph| {
+                let d = &graph.diagnostic;
+                (d.prediction_flags != 0 || d.forward_flags.iter().any(|&x| x != 0))
+                    .then_some(graph.name.as_str())
+            })
+            .collect()
+    }
+
+    fn compare(&self, case: &Case, values: &[Vec<f32>]) -> Result<Comparison> {
+        if values.len() != case.parameters.len() {
+            return Err("checkpoint owner layout differs".into());
+        }
+        let mut result = Comparison::default();
+        for graph in &self.graphs {
+            for (&slot, actual) in graph
+                .model_slots
+                .iter()
+                .zip(&graph.diagnostic.parameter_bits)
+            {
+                let saved = values.get(slot).ok_or("missing owner slot")?;
+                let parameter = &case.parameters[slot];
+                if actual.len() != saved.len() {
                     return Err("forward graph parameter shape or length differs".into());
                 }
                 result.words += saved.len();

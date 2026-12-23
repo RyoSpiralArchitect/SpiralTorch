@@ -116,11 +116,7 @@ impl BlockMetricTape {
                 MixtureTape::Query(t, forward) => {
                     let g = t.backward(seed)?;
                     let k = g.logits().layout().shape()[3];
-                    let cotangent = g.logits().permute(&[0, 2, 1, 3])?.contiguous()?.reshape(&[
-                        shape[0],
-                        shape[2],
-                        shape[1] * k,
-                    ])?;
+                    let cotangent = g.projection_gradient()?;
                     let gq = query
                         .ok_or(TrainingError::ParameterLayout)?
                         .backward(forward, &cotangent)?;
@@ -213,6 +209,7 @@ impl GeometryTape {
 
 pub(super) struct GeometryVjp {
     pub input: ResidentTensor,
+    pub drive: Option<ResidentTensor>,
     pub parameters: Vec<ResidentTensor>,
 }
 
@@ -404,9 +401,9 @@ impl GeometryAutograd {
         &mut self,
         input: &ResidentTensor,
         values: &[ResidentTensor],
+        schedule: &mut impl GraphSubmission,
     ) -> Result<GeometryTape, InferenceError> {
-        self.projection.set_input_tensor(input)?;
-        let projection = self.projection.forward()?;
+        let projection = schedule.bind(&mut self.projection, input)?;
         let wave = projection.prediction().causal_zspace_wave(
             &values[self.layout.raw_decay()],
             &values[self.layout.raw_phase()],
@@ -447,16 +444,11 @@ impl GeometryAutograd {
                         .start
                         + block];
                     let (forward, scores) = if let Some(query) = mixture.queries.get_mut(block) {
-                        query.set_input_tensor(wave.features())?;
-                        let projection = query.forward()?;
+                        let projection = schedule.bind(query, wave.features())?;
                         let k = mixture.metrics.len();
-                        let logits = projection
-                            .prediction()
-                            .reshape(&[shape[0], shape[2], shape[1], k])?
-                            .permute(&[0, 2, 1, 3])?;
                         let forward = components
                             .reshape(&[shape[0], shape[1], shape[2], shape[3], k])?
-                            .querywise_mixture(&logits)?;
+                            .querywise_mixture_from_projection(projection.prediction())?;
                         let scores = forward.output().clone();
                         (MixtureTape::Query(Box::new(forward), projection), scores)
                     } else {
@@ -509,6 +501,7 @@ impl GeometryAutograd {
         tape: &GeometryTape,
         biases: &[ByteDecoderBiasGradient],
         query_pullback: ByteDecoderQueryPullback,
+        retain_drive: bool,
     ) -> Result<GeometryVjp, InferenceError> {
         if biases.len() != tape.metrics.len() {
             return Err(TrainingError::ParameterLayout.into());
@@ -546,6 +539,7 @@ impl GeometryAutograd {
         parameters.extend(projections);
         Ok(GeometryVjp {
             input: projection.input_gradient().clone(),
+            drive: retain_drive.then(|| wave.drive().clone()),
             parameters,
         })
     }

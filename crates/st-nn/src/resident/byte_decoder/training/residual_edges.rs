@@ -2,11 +2,18 @@ use super::*;
 use crate::resident::byte_decoder::residual_contract::SITES;
 use st_backend_wgpu::{resident_training::graph::ForwardValueSource, runtime::ReadbackBatch};
 
+#[derive(Clone, Copy, serde::Serialize)]
+struct SharedValueSpans {
+    first_add_to_feed: bool,
+    second_add_to_successor: bool,
+}
+
 #[derive(Clone, Copy)]
-struct EdgeClock {
+struct EdgeMetadata {
     submission: u64,
     revision: u64,
     accepted_ce_bits: Option<u32>,
+    shared_value_spans: SharedValueSpans,
 }
 
 /// One submitted, deferred read. No CPU map or wait occurs during capture.
@@ -15,7 +22,7 @@ pub struct ByteDecoderResidualReadback {
     block: usize,
     successor: &'static str,
     shape: Vec<usize>,
-    clock: EdgeClock,
+    metadata: EdgeMetadata,
     bytes: usize,
 }
 
@@ -24,7 +31,7 @@ impl ByteDecoderResidualReadback {
         block: usize,
         successor: &str,
         shape: &[usize],
-        clock: EdgeClock,
+        metadata: EdgeMetadata,
         bytes: usize,
         words: Vec<Vec<u32>>,
     ) -> Result<String, InferenceError> {
@@ -47,6 +54,7 @@ impl ByteDecoderResidualReadback {
             parameter_revision: String,
             #[serde(skip_serializing_if = "Option::is_none")]
             accepted_ce_f32_bits: Option<u32>,
+            shared_value_spans: SharedValueSpans,
             captured_bytes: usize,
             sites: Vec<Site<'a>>,
         }
@@ -70,7 +78,7 @@ impl ByteDecoderResidualReadback {
         // At most 1 MiB of u32 words: even 10 decimal digits + comma per
         // word is < 3 MiB, plus fixed metadata. No float conversion or filtering.
         serde_json::to_string(&Evidence {
-            schema: if clock.accepted_ce_bits.is_some() {
+            schema: if metadata.accepted_ce_bits.is_some() {
                 "spiraltorch.byte_accepted_residual_edges.v1"
             } else {
                 "spiraltorch.byte_residual_edges.v1"
@@ -81,9 +89,10 @@ impl ByteDecoderResidualReadback {
             block,
             successor,
             shape,
-            submitted_forward: clock.submission.to_string(),
-            parameter_revision: clock.revision.to_string(),
-            accepted_ce_f32_bits: clock.accepted_ce_bits,
+            submitted_forward: metadata.submission.to_string(),
+            parameter_revision: metadata.revision.to_string(),
+            accepted_ce_f32_bits: metadata.accepted_ce_bits,
+            shared_value_spans: metadata.shared_value_spans,
             captured_bytes: bytes,
             sites,
         })
@@ -97,7 +106,7 @@ impl ByteDecoderResidualReadback {
             self.block,
             self.successor,
             &self.shape,
-            self.clock,
+            self.metadata,
             self.bytes,
             words,
         )
@@ -110,7 +119,7 @@ impl ByteDecoderResidualReadback {
             self.block,
             self.successor,
             &self.shape,
-            self.clock,
+            self.metadata,
             self.bytes,
             words,
         )
@@ -189,16 +198,21 @@ impl ResidentByteDecoder {
                 ForwardValueSource::BoundInput(&self.head, &forward.head),
             )
         };
+        let shared_value_spans = SharedValueSpans {
+            first_add_to_feed: feed_input.reads_directly_from(&r)?,
+            second_add_to_successor: next.reads_directly_from(&y)?,
+        };
         let raw = ForwardValueSource::snapshot(&[x, a, r, feed_input, f, y, next], shape, bytes)?;
         Ok(ByteDecoderResidualReadback {
             raw,
             block: i,
             successor,
             shape: shape.to_vec(),
-            clock: EdgeClock {
+            metadata: EdgeMetadata {
                 submission: forward.submission,
                 revision: forward.parameter_revision(),
                 accepted_ce_bits,
+                shared_value_spans,
             },
             bytes,
         })
@@ -209,11 +223,15 @@ impl ResidentByteDecoder {
 mod tests {
     use super::*;
 
-    fn clock(submission: u64, revision: u64) -> EdgeClock {
-        EdgeClock {
+    fn metadata(submission: u64, revision: u64) -> EdgeMetadata {
+        EdgeMetadata {
             submission,
             revision,
             accepted_ce_bits: None,
+            shared_value_spans: SharedValueSpans {
+                first_add_to_feed: true,
+                second_add_to_successor: false,
+            },
         }
     }
 
@@ -234,7 +252,7 @@ mod tests {
             1,
             "head",
             &[1, 1, 1],
-            clock(u64::MAX, 5),
+            metadata(u64::MAX, 5),
             56,
             raw.clone(),
         )
@@ -243,6 +261,8 @@ mod tests {
         assert_eq!(v["captured_bytes"], 56);
         assert_eq!(v["submitted_forward"], u64::MAX.to_string());
         assert_eq!(v["schema"], "spiraltorch.byte_residual_edges.v1");
+        assert_eq!(v["shared_value_spans"]["first_add_to_feed"], true);
+        assert_eq!(v["shared_value_spans"]["second_add_to_successor"], false);
         assert!(v.get("accepted_ce_f32_bits").is_none());
         assert_eq!(v["release_ready"], false);
         for (i, name) in SITES.iter().enumerate() {
@@ -254,14 +274,17 @@ mod tests {
 
     #[test]
     fn post_acceptance_edges_preserve_original_parameter_revision_and_exact_loss() {
-        let clock = EdgeClock {
+        let metadata = EdgeMetadata {
             accepted_ce_bits: Some((-0.0f32).to_bits()),
-            ..clock(8, 1)
+            ..metadata(8, 1)
         };
-        let text = ByteDecoderResidualReadback::encode(0, "head", &[1, 1, 1], clock, 56, frames())
-            .unwrap();
+        let text =
+            ByteDecoderResidualReadback::encode(0, "head", &[1, 1, 1], metadata, 56, frames())
+                .unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["schema"], "spiraltorch.byte_accepted_residual_edges.v1");
+        assert_eq!(v["shared_value_spans"]["first_add_to_feed"], true);
+        assert_eq!(v["shared_value_spans"]["second_add_to_successor"], false);
         assert_eq!(v["accepted_ce_f32_bits"], 0x8000_0000u32);
         assert_eq!(v["parameter_revision"], "1");
     }
@@ -278,7 +301,7 @@ mod tests {
             0,
             "next_block_pre",
             &[1, 1, 1],
-            clock(2, 1),
+            metadata(2, 1),
             56,
             raw,
         )
@@ -302,7 +325,7 @@ mod tests {
                 0,
                 "head",
                 &[1, 1, 1],
-                clock(1, 0),
+                metadata(1, 0),
                 56,
                 raw
             )
@@ -315,7 +338,7 @@ mod tests {
                 0,
                 "head",
                 &[1, 1, 1],
-                clock(1, 0),
+                metadata(1, 0),
                 56,
                 raw
             )
@@ -326,7 +349,7 @@ mod tests {
                 0,
                 "head",
                 &[1, 1, 1],
-                clock(1, 0),
+                metadata(1, 0),
                 b,
                 frames()
             )

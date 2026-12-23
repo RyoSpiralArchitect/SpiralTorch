@@ -35,6 +35,34 @@ fn shader_and_portable_addressing_are_checked() {
     assert!(u64::from(count - 1) * 256 + 255 <= u64::from(u32::MAX));
 }
 
+#[test]
+fn visits_count_live_lanes_or_logical_groups_not_grid_padding() {
+    let limits = wgpu::Limits::default();
+    for (len, expected) in [
+        (0, 1),
+        (1, 1),
+        (16, 16),
+        (255, 255),
+        (256, 256),
+        (257, 2),
+        (512, 2),
+        (513, 3),
+        (u32::MAX as usize, 1 << 24),
+    ] {
+        let [_, _, groups] = grid(len, &limits).unwrap();
+        let pending = pending_visits(len, groups);
+        assert_eq!(pending, expected);
+        assert!(pending < INVALID_TENSOR_FLAG);
+    }
+    let small = wgpu::Limits {
+        max_compute_workgroups_per_dimension: 2,
+        ..limits
+    };
+    let [x, y, groups] = grid(513, &small).unwrap();
+    assert_eq!([x, y, groups], [2, 2, 3]);
+    assert_eq!(pending_visits(513, groups), 3);
+}
+
 fn residual_without_last_store() -> String {
     let store = "out[i] = checked_apply(OP_ADD, a[at.x], b[at.y]);";
     let shader = include_str!("../shaders/resident_tensor.wgsl");
@@ -132,6 +160,217 @@ fn residual_store_check_covers_odd_tails_and_offset_views() {
             x.add(&x).unwrap().snapshot().unwrap().read().unwrap(),
             vec![2.; n]
         );
+    }
+}
+
+#[test]
+fn elementwise_guards_reject_partial_completion_and_sticky_errors() {
+    for len in [0, 1, 16, 31, 32, 33, 256, 257, 513] {
+        check_elementwise_readback(len);
+    }
+}
+
+fn check_elementwise_readback(len: usize) {
+    let shape = NdLayout::contiguous(&[len]).unwrap();
+    let [_, _, groups] = grid(len, &wgpu::Limits::default()).unwrap();
+    let visits = pending_visits(len, groups);
+    let mut pending = visit_guard::pending_words(len, groups);
+    for completed in 0..=visits {
+        for error in [0, INVALID_TENSOR_FLAG] {
+            let flag = pending[0] | error;
+            let mut bytes = vec![0u8; (len + 1) * 4];
+            bytes[len * 4..].copy_from_slice(&flag.to_le_bytes());
+            let single = TensorReadback::decode(&bytes, len, 1);
+            let batch = TensorReadbackBatch::decode(
+                vec![vec![0; len], vec![flag.to_le()]],
+                std::slice::from_ref(&shape),
+                &[1],
+            );
+            if completed == visits && error == 0 {
+                assert_eq!(single.unwrap(), vec![0.; len]);
+                assert_eq!(batch.unwrap(), [vec![0.; len]]);
+            } else {
+                assert!(matches!(single, Err(TensorError::NonFinite)));
+                assert!(matches!(batch, Err(TensorError::NonFinite)));
+            }
+        }
+        if completed < visits {
+            let slot = if visits < 32 {
+                0
+            } else {
+                1 + completed as usize / 32
+            };
+            let bit = if len == 0 { 2 } else { 1 << (completed % 32) };
+            assert_ne!(pending[slot] & bit, 0);
+            pending[slot] &= !bit;
+            if slot != 0 && pending[slot] == 0 {
+                pending[0] -= 1;
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn unsubmitted_elementwise_work_is_not_a_valid_zero_on_real_gpu() {
+    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let (runtime, _) =
+        runtime::ensure_default_runtime_blocking("tensor.elementwise.guard").unwrap();
+    assert_ne!(runtime.adapter_info().device_type, wgpu::DeviceType::Cpu);
+    let device = TensorDevice::new(runtime).unwrap();
+    let context = device.runtime().context();
+    let one = device.upload(&[], &[1.]).unwrap();
+    for len in [0, 16, 257] {
+        let zero = device.upload(&[len], &vec![0.; len]).unwrap();
+        let mut submitted = context.device().create_command_encoder(&Default::default());
+        let mut dropped = context.device().create_command_encoder(&Default::default());
+        let mut good = Vec::new();
+        let mut missing = Vec::new();
+        for (op, rhs) in [
+            (ElementwiseOp::Identity, None),
+            (ElementwiseOp::Add, Some(&zero)),
+            (ElementwiseOp::Multiply, Some(&one)),
+            (ElementwiseOp::Subtract, Some(&zero)),
+            (ElementwiseOp::Divide, Some(&one)),
+            (ElementwiseOp::Relu, None),
+            (ElementwiseOp::Gelu, None),
+        ] {
+            good.push(zero.apply_into(&mut submitted, op, rhs).unwrap());
+            missing.push((op, zero.apply_into(&mut dropped, op, rhs).unwrap()));
+        }
+        drop(dropped);
+        context.queue().submit(Some(submitted.finish()));
+        let batch = device
+            .snapshot_many(&good.iter().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(batch.read().unwrap(), vec![vec![0.; len]; good.len()]);
+        for (op, tensor) in missing {
+            assert!(
+                matches!(
+                    tensor.snapshot().unwrap().read(),
+                    Err(TensorError::NonFinite)
+                ),
+                "unsubmitted {op:?}, length {len}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn querywise_routing_rejects_unsubmitted_logit_and_seed_packs_on_real_gpu() {
+    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let (runtime, _) = runtime::ensure_default_runtime_blocking("tensor.pack.guard").unwrap();
+    assert_ne!(runtime.adapter_info().device_type, wgpu::DeviceType::Cpu);
+    let device = TensorDevice::new(runtime).unwrap();
+    let gpu = device.runtime().context().device();
+    for queries in [2, 65] {
+        // Projection [B,Q,H,K] -> [B,H,Q,K]. With two keys its shape is
+        // also valid for the cotangent; both can genuinely be all zero.
+        let projection = device
+            .upload(&[1, queries, 2, 2], &vec![0.; queries * 4])
+            .unwrap();
+        let view = projection.permute(&[0, 2, 1, 3]).unwrap();
+        let mut encoder = gpu.create_command_encoder(&Default::default());
+        let missing = view.contiguous_into(&mut encoder).unwrap();
+        let alias = projection.contiguous_into(&mut encoder).unwrap();
+        drop(encoder);
+        assert!(alias.shares_storage_with(&projection));
+        assert!(!missing.shares_storage_with(&projection));
+        let complete = view.contiguous().unwrap();
+        let input = device
+            .upload(&[2], &[1., -1.])
+            .unwrap()
+            .broadcast_to(&[1, 2, queries, 2, 2])
+            .unwrap();
+        let good = input.querywise_mixture(&complete).unwrap();
+        let bad = input.querywise_mixture(&missing).unwrap();
+        let bad_forward = bad.backward(&complete).unwrap();
+        let bad_seed = good.backward(&missing).unwrap();
+        for tensor in [
+            &missing,
+            bad.output(),
+            bad.weights(),
+            bad_forward.components(),
+            bad_forward.logits(),
+            bad_seed.components(),
+            bad_seed.logits(),
+        ] {
+            assert!(matches!(
+                tensor.snapshot().unwrap().read(),
+                Err(TensorError::NonFinite)
+            ));
+        }
+        assert!(matches!(
+            device.snapshot_many(&[&alias, &missing]).unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+        let gradient = good.backward(&complete).unwrap();
+        let zeros = [
+            &alias,
+            &complete,
+            good.output(),
+            gradient.components(),
+            gradient.logits(),
+        ];
+        for values in device.snapshot_many(&zeros).unwrap().read().unwrap() {
+            assert!(values.iter().all(|&v| v == 0.));
+        }
+        assert_eq!(
+            good.weights().snapshot().unwrap().read().unwrap(),
+            vec![0.5; queries * 4]
+        );
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn add_distinguishes_unsubmitted_output_from_cancellation_on_real_gpu() {
+    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let (runtime, _) = runtime::ensure_default_runtime_blocking("tensor.add.guard").unwrap();
+    let device = TensorDevice::new(runtime).unwrap();
+    let bias = device.upload(&[], &[-1.]).unwrap();
+    for shape in [&[0][..], &[1], &[1, 4, 4], &[256], &[257], &[512], &[513]] {
+        let len = shape.iter().product();
+        let x = device.upload(shape, &vec![1.; len]).unwrap();
+        assert_eq!(
+            x.add(&bias).unwrap().snapshot().unwrap().read().unwrap(),
+            vec![0.; len]
+        );
+        let mut encoder = device
+            .runtime()
+            .context()
+            .device()
+            .create_command_encoder(&Default::default());
+        let missing = x
+            .apply_into(&mut encoder, ElementwiseOp::Add, Some(&bias))
+            .unwrap();
+        drop(encoder);
+        let inherited = missing.add(&x).unwrap();
+        for bad in [missing, inherited] {
+            assert!(matches!(
+                bad.snapshot().unwrap().read(),
+                Err(TensorError::NonFinite)
+            ));
+        }
+    }
+
+    // A non-leader error must survive every leader's subtraction.
+    for len in [16, 258] {
+        let mut values = vec![1.; len];
+        values[len - 1] = f32::MAX;
+        let huge = device.upload(&[len], &values).unwrap();
+        let bad = huge.add(&huge).unwrap();
+        assert!(matches!(
+            bad.snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
     }
 }
 

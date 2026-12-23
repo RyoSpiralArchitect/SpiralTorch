@@ -414,6 +414,17 @@ def inspect_observation(directory, expected_sha256, **options):
             and capture.get("block") == outcome["selected_block"],
             "wrong selected block",
         )
+        # A study supports at most four blocks. A raw decoder capture alone
+        # need not have this bound, so enforce it only at the study boundary.
+        block = outcome["selected_block"]
+        require(
+            block < 4 and (block != 3 or capture.get("successor") == "head"),
+            "impossible study block or successor",
+        )
+        # A segment has already been checked against its exact (possibly
+        # partial) checkpoint, not a completed study schedule.
+        if outcome["schema"] != SEGMENT or outcome["status"] == "error":
+            _check_graph_clock(outcome, index, step, capture.get("submitted_forward"))
     budget = outcome.get("max_capture_bytes")
     limit = 64 * 1024**2 if capture["schema"] == GRAPH else MAX_EDGE_BYTES
     require(
@@ -429,7 +440,9 @@ def inspect_observation(directory, expected_sha256, **options):
         "wrong pre-update model revision",
     )
     result = summarize(capture, **options)
-    if options.get("check_graph_copies") and capture["schema"] == GRAPH:
+    if capture["schema"] == GRAPH and (
+        options.get("check_graph_copies") or options.get("head_layer_norm_epsilon") is not None
+    ):
         # A study rebinds each graph once per local update. Validation adds
         # forwards but neither backwards nor parameter bindings.
         local = step - start
@@ -469,6 +482,18 @@ def main():
     parser.add_argument("--batch", type=int, default=0)
     parser.add_argument("--position", type=int, default=0)
     parser.add_argument(
+        "--head-layer-norm",
+        type=float,
+        metavar="EPS",
+        help="assume LayerNorm then Linear; compare --position to all normalized inputs "
+        "in --batch using the pinned head (reference only, not kernel equivalence)",
+    )
+    parser.add_argument(
+        "--check-residual-adds",
+        action="store_true",
+        help="check residual sums and bindings over --batch in a pinned edge capture",
+    )
+    parser.add_argument(
         "--check-graph-copies",
         action="store_true",
         help="check pre-to-QKV and shared geometry input copies across all blocks of --batch",
@@ -491,6 +516,8 @@ def main():
             block=args.block,
             batch=args.batch,
             position=args.position,
+            head_layer_norm_epsilon=args.head_layer_norm,
+            check_residual_adds=args.check_residual_adds,
             check_attention_values=args.check_attention_values,
             check_graph_copies=args.check_graph_copies,
             check_graph_residuals=args.check_graph_residuals,

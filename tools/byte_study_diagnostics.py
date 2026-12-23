@@ -1,5 +1,6 @@
 """Bounded diagnostics for exact synthetic native-byte-study comparisons."""
 
+from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib
 import itertools
@@ -214,22 +215,8 @@ def retain_detached_failure(directory, request, expected, actuals, round_index, 
         raise ValueError("expected one of four declared two-worker comparisons")
     payloads = {"request.json": request, "expected.json": expected,
                 **{f"actual-{index}.json": raw for index, raw in enumerate(actuals)}}
-    payloads = {name: raw.encode("utf-8") if isinstance(raw, str) else raw for name, raw in payloads.items()}
-    if any(type(raw) is not bytes or len(raw) > 64 * 1024 * 1024 for raw in payloads.values()):
-        raise ValueError("diagnostic payload must be at most 64 MiB")
-    target = Path(directory) / f"round-{round_index}"
-    target.mkdir(parents=True, exist_ok=False)
-    ids = {}
-    for name, raw in payloads.items():
-        with (target / name).open("xb") as stream:
-            stream.write(raw)
-        ids[name] = "sha256:" + hashlib.sha256(raw).hexdigest()
-    if runtime_context is not None:
-        # Persist numerical evidence before invoking fallible metadata collection.
-        raw = _runtime_payload(runtime_context)
-        with (target / "runtime.json").open("xb") as stream:
-            stream.write(raw)
-        ids["runtime.json"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+    target, ids = _write_resume_payloads(Path(directory) / f"round-{round_index}", payloads,
+                                         runtime_context=runtime_context)
     report = {"schema": "spiraltorch.synthetic_detached_diagnostic.v1", "round": round_index,
               "comparison": "exact_json_bytes_no_tolerance", "files": ids,
               "differences": [exact_report_differences(expected, raw) for raw in actuals],
@@ -238,6 +225,138 @@ def retain_detached_failure(directory, request, expected, actuals, round_index, 
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")
     return report
+
+
+def _write_resume_payloads(directory, payloads, *, runtime_context=None):
+    payloads = {name: raw.encode("utf-8") if isinstance(raw, str) else raw
+                for name, raw in payloads.items()}
+    if any(type(raw) is not bytes or len(raw) > 64 * 1024 * 1024 for raw in payloads.values()):
+        raise ValueError("diagnostic payload must be at most 64 MiB")
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=False)
+    ids = {}
+
+    def write(name, raw):
+        with (target / name).open("xb") as stream:
+            stream.write(raw)
+        ids[name] = "sha256:" + hashlib.sha256(raw).hexdigest()
+
+    for name, raw in payloads.items():
+        write(name, raw)
+    # Querying the failing runtime can itself stall. Close the numerical files first.
+    if runtime_context is not None:
+        write("runtime.json", _runtime_payload(runtime_context))
+    return target, ids
+
+
+def _try_retain(writer, *args, **kwargs):
+    """A diagnostic failure must not replace the original exception or diff."""
+    try:
+        writer(*args, **kwargs)
+    except Exception as error:
+        try:
+            print("study comparison retention failed:", type(error).__name__, file=sys.stderr)
+        except Exception:
+            pass  # Even stderr can be closed during failure handling.
+
+
+def guard_prepared_chain(directory):
+    """Reserve every version before a subtest can leave a selectable mismatch.
+
+    Storage is optional when no directory is requested. An explicit diagnostics
+    run requires writable reservations before starting any prepared device work.
+    """
+    if not directory:
+        return lambda version: nullcontext()
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink() or any(root.iterdir()):
+        raise FileExistsError("prepared diagnostics require an empty directory")
+    pending = {}
+    for version in range(4, 10):
+        path = root / f"version-{version}.pending"
+        with path.open("xb") as stream:
+            stream.write(b"prepared comparison incomplete\n")
+        pending[version] = path
+
+    @contextmanager
+    def guard(version):
+        marker = pending.pop(version)
+        try:
+            yield
+        except BaseException:
+            # A terminal manifest transfers responsibility to the supervisor,
+            # which checks the whole archive. No manifest, no permission to run.
+            def finish_if_recorded():
+                target = root / f"version-{version}"
+                if any((target / name).is_file() for name in ("summary.json", "interrupted.json")):
+                    marker.unlink()
+
+            _try_retain(finish_if_recorded)
+            raise
+        else:
+            marker.unlink()
+
+    return guard
+
+
+def _record_comparison(record, matched):
+    # A required recording failure must still fail an otherwise passing run.
+    if record is not None:
+        if matched:
+            record()
+        else:
+            _try_retain(record)
+
+
+def _detached_log_summary(expected, actual):
+    # Keep total counts, but never send raw examples or arbitrary keys to CI.
+    summary = exact_report_difference_summary(expected, actual, limit=1)
+    return {"raw_equal": summary["raw_equal"], "difference_count": summary["difference_count"],
+            "counts": {name: group["count"] for name, group in summary["groups"].items()},
+            "differences": _resume_log_differences(expected, actual)}
+
+
+def assert_exact_detached(directory, request, expected, actuals, round_index, *,
+                          record=None, runtime_context=None):
+    matched = actuals == [expected, expected]
+    _record_comparison(record, matched)
+    if matched:
+        return
+    if directory:
+        _try_retain(retain_detached_failure, directory, request, expected, actuals, round_index,
+                    runtime_context=runtime_context)
+    differences = [_detached_log_summary(expected, raw) for raw in actuals]
+    raise AssertionError(f"exact detached comparison round {round_index}: {json.dumps(differences)}")
+
+
+def _write_interruption(directory, request, stage, full, first, saved, resumed, full_checkpoint):
+    # Reports are host strings. Never call to_json(), advance or device discovery
+    # while handling an error, even if an earlier checkpoint is missing.
+    payloads = {"request.json": request}
+    for label, segment in (("full", full), ("first", first), ("resumed", resumed)):
+        if segment is not None:
+            # run_wgpu supplies a report string, not a segment or checkpoint.
+            payloads[f"{label}-report.json"] = segment if isinstance(segment, str) else segment.report_json
+    if saved is not None:
+        payloads["first-checkpoint.json"] = saved
+    if full_checkpoint is not None:
+        payloads["full-checkpoint.json"] = full_checkpoint
+    _write_interrupted_payloads(directory, payloads, stage)
+
+
+def _write_interrupted_payloads(directory, payloads, stage):
+    target, ids = _write_resume_payloads(directory, payloads)
+    # No summary.json: this is not a pair of comparable terminal states.
+    with (target / "interrupted.json").open("x") as stream:
+        json.dump({"schema": "spiraltorch.synthetic_resume_interruption.v1",
+                   "stage": stage, "files": ids}, stream, indent=2)
+        stream.write("\n")
+
+
+def retain_resume_interruption(directory, request, *, stage, full, first, saved, resumed, full_checkpoint):
+    if directory:
+        _try_retain(_write_interruption, directory, request, stage, full, first, saved, resumed, full_checkpoint)
 
 
 def retain_resume_failure(directory, request, *, full_report, first_report, resumed_report,
@@ -251,19 +370,7 @@ def retain_resume_failure(directory, request, *, full_report, first_report, resu
                 "first-report.json": first_report, "resumed-report.json": resumed_report,
                 "full-checkpoint.json": full_checkpoint, "first-checkpoint.json": first_checkpoint,
                 "resumed-checkpoint.json": resumed_checkpoint}
-    if runtime_context is not None:
-        payloads["runtime.json"] = _runtime_payload(runtime_context)
-    payloads = {name: raw.encode("utf-8") if isinstance(raw, str) else raw
-                for name, raw in payloads.items()}
-    if any(type(raw) is not bytes or len(raw) > 64 * 1024 * 1024 for raw in payloads.values()):
-        raise ValueError("diagnostic payload must be at most 64 MiB")
-    target = Path(directory)
-    target.mkdir(parents=True, exist_ok=False)
-    ids = {}
-    for name, raw in payloads.items():
-        with (target / name).open("xb") as stream:
-            stream.write(raw)
-        ids[name] = "sha256:" + hashlib.sha256(raw).hexdigest()
+    target, ids = _write_resume_payloads(directory, payloads, runtime_context=runtime_context)
     report = {"schema": "spiraltorch.synthetic_resume_diagnostic.v1",
               "comparison": "exact_json_bytes_no_tolerance", "files": ids,
               "report_differences": exact_report_differences(full_report, resumed_report),
@@ -275,54 +382,73 @@ def retain_resume_failure(directory, request, *, full_report, first_report, resu
 
 
 def assert_exact_resume(directory, request, *, full_report, first_report, resumed_report,
-                        full_checkpoint, first_checkpoint, resumed_checkpoint, runtime_context=None):
+                        full_checkpoint, first_checkpoint, resumed_checkpoint, runtime_context=None,
+                        contextual=True):
     """Fail either exact comparison, whether or not retention is enabled."""
     if full_report == resumed_report and full_checkpoint == resumed_checkpoint:
         return
     if directory:
-        retain_resume_failure(directory, request, full_report=full_report, first_report=first_report,
-                              resumed_report=resumed_report, full_checkpoint=full_checkpoint,
-                              first_checkpoint=first_checkpoint, resumed_checkpoint=resumed_checkpoint,
-                              runtime_context=runtime_context)
-    raise AssertionError("exact contextual-mixture resume comparison: " + json.dumps({
+        _try_retain(retain_resume_failure, directory, request, full_report=full_report,
+                    first_report=first_report, resumed_report=resumed_report,
+                    full_checkpoint=full_checkpoint, first_checkpoint=first_checkpoint,
+                    resumed_checkpoint=resumed_checkpoint, runtime_context=runtime_context)
+    label = "contextual-mixture" if contextual else "baseline"
+    raise AssertionError(f"exact {label} resume comparison: " + json.dumps({
         "reports": _resume_log_differences(full_report, resumed_report),
         "checkpoints": _resume_log_differences(full_checkpoint, resumed_checkpoint),
     }))
 
 
+def retain_run_resume_failure(directory, request, full_report, resumed_report, *,
+                              boundaries, runtime_context=None):
+    """Strict writer for an uninterrupted/resumed mismatch, never a new run."""
+    payloads = {"request.json": request, "full-report.json": full_report,
+                "resumed-report.json": resumed_report}
+    names = ("first-report.json", "first-checkpoint.json", "resumed-checkpoint.json")
+    missing = object()
+    try:
+        # A later serialization failure must not discard earlier host results.
+        for name, raw in itertools.zip_longest(names, boundaries(), fillvalue=missing):
+            if name is missing or raw is missing:
+                raise ValueError("expected three resume boundaries")
+            payloads[name] = raw
+    except KeyboardInterrupt:
+        # A storage failure must not turn cancellation into a comparison error.
+        _try_retain(_write_interrupted_payloads, directory, payloads, "collect_run_boundaries")
+        raise
+    except Exception:
+        _write_interrupted_payloads(directory, payloads, "collect_run_boundaries")
+        raise
+    target, ids = _write_resume_payloads(directory, payloads, runtime_context=runtime_context)
+    report = {"schema": "spiraltorch.synthetic_run_resume_diagnostic.v1", "files": ids,
+              "comparison": "exact_report_bytes_no_tolerance",
+              "report_differences": exact_report_differences(full_report, resumed_report),
+              "full_checkpoint": "not_returned_by_run_api"}
+    with (target / "summary.json").open("x") as stream:
+        json.dump(report, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    return report
+
+
+def check_resume_reports(full_report, resumed_report):
+    """Keep a known report mismatch primary even when a later host conversion fails."""
+    if full_report != resumed_report:
+        raise AssertionError("exact uninterrupted/resumed study comparison: " + json.dumps(
+            _resume_log_differences(full_report, resumed_report))) from None
+
+
 def assert_exact_run_resume(directory, request, full_report, resumed_report, *,
-                            boundaries, runtime_context=None):
+                            boundaries, record=None, runtime_context=None):
     """Compare the uninterrupted API without replacing it by checkpoint capture.
 
     `run_wgpu` deliberately returns no checkpoint. Collect only the already
     available partial/resumed boundaries, lazily after an actual mismatch.
     """
-    if full_report == resumed_report:
+    matched = full_report == resumed_report
+    _record_comparison(record, matched)
+    if matched:
         return
     if directory:
-        differences = exact_report_differences(full_report, resumed_report)
-        first_report, first_checkpoint, resumed_checkpoint = boundaries()
-        payloads = {"request.json": request, "full-report.json": full_report,
-                    "resumed-report.json": resumed_report, "first-report.json": first_report,
-                    "first-checkpoint.json": first_checkpoint, "resumed-checkpoint.json": resumed_checkpoint}
-        if runtime_context is not None:
-            payloads["runtime.json"] = _runtime_payload(runtime_context)
-        payloads = {name: raw.encode("utf-8") if isinstance(raw, str) else raw
-                    for name, raw in payloads.items()}
-        if any(type(raw) is not bytes or len(raw) > 64 * 1024 * 1024 for raw in payloads.values()):
-            raise ValueError("diagnostic payload must be at most 64 MiB")
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=False)
-        ids = {}
-        for name, raw in payloads.items():
-            with (target / name).open("xb") as stream:
-                stream.write(raw)
-            ids[name] = "sha256:" + hashlib.sha256(raw).hexdigest()
-        report = {"schema": "spiraltorch.synthetic_run_resume_diagnostic.v1", "files": ids,
-                  "comparison": "exact_report_bytes_no_tolerance", "report_differences": differences,
-                  "full_checkpoint": "not_returned_by_run_api"}
-        with (target / "summary.json").open("x") as stream:
-            json.dump(report, stream, indent=2, allow_nan=False)
-            stream.write("\n")
-    raise AssertionError("exact uninterrupted/resumed study comparison: " + json.dumps(
-        _resume_log_differences(full_report, resumed_report)))
+        _try_retain(retain_run_resume_failure, directory, request, full_report, resumed_report,
+                    boundaries=boundaries, runtime_context=runtime_context)
+    check_resume_reports(full_report, resumed_report)

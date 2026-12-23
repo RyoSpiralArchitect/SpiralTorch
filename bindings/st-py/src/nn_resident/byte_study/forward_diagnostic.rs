@@ -2,6 +2,19 @@ use super::*;
 #[cfg(feature = "wgpu")]
 use std::sync::Mutex;
 
+pub(super) fn geometry_selection(
+    update: &Bound<'_, PyAny>,
+    max_bytes: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(usize, usize)> {
+    Ok((
+        diagnostic_index(update)?,
+        max_bytes
+            .map(diagnostic_index)
+            .transpose()?
+            .unwrap_or(st_nn::resident::BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES),
+    ))
+}
+
 pub(super) fn feed_selection(
     update: &Bound<'_, PyAny>,
     block: &Bound<'_, PyAny>,
@@ -123,9 +136,10 @@ enum Readback {
     Graph(st_nn::resident::ByteDecoderGraphDiagnosticReadback),
     Residual(st_nn::resident::ByteDecoderResidualReadback),
     FeedVjp(st_nn::resident::ByteCorpusFeedVjpReadback),
+    GeometryVjp(st_nn::resident::ByteCorpusGeometryVjpReadback),
 }
 
-/// Immutable observed outcome and a separately consumable forward diagnostic.
+/// Immutable observed outcome and a separately consumable diagnostic.
 #[pyclass(
     name = "ByteCorpusForwardDiagnosticObservation",
     module = "spiraltorch.nn",
@@ -140,6 +154,18 @@ pub(super) struct PyByteCorpusForwardDiagnosticObservation {
 }
 
 impl PyByteCorpusForwardDiagnosticObservation {
+    #[cfg(feature = "wgpu")]
+    pub(super) fn from_geometry_vjp(
+        observation: st_nn::resident::ByteCorpusForwardDiagnosticObservation<
+            st_nn::resident::ByteCorpusGeometryVjpReadback,
+        >,
+    ) -> PyResult<Self> {
+        Self::from_parts(
+            observation.run_outcome,
+            observation.diagnostic.map(Readback::GeometryVjp),
+        )
+    }
+
     #[cfg(feature = "wgpu")]
     pub(super) fn from_feed_vjp(
         observation: st_nn::resident::ByteCorpusForwardDiagnosticObservation<
@@ -228,6 +254,7 @@ impl PyByteCorpusForwardDiagnosticObservation {
                     Readback::Graph(g) => g.read().and_then(|diagnostic| diagnostic.to_json()),
                     Readback::Residual(r) => r.read_json(),
                     Readback::FeedVjp(r) => r.read_json(),
+                    Readback::GeometryVjp(r) => r.read_json(),
                 }
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))
             })

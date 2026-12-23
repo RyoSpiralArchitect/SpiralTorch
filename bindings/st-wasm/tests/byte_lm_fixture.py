@@ -59,6 +59,7 @@ def fixture():
                                        for i, case in enumerate(request["cases"])})
     return dict(request_json=raw.decode(), checkpoint_json=study.encoded(checkpoint).decode(),
                 forward_parameters=parameter_observation(checkpoint),
+                forward_loss=parameter_observation(checkpoint, completed=True),
                 swapped_qkv_axes=parameter_observation(checkpoint, swap_qkv_axes=True),
                 case_names=[case["name"] for case in request["cases"]],
                 serving=dict(gate_json=study.encoded(gate).decode()), selection=selection)

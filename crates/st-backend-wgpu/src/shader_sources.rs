@@ -145,7 +145,7 @@ pub(crate) fn training_dense_stage_source(
         tile,
         kernel,
         accumulation,
-        matches!(kind, TrainingMatmulKind::Forward { .. }),
+        matches!(kind, TrainingMatmulKind::Forward { gelu: true }),
         kind == TrainingMatmulKind::InputGradient,
     )?;
     for (field, value) in [

@@ -1,12 +1,16 @@
 //! Class-last resident cross entropy; ordinary Loss semantics, no host labels.
 use super::*;
-use st_kernel_contracts::classification::CrossEntropySpec;
+use st_kernel_contracts::classification::{ClassReduction, CrossEntropySpec};
 
-const SHADER_SOURCE: &str = concat!(
-    include_str!("../shaders/rounded_add.wgsl"),
-    "\n",
-    include_str!("shaders/cross_entropy.wgsl")
-);
+fn classification_shader() -> String {
+    format!(
+        "{}\n{}\n{}",
+        include_str!("../shaders/rounded_add.wgsl"),
+        include_str!("shaders/cross_entropy.wgsl"),
+        visit_guard::WGSL,
+    )
+    .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
+}
 
 #[derive(Debug)]
 pub(super) struct ClassificationKernels {
@@ -36,6 +40,33 @@ struct Params {
     uniform_e: i32,
     pad0: u32,
     pad1: u32,
+}
+
+// Disjoint visits for label groups, individual rows and the optional reduction.
+// The mask buffer needs at most rows.max(1) words, covered by storage_limit.
+fn pending_validation(rows: u32, reduction: ClassReduction) -> Result<Vec<u32>, TensorError> {
+    let visits = rows
+        .checked_add(rows.div_ceil(256))
+        .and_then(|n| n.checked_add(u32::from(reduction != ClassReduction::None)))
+        .ok_or(TensorError::Limit("cross entropy visits"))?;
+    Ok(if visits == 0 {
+        vec![0] // Empty, unreduced loss has no logical work.
+    } else {
+        visit_guard::mask_words(visits)
+    })
+}
+
+struct LossPasses {
+    inherit_prediction: bool,
+    inherit_target: bool,
+    labels: [u32; 2],
+    rows: [u32; 2],
+    reduce: bool,
+    capture: bool,
+    #[cfg(test)]
+    repeat_labels: bool,
+    #[cfg(test)]
+    repeat_rows: bool,
 }
 
 impl ClassificationKernels {
@@ -69,7 +100,7 @@ impl ClassificationKernels {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("loss.ce.shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
+            source: wgpu::ShaderSource::Wgsl(classification_shader().into()),
         });
         let pipeline = |entry_point| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -99,6 +130,15 @@ impl ResidentTensor {
         target: &Self,
         spec: CrossEntropySpec,
     ) -> Result<loss::ResidentLoss, TensorError> {
+        self.cross_entropy_with_passes(target, spec, |_| {})
+    }
+
+    fn cross_entropy_with_passes(
+        &self,
+        target: &Self,
+        spec: CrossEntropySpec,
+        adjust: impl FnOnce(&mut LossPasses),
+    ) -> Result<loss::ResidentLoss, TensorError> {
         let context = self.device.runtime().context();
         target.require_context(context)?;
         let (rows, classes, output_shape) =
@@ -127,9 +167,14 @@ impl ResidentTensor {
         let mut encoder = gpu.create_command_encoder(&Default::default());
         let prediction = self.contiguous_into(&mut encoder)?;
         let target = target.contiguous_into(&mut encoder)?;
-        let gradient = self.device.allocate_output(&self.layout)?;
-        let output_layout = NdLayout::contiguous(&output_shape)?;
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        // Until the final capture runs, neither a zero loss nor a zero seed
+        // can be distinguished from a fresh allocation.
+        let pending = runtime::upload_slice(gpu, "loss.ce.guard", &[INVALID_TENSOR_FLAG], usage)?;
+        let gradient = self
+            .device
+            .allocate_output_with_guard(&self.layout, Some(Shared::new(pending)))?;
+        let output_layout = NdLayout::contiguous(&output_shape)?;
         let value = ResidentTensor {
             storage: Shared::new(Storage {
                 values: runtime::empty_buffer::<f32>(
@@ -156,11 +201,18 @@ impl ResidentTensor {
             1,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
-        let validation = runtime::empty_buffer::<u32>(
+        let flags = runtime::upload_slice(
+            gpu,
+            "loss.ce.visits",
+            &pending_validation(rows as u32, spec.reduction())?,
+            usage,
+        )?;
+        // All three slots start invalid until the summary and input copies run.
+        let validation = runtime::upload_slice(
             gpu,
             "loss.ce.validation",
-            3,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            &[INVALID_TENSOR_FLAG; 3],
+            usage | wgpu::BufferUsages::COPY_DST,
         )?;
         let ignore = spec.ignore_transport();
         let nll = spec.nll_scale();
@@ -195,7 +247,7 @@ impl ResidentTensor {
             &row_loss,
             value.values(),
             &active,
-            &validation,
+            &flags,
             &params,
         ];
         let entries: Vec<_> = buffers
@@ -212,15 +264,34 @@ impl ResidentTensor {
             entries: &entries,
         });
         let guard = kernels.guard.bind(gpu, &validation, gradient.flags());
-        encoder.clear_buffer(&validation, 0, None);
         encoder.clear_buffer(&active, 0, None);
-        encoder.copy_buffer_to_buffer(prediction.flags(), 0, &validation, 4, 4);
-        encoder.copy_buffer_to_buffer(target.flags(), 0, &validation, 8, 4);
-        for (pipeline, x, y) in [
-            (&kernels.labels, label_grid[0], label_grid[1]),
-            (&kernels.rows, row_x, row_y),
-            (&kernels.reduce, 1, 1),
+        let mut passes = LossPasses {
+            inherit_prediction: true,
+            inherit_target: true,
+            labels: [label_grid[0], label_grid[1]],
+            rows: [row_x, row_y],
+            reduce: spec.reduction() != ClassReduction::None,
+            capture: true,
+            #[cfg(test)]
+            repeat_labels: false,
+            #[cfg(test)]
+            repeat_rows: false,
+        };
+        adjust(&mut passes);
+        if passes.inherit_prediction {
+            encoder.copy_buffer_to_buffer(prediction.flags(), 0, &validation, 4, 4);
+        }
+        if passes.inherit_target {
+            encoder.copy_buffer_to_buffer(target.flags(), 0, &validation, 8, 4);
+        }
+        for (pipeline, [x, y]) in [
+            (&kernels.labels, passes.labels),
+            (&kernels.rows, passes.rows),
+            (&kernels.reduce, [u32::from(passes.reduce), 1]),
         ] {
+            if x == 0 || y == 0 {
+                continue;
+            }
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("loss.ce"),
                 timestamp_writes: None,
@@ -228,8 +299,15 @@ impl ResidentTensor {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(x, y, 1);
+            #[cfg(test)]
+            if (passes.repeat_labels && std::ptr::eq(pipeline, &kernels.labels))
+                || (passes.repeat_rows && std::ptr::eq(pipeline, &kernels.rows))
+            {
+                pass.dispatch_workgroups(1, 1, 1);
+            }
         }
-        {
+        if passes.capture {
+            encoder.copy_buffer_to_buffer(&flags, 0, &validation, 0, 4);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("loss.ce.guard"),
                 timestamp_writes: None,
@@ -240,6 +318,7 @@ impl ResidentTensor {
         Ok(loss::ResidentLoss {
             value,
             prediction_gradient: gradient,
+            ce_guards: Some(Shared::new(validation)),
         })
     }
 }

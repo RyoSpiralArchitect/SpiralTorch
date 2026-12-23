@@ -1,4 +1,5 @@
 //! Resident causal metric score bias. Coordinates are not projected or clipped.
+use super::pass_coverage::PassCoverage;
 use super::*;
 use st_kernel_contracts::euclidean::{EuclideanBiasError, EuclideanBiasSpec};
 use st_kernel_contracts::fisher_rao::{FisherRaoBiasSpec, FisherRaoError};
@@ -81,6 +82,7 @@ struct Params {
 
 fn source() -> String {
     include_str!("shaders/poincare.wgsl")
+        .replace("PASS_COVERAGE", include_str!("shaders/pass_coverage.wgsl"))
         .replace("FISHER_MATH", include_str!("shaders/fisher_math.wgsl"))
         .replace("FISHER_PAIR", include_str!("shaders/fisher_pair.wgsl"))
         .replace("ROUNDED_ADD", include_str!("../shaders/rounded_add.wgsl"))
@@ -243,33 +245,35 @@ fn params(spec: PairSpec) -> Params {
     }
 }
 
-fn flags(
-    device: &TensorDevice,
-    upstream: &ResidentTensor,
-    encoder: &mut wgpu::CommandEncoder,
-) -> Result<Shared<wgpu::Buffer>, TensorError> {
-    let flags = Shared::new(runtime::empty_buffer::<u32>(
-        device.runtime().context().device(),
-        "poincare.guard",
-        1,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-    )?);
-    encoder.copy_buffer_to_buffer(upstream.flags(), 0, &flags, 0, 4);
-    Ok(flags)
+// The optional Fisher chart and its pullback each own one invocation per
+// row, not per coordinate. An absent pass occupies no coverage words.
+fn fisher_rows(spec: PairSpec) -> usize {
+    match spec {
+        PairSpec::FisherRao(s) => s.shape()[0] * s.shape()[1],
+        _ => 0,
+    }
 }
 
-fn dispatch(
+fn issue(pass: &mut wgpu::ComputePass<'_>, [x, y, _]: [u32; 3]) {
+    pass.dispatch_workgroups(x, y, 1);
+}
+
+fn dispatch_metrics(
     device: &TensorDevice,
     encoder: &mut wgpu::CommandEncoder,
     kernels: &PoincareKernels,
-    pipeline: &wgpu::ComputePipeline,
+    passes: &[(&wgpu::ComputePipeline, usize)],
     buffers: &[&wgpu::Buffer],
     mut p: Params,
-    work: usize,
+    mut dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
 ) -> Result<(), TensorError> {
     let gpu = device.runtime().context().device();
-    let [x, y, groups] = grid(work, &gpu.limits())?;
-    p.groups_x = x;
+    let limits = gpu.limits();
+    // All multi-row grids use the device's full width. A single-row grid
+    // never uses the stride. Each kernel still checks its own live extent.
+    let largest = passes.iter().map(|&(_, n)| n).max().unwrap_or(0);
+    let [width, _, groups] = grid(largest, &limits)?;
+    p.groups_x = width;
     p.groups = groups;
     let uniform = runtime::upload_slice(gpu, "poincare.params", &[p], wgpu::BufferUsages::UNIFORM)?;
     let mut entries: Vec<_> = buffers
@@ -289,10 +293,15 @@ fn dispatch(
         layout: &kernels.layout,
         entries: &entries,
     });
-    let mut pass = encoder.begin_compute_pass(&Default::default());
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &group, &[]);
-    pass.dispatch_workgroups(x, y, 1);
+    for &(pipeline, work) in passes {
+        if work == 0 {
+            continue;
+        }
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        dispatch_work(&mut pass, grid(work, &limits)?);
+    }
     Ok(())
 }
 
@@ -330,9 +339,7 @@ impl ResidentTensor {
             return Err(FisherRaoError::Shape.into());
         }
         let spec = FisherRaoBiasSpec::new(shape, raw_gain.layout.shape()[0])?;
-        preflight(spec.into(), &[self, raw_gain])?;
-        let roots = fisher_chart::roots(self)?;
-        let tape = roots.causal_pair_bias(raw_gain, spec.into())?;
+        let tape = self.causal_pair_bias(raw_gain, spec.into())?;
         Ok(ResidentFisherRaoBiasForward { spec, tape })
     }
 
@@ -379,59 +386,85 @@ impl ResidentTensor {
         raw_gain: &Self,
         spec: PairSpec,
     ) -> Result<PairForward, TensorError> {
+        self.pair_with_dispatch(raw_gain, spec, issue)
+    }
+
+    fn pair_with_dispatch(
+        &self,
+        raw_gain: &Self,
+        spec: PairSpec,
+        mut dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
+    ) -> Result<PairForward, TensorError> {
         let (cache_len, _) = preflight(spec, &[self, raw_gain])?;
         let device = &self.device;
         let context = device.runtime().context();
-        let joined = device.guard_together(&[self, raw_gain])?;
         let mut encoder = context.device().create_command_encoder(&Default::default());
-        let coordinates = joined[0].contiguous_into(&mut encoder)?;
-        let raw_gain = joined[1].contiguous_into(&mut encoder)?;
-        let flag = flags(device, &joined[0], &mut encoder)?;
-        let cache = device
-            .allocate_output_with_guard(&NdLayout::contiguous(&[cache_len])?, Some(flag.clone()))?;
-        let scores = device
-            .allocate_output_with_guard(&NdLayout::contiguous(&spec.score_shape())?, Some(flag))?;
-        let mut p = params(spec);
-        p.coordinates_offset = coordinates.layout.offset() as u32;
-        p.gain_offset = raw_gain.layout.offset() as u32;
+        let packed = self.contiguous_into(&mut encoder)?;
+        let gain = raw_gain.contiguous_into(&mut encoder)?;
+        let rows = fisher_rows(spec);
+        let coverage = PassCoverage::new(
+            device,
+            &mut encoder,
+            [self, raw_gain, &packed, &gain].into_iter(),
+            &[rows, spec.pairs_len(), spec.scores_len()],
+        )?;
+        let coordinates = if rows != 0 {
+            fisher_chart::roots_into(&packed, &mut encoder, &coverage, &mut dispatch_work)?
+        } else {
+            packed
+        };
         let kernels = device
             .0
             .poincare
             .get_or_init(|| PoincareKernels::new(context.device()));
+        let passes = [
+            (&kernels.pairs, spec.pairs_len()),
+            (&kernels.scores, spec.scores_len()),
+        ];
+        let cache = device.allocate_output_with_guard(
+            &NdLayout::contiguous(&[cache_len])?,
+            Some(coverage.validity.clone()),
+        )?;
+        let scores = device.allocate_output_with_guard(
+            &NdLayout::contiguous(&spec.score_shape())?,
+            Some(coverage.validity.clone()),
+        )?;
+        let mut p = params(spec);
+        p.coordinates_offset = coordinates.layout.offset() as u32;
+        p.gain_offset = gain.layout.offset() as u32;
         let buffers = [
             coordinates.values(),
-            raw_gain.values(),
+            gain.values(),
             cache.values(),
-            raw_gain.values(),
+            gain.values(),
             scores.values(),
-            scores.flags(),
+            &coverage.flags,
         ];
-        dispatch(
+        dispatch_metrics(
             device,
             &mut encoder,
             kernels,
-            &kernels.pairs,
+            &passes,
             &buffers,
             p,
-            spec.pairs_len(),
+            dispatch_work,
         )?;
-        dispatch(
-            device,
-            &mut encoder,
-            kernels,
-            &kernels.scores,
-            &buffers,
-            p,
-            spec.scores_len(),
-        )?;
+        let coordinates = ResidentTensor {
+            validation: Some(coverage.validity.clone()),
+            ..coordinates
+        };
+        let raw_gain = ResidentTensor {
+            validation: Some(coverage.validity.clone()),
+            ..gain
+        };
+        coverage.finish(device, &mut encoder);
         context.queue().submit(Some(encoder.finish()));
-        let family = device.guard_together(&[&scores, &cache, &coordinates, &raw_gain])?;
         Ok(PairForward {
             spec,
             coordinates,
             raw_gain,
-            cache: family[1].clone(),
-            scores: family[0].clone(),
+            cache,
+            scores,
         })
     }
 }
@@ -486,6 +519,14 @@ impl ResidentProjectiveBiasForward {
 
 impl PairForward {
     fn backward(&self, seed: &ResidentTensor) -> Result<ResidentPairBiasVjp, TensorError> {
+        self.backward_with_dispatch(seed, issue)
+    }
+
+    fn backward_with_dispatch(
+        &self,
+        seed: &ResidentTensor,
+        dispatch_work: impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]),
+    ) -> Result<ResidentPairBiasVjp, TensorError> {
         let s = self.spec;
         if seed.layout.shape() != s.score_shape() {
             return Err(match s {
@@ -498,76 +539,58 @@ impl PairForward {
         let (_, len) = preflight(s, &[&self.scores, seed])?;
         let device = &self.scores.device;
         let context = device.runtime().context();
-        let joined = device.guard_together(&[&self.scores, seed])?;
         let mut encoder = context.device().create_command_encoder(&Default::default());
-        let seed = joined[1].contiguous_into(&mut encoder)?;
-        let flag = flags(device, &joined[0], &mut encoder)?;
-        let packed =
-            device.allocate_output_with_guard(&NdLayout::contiguous(&[len])?, Some(flag))?;
-        let mut p = params(s);
-        p.coordinates_offset = self.coordinates.layout.offset() as u32;
-        p.gain_offset = self.raw_gain.layout.offset() as u32;
-        p.seed_offset = seed.layout.offset() as u32;
+        let packed_seed = seed.contiguous_into(&mut encoder)?;
         let kernels = device
             .0
             .poincare
             .get()
             .expect("Poincare forward compiled kernels");
+        // Each pullback owns its scratch and its receipts, never the tape's.
+        let passes = [
+            (&kernels.pair_seeds, s.pairs_len()),
+            (&kernels.coordinates_vjp, s.coordinates_len()),
+            (&kernels.gain_vjp, s.heads()),
+            (&kernels.fisher_logits_vjp, fisher_rows(s)),
+        ];
+        let coverage = PassCoverage::new(
+            device,
+            &mut encoder,
+            [seed, &packed_seed, &self.scores].into_iter(),
+            &passes.map(|(_, work)| work),
+        )?;
+        let packed = device.allocate_output_with_guard(
+            &NdLayout::contiguous(&[len])?,
+            Some(coverage.validity.clone()),
+        )?;
+        let mut p = params(s);
+        p.coordinates_offset = self.coordinates.layout.offset() as u32;
+        p.gain_offset = self.raw_gain.layout.offset() as u32;
+        p.seed_offset = packed_seed.layout.offset() as u32;
         let buffers = [
             self.coordinates.values(),
             self.raw_gain.values(),
             self.cache.values(),
-            seed.values(),
+            packed_seed.values(),
             packed.values(),
-            packed.flags(),
+            &coverage.flags,
         ];
-        // The private tail belongs to this backward, never to the retained
-        // forward cache. Reduce heads once per pair without host readback.
-        dispatch(
+        dispatch_metrics(
             device,
             &mut encoder,
             kernels,
-            &kernels.pair_seeds,
+            &passes,
             &buffers,
             p,
-            s.pairs_len(),
+            dispatch_work,
         )?;
-        dispatch(
-            device,
-            &mut encoder,
-            kernels,
-            &kernels.coordinates_vjp,
-            &buffers,
-            p,
-            s.coordinates_len(),
-        )?;
-        dispatch(
-            device,
-            &mut encoder,
-            kernels,
-            &kernels.gain_vjp,
-            &buffers,
-            p,
-            s.heads(),
-        )?;
-        if matches!(s, PairSpec::FisherRao(_)) {
-            dispatch(
-                device,
-                &mut encoder,
-                kernels,
-                &kernels.fisher_logits_vjp,
-                &buffers,
-                p,
-                s.shape()[0] * s.shape()[1],
-            )?;
-        }
+        coverage.finish(device, &mut encoder);
         context.queue().submit(Some(encoder.finish()));
-        let family = device.guard_together(&[&packed, &seed])?;
         Ok(ResidentPairBiasVjp {
-            coordinates: family[0]
+            coordinates: packed
                 .narrow(0, 0, s.coordinates_len())?
                 .reshape(&s.shape())?,
-            raw_gain: family[0].narrow(0, s.coordinates_len(), s.heads())?,
+            raw_gain: packed.narrow(0, s.coordinates_len(), s.heads())?,
         })
     }
 }

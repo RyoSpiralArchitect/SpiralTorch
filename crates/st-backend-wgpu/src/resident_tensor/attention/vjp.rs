@@ -14,6 +14,15 @@ pub struct ResidentAttentionGradients {
     pub pair_bias: Option<ResidentTensor>,
 }
 
+/// Cotangent for a fused self-attention projection. The three blocks within
+/// each token are Q, K, V, each flattened in head-major order.
+#[derive(Clone)]
+pub struct ResidentAttentionQkvGradients {
+    pub qkv: ResidentTensor,
+    pub z_bias: Option<ResidentTensor>,
+    pub pair_bias: Option<ResidentTensor>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct VjpParams {
@@ -46,12 +55,12 @@ fn shader_source() -> String {
 }
 
 const VJP_WORKGROUP_BYTES: u32 = 2560;
+const PROJECTION_ORDER: u32 = 1 << 4;
 
 #[derive(Debug)]
 pub(crate) struct AttentionVjpKernels {
     layout: wgpu::BindGroupLayout,
     pipelines: [wgpu::ComputePipeline; 3],
-    guard: guard_capture::GuardCapture,
 }
 
 impl AttentionVjpKernels {
@@ -95,11 +104,7 @@ impl AttentionVjpKernels {
                 compilation_options: Default::default(),
             })
         });
-        Self {
-            layout,
-            pipelines,
-            guard: guard_capture::GuardCapture::new(gpu),
-        }
+        Self { layout, pipelines }
     }
 }
 
@@ -111,7 +116,106 @@ struct PackedLayout {
     key_grid: [u32; 2],
 }
 
+// Both orders use the same allocation, bias offsets, validity and arithmetic.
+// Only the statistics and the three projection gradients exchange places.
+struct WriteLayout {
+    stats: usize,
+    qkv: [usize; 3],
+    flags: u32,
+}
+
 impl PackedLayout {
+    fn projection(&self, spec: AttentionSpec) -> Result<([usize; 3], WriteLayout), TensorError> {
+        if spec.queries() != spec.keys() {
+            return Err(st_kernel_contracts::attention::AttentionError::Shape.into());
+        }
+        let [batch, sequence, width] = spec.merged_output_shape()?;
+        let fused = width
+            .checked_mul(3)
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or(TensorError::Limit("attention QKV width"))?;
+        // The checked allocation includes all three equal-length blocks.
+        let stats = self.lengths[0] * 3;
+        Ok((
+            [batch, sequence, fused],
+            WriteLayout {
+                stats,
+                qkv: [0, width, 2 * width],
+                flags: PROJECTION_ORDER,
+            },
+        ))
+    }
+}
+
+trait VjpOutput: Sized {
+    fn views(
+        spec: AttentionSpec,
+        packed: &PackedLayout,
+        output: &ResidentTensor,
+        z_bias: Option<ResidentTensor>,
+        pair_bias: Option<ResidentTensor>,
+    ) -> Result<(Self, WriteLayout), TensorError>;
+}
+
+impl VjpOutput for ResidentAttentionGradients {
+    fn views(
+        spec: AttentionSpec,
+        packed: &PackedLayout,
+        output: &ResidentTensor,
+        z_bias: Option<ResidentTensor>,
+        pair_bias: Option<ResidentTensor>,
+    ) -> Result<(Self, WriteLayout), TensorError> {
+        let [q, k, v, ..] = packed.offsets;
+        Ok((
+            Self {
+                query: packed.view(output, 0, &spec.query_shape())?,
+                key: packed.view(output, 1, &spec.key_shape())?,
+                value: packed.view(output, 2, &spec.key_shape())?,
+                z_bias,
+                pair_bias,
+            },
+            WriteLayout {
+                stats: 0,
+                qkv: [q, k, v],
+                flags: 0,
+            },
+        ))
+    }
+}
+
+impl VjpOutput for ResidentAttentionQkvGradients {
+    fn views(
+        spec: AttentionSpec,
+        packed: &PackedLayout,
+        output: &ResidentTensor,
+        z_bias: Option<ResidentTensor>,
+        pair_bias: Option<ResidentTensor>,
+    ) -> Result<(Self, WriteLayout), TensorError> {
+        let (shape, writes) = packed.projection(spec)?;
+        let qkv = output.narrow(0, 0, writes.stats)?.reshape(&shape)?;
+        Ok((
+            Self {
+                qkv,
+                z_bias,
+                pair_bias,
+            },
+            writes,
+        ))
+    }
+}
+
+impl PackedLayout {
+    fn view(
+        &self,
+        output: &ResidentTensor,
+        index: usize,
+        shape: &[usize],
+    ) -> Result<ResidentTensor, TensorError> {
+        output
+            .narrow(0, self.offsets[index], self.lengths[index])?
+            .reshape(shape)
+    }
+
     fn new(
         spec: AttentionSpec,
         z_bias: bool,
@@ -122,8 +226,6 @@ impl PackedLayout {
         if limits.max_bindings_per_bind_group < 9
             || limits.max_storage_buffers_per_shader_stage < 8
             || limits.max_uniform_buffer_binding_size < std::mem::size_of::<VjpParams>() as u32
-            || limits.max_compute_workgroup_size_x < 64
-            || limits.max_compute_invocations_per_workgroup < 64
             || limits.max_compute_workgroup_storage_size < VJP_WORKGROUP_BYTES
         {
             return Err(TensorError::Limit("attention VJP pipeline"));
@@ -194,6 +296,61 @@ impl ResidentTensor {
         z_bias: Option<&Self>,
         pair_bias: Option<&Self>,
     ) -> Result<ResidentAttentionGradients, TensorError> {
+        self.vjp_with_dispatch(
+            keys,
+            values,
+            upstream,
+            scale,
+            mask,
+            z_bias,
+            pair_bias,
+            |_, pass, grid| coverage::issue(pass, grid),
+        )
+    }
+
+    /// Self-attention VJP written directly as a contiguous, offset-zero
+    /// `[batch, sequence, 3 * heads * head_dim]` projection cotangent.
+    /// The inputs and optional bias gradients have the same layout contract as
+    /// [Self::scaled_dot_attention_vjp], except Q and K lengths must agree.
+    /// The returned views share one guard, including for a failed upstream.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scaled_dot_attention_qkv_vjp(
+        &self,
+        keys: &Self,
+        values: &Self,
+        upstream: &Self,
+        scale: f32,
+        mask: AttentionMask,
+        z_bias: Option<&Self>,
+        pair_bias: Option<&Self>,
+    ) -> Result<ResidentAttentionQkvGradients, TensorError> {
+        if self.layout.shape() != keys.layout.shape() {
+            return Err(st_kernel_contracts::attention::AttentionError::Shape.into());
+        }
+        self.vjp_with_dispatch(
+            keys,
+            values,
+            upstream,
+            scale,
+            mask,
+            z_bias,
+            pair_bias,
+            |_, pass, grid| coverage::issue(pass, grid),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vjp_with_dispatch<G: VjpOutput>(
+        &self,
+        keys: &Self,
+        values: &Self,
+        upstream: &Self,
+        scale: f32,
+        mask: AttentionMask,
+        z_bias: Option<&Self>,
+        pair_bias: Option<&Self>,
+        mut dispatch: impl FnMut(usize, &mut wgpu::ComputePass<'_>, [u32; 2]),
+    ) -> Result<G, TensorError> {
         let spec = AttentionSpec::new(
             self.layout.shape(),
             keys.layout.shape(),
@@ -223,46 +380,33 @@ impl ResidentTensor {
             Some(upstream),
         ];
         let mut views = [View::default(); 6];
-        let mut flag_words = 1usize;
         for (input, view) in inputs.iter().zip(&mut views) {
             let Some(input) = input else { continue };
             input.require_context(context)?;
             *view = view_descriptor(&input.layout, (input.values().size() / 4) as usize, &limits)?;
-            if input.flags().size() % 4 != 0 {
-                return Err(TensorError::Limit("attention VJP guard alignment"));
-            }
-            flag_words = flag_words
-                .checked_add(
-                    usize::try_from(input.flags().size() / 4)
-                        .map_err(|_| TensorError::Limit("attention VJP guards"))?,
-                )
-                .ok_or(TensorError::Limit("attention VJP guards"))?;
         }
-        storage_limit(flag_words, &limits)?;
-        let output = self
-            .device
-            .allocate_output(&NdLayout::contiguous(&[packed.total])?)?;
-        let gradient = |index, shape: &[usize]| {
-            output
-                .narrow(0, packed.offsets[index], packed.lengths[index])?
-                .reshape(shape)
-        };
-        let gradients = ResidentAttentionGradients {
-            query: gradient(0, &spec.query_shape())?,
-            key: gradient(1, &spec.key_shape())?,
-            value: gradient(2, &spec.key_shape())?,
-            z_bias: z_bias
-                .map(|_| gradient(3, &spec.z_bias_shape()))
+        // Statistics and Q own query rows. K/V still own key rows when Q is empty.
+        let queries = spec.contexts() * spec.queries();
+        let rows = [queries, queries, spec.contexts() * spec.keys()];
+        let grids = [packed.query_grid, packed.query_grid, packed.key_grid];
+        let mut encoder = gpu.create_command_encoder(&Default::default());
+        let (output, coverage) = coverage::guarded_output(
+            &self.device,
+            &mut encoder,
+            &NdLayout::contiguous(&[packed.total])?,
+            &inputs,
+            &rows,
+        )?;
+        let (gradients, writes) = G::views(
+            spec,
+            &packed,
+            &output,
+            z_bias
+                .map(|_| packed.view(&output, 3, &spec.z_bias_shape()))
                 .transpose()?,
-            pair_bias: pair_bias
-                .map(|_| gradient(4, &spec.pair_bias_shape()))
+            pair_bias
+                .map(|_| packed.view(&output, 4, &spec.pair_bias_shape()))
                 .transpose()?,
-        };
-        let flags = runtime::empty_buffer::<u32>(
-            gpu,
-            "attention.vjp.flags",
-            flag_words,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
         let (causal, query_offset) = match mask {
             AttentionMask::None => (0, 0),
@@ -280,15 +424,16 @@ impl ResidentTensor {
                 flags: u32::from(z_bias.is_some())
                     | (u32::from(pair_bias.is_some()) << 1)
                     | causal
-                    | (u32::from(key_tile(spec) == 8) << 3),
+                    | (u32::from(key_tile(spec) == 8) << 3)
+                    | writes.flags,
                 query_offset,
                 heads: spec.query_shape()[1] as u32,
                 query_groups_x: packed.query_grid[0],
                 key_groups_x: packed.key_grid[0],
-                stats_offset: 0,
-                query_offset_out: packed.offsets[0] as u32,
-                key_offset_out: packed.offsets[1] as u32,
-                value_offset_out: packed.offsets[2] as u32,
+                stats_offset: writes.stats as u32,
+                query_offset_out: writes.qkv[0] as u32,
+                key_offset_out: writes.qkv[1] as u32,
+                value_offset_out: writes.qkv[2] as u32,
                 z_offset_out: packed.offsets[3] as u32,
                 pair_offset_out: packed.offsets[4] as u32,
                 query: views[0],
@@ -319,7 +464,7 @@ impl ResidentTensor {
             pair_bias.map_or(&dummy, Self::values),
             upstream.values(),
             output.values(),
-            &flags,
+            &coverage.flags,
             &params,
         ];
         let binding = gpu.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -334,21 +479,7 @@ impl ResidentTensor {
                 })
                 .collect::<Vec<_>>(),
         });
-        let mut encoder = gpu.create_command_encoder(&Default::default());
-        encoder.clear_buffer(&flags, 0, None);
-        let mut offset = 4;
-        for input in inputs.into_iter().flatten() {
-            encoder.copy_buffer_to_buffer(input.flags(), 0, &flags, offset, input.flags().size());
-            offset += input.flags().size();
-        }
-        for (index, (count, grid)) in [
-            (spec.contexts() * spec.queries(), packed.query_grid),
-            (spec.contexts() * spec.queries(), packed.query_grid),
-            (spec.contexts() * spec.keys(), packed.key_grid),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (index, (count, grid)) in rows.into_iter().zip(grids).enumerate() {
             if count == 0 {
                 continue;
             }
@@ -358,13 +489,9 @@ impl ResidentTensor {
             });
             pass.set_pipeline(&kernels.pipelines[index]);
             pass.set_bind_group(0, &binding, &[]);
-            pass.dispatch_workgroups(grid[0], grid[1], 1);
+            dispatch(index, &mut pass, grid);
         }
-        let captured = kernels.guard.bind(gpu, &flags, output.flags());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            kernels.guard.encode_in_pass(&mut pass, &captured);
-        }
+        coverage.finish(&self.device, &mut encoder);
         context.queue().submit(Some(encoder.finish()));
         Ok(gradients)
     }

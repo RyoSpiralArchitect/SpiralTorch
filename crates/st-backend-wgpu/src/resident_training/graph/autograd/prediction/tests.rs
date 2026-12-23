@@ -1,6 +1,10 @@
 use super::*;
 use st_kernel_contracts::pointwise::{PointwiseChain, PointwiseStep};
 
+mod direct;
+mod input;
+mod residual;
+
 fn runtime() -> Option<WgpuRuntime> {
     runtime::resident_test_runtime("graph.prediction.tests")
 }
@@ -76,6 +80,20 @@ fn read(tensor: &ResidentTensor) -> Vec<f32> {
     tensor.snapshot().unwrap().read().unwrap()
 }
 
+// Keep a separate fixed MSE workspace as the terminal-scratch oracle.
+fn fixed_tape(runtime: WgpuRuntime, rows: usize, kind: usize) -> ResidentGraphAutograd {
+    let graph = ResidentGraphTraining::new(
+        runtime,
+        definition(rows, kind),
+        GraphGradientPolicy::Exact,
+        Default::default(),
+        MatmulKernel::Register2x2,
+        Default::default(),
+    )
+    .unwrap();
+    ResidentGraphAutograd::from_prepared(graph).unwrap()
+}
+
 #[test]
 fn embedding_sum_store_guard_reaches_both_readers_and_table_pullbacks() {
     use crate::resident_tensor::TensorDevice;
@@ -146,9 +164,10 @@ fn embedding_sum_store_guard_reaches_both_readers_and_table_pullbacks() {
     }
 }
 
-// The unchanged MSE encoder's terminal scratch path is the forward oracle.
 fn reference(g: &ResidentGraphAutograd) -> Vec<f32> {
     let graph = &g.graph;
+    assert!(graph.activations.input.is_some());
+    assert_eq!(graph.activations.stages.len(), graph.stage_count());
     let context = g.tensor_device().runtime().context();
     let mut encoder = context.device().create_command_encoder(&Default::default());
     encoder.clear_buffer(&graph.validation, 0, None);
@@ -159,7 +178,7 @@ fn reference(g: &ResidentGraphAutograd) -> Vec<f32> {
         .capture_into(
             &mut encoder,
             g.output_layout(),
-            graph.activations.last().unwrap(),
+            &graph.activations[graph.stage_count()],
             &graph.validation,
         )
         .unwrap();
@@ -185,15 +204,19 @@ fn owning_predictions_bypass_terminal_scratch_and_preserve_the_vjp_tape() {
                 .permute(&[1, 2, 0])
                 .unwrap();
             g.set_input_tensor(&source).unwrap();
-            let expected = reference(&g);
-            let scratch = g.graph.activations.last().unwrap();
+            let mut fixed = fixed_tape(runtime.clone(), rows, kind);
+            fixed.set_input_tensor(&source).unwrap();
+            let expected = reference(&fixed);
+            let scratch = &fixed.graph.activations[fixed.stage_count()];
             device.runtime().context().queue().write_buffer(
                 scratch,
                 0,
                 bytemuck::cast_slice(&vec![f32::NAN; g.output_layout().len()]),
             );
             let first = g.forward().unwrap();
+            let fixed_forward = fixed.forward().unwrap();
             assert_eq!(read(first.prediction()), expected);
+            assert_eq!(read(fixed_forward.prediction()), expected);
             let seed = device
                 .upload(
                     g.output_layout().shape(),
@@ -212,8 +235,8 @@ fn owning_predictions_bypass_terminal_scratch_and_preserve_the_vjp_tape() {
                 .capture_into(
                     &mut encoder,
                     g.output_layout(),
-                    g.graph.activations.last().unwrap(),
-                    &g.graph.validation,
+                    &fixed.graph.activations[fixed.stage_count()],
+                    &fixed.graph.validation,
                 )
                 .unwrap();
             context.queue().submit(Some(encoder.finish()));
@@ -221,8 +244,21 @@ fn owning_predictions_bypass_terminal_scratch_and_preserve_the_vjp_tape() {
                 untouched.snapshot().unwrap().read(),
                 Err(TensorError::NonFinite)
             ));
-            assert_eq!(reference(&g), expected);
-            let legacy_tape = g.backward(&first, &seed).unwrap();
+            assert_eq!(reference(&fixed), expected);
+            // Even when a fixed input-gradient buffer exists, an owning
+            // backward must leave it alone and write the result version.
+            let poison = vec![0x7fc0_0026u32; g.input_layout().len()];
+            context.queue().write_buffer(
+                &fixed.graph.gradients[0],
+                0,
+                bytemuck::cast_slice(&poison),
+            );
+            let legacy_tape = fixed.backward(&fixed_forward, &seed).unwrap();
+            let raw = readback::capture_new(context, &[&fixed.graph.gradients[0]])
+                .unwrap()
+                .read()
+                .unwrap();
+            assert_eq!(raw.as_slice(), bytemuck::cast_slice::<u32, u8>(&poison));
             assert_eq!(
                 actual,
                 std::iter::once(legacy_tape.input_gradient())
@@ -241,7 +277,9 @@ fn prediction_views_pin_versions_and_pending_reads_survive_reuse() {
     for kind in 0..5 {
         let mut g = tape(runtime.clone(), 3, kind);
         g.upload(&[0.5; 6]).unwrap();
-        let expected = reference(&g);
+        let mut fixed = fixed_tape(runtime.clone(), 3, kind);
+        fixed.upload(&[0.5; 6]).unwrap();
+        let expected = reference(&fixed);
         let first = g.forward().unwrap();
         let view = first.prediction().reshape(&[6]).unwrap();
         let pending = first.prediction().snapshot().unwrap();
@@ -300,6 +338,116 @@ fn prediction_guards_survive_masking_and_recycled_versions_recover() {
 }
 
 #[test]
+fn unfinished_add_rejects_graph_updates_but_true_cancellation_trains() {
+    let Some(runtime) = runtime() else { return };
+    // Cover both live-lane counting and a partial second workgroup.
+    for rows in [8, 129] {
+        check_add_updates(runtime.clone(), rows);
+    }
+}
+
+fn check_add_updates(runtime: WgpuRuntime, rows: usize) {
+    use crate::resident_tensor::INVALID_TENSOR_FLAG;
+    use crate::resident_training::parameters::ResidentParameters;
+    use st_kernel_contracts::adamw::{AdamWConfig, AdamWStep};
+    use st_kernel_contracts::elementwise::ElementwiseOp;
+
+    let mut graph = tape(runtime, rows, 0);
+    let device = graph.tensor_device().clone();
+    let ones = device.upload(&[1, rows, 2], &vec![1.; rows * 2]).unwrap();
+    let minus_one = device.upload(&[], &[-1.]).unwrap();
+    let mut encoder = device
+        .runtime()
+        .context()
+        .device()
+        .create_command_encoder(&Default::default());
+    let missing = ones
+        .apply_into(&mut encoder, ElementwiseOp::Add, Some(&minus_one))
+        .unwrap();
+    drop(encoder);
+    let zero = ones.add(&minus_one).unwrap();
+
+    for adamw in [false, true] {
+        let mut owner = ResidentParameters::new(vec![
+            device.upload(&[2, 2], &[2., 0., 0., 2.]).unwrap(),
+            device.upload(&[2], &[0.; 2]).unwrap(),
+        ])
+        .unwrap();
+        if adamw {
+            owner
+                .enable_adamw(AdamWConfig::new(0.9, 0.999, 1e-5).unwrap())
+                .unwrap();
+        }
+        // Reject both before and after a valid step. Resetting the owner to
+        // zero would otherwise look like a successful rollback.
+        let mut accepted_bias = vec![0.; 2];
+        let mut accepted_state = None;
+        for (input, complete) in [(&missing, false), (&zero, true), (&missing, false)] {
+            let snapshot = owner.snapshot();
+            graph.set_parameter_tensors(snapshot.values()).unwrap();
+            graph.set_input_tensor(input).unwrap();
+            let forward = graph.forward().unwrap();
+            let vjp = graph.backward(&forward, &ones).unwrap();
+            let gradients = snapshot
+                .bind_gradients(vjp.parameter_gradients().to_vec())
+                .unwrap();
+            // Freeze the first tensor, but still validate its derivative.
+            let update = if adamw {
+                owner
+                    .adamw_with_steps(
+                        &gradients,
+                        &[
+                            AdamWStep::new(0., 0.).unwrap(),
+                            AdamWStep::new(0.125, 0.).unwrap(),
+                        ],
+                    )
+                    .unwrap()
+            } else {
+                owner.sgd_with_rates(&gradients, &[0., 0.125]).unwrap()
+            };
+            let plain = update.snapshot().unwrap().read();
+            let paired = update.snapshot_with_scalar(&minus_one).unwrap().read();
+            let after = owner.snapshot();
+            assert_eq!(read(&after.values()[0]), [2., 0., 0., 2.]);
+            if complete {
+                assert_eq!(plain.unwrap(), 2);
+                assert_eq!(paired.unwrap(), (2, -1.));
+                accepted_bias = read(&after.values()[1]);
+                assert!(accepted_bias.iter().all(|v| *v < 0.));
+            } else {
+                for result in [plain, paired.map(|v| v.0)] {
+                    assert!(matches!(
+                        result,
+                        Err(TrainingError::Rejected {
+                            stage: 0,
+                            flags: INVALID_TENSOR_FLAG
+                        })
+                    ));
+                }
+                assert_eq!(read(&after.values()[1]), accepted_bias);
+            }
+            if adamw {
+                let state = owner.adamw_snapshot().unwrap().unwrap().read().unwrap();
+                assert_eq!(state.slots[0].steps, 0);
+                if complete {
+                    let bias = &state.slots[1];
+                    assert_eq!(bias.steps, 1);
+                    assert!(bias.first.iter().chain(&bias.second).all(|v| *v > 0.));
+                    accepted_state = Some(state);
+                } else if let Some(expected) = &accepted_state {
+                    assert_eq!(&state, expected);
+                } else {
+                    assert_eq!(state.slots[1].steps, 0);
+                    for slot in state.slots {
+                        assert!(slot.first.iter().chain(&slot.second).all(|v| *v == 0.));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn prediction_retention_is_bounded_and_input_aliases_do_not_recycle() {
     let Some(runtime) = runtime() else { return };
     let mut g = tape(runtime.clone(), 3, 0);
@@ -318,7 +466,7 @@ fn prediction_retention_is_bounded_and_input_aliases_do_not_recycle() {
     assert_eq!(read(next.prediction()), vec![4.; 6]);
     assert!(!next
         .prediction()
-        .shares_storage_with(g.input_source.as_ref().unwrap()));
+        .shares_storage_with(g.input.source().unwrap()));
     let mut g = tape(runtime, 3, 0);
     g.predictions.limit = 0;
     g.upload(&[1.; 6]).unwrap();

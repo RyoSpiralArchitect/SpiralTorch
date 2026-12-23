@@ -102,8 +102,7 @@ impl ResidentModuleAutogradCache {
             state.stats.compilations = next_compilations;
         }
         let cached = state.current.as_mut().expect("compiled resident graph");
-        cached.graph.set_input_tensor(input)?;
-        let forward = cached.graph.forward()?;
+        let forward = cached.graph.forward_with_input(input)?;
         let gradients = cached.graph.backward(&forward, cotangent)?;
         state.stats.cache_hits = next_hits;
         state.stats.submitted_vjps = next_vjps;

@@ -135,6 +135,9 @@ def validate_state(case, state, controls, updates, frozen):
                     bits = struct.pack("<f", value)
                 except (OverflowError, struct.error) as exc:
                     raise ValueError("optimizer moment overflows float32") from exc
+                # Keep representable subnormals, but do not erase history into either zero word.
+                if value != 0 and struct.unpack("<f", bits)[0] == 0:
+                    raise ValueError("optimizer moment underflows float32")
                 if (moment == "second" and value < 0) or (clock == 0 and bits != bytes(4)):
                     raise ValueError("invalid second or frozen/unstarted moment")
 

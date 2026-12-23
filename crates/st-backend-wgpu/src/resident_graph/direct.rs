@@ -48,7 +48,10 @@ impl ResidentGraph {
         if allow_direct && (!layout.is_contiguous() || layout.offset() != 0) {
             if matches!(self.nodes[0], Node::Pointwise { .. }) {
                 self.prepare_pointwise_input(layout)?;
-                return Ok((input.clone(), InputAddressing::PointwiseView));
+                return Ok((
+                    input.single_guard_into(encoder)?.into_owned(),
+                    InputAddressing::PointwiseView,
+                ));
             }
             let device = self.device.runtime().context().device();
             if device.limits().max_uniform_buffer_binding_size
@@ -58,7 +61,10 @@ impl ResidentGraph {
                     (&self.nodes[0], layout.row_major_rows())
                 {
                     self.row_input.prepare(device, template, rows)?;
-                    return Ok((input.clone(), InputAddressing::Rows));
+                    return Ok((
+                        input.single_guard_into(encoder)?.into_owned(),
+                        InputAddressing::Rows,
+                    ));
                 }
             }
         }

@@ -161,15 +161,42 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_gpu_study_failures_retain_each_original_comparison(self) -> None:
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         gpu = ci.split("\n  wgpu-macos:\n", 1)[1].split("\n  wasm-build:\n", 1)[0]
-        self.assertIn("bindings/st-py/tests/test_nn_byte_study.py", gpu)
         self.assertNotIn("continue-on-error", gpu)
+        steps = [[line.strip() for line in step.splitlines()]
+                 for step in re.split(r"(?m)^      - ", gpu)[1:]]
+        run, = (step for step in steps if "id: byte_python" in step)
+        study = run.index("python -I -B bindings/st-py/tests/test_nn_byte_study.py -v")
+        # Prepared replays must never pick up evidence from an older invocation.
+        setup = [
+            'prepared_dir="$(mktemp -d "$RUNNER_TEMP/byte-study-prepared.XXXXXXXX")"',
+            "printf 'prepared_dir=%s\\n' \"$prepared_dir\" >> \"$GITHUB_OUTPUT\"",
+            'export SPIRALTORCH_PREPARED_STUDY_DIAGNOSTICS="$prepared_dir"',
+        ]
+        start = run.index(setup[0])
+        self.assertEqual(run[start:start + len(setup)], setup)
+        self.assertLess(start + len(setup) - 1, study)
+        prepared = "${{ steps.byte_python.outputs.prepared_dir }}"
         for kind in ("detached", "resume", "prepared"):
-            self.assertIn(f'SPIRALTORCH_{kind.upper()}_STUDY_DIAGNOSTICS: ${{{{ runner.temp }}}}/byte-study-{kind}', gpu)
-            artifact = next(step for step in gpu.split("\n      - ")
-                            if f"name: synthetic-byte-study-{kind}-failure" in step)
-            self.assertIn("if: failure()", artifact)
+            artifact, = (step for step in steps if f"name: synthetic-byte-study-{kind}-failure" in step)
+            self.assertLess(steps.index(run), steps.index(artifact))
+            if kind == "prepared":
+                self.assertIn("id: prepared_evidence", artifact)
+                self.assertIn("if: failure() && steps.byte_python.outputs.prepared_dir != ''", artifact)
+                path = prepared
+                probe, = (step for step in steps if "id: byte_boundary" in step)
+                self.assertLess(steps.index(artifact), steps.index(probe))
+                self.assertIn("if: failure() && steps.byte_python.outcome == 'failure' "
+                              "&& steps.prepared_evidence.outcome == 'success'", probe)
+                self.assertIn(f"PREPARED_FAILURES: {prepared}", probe)
+                command = probe.index("python -I -S -B tools/run_byte_study_boundary.py \\")
+                self.assertEqual(probe[command + 1],
+                                 '--failures "${PREPARED_FAILURES:?missing prepared directory}" \\')
+            else:
+                path = f"${{{{ runner.temp }}}}/byte-study-{kind}"
+                self.assertIn(f"SPIRALTORCH_{kind.upper()}_STUDY_DIAGNOSTICS: {path}", run)
+                self.assertIn("if: failure()", artifact)
             self.assertIn("uses: actions/upload-artifact@v7", artifact)
-            self.assertIn(f"path: ${{{{ runner.temp }}}}/byte-study-{kind}/", artifact)
+            self.assertIn(f"path: {path}/", artifact)
             self.assertIn("retention-days: 1", artifact)
 
     def test_gpu_original_wheel_is_retained_before_any_python_gpu_test(self) -> None:

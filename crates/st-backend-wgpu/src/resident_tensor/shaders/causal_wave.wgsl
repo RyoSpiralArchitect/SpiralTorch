@@ -37,6 +37,7 @@ fn scan(@builtin(workgroup_id) wid:vec3<u32>, @builtin(local_invocation_index) l
     }
     let last=params.values+5u*params.pairs+b*params.cols+2u*p;
     tape[last]=x; tape[last+1u]=y;
+    finish_wave(0u,id);
 }
 
 @compute @workgroup_size(256)
@@ -48,4 +49,5 @@ fn project(@builtin(workgroup_id) wid:vec3<u32>, @builtin(local_invocation_index
     for (var c=0u;c<params.cols;c++) { let v=tape[base+c]/scale; squared=sum(squared,product(v,v)); }
     let root=sqrt(squared);
     for (var c=0u;c<params.cols;c++) { features[base+c]=product(params.radius,(tape[base+c]/scale)/root); }
+    finish_wave(wave_words(params.batch*params.pairs),row);
 }

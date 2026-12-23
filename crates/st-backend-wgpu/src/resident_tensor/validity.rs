@@ -11,6 +11,29 @@ impl TensorDevice {
         tensors: &[&ResidentTensor],
     ) -> Result<Vec<ResidentTensor>, TensorError> {
         let context = self.runtime().context();
+        if tensors.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let [tensor] = tensors {
+            tensor.require_context(context)?;
+            if guard_word_count(tensor.flags().size())? == 1 {
+                return Ok(vec![(*tensor).clone()]);
+            }
+        }
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let group = self.guard_together_into(&mut encoder, tensors)?;
+        context.queue().submit(Some(encoder.finish()));
+        Ok(group)
+    }
+
+    /// Append the join after its producers. A dropped encoder must not expose
+    /// the zero-initialized values as a successfully checked tensor family.
+    pub(super) fn guard_together_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        tensors: &[&ResidentTensor],
+    ) -> Result<Vec<ResidentTensor>, TensorError> {
+        let context = self.runtime().context();
         let mut words = 0usize;
         for tensor in tensors {
             tensor.require_context(context)?;
@@ -18,21 +41,23 @@ impl TensorDevice {
                 .checked_add(guard_word_count(tensor.flags().size())?)
                 .ok_or(TensorError::Limit("group guard"))?;
         }
-        if words <= 1 {
-            return Ok(tensors.iter().map(|tensor| (*tensor).clone()).collect());
+        if tensors.is_empty() {
+            return Ok(Vec::new());
         }
         let gpu = context.device();
         storage_limit(words, &gpu.limits())?;
-        let inherited = runtime::empty_buffer::<u32>(
+        // Each copy must replace its own sentinel and the reduction must
+        // replace the final one. Initialize both outside the command buffer.
+        let inherited = runtime::upload_slice(
             gpu,
             "tensor.group.inherited",
-            words,
+            &vec![INVALID_TENSOR_FLAG; words],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
-        let validation = Shared::new(runtime::empty_buffer::<u32>(
+        let validation = Shared::new(runtime::upload_slice(
             gpu,
             "tensor.group.validity",
-            1,
+            &[INVALID_TENSOR_FLAG],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         )?);
         let capture = self
@@ -40,7 +65,6 @@ impl TensorDevice {
             .guard_capture
             .get_or_init(|| guard_capture::GuardCapture::new(gpu));
         let binding = capture.bind(gpu, &inherited, &validation);
-        let mut encoder = gpu.create_command_encoder(&Default::default());
         let mut offset = 0;
         for tensor in tensors {
             let flags = tensor.flags();
@@ -51,7 +75,6 @@ impl TensorDevice {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             capture.encode_in_pass(&mut pass, &binding);
         }
-        context.queue().submit(Some(encoder.finish()));
         Ok(tensors
             .iter()
             .map(|tensor| ResidentTensor {

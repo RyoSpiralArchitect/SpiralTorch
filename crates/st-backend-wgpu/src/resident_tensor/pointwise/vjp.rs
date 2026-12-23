@@ -38,17 +38,22 @@ struct ForwardCapture {
 /// All scratch elements that are read are overwritten by the preceding dispatch.
 pub(crate) struct VjpWorkspace {
     contributions: wgpu::Buffer,
-    contribution_binding: wgpu::BindGroup,
+    contribution_binding: Option<wgpu::BindGroup>,
     reductions: Vec<ReductionWorkspace>,
+    fixed_outputs: Option<VjpOutputBindings>,
     sensitivity: Option<wgpu::Buffer>,
 }
 
 enum ReductionWorkspace {
     Direct,
     Sum {
-        first: wgpu::BindGroup,
-        second: Option<Box<(wgpu::Buffer, wgpu::BindGroup)>>,
+        partial: Option<Box<PartialReduction>>,
     },
+}
+
+struct PartialReduction {
+    values: wgpu::Buffer,
+    binding: wgpu::BindGroup,
 }
 
 /// Only terminal reductions are rebound; contribution and partial scratch stay
@@ -266,7 +271,6 @@ impl PointwiseVjpPlan {
         if cotangent.layout().shape() != self.forward.layouts[0].shape() {
             return Err(PointwiseError::LayoutMismatch.into());
         }
-        let cotangent = cotangent.contiguous()?;
         let gpu = context.device();
         let storage = wgpu::BufferUsages::STORAGE;
         let copy_storage = storage | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
@@ -278,7 +282,9 @@ impl PointwiseVjpPlan {
             storage | wgpu::BufferUsages::COPY_DST,
         )?;
         let mut encoder = gpu.create_command_encoder(&Default::default());
+        let cotangent = cotangent.contiguous_into(&mut encoder)?;
         for (i, input) in inputs.iter().copied().chain([&cotangent]).enumerate() {
+            let input = input.single_guard_into(&mut encoder)?;
             encoder.copy_buffer_to_buffer(input.flags(), 0, &inherited, i as u64 * 4, 4);
         }
         let mut result = Vec::new();
@@ -329,7 +335,8 @@ impl PointwiseVjpPlan {
         inherited: &wgpu::Buffer,
         flags: &wgpu::Buffer,
     ) -> Result<(), TensorError> {
-        let workspace = self.prepare_into(inputs, cotangent, gradients, inherited, flags)?;
+        let workspace =
+            self.prepare_into(Some((inputs, cotangent)), Some(gradients), inherited, flags)?;
         // A standalone call has no preceding graph forward. Public new() does
         // not use this route, but keep private captured plans safe to run too.
         if self.capture.is_some() {
@@ -347,18 +354,16 @@ impl PointwiseVjpPlan {
         Ok(())
     }
 
-    /// Buffers must belong to the validated graph and stay fixed for this workspace.
-    /// The graph serializes execution on its queue; snapshots copy into fresh storage.
+    /// Only fixed-destination callers supply gradients here. Owning graph VJPs
+    /// bind the last reduction to their result version via bind_outputs().
+    /// Only prebind contributions when both operands and seed are fixed.
     pub(crate) fn prepare_into(
         &self,
-        inputs: &[&wgpu::Buffer],
-        cotangent: &wgpu::Buffer,
-        gradients: &[&wgpu::Buffer],
+        fixed: Option<(&[&wgpu::Buffer], &wgpu::Buffer)>,
+        gradients: Option<&[&wgpu::Buffer]>,
         inherited: &wgpu::Buffer,
         flags: &wgpu::Buffer,
     ) -> Result<VjpWorkspace, TensorError> {
-        assert_eq!(inputs.len(), self.forward.layouts.len());
-        assert_eq!(gradients.len(), self.reductions.len());
         let gpu = self.forward.device.runtime().context().device();
         let contributions = runtime::empty_buffer::<f32>(
             gpu,
@@ -378,24 +383,21 @@ impl PointwiseVjpPlan {
                 )
             })
             .transpose()?;
-        let buffers: Vec<_> = inputs
-            .iter()
-            .copied()
-            .chain([
+        let contribution_binding = fixed.map(|(inputs, cotangent)| {
+            self.bind_contributions(
+                inputs,
                 &contributions,
-                &self.forward.metadata,
+                sensitivity.as_ref(),
                 inherited,
                 flags,
                 cotangent,
-            ])
-            .chain(sensitivity.as_ref())
-            .collect();
-        let contribution_binding = bind(gpu, &self.layout, &buffers);
+            )
+        });
         let mut reductions = Vec::with_capacity(self.reductions.len());
-        for (reduction, &values) in self.reductions.iter().zip(gradients) {
+        for reduction in &self.reductions {
             reductions.push(if reduction.direct {
                 ReductionWorkspace::Direct
-            } else if let Some((metadata, _)) = &reduction.second {
+            } else if reduction.second.is_some() {
                 let partials = runtime::empty_buffer::<f32>(
                     gpu,
                     "vjp.partials",
@@ -407,33 +409,88 @@ impl PointwiseVjpPlan {
                     &self.reduction_layout,
                     &[&contributions, &partials, &reduction.first, flags],
                 );
-                let second = bind(
-                    gpu,
-                    &self.reduction_layout,
-                    &[&partials, values, metadata, flags],
-                );
                 ReductionWorkspace::Sum {
-                    first,
-                    second: Some(Box::new((partials, second))),
+                    partial: Some(Box::new(PartialReduction {
+                        values: partials,
+                        binding: first,
+                    })),
                 }
             } else {
-                let first = bind(
-                    gpu,
-                    &self.reduction_layout,
-                    &[&contributions, values, &reduction.first, flags],
-                );
-                ReductionWorkspace::Sum {
-                    first,
-                    second: None,
-                }
+                ReductionWorkspace::Sum { partial: None }
             });
         }
-        Ok(VjpWorkspace {
+        let mut workspace = VjpWorkspace {
             contributions,
             contribution_binding,
             reductions,
+            fixed_outputs: None,
             sensitivity,
-        })
+        };
+        workspace.fixed_outputs =
+            gradients.map(|values| self.bind_outputs(&workspace, values, flags));
+        Ok(workspace)
+    }
+
+    fn bind_contributions(
+        &self,
+        inputs: &[&wgpu::Buffer],
+        contributions: &wgpu::Buffer,
+        sensitivity: Option<&wgpu::Buffer>,
+        inherited: &wgpu::Buffer,
+        flags: &wgpu::Buffer,
+        cotangent: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        assert_eq!(inputs.len(), self.forward.layouts.len());
+        let buffers: Vec<_> = inputs
+            .iter()
+            .copied()
+            .chain([
+                contributions,
+                &self.forward.metadata,
+                inherited,
+                flags,
+                cotangent,
+            ])
+            .chain(sensitivity)
+            .collect();
+        bind(
+            self.forward.device.runtime().context().device(),
+            &self.layout,
+            &buffers,
+        )
+    }
+
+    /// Reuse the graph's prepared reduction buffers and saved Topos sensitivity.
+    pub(crate) fn rebind_inputs(
+        &self,
+        workspace: &VjpWorkspace,
+        inputs: &[&wgpu::Buffer],
+        cotangent: &wgpu::Buffer,
+        inherited: &wgpu::Buffer,
+        flags: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.bind_contributions(
+            inputs,
+            &workspace.contributions,
+            workspace.sensitivity.as_ref(),
+            inherited,
+            flags,
+            cotangent,
+        )
+    }
+
+    /// Install a graph's persistent upload slot, never a caller's tensor.
+    pub(crate) fn bind_fixed_inputs(
+        &self,
+        workspace: &mut VjpWorkspace,
+        inputs: &[&wgpu::Buffer],
+        cotangent: &wgpu::Buffer,
+        inherited: &wgpu::Buffer,
+        flags: &wgpu::Buffer,
+    ) {
+        debug_assert!(workspace.contribution_binding.is_none());
+        workspace.contribution_binding =
+            Some(self.rebind_inputs(workspace, inputs, cotangent, inherited, flags));
     }
 
     pub(crate) fn bind_forward(
@@ -512,9 +569,9 @@ impl PointwiseVjpPlan {
                 .zip(gradients)
                 .map(|((reduction, bound), &values)| match bound {
                     ReductionWorkspace::Direct => None,
-                    ReductionWorkspace::Sum { second, .. } => {
-                        let (source, metadata) = if let Some(second) = second {
-                            (&second.0, &reduction.second.as_ref().unwrap().0)
+                    ReductionWorkspace::Sum { partial } => {
+                        let (source, metadata) = if let Some(partial) = partial {
+                            (&partial.values, &reduction.second.as_ref().unwrap().0)
                         } else {
                             (&workspace.contributions, &reduction.first)
                         };
@@ -536,12 +593,14 @@ impl PointwiseVjpPlan {
         encoder: &mut wgpu::CommandEncoder,
         workspace: &VjpWorkspace,
         outputs: &VjpOutputBindings,
+        contribution: Option<&wgpu::BindGroup>,
         gradients: impl IntoIterator<Item = &'a wgpu::Buffer>,
     ) {
         self.encode_prepared_inner(
             encoder,
             workspace,
-            Some(outputs),
+            outputs,
+            contribution,
             gradients,
             &mut Default::default(),
         );
@@ -550,9 +609,9 @@ impl PointwiseVjpPlan {
     pub(crate) fn profile_passes(&self, workspace: &VjpWorkspace) -> Vec<(Option<usize>, usize)> {
         let mut passes = vec![(None, 0)];
         for (slot, reduction) in workspace.reductions.iter().enumerate() {
-            if let ReductionWorkspace::Sum { second, .. } = reduction {
+            if let ReductionWorkspace::Sum { partial } = reduction {
                 passes.push((Some(slot), 0));
-                if second.is_some() {
+                if partial.is_some() {
                     passes.push((Some(slot), 1));
                 }
             }
@@ -575,24 +634,29 @@ impl PointwiseVjpPlan {
         gradients: impl IntoIterator<Item = &'a wgpu::Buffer>,
         timestamps: &mut PassTimestampCursor<'_>,
     ) {
-        self.encode_prepared_inner(encoder, workspace, None, gradients, timestamps);
+        let fixed = workspace
+            .fixed_outputs
+            .as_ref()
+            .expect("fixed VJP destinations");
+        self.encode_prepared_inner(encoder, workspace, fixed, None, gradients, timestamps);
     }
 
     fn encode_prepared_inner<'a>(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         workspace: &VjpWorkspace,
-        outputs: Option<&VjpOutputBindings>,
+        outputs: &VjpOutputBindings,
+        contribution: Option<&wgpu::BindGroup>,
         gradients: impl IntoIterator<Item = &'a wgpu::Buffer>,
         timestamps: &mut PassTimestampCursor<'_>,
     ) {
-        if let Some(outputs) = outputs {
-            assert_eq!(outputs.0.len(), self.reductions.len());
-        }
+        assert_eq!(outputs.0.len(), self.reductions.len());
         encode_bound_with_timestamps(
             encoder,
             &self.pipeline,
-            &workspace.contribution_binding,
+            contribution
+                .or(workspace.contribution_binding.as_ref())
+                .expect("prepared or supplied VJP seed"),
             [self.forward.grid[0], self.forward.grid[1]],
             timestamps.next(),
         );
@@ -604,7 +668,6 @@ impl PointwiseVjpPlan {
             .enumerate()
         {
             let values = gradients.next().expect("validated gradient slot");
-            let terminal = outputs.and_then(|outputs| outputs.0[slot].as_ref());
             match bound {
                 ReductionWorkspace::Direct => {
                     if !reduction.layout.is_empty() {
@@ -617,28 +680,27 @@ impl PointwiseVjpPlan {
                         );
                     }
                 }
-                ReductionWorkspace::Sum { first, second } => {
-                    encode_bound_with_timestamps(
-                        encoder,
-                        &self.reduction_pipeline,
-                        if second.is_none() {
-                            terminal.unwrap_or(first)
-                        } else {
-                            first
-                        },
-                        reduction.first_grid,
-                        timestamps.next(),
-                    );
-                    if let Some(second) = second {
-                        let (_, binding) = second.as_ref();
+                ReductionWorkspace::Sum { partial } => {
+                    let terminal = outputs.0[slot].as_ref().expect("bound reduction output");
+                    let terminal_grid = if let Some(partial) = partial {
                         encode_bound_with_timestamps(
                             encoder,
                             &self.reduction_pipeline,
-                            terminal.unwrap_or(binding),
-                            reduction.second.as_ref().unwrap().1,
+                            &partial.binding,
+                            reduction.first_grid,
                             timestamps.next(),
                         );
-                    }
+                        reduction.second.as_ref().unwrap().1
+                    } else {
+                        reduction.first_grid
+                    };
+                    encode_bound_with_timestamps(
+                        encoder,
+                        &self.reduction_pipeline,
+                        terminal,
+                        terminal_grid,
+                        timestamps.next(),
+                    );
                 }
             }
         }

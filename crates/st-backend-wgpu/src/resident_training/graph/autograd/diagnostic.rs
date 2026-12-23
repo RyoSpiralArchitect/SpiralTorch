@@ -147,6 +147,12 @@ impl GraphForwardDiagnosticReadback {
 }
 
 impl ResidentGraphAutograd {
+    pub(super) fn bound_input(&self) -> &wgpu::Buffer {
+        self.input
+            .direct()
+            .unwrap_or_else(|| &self.graph.activations[0])
+    }
+
     /// Host metadata for checking a model-to-graph binding map before copying.
     /// These are the graph's fixed shapes, including explicit reshaped bindings.
     pub fn forward_diagnostic_parameter_shapes(
@@ -205,13 +211,11 @@ impl ResidentGraphAutograd {
                 .zip(g.definition.parameters())
                 .map(|(b, p)| (b, p.values.len())),
         );
-        // The terminal producer bypasses activations.last(), which is stale.
+        // Both ends can bypass scratch. Copy logical spans, not the tail
+        // of a larger allocation backing a packed prefix.
+        sources.push((self.bound_input(), g.input_layout().len()));
         sources.extend(
-            g.activations
-                .iter()
-                .zip(g.definition.layouts())
-                .take(g.nodes.len())
-                .map(|(b, l)| (b, l.len())),
+            (1..g.nodes.len()).map(|i| (&g.activations[i], g.definition.layouts()[i].len())),
         );
         sources.push((forward.prediction.values(), g.output_layout().len()));
         let batch = runtime::ReadbackBatch::copy(

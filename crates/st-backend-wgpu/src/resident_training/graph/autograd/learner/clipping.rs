@@ -106,7 +106,7 @@ impl Clipping {
             Ok(Pass {
                 pipeline: pipeline.clone(),
                 groups: grid,
-                binding: binding(
+                binding: Some(binding(
                     device,
                     &layout,
                     &[
@@ -120,7 +120,8 @@ impl Clipping {
                         &uniform,
                         &g.step_config,
                     ],
-                ),
+                )),
+                uniform,
             })
         };
         let rows = g.input_layout().len() / g.input_layout().shape().last().unwrap();

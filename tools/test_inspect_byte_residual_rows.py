@@ -214,6 +214,138 @@ def copy_graphs(blocks=2, *, geometry=True, queries=True):
     }
 
 
+class HeadLayerNorm(unittest.TestCase):
+    @staticmethod
+    def capture():
+        p = copy_graphs()
+        entry = p["graphs"][-1]
+        entry["model_slots"].extend(
+            range(len(p["model_parameter_shapes"]), len(p["model_parameter_shapes"]) + 2)
+        )
+        shapes = [[4], [4], [4, 256], [256]]
+        p["model_parameter_shapes"][-2:] = copy.deepcopy(shapes)
+        # With epsilon=3 the first two rows of batch 1 normalize to +/-0.5.
+        x = [0] * 12 + [-1, 1, -1, 1, 1, -1, 1, -1, 4, 4, 4, 4]
+        bias = [1, 0, 0, -1]
+        y = bias * 3 + [-0.0, -0.5, 0, -0.75, 2, 0.5, 0, -1.25] + bias
+        entry["diagnostic"].update(
+            parameter_shapes=shapes,
+            parameter_bits=[
+                list(map(bits, [2, -1, 0, 0.5])),
+                list(map(bits, bias)),
+                [0] * 1024,
+                [0] * 256,
+            ],
+            activation_shapes=[[2, 3, 4], [2, 3, 4], [2, 3, 256]],
+            activation_bits=[list(map(bits, x)), list(map(bits, y)), [0] * 1536],
+            forward_flags=[0] * 6,
+        )
+        return p
+
+    @staticmethod
+    def check(p, position=0, batch=1):
+        return probe.summarize(p, batch=batch, position=position, head_layer_norm_epsilon=3)[
+            "head_layer_norm"
+        ]
+
+    def test_same_row_and_swapped_outputs_with_identical_channel_spans(self):
+        p = self.capture()
+        self.assertNotIn("head_layer_norm", probe.summarize(p))
+        result = self.check(p)
+        self.assertEqual(result["epsilon_bits"], bits(3))
+        self.assertEqual(result["comparison"]["aligned_numeric_differences"], 0)
+        self.assertEqual(result["comparison"]["unique_input_position"], 0)
+        self.assertEqual(result["comparison"]["minimum_linf"], 0)
+
+        def spans():
+            return probe.summarize(p, batch=1, head_position_spans_at=1)["head_position_spans"]
+
+        before = spans()
+        y = p["graphs"][-1]["diagnostic"]["activation_bits"][1]
+        y[12:16], y[16:20] = y[16:20], y[12:16]
+        self.assertEqual(spans(), before)
+        for pos in (0, 1):
+            c = self.check(p, pos)["comparison"]
+            self.assertEqual(c["aligned_numeric_differences"], 6)
+            self.assertEqual(c["first_aligned_difference"]["position"], 0)
+            self.assertEqual(c["unique_input_position"], 1 - pos)
+            self.assertEqual(c["same_position_linf"], 2)
+            self.assertEqual(c["minimum_linf"], 0)
+            self.assertTrue(c["strictly_closer_other_input"])
+        self.assertFalse(self.check(p, 2)["comparison"]["strictly_closer_other_input"])
+
+    def test_tied_candidates_are_not_evidence_of_row_identity(self):
+        p = self.capture()
+        x = p["graphs"][-1]["diagnostic"]["activation_bits"][0]
+        x[:12] = list(map(bits, [0] * 4 + [1] * 4 + [-1] * 4))
+        c = self.check(p, batch=0)["comparison"]
+        self.assertEqual(c["minimizer_count"], 3)
+        self.assertIsNone(c["unique_input_position"])
+        self.assertFalse(c["strictly_closer_other_input"])
+        self.assertEqual(c["max_aligned_abs_error"], 0)
+
+    def test_selected_batch_and_whole_head_guards(self):
+        p = self.capture()
+        g = p["graphs"][-1]["diagnostic"]
+        for data in g["activation_bits"][:2]:
+            previous, data[0] = data[0], 0x7FC00001
+            self.assertIsNone(self.check(p, batch=0)["comparison"])
+            self.assertIsNotNone(self.check(p)["comparison"])
+            data[0] = previous
+        for data in g["parameter_bits"][:2]:
+            previous, data[0] = data[0], 0x7F800000
+            self.assertIsNone(self.check(p)["comparison"])
+            data[0] = previous
+        g["forward_flags"][-1] = 1
+        self.assertIsNone(self.check(p)["comparison"])
+        g["forward_flags"][-1] = 0
+        g["prediction_flags"] = 1
+        self.assertIsNone(self.check(p)["comparison"])
+
+    def test_reference_overflow_suppresses_the_entire_comparison(self):
+        p = self.capture()
+        g = p["graphs"][-1]["diagnostic"]
+        g["parameter_bits"][0][0] = g["parameter_bits"][1][0] = 0x7F7FFFFF
+        result = self.check(p)
+        self.assertIsNone(result["comparison"])
+        self.assertEqual(result["reference_overflow_at"], 1)
+        g["activation_bits"][0][12:16] = [bits(12), 0, 0, 0]
+        self.assertEqual(self.check(p)["reference_overflow_at"], 0)
+
+    def test_malformed_evidence_and_unspecified_topology(self):
+        with self.assertRaises(ValueError):
+            self.check(edge())
+        for eps in (True, 0, -1, 1e-80, 1e80, float("nan")):
+            with self.assertRaises(ValueError):
+                probe.summarize(self.capture(), head_layer_norm_epsilon=eps)
+        for mutate in (
+            lambda p, e, g: e["model_slots"].reverse(),
+            lambda p, e, g: p["model_parameter_shapes"][-4].append(1),
+            lambda p, e, g: g["parameter_shapes"][0].__setitem__(0, 4.0),
+            lambda p, e, g: g["parameter_bits"][1].pop(),
+            lambda p, e, g: g["parameter_bits"][0].__setitem__(1, True),
+            lambda p, e, g: g["activation_shapes"][1].__setitem__(2, 3),
+            lambda p, e, g: g["activation_shapes"][2].__setitem__(2, 255),
+            lambda p, e, g: g["activation_bits"][2].pop(),
+            lambda p, e, g: g["forward_flags"].pop(),
+        ):
+            p = self.capture()
+            entry = p["graphs"][-1]
+            mutate(p, entry, entry["diagnostic"])
+            with self.assertRaises(ValueError):
+                self.check(p)
+
+    def test_normalization_rounds_subnormals_and_midpoints_before_affine(self):
+        for lower in (0, 1, 0x007FFFFF, bits(0.5), bits(1) - 1, bits(1)):
+            midpoint = probe._f32_units(lower) + probe._f32_units(lower + 1)
+            for sign in (1, -1):
+                expected = (lower + (lower & 1)) | (0x80000000 if sign < 0 else 0)
+                self.assertEqual(probe._normalized_rne(sign * midpoint, 1 << 300), expected)
+        # Rounding to one subnormal step before multiplication is observable.
+        row = list(probe._layer_norm_row([1, 0], [bits(2)] * 2, [0] * 2, bits(0.25)))
+        self.assertEqual(row, [2, 0x80000002])
+
+
 class GraphCopies(unittest.TestCase):
     def check(self, data, batch=1):
         return probe.summarize(data, batch=batch, check_graph_copies=True)["graph_copies"]
@@ -589,6 +721,59 @@ class AttentionValues(unittest.TestCase):
 
 
 class ResidualChecks(unittest.TestCase):
+    def test_equal_words_do_not_imply_shared_storage(self):
+        p = coherent_edges()
+        legacy = probe.summarize(p, check_residual_adds=True)
+        self.assertNotIn("shared_value_spans", legacy)
+        self.assertNotIn("binding_checks", legacy["residual_checks"])
+        spans = {"first_add_to_feed": True, "second_add_to_successor": False}
+        p["shared_value_spans"] = spans
+        self.assertEqual(probe.summarize(p)["shared_value_spans"], spans)
+        checks = probe.summarize(p, check_residual_adds=True)["residual_checks"]
+        self.assertEqual(
+            checks["copy_word_differences"], legacy["residual_checks"]["copy_word_differences"]
+        )
+        for key, shared in spans.items():
+            self.assertEqual(
+                checks["binding_checks"][key],
+                dict(shared_value_span=shared, first_word_difference=None, guard_bits_differ=False),
+            )
+
+    def test_shared_values_do_not_hide_a_bad_read_or_separate_guard(self):
+        p = coherent_edges()
+        p["shared_value_spans"] = dict(first_add_to_feed=True, second_add_to_successor=True)
+        p["sites"][3]["value_bits"][14] = 0x7FC00023
+        p["sites"][6]["guard_bits"] = 1
+        first = probe.summarize(p, check_residual_adds=True)["residual_checks"]
+        second = probe.summarize(p, batch=1, check_residual_adds=True)["residual_checks"]
+        self.assertIsNone(first["binding_checks"]["first_add_to_feed"]["first_word_difference"])
+        self.assertEqual(
+            second["binding_checks"]["first_add_to_feed"]["first_word_difference"],
+            dict(position=1, channel=2, source_bits=bits(3), bound_bits=0x7FC00023),
+        )
+        self.assertEqual(second["copy_word_differences"]["first_add_to_feed"], 1)
+        for batch in (first, second):
+            successor = batch["binding_checks"]["second_add_to_successor"]
+            self.assertIsNone(successor["first_word_difference"])
+            self.assertTrue(successor["guard_bits_differ"])
+            self.assertEqual(batch["second_add_output"]["counts"]["exact_word_matches"], 8)
+
+    def test_storage_metadata_is_typed_complete_and_edge_only(self):
+        spans = dict(first_add_to_feed=False, second_add_to_successor=True)
+        for bad in (
+            None,
+            [],
+            {},
+            {"first_add_to_feed": True},
+            dict(spans, extra=False),
+            dict(spans, first_add_to_feed=0),
+            dict(spans, second_add_to_successor="true"),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "shared value spans"):
+                probe.summarize(dict(edge(), shared_value_spans=bad))
+        with self.assertRaisesRegex(ValueError, "shared value spans"):
+            probe.summarize(dict(graph(), shared_value_spans=spans))
+
     def test_faithful_copy_of_bad_sum_is_not_arithmetic_agreement(self):
         p = coherent_edges()
         frames = p["sites"]

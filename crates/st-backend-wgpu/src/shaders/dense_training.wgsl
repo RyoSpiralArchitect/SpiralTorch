@@ -27,14 +27,10 @@ fn index(wid: vec3<u32>, lane: u32) -> u32 { return group_index(wid) * 256u + la
 fn delta(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let i = index(wid, lane);
     if (i < p.len) {
-        // The identity VJP is a copy, not a multiply by one: the latter may
-        // flush subnormal cotangents before the exact bias reduction sees them.
-        var value = b[i];
-        if (p.gelu != 0u) {
-            let derivative = gelu_prime(a[i]);
-            check(derivative, 1024u);
-            value = b[i] * derivative;
-        }
+        // Only GELU needs a delta pass. Plain Linear binds b directly.
+        let derivative = gelu_prime(a[i]);
+        check(derivative, 1024u);
+        let value = b[i] * derivative;
         check(value, 1024u);
         out[i] = value;
     }
@@ -46,9 +42,12 @@ fn bias_gradient(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocatio
     if (col < p.cols) {
         var words: array<u32, 10>;
         var prefix = 0.0;
+        // This loop visits every incoming value. Preserve the identity delta
+        // check without multiplying by one or touching subnormal inputs.
+        let input_flags = select(1024u | 2048u, 2048u, p.gelu != 0u);
         for (var row = 0u; row < p.rows; row = row + 1u) {
             let value = a[row * p.cols + col];
-            check(value, 2048u);
+            check(value, input_flags);
             // Preserve the old sequential-prefix guard separately from the
             // exact sum. Integer rounding also prevents fast-math reassociation.
             prefix = rounded_add(prefix, value);

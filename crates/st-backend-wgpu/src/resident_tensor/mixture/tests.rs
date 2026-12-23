@@ -4,6 +4,92 @@ use st_kernel_contracts::mixture::{QuerywiseMixtureForward, QuerywiseMixtureSpec
 
 mod exact;
 
+fn omit_last_group(
+    which: usize,
+    replay_first: bool,
+) -> impl FnMut(&mut wgpu::ComputePass<'_>, [u32; 3]) {
+    let mut call = 0;
+    move |pass, [x, y, _]| {
+        assert_eq!(y, 1);
+        let groups = if call == which { x - 1 } else { x };
+        if groups > 0 {
+            pass.dispatch_workgroups(groups, y, 1);
+        }
+        if call == which && replay_first {
+            assert!(groups > 0);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        call += 1;
+    }
+}
+
+#[test]
+fn mixture_missing_or_replayed_work_invalidates_the_whole_family_even_for_zero_results() {
+    let Some(d) = device() else { return };
+    // The projection has 258 router rows and 516 component derivatives.
+    // Replacing the last group with group zero preserves the old count.
+    for (plan, replay) in [
+        (
+            MixturePlan::Grouped(HeadwiseMixtureSpec::new([1, 4, 4, 2]).unwrap()),
+            false,
+        ),
+        (
+            MixturePlan::Grouped(HeadwiseMixtureSpec::new([1, 257, 1, 2]).unwrap()),
+            false,
+        ),
+        (
+            MixturePlan::Projection(QuerywiseMixtureSpec::new([1, 2, 129, 1, 2]).unwrap()),
+            true,
+        ),
+    ] {
+        let [_, heads, positions, _] = plan.grouped().shape();
+        let rows = heads * positions;
+        let values = [1., -1.].repeat(rows);
+        let raw = vec![0.; heads * 2];
+        let (input, logits) = match plan {
+            MixturePlan::Grouped(spec) => (
+                d.upload(&spec.shape(), &values).unwrap(),
+                d.upload(&[heads, 2], &raw).unwrap(),
+            ),
+            MixturePlan::Projection(spec) => (
+                d.upload(&spec.shape(), &values).unwrap(),
+                d.upload(&spec.projection_shape(), &raw).unwrap(),
+            ),
+        };
+        let seed = d.upload(&[1, heads, positions], &vec![0.; rows]).unwrap();
+        let valid = input.mixture_with_dispatch(&logits, plan, issue).unwrap();
+        let rejected = |tensor: &ResidentTensor| {
+            assert!(matches!(
+                tensor.snapshot().unwrap().read(),
+                Err(TensorError::NonFinite)
+            ));
+        };
+        for pass in 0..2 {
+            let incomplete = input
+                .mixture_with_dispatch(&logits, plan, omit_last_group(pass, replay))
+                .unwrap();
+            rejected(&incomplete.input);
+            rejected(incomplete.weights());
+            rejected(incomplete.output());
+            let inherited = incomplete.backward(&seed).unwrap();
+            let partial = valid
+                .backward_with_dispatch(&seed, omit_last_group(pass, replay))
+                .unwrap();
+            for gradient in [inherited, partial] {
+                rejected(gradient.components());
+                rejected(gradient.logits());
+            }
+        }
+        assert_eq!(read(&input), values);
+        assert_eq!(read(&logits), raw);
+        assert_eq!(read(valid.weights()), vec![0.5; heads * 2]);
+        assert_eq!(read(valid.output()), vec![0.; rows]);
+        let gradient = valid.backward(&seed).unwrap();
+        assert_eq!(read(gradient.components()), vec![0.; rows * 2]);
+        assert_eq!(read(gradient.logits()), vec![0.; heads * 2]);
+    }
+}
+
 #[test]
 fn nested_cancellation_retains_a_finite_router_gradient() {
     let Some(d) = device() else { return };
@@ -94,6 +180,143 @@ fn nested_router_cancellation_is_invariant_to_all_position_permutations() {
 }
 
 #[test]
+fn shared_params_keep_both_dispatch_domains_on_padded_grids() {
+    let limits = wgpu::Limits {
+        max_compute_workgroups_per_dimension: 5,
+        ..Default::default()
+    };
+    for heads in [1, 257, 1281] {
+        let spec = HeadwiseMixtureSpec::new([1, heads, 2, 2]).unwrap();
+        let plan = MixturePlan::Grouped(spec);
+        for work in [[heads, spec.output_len()], [spec.len(), heads]] {
+            let grids = work.map(|len| grid(len, &limits).unwrap());
+            let params = pair_params(plan, grids[0], grids[1]);
+            for ([width, height, _], len) in grids.into_iter().zip(work) {
+                let mut next = 0;
+                for y in 0..height {
+                    for x in 0..width {
+                        let group = y * params.groups_x + x;
+                        if group < params.groups {
+                            for lane in 0..256 {
+                                let id = (group * 256 + lane) as usize;
+                                if id < len {
+                                    assert_eq!(id, next);
+                                    next += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(next, len);
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_router_uses_the_original_uniform_size_and_group_count() {
+    let spec = QuerywiseMixtureSpec::new([2, 3, 4, 5, 3]).unwrap();
+    let plan = MixturePlan::Projection(spec);
+    assert_eq!(std::mem::size_of::<Params>(), 32);
+    assert_eq!(plan.grouped().shape(), [1, 24, 5, 3]);
+    assert_eq!(plan.projection_axes(), [3, 4]);
+    assert_eq!(
+        MixturePlan::Grouped(spec.grouped_spec()).projection_axes(),
+        [0, 0]
+    );
+}
+
+#[test]
+fn projected_router_matches_transposed_forward_and_pullback_without_repacking() {
+    let Some(d) = device() else { return };
+    for shape in [[1, 2, 4, 4, 3], [2, 3, 5, 4, 8], [1, 2, 129, 1, 2]] {
+        let [b, h, q, s, k] = shape;
+        let spec = QuerywiseMixtureSpec::new(shape).unwrap();
+        let values = |n| {
+            (0..n)
+                .map(|i| ((i * 11 % 37) as f32 - 18.) / 16.)
+                .collect::<Vec<_>>()
+        };
+        let input = values(spec.len());
+        let upstream = values(spec.output_len());
+        let projected = values(spec.router_len());
+        let cpu = QuerywiseMixtureForward::from_projection(spec, &input, &projected).unwrap();
+        let cpu_grad = cpu.backward_projection(&upstream).unwrap();
+        let x = d.upload(&shape, &input).unwrap();
+        let seed = d.upload(&[b, h, q, s], &upstream).unwrap();
+        let projection = d.upload(&spec.projection_shape(), &projected).unwrap();
+        let logical = projection
+            .reshape(&[b, q, h, k])
+            .unwrap()
+            .permute(&[0, 2, 1, 3])
+            .unwrap();
+        assert!(x.querywise_mixture_from_projection(&logical).is_err());
+        assert!(x
+            .querywise_mixture_from_projection(&projection.reshape(&[b, h, q * k]).unwrap())
+            .is_err());
+        let reference = x.querywise_mixture(&logical).unwrap();
+        let direct = x.querywise_mixture_from_projection(&projection).unwrap();
+        assert_eq!(read(direct.weights()), read(reference.weights()));
+        assert_eq!(read(direct.output()), read(reference.output()));
+        let expected = reference.backward(&seed).unwrap();
+        let grad = direct.backward(&seed).unwrap();
+        assert_eq!(read(grad.components()), read(expected.components()));
+        assert_eq!(grad.logits().layout().shape(), [b, h, q, k]);
+        assert_eq!(read(grad.logits()), read(expected.logits()));
+        let raw = grad.projection_gradient().unwrap();
+        assert_eq!(raw.layout().shape(), projection.layout().shape());
+        assert!(raw.layout().is_contiguous());
+        assert!(raw.shares_storage_with(grad.logits()));
+        let oracle = expected.logits().permute(&[0, 2, 1, 3]).unwrap();
+        assert_eq!(read(&raw), read(&oracle));
+        close(&read(direct.weights()), cpu.weights());
+        close(&read(direct.output()), cpu.output());
+        close(&read(grad.components()), &cpu_grad.input);
+        close(&read(&raw), &cpu_grad.projection);
+    }
+}
+
+#[test]
+fn querywise_decoder_projection_keeps_batch_head_and_query_local() {
+    let Some(d) = device() else { return };
+    // Decoder projections arrive in [B,Q,H,K] order before the transpose.
+    // Only batch 1, head 0, query 2 has a balanced router.
+    let mut projected = [0., -160.].repeat(12);
+    projected[2 * 10 + 1] = 0.;
+    let projection = d.upload(&[2, 3, 2, 2], &projected).unwrap();
+    let logits = projection.permute(&[0, 2, 1, 3]).unwrap();
+    let input = d
+        .upload(&[2], &[1., -1.])
+        .unwrap()
+        .broadcast_to(&[2, 2, 3, 2, 2])
+        .unwrap();
+    assert!(input.querywise_mixture(&projection).is_err());
+    let forward = input.querywise_mixture(&logits).unwrap();
+    let seed = d.upload(&[], &[1.]).unwrap();
+    assert!(forward
+        .backward(&seed.broadcast_to(&[2, 3, 2, 2]).unwrap())
+        .is_err());
+    let gradient = forward
+        .backward(&seed.broadcast_to(&[2, 2, 3, 2]).unwrap())
+        .unwrap();
+    let weights = read(forward.weights());
+    let output = read(forward.output());
+    let components = read(gradient.components());
+    let router = read(gradient.logits());
+    for group in 0..12 {
+        let (mass, value, slope) = if group == 8 {
+            ([0.5, 0.5], 0., [1., -1.])
+        } else {
+            ([1., 0.], 1., [0., 0.])
+        };
+        assert_eq!(weights[2 * group..][..2], mass);
+        assert_eq!(output[2 * group..][..2], [value; 2]);
+        assert_eq!(components[4 * group..][..4], mass.repeat(2));
+        assert_eq!(router[2 * group..][..2], slope);
+    }
+}
+
+#[test]
 fn querywise_strides_and_local_pullbacks_preserve_all_axes() {
     let Some(d) = device() else { return };
     for shape in [[1, 1, 1, 1, 2], [2, 3, 4, 5, 3], [2, 2, 3, 7, 8]] {
@@ -156,6 +379,20 @@ fn querywise_wrong_shapes_and_guarded_zero_mass_components_reject() {
     assert_eq!(read(f.output()), [1.; 4]);
     let huge = d.upload(&[1], &[f32::MAX]).unwrap();
     let bad = huge.add(&huge).unwrap();
+    let projection = logits.reshape(&[2, 2, 2]).unwrap();
+    let guarded = d.guard_together(&[&projection, &bad]).unwrap();
+    let invalid = x.querywise_mixture_from_projection(&guarded[0]).unwrap();
+    let cotangent = invalid
+        .backward(&seed)
+        .unwrap()
+        .projection_gradient()
+        .unwrap();
+    for t in [invalid.weights(), invalid.output(), &cotangent] {
+        assert!(matches!(
+            t.snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+    }
     for operand in 0..3 {
         let failed = |v: &ResidentTensor| d.guard_together(&[v, &bad]).unwrap()[0].clone();
         let forward = if operand == 0 { failed(&x) } else { x.clone() }

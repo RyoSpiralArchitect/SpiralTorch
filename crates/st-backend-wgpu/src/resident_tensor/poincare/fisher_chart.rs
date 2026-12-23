@@ -13,6 +13,10 @@ struct ChartParams {
 
 pub(super) fn source() -> String {
     include_str!("../shaders/fisher_chart.wgsl")
+        .replace(
+            "PASS_COVERAGE",
+            include_str!("../shaders/pass_coverage.wgsl"),
+        )
         .replace("FISHER_MATH", include_str!("../shaders/fisher_math.wgsl"))
         .replace(
             "ROUNDED_ADD",
@@ -79,7 +83,13 @@ impl FisherChartKernels {
     }
 }
 
-pub(super) fn roots(input: &ResidentTensor) -> Result<ResidentTensor, TensorError> {
+pub(super) fn roots_into(
+    input: &ResidentTensor,
+    encoder: &mut wgpu::CommandEncoder,
+    coverage: &PassCoverage,
+    dispatch_work: impl FnOnce(&mut wgpu::ComputePass<'_>, [u32; 3]),
+) -> Result<ResidentTensor, TensorError> {
+    debug_assert!(input.layout.is_contiguous());
     let [batch, time, cols] =
         <[usize; 3]>::try_from(input.layout.shape()).map_err(|_| FisherRaoError::Shape)?;
     let device = &input.device;
@@ -101,15 +111,14 @@ pub(super) fn roots(input: &ResidentTensor) -> Result<ResidentTensor, TensorErro
         .checked_mul(5)
         .ok_or(FisherRaoError::Overflow)?;
     storage_limit(packed_len, &limits)?;
-    let mut encoder = context.device().create_command_encoder(&Default::default());
-    let values = input.contiguous_into(&mut encoder)?;
-    let guard = flags(device, input, &mut encoder)?;
-    let output =
-        device.allocate_output_with_guard(&NdLayout::contiguous(&[packed_len])?, Some(guard))?;
+    let output = device.allocate_output_with_guard(
+        &NdLayout::contiguous(&[packed_len])?,
+        Some(coverage.validity.clone()),
+    )?;
     let p = ChartParams {
         rows: (batch * time) as u32,
         cols: cols as u32,
-        input_offset: values.layout.offset() as u32,
+        input_offset: input.layout.offset() as u32,
         groups_x: x,
         groups,
         padding: [0; 3],
@@ -124,7 +133,7 @@ pub(super) fn roots(input: &ResidentTensor) -> Result<ResidentTensor, TensorErro
         .0
         .fisher_chart
         .get_or_init(|| FisherChartKernels::new(context.device()));
-    let buffers = [values.values(), output.values(), output.flags(), &uniform];
+    let buffers = [input.values(), output.values(), &coverage.flags, &uniform];
     let group = context
         .device()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -143,8 +152,8 @@ pub(super) fn roots(input: &ResidentTensor) -> Result<ResidentTensor, TensorErro
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&kernels.forward);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(x, y, 1);
+        dispatch_work(&mut pass, [x, y, groups]);
     }
-    context.queue().submit(Some(encoder.finish()));
-    Ok(device.guard_together(&[&output, &values])?.remove(0))
+    // The pair encoder finishes the shared coverage after writing scores.
+    Ok(output)
 }

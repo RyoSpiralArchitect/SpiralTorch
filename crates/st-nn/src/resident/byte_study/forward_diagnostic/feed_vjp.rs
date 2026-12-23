@@ -94,6 +94,7 @@ impl ByteCorpusStudy {
                         tape,
                         seed,
                         crate::resident::ByteDecoderQueryPullback::Full,
+                        false,
                         |i, graph, forward, cotangent| {
                             if i != block {
                                 return graph.backward(forward, cotangent);
@@ -123,7 +124,7 @@ impl ByteCorpusStudy {
                     }
                     Ok(result?)
                 },
-                |_, _, _, _| Ok(()),
+                |_, _, _| Ok(()),
             )
             .await
             .map(|(report, _)| report);

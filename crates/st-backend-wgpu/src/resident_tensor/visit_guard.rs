@@ -1,7 +1,7 @@
 //! Exact logical visits, exposed to downstream consumers as one guard word.
 use super::*;
 
-pub(super) const WGSL: &str = include_str!("shaders/visit_guard.wgsl");
+pub(crate) const WGSL: &str = include_str!("shaders/visit_guard.wgsl");
 
 // Word zero is both the publication slot and the sticky error bit. Up to
 // 31 visits fit directly; otherwise count outstanding 32-bit masks.
@@ -11,6 +11,11 @@ pub(super) fn pending_words(len: usize, groups: u32) -> Vec<u32> {
         // Keep the empty witness distinct from a singleton truncated to zero.
         return vec![1 << 1];
     }
+    mask_words(visits)
+}
+
+pub(super) fn mask_words(visits: u32) -> Vec<u32> {
+    debug_assert!(visits > 0);
     if visits < u32::BITS {
         return vec![(1u32 << visits) - 1];
     }
@@ -24,14 +29,23 @@ pub(super) fn pending_words(len: usize, groups: u32) -> Vec<u32> {
     words
 }
 
-pub(super) struct VisitGuard {
-    pub(super) result: Shared<wgpu::Buffer>,
+pub(crate) struct VisitGuard {
+    pub(crate) result: Shared<wgpu::Buffer>,
     coverage: Option<wgpu::Buffer>,
 }
 
 impl VisitGuard {
     pub(super) fn new(gpu: &wgpu::Device, len: usize, groups: u32) -> Result<Self, TensorError> {
-        let words = pending_words(len, groups);
+        Self::from_words(gpu, pending_words(len, groups))
+    }
+
+    // For composite kernels, the caller assigns a distinct visit to each
+    // logical group in each phase, independent of dispatch padding.
+    pub(crate) fn for_groups(gpu: &wgpu::Device, visits: u32) -> Result<Self, TensorError> {
+        Self::from_words(gpu, mask_words(visits))
+    }
+
+    fn from_words(gpu: &wgpu::Device, words: Vec<u32>) -> Result<Self, TensorError> {
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         let pending = runtime::upload_slice(gpu, "tensor.visits", &words, usage)?;
         // An abandoned encoder must not expose a zero-initialized success.
@@ -52,11 +66,11 @@ impl VisitGuard {
         })
     }
 
-    pub(super) fn binding(&self) -> &wgpu::Buffer {
+    pub(crate) fn binding(&self) -> &wgpu::Buffer {
         self.coverage.as_ref().unwrap_or(&self.result)
     }
 
-    pub(super) fn finish(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(crate) fn finish(&self, encoder: &mut wgpu::CommandEncoder) {
         if let Some(flags) = &self.coverage {
             // The producer pass is over. Publish only its summary, never the
             // scratch masks, without a reduction dispatch or a CPU readback.

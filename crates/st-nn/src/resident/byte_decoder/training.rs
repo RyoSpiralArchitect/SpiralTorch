@@ -1,5 +1,6 @@
 use super::*;
 use crate::resident::residual_attention::{ResidualAutograd, ResidualTape};
+use crate::resident::submission::{GraphSubmission, Joined};
 use st_backend_wgpu::{
     resident_matmul::{MatmulAccumulation, MatmulKernel, MatmulTile},
     resident_tensor::{
@@ -126,8 +127,15 @@ pub struct ResidentByteDecoderVjp {
     parameters: Vec<ResidentTensor>,
     bound: ResidentParameterGradients,
     embedding_output: ResidentTensor,
+    geometry_split: Option<Box<GeometrySplit>>,
     biases: Vec<ByteDecoderBiasGradient>,
     query_pullback: ByteDecoderQueryPullback,
+}
+
+struct GeometrySplit {
+    blocks: ResidentTensor,
+    geometry: ResidentTensor,
+    drive: ResidentTensor,
 }
 
 impl ResidentByteDecoderVjp {
@@ -141,6 +149,22 @@ impl ResidentByteDecoderVjp {
     /// Gradient of the summed byte/position vectors, not a derivative of byte IDs.
     pub fn embedding_output_gradient(&self) -> &ResidentTensor {
         &self.embedding_output
+    }
+    /// First summand of the embedding VJP, retained by
+    /// [`ResidentByteDecoder::backward_with_geometry_split`] only. The block
+    /// stack still saw the geometry-biased forward; this is not an ablation.
+    pub fn block_stack_input_gradient(&self) -> Option<&ResidentTensor> {
+        self.geometry_split.as_ref().map(|s| &s.blocks)
+    }
+    /// Second summand: the input gradient of the shared geometry projection.
+    /// Like the block gradient, this precedes embedding scatter and clipping.
+    pub fn geometry_input_gradient(&self) -> Option<&ResidentTensor> {
+        self.geometry_split.as_ref().map(|s| &s.geometry)
+    }
+    /// Cotangent entering projection backward from the causal wave. Its last
+    /// dimension is the drive width, not necessarily the embedding width.
+    pub fn geometry_drive_gradient(&self) -> Option<&ResidentTensor> {
+        self.geometry_split.as_ref().map(|s| &s.drive)
     }
     pub fn bias_gradients(&self) -> &[ByteDecoderBiasGradient] {
         &self.biases
@@ -389,6 +413,15 @@ impl ResidentByteDecoder {
         batch: &ResidentByteBatch,
         biases: &[ByteDecoderBias<'_>],
     ) -> Result<ResidentByteDecoderForward, InferenceError> {
+        self.forward_scheduled(batch, biases, &mut Joined)
+    }
+
+    fn forward_scheduled(
+        &mut self,
+        batch: &ResidentByteBatch,
+        biases: &[ByteDecoderBias<'_>],
+        schedule: &mut impl GraphSubmission,
+    ) -> Result<ResidentByteDecoderForward, InferenceError> {
         require_uncommitted_route()?;
         if batch.shape() != &self.input_layout().shape()[..2] || biases.len() != self.blocks.len() {
             return Err(InferenceError::ByteDecoder(
@@ -430,7 +463,7 @@ impl ResidentByteDecoder {
         let geometry = self
             .geometry
             .as_mut()
-            .map(|g| g.forward(&input, parameters.values()))
+            .map(|g| g.forward(&input, parameters.values(), schedule))
             .transpose()?;
         let mut blocks = Vec::new();
         for (index, (block, bias)) in self.blocks.iter_mut().zip(biases).enumerate() {
@@ -439,12 +472,11 @@ impl ResidentByteDecoder {
                 (Some(g), None) => Some(g.bias(index).clone()),
                 (None, external) => external.cloned(),
             };
-            let tape = block.forward(&input, bias.z_bias, pair.as_ref())?;
+            let tape = block.forward(&input, bias.z_bias, pair.as_ref(), schedule)?;
             input = tape.prediction().clone();
             blocks.push(tape);
         }
-        self.head.set_input_tensor(&input)?;
-        let head = self.head.forward()?;
+        let head = schedule.bind(&mut self.head, &input)?;
         self.forwards = submission;
         self.latest = Some(submission);
         Ok(ResidentByteDecoderForward {
@@ -478,7 +510,22 @@ impl ResidentByteDecoder {
         cotangent: &ResidentTensor,
         query_pullback: ByteDecoderQueryPullback,
     ) -> Result<ResidentByteDecoderVjp, InferenceError> {
-        self.backward_with_feed_vjp(forward, cotangent, query_pullback, |_, g, t, c| {
+        self.backward_with_feed_vjp(forward, cotangent, query_pullback, false, |_, g, t, c| {
+            g.backward(t, c)
+        })
+    }
+
+    /// Retain both operands of the embedding gradient sum and the wave drive
+    /// cotangent from this backward. Requires causal geometry. The three extra
+    /// resident handles share the final gradient guard; no replay or readback.
+    /// Only the original parameter gradients participate in clipping/updates.
+    pub fn backward_with_geometry_split(
+        &mut self,
+        forward: &ResidentByteDecoderForward,
+        cotangent: &ResidentTensor,
+        query_pullback: ByteDecoderQueryPullback,
+    ) -> Result<ResidentByteDecoderVjp, InferenceError> {
+        self.backward_with_feed_vjp(forward, cotangent, query_pullback, true, |_, g, t, c| {
             g.backward(t, c)
         })
     }
@@ -488,6 +535,7 @@ impl ResidentByteDecoder {
         forward: &ResidentByteDecoderForward,
         cotangent: &ResidentTensor,
         query_pullback: ByteDecoderQueryPullback,
+        retain_geometry_split: bool,
         mut feed_vjp: impl FnMut(
             usize,
             &mut ResidentGraphAutograd,
@@ -500,6 +548,11 @@ impl ResidentByteDecoder {
             || !self.parameters.is_current(&forward.parameters)
         {
             return Err(TrainingError::StaleForward.into());
+        }
+        if retain_geometry_split && self.geometry.is_none() {
+            return Err(InferenceError::ByteDecoder(
+                "geometry split requires causal geometry",
+            ));
         }
         if query_pullback == ByteDecoderQueryPullback::StopCoordinates
             && !self
@@ -537,15 +590,25 @@ impl ResidentByteDecoder {
         block_parameters.reverse();
         biases.reverse();
         let mut parameters = Vec::new();
-        match (&mut self.geometry, &forward.geometry) {
+        let geometry_split = match (&mut self.geometry, &forward.geometry) {
             (Some(geometry), Some(tape)) => {
-                let gradient = geometry.backward(tape, &biases, query_pullback)?;
-                input = input.residual_add(&gradient.input)?;
+                let gradient =
+                    geometry.backward(tape, &biases, query_pullback, retain_geometry_split)?;
+                let sum = input.residual_add(&gradient.input)?;
                 parameters.extend(gradient.parameters);
+                let split = gradient.drive.map(|drive| {
+                    Box::new(GeometrySplit {
+                        blocks: input,
+                        geometry: gradient.input,
+                        drive,
+                    })
+                });
+                input = sum;
+                split
             }
-            (None, None) => {}
+            (None, None) => None,
             _ => return Err(TrainingError::ParameterLayout.into()),
-        }
+        };
         for (bias, &external) in biases.iter_mut().zip(&forward.external_pair_biases) {
             if !external {
                 bias.pair_bias = None;
@@ -553,7 +616,7 @@ impl ResidentByteDecoder {
         }
         parameters.extend(block_parameters.into_iter().flatten());
         parameters.extend(head.parameter_gradients().iter().cloned());
-        let mut vjp = self.bind_vjp(forward, input, parameters, biases)?;
+        let mut vjp = self.bind_vjp(forward, input, parameters, biases, geometry_split)?;
         vjp.query_pullback = query_pullback;
         Ok(vjp)
     }
@@ -564,6 +627,7 @@ impl ResidentByteDecoder {
         input: ResidentTensor,
         trailing_parameters: Vec<ResidentTensor>,
         mut biases: Vec<ByteDecoderBiasGradient>,
+        mut geometry_split: Option<Box<GeometrySplit>>,
     ) -> Result<ResidentByteDecoderVjp, InferenceError> {
         let mut parameters = vec![
             forward.token.backward(&input)?,
@@ -582,6 +646,13 @@ impl ResidentByteDecoder {
             family.extend(bias.z_bias.iter().cloned());
             family.extend(bias.pair_bias.iter().cloned());
         }
+        if let Some(split) = &geometry_split {
+            family.extend([
+                split.blocks.clone(),
+                split.geometry.clone(),
+                split.drive.clone(),
+            ]);
+        }
         let mut family = self
             .tensor_device()
             .guard_together(&family.iter().collect::<Vec<_>>())?
@@ -596,12 +667,18 @@ impl ResidentByteDecoder {
                 bias.pair_bias = family.next();
             }
         }
+        if let Some(split) = &mut geometry_split {
+            split.blocks = family.next().ok_or(TrainingError::ParameterLayout)?;
+            split.geometry = family.next().ok_or(TrainingError::ParameterLayout)?;
+            split.drive = family.next().ok_or(TrainingError::ParameterLayout)?;
+        }
         let bound = forward.parameters.bind_gradients(parameters.clone())?;
         Ok(ResidentByteDecoderVjp {
             query_pullback: ByteDecoderQueryPullback::Full,
             parameters,
             bound,
             embedding_output,
+            geometry_split,
             biases,
         })
     }

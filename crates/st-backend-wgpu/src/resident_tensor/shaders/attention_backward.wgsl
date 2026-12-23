@@ -146,6 +146,7 @@ fn compute_pair(context: u32, query: u32, key: u32, lane: u32, with_dp: bool, re
     workgroupBarrier();
 }
 
+ATTENTION_COVERAGE
 @compute @workgroup_size(64)
 fn statistics(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let row = group.y * params.query_groups_x + group.x;
@@ -189,6 +190,7 @@ fn statistics(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
         store_wide(offset + 9u, wide_div(row_center.correction, denominator));
         packed_words[offset + 13u] = reference_key;
     }
+    finish_row(0u, row, lane);
 }
 
 fn compute_derivatives(row: u32, lane: u32) {
@@ -199,6 +201,14 @@ fn compute_derivatives(row: u32, lane: u32) {
         score_gradient = wide_mul(probability, wide_sum_value(centered));
     }
     workgroupBarrier();
+}
+
+// In projection order, each token owns Q/K/V blocks of heads * head_dim.
+// The selected block offset is supplied separately by the host.
+fn gradient_base(row: u32, context: u32, position: u32) -> u32 {
+    if ((params.flags & 16u) == 0u) { return row * params.head_dim; }
+    let token = (context / params.heads) * params.queries + position;
+    return (token * 3u * params.heads + context % params.heads) * params.head_dim;
 }
 
 @compute @workgroup_size(64)
@@ -228,9 +238,11 @@ fn query_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoca
             packed_words[params.pair_offset_out + row * params.keys + key] = 0u;
         }
     }
+    let destination = gradient_base(row, context, query);
     for (var i = lane; i < params.head_dim; i += 64u) {
-        store_f32(params.query_offset_out + row * params.head_dim + i, checked(wide_float(wide_sum_value(gradient[i / 64u]))));
+        store_f32(params.query_offset_out + destination + i, checked(wide_float(wide_sum_value(gradient[i / 64u]))));
     }
+    finish_row(1u, row, lane);
 }
 
 @compute @workgroup_size(64)
@@ -261,11 +273,13 @@ fn key_value_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_in
         if (lane == 0u) { z_gradient = wide_sum_add(z_gradient, score_gradient); }
         workgroupBarrier();
     }
+    let destination = gradient_base(row, context, key);
     for (var i = lane; i < params.head_dim; i += 64u) {
-        store_f32(params.key_offset_out + row * params.head_dim + i, checked(wide_float(wide_sum_value(gradient_a[i / 64u]))));
-        store_f32(params.value_offset_out + row * params.head_dim + i, checked(wide_float(wide_sum_value(gradient_b[i / 64u]))));
+        store_f32(params.key_offset_out + destination + i, checked(wide_float(wide_sum_value(gradient_a[i / 64u]))));
+        store_f32(params.value_offset_out + destination + i, checked(wide_float(wide_sum_value(gradient_b[i / 64u]))));
     }
     if (lane == 0u && (params.flags & 1u) != 0u) {
         store_f32(params.z_offset_out + row, checked(wide_float(wide_sum_value(z_gradient))));
     }
+    finish_row(2u, row, lane);
 }

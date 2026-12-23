@@ -112,12 +112,7 @@ fn comparison_budget_checks_worst_case_encoding_before_multiplication() {
     }
 }
 
-fn compare(
-    study: &ByteCorpusStudy,
-    saved: &ByteCorpusStudyCheckpoint,
-    outcome: &Value,
-    capture: &Value,
-) -> Result<Value> {
+fn files(outcome: &Value, capture: &Value) -> Result<[Vec<u8>; 3]> {
     let report = outcome
         .get("report")
         .map(|r| digest(r.to_string().as_bytes()));
@@ -129,6 +124,16 @@ fn compare(
     }
     let receipt =
         serde_json::to_vec(&json!({"schema":"spiraltorch.byte_forward_files.v1","files":files}))?;
+    Ok([receipt, outcome, capture])
+}
+
+fn compare(
+    study: &ByteCorpusStudy,
+    saved: &ByteCorpusStudyCheckpoint,
+    outcome: &Value,
+    capture: &Value,
+) -> Result<Value> {
+    let [receipt, outcome, capture] = files(outcome, capture)?;
     Ok(serde_json::from_str(&study.compare_forward_parameters(
         saved,
         &receipt,
@@ -136,6 +141,97 @@ fn compare(
         &outcome,
         &capture,
     )?)?)
+}
+
+fn loss(study: &ByteCorpusStudy, outcome: &Value, capture: &Value) -> Result<Value> {
+    let [receipt, outcome, capture] = files(outcome, capture)?;
+    Ok(serde_json::from_str(&study.compare_forward_loss(
+        &receipt,
+        &digest(&receipt),
+        &outcome,
+        &capture,
+    )?)?)
+}
+
+#[test]
+fn loss_uses_selected_report_revision_and_shifted_window_not_owner_weights() {
+    let (study, _, mut outcome, mut capture) = fixture();
+    let partial = loss(&study, &outcome, &capture).unwrap();
+    assert_eq!(partial["run_status"], "error");
+    assert!(partial["reported_ce_f32_bits"].is_null() && partial["comparison"].is_null());
+    complete(&study, &mut outcome);
+    outcome["report"]["cases"][23]["training"][1]["ce"] = json!(1.25);
+    let uniform = loss(&study, &outcome, &capture).unwrap();
+    assert_eq!(uniform["reported_ce_f32_bits"], 1.25_f32.to_bits());
+    assert_eq!(uniform["comparison"]["rows"], 2);
+    let ln_vocab = 256_f64.ln() as f32;
+    assert_eq!(uniform["comparison"]["cpu_ce_f32_bits"], ln_vocab.to_bits());
+    assert_eq!(uniform["comparison"]["same_f32_bits"], false);
+    assert_eq!(
+        uniform["comparison"]["reported_minus_cpu"],
+        1.25 - f64::from(ln_vocab)
+    );
+    let head = capture["graphs"].as_array().unwrap().len() - 1;
+    // The selected window begins at offset two, not zero. Its first label
+    // is the byte at offset three and the final input's label is at four.
+    assert_eq!(study.request.train_batches[1], vec![(0, 2)]);
+    assert_eq!(&study.request.train_documents[0][3..5], &[4, 5]);
+    capture["graphs"][head]["diagnostic"]["activation_bits"][2][4] = json!(1000_f32.to_bits());
+    let half = loss(&study, &outcome, &capture).unwrap();
+    assert_eq!(
+        half["comparison"]["cpu_ce_f32_bits"],
+        (ln_vocab / 2.).to_bits()
+    );
+    capture["graphs"][head]["diagnostic"]["activation_bits"][2][261] = json!(1000_f32.to_bits());
+    outcome["report"]["cases"][23]["training"][1]["ce"] = json!(-0.0);
+    let zero = loss(&study, &outcome, &capture).unwrap();
+    assert_eq!(zero["reported_ce_f32_bits"], (-0.0_f32).to_bits());
+    assert_eq!(zero["comparison"]["cpu_ce_f32_bits"], 0);
+    assert_eq!(zero["comparison"]["same_f32_bits"], false);
+    outcome["report"]["cases"][23]["training"][1]["ce"] = json!(0.);
+    assert_eq!(
+        loss(&study, &outcome, &capture).unwrap()["comparison"]["same_f32_bits"],
+        true
+    );
+}
+
+#[test]
+fn loss_comparison_preserves_guards_and_rejects_repinned_bad_layouts() {
+    let (study, _, mut outcome, capture) = fixture();
+    complete(&study, &mut outcome);
+    let mut guarded = capture.clone();
+    guarded["graphs"][0]["diagnostic"]["forward_flags"][0] = json!(1);
+    let result = loss(&study, &outcome, &guarded).unwrap();
+    assert!(result["comparison"].is_null());
+    assert_eq!(result["guarded_graphs"], json!(["geometry.projection"]));
+    let mut bad = capture.clone();
+    let head = bad["graphs"].as_array().unwrap().len() - 1;
+    bad["graphs"][head]["diagnostic"]["activation_bits"][2][0] = json!(f32::NAN.to_bits());
+    let result = loss(&study, &outcome, &bad).unwrap();
+    assert!(result["comparison"].is_null());
+    assert_eq!(result["nonfinite_graph_words"], true);
+    for (field, value) in [
+        (
+            "activation_shapes",
+            json!([[1, 2, 2], [1, 2, 2], [2, 1, 256]]),
+        ),
+        ("submitted_forward", json!("1")),
+        ("parameter_bits", json!([])),
+    ] {
+        let mut wrong = capture.clone();
+        wrong["graphs"][head]["diagnostic"][field] = value;
+        assert!(loss(&study, &outcome, &wrong).is_err(), "{field}");
+    }
+    for (field, value) in [
+        ("requested_before_update", json!(0)),
+        ("start_after_update", json!(2)),
+        ("resume_checkpoint_json_sha256", json!("not a pin")),
+        ("case", json!("not a case")),
+    ] {
+        let mut wrong = outcome.clone();
+        wrong[field] = value;
+        assert!(loss(&study, &wrong, &capture).is_err(), "{field}");
+    }
 }
 
 #[test]

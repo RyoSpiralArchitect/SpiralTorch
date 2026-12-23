@@ -1,6 +1,7 @@
 //! Reusable attention execution without an optimizer or parameter owner.
 use super::*;
 use crate::resident::diagnostic::GraphDiagnosticSource;
+use crate::resident::submission::GraphSubmission;
 use st_backend_wgpu::{
     resident_matmul::{MatmulAccumulation, MatmulKernel, MatmulTile},
     resident_tensor::{ResidentTensor, TensorDevice},
@@ -156,10 +157,10 @@ impl AttentionAutograd {
         input: &ResidentTensor,
         z_bias: Option<&ResidentTensor>,
         pair_bias: Option<&ResidentTensor>,
+        schedule: &mut impl GraphSubmission,
     ) -> Result<AttentionTape, InferenceError> {
         self.validate_input(input, z_bias, pair_bias)?;
-        self.qkv.set_input_tensor(input)?;
-        let qkv = self.qkv.forward()?;
+        let qkv = schedule.bind(&mut self.qkv, input)?;
         let [batch, heads, sequence, dim] = self.spec.query_shape();
         let projected = qkv
             .prediction()
@@ -174,10 +175,10 @@ impl AttentionAutograd {
             z_bias,
             pair_bias,
         )?;
-        self.output.set_input_tensor(&merged)?;
+        let output = schedule.bind(&mut self.output, &merged)?;
         Ok(AttentionTape {
             qkv,
-            output: self.output.forward()?,
+            output,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             merged: self.retain_merged_for_test.then_some(merged),
             heads,
@@ -197,7 +198,7 @@ impl AttentionAutograd {
             .input_gradient()
             .reshape(&[batch, sequence, heads, dim])?
             .permute(&[0, 2, 1, 3])?;
-        let attention = tape.heads[0].scaled_dot_attention_vjp(
+        let attention = tape.heads[0].scaled_dot_attention_qkv_vjp(
             &tape.heads[1],
             &tape.heads[2],
             &seed,
@@ -206,11 +207,7 @@ impl AttentionAutograd {
             tape.z_bias.as_ref(),
             tape.pair_bias.as_ref(),
         )?;
-        let [query, key, value] =
-            [&attention.query, &attention.key, &attention.value].map(|g| g.permute(&[0, 2, 1, 3]));
-        let joined = ResidentTensor::concatenate(&[&query?, &key?, &value?], 2)?
-            .reshape(self.qkv.output_layout().shape())?;
-        let qkv = self.qkv.backward(&tape.qkv, &joined)?;
+        let qkv = self.qkv.backward(&tape.qkv, &attention.qkv)?;
         Ok(AttentionGradients {
             input: qkv.input_gradient().clone(),
             parameters: qkv
@@ -222,5 +219,105 @@ impl AttentionAutograd {
             z_bias: attention.z_bias,
             pair_bias: attention.pair_bias,
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn direct_qkv_prefix_and_split_seed_agree_through_both_linear_pullbacks() {
+    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let (runtime, _) =
+        st_backend_wgpu::runtime::ensure_default_runtime_blocking("attention.qkv.training")
+            .unwrap();
+    assert_ne!(format!("{:?}", runtime.adapter_info().device_type), "Cpu");
+    let device = TensorDevice::new(runtime.clone()).unwrap();
+    let input = device.upload(&[1, 2, 1], &[0., 1.]).unwrap();
+    let upstream = device.upload(&[1, 2, 1], &[1.; 2]).unwrap();
+    let words = |t: &ResidentTensor| {
+        t.snapshot()
+            .unwrap()
+            .read()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>()
+    };
+    for (q, k) in [(0., 0.), (0.5, -0.75)] {
+        let weights = [q, k, 0.25, 1.].map(|w| Tensor::from_vec(1, 1, vec![w]).unwrap());
+        let zero = Tensor::from_vec(1, 1, vec![0.]).unwrap();
+        let plan = AttentionInferencePlan::from_parameters(
+            NdLayout::contiguous(&[1, 2, 1]).unwrap(),
+            1,
+            AttentionMask::None,
+            std::array::from_fn(|i| (&weights[i], &zero)),
+        )
+        .unwrap();
+        let [qkv, output] = plan.graph_parts().unwrap();
+        let parameters = qkv
+            .parameters()
+            .iter()
+            .chain(output.parameters())
+            .map(|p| device.upload(&p.shape, &p.values).unwrap())
+            .collect::<Vec<_>>();
+        let setup = || {
+            let mut graph = AttentionAutograd::new(
+                &plan,
+                runtime.clone(),
+                Default::default(),
+                MatmulKernel::Scalar,
+                Default::default(),
+            )
+            .unwrap();
+            graph.set_parameters(&parameters).unwrap();
+            let tape = graph
+                .forward(&input, None, None, &mut crate::resident::submission::Joined)
+                .unwrap();
+            (graph, tape)
+        };
+        let (mut direct, direct_tape) = setup();
+        let actual = direct.backward(&direct_tape, &upstream).unwrap();
+
+        // The separate pullback consumes a compact allocation with no statistics tail.
+        let (mut split, tape) = setup();
+        let out = split.output.backward(&tape.output, &upstream).unwrap();
+        let seed = out
+            .input_gradient()
+            .reshape(&[1, 2, 1, 1])
+            .unwrap()
+            .permute(&[0, 2, 1, 3])
+            .unwrap();
+        let grads = tape.heads[0]
+            .scaled_dot_attention_vjp(
+                &tape.heads[1],
+                &tape.heads[2],
+                &seed,
+                split.spec.scale(),
+                split.spec.mask(),
+                None,
+                None,
+            )
+            .unwrap();
+        let [dq, dk, dv] =
+            [&grads.query, &grads.key, &grads.value].map(|t| t.permute(&[0, 2, 1, 3]).unwrap());
+        let joined = ResidentTensor::concatenate(&[&dq, &dk, &dv], 2)
+            .unwrap()
+            .reshape(split.qkv.output_layout().shape())
+            .unwrap();
+        let fused = split.qkv.backward(&tape.qkv, &joined).unwrap();
+        assert_eq!(words(&actual.input), words(fused.input_gradient()));
+        if q == 0. {
+            assert_eq!(words(&actual.input), [0.25_f32.to_bits(); 2]);
+        }
+        let expected = fused
+            .parameter_gradients()
+            .iter()
+            .chain(out.parameter_gradients());
+        assert_eq!(actual.parameters.len(), 4);
+        assert_eq!(
+            actual.parameters.iter().map(words).collect::<Vec<_>>(),
+            expected.map(words).collect::<Vec<_>>()
+        );
     }
 }

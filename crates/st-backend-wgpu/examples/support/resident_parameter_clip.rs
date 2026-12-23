@@ -1,9 +1,9 @@
 use st_backend_wgpu::{
-    resident_tensor::{ResidentTensor, TensorDevice},
+    resident_tensor::{ResidentTensor, TensorDevice, INVALID_TENSOR_FLAG},
     resident_training::{parameters::ResidentParameters, TrainingError},
 };
 use st_kernel_contracts::{
-    adamw::{AdamWConfig, AdamWStep},
+    adamw::{AdamWConfig, AdamWState, AdamWStep},
     elementwise::ElementwiseOp,
     gradient_clip::GlobalNormClip,
 };
@@ -17,10 +17,33 @@ async fn read(t: &ResidentTensor) -> Result<Vec<f32>> {
     return Ok(snapshot.read_async().await?);
 }
 
-async fn accepted(
+async fn receipt(
     update: st_backend_wgpu::resident_training::parameters::ResidentParameterUpdate,
-) -> Result<u64> {
+) -> std::result::Result<u64, TrainingError> {
     let snapshot = update.snapshot()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    return snapshot.read();
+    #[cfg(target_arch = "wasm32")]
+    return snapshot.read_async().await;
+}
+
+pub(super) fn require_frozen_rejection(
+    result: std::result::Result<u64, TrainingError>,
+) -> Result<()> {
+    // The poisoned derivative is frozen at index 1, but clipping shares its
+    // guard with every output. Even the first (active) tensor must reject.
+    match result {
+        Err(TrainingError::Rejected {
+            stage: 0,
+            flags: INVALID_TENSOR_FLAG,
+        }) => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err("frozen invalid derivative accepted".into()),
+    }
+}
+
+async fn history(owner: &ResidentParameters) -> Result<AdamWState> {
+    let snapshot = owner.adamw_snapshot()?.ok_or("missing AdamW history")?;
     #[cfg(not(target_arch = "wasm32"))]
     return Ok(snapshot.read()?);
     #[cfg(target_arch = "wasm32")]
@@ -198,7 +221,7 @@ pub async fn run(device: &TensorDevice) -> Result<serde_json::Value> {
             .iter()
             .map(|&a| if a { update_rate } else { 0. })
             .collect();
-        if accepted(owner.sgd_with_rates_clipped(&bound, &rates, clip)?).await? != 1 {
+        if receipt(owner.sgd_with_rates_clipped(&bound, &rates, clip)?).await? != 1 {
             return Err("revision".into());
         }
         for (i, value) in owner.snapshot().values().iter().enumerate() {
@@ -261,26 +284,18 @@ pub async fn run(device: &TensorDevice) -> Result<serde_json::Value> {
         .apply(ElementwiseOp::Divide, Some(&device.upload(&[1], &[0.])?))?;
     let bad = original.bind_gradients(vec![device.upload(&[1], &[3.])?, poisoned])?;
     let steps = [AdamWStep::new(0.1, 0.0)?, AdamWStep::new(0.0, 0.0)?];
-    if accepted(owner.adamw_with_steps_clipped(&bad, &steps, clip)?)
-        .await
-        .is_ok()
-    {
-        return Err("frozen invalid derivative accepted".into());
-    }
+    let rejected = owner.adamw_with_steps_clipped(&bad, &steps, clip)?;
+    require_frozen_rejection(receipt(rejected).await)?;
     for (old, new) in original.values().iter().zip(owner.snapshot().values()) {
         if !bits(&read(old).await?, &read(new).await?) {
             return Err("rejected update changed weights".into());
         }
     }
-    let snapshot = owner.adamw_snapshot()?.unwrap();
-    #[cfg(not(target_arch = "wasm32"))]
-    let state = snapshot.read()?;
-    #[cfg(target_arch = "wasm32")]
-    let state = snapshot.read_async().await?;
+    let state = history(&owner).await?;
     if state
         .slots
         .iter()
-        .any(|s| s.steps != 0 || s.first.iter().chain(&s.second).any(|x| *x != 0.))
+        .any(|s| s.steps != 0 || s.first.iter().chain(&s.second).any(|x| x.to_bits() != 0))
     {
         return Err("rejected update changed AdamW history".into());
     }
@@ -288,7 +303,10 @@ pub async fn run(device: &TensorDevice) -> Result<serde_json::Value> {
         device.upload(&[1], &[3.])?,
         device.upload(&[1], &[max])?,
     ])?;
-    accepted(owner.adamw_with_steps_clipped(&valid, &steps, clip)?).await?;
+    let recovered = owner.adamw_with_steps_clipped(&valid, &steps, clip)?;
+    if receipt(recovered).await? != 2 {
+        return Err("expected two attempted updates after AdamW recovery".into());
+    }
     let expected = steps[0].candidate(AdamWConfig::default(), 1., 1., 0., 0., 0)?;
     close(
         &read(&owner.snapshot().values()[0]).await?,
@@ -296,6 +314,18 @@ pub async fn run(device: &TensorDevice) -> Result<serde_json::Value> {
     )?;
     if !bits(&read(&owner.snapshot().values()[1]).await?, &[-0.]) {
         return Err("frozen AdamW changed bits".into());
+    }
+    let recovered = history(&owner).await?;
+    let [active, frozen] = recovered.slots.as_slice() else {
+        return Err("missing AdamW recovery slots".into());
+    };
+    if active.steps != expected.steps || frozen.steps != 0 {
+        return Err("AdamW accepted clocks differ after recovery".into());
+    }
+    close(&active.first, &[expected.first])?;
+    close(&active.second, &[expected.second])?;
+    if !bits(&frozen.first, &[0.]) || !bits(&frozen.second, &[0.]) {
+        return Err("frozen AdamW moments changed after recovery".into());
     }
     Ok(
         serde_json::json!({"schema":"spiraltorch.resident_parameter_clip.v1", "passed":true,

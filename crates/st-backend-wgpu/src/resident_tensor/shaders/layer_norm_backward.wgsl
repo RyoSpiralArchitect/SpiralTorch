@@ -9,7 +9,10 @@ struct Params {
 @group(0) @binding(1) var<storage, read> gamma: array<f32>;
 @group(0) @binding(2) var<storage, read> upstream: array<f32>;
 @group(0) @binding(3) var<storage, read> row_stats: array<LayerNormRow>;
-@group(0) @binding(4) var<storage, read_write> dx: array<f32>;
+// Input and affine are separate dispatches. Graphs rebind slot 4 for dGain.
+const SPLIT_AFFINE: u32 = 8u;
+const DIRECT_VISITS: u32 = 16u;
+@group(0) @binding(4) var<storage, read_write> dx_or_gain: array<f32>;
 @group(0) @binding(5) var<storage, read_write> affine: array<f32>;
 @group(0) @binding(6) var<storage, read_write> flags: array<atomic<u32>>;
 @group(0) @binding(7) var<uniform> params: Params;
@@ -26,6 +29,15 @@ var<workgroup> fast_denominator: f32;
 var<workgroup> fast_projection: f32;
 var<workgroup> fast_scale: f32;
 var<workgroup> fast_row_safe: bool;
+
+fn finish_direct(index: u32) {
+    if ((params.requested & DIRECT_VISITS) == 0u) { return; }
+    let bit = 1u << (index & 31u);
+    // Direct writes never pack dBias after dGain. In this mode beta_offset
+    // locates the mask suffix; flag_slot always names the diagnostic stage.
+    let old = atomicAnd(&flags[params.beta_offset + (index >> 5u)], ~bit);
+    if ((old & bit) == 0u) { atomicOr(&flags[params.flag_slot], 1u); }
+}
 
 fn checked(value: Wide) -> f32 {
     let result = wide_float(value);
@@ -118,7 +130,7 @@ fn backward_input(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoca
                 abs(numerator) >= magnitude / 128.0) {
                 let value = numerator * fast_scale;
                 if (abs(value) < 1e30) {
-                    dx[base + col] = value;
+                    dx_or_gain[base + col] = value;
                     continue;
                 }
             }
@@ -132,11 +144,29 @@ fn backward_input(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoca
                                                                 centered_values[base + col], projection);
             numerator = wide_add(variance_residual, wide_mul(centered_g, epsilon_sum));
         }
-        dx[base + col] = checked(wide_mul(numerator, input_scale));
+        dx_or_gain[base + col] = checked(wide_mul(numerator, input_scale));
     }
+    if (lane == 0u) { finish_direct(row); }
 }
 
-// Keep the 256-lane entry point below unchanged as the broad-shape reference.
+fn store_affine(col: u32, dg: Wide, db: Wide) {
+    let scale = parts(params.scale);
+    if ((params.requested & 2u) != 0u) {
+        let value = checked(wide_mul(dg, scale));
+        if ((params.requested & SPLIT_AFFINE) != 0u) {
+            dx_or_gain[col] = value;
+        } else {
+            affine[col] = value;
+        }
+    }
+    if ((params.requested & 4u) != 0u) {
+        let offset = select(params.beta_offset, 0u, (params.requested & DIRECT_VISITS) != 0u);
+        affine[offset + col] = checked(wide_mul(db, scale));
+    }
+    finish_direct(col);
+}
+
+// Keep the 256-lane reduction below as the broad-shape reference.
 fn compute_affine_small(group: vec3<u32>, lane: u32, lanes: u32) {
     let col = group.y * params.groups_x + group.x;
     if (col >= params.cols) { return; }
@@ -155,9 +185,7 @@ fn compute_affine_small(group: vec3<u32>, lane: u32, lanes: u32) {
     projections[lane] = db;
     reduce_small(lane, lanes / 2u);
     if (lane == 0u) {
-        let scale = parts(params.scale);
-        if ((params.requested & 2u) != 0u) { affine[col] = checked(wide_mul(sums[0], scale)); }
-        if ((params.requested & 4u) != 0u) { affine[params.beta_offset + col] = checked(wide_mul(projections[0], scale)); }
+        store_affine(col, sums[0], projections[0]);
     }
 }
 
@@ -190,9 +218,7 @@ fn backward_affine(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoc
     projections[lane] = db;
     reduce(lane);
     if (lane == 0u) {
-        let scale = parts(params.scale);
-        if ((params.requested & 2u) != 0u) { affine[col] = checked(wide_mul(sums[0], scale)); }
-        if ((params.requested & 4u) != 0u) { affine[params.beta_offset + col] = checked(wide_mul(projections[0], scale)); }
+        store_affine(col, sums[0], projections[0]);
     }
 }
 
@@ -229,8 +255,6 @@ fn backward_affine_tiled(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
         workgroupBarrier();
     }
     if (row_lane == 0u && col < params.cols) {
-        let scale = parts(params.scale);
-        if ((params.requested & 2u) != 0u) { affine[col] = checked(wide_mul(sums[lane], scale)); }
-        if ((params.requested & 4u) != 0u) { affine[params.beta_offset + col] = checked(wide_mul(projections[lane], scale)); }
+        store_affine(col, sums[lane], projections[lane]);
     }
 }

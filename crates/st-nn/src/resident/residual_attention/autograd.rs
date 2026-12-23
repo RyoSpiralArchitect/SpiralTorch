@@ -2,6 +2,7 @@
 use super::*;
 use crate::resident::attention::{AttentionAutograd, AttentionTape};
 use crate::resident::diagnostic::GraphDiagnosticSource;
+use crate::resident::submission::GraphSubmission;
 use st_backend_wgpu::{
     resident_matmul::{MatmulAccumulation, MatmulKernel, MatmulTile},
     resident_tensor::{ResidentTensor, TensorDevice, TensorError},
@@ -199,17 +200,15 @@ impl ResidualAutograd {
         input: &ResidentTensor,
         z_bias: Option<&ResidentTensor>,
         pair_bias: Option<&ResidentTensor>,
+        schedule: &mut impl GraphSubmission,
     ) -> Result<ResidualTape, InferenceError> {
         self.validate_input(input, z_bias, pair_bias)?;
-        self.pre.set_input_tensor(input)?;
-        let pre = self.pre.forward()?;
+        let pre = schedule.bind(&mut self.pre, input)?;
         let attention = self
             .attention
-            .forward(pre.prediction(), z_bias, pair_bias)?;
-        let residual = input.residual_add(attention.prediction())?;
-        self.feed_forward.set_input_tensor(&residual)?;
-        let feed_forward = self.feed_forward.forward()?;
-        let prediction = residual.residual_add(feed_forward.prediction())?;
+            .forward(pre.prediction(), z_bias, pair_bias, schedule)?;
+        let (feed_forward, prediction) =
+            schedule.residual(&mut self.feed_forward, input, attention.prediction())?;
         Ok(ResidualTape {
             pre,
             attention,
@@ -223,8 +222,8 @@ impl ResidualAutograd {
         tape: &'a ResidualTape,
     ) -> Result<[ForwardValueSource<'a>; 6], TrainingError> {
         use ForwardValueSource::{BoundInput, Tensor};
-        // Both adds produce contiguous tensors. The graph already keeps their
-        // original storage alive separately from the bound activation copies.
+        // Joined submissions bind the skip directly. Keep both observations:
+        // the bound guard is a separate word even if the values alias.
         Ok([
             ForwardValueSource::input_source(&self.pre, &tape.pre)?,
             Tensor(tape.attention.prediction()),

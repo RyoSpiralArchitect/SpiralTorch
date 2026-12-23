@@ -19,7 +19,7 @@ fn forward_observer_accepts_locally_owned_state_without_running_a_future() {
             runtime,
             None,
             study.total_updates(),
-            false,
+            StudyOutput::Report,
             None::<UpdateObserverFn>,
             Some(
                 move |_: &str, _, _: &ResidentByteDecoder, _: &ResidentByteDecoderForward| {
@@ -385,7 +385,7 @@ fn retained_boundary_keeps_real_study_errors_before_and_after_capture() {
                 runtime.clone(),
                 None,
                 study.total_updates(),
-                false,
+                StudyOutput::Report,
                 None::<UpdateObserverFn>,
                 Some(
                     |name: &str,
@@ -409,6 +409,30 @@ fn retained_boundary_keeps_real_study_errors_before_and_after_capture() {
                 "{error}"
             );
             assert_eq!(forwards, [(String::from("plain"), 1)]);
+
+            let prepared = study
+                .prepare_advance(None, 1)
+                .unwrap()
+                .with_rejection_context();
+            let Err(context) =
+                pollster::block_on(study.advance_prepared(runtime.clone(), prepared))
+            else {
+                panic!("context must not admit a rejected update");
+            };
+            let rejected = context.downcast_ref::<RejectedStudyUpdate>().unwrap();
+            assert_eq!((rejected.case, rejected.update), (1, 1));
+            assert_eq!(rejected.summary.attempted_revision, 1);
+            assert!(rejected.summary.scalar_finite);
+            assert!(rejected.summary.scalar_guard_clear);
+            let ce = rejected.summary.cross_entropy.unwrap();
+            assert_eq!((ce.local, ce.prediction, ce.target), (0, 0, 0));
+            assert!(context.to_string().contains("byte study case 1, update 1:"));
+            assert!(matches!(
+                context.source().and_then(
+                    |e| e.downcast_ref::<st_backend_wgpu::resident_training::TrainingError>()
+                ),
+                Some(st_backend_wgpu::resident_training::TrainingError::Rejected { .. })
+            ));
         }
         let reference = tests::saved(&study, 1); // Structural reference, not a training claim.
         let observed = pollster::block_on(study.run_with_retained_boundary(

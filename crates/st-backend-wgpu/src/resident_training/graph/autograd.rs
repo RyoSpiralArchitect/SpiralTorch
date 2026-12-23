@@ -75,6 +75,30 @@ impl GraphGradients {
     }
 }
 
+// Only a joined forward bypasses activations[0]. Retain the packed owner
+// through replay and all VJPs, including when it is our previous prediction.
+enum InputBinding {
+    Uploaded,
+    Copied(ResidentTensor),
+    Direct(ResidentTensor),
+}
+
+impl InputBinding {
+    fn source(&self) -> Option<&ResidentTensor> {
+        match self {
+            Self::Uploaded => None,
+            Self::Copied(t) | Self::Direct(t) => Some(t),
+        }
+    }
+
+    fn direct(&self) -> Option<&wgpu::Buffer> {
+        match self {
+            Self::Direct(t) => Some(t.values()),
+            _ => None,
+        }
+    }
+}
+
 /// Separate forward and arbitrary-cotangent backward on the same GPU tape.
 /// Parameters are frozen per forward; explicit resident rebinding invalidates its tape.
 /// VJPs share only intermediate scratch;
@@ -85,8 +109,9 @@ pub struct ResidentGraphAutograd {
     outputs: outputs::GradientOutputs,
     predictions: prediction::PredictionOutputs,
     forward_validation: wgpu::Buffer,
+    cotangent_scratch: Option<Shared<wgpu::Buffer>>,
     cotangent_inherited: Option<wgpu::Buffer>,
-    input_source: Option<ResidentTensor>,
+    input: InputBinding,
     parameter_guard: Option<wgpu::Buffer>,
     parameter_capture: Option<GuardCapture>,
     current: Option<Shared<ForwardIdentity>>,
@@ -127,8 +152,9 @@ impl ResidentGraphAutograd {
             outputs,
             predictions,
             forward_validation,
+            cotangent_scratch: None,
             cotangent_inherited: None,
-            input_source: None,
+            input: InputBinding::Uploaded,
             parameter_guard: None,
             parameter_capture: None,
             current: None,
@@ -182,29 +208,44 @@ impl ResidentGraphAutograd {
             .input_generation()
             .checked_add(1)
             .ok_or(TrainingError::Overflow)?;
+        self.prepare_input_slot()?;
         self.graph.device.runtime().context().queue().write_buffer(
             &self.graph.activations[0],
             0,
             bytemuck::cast_slice(values),
         );
         self.graph.batch_generation = generation;
-        self.input_source = None;
+        self.input = InputBinding::Uploaded;
         self.current = None;
         Ok(())
     }
 
-    pub fn set_input_tensor(&mut self, input: &ResidentTensor) -> Result<(), TrainingError> {
-        let context = self.graph.device.runtime().context();
-        input.require_context(context)?;
+    fn next_input_generation(&self, input: &ResidentTensor) -> Result<u64, TrainingError> {
+        input.require_context(self.graph.device.runtime().context())?;
         if input.layout().shape() != self.input_layout().shape() {
             return Err(DenseError::InvalidLayout.into());
         }
-        let generation = self
-            .input_generation()
+        self.input_generation()
             .checked_add(1)
-            .ok_or(TrainingError::Overflow)?;
+            .ok_or(TrainingError::Overflow)
+    }
+
+    pub fn set_input_tensor(&mut self, input: &ResidentTensor) -> Result<(), TrainingError> {
+        let generation = self.next_input_generation(input)?;
         let input = input.contiguous()?;
+        self.prepare_input_slot()?;
+        let context = self.graph.device.runtime().context();
         let mut encoder = context.device().create_command_encoder(&Default::default());
+        self.encode_input_copy(&mut encoder, &input);
+        context.queue().submit(Some(encoder.finish()));
+        self.graph.batch_generation = generation;
+        self.input = InputBinding::Copied(input);
+        self.current = None;
+        Ok(())
+    }
+
+    fn encode_input_copy(&self, encoder: &mut wgpu::CommandEncoder, input: &ResidentTensor) {
+        debug_assert!(input.layout().is_contiguous() && input.layout().offset() == 0);
         encoder.copy_buffer_to_buffer(
             input.values(),
             0,
@@ -212,11 +253,27 @@ impl ResidentGraphAutograd {
             0,
             self.input_layout().len() as u64 * 4,
         );
-        context.queue().submit(Some(encoder.finish()));
-        self.graph.batch_generation = generation;
-        self.input_source = Some(input);
-        self.current = None;
-        Ok(())
+    }
+
+    fn next_submission(&self) -> Result<u64, TrainingError> {
+        self.forwards.checked_add(1).ok_or(TrainingError::Overflow)
+    }
+
+    /// Bind a resident input and run the graph in one queue submission.
+    /// The graph reads the retained tensor directly. Only a strided or offset
+    /// view needs packing, in the same encoder as the prediction and guard.
+    /// A preparation error preserves the previous input and tape.
+    pub fn forward_with_input(
+        &mut self,
+        input: &ResidentTensor,
+    ) -> Result<GraphForward, TrainingError> {
+        let generation = self.next_input_generation(input)?;
+        let submission = self.next_submission()?;
+        let context = self.graph.device.runtime().context();
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let input = input.contiguous_into(&mut encoder)?;
+        let prediction = self.encode_forward(&mut encoder, Some(&input))?;
+        Ok(self.submit_forward(encoder, submission, prediction, Some((generation, input))))
     }
 
     /// Write an owning prediction directly with the shared forward kernels.
@@ -224,19 +281,59 @@ impl ResidentGraphAutograd {
         if self.input_generation() == 0 {
             return Err(TrainingError::MissingInput);
         }
-        let submission = self
-            .forwards
+        let submission = self.next_submission()?;
+        let context = self.graph.device.runtime().context();
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let prediction = self.encode_forward(&mut encoder, None)?;
+        Ok(self.submit_forward(encoder, submission, prediction, None))
+    }
+
+    /// Submit `r = input + branch`, the graph on `r`, and `r + graph(r)` together.
+    /// All shapes must match; the additions are separate, ordered f32 kernels.
+    /// Each add uses a workgroup barrier and a peer read to compare the
+    /// stored sum with a recomputed sum at that point, without a CPU readback.
+    /// The returned tape and its VJP cover only the graph. The caller owns the
+    /// outer skip connection and must add its cotangent separately.
+    pub fn forward_residual(
+        &mut self,
+        input: &ResidentTensor,
+        branch: &ResidentTensor,
+    ) -> Result<(GraphForward, ResidentTensor), TrainingError> {
+        let context = self.graph.device.runtime().context();
+        input.require_context(context)?;
+        branch.require_context(context)?;
+        let shape = self.input_layout().shape();
+        if input.layout().shape() != shape
+            || branch.layout().shape() != shape
+            || self.output_layout().shape() != shape
+        {
+            return Err(DenseError::InvalidLayout.into());
+        }
+        let generation = self
+            .input_generation()
             .checked_add(1)
             .ok_or(TrainingError::Overflow)?;
-        let g = &self.graph;
-        let context = g.device.runtime().context();
+        let submission = self.next_submission()?;
         let mut encoder = context.device().create_command_encoder(&Default::default());
+        let skip = input.residual_add_into(&mut encoder, branch)?;
+        let prediction = self.encode_forward(&mut encoder, Some(&skip))?;
+        let output = skip.residual_add_into(&mut encoder, &prediction)?;
+        let feed = self.submit_forward(encoder, submission, prediction, Some((generation, skip)));
+        Ok((feed, output))
+    }
+
+    fn encode_forward(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        new_input: Option<&ResidentTensor>,
+    ) -> Result<ResidentTensor, TrainingError> {
+        let g = &self.graph;
         encoder.clear_buffer(&g.validation, 0, None);
         encoder.clear_buffer(&g.pointwise_flags, 0, None);
         if let Some(guard) = &self.parameter_guard {
             encoder.copy_buffer_to_buffer(guard, 0, &g.validation, 0, 4);
         }
-        if let Some(input) = &self.input_source {
+        if let Some(input) = new_input.or_else(|| self.input.source()) {
             encoder.copy_buffer_to_buffer(
                 input.flags(),
                 0,
@@ -245,15 +342,40 @@ impl ResidentGraphAutograd {
                 4,
             );
         }
-        let prediction = self.predictions.encode(g, &mut encoder)?;
+        let direct = new_input
+            .map(ResidentTensor::values)
+            .or_else(|| self.input.direct());
+        let prediction = self.predictions.encode(g, encoder, direct)?;
+        // Only the graph prefix belongs to the forward. The optional suffix
+        // is re-armed separately for every direct LayerNorm pullback.
         encoder.copy_buffer_to_buffer(
             &g.validation,
             0,
             &self.forward_validation,
             0,
-            g.validation.size(),
+            self.forward_validation.size(),
         );
-        context.queue().submit(Some(encoder.finish()));
+        Ok(prediction)
+    }
+
+    fn submit_forward(
+        &mut self,
+        encoder: wgpu::CommandEncoder,
+        submission: u64,
+        prediction: ResidentTensor,
+        binding: Option<(u64, ResidentTensor)>,
+    ) -> GraphForward {
+        self.graph
+            .device
+            .runtime()
+            .context()
+            .queue()
+            .submit(Some(encoder.finish()));
+        // A failed preparation must leave the previous input and tape usable.
+        if let Some((generation, input)) = binding {
+            self.graph.batch_generation = generation;
+            self.input = InputBinding::Direct(input);
+        }
         let identity = Shared::new(ForwardIdentity {
             generation: self.input_generation(),
             submission,
@@ -261,14 +383,16 @@ impl ResidentGraphAutograd {
         });
         self.current = Some(identity.clone());
         self.forwards = submission;
-        Ok(GraphForward {
+        GraphForward {
             identity,
             prediction,
-        })
+        }
     }
 
     /// Exact VJP seeded by a same-device, same-logical-shape resident tensor.
     /// Repeat with independent band/cotangent tensors on the current forward.
+    /// Terminal stages read the packed prefix directly. Offset and strided
+    /// views are packed in this submission; no seed is retained by the tape.
     pub fn backward(
         &mut self,
         forward: &GraphForward,
@@ -280,8 +404,8 @@ impl ResidentGraphAutograd {
         if cotangent.layout().shape() != self.output_layout().shape() {
             return Err(DenseError::InvalidLayout.into());
         }
-        let cotangent = cotangent.contiguous()?;
         let mut encoder = self.begin_backward();
+        let cotangent = cotangent.contiguous_into(&mut encoder)?;
         encoder.copy_buffer_to_buffer(
             cotangent.flags(),
             0,
@@ -289,14 +413,7 @@ impl ResidentGraphAutograd {
             g.nodes.len() as u64 * 4,
             4,
         );
-        encoder.copy_buffer_to_buffer(
-            cotangent.values(),
-            0,
-            g.gradients.last().unwrap(),
-            0,
-            g.output_layout().len() as u64 * 4,
-        );
-        self.submit_backward(forward, submission, encoder)
+        self.submit_backward(forward, submission, encoder, cotangent.values())
     }
 
     fn check_backward(&self, forward: &GraphForward) -> Result<u64, TrainingError> {
@@ -321,7 +438,7 @@ impl ResidentGraphAutograd {
             0,
             &g.validation,
             0,
-            g.validation.size(),
+            self.forward_validation.size(),
         );
         encoder.clear_buffer(&g.pointwise_flags, 0, None);
         encoder
@@ -332,9 +449,13 @@ impl ResidentGraphAutograd {
         forward: &GraphForward,
         submission: u64,
         mut encoder: wgpu::CommandEncoder,
+        terminal_seed: &wgpu::Buffer,
     ) -> Result<GraphGradients, TrainingError> {
         let g = &self.graph;
-        let mut captured = self.outputs.encode(g, &mut encoder)?.into_iter();
+        let mut captured = self
+            .outputs
+            .encode(g, &mut encoder, self.input.direct(), terminal_seed)?
+            .into_iter();
         let input = captured.next().expect("prepared input gradient capture");
         let parameters = captured.collect();
         g.device

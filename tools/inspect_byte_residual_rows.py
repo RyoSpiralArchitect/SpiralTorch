@@ -20,6 +20,10 @@ SITES = (
     "second_add_output",
     "successor_bound_input",
 )
+BINDINGS = {
+    "first_add_to_feed": ("first_add_output", "feed_bound_input"),
+    "second_add_to_successor": ("second_add_output", "successor_bound_input"),
+}
 MAX_INPUT = 16 * 1024**2
 MAX_EDGE_BYTES = 1024**2
 MAX_SPAN_WIDTH = 4096
@@ -618,6 +622,133 @@ def _add_rne(left, right):
     return sign | min((shift << 23) + sig, 0x7F800000)
 
 
+def _normalized_rne(numerator, squared_denominator):
+    """Round numerator / sqrt(squared_denominator) to binary32 without a float sqrt."""
+    # Find adjacent floats in units of 2^-149. Compare to the midpoint
+    # before rounding: taking the integer square root alone would truncate.
+    square = numerator**2 << 298
+    floor = math.isqrt(square // squared_denominator)
+    shift = max(0, floor.bit_length() - 24)
+    sig = floor >> shift
+    midpoint = (2 * sig + 1) ** 2 * squared_denominator << (2 * shift)
+    if 4 * square > midpoint or (4 * square == midpoint and sig & 1):
+        sig += 1
+    return (0x80000000 if numerator < 0 else 0) | ((shift << 23) + sig)
+
+
+def _layer_norm_row(row, gain, bias, epsilon_bits):
+    width = len(row)
+    total = sum(map(_f32_units, row))
+    # Numerator and denominator both in units of 2^-149 / width.
+    square = _centered_sum_numerator(row) + (_f32_units(epsilon_bits) * width**2 << 149)
+    for x, gamma, beta in zip(row, gain, bias, strict=True):
+        z = _normalized_rne(width * _f32_units(x) - total, square)
+        # A binary64 product of two finite binary32 inputs is exact.
+        product = f32_from_bits(z) * f32_from_bits(gamma)
+        product_bits = struct.unpack(">I", struct.pack(">f", product))[0]
+        if (product_bits & 0x7FFFFFFF) >= 0x7F800000:
+            raise OverflowError("affine product")
+        result = _add_rne(product_bits, beta)
+        if (result & 0x7FFFFFFF) >= 0x7F800000:
+            raise OverflowError("affine sum")
+        yield result
+
+
+def _head_layer_norm(payload, batch, position, shape, epsilon):
+    """Test a declared LayerNorm then Linear head, not the device's reduction order."""
+    eps = _epsilon_bits(epsilon)
+    graphs, _, _, _ = _decoder_graphs(payload)
+    head = graphs["head"]
+    x_info, inputs = _graph_activation(payload, "head", 0, batch, shape)
+    y_info, outputs = _graph_activation(payload, "head", 1, batch, shape)
+    batches, length, width = shape
+    slots = payload["graphs"][-1]["model_slots"]
+    owner = payload["model_parameter_shapes"]
+    params = head.get("parameter_bits")
+    layouts = [[width], [width], [width, 256], [256]]
+    require(
+        head["activation_shapes"] == [shape, shape, [batches, length, 256]]
+        and slots == list(range(len(owner) - 4, len(owner)))
+        and head.get("parameter_shapes") == owner[-4:] == layouts
+        and type(params) is list
+        and len(params) == 4,
+        "expected a terminal gain, bias, weight, bias byte head",
+    )
+    for actual in (head["activation_shapes"], head["parameter_shapes"], owner[-4:]):
+        require(all(word(n) for dims in actual for n in dims), "invalid head dimensions")
+    logits = head["activation_bits"][2]
+    require(
+        type(logits) is list and len(logits) == batches * length * 256 and all(map(word, logits)),
+        "invalid head logit words",
+    )
+    for layout, data in zip(layouts, params, strict=True):
+        require(
+            type(data) is list and len(data) == math.prod(layout) and all(map(word, data)),
+            "invalid head parameter words",
+        )
+    gain, bias = params[:2]
+    nonfinite = sum((w & 0x7F800000) == 0x7F800000 for w in gain + bias)
+    result = {
+        "assumption": "layer_norm_0_1_then_linear_2_3",
+        "reference": "population_variance_rne_f32_normalize_multiply_add_separately",
+        "epsilon_bits": eps,
+        "affine_slots": slots[:2],
+        "input": x_info,
+        "output": y_info,
+        "nonfinite_affine_words": nonfinite,
+        "reference_overflow_at": None,
+        "comparison": None,
+    }
+    if inputs is None or outputs is None or nonfinite:
+        return result
+
+    # One selected output versus all candidate inputs, plus every aligned
+    # pair. No quadratic search or inferred one-to-one assignment.
+    start = batch * length * width
+    offset = start + position * width
+    selected = list(map(_f32_units, outputs[offset : offset + width]))
+    best = own = first = None
+    ties = mismatches = maximum = 0
+    for pos in range(length):
+        i = start + pos * width
+        try:
+            expected = list(_layer_norm_row(inputs[i : i + width], gain, bias, eps))
+        except OverflowError:
+            result["reference_overflow_at"] = pos
+            return result
+        distance = 0
+        for channel, ref in enumerate(expected):
+            actual = outputs[i + channel]
+            units = _f32_units(ref)
+            distance = max(distance, abs(units - selected[channel]))
+            error = abs(units - _f32_units(actual))
+            maximum = max(maximum, error)
+            if error:  # Signed zeros are numerically equal.
+                mismatches += 1
+                if first is None:
+                    first = dict(
+                        position=pos, channel=channel, expected_bits=ref, actual_bits=actual
+                    )
+        if pos == position:
+            own = distance
+        if best is None or distance < best:
+            best, nearest, ties = distance, pos, 1
+        elif distance == best:
+            ties += 1
+    result["comparison"] = {
+        "aligned_numeric_differences": mismatches,
+        "first_aligned_difference": first,
+        "max_aligned_abs_error": maximum / (1 << 149),
+        "output_position": position,
+        "same_position_linf": own / (1 << 149),
+        "minimum_linf": best / (1 << 149),
+        "minimizer_count": ties,
+        "unique_input_position": nearest if ties == 1 else None,
+        "strictly_closer_other_input": best < own,
+    }
+    return result
+
+
 def _flush_choices(w):
     if 0 < (w & 0x7FFFFFFF) < 0x00800000:
         return (w, w & 0x80000000)
@@ -749,7 +880,7 @@ def _difference_kind(left, right, expected, actual):
     return "other_finite_differences"
 
 
-def _residual_checks(frames, shape, batch):
+def _residual_checks(frames, shape, batch, shared_spans):
     _, length, width = shape
     start = batch * length * width
     end = start + length * width
@@ -788,7 +919,7 @@ def _residual_checks(frames, shape, batch):
                 }
         return {"operands": [left, right], "counts": counts, "first_by_kind": first}
 
-    return {
+    result = {
         "batch": batch,
         "positions": length,
         "words_per_site": length * width,
@@ -796,10 +927,26 @@ def _residual_checks(frames, shape, batch):
         "guards": guards,
         "nonfinite_words": nonfinite,
         "first_add_output": check("block_input", "projected_attention", "first_add_output"),
-        # The skip path uses the producer itself, not the feed graph's bound copy.
+        # The skip path uses the producer itself, not a reconstructed operand.
         "second_add_output": check("first_add_output", "feed_output", "second_add_output"),
         "copy_word_differences": _copy_differences(data),
     }
+    if shared_spans is not None:
+        # Raw evidence survives a bad guard. Never infer storage identity from
+        # equal values, or treat a repeated read as an independent copy.
+        result["binding_checks"] = {}
+        for key, (source, bound) in BINDINGS.items():
+            first = None
+            for i, (x, y) in enumerate(zip(data[source], data[bound])):
+                if x != y:
+                    first = dict(position=i // width, channel=i % width, source_bits=x, bound_bits=y)
+                    break
+            result["binding_checks"][key] = {
+                "shared_value_span": shared_spans[key],
+                "first_word_difference": first,
+                "guard_bits_differ": guards[source] != guards[bound],
+            }
+    return result
 
 
 def _copy_differences(data):
@@ -808,10 +955,7 @@ def _copy_differences(data):
             return None
         return sum(x != y for x, y in zip(data[left], data[right]))
 
-    return {
-        "first_add_to_feed": compare("first_add_output", "feed_bound_input"),
-        "second_add_to_successor": compare("second_add_output", "successor_bound_input"),
-    }
+    return {key: compare(*pair) for key, pair in BINDINGS.items()}
 
 
 def summarize(
@@ -822,6 +966,7 @@ def summarize(
     position=0,
     compare_feed_channels_at=None,
     head_position_spans_at=None,
+    head_layer_norm_epsilon=None,
     head_input_rms=False,
     check_residual_adds=False,
     check_attention_values=False,
@@ -852,6 +997,16 @@ def summarize(
     raw = {}
     sites = dict.fromkeys(SITES)
     extra = {}
+    if "shared_value_spans" in payload:
+        spans = payload["shared_value_spans"]
+        require(
+            payload["schema"] in (EDGES, ACCEPTED_EDGES)
+            and type(spans) is dict
+            and spans.keys() == BINDINGS.keys()
+            and all(type(v) is bool for v in spans.values()),
+            "invalid residual shared value spans",
+        )
+        extra["shared_value_spans"] = dict(spans)
     if payload["schema"] == ACCEPTED_EDGES:
         ce = payload.get("accepted_ce_f32_bits")
         require(word(ce) and 0 <= f32_from_bits(ce) < math.inf, "invalid accepted loss")
@@ -869,6 +1024,7 @@ def summarize(
         require(
             compare_feed_channels_at is None
             and head_position_spans_at is None
+            and head_layer_norm_epsilon is None
             and not check_graph_copies
             and not check_graph_residuals
             and not check_attention_values,
@@ -898,7 +1054,9 @@ def summarize(
         for name, frame in zip(SITES, frames):
             capture(name, shape, frame.get("value_bits"), "site", [frame.get("guard_bits")])
         if check_residual_adds:
-            extra["residual_checks"] = _residual_checks(frames, shape, batch)
+            extra["residual_checks"] = _residual_checks(
+                frames, shape, batch, extra.get("shared_value_spans")
+            )
         if head_input_rms or paired_input_scales is not None:
             require(payload["successor"] == "head", "these edges do not contain the head input")
             head = _edge_binding(frames[-1], shape, batch)
@@ -944,6 +1102,10 @@ def summarize(
         if head_position_spans_at is not None:
             extra["head_position_spans"] = _head_position_spans(
                 payload, head_position_spans_at, batch, shape
+            )
+        if head_layer_norm_epsilon is not None:
+            extra["head_layer_norm"] = _head_layer_norm(
+                payload, batch, position, shape, head_layer_norm_epsilon
             )
         if check_attention_values:
             extra["attention_values"] = _attention_values(payload, block, batch, shape)
@@ -1070,6 +1232,13 @@ def main():
         help="read each head channel's range over every position of --batch (0 is the head input)",
     )
     parser.add_argument(
+        "--head-layer-norm",
+        type=float,
+        metavar="EPS",
+        help="assume LayerNorm then Linear; check every aligned row and compare --position "
+        "to all normalized inputs in --batch (reference only, not kernel equivalence)",
+    )
+    parser.add_argument(
         "--head-input-rms",
         action="store_true",
         help="report the smallest and largest centered row RMS at the head input in --batch",
@@ -1077,7 +1246,7 @@ def main():
     parser.add_argument(
         "--check-residual-adds",
         action="store_true",
-        help="compare both residual sums and copies over --batch (edge captures only)",
+        help="check residual sums and bindings over --batch; shared spans are not independent copies",
     )
     parser.add_argument(
         "--paired-input-scales",
@@ -1097,6 +1266,7 @@ def main():
             position=args.position,
             compare_feed_channels_at=args.compare_feed_channels,
             head_position_spans_at=args.head_position_spans,
+            head_layer_norm_epsilon=args.head_layer_norm,
             head_input_rms=args.head_input_rms,
             check_residual_adds=args.check_residual_adds,
             check_attention_values=args.check_attention_values,

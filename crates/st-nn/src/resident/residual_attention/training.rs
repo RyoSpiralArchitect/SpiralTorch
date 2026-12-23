@@ -146,7 +146,12 @@ impl ResidentResidualAttentionTraining {
             self.graph.set_parameters(parameters.values())?;
             self.bound_revision = Some(parameters.revision());
         }
-        let tape = self.graph.forward(input, z_bias, pair_bias)?;
+        let tape = self.graph.forward(
+            input,
+            z_bias,
+            pair_bias,
+            &mut crate::resident::submission::Joined,
+        )?;
         self.forwards = submission;
         self.latest = Some(submission);
         Ok(ResidentResidualAttentionForward {

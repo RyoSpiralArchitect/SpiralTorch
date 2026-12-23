@@ -64,6 +64,7 @@ fn layout_metadata(
     gpu: &wgpu::Device,
     layouts: &[NdLayout],
     flag_slot: u32,
+    seed_visits: bool,
 ) -> Result<(wgpu::Buffer, [u32; 3]), TensorError> {
     let limits = gpu.limits();
     storage_limit(
@@ -83,7 +84,7 @@ fn layout_metadata(
         metadata.push(layout.offset() as u32);
         metadata.extend(layout.strides().iter().map(|&n| n as u32));
     }
-    metadata.push(flag_slot);
+    metadata.extend([u32::from(seed_visits), flag_slot]);
     storage_limit(metadata.len(), &limits)?;
     Ok((
         runtime::upload_slice(
@@ -172,7 +173,7 @@ fn generated_source_for(program: &Program, evaluation: Evaluation) -> String {
         .unwrap();
     }
     // params: length, rank, grid-x, group-count, shape,
-    // (offset, strides)*inputs, output flag slot.
+    // (offset, strides)*inputs, seed visit mode, output flag slot.
     code.push_str(
         r#"
 fn address(index: u32, slot: u32) -> u32 {
@@ -198,6 +199,16 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         if (bits != 0u) { atomicOr(&flags[CHECKED_FLAG_INDEX], INVALID_TENSOR_FLAG); }
     }
     if (i >= params[0]) { return; }
+    store_element(i);
+    // Graph outputs are nonempty. A zero extent must not retire a singleton.
+    if (params[arrayLength(&params) - 2u] != 0u) {
+        let bit = 1u << (i & 31u);
+        let old = atomicAnd(&flags[1u + (i >> 5u)], ~bit);
+        if ((old & bit) == 0u) { atomicOr(&flags[0], INVALID_TENSOR_FLAG); }
+    }
+}
+
+fn store_element(i: u32) {
 "#,
     );
     for i in 0..count {
@@ -400,7 +411,7 @@ impl PointwisePlan {
         {
             return Err(TensorError::Limit("pointwise input bindings"));
         }
-        let (metadata, grid) = layout_metadata(gpu, &layouts, flag_slot)?;
+        let (metadata, grid) = layout_metadata(gpu, &layouts, flag_slot, false)?;
         let entries: Vec<_> = (0..bindings)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -461,6 +472,7 @@ impl PointwisePlan {
             self.device.runtime().context().device(),
             &layouts,
             self.flag_slot,
+            false,
         )?;
         Ok(Self {
             program: self.program.clone(),
@@ -573,6 +585,7 @@ impl PointwisePlan {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             )?;
             for (i, input) in inputs.iter().enumerate() {
+                let input = input.single_guard_into(&mut encoder)?;
                 encoder.copy_buffer_to_buffer(input.flags(), 0, &inherited, i as u64 * 4, 4);
             }
             self.encode_into(
@@ -594,6 +607,34 @@ impl PointwisePlan {
         };
         context.queue().submit(Some(encoder.finish()));
         Ok(output)
+    }
+
+    /// A reused seed must be written once per logical element in this VJP.
+    pub(crate) fn encode_seed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &[&wgpu::Buffer],
+        output: &wgpu::Buffer,
+        inherited: &wgpu::Buffer,
+    ) -> Result<Shared<wgpu::Buffer>, TensorError> {
+        let gpu = self.device.runtime().context().device();
+        let (metadata, _) = layout_metadata(gpu, &self.layouts, 0, true)?;
+        let visits = pass_coverage::PassCoverage::new(
+            &self.device,
+            encoder,
+            std::iter::empty(),
+            &[self.layouts[0].len().max(1)],
+        )?;
+        let buffers: Vec<_> = inputs
+            .iter()
+            .copied()
+            .chain([output, &metadata, inherited, &visits.flags])
+            .collect();
+        let binding = vjp::bind(gpu, &self.binding_layout, &buffers);
+        self.encode_bound(encoder, &binding);
+        let validity = visits.validity.clone();
+        visits.finish(&self.device, encoder);
+        Ok(validity)
     }
 
     /// Internal graph workspace only: the caller owns same-device, exact-layout
@@ -811,6 +852,9 @@ mod tests {
                 })
                 .collect();
             let source = fused_source(&PointwiseChain::new(count, steps).unwrap());
+            let store = source.find("store_element(i);").unwrap();
+            assert!(source.find("if (i >= params[0])").unwrap() < store);
+            assert!(store < source.find("atomicAnd(&flags[").unwrap());
             let module = naga::front::wgsl::parse_str(&source).unwrap();
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),

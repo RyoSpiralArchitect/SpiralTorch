@@ -4,6 +4,7 @@ mod adamw;
 mod atomicity;
 mod clipping;
 mod query_pullback;
+mod submission;
 
 fn read(t: &ResidentTensor) -> Result<Vec<f32>, GpuTensorError> {
     t.snapshot()?.read()
@@ -204,6 +205,15 @@ fn late_token_or_position_accumulation_failure_guards_the_entire_vjp_family() {
                             .unwrap()
                     })
                     .collect();
+                // These finite handles would still read successfully if a split
+                // bypassed the guard joined after a late scatter failure.
+                let split = enable_geometry.then(|| {
+                    Box::new(GeometrySplit {
+                        blocks: seed.clone(),
+                        geometry: seed.clone(),
+                        drive: seed.clone(),
+                    })
+                });
                 let gradient = model
                     .bind_vjp(
                         &forward,
@@ -213,8 +223,19 @@ fn late_token_or_position_accumulation_failure_guards_the_entire_vjp_family() {
                             z_bias: Some(z.clone()),
                             pair_bias: Some(pair.clone()),
                         }],
+                        split,
                     )
                     .unwrap();
+                for branch in [
+                    gradient.block_stack_input_gradient(),
+                    gradient.geometry_input_gradient(),
+                    gradient.geometry_drive_gradient(),
+                ] {
+                    assert_eq!(branch.is_some(), enable_geometry);
+                    if let Some(tensor) = branch {
+                        assert!(matches!(read(tensor), Err(GpuTensorError::NonFinite)));
+                    }
+                }
                 assert_eq!(gradient.parameter_gradients().len(), before.values().len());
                 for g in gradient
                     .parameter_gradients()

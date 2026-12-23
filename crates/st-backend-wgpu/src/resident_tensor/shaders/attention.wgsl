@@ -54,6 +54,7 @@ fn checked(x: f32) -> f32 {
     return x;
 }
 
+ATTENTION_COVERAGE
 @compute @workgroup_size(64)
 fn forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let row = group.y * params.groups_x + group.x;
@@ -142,4 +143,5 @@ fn forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
     for (var i = lane; i < d; i += 64u) {
         output[row * d + i] = checked(wide_float(wide_div(wide_sum_value(accum[i / 64u]), wide_sum_value(running_sum))));
     }
+    finish_row(0u, row, lane);
 }

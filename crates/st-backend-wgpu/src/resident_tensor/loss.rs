@@ -1,13 +1,20 @@
-//! Shared training MSE kernels exposed as an owning loss/seed pair.
+//! Owning resident loss/seed pairs and shared training MSE kernels.
 use super::*;
 
-/// Mean loss and exact prediction cotangent, with one shared whole-loss guard.
-/// Both stay resident and survive reuse/drop. A submission is not acceptance:
-/// reading either tensor checks inputs, intermediate squares and the reduction.
+mod validation;
+pub use validation::{CrossEntropyGuardWords, CrossEntropyScalar, CrossEntropyScalarIssue};
+
+/// Loss and prediction cotangent, with one shared whole-loss guard.
+/// Both stay resident and survive reuse/drop. A submission is not acceptance.
+/// A CE pair also retains its original three-word guard input buffer until
+/// the last pair or checked scalar is dropped. Reading either tensor alone
+/// does not map it.
 #[derive(Clone)]
 pub struct ResidentLoss {
     pub(super) value: ResidentTensor,
     pub(super) prediction_gradient: ResidentTensor,
+    // The immutable inputs to CE's final guard capture, never the model values.
+    pub(crate) ce_guards: Option<Shared<wgpu::Buffer>>,
 }
 
 impl ResidentLoss {
@@ -228,6 +235,7 @@ impl ResidentTensor {
         Ok(ResidentLoss {
             value,
             prediction_gradient: gradient,
+            ce_guards: None,
         })
     }
 }

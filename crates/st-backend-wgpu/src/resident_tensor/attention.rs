@@ -4,8 +4,9 @@
 use super::*;
 use crate::runtime::timestamps::PassTimestampCursor;
 pub use st_kernel_contracts::attention::{AttentionMask, AttentionSpec};
+mod coverage;
 pub(crate) mod vjp;
-pub use vjp::{validate_vjp_limits, ResidentAttentionGradients};
+pub use vjp::{validate_vjp_limits, ResidentAttentionGradients, ResidentAttentionQkvGradients};
 
 const MAX_HEAD_DIM: usize = 256;
 const WORKGROUP_BYTES: u32 = 1536;
@@ -20,6 +21,10 @@ fn compose_shader(source: &str) -> String {
         .replace(
             "ATTENTION_EXPONENTIAL",
             include_str!("shaders/attention_exponential.wgsl"),
+        )
+        .replace(
+            "ATTENTION_COVERAGE",
+            include_str!("shaders/attention_coverage.wgsl"),
         )
 }
 
@@ -85,7 +90,6 @@ pub(crate) struct AttentionKernels {
     pipeline_layout: wgpu::PipelineLayout,
     module: wgpu::ShaderModule,
     pipelines: [std::sync::OnceLock<wgpu::ComputePipeline>; 4],
-    guard: guard_capture::GuardCapture,
 }
 
 impl AttentionKernels {
@@ -126,7 +130,6 @@ impl AttentionKernels {
             pipeline_layout,
             module,
             pipelines: Default::default(),
-            guard: guard_capture::GuardCapture::new(device),
         }
     }
 
@@ -178,6 +181,8 @@ fn preflight(spec: AttentionSpec, limits: &wgpu::Limits) -> Result<[u32; 2], Ten
         || limits.max_storage_buffers_per_shader_stage < 7
         || limits.max_uniform_buffers_per_shader_stage < 1
         || limits.max_uniform_buffer_binding_size < std::mem::size_of::<Params>() as u32
+        || limits.max_compute_invocations_per_workgroup < 64
+        || limits.max_compute_workgroup_size_x < 64
         || limits.max_compute_workgroup_storage_size < WORKGROUP_BYTES
     {
         return Err(TensorError::Limit(
@@ -277,6 +282,32 @@ impl ResidentTensor {
         order: OutputOrder,
         timestamps: &mut PassTimestampCursor<'_>,
     ) -> Result<Self, TensorError> {
+        self.forward_with_dispatch(
+            keys,
+            values,
+            scale,
+            mask,
+            z_bias,
+            pair_bias,
+            order,
+            timestamps,
+            coverage::issue,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_dispatch(
+        &self,
+        keys: &Self,
+        values: &Self,
+        scale: f32,
+        mask: AttentionMask,
+        z_bias: Option<&Self>,
+        pair_bias: Option<&Self>,
+        order: OutputOrder,
+        timestamps: &mut PassTimestampCursor<'_>,
+        dispatch: impl FnOnce(&mut wgpu::ComputePass<'_>, [u32; 2]),
+    ) -> Result<Self, TensorError> {
         let spec = AttentionSpec::new(
             self.layout.shape(),
             keys.layout.shape(),
@@ -314,33 +345,9 @@ impl ResidentTensor {
             .attention
             .get_or_init(|| AttentionKernels::new(gpu));
         let mut encoder = gpu.create_command_encoder(&Default::default());
-        let output = self.device.allocate_output(&output_layout)?;
-        // Concatenate inherited guards, then reduce them into the owned output
-        // guard. No host read or mutable shared guard is needed.
-        let flag_words = inputs.iter().flatten().try_fold(1usize, |total, tensor| {
-            let bytes = tensor.flags().size();
-            if bytes % 4 != 0 {
-                return Err(TensorError::Limit("attention guard alignment"));
-            }
-            let words = usize::try_from(bytes / 4)
-                .map_err(|_| TensorError::Limit("attention guard size"))?;
-            total
-                .checked_add(words)
-                .ok_or(TensorError::Limit("attention guard size"))
-        })?;
-        storage_limit(flag_words, &gpu.limits())?;
-        let flags = runtime::empty_buffer::<u32>(
-            gpu,
-            "attention.flags",
-            flag_words,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        )?;
-        encoder.clear_buffer(&flags, 0, None);
-        let mut offset = 4;
-        for input in inputs.into_iter().flatten() {
-            encoder.copy_buffer_to_buffer(input.flags(), 0, &flags, offset, input.flags().size());
-            offset += input.flags().size();
-        }
+        let rows = spec.contexts() * spec.queries();
+        let (output, coverage) =
+            coverage::guarded_output(&self.device, &mut encoder, &output_layout, &inputs, &[rows])?;
         let (causal, query_offset) = match mask {
             AttentionMask::None => (0, 0),
             AttentionMask::Causal { query_offset } => (4, query_offset as u32),
@@ -376,7 +383,7 @@ impl ResidentTensor {
             z_bias.map_or(&dummy, ResidentTensor::values),
             pair_bias.map_or(&dummy, ResidentTensor::values),
             output.values(),
-            &flags,
+            &coverage.flags,
             &params,
         ];
         let entries: Vec<_> = buffers
@@ -392,23 +399,23 @@ impl ResidentTensor {
             layout: &kernels.layout,
             entries: &entries,
         });
-        if spec.contexts() != 0 && spec.queries() != 0 {
+        if rows != 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("attention.forward"),
                 timestamp_writes: timestamps.next(),
             });
             pass.set_pipeline(kernels.pipeline(gpu, spec, order));
             pass.set_bind_group(0, &binding, &[]);
-            pass.dispatch_workgroups(grid[0], grid[1], 1);
+            dispatch(&mut pass, grid);
         }
-        let binding = kernels.guard.bind(gpu, &flags, output.flags());
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        coverage.finish_with_descriptor(
+            &self.device,
+            &mut encoder,
+            &wgpu::ComputePassDescriptor {
                 label: Some("attention.guard"),
                 timestamp_writes: timestamps.next(),
-            });
-            kernels.guard.encode_in_pass(&mut pass, &binding);
-        }
+            },
+        );
         context.queue().submit(Some(encoder.finish()));
         Ok(output)
     }

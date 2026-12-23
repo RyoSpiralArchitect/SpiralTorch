@@ -169,6 +169,19 @@ impl WasmResidentGraphLearner {
     pub fn set_input_tensor(&mut self, input: &WasmWgpuTensor) -> Result<(), JsValue> {
         self.inner.set_input_tensor(&input.inner).map_err(js_error)
     }
+    /// Bind a resident input and predict in one GPU submission.
+    #[wasm_bindgen(js_name = forwardWithInput)]
+    pub fn forward_with_input(
+        &mut self,
+        input: &WasmWgpuTensor,
+    ) -> Result<WasmGraphForward, JsValue> {
+        Ok(WasmGraphForward {
+            inner: self
+                .inner
+                .forward_with_input(&input.inner)
+                .map_err(js_error)?,
+        })
+    }
     pub fn forward(&mut self) -> Result<WasmGraphForward, JsValue> {
         Ok(WasmGraphForward {
             inner: self.inner.forward().map_err(js_error)?,

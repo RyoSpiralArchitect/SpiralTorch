@@ -31,6 +31,28 @@ pub(super) fn json_input(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     )
 }
 
+struct ForwardFiles {
+    observation: Vec<u8>,
+    outcome: Vec<u8>,
+    capture: Vec<u8>,
+}
+
+fn forward_files(
+    observation: &Bound<'_, PyAny>,
+    outcome: &Bound<'_, PyAny>,
+    capture: &Bound<'_, PyAny>,
+) -> PyResult<ForwardFiles> {
+    Ok(ForwardFiles {
+        observation: bounded_input(observation, 1024, "receipt exceeds 1 KiB")?,
+        outcome: json_input(outcome)?,
+        capture: bounded_input(
+            capture,
+            ByteCorpusStudy::FORWARD_COMPARISON_MAX_JSON_BYTES,
+            "capture exceeds 16 MiB",
+        )?,
+    })
+}
+
 fn bounded_input(
     value: &Bound<'_, PyAny>,
     limit: usize,
@@ -185,21 +207,39 @@ impl PyByteCorpusStudy {
         outcome_json: &Bound<'_, PyAny>,
         capture_json: &Bound<'_, PyAny>,
     ) -> PyResult<String> {
-        let observation = bounded_input(observation_json, 1024, "receipt exceeds 1 KiB")?;
-        let outcome = json_input(outcome_json)?;
-        let capture = bounded_input(
-            capture_json,
-            ByteCorpusStudy::FORWARD_COMPARISON_MAX_JSON_BYTES,
-            "capture exceeds 16 MiB",
-        )?;
+        let files = forward_files(observation_json, outcome_json, capture_json)?;
         py.detach(|| {
             self.inner
                 .compare_forward_parameters(
                     &checkpoint.inner,
-                    &observation,
+                    &files.observation,
                     expected_sha256,
-                    &outcome,
-                    &capture,
+                    &files.outcome,
+                    &files.capture,
+                )
+                .map_err(value_error)
+        })
+    }
+
+    /// Compare a pinned forward's reported CE to its saved logits and request targets.
+    /// CPU only. No checkpoint, training, device access or pass/fail tolerance.
+    #[pyo3(signature = (*, observation_json, expected_sha256, outcome_json, capture_json))]
+    fn compare_forward_loss(
+        &self,
+        py: Python<'_>,
+        observation_json: &Bound<'_, PyAny>,
+        expected_sha256: &str,
+        outcome_json: &Bound<'_, PyAny>,
+        capture_json: &Bound<'_, PyAny>,
+    ) -> PyResult<String> {
+        let files = forward_files(observation_json, outcome_json, capture_json)?;
+        py.detach(|| {
+            self.inner
+                .compare_forward_loss(
+                    &files.observation,
+                    expected_sha256,
+                    &files.outcome,
+                    &files.capture,
                 )
                 .map_err(value_error)
         })
@@ -313,7 +353,7 @@ impl PyByteCorpusStudy {
         #[cfg(feature = "wgpu")]
         {
             on_gpu(py, |runtime| {
-                let report = pollster::block_on(self.inner.run(runtime))
+                let report = pollster::block_on(self.inner.run_with_rejection_context(runtime))
                     .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                 serde_json::to_string(&report).map_err(value_error)
             })
@@ -606,6 +646,59 @@ impl PyByteCorpusStudy {
         }
     }
 
+    /// Return staging bytes for one geometry VJP without opening a GPU.
+    #[pyo3(signature = (case_name, update, *, resume=None, max_bytes=None))]
+    fn validate_geometry_vjp_diagnostic(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        update: &Bound<'_, PyAny>,
+        resume: Option<&PyByteCorpusStudyCheckpoint>,
+        max_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let (update, limit) = forward_diagnostic::geometry_selection(update, max_bytes)?;
+        let cp = resume.map(|c| c.inner.as_ref());
+        py.detach(|| {
+            self.inner
+                .validate_geometry_vjp_diagnostic(cp, case_name, update, limit)
+                .map_err(value_error)
+        })
+    }
+
+    /// Observe one accepted geometry VJP before evaluation. Save the outcome before reading.
+    #[pyo3(signature = (case_name, update, *, resume=None, max_bytes=None))]
+    fn run_wgpu_with_geometry_vjp_diagnostic(
+        &self,
+        py: Python<'_>,
+        case_name: &str,
+        update: &Bound<'_, PyAny>,
+        resume: Option<&PyByteCorpusStudyCheckpoint>,
+        max_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyByteCorpusForwardDiagnosticObservation> {
+        let (update, limit) = forward_diagnostic::geometry_selection(update, max_bytes)?;
+        let cp = resume.map(|c| c.inner.as_ref());
+        py.detach(|| {
+            self.inner
+                .validate_geometry_vjp_diagnostic(cp, case_name, update, limit)
+                .map_err(value_error)
+        })?;
+        #[cfg(feature = "wgpu")]
+        {
+            on_gpu(py, |runtime| {
+                let out = pollster::block_on(
+                    self.inner
+                        .run_with_geometry_vjp_diagnostic(runtime, cp, case_name, update, limit),
+                )
+                .map_err(value_error)?;
+                PyByteCorpusForwardDiagnosticObservation::from_geometry_vjp(out)
+            })
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            requires_wgpu()
+        }
+    }
+
     /// Advance every case atomically to one absolute accepted-update boundary.
     #[pyo3(signature = (stop_after=None, *, resume=None))]
     fn advance_wgpu(
@@ -627,8 +720,11 @@ impl PyByteCorpusStudy {
                     .map_err(value_error)
             })?;
             on_gpu(py, |runtime| {
-                let segment = pollster::block_on(self.inner.advance_prepared(runtime, prepared))
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                let segment = pollster::block_on(
+                    self.inner
+                        .advance_prepared(runtime, prepared.with_rejection_context()),
+                )
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                 PyByteCorpusStudySegment::from_segment(segment)
             })
         }
@@ -730,6 +826,10 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add(
         "BYTE_CORPUS_FEED_VJP_MAX_BYTES",
         st_nn::resident::BYTE_CORPUS_FEED_VJP_MAX_BYTES,
+    )?;
+    module.add(
+        "BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES",
+        st_nn::resident::BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES,
     )?;
     preparation::register(module)
 }

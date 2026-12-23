@@ -22,12 +22,13 @@ pub(crate) mod guard_capture;
 pub mod loss;
 pub mod mixture;
 pub mod normalization;
+mod pass_coverage;
 pub mod poincare;
 pub mod pointwise;
 pub mod profile;
 pub mod projective;
 mod validity;
-mod visit_guard;
+pub(crate) mod visit_guard;
 
 /// An upstream tensor failed its finite-value contract. NN flags retain this bit.
 pub const INVALID_TENSOR_FLAG: u32 = 0x8000_0000;
@@ -207,11 +208,6 @@ fn pending_visits(work: usize, groups: u32) -> u32 {
         debug_assert!(groups < INVALID_TENSOR_FLAG);
         groups
     }
-}
-
-enum TensorKernel {
-    Elementwise(ElementwiseOp),
-    ResidualAdd,
 }
 
 struct Operand<'a> {
@@ -486,13 +482,14 @@ impl TensorDevice {
         b: Operand<'_>,
         shape: &[usize],
     ) -> Result<ResidentTensor, TensorError> {
-        self.encode_kernel(encoder, TensorKernel::Elementwise(op), a, b, shape)
+        self.encode_kernel(encoder, &self.0.pipeline, op as u32, a, b, shape)
     }
 
     fn encode_kernel(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        kernel: TensorKernel,
+        pipeline: &wgpu::ComputePipeline,
+        mode: u32,
         a: Operand<'_>,
         b: Operand<'_>,
         shape: &[usize],
@@ -507,16 +504,6 @@ impl TensorDevice {
         storage_limit((a.flags.size() / 4) as usize, &limits)?;
         storage_limit((b.flags.size() / 4) as usize, &limits)?;
         let [x, y, groups] = grid(layout.len(), &limits)?;
-        let (pipeline, mode) = match kernel {
-            TensorKernel::Elementwise(op) => (&self.0.pipeline, op as u32),
-            TensorKernel::ResidualAdd => {
-                let pipeline = self.0.residual_add.get_or_init(|| {
-                    elementwise_pipeline(device, &self.0.layout, &source(), "residual_add")
-                });
-                let packed = a.layout.is_contiguous() && b.layout.is_contiguous();
-                (pipeline, u32::from(packed))
-            }
-        };
         let mut meta = vec![
             layout.len() as u32,
             layout.rank() as u32,
@@ -649,18 +636,23 @@ impl TensorDevice {
         let mut encoder = context.device().create_command_encoder(&Default::default());
         let prepared: Vec<_> = tensors
             .iter()
-            .map(|tensor| {
-                if tensor.layout.is_contiguous() {
-                    Ok((*tensor).clone())
-                } else {
-                    tensor.apply_into(&mut encoder, ElementwiseOp::Identity, None)
-                }
-            })
+            .map(|tensor| tensor.snapshot_source(&mut encoder))
             .collect::<Result<_, TensorError>>()?;
         let mut spans = Vec::with_capacity(prepared.len() * 2);
-        for tensor in &prepared {
+        for (tensor, _) in &prepared {
             spans.push((tensor.values(), tensor.layout.offset(), tensor.layout.len()));
-            spans.push((tensor.flags(), 0, 1));
+        }
+        // All-or-error: one copy per effective guard suffices. Views sharing
+        // values can have different guards, and vice versa. All remain live
+        // in prepared while comparing their addresses.
+        let mut seen = std::collections::HashSet::with_capacity(prepared.len());
+        let mut guard_words = Vec::with_capacity(prepared.len());
+        for (tensor, words) in &prepared {
+            let flags = tensor.flags();
+            if seen.insert(std::ptr::from_ref(flags)) {
+                spans.push((flags, 0, *words));
+                guard_words.push(*words);
+            }
         }
         let batch = runtime::ReadbackBatch::<u32>::encode_spans(
             context,
@@ -671,7 +663,11 @@ impl TensorDevice {
         if !tensors.is_empty() {
             context.queue().submit(Some(encoder.finish()));
         }
-        Ok(TensorReadbackBatch { batch, layouts })
+        Ok(TensorReadbackBatch {
+            batch,
+            layouts,
+            guard_words,
+        })
     }
 }
 
@@ -814,9 +810,19 @@ impl ResidentTensor {
         if self.layout.shape() != rhs.layout.shape() {
             return Err(TensorError::Operands);
         }
+        let kernels = &self.device.0;
+        let pipeline = kernels.residual_add.get_or_init(|| {
+            elementwise_pipeline(
+                kernels.runtime.context().device(),
+                &kernels.layout,
+                &source(),
+                "residual_add",
+            )
+        });
         self.device.encode_kernel(
             encoder,
-            TensorKernel::ResidualAdd,
+            pipeline,
+            u32::from(self.layout.is_contiguous() && rhs.layout.is_contiguous()),
             self.into(),
             rhs.into(),
             self.layout.shape(),
@@ -890,23 +896,66 @@ impl ResidentTensor {
     }
 
     pub fn contiguous(&self) -> Result<Self, TensorError> {
-        if self.layout.is_contiguous() && self.layout.offset() == 0 {
-            Ok(self.clone())
-        } else {
-            self.apply(ElementwiseOp::Identity, None)
+        if self.layout.is_contiguous() && self.layout.offset() == 0 && self.flags().size() == 4 {
+            return Ok(self.clone());
         }
+        let context = self.device.runtime().context();
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let result = self.contiguous_into(&mut encoder)?;
+        context.queue().submit(Some(encoder.finish()));
+        Ok(result)
     }
 
-    /// Pack only if needed, within the caller's existing GPU submission.
+    /// Pack only if needed. Fixed-slot consumers (loss, clipping, convolution)
+    /// require both offset-zero values and a single complete validity word.
     pub(crate) fn contiguous_into(
         &self,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<Self, TensorError> {
         if self.layout.is_contiguous() && self.layout.offset() == 0 {
-            Ok(self.clone())
+            Ok(self.single_guard_into(encoder)?.into_owned())
         } else {
+            guard_word_count(self.flags().size())?;
             self.apply_into(encoder, ElementwiseOp::Identity, None)
         }
+    }
+
+    /// Preserve even strided views when only the guard needs packing. The
+    /// temporary alias is invalid until the reduction runs on this encoder.
+    pub(crate) fn single_guard_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<std::borrow::Cow<'_, Self>, TensorError> {
+        let flags = self.flags();
+        let words = guard_word_count(flags.size())?;
+        if words == 1 {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let gpu = self.device.runtime().context().device();
+        storage_limit(words, &gpu.limits())?;
+        let validation = Shared::new(runtime::upload_slice(
+            gpu,
+            "tensor.reduced_guard",
+            &[INVALID_TENSOR_FLAG],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )?);
+        let capture = self
+            .device
+            .0
+            .guard_capture
+            .get_or_init(|| guard_capture::GuardCapture::new(gpu));
+        let binding = capture.bind(gpu, flags, &validation);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("tensor.reduce_guard"),
+                timestamp_writes: None,
+            });
+            capture.encode_in_pass(&mut pass, &binding);
+        }
+        Ok(std::borrow::Cow::Owned(Self {
+            validation: Some(validation),
+            ..self.clone()
+        }))
     }
 
     pub(crate) fn require_context(&self, context: &WgpuContext) -> Result<(), TensorError> {
@@ -926,22 +975,34 @@ impl ResidentTensor {
         self.validation.as_ref().unwrap_or(&self.storage.flags)
     }
 
+    fn snapshot_source(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<(std::borrow::Cow<'_, Self>, usize), TensorError> {
+        let words = guard_word_count(self.flags().size())?;
+        if self.layout.is_contiguous() {
+            return Ok((std::borrow::Cow::Borrowed(self), words));
+        }
+        // Identity packing consumes every source word and produces its own guard.
+        let packed = self.apply_into(encoder, ElementwiseOp::Identity, None)?;
+        let words = guard_word_count(packed.flags().size())?;
+        Ok((std::borrow::Cow::Owned(packed), words))
+    }
+
     /// Capture logical values and validity now; awaiting does not re-read the source.
     pub fn snapshot(&self) -> Result<TensorReadback, TensorError> {
-        let packed = if self.layout.is_contiguous() {
-            self.clone()
-        } else {
-            self.contiguous()?
-        };
         let context = self.device.runtime().context();
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let (packed, guard_words) = self.snapshot_source(&mut encoder)?;
+        let layout = NdLayout::contiguous(self.layout.shape())?;
         let len = self.layout.len();
         let staging = runtime::empty_buffer::<u32>(
             context.device(),
             "tensor.snapshot",
-            len.checked_add(1).ok_or(TensorError::Limit("readback"))?,
+            len.checked_add(guard_words)
+                .ok_or(TensorError::Limit("readback"))?,
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         )?;
-        let mut encoder = context.device().create_command_encoder(&Default::default());
         if len > 0 {
             encoder.copy_buffer_to_buffer(
                 packed.values(),
@@ -951,11 +1012,13 @@ impl ResidentTensor {
                 len as u64 * 4,
             );
         }
-        encoder.copy_buffer_to_buffer(packed.flags(), 0, &staging, len as u64 * 4, 4);
+        let flags = packed.flags();
+        encoder.copy_buffer_to_buffer(flags, 0, &staging, len as u64 * 4, flags.size());
         context.queue().submit(Some(encoder.finish()));
         Ok(TensorReadback {
             staging: runtime::ReadbackLease::unpooled(staging),
-            layout: NdLayout::contiguous(self.layout.shape())?,
+            layout,
+            guard_words,
             context: context.clone(),
         })
     }
@@ -972,6 +1035,7 @@ pub(crate) fn guard_word_count(bytes: u64) -> Result<usize, TensorError> {
 pub struct TensorReadbackBatch {
     batch: runtime::ReadbackBatch<u32>,
     layouts: Vec<NdLayout>,
+    guard_words: Vec<usize>,
 }
 
 impl TensorReadbackBatch {
@@ -983,25 +1047,36 @@ impl TensorReadbackBatch {
         self.batch.staging_buffer_count()
     }
 
-    fn decode(words: Vec<Vec<u32>>, layouts: &[NdLayout]) -> Result<Vec<Vec<f32>>, TensorError> {
-        if !words.len().is_multiple_of(2) || words.len() / 2 != layouts.len() {
+    fn decode(
+        words: Vec<Vec<u32>>,
+        layouts: &[NdLayout],
+        guard_words: &[usize],
+    ) -> Result<Vec<Vec<f32>>, TensorError> {
+        if layouts.is_empty() != guard_words.is_empty()
+            || guard_words.len() > layouts.len()
+            || layouts.len().checked_add(guard_words.len()) != Some(words.len())
+        {
             return Err(TensorError::Readback);
         }
+        for (flags, &expected) in words[layouts.len()..].iter().zip(guard_words) {
+            if expected == 0 || flags.len() != expected {
+                return Err(TensorError::Readback);
+            }
+            if flags.iter().any(|&word| word != 0) {
+                return Err(TensorError::NonFinite);
+            }
+        }
         words
-            .as_chunks::<2>()
-            .0
-            .iter()
+            .into_iter()
+            .take(layouts.len())
             .zip(layouts)
-            .map(|(pair, layout)| {
-                if pair[0].len() != layout.len() || pair[1].len() != 1 {
+            .map(|(values, layout)| {
+                if values.len() != layout.len() {
                     return Err(TensorError::Readback);
                 }
-                if pair[1][0] != 0 {
-                    return Err(TensorError::NonFinite);
-                }
-                let values: Vec<_> = pair[0]
-                    .iter()
-                    .map(|&bits| f32::from_bits(u32::from_le(bits)))
+                let values: Vec<_> = values
+                    .into_iter()
+                    .map(|bits| f32::from_bits(u32::from_le(bits)))
                     .collect();
                 if !values.iter().all(|value| value.is_finite()) {
                     return Err(TensorError::NonFinite);
@@ -1013,18 +1088,23 @@ impl TensorReadbackBatch {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(self) -> Result<Vec<Vec<f32>>, TensorError> {
-        Self::decode(self.batch.read()?, &self.layouts)
+        Self::decode(self.batch.read()?, &self.layouts, &self.guard_words)
     }
 
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(self) -> Result<Vec<Vec<f32>>, TensorError> {
-        Self::decode(self.batch.read_async().await?, &self.layouts)
+        Self::decode(
+            self.batch.read_async().await?,
+            &self.layouts,
+            &self.guard_words,
+        )
     }
 }
 
 pub struct TensorReadback {
     staging: runtime::ReadbackLease,
     layout: NdLayout,
+    guard_words: usize,
     context: WgpuContext,
 }
 
@@ -1032,15 +1112,18 @@ impl TensorReadback {
     pub fn layout(&self) -> &NdLayout {
         &self.layout
     }
-    fn decode(bytes: &[u8], len: usize) -> Result<Vec<f32>, TensorError> {
-        if bytes.len() != (len + 1) * 4 {
+    fn decode(bytes: &[u8], len: usize, guard_words: usize) -> Result<Vec<f32>, TensorError> {
+        if guard_words == 0
+            || len.checked_add(guard_words).and_then(|n| n.checked_mul(4)) != Some(bytes.len())
+        {
             return Err(TensorError::Readback);
         }
-        if u32::from_le_bytes(bytes[len * 4..].try_into().unwrap()) != 0 {
+        let (values, guards) = bytes.split_at(len * 4);
+        if guards.iter().any(|&byte| byte != 0) {
             return Err(TensorError::NonFinite);
         }
         #[allow(clippy::chunks_exact_to_as_chunks)]
-        let values: Vec<f32> = bytes[..len * 4]
+        let values: Vec<f32> = values
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
@@ -1056,7 +1139,7 @@ impl TensorReadback {
             std::time::Duration::from_secs(30),
             "tensor.snapshot",
         )?;
-        Self::decode(&bytes, self.layout.len())
+        Self::decode(&bytes, self.layout.len(), self.guard_words)
     }
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(self) -> Result<Vec<f32>, TensorError> {
@@ -1064,9 +1147,13 @@ impl TensorReadback {
             .staging
             .read_async(self.context, "tensor.snapshot")
             .await?;
-        Self::decode(&bytes, self.layout.len())
+        Self::decode(&bytes, self.layout.len(), self.guard_words)
     }
 }
 
 #[cfg(test)]
+mod readback_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod update_guards;

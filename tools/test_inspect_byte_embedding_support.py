@@ -107,13 +107,26 @@ class SupportTests(unittest.TestCase):
     def test_sign_change_requires_two_nonzero_binary32_first_moments(self):
         args = fixture()
         a, b = (r["cases"][0]["optimizer_state"]["slots"][0]["first"] for r in args[2:])
-        a[2:4], b[2:4] = [-0.0, -(2.0**-150)], [0.0, 2.0**-150]
+        # Signed zero and a negative subnormal versus zero are word
+        # differences, not two nonzero moments of opposite sign.
+        a[2:4], b[2:4] = [-0.0, -(2.0**-149)], [0.0, 0.0]
+        a[4], b[4] = -(2.0**-149), 2.0**-149
         a[6:8], b[6:8] = [-0.25, 1.0], [0.25, 1.0 + 2.0**-25]
         groups = inspect.compare(*args, 0)["token_rows"]
         self.assertEqual(groups["first_only"]["different_first"], 2)
         self.assertEqual(groups["first_only"]["opposite_nonzero_first"], 0)
+        self.assertEqual(groups["both"]["opposite_nonzero_first"], 1)
         self.assertEqual(groups["second_only"]["different_first"], 1)
         self.assertEqual(groups["second_only"]["opposite_nonzero_first"], 1)
+
+    def test_rejects_underflow_before_counting_sign_changes(self):
+        for arm in (2, 3):
+            for value in (-(2.0**-150), 2.0**-150):
+                with self.subTest(arm=arm, value=value):
+                    args = fixture()
+                    args[arm]["cases"][0]["optimizer_state"]["slots"][0]["first"][2] = value
+                    with self.assertRaisesRegex(ValueError, "optimizer moment underflows"):
+                        inspect.compare(*args, 0)
 
     def test_identical_v9_is_not_a_resume_verdict(self):
         result = inspect.compare(*fixture(9), 0)
