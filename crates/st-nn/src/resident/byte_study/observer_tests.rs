@@ -426,6 +426,10 @@ fn retained_boundary_keeps_real_study_errors_before_and_after_capture() {
             assert!(rejected.summary.scalar_guard_clear);
             let ce = rejected.summary.cross_entropy.unwrap();
             assert_eq!((ce.local, ce.prediction, ce.target), (0, 0, 0));
+            let graph = rejected.summary.graph.unwrap();
+            assert_eq!(graph.first_stage | graph.later_stages | graph.prediction, 0);
+            assert_eq!(graph.tail, [0; 4]);
+            assert!(context.to_string().contains("graph_prediction=0x0"));
             assert!(context.to_string().contains("byte study case 1, update 1:"));
             assert!(matches!(
                 context.source().and_then(

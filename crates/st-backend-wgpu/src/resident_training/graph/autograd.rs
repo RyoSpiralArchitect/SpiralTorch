@@ -5,6 +5,7 @@ use crate::resident_training::parameters::ParameterVersion as ParameterState;
 mod cotangent;
 mod diagnostic;
 mod diagnostic_values;
+mod forward_loss;
 mod learner;
 mod normalized_linear_trace;
 mod outputs;
@@ -16,6 +17,7 @@ pub use diagnostic::{
     GraphForwardDiagnostic, GraphForwardDiagnosticReadback, GRAPH_FORWARD_DIAGNOSTIC_MAX_BYTES,
 };
 pub use diagnostic_values::ForwardValueSource;
+pub use forward_loss::GraphCrossEntropy;
 pub use learner::{
     GraphGradientAccumulator, GraphGradientBatch, GraphUpdateReadback, ResidentGraphLearner,
 };

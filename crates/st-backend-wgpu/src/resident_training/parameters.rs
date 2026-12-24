@@ -641,7 +641,7 @@ impl ResidentParameterUpdate {
         &self,
         scalar: &ResidentTensor,
     ) -> Result<ResidentParameterScalarReadback, TrainingError> {
-        self.snapshot_scalar(scalar, None)
+        self.snapshot_scalar(scalar, None, None)
     }
 
     /// Like [`Self::snapshot_with_scalar`], but also freeze the three words
@@ -656,13 +656,27 @@ impl ResidentParameterUpdate {
         &self,
         loss: &ResidentLoss,
     ) -> Result<ResidentParameterScalarReadback, TrainingError> {
-        self.snapshot_scalar(loss.value(), loss.ce_guards.as_deref())
+        self.snapshot_scalar(loss.value(), loss.ce_guards.as_deref(), None)
+    }
+
+    pub(super) fn snapshot_graph_loss(
+        &self,
+        loss: &ResidentLoss,
+        forward: &wgpu::Buffer,
+        prediction: &wgpu::Buffer,
+    ) -> Result<ResidentParameterScalarReadback, TrainingError> {
+        self.snapshot_scalar(
+            loss.value(),
+            loss.ce_guards.as_deref(),
+            Some((forward, prediction)),
+        )
     }
 
     fn snapshot_scalar(
         &self,
         scalar: &ResidentTensor,
         ce: Option<&wgpu::Buffer>,
+        graph: Option<(&wgpu::Buffer, &wgpu::Buffer)>,
     ) -> Result<ResidentParameterScalarReadback, TrainingError> {
         let context = self.device.runtime().context();
         scalar.require_context(context)?;
@@ -676,20 +690,37 @@ impl ResidentParameterUpdate {
         let value = (scalar.values(), scalar.layout().offset(), 1);
         let guard = (scalar.flags(), 0, guard_words);
         let retired = (&*self.guard, 0, 1);
-        let (layout, spans): (_, &[_]) = match ce {
-            Some(source) => {
-                if guard_words != 1 || source.size() != 12 {
+        let (layout, spans): (_, &[_]) = match (ce, graph) {
+            (Some(source), _) if guard_words != 1 || source.size() != 12 => {
+                return Err(TrainingError::InvalidReadback);
+            }
+            (Some(source), Some((forward, prediction))) => {
+                let count = crate::resident_tensor::guard_word_count(forward.size())?;
+                if count < 5 || prediction.size() != 4 {
                     return Err(TrainingError::InvalidReadback);
                 }
                 (
-                    ScalarSnapshotLayout::CrossEntropy,
-                    &[receipt, value, guard, retired, (source, 0, 3)],
+                    ScalarSnapshotLayout::GraphCrossEntropy(count),
+                    &[
+                        receipt,
+                        value,
+                        guard,
+                        retired,
+                        (source, 0, 3),
+                        (forward, 0, count),
+                        (prediction, 0, 1),
+                    ],
                 )
             }
-            None => (
+            (Some(source), None) => (
+                ScalarSnapshotLayout::CrossEntropy,
+                &[receipt, value, guard, retired, (source, 0, 3)],
+            ),
+            (None, None) => (
                 ScalarSnapshotLayout::Scalar(guard_words),
                 &[receipt, value, guard, retired],
             ),
+            (None, Some(_)) => return Err(TrainingError::InvalidReadback),
         };
         let mut encoder = context.device().create_command_encoder(&Default::default());
         let batch = runtime::ReadbackBatch::encode_spans(
@@ -732,6 +763,43 @@ fn validate_retired_update(
     validate_update(bytemuck::cast_slice(receipt), submission)
 }
 
+/// Summary of the saved graph prefix and the independent prediction word.
+/// Only forward slots are included; not the VJP or its visit masks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForwardGuardSummary {
+    pub stages: usize,
+    /// Slot zero can also carry a parameter guard.
+    pub first_stage: u32,
+    /// OR of all subsequent stages, zero for a one-stage graph.
+    pub later_stages: u32,
+    /// Four trailing slots in graph order, including inherited input at index 1.
+    pub tail: [u32; 4],
+    pub prediction: u32,
+}
+
+impl ForwardGuardSummary {
+    fn decode(count: usize, prefix: &[u32], prediction: &[u32]) -> Result<Self, TrainingError> {
+        let &[word] = prediction else {
+            return Err(TrainingError::InvalidReadback);
+        };
+        if count < 5 || prefix.len() != count {
+            return Err(TrainingError::InvalidReadback);
+        }
+        let (stages, tail) = prefix.split_at(count - 4);
+        Ok(Self {
+            stages: stages.len(),
+            first_stage: u32::from_le(stages[0]),
+            later_stages: u32::from_le(stages[1..].iter().fold(0, |a, b| a | b)),
+            tail: std::array::from_fn(|i| u32::from_le(tail[i])),
+            prediction: u32::from_le(word),
+        })
+    }
+
+    fn is_clear(self) -> bool {
+        self.first_stage | self.later_stages | self.prediction == 0 && self.tail == [0; 4]
+    }
+}
+
 /// Observations from a frozen rejection receipt after structural validation.
 /// These are reported flags, not independent evidence of the numerical cause.
 /// A shared guard can mark several slots; this does not localize the producer
@@ -749,8 +817,10 @@ pub struct ParameterRejectionSummary {
     pub scalar_guard_clear: bool,
     pub output_guard_clear: bool,
     /// Present only for cross entropy captured with
-    /// [`ResidentParameterUpdate::snapshot_with_loss`].
+    /// [`ResidentParameterUpdate::snapshot_with_loss`] or a graph CE receipt.
     pub cross_entropy: Option<CrossEntropyGuardWords>,
+    /// Present only for [`super::graph::ResidentGraphAutograd::snapshot_update_with_ce`].
+    pub graph: Option<ForwardGuardSummary>,
 }
 
 impl std::fmt::Display for ParameterRejectionSummary {
@@ -764,6 +834,10 @@ impl std::fmt::Display for ParameterRejectionSummary {
         if let Some(ce) = self.cross_entropy {
             write!(f, ", {ce}")?;
         }
+        if let Some(g) = self.graph {
+            write!(f, ", graph_stages={}, graph_first={:#x}, graph_later={:#x}, graph_tail=[{:#x}, {:#x}, {:#x}, {:#x}], graph_prediction={:#x}",
+                   g.stages, g.first_stage, g.later_stages, g.tail[0], g.tail[1], g.tail[2], g.tail[3], g.prediction)?;
+        }
         Ok(())
     }
 }
@@ -771,6 +845,7 @@ impl std::fmt::Display for ParameterRejectionSummary {
 enum ScalarSnapshotLayout {
     Scalar(usize),
     CrossEntropy,
+    GraphCrossEntropy(usize),
 }
 
 /// Frozen update acceptance and a finite scalar, with one map when the small
@@ -817,9 +892,19 @@ impl ResidentParameterScalarReadback {
         layout: ScalarSnapshotLayout,
         inspect: impl FnOnce(ParameterRejectionSummary),
     ) -> Result<(u64, f32), TrainingError> {
+        let mut graph = None;
         let (words, guard_words, cross_entropy) = match layout {
             ScalarSnapshotLayout::Scalar(n) => (words, n, None),
-            ScalarSnapshotLayout::CrossEntropy => {
+            ScalarSnapshotLayout::CrossEntropy | ScalarSnapshotLayout::GraphCrossEntropy(_) => {
+                let words = if let ScalarSnapshotLayout::GraphCrossEntropy(count) = layout {
+                    let [receipt @ .., prefix, prediction] = words else {
+                        return Err(TrainingError::InvalidReadback);
+                    };
+                    graph = Some(ForwardGuardSummary::decode(count, prefix, prediction)?);
+                    receipt
+                } else {
+                    words
+                };
                 let Some((source, receipt)) = words.split_last() else {
                     return Err(TrainingError::InvalidReadback);
                 };
@@ -848,12 +933,13 @@ impl ResidentParameterScalarReadback {
                     scalar_guard_clear: words[2].iter().all(|&word| word == 0),
                     output_guard_clear: words[3][0] == 0,
                     cross_entropy,
+                    graph,
                 });
             }
         })?;
         // A validated rejection above retains its original priority. Never
         // accept a clear summary that contradicts its own frozen inputs.
-        if cross_entropy.is_some_and(|ce| !ce.is_clear()) {
+        if cross_entropy.is_some_and(|ce| !ce.is_clear()) || graph.is_some_and(|g| !g.is_clear()) {
             return Err(TrainingError::InvalidReadback);
         }
         Ok(accepted)

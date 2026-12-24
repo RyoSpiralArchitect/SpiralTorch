@@ -152,10 +152,10 @@ pub struct ByteCorpusPreparedAdvance {
 #[cfg(feature = "wgpu")]
 impl ByteCorpusPreparedAdvance {
     /// Annotate a validated rejection with the 1-based request case and absolute
-    /// update, plus the three pre-capture CE guards in the original map. No data
-    /// or model values are included. A clear CE guard with nonzero inputs fails
-    /// closed. Also locate readback errors, including the first failed
-    /// validation batch when available. The original error remains the source.
+    /// update, plus the three CE guards and their prediction's graph guards in
+    /// the original map. No data or model values are included. A clear CE guard
+    /// with nonzero inputs fails closed. Also locate readback errors, including
+    /// the first failed validation batch when available. The original error remains the source.
     /// By default it is returned directly for callers that downcast it.
     pub fn with_rejection_context(mut self) -> Self {
         self.rejection_context = true;
@@ -1372,7 +1372,7 @@ impl ByteCorpusStudy {
                         ByteLmBatch::from_documents(&documents, selections, r.config.steps)?;
                     let resident = model.prepare_batch(&batch)?;
                     let tape = model.forward(&resident)?;
-                    let loss = tape.next_byte_loss(CrossEntropySpec::new(
+                    let head_ce = tape.next_byte_graph_loss(CrossEntropySpec::new(
                         ClassReduction::Mean,
                         -100,
                         0.,
@@ -1382,7 +1382,7 @@ impl ByteCorpusStudy {
                         at.update,
                         model,
                         &tape,
-                        loss.prediction_gradient(),
+                        head_ce.loss().prediction_gradient(),
                     )?;
                     let update = match (&adamw_steps, gradient_clip) {
                         (Some(steps), Some(clip)) => {
@@ -1405,13 +1405,13 @@ impl ByteCorpusStudy {
                             },
                         )?;
                     }
-                    Ok((update, loss, (gradients, tape, resident)))
+                    Ok((update, head_ce, (gradients, tape, resident)))
                 },
-                async |model, at, (update, loss, submitted_values)| {
+                async |model, at, (update, head_ce, submitted_values)| {
                     let receipt = if rejection_context {
-                        update.snapshot_with_loss(&loss)?
+                        model.snapshot_training_ce(&update, &head_ce)?
                     } else {
-                        update.snapshot_with_scalar(loss.value())?
+                        update.snapshot_with_scalar(head_ce.loss().value())?
                     };
                     let mut evidence = None;
                     let result = receipt

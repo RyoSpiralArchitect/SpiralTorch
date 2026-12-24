@@ -9,10 +9,10 @@ use st_backend_wgpu::{
         ResidentTensor, TensorDevice, TensorError as GpuTensorError,
     },
     resident_training::{
-        graph::{GraphForward, GraphGradients, ResidentGraphAutograd},
+        graph::{GraphCrossEntropy, GraphForward, GraphGradients, ResidentGraphAutograd},
         parameters::{
-            ResidentParameterGradients, ResidentParameterSnapshot, ResidentParameterUpdate,
-            ResidentParameters,
+            ResidentParameterGradients, ResidentParameterScalarReadback, ResidentParameterSnapshot,
+            ResidentParameterUpdate, ResidentParameters,
         },
         TrainingError,
     },
@@ -116,10 +116,15 @@ impl ResidentByteDecoderForward {
     }
     /// The shifted labels are captured from this forward's own byte batch.
     pub fn next_byte_loss(&self, spec: CrossEntropySpec) -> Result<ResidentLoss, InferenceError> {
+        Ok(self.next_byte_graph_loss(spec)?.into_loss())
+    }
+
+    pub(in crate::resident) fn next_byte_graph_loss(
+        &self,
+        spec: CrossEntropySpec,
+    ) -> Result<GraphCrossEntropy, InferenceError> {
         require_uncommitted_route()?;
-        Ok(self
-            .prediction()
-            .cross_entropy_with_logits(&self.targets, spec)?)
+        Ok(self.head.cross_entropy_with_logits(&self.targets, spec)?)
     }
 }
 
@@ -281,6 +286,14 @@ impl ByteDecoderPlan {
 }
 
 impl ResidentByteDecoder {
+    pub(in crate::resident) fn snapshot_training_ce(
+        &self,
+        update: &ResidentParameterUpdate,
+        loss: &GraphCrossEntropy,
+    ) -> Result<ResidentParameterScalarReadback, TrainingError> {
+        self.head.snapshot_update_with_ce(update, loss)
+    }
+
     /// Retain a complete immutable model revision without submitting GPU
     /// commands or mapping memory. Call `snapshot()` on the returned handles
     /// later to copy it. This still extends GPU resource lifetimes.

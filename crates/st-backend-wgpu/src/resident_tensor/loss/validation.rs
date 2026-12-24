@@ -1,8 +1,8 @@
 //! Validate reduced CE values and their immutable guard inputs in one snapshot.
 use super::*;
 
-/// Raw cross-entropy guard inputs before their final OR. A nonzero word
-/// may also mean missing work or a missing copy, not a numerical error.
+/// Raw cross-entropy guard inputs at publication. Nonzero words can also
+/// mean missing work, not a numerical error. Each starts at `u32::MAX`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CrossEntropyGuardWords {
     /// Outstanding visits (mask or count) and sticky invalid bit.

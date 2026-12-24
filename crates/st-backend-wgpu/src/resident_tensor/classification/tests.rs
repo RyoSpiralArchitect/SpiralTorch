@@ -1,15 +1,24 @@
 use super::*;
 
 fn device() -> Option<TensorDevice> {
-    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
-        return None;
-    }
-    let (runtime, _) = runtime::ensure_default_runtime_blocking("tensor.ce.tests").unwrap();
-    assert_ne!(runtime.adapter_info().device_type, wgpu::DeviceType::Cpu);
+    let runtime = runtime::resident_test_runtime("tensor.ce.tests")?;
     Some(TensorDevice::new(runtime).unwrap())
 }
 fn read(tensor: &ResidentTensor) -> Vec<f32> {
     tensor.snapshot().unwrap().read().unwrap()
+}
+fn guarded(tensor: &ResidentTensor, words: &[u32]) -> ResidentTensor {
+    let flags = runtime::upload_slice(
+        tensor.device().runtime().context().device(),
+        "test.ce.upstream",
+        words,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    )
+    .unwrap();
+    ResidentTensor {
+        validation: Some(Shared::new(flags)),
+        ..tensor.clone()
+    }
 }
 fn close(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
@@ -22,13 +31,15 @@ fn close(actual: &[f32], expected: &[f32]) {
 }
 #[test]
 fn shader_parses_and_validates_without_a_runtime() {
-    let module = naga::front::wgsl::parse_str(&classification_shader()).unwrap();
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    )
-    .validate(&module)
-    .unwrap();
+    for shader in [classification_shader(), guard_shader()] {
+        let module = naga::front::wgsl::parse_str(&shader).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
 }
 
 #[test]
@@ -92,8 +103,6 @@ fn missing_classification_work_invalidates_both_zero_outputs() {
     ] {
         let spec = CrossEntropySpec::new(reduction, -100, 0.).unwrap();
         let mut omissions: Vec<fn(&mut LossPasses)> = vec![
-            |p| p.inherit_prediction = false,
-            |p| p.inherit_target = false,
             |p| p.labels[0] -= 1,
             |p| p.rows[0] -= 1,
             |p| p.capture = false,
@@ -105,8 +114,18 @@ fn missing_classification_work_invalidates_both_zero_outputs() {
         if reduction != ClassReduction::None {
             omissions.push(|p| p.reduce = false);
         }
-        for omit in omissions {
-            let pair = x.cross_entropy_with_passes(&y, spec, omit).unwrap();
+        // Guard inheritance is now a required binding, not a skippable
+        // copy. Exercise each pending input through the real binding path.
+        let pending = [
+            guarded(&x, &[INVALID_TENSOR_FLAG]).cross_entropy_with_logits(&y, spec),
+            x.cross_entropy_with_logits(&guarded(&y, &[INVALID_TENSOR_FLAG]), spec),
+        ];
+        for result in pending.into_iter().chain(
+            omissions
+                .into_iter()
+                .map(|omit| x.cross_entropy_with_passes(&y, spec, omit)),
+        ) {
+            let pair = result.unwrap();
             for tensor in [pair.value(), pair.prediction_gradient()] {
                 assert!(matches!(
                     tensor.snapshot().unwrap().read(),
@@ -144,13 +163,12 @@ fn rejected_loss_snapshot_keeps_original_ce_guard_order_after_drop() {
         .enumerate()
     {
         let snapshot = {
-            let loss = x
-                .cross_entropy_with_passes(&y, spec, |p| match slot {
-                    0 => p.rows[0] = 0,
-                    1 => p.inherit_prediction = false,
-                    _ => p.inherit_target = false,
-                })
-                .unwrap();
+            let loss = match slot {
+                0 => x.cross_entropy_with_passes(&y, spec, |p| p.rows[0] = 0),
+                1 => guarded(&x, &[word]).cross_entropy_with_logits(&y, spec),
+                _ => x.cross_entropy_with_logits(&guarded(&y, &[word]), spec),
+            }
+            .unwrap();
             let mut owner = ResidentParameters::new(vec![x.clone()]).unwrap();
             let grads = owner
                 .snapshot()
@@ -182,6 +200,55 @@ fn rejected_loss_snapshot_keeps_original_ce_guard_order_after_drop() {
 }
 
 #[test]
+fn publication_distinguishes_ordered_inputs_from_an_unwritten_capture() {
+    let Some(device) = device() else { return };
+    let x = device.upload(&[1, 1], &[0.]).unwrap();
+    let y = device.upload(&[1], &[0.]).unwrap();
+    let spec = CrossEntropySpec::new(ClassReduction::Mean, -100, 0.).unwrap();
+    let shared = guarded(&x, &[8]);
+    for (prediction, target, capture, expected) in [
+        (guarded(&x, &[4]), guarded(&y, &[9]), true, [0, 4, 9]),
+        (
+            shared.clone(),
+            shared.reshape(&[1]).unwrap(),
+            true,
+            [0, 8, 8],
+        ),
+        (
+            guarded(&x, &[0, 1]),
+            y.clone(),
+            true,
+            [0, INVALID_TENSOR_FLAG, 0],
+        ),
+        (
+            x.clone(),
+            guarded(&y, &[0, 0, 1]),
+            true,
+            [0, 0, INVALID_TENSOR_FLAG],
+        ),
+        (x, y, false, [u32::MAX; 3]),
+    ] {
+        let pair = prediction
+            .cross_entropy_with_passes(&target, spec, |p| p.capture = capture)
+            .unwrap();
+        assert!(matches!(
+            pair.prediction_gradient().snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+        let item = pair.into_cross_entropy_scalar().unwrap();
+        let mut observed = None;
+        let result = pollster::block_on(loss::CrossEntropyScalar::read_batch(&[item], |i| {
+            observed = Some(i)
+        }));
+        assert!(matches!(result, Err(TensorError::NonFinite)));
+        let issue = observed.unwrap();
+        assert_eq!(issue.guard, INVALID_TENSOR_FLAG);
+        let g = issue.sources;
+        assert_eq!([g.local, g.prediction, g.target], expected);
+    }
+}
+
+#[test]
 fn validation_batch_keeps_each_guard_after_dropping_the_loss_pair() {
     let Some(device) = device() else { return };
     let x = device.upload(&[1, 2], &[0., 1.]).unwrap();
@@ -193,7 +260,7 @@ fn validation_batch_keeps_each_guard_after_dropping_the_loss_pair() {
     let result = pollster::block_on(loss::CrossEntropyScalar::read_batch(&items, |_| panic!()));
     assert_eq!(result.unwrap(), expected);
     let bad = x
-        .cross_entropy_with_passes(&y, spec, |p| p.inherit_target = false)
+        .cross_entropy_with_logits(&guarded(&y, &[INVALID_TENSOR_FLAG]), spec)
         .unwrap();
     items.push(bad.into_cross_entropy_scalar().unwrap());
     let mut observed = None;

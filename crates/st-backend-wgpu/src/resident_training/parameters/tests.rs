@@ -484,6 +484,7 @@ fn rejected_scalar_summary_is_bound_to_the_complete_receipt() {
             scalar_guard_clear: false,
             output_guard_clear: true,
             cross_entropy: None,
+            graph: None,
         }
     );
     words[1][0] = f32::NAN.to_bits().to_le();
@@ -652,6 +653,100 @@ fn ce_acceptance_requires_clear_sources_and_clear_summary() {
         read(&words),
         Err(TrainingError::Tensor(TensorError::NonFinite))
     ));
+}
+
+#[test]
+fn graph_ce_requires_the_complete_prefix_and_independent_prediction() {
+    let words = [
+        [PREPARED | COMMITTED, 1, PREPARED].map(u32::to_le).to_vec(),
+        vec![1.25f32.to_bits().to_le()],
+        vec![0],
+        vec![0],
+        vec![0; 3],
+        vec![0; 6],
+        vec![0],
+    ];
+    let read = |data: &[Vec<u32>], n| {
+        ResidentParameterScalarReadback::decode_observing_rejection(
+            data,
+            &ParameterSubmission::sgd(1, 3),
+            ScalarSnapshotLayout::GraphCrossEntropy(n),
+            |_| panic!("no verified rejection"),
+        )
+    };
+    assert_eq!(read(&words, 6).unwrap(), (3, 1.25));
+    for (slot, word) in words.iter().enumerate() {
+        for size in [word.len() - 1, word.len() + 1] {
+            let mut malformed = words.clone();
+            malformed[slot].resize(size, 0);
+            assert!(matches!(
+                read(&malformed, 6),
+                Err(TrainingError::InvalidReadback)
+            ));
+        }
+        assert!(matches!(
+            read(&words[..slot], 6),
+            Err(TrainingError::InvalidReadback)
+        ));
+    }
+    for slot in 4..=6 {
+        for i in 0..words[slot].len() {
+            let mut bad = words.clone();
+            bad[slot][i] = 1u32.to_le();
+            assert!(matches!(read(&bad, 6), Err(TrainingError::InvalidReadback)));
+        }
+    }
+    let mut too_short = words.clone();
+    too_short[5].resize(4, 0);
+    assert!(matches!(
+        read(&too_short, 4),
+        Err(TrainingError::InvalidReadback)
+    ));
+    assert!(matches!(
+        read(&words, usize::MAX),
+        Err(TrainingError::InvalidReadback)
+    ));
+}
+
+#[test]
+fn graph_ce_preserves_rejection_priority_and_independent_sources() {
+    let bad = INVALID_TENSOR_FLAG;
+    for (stages, raw, expected) in [(1, vec![1], 0), (2, vec![1, 2], 2), (3, vec![1, 2, 4], 6)] {
+        let mut prefix = raw;
+        prefix.extend([8u32, 16, 32, 64]);
+        let words = [
+            [PREPARED | COMMITTED | bad, 1, PREPARED | bad]
+                .map(u32::to_le)
+                .to_vec(),
+            vec![0],
+            vec![bad.to_le()],
+            vec![0],
+            vec![0, bad.to_le(), 0],
+            prefix.into_iter().map(u32::to_le).collect(),
+            vec![0],
+        ];
+        let mut observed = None;
+        let result = ResidentParameterScalarReadback::decode_observing_rejection(
+            &words,
+            &ParameterSubmission::sgd(1, 2),
+            ScalarSnapshotLayout::GraphCrossEntropy(stages + 4),
+            |summary| observed = Some(summary),
+        );
+        assert!(matches!(result, Err(TrainingError::Rejected { stage: 0, flags }) if flags == bad));
+        let summary = observed.unwrap();
+        assert_eq!(summary.cross_entropy.unwrap().prediction, bad);
+        assert_eq!(
+            summary.graph,
+            Some(ForwardGuardSummary {
+                stages,
+                first_stage: 1,
+                later_stages: expected,
+                tail: [8, 16, 32, 64],
+                prediction: 0,
+            })
+        );
+        assert_eq!(summary.to_string().lines().count(), 1);
+    }
 }
 
 #[test]
