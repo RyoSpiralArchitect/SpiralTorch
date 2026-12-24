@@ -65,6 +65,10 @@ pub(crate) struct AttentionVjpKernels {
 
 impl AttentionVjpKernels {
     fn new(gpu: &wgpu::Device) -> Self {
+        Self::from_source(gpu, shader_source())
+    }
+
+    fn from_source(gpu: &wgpu::Device, source: String) -> Self {
         let layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("attention.vjp.bindings"),
             entries: &(0..9)
@@ -93,7 +97,7 @@ impl AttentionVjpKernels {
         });
         let module = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("attention.vjp.shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let pipelines = ["statistics", "query_pullback", "key_value_pullback"].map(|entry_point| {
             gpu.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -497,5 +501,7 @@ impl ResidentTensor {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod reduction;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

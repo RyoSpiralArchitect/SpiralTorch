@@ -12,13 +12,18 @@ fn classification_shader() -> String {
     .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
 }
 
+fn guard_shader() -> String {
+    include_str!("shaders/cross_entropy_guard.wgsl")
+        .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
+}
+
 #[derive(Debug)]
 pub(super) struct ClassificationKernels {
     layout: wgpu::BindGroupLayout,
     labels: wgpu::ComputePipeline,
     rows: wgpu::ComputePipeline,
     reduce: wgpu::ComputePipeline,
-    guard: guard_capture::GuardCapture,
+    guard: wgpu::ComputePipeline,
 }
 
 #[repr(C)]
@@ -57,8 +62,6 @@ fn pending_validation(rows: u32, reduction: ClassReduction) -> Result<Vec<u32>, 
 }
 
 struct LossPasses {
-    inherit_prediction: bool,
-    inherit_target: bool,
     labels: [u32; 2],
     rows: [u32; 2],
     reduce: bool,
@@ -115,7 +118,16 @@ impl ClassificationKernels {
             labels: pipeline("count_labels"),
             rows: pipeline("classify_rows"),
             reduce: pipeline("reduce_loss"),
-            guard: guard_capture::GuardCapture::new(device),
+            guard: device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("loss.ce.guard"),
+                layout: None,
+                module: &device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("loss.ce.guard"),
+                    source: wgpu::ShaderSource::Wgsl(guard_shader().into()),
+                }),
+                entry_point: "publish",
+                compilation_options: Default::default(),
+            }),
             layout,
         }
     }
@@ -177,6 +189,7 @@ impl ResidentTensor {
         let output_layout = NdLayout::contiguous(&output_shape)?;
         let value = ResidentTensor {
             storage: Shared::new(Storage {
+                residual: None,
                 values: runtime::empty_buffer::<f32>(
                     gpu,
                     "loss.ce.value",
@@ -207,13 +220,9 @@ impl ResidentTensor {
             &pending_validation(rows as u32, spec.reduction())?,
             usage,
         )?;
-        // All three slots start invalid until the summary and input copies run.
-        let validation = runtime::upload_slice(
-            gpu,
-            "loss.ce.validation",
-            &[INVALID_TENSOR_FLAG; 3],
-            usage | wgpu::BufferUsages::COPY_DST,
-        )?;
+        // A missing publication must not look like the normalized invalid
+        // bit that a graph prediction can actually supply.
+        let validation = runtime::upload_slice(gpu, "loss.ce.validation", &[u32::MAX; 3], usage)?;
         let ignore = spec.ignore_transport();
         let nll = spec.nll_scale();
         let uniform = spec.uniform_scale(classes)?;
@@ -263,11 +272,8 @@ impl ResidentTensor {
             layout: &kernels.layout,
             entries: &entries,
         });
-        let guard = kernels.guard.bind(gpu, &validation, gradient.flags());
         encoder.clear_buffer(&active, 0, None);
         let mut passes = LossPasses {
-            inherit_prediction: true,
-            inherit_target: true,
             labels: [label_grid[0], label_grid[1]],
             rows: [row_x, row_y],
             reduce: spec.reduction() != ClassReduction::None,
@@ -278,12 +284,6 @@ impl ResidentTensor {
             repeat_rows: false,
         };
         adjust(&mut passes);
-        if passes.inherit_prediction {
-            encoder.copy_buffer_to_buffer(prediction.flags(), 0, &validation, 4, 4);
-        }
-        if passes.inherit_target {
-            encoder.copy_buffer_to_buffer(target.flags(), 0, &validation, 8, 4);
-        }
         for (pipeline, [x, y]) in [
             (&kernels.labels, passes.labels),
             (&kernels.rows, passes.rows),
@@ -307,12 +307,31 @@ impl ResidentTensor {
             }
         }
         if passes.capture {
-            encoder.copy_buffer_to_buffer(&flags, 0, &validation, 0, 4);
+            // Read the same single-word guards that contiguous_into prepared.
+            // One invocation records the three raw words and publishes their
+            // decision; no blit of a guard through an intermediate buffer.
+            let sources = [
+                &flags,
+                prediction.flags(),
+                target.flags(),
+                &validation,
+                gradient.flags(),
+            ];
+            let guard = gpu.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("loss.ce.guard"),
+                layout: &kernels.guard.get_bind_group_layout(0),
+                entries: &std::array::from_fn::<_, 5, _>(|i| wgpu::BindGroupEntry {
+                    binding: i as u32,
+                    resource: sources[i].as_entire_binding(),
+                }),
+            });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("loss.ce.guard"),
                 timestamp_writes: None,
             });
-            kernels.guard.encode_in_pass(&mut pass, &guard);
+            pass.set_pipeline(&kernels.guard);
+            pass.set_bind_group(0, &guard, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
         }
         context.queue().submit(Some(encoder.finish()));
         Ok(loss::ResidentLoss {

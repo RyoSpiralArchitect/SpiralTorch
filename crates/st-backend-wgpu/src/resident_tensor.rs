@@ -106,6 +106,7 @@ struct Kernels {
     depthwise_vjp: std::sync::OnceLock<convolution::vjp::DepthwiseVjpKernels>,
     dense_convolution: std::sync::OnceLock<convolution::ConvolutionKernels>,
     dense_vjp: std::sync::OnceLock<convolution::dense_vjp::Conv2dVjpKernels>,
+    residual_check: std::sync::OnceLock<ResidualCheck>,
 }
 
 /// One reusable elementwise pipeline on an existing WGPU runtime. No device
@@ -124,6 +125,10 @@ pub(crate) fn substitute_ops(source: String) -> String {
     // Standalone kernels own one flag word. Graph pointwise kernels substitute
     // their metadata-selected stage slot before this shared expansion.
     let mut source = source
+        .replace(
+            "ELEMENTWISE_INDICES",
+            include_str!("resident_tensor/shaders/elementwise_indices.wgsl"),
+        )
         .replace("VISIT_GUARD", visit_guard::WGSL)
         .replace(
             "CHECKED_ROUNDED_ADD",
@@ -250,6 +255,46 @@ fn elementwise_pipeline(
     })
 }
 
+fn elementwise_layout(
+    device: &wgpu::Device,
+    count: u32,
+    writable: &[u32],
+) -> wgpu::BindGroupLayout {
+    let entries: Vec<_> = (0..count)
+        .map(|binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage {
+                    read_only: !writable.contains(&binding),
+                },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        })
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("tensor.layout"),
+        entries: &entries,
+    })
+}
+
+fn residual_check_source() -> String {
+    substitute_ops(include_str!("resident_tensor/shaders/residual_check.wgsl").to_owned())
+}
+
+#[derive(Debug)]
+struct ResidualCheck {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+enum ElementwiseKernel {
+    Plain(ElementwiseOp),
+    Residual,
+}
+
 impl TensorDevice {
     pub fn new(runtime: WgpuRuntime) -> Result<Self, TensorError> {
         let device = runtime.context().device();
@@ -262,24 +307,7 @@ impl TensorDevice {
         {
             return Err(TensorError::Limit("elementwise pipeline"));
         }
-        let entries: Vec<_> = (0..7)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage {
-                        read_only: ![2, 6].contains(&binding),
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("tensor.layout"),
-            entries: &entries,
-        });
+        let layout = elementwise_layout(device, 7, &[2, 6]);
         let pipeline = elementwise_pipeline(device, &layout, &source(), "main");
         Ok(Self(Shared::new(Kernels {
             layout,
@@ -303,6 +331,7 @@ impl TensorDevice {
             depthwise_vjp: std::sync::OnceLock::new(),
             dense_convolution: std::sync::OnceLock::new(),
             dense_vjp: std::sync::OnceLock::new(),
+            residual_check: std::sync::OnceLock::new(),
         })))
     }
 
@@ -337,6 +366,7 @@ impl TensorDevice {
         };
         Ok(ResidentTensor {
             storage: Shared::new(Storage {
+                residual: None,
                 values: runtime::empty_buffer::<f32>(
                     gpu,
                     "tensor.direct_output",
@@ -375,6 +405,7 @@ impl TensorDevice {
         let flags = runtime::upload_slice(device, "tensor.flags", &[0u32], usage)?;
         Ok(ResidentTensor {
             storage: Shared::new(Storage {
+                residual: None,
                 values,
                 flags: Shared::new(flags),
             }),
@@ -451,6 +482,7 @@ impl TensorDevice {
             .encode(context, encoder, &values, &flags, layout.len())?;
         Ok(ResidentTensor {
             storage: Shared::new(Storage {
+                residual: None,
                 values,
                 flags: Shared::new(flags),
             }),
@@ -482,14 +514,13 @@ impl TensorDevice {
         b: Operand<'_>,
         shape: &[usize],
     ) -> Result<ResidentTensor, TensorError> {
-        self.encode_kernel(encoder, &self.0.pipeline, op as u32, a, b, shape)
+        self.encode_kernel(encoder, ElementwiseKernel::Plain(op), a, b, shape)
     }
 
     fn encode_kernel(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        pipeline: &wgpu::ComputePipeline,
-        mode: u32,
+        kernel: ElementwiseKernel,
         a: Operand<'_>,
         b: Operand<'_>,
         shape: &[usize],
@@ -504,6 +535,29 @@ impl TensorDevice {
         storage_limit((a.flags.size() / 4) as usize, &limits)?;
         storage_limit((b.flags.size() / 4) as usize, &limits)?;
         let [x, y, groups] = grid(layout.len(), &limits)?;
+        let (mode, pipeline, verify) = match kernel {
+            ElementwiseKernel::Plain(op) => (op as u32, &self.0.pipeline, None),
+            ElementwiseKernel::Residual => {
+                let writer = self.0.residual_add.get_or_init(|| {
+                    elementwise_pipeline(device, &self.0.layout, &source(), "residual_add")
+                });
+                let check = self.0.residual_check.get_or_init(|| {
+                    let layout = elementwise_layout(device, 6, &[5]);
+                    let pipeline = elementwise_pipeline(
+                        device,
+                        &layout,
+                        &residual_check_source(),
+                        "verify_residual",
+                    );
+                    ResidualCheck { layout, pipeline }
+                });
+                (
+                    u32::from(a.layout.is_contiguous() && b.layout.is_contiguous()),
+                    writer,
+                    Some(check),
+                )
+            }
+        };
         let mut meta = vec![
             layout.len() as u32,
             layout.rank() as u32,
@@ -527,42 +581,91 @@ impl TensorDevice {
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         let values =
             runtime::empty_buffer::<f32>(device, "tensor.output", layout.len().max(1), usage)?;
-        let guard = visit_guard::VisitGuard::new(device, layout.len(), groups)?;
-        let buffers = [
-            a.values,
-            b.values,
-            &values,
-            &meta,
-            a.flags,
-            b.flags,
-            guard.binding(),
-        ];
-        let entries: Vec<_> = buffers
-            .iter()
-            .enumerate()
-            .map(|(i, buffer)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: buffer.as_entire_binding(),
-            })
-            .collect();
-        let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tensor.operands"),
-            layout: &self.0.layout,
-            entries: &entries,
-        });
-        {
+        let (guard, producer) = if verify.is_some() {
+            let (guard, producer) = visit_guard::VisitGuard::residual_pair(device, layout.len())?;
+            (guard, Some(producer))
+        } else {
+            (
+                visit_guard::VisitGuard::new(device, layout.len(), groups)?,
+                None,
+            )
+        };
+        let dispatch = |encoder: &mut wgpu::CommandEncoder,
+                        label: &'static str,
+                        layout: &wgpu::BindGroupLayout,
+                        pipeline: &wgpu::ComputePipeline,
+                        buffers: &[&wgpu::Buffer]| {
+            let entries: Vec<_> = buffers
+                .iter()
+                .enumerate()
+                .map(|(i, buffer)| wgpu::BindGroupEntry {
+                    binding: i as u32,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect();
+            let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout,
+                entries: &entries,
+            });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("tensor.elementwise"),
+                label: Some(label),
                 timestamp_writes: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &binding, &[]);
             pass.dispatch_workgroups(x, y, 1);
+        };
+        // A residual verifier must not be able to retire the writer's visits.
+        // Only a copy of the verifier's summary is published to consumers.
+        dispatch(
+            encoder,
+            "tensor.elementwise",
+            &self.0.layout,
+            pipeline,
+            &[
+                a.values,
+                b.values,
+                &values,
+                &meta,
+                a.flags,
+                b.flags,
+                producer.as_ref().unwrap_or_else(|| guard.binding()),
+            ],
+        );
+        if let (Some(check), Some(producer)) = (verify, &producer) {
+            dispatch(
+                encoder,
+                "tensor.residual.check",
+                &check.layout,
+                &check.pipeline,
+                &[
+                    a.values,
+                    b.values,
+                    &values,
+                    &meta,
+                    producer,
+                    guard.binding(),
+                ],
+            );
         }
         guard.finish(encoder);
-        let flags = guard.result;
+        let (flags, residual_visits) = match producer {
+            Some(writer) => guard.into_residual_parts(writer),
+            None => (guard.result, None),
+        };
+        let residual = residual_visits.map(|masks| {
+            Box::new(CompactResidual {
+                elements: layout.len(),
+                masks,
+            })
+        });
         Ok(ResidentTensor {
-            storage: Shared::new(Storage { values, flags }),
+            storage: Shared::new(Storage {
+                values,
+                flags,
+                residual,
+            }),
             layout,
             device: self.clone(),
             validation: None,
@@ -672,9 +775,16 @@ impl TensorDevice {
 }
 
 #[derive(Debug)]
+struct CompactResidual {
+    elements: usize,
+    masks: [wgpu::Buffer; 2],
+}
+
+#[derive(Debug)]
 struct Storage {
     values: wgpu::Buffer,
     flags: Shared<wgpu::Buffer>,
+    residual: Option<Box<CompactResidual>>,
 }
 
 /// No mutable buffer escapes this handle. Clones and views cannot be invalidated
@@ -699,12 +809,24 @@ impl ResidentTensor {
         Shared::ptr_eq(&self.storage, &other.storage)
     }
 
+    // A view can share values without covering the full sum or retaining
+    // its original validity. Do not attribute a producer mask to that view.
+    pub(crate) fn compact_residual_visits(&self) -> Option<&[wgpu::Buffer; 2]> {
+        let proof = self.storage.residual.as_ref()?;
+        (self.validation.is_none()
+            && self.layout.offset() == 0
+            && self.layout.is_contiguous()
+            && self.layout.len() == proof.elements)
+            .then_some(&proof.masks)
+    }
+
     /// Private recycling gate. No other tensor/view (or weak storage owner) can
     /// resurrect this version. Prepared operations must retain their input
     /// tensors until submission; already submitted reads precede reuse on the
     /// same queue. GPU flags are rewritten together with values, never separately.
     pub(crate) fn exclusively_owned(&mut self) -> bool {
         self.validation.is_none()
+            && self.storage.residual.is_none()
             && Shared::get_mut(&mut self.storage)
                 .is_some_and(|storage| Shared::get_mut(&mut storage.flags).is_some())
     }
@@ -788,8 +910,8 @@ impl ResidentTensor {
 
     /// Add equal-shaped residual branches in one submission, without broadcasting.
     ///
-    /// Unlike [`Self::add`], a peer lane checks each stored sum against a
-    /// recomputation after a workgroup barrier. A mismatch invalidates the
+    /// Unlike [`Self::add`], a peer lane in a separate read-only verification
+    /// pass recomputes each sum. A mismatch invalidates the
     /// output guard; submission alone does not prove numerical acceptance.
     pub fn residual_add(&self, rhs: &Self) -> Result<Self, TensorError> {
         let context = self.device.runtime().context();
@@ -810,19 +932,9 @@ impl ResidentTensor {
         if self.layout.shape() != rhs.layout.shape() {
             return Err(TensorError::Operands);
         }
-        let kernels = &self.device.0;
-        let pipeline = kernels.residual_add.get_or_init(|| {
-            elementwise_pipeline(
-                kernels.runtime.context().device(),
-                &kernels.layout,
-                &source(),
-                "residual_add",
-            )
-        });
         self.device.encode_kernel(
             encoder,
-            pipeline,
-            u32::from(self.layout.is_contiguous() && rhs.layout.is_contiguous()),
+            ElementwiseKernel::Residual,
             self.into(),
             rhs.into(),
             self.layout.shape(),

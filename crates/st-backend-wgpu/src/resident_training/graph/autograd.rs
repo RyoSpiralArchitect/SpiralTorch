@@ -5,6 +5,7 @@ use crate::resident_training::parameters::ParameterVersion as ParameterState;
 mod cotangent;
 mod diagnostic;
 mod diagnostic_values;
+mod forward_loss;
 mod learner;
 mod normalized_linear_trace;
 mod outputs;
@@ -16,6 +17,7 @@ pub use diagnostic::{
     GraphForwardDiagnostic, GraphForwardDiagnosticReadback, GRAPH_FORWARD_DIAGNOSTIC_MAX_BYTES,
 };
 pub use diagnostic_values::ForwardValueSource;
+pub use forward_loss::GraphCrossEntropy;
 pub use learner::{
     GraphGradientAccumulator, GraphGradientBatch, GraphUpdateReadback, ResidentGraphLearner,
 };
@@ -290,7 +292,7 @@ impl ResidentGraphAutograd {
 
     /// Submit `r = input + branch`, the graph on `r`, and `r + graph(r)` together.
     /// All shapes must match; the additions are separate, ordered f32 kernels.
-    /// Each add uses a workgroup barrier and a peer read to compare the
+    /// Each add uses a separate verification pass and a peer read to compare the
     /// stored sum with a recomputed sum at that point, without a CPU readback.
     /// The returned tape and its VJP cover only the graph. The caller owns the
     /// outer skip connection and must add its cotangent separately.

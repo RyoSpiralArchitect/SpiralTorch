@@ -132,6 +132,7 @@ impl ResidentTensor {
         let gradient = self.device.allocate_output(&self.layout)?;
         let value = ResidentTensor {
             storage: Shared::new(Storage {
+                residual: None,
                 values: runtime::empty_buffer::<f32>(
                     device,
                     "loss.mse.value",

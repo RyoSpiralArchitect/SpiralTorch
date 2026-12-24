@@ -127,6 +127,36 @@ impl ByteDecoderResidualReadback {
 }
 
 impl ResidentByteDecoder {
+    /// Observe the last residual *after* a rejected training receipt and
+    /// before any rebind. No values are captured or projected again.
+    pub(in crate::resident) async fn rejected_residual_guards(
+        &self,
+        forward: &ResidentByteDecoderForward,
+        attempted_revision: u64,
+    ) -> Result<([u32; SITES.len()], Option<[u32; 2]>), InferenceError> {
+        if self.latest.is_some()
+            || self.forwards != forward.submission
+            || self.bound_revision != Some(forward.parameter_revision())
+            || forward.parameter_revision().checked_add(1) != Some(attempted_revision)
+            || self.parameter_snapshot().revision() != attempted_revision
+        {
+            return Err(TrainingError::StaleForward.into());
+        }
+        let block = self.blocks.last().ok_or(TrainingError::ParameterLayout)?;
+        let tape = forward
+            .blocks
+            .last()
+            .ok_or(TrainingError::ParameterLayout)?;
+        let [x, a, r, feed_input, f, y] = block.residual_value_sources(tape)?;
+        let head_input = ForwardValueSource::BoundInput(&self.head, &forward.head);
+        Ok(ForwardValueSource::read_single_guards_with_visits(
+            &[x, a, r, feed_input, f, y, head_input],
+            self.input_layout().shape(),
+            Some(5), // The final residual output, not the head's saved input.
+        )
+        .await?)
+    }
+
     pub(crate) fn residual_edge_snapshot(
         &self,
         forward: &ResidentByteDecoderForward,

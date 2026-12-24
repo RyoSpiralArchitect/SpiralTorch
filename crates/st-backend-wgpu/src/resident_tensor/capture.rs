@@ -29,9 +29,11 @@ pub(crate) fn whole_outputs_exclusively_owned(outputs: &mut [ResidentTensor]) ->
     // A single retained member pins the whole guard. Tensor views and weak
     // storage owners must be gone before any value or shared flag is reset.
     !outputs.is_empty()
-        && outputs
-            .iter_mut()
-            .all(|t| t.validation.is_none() && Shared::get_mut(&mut t.storage).is_some())
+        && outputs.iter_mut().all(|t| {
+            t.validation.is_none()
+                && t.storage.residual.is_none()
+                && Shared::get_mut(&mut t.storage).is_some()
+        })
         && Shared::strong_count(&outputs[0].storage.flags) == outputs.len()
         && Shared::weak_count(&outputs[0].storage.flags) == 0
 }
@@ -60,6 +62,7 @@ pub(crate) fn allocate_whole_outputs<'a>(
             }
             Ok(ResidentTensor {
                 storage: Shared::new(Storage {
+                    residual: None,
                     values: runtime::empty_buffer::<f32>(
                         gpu,
                         "graph.capture.values",

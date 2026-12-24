@@ -152,10 +152,13 @@ pub struct ByteCorpusPreparedAdvance {
 #[cfg(feature = "wgpu")]
 impl ByteCorpusPreparedAdvance {
     /// Annotate a validated rejection with the 1-based request case and absolute
-    /// update, plus the three pre-capture CE guards in the original map. No data
-    /// or model values are included. A clear CE guard with nonzero inputs fails
-    /// closed. Also locate readback errors, including the first failed
-    /// validation batch when available. The original error remains the source.
+    /// update, plus the three CE guards and their prediction's graph guards in
+    /// the original map. No data or model values are included. A clear CE guard
+    /// with nonzero inputs fails closed. Also locate readback errors, including
+    /// the first failed validation batch when available. Only after a verified
+    /// rejection, attempt one extra map of the last block's seven guard words
+    /// and, when compact, its terminal writer and verifier masks.
+    /// Failure of that observation never replaces the original rejection.
     /// By default it is returned directly for callers that downcast it.
     pub fn with_rejection_context(mut self) -> Self {
         self.rejection_context = true;
@@ -165,13 +168,74 @@ impl ByteCorpusPreparedAdvance {
 
 #[cfg(feature = "wgpu")]
 #[derive(Debug, thiserror::Error)]
-#[error("byte study case {case}, update {update}: {source} ({summary})")]
+#[error("byte study case {case}, update {update}: {source} ({summary}) {after}")]
 struct RejectedStudyUpdate {
     case: usize,
     update: usize,
     summary: st_backend_wgpu::resident_training::parameters::ParameterRejectionSummary,
+    after: PostRejectionGuards,
     #[source]
     source: st_backend_wgpu::resident_training::TrainingError,
+}
+
+// The receipt has already rejected the update. A subsequent diagnostic read
+// must never replace that error, even if the graph can no longer be observed.
+#[cfg(feature = "wgpu")]
+async fn annotate_rejection(
+    case: usize,
+    update: usize,
+    summary: st_backend_wgpu::resident_training::parameters::ParameterRejectionSummary,
+    source: st_backend_wgpu::resident_training::TrainingError,
+    observation: impl std::future::Future<
+        Output = std::result::Result<GuardObservation, crate::resident::InferenceError>,
+    >,
+) -> Box<dyn std::error::Error> {
+    Box::new(RejectedStudyUpdate {
+        case,
+        update,
+        summary,
+        after: observation.await.into(),
+        source,
+    })
+}
+
+#[cfg(feature = "wgpu")]
+type GuardObservation = ([u32; 7], Option<[u32; 2]>);
+
+#[cfg(feature = "wgpu")]
+#[derive(Debug)]
+struct PostRejectionGuards(Option<[u32; 7]>, Option<[u32; 2]>);
+
+#[cfg(feature = "wgpu")]
+impl From<std::result::Result<GuardObservation, crate::resident::InferenceError>>
+    for PostRejectionGuards
+{
+    fn from(
+        result: std::result::Result<GuardObservation, crate::resident::InferenceError>,
+    ) -> Self {
+        match result {
+            Ok((guards, visits)) => Self(Some(guards), visits),
+            Err(_) => Self(None, None),
+        }
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl std::fmt::Display for PostRejectionGuards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("post_rejection_last_block=")?;
+        let Some([x, attention, skip, bound, feed, output, head]) = self.0 else {
+            return f.write_str("unavailable");
+        };
+        write!(f, "[input={x:#x}, attention={attention:#x}, first_add={skip:#x}, feed_input={bound:#x}, feed={feed:#x}, second_add={output:#x}, head_input={head:#x}]")?;
+        if let Some([writer, verifier]) = self.1 {
+            write!(
+                f,
+                " second_add_visits=[writer={writer:#x}, verifier={verifier:#x}]"
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "wgpu")]
@@ -1372,7 +1436,7 @@ impl ByteCorpusStudy {
                         ByteLmBatch::from_documents(&documents, selections, r.config.steps)?;
                     let resident = model.prepare_batch(&batch)?;
                     let tape = model.forward(&resident)?;
-                    let loss = tape.next_byte_loss(CrossEntropySpec::new(
+                    let head_ce = tape.next_byte_graph_loss(CrossEntropySpec::new(
                         ClassReduction::Mean,
                         -100,
                         0.,
@@ -1382,7 +1446,7 @@ impl ByteCorpusStudy {
                         at.update,
                         model,
                         &tape,
-                        loss.prediction_gradient(),
+                        head_ce.loss().prediction_gradient(),
                     )?;
                     let update = match (&adamw_steps, gradient_clip) {
                         (Some(steps), Some(clip)) => {
@@ -1405,13 +1469,13 @@ impl ByteCorpusStudy {
                             },
                         )?;
                     }
-                    Ok((update, loss, (gradients, tape, resident)))
+                    Ok((update, head_ce, (gradients, tape, resident)))
                 },
-                async |model, at, (update, loss, submitted_values)| {
+                async |model, at, (update, head_ce, submitted_values)| {
                     let receipt = if rejection_context {
-                        update.snapshot_with_loss(&loss)?
+                        model.snapshot_training_ce(&update, &head_ce)?
                     } else {
-                        update.snapshot_with_scalar(loss.value())?
+                        update.snapshot_with_scalar(head_ce.loss().value())?
                     };
                     let mut evidence = None;
                     let result = receipt
@@ -1419,13 +1483,15 @@ impl ByteCorpusStudy {
                         .await;
                     let (revision, ce) = match (result, evidence) {
                         (Err(source), Some(summary)) if rejection_context => {
-                            return Err(Box::new(RejectedStudyUpdate {
-                                case: at.case,
-                                update: at.update,
+                            let (_, tape, _) = &submitted_values;
+                            return Err(annotate_rejection(
+                                at.case,
+                                at.update,
                                 summary,
                                 source,
-                            })
-                                as Box<dyn std::error::Error>);
+                                model.rejected_residual_guards(tape, summary.attempted_revision),
+                            )
+                            .await);
                         }
                         (result, _) => result.map_err(|source| {
                             readback_error(rejection_context, Box::new(source), || {

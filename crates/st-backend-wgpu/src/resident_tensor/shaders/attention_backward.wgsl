@@ -123,10 +123,15 @@ fn compute_pair(context: u32, query: u32, key: u32, lane: u32, with_dp: bool, re
     dots[lane] = dot;
     dp_parts[lane] = dp;
     workgroupBarrier();
-    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+    // Drop whole stages only if neither tree uses them. All lanes must still
+    // reach every remaining barrier, including the lanes with no elements.
+    let first_stride = select(32u, 4u, dot_lanes == 8u && params.head_dim <= 8u);
+    for (var stride = first_stride; stride > 0u; stride >>= 1u) {
         if (lane < stride) {
             if (stride < dot_lanes) { dots[lane] = checked(dots[lane] + dots[lane + stride]); }
-            if (with_dp) {
+            // A right subtree starts at lane + stride and only gathers higher
+            // indices. Skip padding, never a data-dependent zero or cancellation.
+            if (with_dp && lane + stride < params.head_dim) {
                 dp_parts[lane] = wide_sum_add(wide_sum_add(dp_parts[lane], dp_parts[lane + stride].value), dp_parts[lane + stride].correction);
             }
         }

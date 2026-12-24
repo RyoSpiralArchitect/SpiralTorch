@@ -597,6 +597,7 @@ impl PointwisePlan {
             );
             ResidentTensor {
                 storage: Shared::new(Storage {
+                    residual: None,
                     values,
                     flags: Shared::new(flags),
                 }),

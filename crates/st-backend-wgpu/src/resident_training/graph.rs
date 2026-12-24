@@ -20,6 +20,7 @@ use slots::TapeSlots;
 mod snapshot;
 pub use snapshot::{GraphParameterReadback, GraphState, GraphStateReadback};
 mod autograd;
+pub use autograd::GraphCrossEntropy;
 pub use autograd::{
     ForwardValueSource, GraphForward, GraphForwardDiagnostic, GraphForwardDiagnosticReadback,
     GraphGradientAccumulator, GraphGradientBatch, GraphGradients, GraphUpdateReadback,
