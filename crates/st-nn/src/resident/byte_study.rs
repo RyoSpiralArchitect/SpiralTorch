@@ -155,7 +155,9 @@ impl ByteCorpusPreparedAdvance {
     /// update, plus the three CE guards and their prediction's graph guards in
     /// the original map. No data or model values are included. A clear CE guard
     /// with nonzero inputs fails closed. Also locate readback errors, including
-    /// the first failed validation batch when available. The original error remains the source.
+    /// the first failed validation batch when available. Only after a verified
+    /// rejection, attempt one extra map of the last block's seven guard words.
+    /// Failure of that observation never replaces the original rejection.
     /// By default it is returned directly for callers that downcast it.
     pub fn with_rejection_context(mut self) -> Self {
         self.rejection_context = true;
@@ -165,13 +167,57 @@ impl ByteCorpusPreparedAdvance {
 
 #[cfg(feature = "wgpu")]
 #[derive(Debug, thiserror::Error)]
-#[error("byte study case {case}, update {update}: {source} ({summary})")]
+#[error("byte study case {case}, update {update}: {source} ({summary}) {after}")]
 struct RejectedStudyUpdate {
     case: usize,
     update: usize,
     summary: st_backend_wgpu::resident_training::parameters::ParameterRejectionSummary,
+    after: PostRejectionGuards,
     #[source]
     source: st_backend_wgpu::resident_training::TrainingError,
+}
+
+// The receipt has already rejected the update. A subsequent diagnostic read
+// must never replace that error, even if the graph can no longer be observed.
+#[cfg(feature = "wgpu")]
+async fn annotate_rejection(
+    case: usize,
+    update: usize,
+    summary: st_backend_wgpu::resident_training::parameters::ParameterRejectionSummary,
+    source: st_backend_wgpu::resident_training::TrainingError,
+    observation: impl std::future::Future<
+        Output = std::result::Result<[u32; 7], crate::resident::InferenceError>,
+    >,
+) -> Box<dyn std::error::Error> {
+    Box::new(RejectedStudyUpdate {
+        case,
+        update,
+        summary,
+        after: observation.await.into(),
+        source,
+    })
+}
+
+#[cfg(feature = "wgpu")]
+#[derive(Debug)]
+struct PostRejectionGuards(Option<[u32; 7]>);
+
+#[cfg(feature = "wgpu")]
+impl From<std::result::Result<[u32; 7], crate::resident::InferenceError>> for PostRejectionGuards {
+    fn from(result: std::result::Result<[u32; 7], crate::resident::InferenceError>) -> Self {
+        Self(result.ok())
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl std::fmt::Display for PostRejectionGuards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("post_rejection_last_block=")?;
+        let Some([x, attention, skip, bound, feed, output, head]) = self.0 else {
+            return f.write_str("unavailable");
+        };
+        write!(f, "[input={x:#x}, attention={attention:#x}, first_add={skip:#x}, feed_input={bound:#x}, feed={feed:#x}, second_add={output:#x}, head_input={head:#x}]")
+    }
 }
 
 #[cfg(feature = "wgpu")]
@@ -1419,13 +1465,15 @@ impl ByteCorpusStudy {
                         .await;
                     let (revision, ce) = match (result, evidence) {
                         (Err(source), Some(summary)) if rejection_context => {
-                            return Err(Box::new(RejectedStudyUpdate {
-                                case: at.case,
-                                update: at.update,
+                            let (_, tape, _) = &submitted_values;
+                            return Err(annotate_rejection(
+                                at.case,
+                                at.update,
                                 summary,
                                 source,
-                            })
-                                as Box<dyn std::error::Error>);
+                                model.rejected_residual_guards(tape, summary.attempted_revision),
+                            )
+                            .await);
                         }
                         (result, _) => result.map_err(|source| {
                             readback_error(rejection_context, Box::new(source), || {

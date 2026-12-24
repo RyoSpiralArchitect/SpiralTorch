@@ -172,6 +172,28 @@ fn ce_receipt_requires_its_own_latest_forward_and_survives_reuse() {
     let inherited = third.cross_entropy_with_logits(&target, spec).unwrap();
     let update = submit(&mut graph, &third, &inherited);
     let upstream = graph.snapshot_update_with_ce(&update, &inherited).unwrap();
+    use ForwardValueSource::{BoundInput, Tensor};
+    let order = [
+        Tensor(&input),
+        Tensor(&poisoned[0]),
+        Tensor(&input),
+        BoundInput(&graph, &third),
+        Tensor(&poisoned[0]),
+        Tensor(&input),
+        Tensor(third.prediction()),
+    ];
+    let words =
+        pollster::block_on(ForwardValueSource::read_single_guards(&order, &[1, 2])).unwrap();
+    let bad = INVALID_TENSOR_FLAG;
+    assert_eq!(words, [0, bad, 0, bad, bad, 0, bad]);
+    graph.forward_with_input(&input).unwrap();
+    assert!(matches!(
+        pollster::block_on(ForwardValueSource::read_single_guards(
+            &[BoundInput(&graph, &third)],
+            &[1, 2]
+        )),
+        Err(TrainingError::StaleForward)
+    ));
     drop((graph, third, update, inherited));
     let (revision, value) = snapshot.read().unwrap();
     assert_eq!(revision, 1);

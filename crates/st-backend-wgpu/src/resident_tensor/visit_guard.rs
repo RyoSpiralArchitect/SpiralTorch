@@ -6,12 +6,18 @@ pub(crate) const WGSL: &str = include_str!("shaders/visit_guard.wgsl");
 // Word zero is both the publication slot and the sticky error bit. Up to
 // 31 visits fit directly; otherwise count outstanding 32-bit masks.
 pub(super) fn pending_words(len: usize, groups: u32) -> Vec<u32> {
-    let visits = pending_visits(len, groups);
+    if groups > 1 {
+        return mask_words(pending_visits(len, groups));
+    }
+    per_element_words(len)
+}
+
+fn per_element_words(len: usize) -> Vec<u32> {
     if len == 0 {
         // Keep the empty witness distinct from a singleton truncated to zero.
         return vec![1 << 1];
     }
-    mask_words(visits)
+    mask_words(len as u32)
 }
 
 pub(super) fn mask_words(visits: u32) -> Vec<u32> {
@@ -35,6 +41,22 @@ pub(crate) struct VisitGuard {
 }
 
 impl VisitGuard {
+    // Both phases must cover every sum, not just each workgroup leader.
+    // They share the initial host mask, never the mutable GPU words.
+    pub(super) fn residual_pair(
+        gpu: &wgpu::Device,
+        len: usize,
+    ) -> Result<(Self, wgpu::Buffer), TensorError> {
+        let initial = per_element_words(len);
+        let writer = runtime::upload_slice(
+            gpu,
+            "tensor.residual.writer",
+            &initial,
+            wgpu::BufferUsages::STORAGE,
+        )?;
+        Ok((Self::from_words(gpu, initial)?, writer))
+    }
+
     pub(super) fn new(gpu: &wgpu::Device, len: usize, groups: u32) -> Result<Self, TensorError> {
         Self::from_words(gpu, pending_words(len, groups))
     }
@@ -82,6 +104,26 @@ impl VisitGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn residual_masks_keep_non_leader_visits_across_workgroups() {
+        assert_eq!(per_element_words(0), [2]);
+        assert_eq!(per_element_words(1), [1]);
+        for len in [16usize, 31, 32, 255, 256, 257, 258, 513, 7937] {
+            let raw = per_element_words(len);
+            let masks = if len < 32 {
+                raw.as_slice()
+            } else {
+                assert_eq!(raw[0] as usize, len.div_ceil(32));
+                &raw[1..]
+            };
+            assert_eq!(
+                masks.iter().map(|x| x.count_ones() as usize).sum::<usize>(),
+                len
+            );
+            assert!((0..len).all(|i| masks[i / 32] & (1 << (i % 32)) != 0));
+        }
+    }
 
     #[test]
     fn visit_masks_cover_only_logical_work_and_reserve_error_bits() {

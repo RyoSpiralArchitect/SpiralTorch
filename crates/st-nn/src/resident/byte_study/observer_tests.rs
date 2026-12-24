@@ -1,6 +1,71 @@
 use super::*;
 
 #[test]
+fn rejected_residual_guard_labels_keep_order_and_absence_distinct() {
+    let after = PostRejectionGuards::from(Ok([1, 2, 4, 8, 16, 32, 64]));
+    assert_eq!(after.to_string(), "post_rejection_last_block=[input=0x1, attention=0x2, first_add=0x4, feed_input=0x8, feed=0x10, second_add=0x20, head_input=0x40]");
+    let stale = st_backend_wgpu::resident_training::TrainingError::StaleForward;
+    assert_eq!(
+        PostRejectionGuards::from(Err(stale.into())).to_string(),
+        "post_rejection_last_block=unavailable"
+    );
+}
+
+#[test]
+fn rejected_feed_keeps_the_first_skip_clear() -> Result<()> {
+    // The first skip is ordinary. Only the feed projection overflows:
+    // GELU(8) times the largest finite weight in both columns.
+    let mut fixture = tests::fixture();
+    for case in fixture["cases"].as_array_mut().unwrap() {
+        for p in case["parameters"].as_array_mut().unwrap() {
+            let value = match p["name"].as_str().unwrap() {
+                "block.0.up.weight" => 0.,
+                "block.0.up.bias" => 8.,
+                "block.0.down.weight" => f32::MAX,
+                _ => continue,
+            };
+            p["values"].as_array_mut().unwrap().fill(json!(value));
+        }
+    }
+    let study = ByteCorpusStudy::from_json(&serde_json::to_vec(&fixture)?)?;
+    let r = &study.request;
+    let decoder = plan(&r.config, &r.cases[0])?;
+    let docs: Vec<_> = r.train_documents.iter().map(Vec::as_slice).collect();
+    let batch = ByteLmBatch::from_documents(&docs, &r.train_batches[0], r.config.steps)?;
+    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let (runtime, _) =
+        st_backend_wgpu::runtime::ensure_default_runtime_blocking("byte.rejected.feed")?;
+    let mut model = decoder.compile_training_wgpu(runtime)?;
+    let resident = model.prepare_batch(&batch)?;
+    let tape = model.forward(&resident)?;
+    let ce = tape.next_byte_graph_loss(CrossEntropySpec::new(ClassReduction::Mean, -100, 0.)?)?;
+    let gradients = model.backward(&tape, ce.loss().prediction_gradient())?;
+    let update = model.sgd(&gradients, r.rate)?;
+    let receipt = model.snapshot_training_ce(&update, &ce)?;
+    let mut evidence = None;
+    let source =
+        pollster::block_on(receipt.read_observing_rejection(|s| evidence = Some(s))).unwrap_err();
+    let summary = evidence.expect("expected a verified parameter rejection");
+    let context = pollster::block_on(annotate_rejection(
+        1,
+        1,
+        summary,
+        source,
+        model.rejected_residual_guards(&tape, summary.attempted_revision),
+    ));
+    let error = context.downcast_ref::<RejectedStudyUpdate>().unwrap();
+    let guards = error.after.0.expect("the rejected forward is still bound");
+    assert_eq!(
+        guards.map(|g| g != 0),
+        [false, false, false, false, true, true, true],
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn observer_accepts_locally_owned_state_without_a_send_requirement() {
     let _compile_only = |study: &ByteCorpusStudy, runtime: WgpuRuntime| {
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -429,8 +494,35 @@ fn retained_boundary_keeps_real_study_errors_before_and_after_capture() {
             let graph = rejected.summary.graph.unwrap();
             assert_eq!(graph.first_stage | graph.later_stages | graph.prediction, 0);
             assert_eq!(graph.tail, [0; 4]);
+            assert_eq!(rejected.after.0, Some([0; 7]));
+            assert!(context
+                .to_string()
+                .contains("post_rejection_last_block=[input=0x0, attention=0x0"));
             assert!(context.to_string().contains("graph_prediction=0x0"));
             assert!(context.to_string().contains("byte study case 1, update 1:"));
+            // A rebind can invalidate the extra read. The original verified
+            // rejection, not the failed observation, must remain the source.
+            let rejected = context.downcast::<RejectedStudyUpdate>().unwrap();
+            let original = rejected.source.to_string();
+            let stale = st_backend_wgpu::resident_training::TrainingError::StaleForward;
+            let context = pollster::block_on(annotate_rejection(
+                rejected.case,
+                rejected.update,
+                rejected.summary,
+                rejected.source,
+                std::future::ready(Err(stale.into())),
+            ));
+            assert_eq!(context.source().unwrap().to_string(), original);
+            assert_eq!(
+                context
+                    .downcast_ref::<RejectedStudyUpdate>()
+                    .unwrap()
+                    .summary,
+                rejected.summary
+            );
+            assert!(context
+                .to_string()
+                .contains("post_rejection_last_block=unavailable"));
             assert!(matches!(
                 context.source().and_then(
                     |e| e.downcast_ref::<st_backend_wgpu::resident_training::TrainingError>()

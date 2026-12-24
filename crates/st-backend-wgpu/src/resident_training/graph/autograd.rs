@@ -292,7 +292,7 @@ impl ResidentGraphAutograd {
 
     /// Submit `r = input + branch`, the graph on `r`, and `r + graph(r)` together.
     /// All shapes must match; the additions are separate, ordered f32 kernels.
-    /// Each add uses a workgroup barrier and a peer read to compare the
+    /// Each add uses a separate verification pass and a peer read to compare the
     /// stored sum with a recomputed sum at that point, without a CPU readback.
     /// The returned tape and its VJP cover only the graph. The caller owns the
     /// outer skip connection and must add its cotangent separately.

@@ -78,9 +78,47 @@ fn residual_without_last_store() -> String {
     )
 }
 
+fn missing_residual_visit(check: bool) -> String {
+    let src = if check {
+        residual_check_source()
+    } else {
+        source()
+    };
+    let visit = "finish_residual_visit(i, params[0]);";
+    assert_eq!(src.matches(visit).count(), 1);
+    // Cover odd tails, a non-leader in group two, and duplicate retirement.
+    src.replace(
+        visit,
+        &format!(
+            r#"
+        if (params[0] == 31u || params[0] == 257u || params[0] == 258u || params[0] == 259u) {{
+            if (i + 1u != params[0]) {{ {visit} }}
+        }} else if (params[0] == 260u) {{
+            {visit}
+            if (i == 257u) {{ {visit} }}
+        }} else if (i != 0u) {{ {visit} }}
+    "#
+        ),
+    )
+}
+
+fn unchecked_tail() -> String {
+    let src = residual_check_source();
+    let check = "if (i < params[0]) {";
+    assert_eq!(src.matches(check).count(), 1);
+    src.replace(check, "if (i == 257u) { return; } if (i < params[0]) {")
+}
+
 #[test]
 fn residual_store_fault_shader_is_portable() {
-    for src in [source(), residual_without_last_store()] {
+    for (src, name) in [
+        (source(), "residual_add"),
+        (residual_without_last_store(), "residual_add"),
+        (missing_residual_visit(false), "residual_add"),
+        (residual_check_source(), "verify_residual"),
+        (missing_residual_visit(true), "verify_residual"),
+        (unchecked_tail(), "verify_residual"),
+    ] {
         let module = naga::front::wgsl::parse_str(&src).unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -88,12 +126,113 @@ fn residual_store_fault_shader_is_portable() {
         )
         .validate(&module)
         .unwrap();
-        let entry = module
-            .entry_points
-            .iter()
-            .find(|e| e.name == "residual_add")
-            .unwrap();
+        let entry = module.entry_points.iter().find(|e| e.name == name).unwrap();
         assert_eq!(entry.workgroup_size, [256, 1, 1]);
+        if name == "verify_residual" {
+            let mut slots = Vec::new();
+            for (_, global) in module.global_variables.iter() {
+                let Some(slot) = &global.binding else {
+                    continue;
+                };
+                let naga::AddressSpace::Storage { access } = global.space else {
+                    panic!("storage only")
+                };
+                assert_eq!(
+                    access.contains(naga::StorageAccess::STORE),
+                    slot.binding == 5
+                );
+                slots.push(slot.binding);
+            }
+            slots.sort_unstable();
+            assert_eq!(slots, [0, 1, 2, 3, 4, 5]);
+        }
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn residual_phases_reject_independent_missing_visits_on_real_gpu() {
+    let Some(runtime) = runtime::resident_test_runtime("residual.phases") else {
+        return;
+    };
+    for check in [false, true] {
+        let device = TensorDevice::new(runtime.clone()).unwrap();
+        let gpu = device.runtime().context().device();
+        let shader = missing_residual_visit(check);
+        if check {
+            let layout = elementwise_layout(gpu, 6, &[5]);
+            let pipeline = elementwise_pipeline(gpu, &layout, &shader, "verify_residual");
+            device
+                .0
+                .residual_check
+                .set(ResidualCheck { layout, pipeline })
+                .unwrap();
+        } else {
+            device
+                .0
+                .residual_add
+                .set(elementwise_pipeline(
+                    gpu,
+                    &device.0.layout,
+                    &shader,
+                    "residual_add",
+                ))
+                .unwrap();
+        }
+        for n in [0, 16, 31, 32, 257, 258, 259, 260] {
+            let x = device.upload(&[n], &vec![0.; n]).unwrap();
+            let output = x.residual_add(&x).unwrap();
+            assert!(matches!(
+                output.snapshot().unwrap().read(),
+                Err(TensorError::NonFinite)
+            ));
+        }
+    }
+    // A nonzero last sum is never stored, and its verifier does not run.
+    // The writer's visit alone must not be enough to accept the result.
+    let device = TensorDevice::missing_residual_store_for_test(runtime);
+    let gpu = device.runtime().context().device();
+    let layout = elementwise_layout(gpu, 6, &[5]);
+    let pipeline = elementwise_pipeline(gpu, &layout, &unchecked_tail(), "verify_residual");
+    device
+        .0
+        .residual_check
+        .set(ResidualCheck { layout, pipeline })
+        .unwrap();
+    let x = device.upload(&[258], &[1.; 258]).unwrap();
+    let y = x.residual_add(&x).unwrap();
+    assert!(matches!(
+        y.snapshot().unwrap().read(),
+        Err(TensorError::NonFinite)
+    ));
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn residual_phases_keep_guarded_and_clean_sums_separate_on_real_gpu() {
+    let Some(runtime) = runtime::resident_test_runtime("residual.reuse") else {
+        return;
+    };
+    let device = TensorDevice::new(runtime).unwrap();
+    let context = device.runtime().context();
+    for n in [0, 1, 16, 31, 32, 33, 255, 256, 257, 258, 259, 7937] {
+        let a = device.upload(&[n], &vec![1.; n]).unwrap();
+        let b = device.upload(&[n], &vec![-1.; n]).unwrap();
+        let missing = {
+            let mut abandon = context.device().create_command_encoder(&Default::default());
+            a.residual_add_into(&mut abandon, &b).unwrap()
+        };
+        let mut run = context.device().create_command_encoder(&Default::default());
+        let bad = missing.residual_add_into(&mut run, &b).unwrap();
+        let zero = a.residual_add_into(&mut run, &b).unwrap();
+        let clean = zero.residual_add_into(&mut run, &a).unwrap();
+        context.queue().submit(Some(run.finish()));
+        assert!(matches!(
+            bad.snapshot().unwrap().read(),
+            Err(TensorError::NonFinite)
+        ));
+        assert_eq!(zero.snapshot().unwrap().read().unwrap(), vec![0.; n]);
+        assert_eq!(clean.snapshot().unwrap().read().unwrap(), vec![1.; n]);
     }
 }
 
@@ -138,7 +277,7 @@ fn residual_store_check_covers_odd_tails_and_offset_views() {
     );
     let device = TensorDevice::missing_residual_store_for_test(runtime);
     let context = device.runtime().context();
-    for n in [1, 16, 255, 256, 257, 513] {
+    for n in [1, 16, 31, 255, 256, 257, 259, 513] {
         let mut shifted = vec![1.; n + 1];
         shifted[0] = 42.;
         let x = device

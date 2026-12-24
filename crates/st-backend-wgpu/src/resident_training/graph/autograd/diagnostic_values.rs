@@ -60,6 +60,32 @@ impl<'a> ForwardValueSource<'a> {
         if bytes > max_bytes {
             return Err(TensorError::Limit("forward value diagnostic budget").into());
         }
+        Self::copy_sources(sources, shape, Some(words))
+    }
+
+    /// Read just the effective validity words of one to eight retained sources.
+    /// This is a new, ordered observation, not the original update receipt.
+    /// Multiword guards are rejected rather than silently reading a prefix.
+    pub async fn read_single_guards<const N: usize>(
+        sources: &[Self; N],
+        shape: &[usize],
+    ) -> Result<[u32; N], TrainingError> {
+        if !(1..=8).contains(&N) {
+            return Err(TensorError::Limit("forward guard diagnostic budget").into());
+        }
+        let batch = Self::copy_sources(sources, shape, None)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let raw = batch.read()?;
+        #[cfg(target_arch = "wasm32")]
+        let raw = batch.read_async().await?;
+        decode_guards(&raw)
+    }
+
+    fn copy_sources(
+        sources: &[Self],
+        shape: &[usize],
+        value_words: Option<usize>,
+    ) -> Result<runtime::ReadbackBatch<u32>, TrainingError> {
         let context = match &sources[0] {
             Self::Tensor(t) => t.device().runtime().context(),
             Self::BoundInput(g, _) => g.tensor_device().runtime().context(),
@@ -72,7 +98,11 @@ impl<'a> ForwardValueSource<'a> {
                     if t.layout().shape() != shape || !t.layout().is_contiguous() {
                         return Err(TrainingError::ParameterLayout);
                     }
-                    spans.push((t.values(), t.layout().offset(), words));
+                    if let Some(words) = value_words {
+                        spans.push((t.values(), t.layout().offset(), words));
+                    } else if t.flags().size() != 4 {
+                        return Err(TrainingError::ParameterLayout);
+                    }
                     spans.push((t.flags(), 0, 1));
                 }
                 Self::BoundInput(g, f) => {
@@ -89,7 +119,9 @@ impl<'a> ForwardValueSource<'a> {
                     if g.input_layout().shape() != shape {
                         return Err(TrainingError::ParameterLayout);
                     }
-                    spans.push((g.bound_input(), 0, words));
+                    if let Some(words) = value_words {
+                        spans.push((g.bound_input(), 0, words));
+                    }
                     spans.push((&g.forward_validation, g.graph.nodes.len() + 1, 1));
                 }
             }
@@ -103,6 +135,39 @@ impl<'a> ForwardValueSource<'a> {
         )?;
         context.queue().submit(Some(encoder.finish()));
         Ok(batch)
+    }
+}
+
+fn decode_guards<const N: usize>(raw: &[Vec<u32>]) -> Result<[u32; N], TrainingError> {
+    if raw.len() != N {
+        return Err(TrainingError::InvalidReadback);
+    }
+    let mut out = [0; N];
+    for (slot, segment) in out.iter_mut().zip(raw) {
+        let &[word] = segment.as_slice() else {
+            return Err(TrainingError::InvalidReadback);
+        };
+        *slot = u32::from_le(word);
+    }
+    Ok(out)
+}
+
+#[test]
+fn forward_guard_read_requires_exact_single_word_spans() {
+    let high = 0x8000_0000u32;
+    assert_eq!(
+        decode_guards::<3>(&[vec![high.to_le()], vec![0], vec![7u32.to_le()]]).unwrap(),
+        [high, 0, 7]
+    );
+    for malformed in [
+        vec![vec![0]],
+        vec![vec![0], vec![]],
+        vec![vec![0], vec![0, high]],
+    ] {
+        assert!(matches!(
+            decode_guards::<2>(&malformed),
+            Err(TrainingError::InvalidReadback)
+        ));
     }
 }
 
