@@ -1,6 +1,7 @@
 //! First-order attention pullbacks with immutable, resident gradient ownership.
 
 use super::*;
+use std::sync::OnceLock;
 
 /// Logical input gradients, without implicit averaging or broadcast reduction.
 /// All fields share an immutable allocation and one whole-operation guard.
@@ -50,24 +51,69 @@ struct VjpParams {
     upstream: View,
 }
 
-fn shader_source() -> String {
-    compose_shader(include_str!("../shaders/attention_backward.wgsl"))
-}
-
 const VJP_WORKGROUP_BYTES: u32 = 2560;
 const PROJECTION_ORDER: u32 = 1 << 4;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VjpWorkgroup {
+    Full,
+    Narrow,
+}
+
+impl VjpWorkgroup {
+    fn for_spec(spec: AttentionSpec) -> Self {
+        // Only the tiled forward uses an eight-lane score tree. The shifted
+        // value dot must also fit: widths 9..=32 still need the full group.
+        if key_tile(spec) == 8 && spec.head_dim() <= 8 {
+            Self::Narrow
+        } else {
+            Self::Full
+        }
+    }
+
+    fn source(self) -> String {
+        let lanes = match self {
+            Self::Full => "64u",
+            Self::Narrow => "8u",
+        };
+        compose_shader(include_str!("../shaders/attention_backward.wgsl"))
+            .replace("VJP_PHYSICAL_LANES", lanes)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn shader_source() -> String {
+    VjpWorkgroup::Full.source()
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct AttentionVjpKernels {
+    full: OnceLock<VjpProgram>,
+    narrow: OnceLock<VjpProgram>,
+}
+
+impl AttentionVjpKernels {
+    fn slot(&self, group: VjpWorkgroup) -> &OnceLock<VjpProgram> {
+        match group {
+            VjpWorkgroup::Full => &self.full,
+            VjpWorkgroup::Narrow => &self.narrow,
+        }
+    }
+
+    fn program(&self, gpu: &wgpu::Device, spec: AttentionSpec) -> &VjpProgram {
+        let group = VjpWorkgroup::for_spec(spec);
+        self.slot(group)
+            .get_or_init(|| VjpProgram::from_source(gpu, group.source()))
+    }
+}
+
+#[derive(Debug)]
+struct VjpProgram {
     layout: wgpu::BindGroupLayout,
     pipelines: [wgpu::ComputePipeline; 3],
 }
 
-impl AttentionVjpKernels {
-    fn new(gpu: &wgpu::Device) -> Self {
-        Self::from_source(gpu, shader_source())
-    }
-
+impl VjpProgram {
     fn from_source(gpu: &wgpu::Device, source: String) -> Self {
         let layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("attention.vjp.bindings"),
@@ -453,7 +499,8 @@ impl ResidentTensor {
             .device
             .0
             .attention_vjp
-            .get_or_init(|| AttentionVjpKernels::new(gpu));
+            .get_or_init(AttentionVjpKernels::default)
+            .program(gpu, spec);
         let dummy = runtime::empty_buffer::<f32>(
             gpu,
             "attention.vjp.no_bias",
