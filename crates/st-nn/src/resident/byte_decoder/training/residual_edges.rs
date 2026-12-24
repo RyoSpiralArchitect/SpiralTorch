@@ -133,7 +133,7 @@ impl ResidentByteDecoder {
         &self,
         forward: &ResidentByteDecoderForward,
         attempted_revision: u64,
-    ) -> Result<[u32; SITES.len()], InferenceError> {
+    ) -> Result<([u32; SITES.len()], Option<[u32; 2]>), InferenceError> {
         if self.latest.is_some()
             || self.forwards != forward.submission
             || self.bound_revision != Some(forward.parameter_revision())
@@ -149,9 +149,10 @@ impl ResidentByteDecoder {
             .ok_or(TrainingError::ParameterLayout)?;
         let [x, a, r, feed_input, f, y] = block.residual_value_sources(tape)?;
         let head_input = ForwardValueSource::BoundInput(&self.head, &forward.head);
-        Ok(ForwardValueSource::read_single_guards(
+        Ok(ForwardValueSource::read_single_guards_with_visits(
             &[x, a, r, feed_input, f, y, head_input],
             self.input_layout().shape(),
+            Some(5), // The final residual output, not the head's saved input.
         )
         .await?)
     }

@@ -36,7 +36,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 @compute @workgroup_size(256)
 fn residual_add(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let group = wid.y * params[3] + wid.x;
-    let live = group < params[4] && visit_extent(params[0], params[4], arrayLength(&out));
+    let extent = visit_extent(params[0], params[4], arrayLength(&out));
+    if (!extent && group == 0u && lane == 0u) { atomicOr(&flags[0], INVALID_TENSOR_FLAG); }
+    let live = group < params[4] && extent;
     let i = group * 256u + lane;
     if (live && i == 0u) { inherit_flags(); }
     if (live && i < params[0]) {

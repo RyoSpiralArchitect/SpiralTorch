@@ -102,6 +102,23 @@ fn missing_residual_visit(check: bool) -> String {
     )
 }
 
+fn verifier_without_retirement() -> String {
+    let src = residual_check_source();
+    let visit = "finish_residual_visit(i, params[0]);";
+    assert_eq!(src.matches(visit).count(), 1);
+    src.replace(visit, "")
+}
+
+fn wrong_residual_extent(check: bool) -> String {
+    let (src, extent) = if check {
+        (residual_check_source(), "arrayLength(&stored)")
+    } else {
+        (source(), "arrayLength(&out)")
+    };
+    assert!(src.contains(extent));
+    src.replace(extent, &format!("({extent} + 1u)"))
+}
+
 fn unchecked_tail() -> String {
     let src = residual_check_source();
     let check = "if (i < params[0]) {";
@@ -118,6 +135,9 @@ fn residual_store_fault_shader_is_portable() {
         (residual_check_source(), "verify_residual"),
         (missing_residual_visit(true), "verify_residual"),
         (unchecked_tail(), "verify_residual"),
+        (wrong_residual_extent(false), "residual_add"),
+        (wrong_residual_extent(true), "verify_residual"),
+        (verifier_without_retirement(), "verify_residual"),
     ] {
         let module = naga::front::wgsl::parse_str(&src).unwrap();
         naga::valid::Validator::new(
@@ -145,6 +165,183 @@ fn residual_store_fault_shader_is_portable() {
             }
             slots.sort_unstable();
             assert_eq!(slots, [0, 1, 2, 3, 4, 5]);
+        }
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn compact_residual_separates_writer_verifier_and_published_summary() {
+    use crate::resident_training::graph::ForwardValueSource;
+    let Some(runtime) = runtime::resident_test_runtime("residual.publication") else {
+        return;
+    };
+    let context = runtime.context();
+    let gpu = context.device();
+    let bad = INVALID_TENSOR_FLAG;
+    let pending = 0xffff;
+    for (len, initial) in [
+        (0, 2),
+        (1, 1),
+        (16, pending),
+        (31, bad - 1),
+        (32, 1),
+        (257, 9),
+    ] {
+        let (guard, writer) = visit_guard::VisitGuard::residual_pair(gpu, len).unwrap();
+        let mut encoder = gpu.create_command_encoder(&Default::default());
+        let observe = |encoder: &mut wgpu::CommandEncoder| {
+            runtime::ReadbackBatch::<u32>::encode_spans(
+                context,
+                &[(guard.binding(), 0, 1), (&guard.result, 0, 1)],
+                "residual.unpublished",
+                encoder,
+            )
+            .unwrap()
+        };
+        let before = observe(&mut encoder);
+        guard.finish(&mut encoder);
+        let after = observe(&mut encoder);
+        context.queue().submit(Some(encoder.finish()));
+        assert_eq!(
+            before.read().unwrap(),
+            [vec![initial.to_le()], vec![bad.to_le()]]
+        );
+        assert_eq!(
+            after.read().unwrap(),
+            [vec![initial.to_le()], vec![initial.to_le()]]
+        );
+        assert_eq!(guard.into_residual_parts(writer).1.is_some(), len < 32);
+    }
+
+    // Test a terminal add, with no other dispatch or copy after publication.
+    for (submit, writer, verifier, expected) in [
+        (false, None, None, [pending, pending, bad]),
+        (true, None, None, [0, 0, 0]),
+        (
+            true,
+            Some(missing_residual_visit(false)),
+            None,
+            [1, bad, bad],
+        ),
+        (
+            true,
+            None,
+            Some(verifier_without_retirement()),
+            [0, pending, pending],
+        ),
+        (
+            true,
+            Some(wrong_residual_extent(false)),
+            None,
+            [bad | pending, bad, bad],
+        ),
+        (
+            true,
+            None,
+            Some(wrong_residual_extent(true)),
+            [0, bad | pending, bad | pending],
+        ),
+    ] {
+        let device = TensorDevice::new(runtime.clone()).unwrap();
+        if let Some(shader) = writer {
+            device
+                .0
+                .residual_add
+                .set(elementwise_pipeline(
+                    gpu,
+                    &device.0.layout,
+                    &shader,
+                    "residual_add",
+                ))
+                .unwrap();
+        }
+        if let Some(shader) = verifier {
+            let layout = elementwise_layout(gpu, 6, &[5]);
+            let pipeline = elementwise_pipeline(gpu, &layout, &shader, "verify_residual");
+            device
+                .0
+                .residual_check
+                .set(ResidualCheck { layout, pipeline })
+                .unwrap();
+        }
+        let x = device.upload(&[1, 4, 4], &[1.; 16]).unwrap();
+        let mut encoder = gpu.create_command_encoder(&Default::default());
+        let out = x.residual_add_into(&mut encoder, &x).unwrap();
+        if submit {
+            context.queue().submit(Some(encoder.finish()));
+        } else {
+            drop(encoder);
+        }
+        let [w, v] = out.compact_residual_visits().unwrap();
+        let result = out.flags();
+        assert_eq!(result.size(), 4);
+        let mut read = gpu.create_command_encoder(&Default::default());
+        let snapshot = runtime::ReadbackBatch::<u32>::encode_spans(
+            context,
+            &[(w, 0, 1), (v, 0, 1), (result, 0, 1)],
+            "residual.phases",
+            &mut read,
+        )
+        .unwrap();
+        context.queue().submit(Some(read.finish()));
+        assert_eq!(
+            snapshot.read().unwrap(),
+            expected.map(|word| vec![word.to_le()])
+        );
+        // Exercise the same source selection and decoding as the rejected
+        // study. Missing writes distinguish writer from verifier, while
+        // abandoning the encoder distinguishes verifier from publication.
+        let sources = [
+            ForwardValueSource::Tensor(&out),
+            ForwardValueSource::Tensor(&x),
+        ];
+        let observe = |index| {
+            pollster::block_on(ForwardValueSource::read_single_guards_with_visits(
+                &sources,
+                &[1, 4, 4],
+                Some(index),
+            ))
+            .unwrap()
+        };
+        let [writer, verifier, published] = expected;
+        assert_eq!(observe(0), ([published, 0], Some([writer, verifier])));
+        assert_eq!(observe(1), ([published, 0], None));
+        if !submit {
+            // Same finite ones on both sides. Only the right alias carries a
+            // failed guard, so nonfinite arithmetic cannot mask lost inheritance.
+            let aliases = device.guard_together(&[&x, &out]).unwrap();
+            let rhs = &aliases[0];
+            assert!(rhs.shares_storage_with(&x));
+            let inherited = x.residual_add(rhs).unwrap();
+            let sources = [&x, rhs, &inherited].map(ForwardValueSource::Tensor);
+            assert_eq!(
+                pollster::block_on(ForwardValueSource::read_single_guards_with_visits(
+                    &sources,
+                    &[1, 4, 4],
+                    Some(2),
+                ))
+                .unwrap(),
+                ([0, bad, bad], Some([bad, bad]))
+            );
+        }
+        let values = out.snapshot().unwrap().read();
+        if expected[2] == 0 {
+            assert_eq!(values.unwrap(), [2.; 16]);
+            assert!(out
+                .narrow(1, 0, 1)
+                .unwrap()
+                .compact_residual_visits()
+                .is_none());
+            assert!(out
+                .reshape(&[16])
+                .unwrap()
+                .compact_residual_visits()
+                .is_some());
+            let aliases = device.guard_together(&[&out, &x]).unwrap();
+            assert!(aliases[0].compact_residual_visits().is_none());
+        } else {
+            assert!(matches!(values, Err(TensorError::NonFinite)));
         }
     }
 }
@@ -225,6 +422,7 @@ fn residual_phases_keep_guarded_and_clean_sums_separate_on_real_gpu() {
         let mut run = context.device().create_command_encoder(&Default::default());
         let bad = missing.residual_add_into(&mut run, &b).unwrap();
         let zero = a.residual_add_into(&mut run, &b).unwrap();
+        assert_eq!(zero.compact_residual_visits().is_some(), n < 32);
         let clean = zero.residual_add_into(&mut run, &a).unwrap();
         context.queue().submit(Some(run.finish()));
         assert!(matches!(

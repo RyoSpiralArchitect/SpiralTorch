@@ -189,6 +189,7 @@ impl ResidentTensor {
         let output_layout = NdLayout::contiguous(&output_shape)?;
         let value = ResidentTensor {
             storage: Shared::new(Storage {
+                residual: None,
                 values: runtime::empty_buffer::<f32>(
                     gpu,
                     "loss.ce.value",

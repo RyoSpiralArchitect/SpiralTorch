@@ -156,7 +156,8 @@ impl ByteCorpusPreparedAdvance {
     /// the original map. No data or model values are included. A clear CE guard
     /// with nonzero inputs fails closed. Also locate readback errors, including
     /// the first failed validation batch when available. Only after a verified
-    /// rejection, attempt one extra map of the last block's seven guard words.
+    /// rejection, attempt one extra map of the last block's seven guard words
+    /// and, when compact, its terminal writer and verifier masks.
     /// Failure of that observation never replaces the original rejection.
     /// By default it is returned directly for callers that downcast it.
     pub fn with_rejection_context(mut self) -> Self {
@@ -186,7 +187,7 @@ async fn annotate_rejection(
     summary: st_backend_wgpu::resident_training::parameters::ParameterRejectionSummary,
     source: st_backend_wgpu::resident_training::TrainingError,
     observation: impl std::future::Future<
-        Output = std::result::Result<[u32; 7], crate::resident::InferenceError>,
+        Output = std::result::Result<GuardObservation, crate::resident::InferenceError>,
     >,
 ) -> Box<dyn std::error::Error> {
     Box::new(RejectedStudyUpdate {
@@ -199,13 +200,23 @@ async fn annotate_rejection(
 }
 
 #[cfg(feature = "wgpu")]
-#[derive(Debug)]
-struct PostRejectionGuards(Option<[u32; 7]>);
+type GuardObservation = ([u32; 7], Option<[u32; 2]>);
 
 #[cfg(feature = "wgpu")]
-impl From<std::result::Result<[u32; 7], crate::resident::InferenceError>> for PostRejectionGuards {
-    fn from(result: std::result::Result<[u32; 7], crate::resident::InferenceError>) -> Self {
-        Self(result.ok())
+#[derive(Debug)]
+struct PostRejectionGuards(Option<[u32; 7]>, Option<[u32; 2]>);
+
+#[cfg(feature = "wgpu")]
+impl From<std::result::Result<GuardObservation, crate::resident::InferenceError>>
+    for PostRejectionGuards
+{
+    fn from(
+        result: std::result::Result<GuardObservation, crate::resident::InferenceError>,
+    ) -> Self {
+        match result {
+            Ok((guards, visits)) => Self(Some(guards), visits),
+            Err(_) => Self(None, None),
+        }
     }
 }
 
@@ -216,7 +227,14 @@ impl std::fmt::Display for PostRejectionGuards {
         let Some([x, attention, skip, bound, feed, output, head]) = self.0 else {
             return f.write_str("unavailable");
         };
-        write!(f, "[input={x:#x}, attention={attention:#x}, first_add={skip:#x}, feed_input={bound:#x}, feed={feed:#x}, second_add={output:#x}, head_input={head:#x}]")
+        write!(f, "[input={x:#x}, attention={attention:#x}, first_add={skip:#x}, feed_input={bound:#x}, feed={feed:#x}, second_add={output:#x}, head_input={head:#x}]")?;
+        if let Some([writer, verifier]) = self.1 {
+            write!(
+                f,
+                " second_add_visits=[writer={writer:#x}, verifier={verifier:#x}]"
+            )?;
+        }
+        Ok(())
     }
 }
 

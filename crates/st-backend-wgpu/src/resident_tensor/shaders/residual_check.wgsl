@@ -12,7 +12,12 @@ VISIT_GUARD
 @compute @workgroup_size(256)
 fn verify_residual(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let group = wid.y * params[3] + wid.x;
-    if (group >= params[4] || !visit_extent(params[0], params[4], arrayLength(&stored))) { return; }
+    if (!visit_extent(params[0], params[4], arrayLength(&stored))) {
+        // Keep a malformed extent distinct from a pass with no visible visits.
+        if (group == 0u && lane == 0u) { atomicOr(&flags[0], INVALID_TENSOR_FLAG); }
+        return;
+    }
+    if (group >= params[4]) { return; }
     // Keep a different lane for the cross-check, even for an odd tail.
     let peer = lane ^ 1u;
     let i = group * 256u + peer;

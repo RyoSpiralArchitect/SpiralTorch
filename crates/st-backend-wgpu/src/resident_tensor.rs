@@ -366,6 +366,7 @@ impl TensorDevice {
         };
         Ok(ResidentTensor {
             storage: Shared::new(Storage {
+                residual: None,
                 values: runtime::empty_buffer::<f32>(
                     gpu,
                     "tensor.direct_output",
@@ -404,6 +405,7 @@ impl TensorDevice {
         let flags = runtime::upload_slice(device, "tensor.flags", &[0u32], usage)?;
         Ok(ResidentTensor {
             storage: Shared::new(Storage {
+                residual: None,
                 values,
                 flags: Shared::new(flags),
             }),
@@ -480,6 +482,7 @@ impl TensorDevice {
             .encode(context, encoder, &values, &flags, layout.len())?;
         Ok(ResidentTensor {
             storage: Shared::new(Storage {
+                residual: None,
                 values,
                 flags: Shared::new(flags),
             }),
@@ -614,7 +617,7 @@ impl TensorDevice {
             pass.dispatch_workgroups(x, y, 1);
         };
         // A residual verifier must not be able to retire the writer's visits.
-        // Its own pending mask is the only one published to consumers.
+        // Only a copy of the verifier's summary is published to consumers.
         dispatch(
             encoder,
             "tensor.elementwise",
@@ -630,7 +633,7 @@ impl TensorDevice {
                 producer.as_ref().unwrap_or_else(|| guard.binding()),
             ],
         );
-        if let (Some(check), Some(producer)) = (verify, producer) {
+        if let (Some(check), Some(producer)) = (verify, &producer) {
             dispatch(
                 encoder,
                 "tensor.residual.check",
@@ -641,15 +644,28 @@ impl TensorDevice {
                     b.values,
                     &values,
                     &meta,
-                    &producer,
+                    producer,
                     guard.binding(),
                 ],
             );
         }
         guard.finish(encoder);
-        let flags = guard.result;
+        let (flags, residual_visits) = match producer {
+            Some(writer) => guard.into_residual_parts(writer),
+            None => (guard.result, None),
+        };
+        let residual = residual_visits.map(|masks| {
+            Box::new(CompactResidual {
+                elements: layout.len(),
+                masks,
+            })
+        });
         Ok(ResidentTensor {
-            storage: Shared::new(Storage { values, flags }),
+            storage: Shared::new(Storage {
+                values,
+                flags,
+                residual,
+            }),
             layout,
             device: self.clone(),
             validation: None,
@@ -759,9 +775,16 @@ impl TensorDevice {
 }
 
 #[derive(Debug)]
+struct CompactResidual {
+    elements: usize,
+    masks: [wgpu::Buffer; 2],
+}
+
+#[derive(Debug)]
 struct Storage {
     values: wgpu::Buffer,
     flags: Shared<wgpu::Buffer>,
+    residual: Option<Box<CompactResidual>>,
 }
 
 /// No mutable buffer escapes this handle. Clones and views cannot be invalidated
@@ -786,12 +809,24 @@ impl ResidentTensor {
         Shared::ptr_eq(&self.storage, &other.storage)
     }
 
+    // A view can share values without covering the full sum or retaining
+    // its original validity. Do not attribute a producer mask to that view.
+    pub(crate) fn compact_residual_visits(&self) -> Option<&[wgpu::Buffer; 2]> {
+        let proof = self.storage.residual.as_ref()?;
+        (self.validation.is_none()
+            && self.layout.offset() == 0
+            && self.layout.is_contiguous()
+            && self.layout.len() == proof.elements)
+            .then_some(&proof.masks)
+    }
+
     /// Private recycling gate. No other tensor/view (or weak storage owner) can
     /// resurrect this version. Prepared operations must retain their input
     /// tensors until submission; already submitted reads precede reuse on the
     /// same queue. GPU flags are rewritten together with values, never separately.
     pub(crate) fn exclusively_owned(&mut self) -> bool {
         self.validation.is_none()
+            && self.storage.residual.is_none()
             && Shared::get_mut(&mut self.storage)
                 .is_some_and(|storage| Shared::get_mut(&mut storage.flags).is_some())
     }

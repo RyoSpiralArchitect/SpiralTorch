@@ -299,6 +299,7 @@ impl PointwiseVjpPlan {
                 runtime::empty_buffer::<u32>(gpu, "vjp.gradient.flags", 1, copy_storage)?;
             result.push(ResidentTensor {
                 storage: Shared::new(Storage {
+                    residual: None,
                     values,
                     flags: Shared::new(result_flags),
                 }),

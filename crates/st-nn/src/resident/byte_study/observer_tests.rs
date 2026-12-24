@@ -2,7 +2,11 @@ use super::*;
 
 #[test]
 fn rejected_residual_guard_labels_keep_order_and_absence_distinct() {
-    let after = PostRejectionGuards::from(Ok([1, 2, 4, 8, 16, 32, 64]));
+    let after = PostRejectionGuards::from(Ok(([1, 2, 4, 8, 16, 32, 64], None)));
+    let pending = PostRejectionGuards::from(Ok(([0; 7], Some([0, 0xffff]))));
+    assert!(pending
+        .to_string()
+        .ends_with("second_add_visits=[writer=0x0, verifier=0xffff]"));
     assert_eq!(after.to_string(), "post_rejection_last_block=[input=0x1, attention=0x2, first_add=0x4, feed_input=0x8, feed=0x10, second_add=0x20, head_input=0x40]");
     let stale = st_backend_wgpu::resident_training::TrainingError::StaleForward;
     assert_eq!(
@@ -57,6 +61,9 @@ fn rejected_feed_keeps_the_first_skip_clear() -> Result<()> {
     ));
     let error = context.downcast_ref::<RejectedStudyUpdate>().unwrap();
     let guards = error.after.0.expect("the rejected forward is still bound");
+    let [writer, verifier] = error.after.1.expect("compact terminal visit masks");
+    // Both phases must retire every visit, leaving only inherited failure.
+    assert_eq!([writer, verifier, guards[5]], [0x8000_0000; 3], "{error}");
     assert_eq!(
         guards.map(|g| g != 0),
         [false, false, false, false, true, true, true],
@@ -495,6 +502,7 @@ fn retained_boundary_keeps_real_study_errors_before_and_after_capture() {
             assert_eq!(graph.first_stage | graph.later_stages | graph.prediction, 0);
             assert_eq!(graph.tail, [0; 4]);
             assert_eq!(rejected.after.0, Some([0; 7]));
+            assert_eq!(rejected.after.1, Some([0; 2]));
             assert!(context
                 .to_string()
                 .contains("post_rejection_last_block=[input=0x0, attention=0x0"));

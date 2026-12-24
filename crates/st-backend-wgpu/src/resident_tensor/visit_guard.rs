@@ -3,8 +3,8 @@ use super::*;
 
 pub(crate) const WGSL: &str = include_str!("shaders/visit_guard.wgsl");
 
-// Word zero is both the publication slot and the sticky error bit. Up to
-// 31 visits fit directly; otherwise count outstanding 32-bit masks.
+// Word zero holds the summary and sticky error bit. Up to 31 visits
+// fit directly; otherwise count outstanding 32-bit masks.
 pub(super) fn pending_words(len: usize, groups: u32) -> Vec<u32> {
     if groups > 1 {
         return mask_words(pending_visits(len, groups));
@@ -40,6 +40,12 @@ pub(crate) struct VisitGuard {
     coverage: Option<wgpu::Buffer>,
 }
 
+#[derive(Clone, Copy)]
+enum Publication {
+    DirectIfSingle,
+    AfterPass,
+}
+
 impl VisitGuard {
     // Both phases must cover every sum, not just each workgroup leader.
     // They share the initial host mask, never the mutable GPU words.
@@ -52,36 +58,46 @@ impl VisitGuard {
             gpu,
             "tensor.residual.writer",
             &initial,
-            wgpu::BufferUsages::STORAGE,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         )?;
-        Ok((Self::from_words(gpu, initial)?, writer))
+        // Even a single workgroup can be the last dispatch in the encoder.
+        // Keep its mutable verification mask out of downstream bindings.
+        Ok((
+            Self::from_words(gpu, initial, Publication::AfterPass)?,
+            writer,
+        ))
     }
 
     pub(super) fn new(gpu: &wgpu::Device, len: usize, groups: u32) -> Result<Self, TensorError> {
-        Self::from_words(gpu, pending_words(len, groups))
+        Self::from_words(gpu, pending_words(len, groups), Publication::DirectIfSingle)
     }
 
     // For composite kernels, the caller assigns a distinct visit to each
     // logical group in each phase, independent of dispatch padding.
     pub(crate) fn for_groups(gpu: &wgpu::Device, visits: u32) -> Result<Self, TensorError> {
-        Self::from_words(gpu, mask_words(visits))
+        Self::from_words(gpu, mask_words(visits), Publication::DirectIfSingle)
     }
 
-    fn from_words(gpu: &wgpu::Device, words: Vec<u32>) -> Result<Self, TensorError> {
+    fn from_words(
+        gpu: &wgpu::Device,
+        words: Vec<u32>,
+        publication: Publication,
+    ) -> Result<Self, TensorError> {
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         let pending = runtime::upload_slice(gpu, "tensor.visits", &words, usage)?;
         // An abandoned encoder must not expose a zero-initialized success.
-        let (result, coverage) = if words.len() == 1 {
-            (pending, None)
-        } else {
-            let result = runtime::upload_slice(
-                gpu,
-                "tensor.validity",
-                &[INVALID_TENSOR_FLAG],
-                usage | wgpu::BufferUsages::COPY_DST,
-            )?;
-            (result, Some(pending))
-        };
+        let (result, coverage) =
+            if words.len() == 1 && matches!(publication, Publication::DirectIfSingle) {
+                (pending, None)
+            } else {
+                let result = runtime::upload_slice(
+                    gpu,
+                    "tensor.validity",
+                    &[INVALID_TENSOR_FLAG],
+                    usage | wgpu::BufferUsages::COPY_DST,
+                )?;
+                (result, Some(pending))
+            };
         Ok(Self {
             result: Shared::new(result),
             coverage,
@@ -90,6 +106,18 @@ impl VisitGuard {
 
     pub(crate) fn binding(&self) -> &wgpu::Buffer {
         self.coverage.as_ref().unwrap_or(&self.result)
+    }
+
+    // Keep only complete single-word phase masks, never a multiword prefix.
+    pub(super) fn into_residual_parts(
+        self,
+        writer: wgpu::Buffer,
+    ) -> (Shared<wgpu::Buffer>, Option<[wgpu::Buffer; 2]>) {
+        let masks = self
+            .coverage
+            .filter(|verify| verify.size() == 4 && writer.size() == 4)
+            .map(|verify| [writer, verify]);
+        (self.result, masks)
     }
 
     pub(crate) fn finish(&self, encoder: &mut wgpu::CommandEncoder) {
