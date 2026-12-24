@@ -311,8 +311,13 @@ fn periodicity_analysis_id(
     Ok(output)
 }
 
-fn ratio(numerator: usize, denominator: usize) -> Option<f64> {
-    (denominator != 0).then(|| numerator as f64 / denominator as f64)
+/// A missing population has no rate, unlike a nonempty one with zero matches.
+pub(super) fn ratio(numerator: usize, denominator: usize) -> Option<f64> {
+    if denominator == 0 {
+        None
+    } else {
+        Some(numerator as f64 / denominator as f64)
+    }
 }
 
 fn malformed(message: impl Into<String>) -> ZSpacePeriodicityError {
@@ -404,6 +409,14 @@ fn longest_periodic_suffix_by(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ratio_distinguishes_missing_from_zero_and_preserves_counts_above_one() {
+        assert_eq!(ratio(0, 0), None);
+        assert_eq!(ratio(1, 0), None);
+        assert_eq!(ratio(0, 3), Some(0.0));
+        assert_eq!(ratio(5, 2), Some(2.5));
+    }
 
     #[test]
     fn finds_the_longest_bounded_periodic_suffix() {

@@ -1494,6 +1494,43 @@ pub fn project_tempered_realgrad(
     RealGradKernel::new(config).project_tempered(sequence, tolerance)
 }
 
+#[derive(Clone, Default, Debug)]
+pub struct RealGradEmitter {
+    queue: Arc<Mutex<VecDeque<ZPulse>>>,
+}
+
+impl RealGradEmitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(&self, pulse: ZPulse) {
+        let mut queue = self.queue.lock().expect("realgrad emitter queue poisoned");
+        queue.push_back(pulse);
+    }
+
+    pub fn extend<I>(&self, pulses: I)
+    where
+        I: IntoIterator<Item = ZPulse>,
+    {
+        let mut queue = self.queue.lock().expect("realgrad emitter queue poisoned");
+        queue.extend(pulses);
+    }
+}
+
+impl ZEmitter for RealGradEmitter {
+    fn name(&self) -> ZSource {
+        ZSource::RealGrad
+    }
+
+    fn tick(&mut self, _now: u64) -> Option<ZPulse> {
+        self.queue
+            .lock()
+            .expect("realgrad emitter queue poisoned")
+            .pop_front()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2122,41 +2159,5 @@ mod tests {
         let pulse_on = projector_on.project(&projection);
         let pulse_off = projector_off.project(&projection);
         assert!(pulse_on.quality >= pulse_off.quality);
-    }
-}
-#[derive(Clone, Default, Debug)]
-pub struct RealGradEmitter {
-    queue: Arc<Mutex<VecDeque<ZPulse>>>,
-}
-
-impl RealGradEmitter {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn enqueue(&self, pulse: ZPulse) {
-        let mut queue = self.queue.lock().expect("realgrad emitter queue poisoned");
-        queue.push_back(pulse);
-    }
-
-    pub fn extend<I>(&self, pulses: I)
-    where
-        I: IntoIterator<Item = ZPulse>,
-    {
-        let mut queue = self.queue.lock().expect("realgrad emitter queue poisoned");
-        queue.extend(pulses);
-    }
-}
-
-impl ZEmitter for RealGradEmitter {
-    fn name(&self) -> ZSource {
-        ZSource::RealGrad
-    }
-
-    fn tick(&mut self, _now: u64) -> Option<ZPulse> {
-        self.queue
-            .lock()
-            .expect("realgrad emitter queue poisoned")
-            .pop_front()
     }
 }
