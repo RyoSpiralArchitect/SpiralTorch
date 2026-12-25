@@ -4,6 +4,8 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -87,6 +89,117 @@ def metric_fixture():
 
 
 class Controls(unittest.TestCase):
+    def test_binding_preserves_contextual_source_equality_for_integral_ties(self):
+        from test_byte_corpus_query import fixture as contextual_fixture
+
+        request = study.decode_json(contextual_fixture()[1])
+        for case in request["cases"]:
+            contextual = "query_projection" in case.get("mixture", {})
+            case["parameters"][0]["values"][0] = 16777217.0 if contextual else 16777217
+        self.assertEqual(study.request_version(request), 8)
+        request.update(schema=study.REQUEST_V9, design_schema=study.REQUEST_V8,
+                       optimizer={"kind": "stateless_sgd.v1"})
+        with tempfile.TemporaryDirectory() as folder:
+            for version in (9, 10):
+                if version == 10:
+                    request.update(schema=study.REQUEST_V10, gradient_clip={"kind": "disabled.v1"})
+                path = Path(folder) / str(version)
+                study._write_bound_request(path, copy.deepcopy(request))
+                output = study.decode_json(path.read_bytes())
+                with self.subTest(version=version):
+                    self.assertEqual(study.request_version(output), version)
+                    for case in output["cases"]:
+                        self.assertEqual(case["parameters"][0]["values"][0], 16777217)
+
+    def test_binding_preserves_direct_parameter_words_at_halfway_points(self):
+        halfway = "1.000000059604644775390625"
+        literals = [halfway, "-" + halfway, halfway + "1", "1.0000000596046447753906249",
+                    "1.000000178813934326171875", "-0", "0.1"]
+        expected = ["3f800000", "bf800000", "3f800001", "3f800000", "3f800002", "80000000", "3dcccccd"]
+        design = study.decode_json(fixture()[0])
+        for case in design["cases"]:
+            case["parameters"][0]["values"][:len(literals)] = ["word"] * len(literals)
+        cli = [sys.executable, "-ISB", study.__file__]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, command, controls in (
+                    ("v9", "bind-optimizer", {"kind": "stateless_sgd.v1"}),
+                    ("v10", "bind-gradient-clip", {"kind": "disabled.v1"})):
+                if name == "v10":
+                    design.update(schema=study.REQUEST_V9, design_schema=study.REQUEST,
+                                  optimizer={"kind": "stateless_sgd.v1"})
+                template = study.encoded(design).decode()
+                words = ",".join(['"word"'] * len(literals))
+                (root / "input").write_text(template.replace(words, ",".join(literals)), encoding="utf-8")
+                (root / "controls").write_bytes(study.encoded(controls))
+                subprocess.run([*cli, command, "input", "controls", name], cwd=root, check=True)
+                output = study.decode_json((root / name).read_bytes())
+                for case in output["cases"]:
+                    values = case["parameters"][0]["values"][:len(literals)]
+                    with self.subTest(version=name, case=case["name"]):
+                        self.assertEqual([study.parameter_bits(v).hex() for v in values], expected)
+                        self.assertEqual(values[-1], 0.1)
+
+    def test_float32_fields_round_once_without_changing_derived_scores(self):
+        halfway = "1.000000059604644775390625"
+        above = halfway + "1"
+        below = "1.0000000596046447753906249"
+        for field in ("ce", "values", "first", "second", "batch_losses", "final_parameters",
+                      "raw_decay", "raw_phase", "raw_gains", "raw_logits"):
+            raw = '{"' + field + '":[[' + ",".join((below, halfway, above, "-" + above)) + ']]}'
+            values = study.decode_json(raw)[field][0]
+            with self.subTest(field=field):
+                self.assertEqual([study.scalar_bits(v).hex() for v in values],
+                                 ["3f800000", "3f800000", "3f800001", "bf800001"])
+        self.assertEqual(study.decode_json('{"mean_ce":' + above + '}')["mean_ce"], float(above))
+        large = (1 << 64) + (1 << 40) + 1
+        self.assertEqual(study.scalar_bits(large).hex(), "5f800001")
+
+    def test_ambiguous_request_controls_fail_before_narrowing(self):
+        for field in ("max_norm", "weight_decay", "geometry_weight_decay", "epsilon", "beta1", "beta2"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "ambiguous training recipe"):
+                study.decode_json('{"kind":"active_global_l2.v1","' + field + '":1.0000000596046448}')
+        self.assertEqual(study.decode_json('{"max_norm":1.00000011920928955078125}')["max_norm"],
+                         1.0 + 2.0**-23)
+
+    def test_integer_and_decimal_controls_share_words_and_cannot_fake_learning(self):
+        raw, reference, actual = frozen_fixture()
+        request = study.decode_json(raw)
+        integer = 18446745173221179393
+        for i, case in enumerate(request["cases"]):
+            case["parameters"][0]["values"][0] = integer if i == 0 else "decimal"
+        def encode():
+            return study.encoded(request).replace(b'"decimal"', b'18446745173221179393.0')
+        self.assertEqual(study.request_version(study.decode_json(encode())), 2)
+        self.assertEqual(study.parameter_bits(integer).hex(), "5f800001")
+        for case in request["cases"][1:]:
+            case["parameters"][2]["values"] = [integer] * len(case["parameters"][2]["values"])
+        raw = encode()
+        for report in (reference, actual):
+            report["request_sha256"] = study.digest(raw)
+            for case in report["cases"][1:]:
+                case["final_parameters"][2] = [study.parameter_word(integer)] * len(case["final_parameters"][2])
+        with self.assertRaisesRegex(ValueError, "unqualified geometry learning delta"):
+            study.compare(raw, reference, actual)
+
+    def test_trainable_initial_underflow_is_not_a_valid_comparison(self):
+        raw, reference, actual = fixture()
+        request = study.decode_json(raw)
+        for case in request["cases"]:
+            case["parameters"][0]["values"][0] = 1e-50
+        raw = study.encoded(request)
+        for report in (reference, actual):
+            report["request_sha256"] = study.digest(raw)
+        with self.assertRaisesRegex(ValueError, "underflows float32"):
+            study.compare(raw, reference, actual)
+
+    def test_equal_underflow_is_not_a_valid_trainable_parameter(self):
+        raw, reference, actual = fixture()
+        for report in (reference, actual):
+            report["cases"][0]["final_parameters"][0][0] = 1e-50
+        with self.assertRaisesRegex(ValueError, "underflows float32"):
+            study.compare(raw, reference, actual)
+
     def test_readback_must_fit_f32_but_derived_bits_per_byte_can_exceed_it(self):
         for value in (1e50, 10**420):
             raw, reference, actual = fixture()
@@ -101,6 +214,20 @@ class Controls(unittest.TestCase):
             report["cases"][0]["validation"][0].update(
                 batch_losses=[largest], mean_ce=largest, bits_per_byte=largest / math.log(2))
         self.assertTrue(study.compare(raw, reference, actual)["numerical_checks_passed"])
+
+    def test_matching_loss_underflow_is_not_a_zero_readback(self):
+        for field in ("ce", "batch_losses"):
+            raw, reference, actual = fixture()
+            for report in (reference, actual):
+                row = report["cases"][0]
+                if field == "ce":
+                    row["training"][0]["ce"] = 1e-50
+                else:
+                    row["validation"][0].update(batch_losses=[1e-50], mean_ce=0., bits_per_byte=0.)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "loss underflows float32"):
+                study.compare(raw, reference, actual)
+        self.assertEqual(study.loss_bits(-0.0), bytes.fromhex("80000000"))
+        self.assertEqual(study.loss_bits(2.0**-149), bytes.fromhex("00000001"))
 
     def test_tolerance_and_matched_reports_do_not_legalize_negative_losses(self):
         for field in ("ce", "batch_losses", "mean_ce", "bits_per_byte"):
@@ -221,12 +348,13 @@ class Controls(unittest.TestCase):
                 study.compare(raw, ref, actual)
 
     def test_json_decoder_preserves_signed_zero_and_rejects_ambiguity(self):
-        value = study.decode_json('[0, -0, -0.0, -0e0, 12]')
+        value = study.decode_json('[0, -0, -0.0, -0e0, 12, -0.00E-900]')
         self.assertEqual(value[0], 0)
         self.assertIs(type(value[4]), int)
+        self.assertEqual(math.copysign(1., value[5]), -1.)
         self.assertTrue(all(math.copysign(1., x) == -1. for x in value[1:4]))
         for raw in ('{"a":1,"a":2}', '{"nested":{"policy":null,"policy":"train"}}',
-                    '[NaN]', '[Infinity]', '[-Infinity]', '[1e400]'):
+                    '[NaN]', '[Infinity]', '[-Infinity]', '[1e400]', '[1e-400]', '[-0.01E-400]'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 study.decode_json(raw)
 
@@ -258,6 +386,19 @@ class Controls(unittest.TestCase):
         self.assertEqual(result["paired_deltas"][0]["learned_geometry_minus_frozen_bpb"], 0.)
         self.assertEqual(result["cases"][0]["trainable_parameter_scalars"], result["cases"][2]["trainable_parameter_scalars"])
         self.assertTrue(all(p["frozen_bits_preserved"] for p in result["cases"][2]["geometry_deltas"]))
+
+    def test_frozen_weight_underflow_is_not_bit_preservation(self):
+        for source in ("request", "reference", "actual"):
+            raw, ref, actual = frozen_fixture()
+            request = json.loads(raw)
+            for case in request["cases"][1:]:
+                case["parameters"][2]["values"][0] = 1e-50 if source == "request" else 0.
+            raw = study.encoded(request)
+            for name, report in (("reference", ref), ("actual", actual)):
+                report["request_sha256"] = study.digest(raw)
+                report["cases"][2]["final_parameters"][2][0] = 1e-50 if source == name else 0.
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "underflows float32"):
+                study.compare(raw, ref, actual)
 
     def test_frozen_policy_or_small_weight_mutation_is_rejected(self):
         for field in ("policy", "count", "weight", "reference_weight", "schema"):

@@ -72,6 +72,7 @@ pub struct ByteDecoderGeometryParameterLayout {
     raw_gains: Range<usize>,
     mixture_logits: Option<Range<usize>>,
     query_projections: Vec<Range<usize>>,
+    query_weight_slots: Vec<Vec<usize>>,
 }
 
 impl ByteDecoderGeometryParameterLayout {
@@ -101,6 +102,57 @@ impl ByteDecoderGeometryParameterLayout {
     /// Per-block contextual projection slots, empty for shared routing.
     pub fn query_projections(&self) -> &[Range<usize>] {
         &self.query_projections
+    }
+}
+
+impl ByteDecoderParameterLayout {
+    /// Build a full rate vector for one block's mixture router, with every
+    /// other tensor frozen. The logit table and contextual weights can be
+    /// trained separately. A projection bias is never selected: in a linear
+    /// router it would train the same offset a second time.
+    ///
+    /// Pass the result to SGD or use each rate in an AdamW step. This is a
+    /// per-step policy, not checkpoint state. Recompute it after restoring.
+    pub fn router_only_rates(
+        &self,
+        block: usize,
+        logit_rate: f32,
+        query_weight_rate: f32,
+    ) -> Result<Vec<f32>, InferenceError> {
+        if [logit_rate, query_weight_rate]
+            .iter()
+            .any(|&r| r != 0. && (r < 0. || !r.is_normal()))
+            || (logit_rate == 0. && query_weight_rate == 0.)
+        {
+            return Err(InferenceError::ByteDecoder(
+                "router rates must be zero or positive normal f32 values, with at least one active",
+            ));
+        }
+        let geometry = self.geometry().ok_or(InferenceError::ByteDecoder(
+            "router-only training requires causal geometry",
+        ))?;
+        let logit = geometry
+            .mixture_logits()
+            .and_then(|mut slots| slots.nth(block))
+            .ok_or(InferenceError::ByteDecoder(
+                "router-only training requires an existing mixture block",
+            ))?;
+        let weights = geometry
+            .query_weight_slots
+            .get(block)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if query_weight_rate != 0. && weights.is_empty() {
+            return Err(InferenceError::ByteDecoder(
+                "query_weight_rate requires contextual projection weights",
+            ));
+        }
+        let mut rates = vec![0.; self.len()];
+        rates[logit] = logit_rate;
+        for &slot in weights {
+            rates[slot] = query_weight_rate;
+        }
+        Ok(rates)
     }
 }
 
@@ -459,11 +511,19 @@ impl ByteDecoderPlan {
             .ok_or(InferenceError::PortableAddressSpace)?;
         let mut end = logits_end;
         let mut query_projections = Vec::new();
+        let mut query_weight_slots = Vec::new();
         if let Some(mixture) = &geometry.mixture {
             for projection in &mixture.query_projections {
+                let graph = projection.graph_definition()?;
                 let next = end
-                    .checked_add(projection.graph_definition()?.parameters().len())
+                    .checked_add(graph.parameters().len())
                     .ok_or(InferenceError::PortableAddressSpace)?;
+                query_weight_slots.push(
+                    (end..next)
+                        .zip(graph.parameters())
+                        .filter_map(|(slot, p)| (p.role == ParameterRole::Weight).then_some(slot))
+                        .collect(),
+                );
                 query_projections.push(end..next);
                 end = next;
             }
@@ -491,6 +551,7 @@ impl ByteDecoderPlan {
             raw_gains: gain..gain_end,
             mixture_logits: geometry.mixture.is_some().then_some(gain_end..logits_end),
             query_projections,
+            query_weight_slots,
         });
         self.geometry = Some(geometry);
         Ok(self)

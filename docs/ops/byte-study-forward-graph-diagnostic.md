@@ -166,25 +166,32 @@ each with raw f32 bit patterns and its own validation word:
 | Did the skip add agree with its operands, and did its successor bind it? | `second_add_output`, `successor_bound_input` |
 
 The last site is the next block's pre-graph input, or the head's input in the
-last block. Bound inputs come from the compiled graph's activation buffer, not
-from reading the producer handle a second time. All sites are copied in one
+last block. Bound inputs come from the storage actually used by the compiled
+graph. A direct binding can share the producer's values; check
+`shared_value_spans` before treating the two reads as independent. Input
+guard words are recorded separately. All sites are copied in one
 queue submission after the loss submission and before backward. They are **not**
 shader-lane reads or timestamps; making copies may change scheduling.
 Both residual modes use the ordinary model forward. For this decoder, each
-add returns a contiguous tensor at offset zero. The graph already retains that
-tensor as the input copy source separately from its bound activation. The
-reader checks the current graph token before copying either. A zero alone
+add returns a contiguous tensor at offset zero. The graph retains that
+tensor for direct access. The reader checks the current graph token before
+copying either observation. A zero alone
 is not an error. A matching instrumented run
 cannot retroactively identify a failure on the ordinary path.
 
 `submitted_forward` is a logical forward counter, **not** a GPU queue
-submission count. After attention projection, the resident block now records
-the first add, its copy into the feed graph, the feed forward and the second
-add in one command buffer. The second add still reads the first add's output,
-not the bound copy. The two additions remain separate f32 operations; the
-feed tape still covers only the feed graph. This changes scheduling compared
-with the previous four submissions. Preserve the build identity when comparing
-captures, even if their logical counters and shapes match.
+submission count. After parameter binding the training block records pre,
+QKV, masked attention, output projection, first add, feed and second add in
+**one** command buffer. The previous route submitted pre, QKV and attention
+separately before a joined projection and residual pair.
+The first sum supplies both the feed input and the skip. Both additions
+remain separate f32 operations. Each graph keeps its own tape and guards.
+When parameters are unchanged, a preparation error in a standalone block
+preserves all four prior graph tapes. This does not roll back an earlier
+parameter rebind, previous blocks of a decoder, or submitted GPU work.
+Tensor validity and optimizer acceptance still require their own checks.
+Standalone attention still submits its projection independently. Preserve
+the build identity when comparing captures, even if logical counters match.
 
 ### After the update receipt
 
@@ -401,6 +408,26 @@ nothing about those slots, optimizer state, or values read by shader lanes.
 An earlier submitted copy remains comparable after a later study error; check
 `run_status` independently. This is not an exact-resume or release gate.
 
+`initial_word_counts` has one row per bound `model_slot`, in graph order.
+It compares the request's initial bits, the supplied checkpoint's reference
+bits, and the captured graph's bound bits. Each word contributes exactly once:
+
+| Count | Equal copies |
+| --- | --- |
+| `all_equal` | All three |
+| `only_initial_differs` | Reference and bound |
+| `only_reference_differs` | Initial and bound |
+| `only_bound_differs` | Initial and reference |
+| `all_distinct` | No pair |
+
+The last three counts sum to the slot's `word_differences` (zero if omitted
+from `mismatches`). For example, if every differing word in a projection
+matches initialization, check `only_initial_differs` too: a nonzero count
+rules out the **whole** projection matching initialization. Matching initial
+bits is not proof of a missed copy. The request is not necessarily the
+previous revision or the resume input. These counts include guarded graphs
+and raw nonfinite payloads, not just usable numerical results.
+
 ### Additional row analyses
 
 To inspect an already saved payload without starting a model or a GPU:
@@ -505,7 +532,7 @@ python3 -ISB tools/inspect_byte_residual_rows.py graph.json --block 0 --batch 0 
 python3 -ISB tools/byte_forward_observation.py "$dir" --expect-sha256 "$pin" --block 0 --batch 0 --check-graph-residuals
 ```
 
-In Rust, the first add feeds both the feed-forward input copy and the skip
+In Rust, the first add feeds both the feed-forward input binding and the skip
 around that graph. The full graph stores neither standalone sum. The reader
 uses the input **bound** to the pre graph as a proxy for the block input,
 not the pre graph's normalized output. It compares two hypotheses:
@@ -542,6 +569,73 @@ makes the comparison `null`. The raw sums and direct copy differences stay
 `null` even when both candidates match. A discrepancy could involve a
 binding, the arithmetic model, or a different operation. Use
 `--check-residual-adds` for direct edge captures instead.
+
+### Distinguishing missing attention from a zero skip
+
+For one row of an existing full graph or edge capture, compare the raw
+bindings **before** normalization. A final logit alone cannot tell whether
+an entire skip vanished or the input survived without an attention term.
+
+```sh
+python3 -ISB tools/inspect_byte_residual_rows.py capture.json --batch 0 --position 0 --residual-contrasts
+python3 -ISB tools/byte_forward_observation.py "$dir" --expect-sha256 "$pin" --batch 0 --position 0 --residual-contrasts
+```
+
+Read `residual_contrasts.comparison[site][candidate]`. For example, compare
+`feed_bound_input` and `successor_bound_input` independently against:
+
+- `reference`: block input plus the captured projected attention.
+- `block_input`: input without that term (the pre binding for a graph).
+- `zero`: a positive zero skip, not a zero successor.
+
+At the second addition each candidate includes the **same captured feed
+output**. Also try the recorded feed binding as skip. Only edge captures
+include the standalone first and second sums and can test the first producer
+as another skip. No graph is rerun. Each addition rounds separately to
+binary32, nearest ties to even. Multiple candidates can match after rounding.
+
+`word_differences` distinguishes signed zeros. `linf` is the maximum absolute
+error. `linf_mod_shift` is half the range of the signed channel errors,
+the smallest possible maximum error after allowing one common offset per
+row. Differences are taken exactly before conversion to a display number.
+A nonzero `linf` with zero `linf_mod_shift` means a constant offset, **not**
+equal words. Ideal LayerNorm removes such offsets; device rounding need not.
+Check `projected_attention.zero` separately to see if the captured projection
+itself was constant. None of these comparisons identifies a failing kernel.
+
+Any involved guard or nonfinite endpoint in the selected batch makes the
+comparison `null`; see `unavailable_sites`. A reference overflow makes only
+the affected candidates `null`. Missing required endpoints reject the capture.
+
+### Could a different bypass give the same sum?
+
+Use the recorded feed **output**, not its input, to constrain the bypass.
+This does not assume that the feed and the bypass saw the same first sum.
+
+```sh
+python3 -ISB tools/inspect_byte_residual_rows.py capture.json --batch 0 --position 0 --skip-constraints
+python3 -ISB tools/byte_forward_observation.py "$dir" --expect-sha256 "$pin" --batch 0 --position 0 --skip-constraints
+```
+
+For each channel, the reader finds the entire interval of finite binary32
+words that round to the recorded sum when added to the feed output. Addition
+uses nearest ties to even, preserves subnormals and distinguishes signed
+zeros. Edge captures report the direct `second_add_output` and the
+`successor_bound_input` separately. A graph capture has only the latter:
+interpreting it as the sum assumes the binding copied it faithfully.
+
+- `possible: false` identifies the first channel with no such finite word.
+- `zero_row_possible` means every channel admits a zero. Only
+  `zero_row_required` rules out every nonzero alternative. For example,
+  adding either zero or one to 2^30 yields the same binary32 word.
+- `constant_row_possible` allows any common numeric value, including mixed
+  zero signs. `min_channel_range` is the smallest possible maximum minus
+  minimum across the bypass channels. It is the positive gap, if any,
+  between the largest lower endpoint and smallest upper endpoint.
+
+These are constraints on one row, not recovered activations. A guard or
+nonfinite value in the selected batch of either operand makes that comparison
+`null`. Width is limited to 4096. This check never changes training acceptance.
 
 ### Attention and downstream inputs
 

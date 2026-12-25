@@ -186,6 +186,66 @@ fn query_router_parameters_join_the_same_model_owner_and_reset_with_routes() {
 }
 
 #[test]
+fn router_only_rates_follow_projection_roles_across_blocks_and_restore() {
+    let p = plan(AttentionMask::Causal { query_offset: 0 }, 2).unwrap();
+    assert!(p.parameter_layout().router_only_rates(0, 1., 0.).is_err());
+    let g = query_geometry_for(&p);
+    let first = g.mixture().unwrap().query_projections()[0].clone();
+    // Gain, weight, bias, weight, bias: neither a stride nor the entire
+    // projection range describes the two trainable matrices.
+    let linear = |rows, cols| InferenceOp::Linear {
+        weight: Tensor::from_vec(rows, cols, vec![0.1; rows * cols]).unwrap(),
+        bias: Tensor::from_vec(1, cols, vec![0.; cols]).unwrap(),
+    };
+    let second = InferencePlan::from_operations(
+        first.input_layout().clone(),
+        vec![
+            InferenceOp::Scale {
+                gain: Tensor::from_vec(1, 4, vec![1.; 4]).unwrap(),
+            },
+            linear(4, 5),
+            InferenceOp::Relu,
+            linear(5, 6),
+        ],
+    )
+    .unwrap();
+    let plan = p
+        .with_causal_geometry(g.with_query_projections(&[first, second]).unwrap())
+        .unwrap();
+    let layout = plan.parameter_layout();
+    assert_eq!(
+        layout.geometry().unwrap().query_projections(),
+        &[10..12, 12..17]
+    );
+    let mut expected = vec![0.; layout.len()];
+    expected[9] = 0.125;
+    expected[13] = 0.25;
+    expected[15] = 0.25;
+    let rates = layout.router_only_rates(1, 0.125, 0.25).unwrap();
+    assert_eq!(rates, expected);
+    expected[9] = 0.;
+    assert_eq!(layout.router_only_rates(1, 0., 0.25).unwrap(), expected);
+    let checkpoint = plan.initial_checkpoint().to_json().unwrap();
+    let restored = ByteDecoderCheckpoint::from_json(&checkpoint).unwrap();
+    assert_eq!(
+        restored
+            .plan()
+            .parameter_layout()
+            .router_only_rates(1, 0.125, 0.25)
+            .unwrap(),
+        rates
+    );
+    for block in [2, usize::MAX] {
+        assert!(layout.router_only_rates(block, 1., 0.).is_err());
+    }
+    for bad in [-0.01, f32::NAN, f32::INFINITY, f32::from_bits(1)] {
+        assert!(layout.router_only_rates(0, bad, 1.).is_err());
+        assert!(layout.router_only_rates(0, 1., bad).is_err());
+    }
+    assert!(layout.router_only_rates(0, 0., 0.).is_err());
+}
+
+#[test]
 fn query_router_rejects_missing_mixture_wrong_counts_shapes_and_parameterless_graphs() {
     let p = plan(AttentionMask::Causal { query_offset: 0 }, 2).unwrap();
     let g = query_geometry_for(&p);
@@ -327,6 +387,19 @@ fn mixture_has_one_router_owner_and_no_phantom_fixed_route() {
     assert_eq!(slots.all(), 2..10);
     assert_eq!(model.parameter_layout().blocks(), [10..14, 14..18]);
     assert_eq!(model.parameter_layout().head(), 18..20);
+    let mut expected = vec![0.; 20];
+    expected[9] = 0.5;
+    assert_eq!(
+        model
+            .parameter_layout()
+            .router_only_rates(1, 0.5, 0.)
+            .unwrap(),
+        expected
+    );
+    assert!(model
+        .parameter_layout()
+        .router_only_rates(1, 0.5, 0.25)
+        .is_err());
     let fixed = mixed.clone().with_pair_metric(PoincareSquared);
     assert!(fixed.mixture().is_none());
     assert!(fixed.head_pair_metrics().is_some());

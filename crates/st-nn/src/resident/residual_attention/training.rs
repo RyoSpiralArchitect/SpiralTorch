@@ -140,9 +140,11 @@ impl ResidentResidualAttentionTraining {
             .forwards
             .checked_add(1)
             .ok_or(TrainingError::Overflow)?;
-        self.latest = None;
         let parameters = self.parameters.snapshot();
         if self.bound_revision != Some(parameters.revision()) {
+            // Rebinding can invalidate individual graph tapes. Otherwise
+            // the joined block retains all four until submission succeeds.
+            self.latest = None;
             self.graph.set_parameters(parameters.values())?;
             self.bound_revision = Some(parameters.revision());
         }

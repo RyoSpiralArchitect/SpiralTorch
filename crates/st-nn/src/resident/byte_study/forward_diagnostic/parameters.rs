@@ -392,6 +392,8 @@ impl ByteCorpusStudy {
     /// CPU-only, raw binary32 comparison of graph bindings before update N
     /// against an all-case reference checkpoint at N-1. Pass original files
     /// from save_observation and an independently retained observation SHA-256.
+    /// Also partition bound words by equality with the request's initial values.
+    /// Matching initialization does not prove a stale binding.
     /// Checks the embedded report's digest and history, not final weights or activations.
     /// A same-cursor reference need not have been used by the observed run.
     pub fn compare_forward_parameters(
@@ -438,6 +440,7 @@ impl ByteCorpusStudy {
             "run_status": selected.status, "direct_model_slots_not_compared":observation.capture.direct_model_slots,
             "guarded_graphs": observation.capture.guarded_graphs(), "words_compared": comparison.words,
             "word_differences": comparison.differences, "mismatches": comparison.mismatches,
+            "initial_word_counts": comparison.initial_word_counts,
             "scope":"Raw bound parameter words only. Not owner, optimizer, activation or run equivalence.",
             "release_ready":false
         }).to_string())
@@ -556,8 +559,38 @@ impl ForwardObservation<'_> {
 #[derive(Default)]
 struct Comparison {
     mismatches: Vec<Value>,
+    initial_word_counts: Vec<InitialWordCounts>,
     words: usize,
     differences: usize,
+}
+
+// Equality classes, not an attribution of which copy (if any) is wrong.
+#[derive(Default, Serialize)]
+struct InitialWordCounts {
+    model_slot: usize,
+    all_equal: usize,
+    only_initial_differs: usize,
+    only_reference_differs: usize,
+    only_bound_differs: usize,
+    all_distinct: usize,
+}
+
+impl InitialWordCounts {
+    fn observe(&mut self, initial: u32, reference: u32, bound: u32) {
+        if reference == bound {
+            if initial == bound {
+                self.all_equal += 1;
+            } else {
+                self.only_initial_differs += 1;
+            }
+        } else if initial == bound {
+            self.only_reference_differs += 1;
+        } else if initial == reference {
+            self.only_bound_differs += 1;
+        } else {
+            self.all_distinct += 1;
+        }
+    }
 }
 
 impl Capture {
@@ -628,15 +661,20 @@ impl Capture {
             {
                 let saved = values.get(slot).ok_or("missing owner slot")?;
                 let parameter = &case.parameters[slot];
-                if actual.len() != saved.len() {
+                if actual.len() != saved.len() || parameter.values.len() != saved.len() {
                     return Err("forward graph parameter shape or length differs".into());
                 }
                 result.words += saved.len();
+                let mut counts = InitialWordCounts {
+                    model_slot: slot,
+                    ..Default::default()
+                };
                 let mut first = None;
                 let mut count = 0;
                 let mut signs = 0;
                 for (index, (&x, &y)) in saved.iter().zip(actual).enumerate() {
                     let bits = x.to_bits();
+                    counts.observe(parameter.values[index].to_bits(), bits, y);
                     if bits != y {
                         count += 1;
                         if (bits | y) == 0x8000_0000 {
@@ -645,6 +683,7 @@ impl Capture {
                         first.get_or_insert(index);
                     }
                 }
+                result.initial_word_counts.push(counts);
                 if count != 0 {
                     result.differences += count;
                     result

@@ -269,7 +269,7 @@ impl ResidentGraph {
                         gpu,
                         "graph.forward.layer_norm.row_stats",
                         shape.rows,
-                        wgpu::BufferUsages::STORAGE,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     )?;
                     let params = runtime::upload_slice(
                         gpu,
@@ -538,6 +538,13 @@ impl ResidentGraph {
         guard: Option<(&GuardCapture, &wgpu::BindGroup)>,
     ) {
         encoder.clear_buffer(&self.validation, 0, None);
+        if self.layer_norm.is_some() {
+            for node in &self.nodes {
+                if let Node::LayerNorm(node) = node {
+                    encoder.clear_buffer(&node.row_stats, 0, None);
+                }
+            }
+        }
         if let Some(input) = input {
             encoder.copy_buffer_to_buffer(
                 input.flags(),
@@ -574,16 +581,6 @@ impl ResidentGraph {
                     (Node::Pointwise { plan, .. }, Some(BoundaryBinding::Pointwise(binding))) => {
                         plan.encode_in_pass(&mut pass, binding)
                     }
-                    (Node::LayerNorm(node), Some(BoundaryBinding::LayerNorm(binding))) => {
-                        pass.set_pipeline(
-                            self.layer_norm
-                                .as_ref()
-                                .unwrap()
-                                .forward_for_cols(node.cols),
-                        );
-                        pass.set_bind_group(0, binding, &[]);
-                        pass.dispatch_workgroups(node.grid[0], node.grid[1], 1);
-                    }
                     (
                         Node::Pointwise { .. },
                         Some(BoundaryBinding::ViewPointwise { plan, binding }),
@@ -596,15 +593,16 @@ impl ResidentGraph {
                     (Node::Pointwise { plan, binding, .. }, None) => {
                         plan.encode_in_pass(&mut pass, binding)
                     }
-                    (Node::LayerNorm(node), None) => {
-                        pass.set_pipeline(
-                            self.layer_norm
-                                .as_ref()
-                                .unwrap()
-                                .forward_for_cols(node.cols),
-                        );
-                        pass.set_bind_group(0, &node.binding, &[]);
-                        pass.dispatch_workgroups(node.grid[0], node.grid[1], 1);
+                    (Node::LayerNorm(node), binding) => {
+                        let binding = match binding {
+                            Some(BoundaryBinding::LayerNorm(binding)) => binding,
+                            None => &node.binding,
+                            _ => unreachable!("prepared LayerNorm boundary"),
+                        };
+                        self.layer_norm
+                            .as_ref()
+                            .unwrap()
+                            .encode_forward(&mut pass, binding, node.grid, node.cols);
                     }
                     _ => unreachable!("boundary binding kind matches the graph node"),
                 }

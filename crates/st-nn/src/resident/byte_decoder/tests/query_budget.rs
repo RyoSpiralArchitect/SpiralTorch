@@ -68,6 +68,24 @@ fn projection(stages: usize, slots: usize) -> InferencePlan {
 }
 
 #[test]
+fn bias_only_projection_cannot_silently_substitute_for_query_weights() {
+    let (plan, geometry) = geometry();
+    let plan = plan
+        .with_causal_geometry(
+            geometry
+                .with_query_projections(&[projection(1, 1)])
+                .unwrap(),
+        )
+        .unwrap();
+    let layout = plan.parameter_layout();
+    assert!(layout.router_only_rates(0, 0.25, 0.125).is_err());
+    let rates = layout.router_only_rates(0, 0.25, 0.).unwrap();
+    let g = layout.geometry().unwrap();
+    assert_eq!(rates[g.mixture_logits().unwrap().start], 0.25);
+    assert_eq!(rates[g.query_projections()[0].start], 0.);
+}
+
+#[test]
 fn query_router_reserves_its_shared_bias_stage() {
     let (_, geometry) = geometry();
     geometry

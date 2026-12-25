@@ -3,7 +3,10 @@
 Rust owns the public study contract. This module deliberately uses PyTorch's
 optimizer rather than reproducing the Rust update formula.
 """
+from functools import lru_cache
+import importlib.util
 import math
+from pathlib import Path
 import struct
 
 SCHEMA = "spiraltorch.byte_corpus.request.v9"
@@ -12,6 +15,16 @@ SGD = "stateless_sgd.v1"
 ADAMW = "adamw_zero_rate_freeze.v1"
 FIELDS = {"beta1", "beta2", "epsilon", "weight_decay", "geometry_weight_decay"}
 MOMENT_RTOL = .002
+
+
+@lru_cache(maxsize=1)
+def _moment_encoder():
+    # These tools also run under python -I without a package on sys.path.
+    spec = importlib.util.spec_from_file_location(
+        "byte_corpus_study", Path(__file__).with_name("byte_corpus_study.py"))
+    study = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(study)
+    return study.moment_bits
 
 
 def scalar(value):
@@ -128,15 +141,13 @@ def validate_state(case, state, controls, updates, frozen):
             values = slot[moment]
             if type(values) is not list or len(values) != len(parameter["values"]):
                 raise ValueError("optimizer moment shape mismatch")
+            encode = _moment_encoder()
             for value in values:
-                if type(value) not in (int, float) or not math.isfinite(value):
+                if type(value) is not int and (not isinstance(value, float) or not math.isfinite(value)):
                     raise ValueError("nonfinite optimizer moment")
-                try:
-                    bits = struct.pack("<f", value)
-                except (OverflowError, struct.error) as exc:
-                    raise ValueError("optimizer moment overflows float32") from exc
+                bits = encode(value, moment)
                 # Keep representable subnormals, but do not erase history into either zero word.
-                if value != 0 and struct.unpack("<f", bits)[0] == 0:
+                if value != 0 and struct.unpack("!f", bits)[0] == 0:
                     raise ValueError("optimizer moment underflows float32")
                 if (moment == "second" and value < 0) or (clock == 0 and bits != bytes(4)):
                     raise ValueError("invalid second or frozen/unstarted moment")

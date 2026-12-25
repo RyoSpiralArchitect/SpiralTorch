@@ -222,11 +222,22 @@ fn late_token_or_position_accumulation_failure_guards_the_entire_vjp_family() {
                         vec![ByteDecoderBiasGradient {
                             z_bias: Some(z.clone()),
                             pair_bias: Some(pair.clone()),
+                            external_pair: true,
+                            retain_geometry_pair: enable_geometry,
                         }],
                         split,
+                        enable_geometry.then(|| RouterVjp::Query {
+                            block: 0,
+                            logits: z.clone(),
+                        }),
                     )
                     .unwrap();
+                let bias = &gradient.bias_gradients()[0];
+                // The caller supplied a pair in both arms, independently of geometry.
+                assert!(bias.pair_bias().is_some());
                 for branch in [
+                    bias.geometry_pair_bias(),
+                    gradient.geometry_router_logits_gradient(0),
                     gradient.block_stack_input_gradient(),
                     gradient.geometry_input_gradient(),
                     gradient.geometry_drive_gradient(),

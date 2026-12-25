@@ -303,6 +303,35 @@ class OptimizerStudyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "ambiguous optimizer moment: " + field):
                     STUDY.decode_json(json.dumps(args[3]).replace('"ambiguous"', literal))
 
+    def test_finite_integer_moment_near_overflow_rejects_ambiguous_transport(self):
+        args = resume_fixture()
+        saved = args[5]["cases"][0]
+        model = STUDY.decode_json(saved["model_json"])
+        maximum = 2**128 - 2**103 - 1
+        self.assertEqual(STUDY.scalar_bits(maximum).hex(), "7f7fffff")
+        model["optimizer"]["slots"][0]["first"][0] = maximum
+        saved["model_json"] = json.dumps(model)
+        args[3]["cases"][0]["optimizer_state"]["slots"][0]["first"][0] = STUDY.parameter_word(maximum)
+        with self.assertRaisesRegex(ValueError, "ambiguous optimizer moment: first"):
+            RESUME.verify(*args)
+
+    def test_verify_rejects_ambiguous_moments_in_an_already_decoded_report(self):
+        for field in ("first", "second"):
+            for value in (2**80 + 2**56 + 1, 2**128 - 2**103 - 1):
+                with self.subTest(field=field, value=value):
+                    args = resume_fixture()
+                    saved = args[5]["cases"][0]
+                    model = STUDY.decode_json(saved["model_json"])
+                    word = STUDY.parameter_word(value)
+                    model["optimizer"]["slots"][0][field][0] = word
+                    saved["model_json"] = json.dumps(model)
+                    paused = args[3]["cases"][0]["optimizer_state"]["slots"][0]
+                    paused[field][0] = value
+                    with self.assertRaisesRegex(ValueError, "ambiguous optimizer moment: " + field):
+                        RESUME.verify(*args)
+                    paused[field][0] = word
+                    self.assertTrue(RESUME.verify(*args)["passed"])
+
     def test_exact_moment_tie_and_other_keys_remain_readable(self):
         tie = "1.000000059604644775390625"
         slot = '{"shape":[1],"steps":1,"first":[' + tie + '],"second":[1.0000000596046449]}'

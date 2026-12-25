@@ -19,13 +19,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def f32(value):
-    require(type(value) in (int, float), "non-numeric scalar")
-    try:
-        require(math.isfinite(value), "non-finite scalar")
-        return struct.pack("!f", value)
-    except (OverflowError, struct.error) as error:
-        raise ValueError("scalar overflows float32") from error
+f32 = STUDY.parameter_bits
 
 
 def check_evaluation(point, case_index, batch_count, targets):
@@ -46,8 +40,15 @@ def check_evaluation(point, case_index, batch_count, targets):
                 f"{field} differs at case {case_index}, revision {point['revision']}")
 
 
+def _same_report_words(left, right):
+    a = getattr(left, "report_value", left)
+    b = getattr(right, "report_value", right)
+    return (math.isfinite(a) and math.isfinite(b) and struct.pack("!d", a) == struct.pack("!d", b)
+            and (left == right or f32(left) == f32(right)))
+
+
 def exact(left, right):
-    """JSON value equality with strict types and signed-zero-sensitive f64 bits."""
+    """Compare original f64 report words as well as direct f32 transport."""
     # One iterator per container, not one Python call per nested value. A
     # diagnostic can inspect an equal, deep field before the mismatching one.
     stack = [iter(((left, right),))]
@@ -57,6 +58,10 @@ def exact(left, right):
             stack.pop()
             continue
         a, b = pair
+        if isinstance(a, float) and isinstance(b, float):
+            if not _same_report_words(a, b):
+                return False
+            continue
         if type(a) is not type(b):
             return False
         if isinstance(a, dict):
@@ -67,9 +72,6 @@ def exact(left, right):
             if len(a) != len(b):
                 return False
             stack.append(zip(a, b))
-        elif isinstance(a, float):
-            if not (math.isfinite(a) and math.isfinite(b) and struct.pack("!d", a) == struct.pack("!d", b)):
-                return False
         elif a != b:
             return False
         if len(stack) > 1024:
@@ -169,7 +171,8 @@ def stored_parameters(record, cursor, pair_metric=None, head_pair_metrics=None, 
             require(type(saved) is dict and set(saved)==({"metrics","scales","raw_logits"} | ({"query_projections"} if query else set()))
                     and exact(saved["metrics"],mixture["metrics"])
                     and type(saved["scales"]) is list and len(saved["scales"])==len(mixture["scales"])
-                    and all(list(map(f32,a))==list(map(f32,b)) for a,b in zip(saved["scales"],mixture["scales"])), "saved mixture topology differs")
+                    and all(list(map(STUDY.scalar_bits, a)) == list(map(STUDY.scalar_bits, b))
+                            for a, b in zip(saved["scales"], mixture["scales"])), "saved mixture topology differs")
             require(type(saved["raw_logits"]) is list and len(saved["raw_logits"])==len(geometry["raw_gains"]), "saved router block count")
         elif head_pair_metrics is not None:
             fields.add("head_pair_metrics")
@@ -207,7 +210,8 @@ def verify(request, request_hash, baseline, partial, resumed, checkpoint):
     total = len(request["train_batches"])
     cursor = checkpoint["completed_updates"]
     require(type(cursor) is int and 0 <= cursor <= total, "invalid saved cursor")
-    require(checkpoint["schema"] == f"spiraltorch.byte_corpus.checkpoint.v{wire_version}", "checkpoint schema")
+    require(set(checkpoint) == {"schema", "request_sha256", "completed_updates", "cases"}
+            and checkpoint["schema"] == STUDY.checkpoint_schema(request), "checkpoint schema")
     require(checkpoint["request_sha256"] == request_hash, "checkpoint request identity")
     require_matching_reports(resumed, baseline, "resumed report differs from uninterrupted report")
     if cursor == total:
@@ -287,7 +291,7 @@ def verify(request, request_hash, baseline, partial, resumed, checkpoint):
             if controls["kind"] == optimizer.ADAMW:
                 for a, b in zip(model["optimizer"]["slots"], prefix["optimizer_state"]["slots"]):
                     for field in ("first", "second"):
-                        require(list(map(f32, a[field])) == list(map(f32, b[field])),
+                        require(list(map(STUDY.scalar_bits, a[field])) == list(map(STUDY.scalar_bits, b[field])),
                                 "saved optimizer moment bits differ from paused report")
         require((model["model"]["geometry"] is not None) is case["geometry"], "saved geometry mode")
         require(len(stored) == len(case["parameters"]), "saved tensor count")
@@ -296,8 +300,9 @@ def verify(request, request_hash, baseline, partial, resumed, checkpoint):
             bits = list(map(f32, parameter["values"]))
             require(bits == list(map(f32, readback)),
                     "saved tensor bits differ from paused report")
+            initial = list(map(f32, expected["values"]))
             if cursor == 0:
-                require(bits == list(map(f32, expected["values"])),
+                require(bits == initial,
                         "saved initial parameter bits differ from request")
         require(len(saved["training"]) == cursor, "saved training length")
         for point, expected in zip(saved["training"], prefix["training"]):

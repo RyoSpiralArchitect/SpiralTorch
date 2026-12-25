@@ -23,6 +23,45 @@ fn generation_count(count: &Bound<'_, PyAny>) -> PyResult<usize> {
     count.extract()
 }
 
+fn geometry_block(block: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if block.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "geometry block must be an integer, not bool",
+        ));
+    }
+    block.extract()
+}
+
+fn router_rates(
+    layout: &ByteDecoderParameterLayout,
+    block: &Bound<'_, PyAny>,
+    logit_rate: Option<&Bound<'_, PyAny>>,
+    query_weight_rate: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<f32>> {
+    fn rate(value: Option<&Bound<'_, PyAny>>) -> PyResult<f32> {
+        let Some(value) = value else { return Ok(0.) };
+        if value.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err(
+                "router rates must be numbers, not bool",
+            ));
+        }
+        let x: f64 = value.extract()?;
+        let narrowed = x as f32;
+        // Do not silently freeze a requested update during conversion.
+        if narrowed == 0. && (x != 0. || !value.eq(0.0)?) {
+            return Err(PyValueError::new_err("router rate underflows float32"));
+        }
+        Ok(narrowed)
+    }
+    layout
+        .router_only_rates(
+            geometry_block(block)?,
+            rate(logit_rate)?,
+            rate(query_weight_rate)?,
+        )
+        .map_err(plan_error)
+}
+
 fn metric(value: &str) -> PyResult<ByteDecoderPairMetric> {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))
         .map_err(|e| PyValueError::new_err(e.to_string()))
@@ -326,6 +365,21 @@ impl PyByteDecoderPlan {
     }
     fn parameter_layout(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         parameter_layout(py, self.inner.parameter_layout())
+    }
+    /// Choose one block's shared logits and/or query weights. No GPU required.
+    #[pyo3(signature = (block, *, logit_rate=None, query_weight_rate=None))]
+    fn router_only_rates(
+        &self,
+        block: &Bound<'_, PyAny>,
+        logit_rate: Option<&Bound<'_, PyAny>>,
+        query_weight_rate: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<f32>> {
+        router_rates(
+            self.inner.parameter_layout(),
+            block,
+            logit_rate,
+            query_weight_rate,
+        )
     }
     fn initial_checkpoint(&self) -> PyByteDecoderCheckpoint {
         PyByteDecoderCheckpoint {

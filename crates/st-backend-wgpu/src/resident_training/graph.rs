@@ -25,7 +25,7 @@ pub use autograd::{
     ForwardValueSource, GraphForward, GraphForwardDiagnostic, GraphForwardDiagnosticReadback,
     GraphGradientAccumulator, GraphGradientBatch, GraphGradients, GraphUpdateReadback,
     NormalizedLinearTraceReadback, ResidentGraphAutograd, ResidentGraphLearner,
-    GRAPH_FORWARD_DIAGNOSTIC_MAX_BYTES,
+    ResidualAttentionGraphs, ResidualAttentionPass, GRAPH_FORWARD_DIAGNOSTIC_MAX_BYTES,
 };
 mod profile;
 use crate::runtime::timestamps::PassTimestampCursor;
@@ -158,7 +158,7 @@ fn scalar_source() -> String {
     .concat()
 }
 
-fn forward_dispatches_per_pass(backend: wgpu::Backend, count: usize) -> usize {
+fn forward_stages_per_pass(backend: wgpu::Backend, count: usize) -> usize {
     // Browser immediate timings were flat and deferred reads sometimes regressed.
     // Keep its old schedule; native Metal benefits in both observation cadences.
     if backend == wgpu::Backend::Metal {
@@ -1061,9 +1061,17 @@ impl ResidentGraphTraining {
         first: Option<&ForwardBinding>,
         terminal: Option<&ForwardBinding>,
     ) {
+        // Clear only on a new forward, never when replaying a retained VJP.
+        if self.layer_norm.is_some() {
+            for node in &self.nodes {
+                if let Node::LayerNorm(node) = node {
+                    encoder.clear_buffer(&node.row_stats, 0, None);
+                }
+            }
+        }
         // Forward has no intervening copies. Keep the loss/VJP/decision phases
         // separate: their copies and prepare/vote/commit ordering are unchanged.
-        let width = forward_dispatches_per_pass(self.adapter_info().backend, self.nodes.len());
+        let width = forward_stages_per_pass(self.adapter_info().backend, self.nodes.len());
         for (chunk, nodes) in self.nodes.chunks(width).enumerate() {
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("graph.training.forward"),
@@ -1100,14 +1108,12 @@ impl ResidentGraphTraining {
                             None => node.forward.as_ref().expect("fixed LayerNorm output"),
                             _ => unreachable!("prepared LayerNorm forward binding"),
                         };
-                        compute.set_pipeline(
-                            self.layer_norm
-                                .as_ref()
-                                .unwrap()
-                                .forward_for_cols(node.cols),
+                        self.layer_norm.as_ref().unwrap().encode_forward(
+                            &mut compute,
+                            binding,
+                            node.row_grid,
+                            node.cols,
                         );
-                        compute.set_bind_group(0, binding, &[]);
-                        compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
                     }
                     _ => unreachable!("prepared boundary forward binding"),
                 }
@@ -1247,10 +1253,10 @@ impl ResidentGraphTraining {
 mod tests {
     #[test]
     fn forward_pass_batching_preserves_browser_and_unmeasured_backends() {
-        use super::forward_dispatches_per_pass;
+        use super::forward_stages_per_pass;
         for count in [0, 1, 24, 4096] {
             assert_eq!(
-                forward_dispatches_per_pass(wgpu::Backend::Metal, count),
+                forward_stages_per_pass(wgpu::Backend::Metal, count),
                 count.max(1)
             );
             for backend in [
@@ -1260,7 +1266,7 @@ mod tests {
                 wgpu::Backend::Dx12,
                 wgpu::Backend::Gl,
             ] {
-                assert_eq!(forward_dispatches_per_pass(backend, count), 1);
+                assert_eq!(forward_stages_per_pass(backend, count), 1);
             }
         }
     }

@@ -92,7 +92,26 @@ struct MetricVjp {
     coordinates: ResidentTensor,
     gains: ResidentTensor,
     logits: Option<ResidentTensor>,
+    query_logits: Option<ResidentTensor>,
     projection: Vec<ResidentTensor>,
+}
+
+// Contributions to one primal must have identical shapes. Keep the first
+// view (gain can be a packed tail), then check each sum before it feeds
+// the next component, head group or block. Do not reassociate the VJPs.
+fn accumulate_vjp(
+    total: &mut Option<ResidentTensor>,
+    term: &ResidentTensor,
+) -> Result<(), GpuTensorError> {
+    *total = Some(match total {
+        Some(sum) => {
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            let sum = tests::JoinProbe(sum);
+            sum.residual_add(term)?
+        }
+        None => term.clone(),
+    });
+    Ok(())
 }
 
 impl BlockMetricTape {
@@ -101,9 +120,11 @@ impl BlockMetricTape {
         seed: &ResidentTensor,
         query: Option<&mut ResidentGraphAutograd>,
         query_pullback: ByteDecoderQueryPullback,
+        retain_router: bool,
     ) -> Result<MetricVjp, InferenceError> {
         if let Some((mixture, scales)) = &self.mixture {
             let shape = seed.layout().shape();
+            let mut query_logits = None;
             let (components, logits, mut coordinates, projection) = match mixture {
                 MixtureTape::Shared(t) => {
                     let g = t.backward(&seed.contiguous()?.reshape(&[
@@ -115,6 +136,9 @@ impl BlockMetricTape {
                 }
                 MixtureTape::Query(t, forward) => {
                     let g = t.backward(seed)?;
+                    // Keep the logical [B,H,Q,K] view, not the packed [B,Q,H*K]
+                    // cotangent consumed by the query projection.
+                    query_logits = retain_router.then(|| g.logits().clone());
                     let k = g.logits().layout().shape()[3];
                     let cotangent = g.projection_gradient()?;
                     let gq = query
@@ -142,19 +166,14 @@ impl BlockMetricTape {
                     .reshape(shape)?
                     .mul(scale)?;
                 let g = group.backward(&cotangent)?;
-                coordinates = Some(match coordinates {
-                    Some(sum) => sum.add(g.coordinates())?,
-                    None => g.coordinates().clone(),
-                });
-                gains = Some(match gains {
-                    Some(sum) => sum.add(g.raw_gain())?,
-                    None => g.raw_gain().clone(),
-                });
+                accumulate_vjp(&mut coordinates, g.coordinates())?;
+                accumulate_vjp(&mut gains, g.raw_gain())?;
             }
             return Ok(MetricVjp {
                 coordinates: coordinates.expect("validated mixture components"),
                 gains: gains.expect("validated mixture components"),
                 logits: Some(logits),
+                query_logits,
                 projection,
             });
         }
@@ -164,6 +183,7 @@ impl BlockMetricTape {
                 coordinates: vjp.coordinates().clone(),
                 gains: vjp.raw_gain().clone(),
                 logits: None,
+                query_logits: None,
                 projection: Vec::new(),
             });
         }
@@ -173,10 +193,7 @@ impl BlockMetricTape {
         for group in &self.groups {
             let heads = group.scores().layout().shape()[1];
             let vjp = group.backward(&seed.narrow(1, offset, heads)?)?;
-            coordinates = Some(match coordinates {
-                Some(sum) => sum.add(vjp.coordinates())?,
-                None => vjp.coordinates().clone(),
-            });
+            accumulate_vjp(&mut coordinates, vjp.coordinates())?;
             gains.push(vjp.raw_gain().clone());
             offset += heads;
         }
@@ -184,6 +201,7 @@ impl BlockMetricTape {
             coordinates: coordinates.expect("a checked block has at least one head"),
             gains: ResidentTensor::concatenate(&gains.iter().collect::<Vec<_>>(), 0)?,
             logits: None,
+            query_logits: None,
             projection: Vec::new(),
         })
     }
@@ -207,9 +225,21 @@ impl GeometryTape {
     }
 }
 
+pub(super) enum RouterVjp {
+    Shared {
+        block: usize,
+        slot: usize,
+    },
+    Query {
+        block: usize,
+        logits: ResidentTensor,
+    },
+}
+
 pub(super) struct GeometryVjp {
     pub input: ResidentTensor,
     pub drive: Option<ResidentTensor>,
+    pub router: Option<RouterVjp>,
     pub parameters: Vec<ResidentTensor>,
 }
 
@@ -500,8 +530,7 @@ impl GeometryAutograd {
         &mut self,
         tape: &GeometryTape,
         biases: &[ByteDecoderBiasGradient],
-        query_pullback: ByteDecoderQueryPullback,
-        retain_drive: bool,
+        options: ByteDecoderBackwardOptions,
     ) -> Result<GeometryVjp, InferenceError> {
         if biases.len() != tape.metrics.len() {
             return Err(TrainingError::ParameterLayout.into());
@@ -509,16 +538,33 @@ impl GeometryAutograd {
         let mut coordinates: Option<ResidentTensor> = None;
         let mut gains = Vec::new();
         let mut routers = Vec::new();
+        let mut retained = None;
         let mut projections = Vec::new();
         for (block, (metric, bias)) in tape.metrics.iter().zip(biases).enumerate() {
-            let seed = bias.pair_bias().ok_or(TrainingError::ParameterLayout)?;
+            // This is the internal seed, even when no external pair was supplied.
+            let seed = bias
+                .pair_bias
+                .as_ref()
+                .ok_or(TrainingError::ParameterLayout)?;
             let query = self.mixture.as_mut().and_then(|m| m.queries.get_mut(block));
-            let gradient = metric.backward(seed, query, query_pullback)?;
-            let coordinate = gradient.coordinates;
-            coordinates = Some(match coordinates {
-                Some(sum) => sum.add(&coordinate)?,
-                None => coordinate,
-            });
+            let selected = options.retain_geometry_router_block == Some(block);
+            let gradient = metric.backward(seed, query, options.query_pullback, selected)?;
+            if selected {
+                retained = Some(if self.layout.query_projections().is_empty() {
+                    let slot = self
+                        .layout
+                        .mixture_logits()
+                        .and_then(|mut slots| slots.nth(block))
+                        .ok_or(TrainingError::ParameterLayout)?;
+                    RouterVjp::Shared { block, slot }
+                } else {
+                    let logits = gradient
+                        .query_logits
+                        .ok_or(TrainingError::ParameterLayout)?;
+                    RouterVjp::Query { block, logits }
+                });
+            }
+            accumulate_vjp(&mut coordinates, &gradient.coordinates)?;
             gains.push(gradient.gains);
             if let Some(router) = gradient.logits {
                 routers.push(router);
@@ -539,7 +585,8 @@ impl GeometryAutograd {
         parameters.extend(projections);
         Ok(GeometryVjp {
             input: projection.input_gradient().clone(),
-            drive: retain_drive.then(|| wave.drive().clone()),
+            drive: options.retain_geometry_split.then(|| wave.drive().clone()),
+            router: retained,
             parameters,
         })
     }
@@ -548,6 +595,135 @@ impl GeometryAutograd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Count successful calls to the equal-shape backend entry point on this
+    // test thread, not merely visits to the accumulator or GPU completions.
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread_local! {
+        static RESIDUAL_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) struct JoinProbe<'a>(pub(super) &'a ResidentTensor);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl JoinProbe<'_> {
+        pub(super) fn residual_add(
+            &self,
+            rhs: &ResidentTensor,
+        ) -> Result<ResidentTensor, GpuTensorError> {
+            let output = self.0.residual_add(rhs)?;
+            RESIDUAL_JOINS.set(RESIDUAL_JOINS.get() + 1);
+            Ok(output)
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn decoder_backward_joins_each_geometry_contribution_with_residual_add() {
+        use super::super::super::tests::{geometry_for, plan, query_geometry_for};
+        use ByteDecoderPairMetric::{EuclideanChordSquared, PoincareSquared};
+        use ByteDecoderQueryPullback::{Full, StopCoordinates};
+
+        if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let (runtime, _) =
+            st_backend_wgpu::runtime::ensure_default_runtime_blocking("byte.geometry_joins")
+                .unwrap();
+        assert_ne!(format!("{:?}", runtime.adapter_info().device_type), "Cpu");
+        let base = plan(AttentionMask::Causal { query_offset: 0 }, 2).unwrap();
+        let headwise = geometry_for(&base)
+            .with_head_pair_metrics(&[
+                vec![PoincareSquared, EuclideanChordSquared],
+                vec![EuclideanChordSquared, PoincareSquared],
+            ])
+            .unwrap();
+        let host = ByteLmBatch::from_windows(&[b"abac", b"xyxz"]).unwrap();
+        // Two blocks, plus one final coordinate join between the blocks.
+        // Per block: one head-group join, or two gain and two component
+        // joins plus the optional coordinate gradient from the query.
+        for (geometry, pullback, joins_per_block) in [
+            (headwise, Full, 1),
+            (query_geometry_for(&base), Full, 5),
+            (query_geometry_for(&base), StopCoordinates, 4),
+        ] {
+            let plan = base.clone().with_causal_geometry(geometry).unwrap();
+            let mut model = plan.compile_training_wgpu(runtime.clone()).unwrap();
+            let batch = model.prepare_batch(&host).unwrap();
+            let forward = model.forward(&batch).unwrap();
+            let seed = model
+                .tensor_device()
+                .upload(
+                    model.output_layout().shape(),
+                    &vec![0.001; model.output_layout().len()],
+                )
+                .unwrap();
+            RESIDUAL_JOINS.set(0);
+            let vjp = model
+                .backward_with_query_pullback(&forward, &seed, pullback)
+                .unwrap();
+            assert_eq!(RESIDUAL_JOINS.get(), 2 * joins_per_block + 1);
+            let input = vjp
+                .embedding_output_gradient()
+                .snapshot()
+                .unwrap()
+                .read()
+                .unwrap();
+            assert_eq!(input.len(), base.input_layout().len());
+            assert!(input.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn geometry_vjp_preserves_packed_tails_order_and_shape() {
+        if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let (runtime, _) =
+            st_backend_wgpu::runtime::ensure_default_runtime_blocking("byte.geometry_vjp").unwrap();
+        let info = runtime.adapter_info();
+        assert_ne!(format!("{:?}", info.device_type), "Cpu");
+        let device = TensorDevice::new(runtime).unwrap();
+        let tail = |a, b, c| {
+            device
+                .upload(&[5], &[101., -103., a, b, c])
+                .unwrap()
+                .narrow(0, 2, 3)
+                .unwrap()
+        };
+        let first = tail(16_777_216., 3., -2.);
+        let mut sum = None;
+        accumulate_vjp(&mut sum, &first).unwrap();
+        assert!(sum.as_ref().unwrap().shares_storage_with(&first));
+        let scalar = first.narrow(0, 0, 1).unwrap();
+        assert!(matches!(
+            accumulate_vjp(&mut sum, &scalar),
+            Err(GpuTensorError::Operands)
+        ));
+        // Rejecting a broadcast must leave the original accumulator intact.
+        accumulate_vjp(&mut sum, &tail(1., -3., 1.)).unwrap();
+        accumulate_vjp(&mut sum, &tail(-16_777_216., 0., 4.)).unwrap();
+        let actual = sum.unwrap().snapshot().unwrap().read().unwrap();
+        assert_eq!(actual, [0., 0., 3.]);
+
+        // The middle view contains only finite data. Its inherited guard
+        // must survive both the right operand and the next left operand.
+        let middle = tail(1., -3., 1.);
+        let overflow = tail(f32::MAX, 0., 0.).mul(&tail(2., 1., 1.)).unwrap();
+        let guarded = device.guard_together(&[&middle, &overflow]).unwrap();
+        assert!(guarded[0].shares_storage_with(&middle));
+        let mut invalid = None;
+        accumulate_vjp(&mut invalid, &first).unwrap();
+        accumulate_vjp(&mut invalid, &guarded[0]).unwrap();
+        accumulate_vjp(&mut invalid, &tail(-16_777_216., 0., 4.)).unwrap();
+        assert!(matches!(
+            invalid.unwrap().snapshot().unwrap().read(),
+            Err(GpuTensorError::NonFinite)
+        ));
+        assert_eq!(middle.snapshot().unwrap().read().unwrap(), [1., -3., 1.]);
+    }
 
     #[test]
     fn groups_preserve_order_and_only_coalesce_adjacent_equal_heads() {

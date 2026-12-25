@@ -470,6 +470,48 @@ fn layer_norm_split_bias_overflow_guards_only_its_own_vjp() {
 }
 
 #[test]
+fn layer_norm_missing_row_rejects_reused_tape_and_recovers() {
+    let Some(runtime) = runtime() else { return };
+    let mut graph = ResidentGraphTraining::new(
+        runtime,
+        definition(1e-5),
+        GraphGradientPolicy::Exact,
+        MatmulTile::default(),
+        MatmulKernel::Scalar,
+        MatmulAccumulation::Sequential,
+    )
+    .unwrap();
+    // First populate both statistics and output rows. A skipped row would
+    // look finite and unchanged on the next batch without a fresh witness.
+    graph.upload_batch(&[1.0; 6], &[0.0; 6]).unwrap();
+    graph.step(0.125).unwrap();
+    let before = graph.state_snapshot().unwrap().read().unwrap();
+    let Node::LayerNorm(node) = &mut graph.nodes[0] else {
+        unreachable!()
+    };
+    assert_eq!(node.row_grid, [2, 1]);
+    node.row_grid = [1, 1];
+    graph.step(0.125).unwrap();
+    let failed = graph.state_snapshot().unwrap();
+    let held = graph.parameter_snapshot().unwrap();
+    let Node::LayerNorm(node) = &mut graph.nodes[0] else {
+        unreachable!()
+    };
+    node.row_grid = [2, 1];
+    graph.step(0.125).unwrap();
+    let after = graph.state_snapshot().unwrap().read().unwrap();
+    assert!(matches!(
+        failed.read(),
+        Err(TrainingError::Rejected { stage: 0, .. })
+    ));
+    let held = held.read().unwrap();
+    for (old, kept) in before.graph.parameters().iter().zip(held.parameters()) {
+        assert_eq!(old.values, kept.values);
+    }
+    assert!(after.loss < before.loss);
+}
+
+#[test]
 fn layer_norm_graph_guard_reports_the_correct_stage() {
     let Some(runtime) = runtime() else { return };
     let original = definition(0.0);

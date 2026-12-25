@@ -50,6 +50,7 @@ mod artifact;
 mod boundary;
 mod calibration;
 mod clipping;
+mod comparison;
 mod embedding_probe;
 mod forward_diagnostic;
 #[cfg(any(feature = "wgpu", test))]
@@ -122,6 +123,8 @@ pub struct ByteCorpusStudyCheckpoint {
     completed_updates: u32,
     cases: Vec<CaseCheckpoint>,
 }
+
+const DIRECT_F32: &str = ".direct_f32.v1";
 
 /// A completed or partial report and a checkpoint usable by a fresh runtime.
 pub struct ByteCorpusStudySegment {
@@ -436,12 +439,39 @@ struct Config {
     curvature: f32,
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
 struct Parameter {
     name: String,
     shape: Vec<usize>,
     values: Vec<f32>,
+    differs_from_legacy: bool,
+}
+
+impl PartialEq for Parameter {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.shape == other.shape && self.values == other.values
+    }
+}
+
+impl<'de> Deserialize<'de> for Parameter {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            name: String,
+            shape: Vec<usize>,
+            #[serde(deserialize_with = "crate::resident::portable::initial_values")]
+            values: (Vec<f32>, bool),
+        }
+        let wire = Wire::deserialize(d)?;
+        let (values, differs_from_legacy) = wire.values;
+        Ok(Self {
+            name: wire.name,
+            shape: wire.shape,
+            differs_from_legacy,
+            values,
+        })
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -924,6 +954,85 @@ impl Request {
 }
 
 impl ByteCorpusStudy {
+    // Keep the four-field wire layout even for non-self-describing codecs.
+    // Only double-rounding-sensitive inputs need to opt out of legacy resume.
+    fn checkpoint_schema(&self) -> String {
+        let mut schema = self.request.checkpoint_schema().to_owned();
+        if self
+            .request
+            .cases
+            .iter()
+            .flat_map(|c| &c.parameters)
+            .any(|p| p.differs_from_legacy)
+        {
+            schema.push_str(DIRECT_F32);
+        }
+        schema
+    }
+
+    // Keep ordinary source JSON stable. A Value round trip can put a
+    // decimal on the opposite side of an f32 tie; repair only those words.
+    fn control_source(&self, input: &[u8]) -> Result<Value> {
+        let mut source: Value = serde_json::from_slice(input)?;
+        for (case, model) in source
+            .get_mut("cases")
+            .and_then(Value::as_array_mut)
+            .ok_or("missing cases")?
+            .iter_mut()
+            .zip(&self.request.cases)
+        {
+            for (record, p) in case
+                .get_mut("parameters")
+                .and_then(Value::as_array_mut)
+                .ok_or("missing parameters")?
+                .iter_mut()
+                .zip(&model.parameters)
+            {
+                // Serde also accepts [name, shape, values]. Normalize this
+                // legacy spelling before controls access records by name.
+                if record.is_array() {
+                    let values = record.get_mut(2).ok_or("missing positional values")?.take();
+                    *record = json!({"name": p.name, "shape": p.shape, "values": values});
+                }
+                for (number, &word) in record
+                    .get_mut("values")
+                    .and_then(Value::as_array_mut)
+                    .ok_or("missing values")?
+                    .iter_mut()
+                    .zip(&p.values)
+                {
+                    if number.to_string().parse::<f32>()?.to_bits() != word.to_bits() {
+                        *number = Value::from(word);
+                    }
+                }
+            }
+        }
+        Ok(source)
+    }
+
+    fn check_controls(&self, output: &str) -> Result<Self> {
+        let extended = Self::from_json(output.as_bytes())?;
+        if extended.request.cases.len() < self.request.cases.len()
+            || self
+                .request
+                .cases
+                .iter()
+                .zip(&extended.request.cases)
+                .any(|(old, new)| {
+                    old.name != new.name
+                        || old.parameters.len() != new.parameters.len()
+                        || old.parameters.iter().zip(&new.parameters).any(|(a, b)| {
+                            a.name != b.name
+                                || a.shape != b.shape
+                                || !policy::same_bits(&a.values, &b.values)
+                        })
+                })
+        {
+            return Err("JSON materialization changed a source model's initial bits".into());
+        }
+        Ok(extended)
+    }
+
     /// CPU-only preflight. Exact input bytes (including whitespace) define the
     /// identity of a study, so retain the original request alongside checkpoints.
     pub fn from_json(input: &[u8]) -> Result<Self> {
@@ -993,7 +1102,7 @@ impl ByteCorpusStudy {
     /// training even when the original request used compact literals like 1e-4.
     pub fn checkpoint_size_bound(&self) -> Result<usize> {
         let mut bound = serde_json::to_vec(&ByteCorpusStudyCheckpoint {
-            schema: self.request.checkpoint_schema().to_owned(),
+            schema: self.checkpoint_schema(),
             request_sha256: self.request_sha256.clone(),
             completed_updates: self.total_updates() as u32,
             cases: self
@@ -1058,7 +1167,7 @@ impl ByteCorpusStudy {
         checkpoint: &ByteCorpusStudyCheckpoint,
     ) -> Result<Vec<ByteDecoderCheckpoint>> {
         let cursor = checkpoint.completed_updates();
-        if checkpoint.schema != self.request.checkpoint_schema()
+        if checkpoint.schema != self.checkpoint_schema()
             || checkpoint.request_sha256 != self.request_sha256
             || cursor > self.total_updates()
             || checkpoint.cases.len() != self.request.cases.len()
@@ -1627,7 +1736,7 @@ impl ByteCorpusStudy {
             report["gradient_clip"] = json!(r.gradient_clip_recipe());
         }
         let checkpoint = capture.then(|| ByteCorpusStudyCheckpoint {
-            schema: r.checkpoint_schema().to_owned(),
+            schema: self.checkpoint_schema(),
             request_sha256: self.request_sha256.clone(),
             completed_updates: stop_after as u32,
             cases: saved_cases,
@@ -1803,10 +1912,81 @@ mod tests {
         ByteCorpusStudy::from_json(&serde_json::to_vec(value).unwrap()).is_ok()
     }
 
+    #[test]
+    fn ambiguous_study_weights_bind_the_rounding_rule_even_after_updates() {
+        let mut request = fixture();
+        for case in request["cases"].as_array_mut().unwrap() {
+            case["parameters"][0]["values"][0] = json!("TOKEN");
+        }
+        for (literal, ambiguous) in [
+            ("1.0000000596046448", true),
+            ("18446745173221179393", true),
+            ("340282356779733661637539395458142568447", true),
+            ("1.000000059604644775390625", false),
+            ("0.1", false),
+        ] {
+            let text = request.to_string().replace(r#""TOKEN""#, literal);
+            let study = ByteCorpusStudy::from_json(text.as_bytes()).unwrap();
+            for cursor in [0, 1] {
+                let mut cp = saved(&study, cursor);
+                let json = cp.to_json().unwrap();
+                assert_eq!(json.contains("direct_f32.v1"), ambiguous);
+                study.checkpoint_from_json(json.as_bytes()).unwrap();
+                for bad in ["null", r#"{"direct_f32.v1":null}"#] {
+                    let extra = format!(r#"{{"initial_parameter_rounding":{bad},{}"#, &json[1..]);
+                    assert!(study.checkpoint_from_json(extra.as_bytes()).is_err());
+                }
+                let fields = (
+                    &cp.schema,
+                    &cp.request_sha256,
+                    cp.completed_updates,
+                    &cp.cases,
+                );
+                study
+                    .checkpoint_from_json(&serde_json::to_vec(&fields).unwrap())
+                    .unwrap();
+                let old_layout = bincode::serialize(&fields).unwrap();
+                assert_eq!(bincode::serialize(&cp).unwrap(), old_layout);
+                let decoded: ByteCorpusStudyCheckpoint = bincode::deserialize(&old_layout).unwrap();
+                assert_eq!(decoded.to_json().unwrap(), json);
+                cp.schema = if ambiguous {
+                    study.request.checkpoint_schema().to_owned()
+                } else {
+                    format!("{}{DIRECT_F32}", cp.schema)
+                };
+                assert!(study.checked_models(&cp).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn request_checks_parameter_range_before_compiling_the_plan() {
+        let mut request = fixture();
+        for case in request["cases"].as_array_mut().unwrap() {
+            case["parameters"][0]["values"][0] = json!("TOKEN_WEIGHT");
+        }
+        let text = request.to_string();
+        let parse = |raw: &str| {
+            ByteCorpusStudy::from_json(text.replace(r#""TOKEN_WEIGHT""#, raw).as_bytes())
+        };
+        for raw in ["0", "-0.0e-900", "1e-45", "-1e-45"] {
+            assert!(parse(raw).is_ok(), "{raw}");
+        }
+        for raw in ["1e-50", "-1e-50", "1e-500", "-1e-500"] {
+            let error = parse(raw).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("model parameter underflows float32"),
+                "{raw}: {error}"
+            );
+        }
+    }
+
     // Synthetic records exercise structural validation, not proof of training.
     pub(super) fn saved(study: &ByteCorpusStudy, cursor: usize) -> ByteCorpusStudyCheckpoint {
         ByteCorpusStudyCheckpoint {
-            schema: study.request.checkpoint_schema().into(),
+            schema: study.checkpoint_schema(),
             request_sha256: study.request_sha256.clone(),
             completed_updates: cursor as u32,
             cases: study

@@ -95,6 +95,59 @@ class BaselineResumeTests(unittest.TestCase):
                     client.runtime.assert_called_once()
             self.assertEqual(len(list(Path(root).iterdir())), 3)
 
+    @unittest.skipUnless(hasattr(AssertionError, "add_note"), "exception notes require Python 3.11")
+    def test_checkpoint_comparison_follows_retention_and_never_replaces_exact_failure(self):
+        for unavailable in (False, True):
+            with self.subTest(unavailable=unavailable), tempfile.TemporaryDirectory() as root:
+                client = self.client("test_adamw_optimizer_history_survives_study_resume", root)
+                retained = []
+
+                def compare(saved, left, right):
+                    retained.append((Path(root) / "comparison" / "summary.json").is_file())
+                    if unavailable:
+                        raise ValueError("internal comparison details")
+                    # A state match must never override the exact report gate.
+                    return json.dumps({"schema": "spiraltorch.byte_corpus.resume_comparison.v1",
+                                       "checkpoint_loss_history": {"status": "compared", "cursor": 1},
+                                       "terminal": {"state_bits_equal": True}})
+
+                client.study.compare_resume_checkpoints.side_effect = compare
+                with self.assertRaisesRegex(AssertionError, "exact contextual-mixture resume") as caught:
+                    client.checked(self.raw, "contextual", Path(root) / "comparison")
+                client.study.compare_resume_checkpoints.assert_called_once_with(
+                    client.first.checkpoint, client.full.checkpoint, client.resumed.checkpoint)
+                client.study.compare_checkpoints.assert_not_called()
+                history = json.loads(str(caught.exception).split(": ", 1)[1])["checkpoint_loss_history"]
+                self.assertEqual(history, {"status": "unavailable"} if unavailable else
+                                 {"status": "compared", "cursor": 1})
+                self.assertEqual(retained, [True])
+                self.assertEqual(client.study.advance_wgpu.call_count, 3)
+                note, = caught.exception.__notes__
+                if unavailable:
+                    self.assertIn("unavailable", note)
+                    self.assertNotIn("retained", note)
+                    self.assertNotIn("internal comparison details", note)
+                else:
+                    self.assertEqual(json.loads(note), {"state_bits_equal": True})
+
+    @unittest.skipUnless(hasattr(AssertionError, "add_note"), "exception notes require Python 3.11")
+    def test_terminal_restore_note_keeps_a_saved_only_difference(self):
+        complete = '{"step":2}'
+        comparison = {
+            "schema": "spiraltorch.byte_corpus.resume_comparison.v1",
+            "checkpoint_loss_history": {"status": "compared", "cursor": 2},
+            "terminal": {"state_bits_equal": True},
+            "saved_vs_resumed_terminal": {"state_bits_equal": False, "backbone": {"differing": 1}},
+        }
+        with self.assertRaisesRegex(AssertionError, "exact .*resume") as caught:
+            API["assert_exact_resume"](
+                None, self.raw, first_report="{}", full_report="{}", resumed_report="[]",
+                full_checkpoint=complete, resumed_checkpoint=complete, first_checkpoint='{"step":1}',
+                resume_comparison=lambda: json.dumps(comparison))
+        note, = caught.exception.__notes__
+        self.assertEqual(json.loads(note), {key: comparison[key]
+                         for key in ("terminal", "saved_vs_resumed_terminal")})
+
     def test_equal_segments_keep_record_order_without_querying_runtime(self):
         with tempfile.TemporaryDirectory() as root:
             for label in ("adamw", "learning", "contextual"):
@@ -105,6 +158,8 @@ class BaselineResumeTests(unittest.TestCase):
                 self.assertEqual(client.recorded, [f"{label}_{s}" for s in ("full", "partial", "resumed")])
                 for segment in (client.full, client.first, client.resumed):
                     segment.checkpoint.to_json.assert_called_once_with()
+                client.study.compare_checkpoints.assert_not_called()
+                client.study.compare_resume_checkpoints.assert_not_called()
                 client.runtime.assert_not_called()
             self.assertEqual(list(Path(root).iterdir()), [])
 
@@ -173,6 +228,132 @@ class BaselineResumeTests(unittest.TestCase):
                 else:
                     receipt = json.loads((target / "summary.json").read_text())
                     self.assertEqual(receipt["full_checkpoint"], "not_returned_by_run_api")
+
+
+class ResumeHistoryTests(unittest.TestCase):
+    def setUp(self):
+        names = [f"private-case-{i}" for i in range(25)]
+        self.request = json.dumps({
+            "schema": "spiraltorch.byte_corpus.request.v10", "cases": [{"name": n} for n in names],
+            "checkpoint_every": 2, "train_batches": [0, 1, 2], "validation_batches": [0, 1],
+        }).encode()
+
+        def checkpoint(stop):
+            return {
+                "schema": "spiraltorch.byte_corpus.checkpoint.v10",
+                "request_sha256": hashlib.sha256(self.request).hexdigest(), "completed_updates": stop,
+                "cases": [{"name": name, "model_json": "private-model",
+                           "training": [{"revision": i, "ce": 1.0} for i in range(1, stop + 1)],
+                           "validation": [{"revision": i, "batch_losses": [2.0, 0.0]}
+                                          for i in (0, 2, 3) if i <= stop]} for name in names],
+            }
+
+        self.first, self.full, self.resumed = checkpoint(1), checkpoint(3), checkpoint(3)
+
+    def failure(self, *, first=None, request=None, resumed_report="[]"):
+        with self.assertRaisesRegex(AssertionError, "exact contextual-mixture resume") as caught:
+            API["assert_exact_resume"](
+                None, self.request if request is None else request, first_report="{}",
+                full_report="{}", resumed_report=resumed_report, full_checkpoint=json.dumps(self.full),
+                resumed_checkpoint=json.dumps(self.resumed),
+                first_checkpoint=json.dumps(self.first) if first is None else first)
+        msg = str(caught.exception)
+        self.assertNotIn("private-", msg)
+        return json.loads(msg.split(": ", 1)[1])["checkpoint_loss_history"]
+
+    def test_distinguishes_independent_prefix_drift_from_changed_copied_history(self):
+        self.full["cases"][0]["training"][0]["ce"] = 1.5
+        self.resumed["cases"][23]["validation"][0]["batch_losses"][1] = -0.0
+        summary = self.failure()
+        self.assertEqual(summary["cursor"], 1)
+        self.assertEqual(summary["saved_vs_full"], dict(compared=75, different=1,
+                         first=dict(case=0, revision=1, metric="training_ce")))
+        self.assertEqual(summary["saved_vs_resumed"], dict(compared=75, different=1,
+                         first=dict(case=23, revision=0, metric="validation_ce", batch=1)))
+        self.assertEqual(summary["after_cursor"], dict(compared=150, different=0, first=None))
+
+    def test_first_by_revision_across_cases_is_not_limited_by_the_log_sample(self):
+        for case in self.resumed["cases"]:
+            case["model_json"] = "private-changed"
+            case["training"][2]["ce"] = 1.25
+        self.resumed["cases"][0]["validation"][1]["batch_losses"][0] = 0.5
+        self.resumed["cases"][23]["training"][1]["ce"] = 1.75
+        summary = self.failure()
+        self.assertEqual(summary["after_cursor"], dict(compared=150, different=27,
+                         first=dict(case=23, revision=2, metric="training_ce")))
+        self.assertEqual(summary["saved_vs_full"]["different"], 0)
+        self.assertEqual(summary["saved_vs_resumed"]["different"], 0)
+        self.assertEqual(summary["terminal_model_json_differences"], 25)
+        self.assertLess(len(json.dumps(summary)), 800)
+
+    def test_opaque_model_drift_alone_still_fails_at_zero_and_completed_boundaries(self):
+        self.resumed["cases"][7]["model_json"] = "private-altered"
+        for cursor in (0, 3):
+            first = json.loads(json.dumps(self.full))
+            first["completed_updates"] = cursor
+            for case in first["cases"]:
+                case["training"] = case["training"][:cursor]
+                case["validation"] = [p for p in case["validation"] if p["revision"] <= cursor]
+            summary = self.failure(first=json.dumps(first).encode(), resumed_report="{}")
+            self.assertEqual(summary["terminal_model_json_differences"], 1)
+            self.assertEqual(summary["saved_vs_full"]["compared"], 50 if cursor == 0 else 225)
+            self.assertEqual(summary["after_cursor"]["compared"], 175 if cursor == 0 else 0)
+            for group in ("saved_vs_full", "saved_vs_resumed", "after_cursor"):
+                self.assertEqual(summary[group]["different"], 0)
+                self.assertIsNone(summary[group]["first"])
+
+    def test_positional_inputs_keep_the_direct_schema_and_bad_cases_do_not_mask_failures(self):
+        broken = json.loads(self.request)
+        broken["cases"][0] = None
+        self.assertEqual(self.failure(request=json.dumps(broken).encode()), {"status": "unavailable"})
+        for value, suffix in (("1.0", ""), ("1.0000000596046448", ".direct_f32.v1")):
+            request = json.loads(self.request)
+            request["cases"][0]["parameters"] = [["token_embedding", [1], ["word"]]]
+            raw = json.dumps(request).replace('"word"', value).encode()
+            for checkpoint in (self.first, self.full, self.resumed):
+                checkpoint.update(schema="spiraltorch.byte_corpus.checkpoint.v10" + suffix,
+                                  request_sha256=hashlib.sha256(raw).hexdigest())
+            self.assertEqual(self.failure(request=raw)["status"], "compared")
+
+    def test_integer_loss_words_are_valid_but_boolean_words_are_not(self):
+        first = json.dumps(self.first).replace('"ce": 1.0', '"ce": 1').replace("[2.0, 0.0]", "[2, 0]")
+        self.assertEqual(self.failure(first=first)["saved_vs_full"]["different"], 0)
+        for wrong in (first.replace('"ce": 1', '"ce": true'), first.replace("[2, 0]", "[2, false]")):
+            self.assertEqual(self.failure(first=wrong), {"status": "unavailable"})
+
+    def test_recorded_losses_compare_float32_words_not_float64(self):
+        first = json.dumps(self.first)
+        for literal, different in (("1.000000059604644775390626", 1), ("1.000000001", 0)):
+            raw = first.replace('"ce": 1.0', '"ce": ' + literal, 1)
+            self.assertEqual(self.failure(first=raw)["saved_vs_full"]["different"], different)
+        for literal in ("1e-50", "1e-500"):
+            raw = first.replace("[2.0, 0.0]", "[2.0, " + literal + "]", 1)
+            self.assertEqual(self.failure(first=raw), {"status": "unavailable"})
+
+    def test_refuses_unbound_and_incomplete_histories_without_losing_the_mismatch(self):
+        self.assertEqual(self.failure(request=self.request + b" "), {"status": "unavailable"})
+        for raw in ("{", "{}", '{"cases":[],"cases":[]}', "NaN", "[]"):
+            self.assertEqual(self.failure(first=raw), {"status": "unavailable"})
+        for owner, key, value in (
+            (self.first, "completed_updates", True),
+            (self.first, "schema", "spiraltorch.byte_corpus.checkpoint.v9"),
+            (self.full, "completed_updates", 2),
+            (self.first["cases"][0], "name", "private-swapped"),
+            (self.first["cases"][0]["training"][0], "revision", True),
+            (self.full["cases"][0]["validation"][1], "revision", 1),
+            (self.resumed["cases"][0]["validation"][2], "batch_losses", [2.0]),
+            (self.resumed["cases"][0]["training"][1], "ce", True),
+            (self.resumed["cases"][0]["training"][1], "ce", -1.0),
+            (self.resumed["cases"][0], "training", []),
+        ):
+            with self.subTest(key=key), mock.patch.dict(owner, {key: value}):
+                self.assertEqual(self.failure(), {"status": "unavailable"})
+
+    def test_equal_raw_results_never_inspect_the_partial_checkpoint(self):
+        with mock.patch.dict(API["assert_exact_resume"].__globals__,
+                             {"_checkpoint_loss_history": mock.Mock(side_effect=AssertionError("unexpected parsing"))}):
+            API["assert_exact_resume"](None, b"{}", first_report="{}", full_report="{}", resumed_report="{}",
+                                       first_checkpoint=b"not parsed", full_checkpoint="{}", resumed_checkpoint="{}")
 
 
 class DiagnosticTests(unittest.TestCase):

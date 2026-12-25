@@ -64,6 +64,7 @@ pub(crate) struct LayerNormKernels {
     forward_narrow: wgpu::ComputePipeline,
     statistics: wgpu::ComputePipeline,
     statistics_narrow: wgpu::ComputePipeline,
+    check_rows: wgpu::ComputePipeline,
     pub(crate) input: wgpu::ComputePipeline,
     pub(crate) affine: [wgpu::ComputePipeline; 4],
     guard: guard_capture::GuardCapture,
@@ -137,6 +138,7 @@ impl LayerNormKernels {
                 &forward_module,
                 "statistics_narrow",
             ),
+            check_rows: pipeline(&forward_pipeline_layout, &forward_module, "check_rows"),
             input: pipeline(
                 &backward_pipeline_layout,
                 &backward_module,
@@ -155,7 +157,7 @@ impl LayerNormKernels {
         }
     }
 
-    pub(crate) fn forward_for_cols(&self, cols: usize) -> &wgpu::ComputePipeline {
+    fn forward_for_cols(&self, cols: usize) -> &wgpu::ComputePipeline {
         if cols <= 32 {
             &self.forward_narrow
         } else {
@@ -169,6 +171,33 @@ impl LayerNormKernels {
         } else {
             &self.statistics
         }
+    }
+
+    /// Check the full logical row count from the uniform, not the number
+    /// of workgroups that happened to produce rows. The two dispatches use
+    /// the same bindings. Reused row tapes must be cleared before the pass.
+    pub(crate) fn encode_forward<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+        binding: &'a wgpu::BindGroup,
+        grid: [u32; 2],
+        cols: usize,
+    ) {
+        self.encode_rows(pass, self.forward_for_cols(cols), binding, grid);
+    }
+
+    fn encode_rows<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+        pipeline: &'a wgpu::ComputePipeline,
+        binding: &'a wgpu::BindGroup,
+        [x, y]: [u32; 2],
+    ) {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, binding, &[]);
+        pass.dispatch_workgroups(x, y, 1);
+        pass.set_pipeline(&self.check_rows);
+        pass.dispatch_workgroups(x.div_ceil(256).max(1), 1, 1);
     }
 }
 
@@ -259,19 +288,18 @@ pub(crate) fn bind(
     })
 }
 
-fn dispatch(
+fn dispatch_rows(
+    kernels: &LayerNormKernels,
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::ComputePipeline,
     binding: &wgpu::BindGroup,
-    [x, y]: [u32; 2],
+    grid: [u32; 2],
 ) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("layer_norm"),
         timestamp_writes: None,
     });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, binding, &[]);
-    pass.dispatch_workgroups(x, y, 1);
+    kernels.encode_rows(&mut pass, pipeline, binding, grid);
 }
 
 fn validation(
@@ -399,7 +427,8 @@ impl ResidentTensor {
             ],
         );
         if shape.rows != 0 {
-            dispatch(
+            dispatch_rows(
+                kernels,
                 &mut encoder,
                 kernels.forward_for_cols(shape.cols),
                 &binding,
@@ -499,7 +528,8 @@ impl ResidentTensor {
             ],
         );
         if shape.rows != 0 {
-            dispatch(
+            dispatch_rows(
+                kernels,
                 &mut encoder,
                 kernels.statistics_for_cols(shape.cols),
                 &binding,
@@ -644,7 +674,13 @@ impl LayerNormBackwardTape {
                     &uniform,
                 ],
             );
-            dispatch(&mut encoder, pipeline, &binding, grid);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("layer_norm.backward"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &binding, &[]);
+            pass.dispatch_workgroups(grid[0], grid[1], 1);
         }
         capture(kernels, gpu, &mut encoder, &flags, affine.flags());
         context.queue().submit(Some(encoder.finish()));

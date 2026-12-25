@@ -23,10 +23,10 @@ pub use residual_contract::BYTE_DECODER_RESIDUAL_EDGE_MAX_BYTES;
 mod training;
 #[cfg(feature = "wgpu")]
 pub use training::{
-    ByteDecoderBias, ByteDecoderBiasGradient, ByteDecoderGraphDiagnostic,
-    ByteDecoderGraphDiagnosticReadback, ByteDecoderNamedGraphDiagnostic, ByteDecoderQueryPullback,
-    ByteDecoderResidualReadback, ResidentByteBatch, ResidentByteDecoder,
-    ResidentByteDecoderForward, ResidentByteDecoderVjp,
+    ByteDecoderBackwardOptions, ByteDecoderBias, ByteDecoderBiasGradient,
+    ByteDecoderGraphDiagnostic, ByteDecoderGraphDiagnosticReadback,
+    ByteDecoderNamedGraphDiagnostic, ByteDecoderQueryPullback, ByteDecoderResidualReadback,
+    ResidentByteBatch, ResidentByteDecoder, ResidentByteDecoderForward, ResidentByteDecoderVjp,
 };
 
 pub const BYTE_LM_VOCAB: usize = 256;

@@ -93,8 +93,7 @@ impl ByteCorpusStudy {
                     let result = model.backward_with_feed_vjp(
                         tape,
                         seed,
-                        crate::resident::ByteDecoderQueryPullback::Full,
-                        false,
+                        crate::resident::ByteDecoderBackwardOptions::default(),
                         |i, graph, forward, cotangent| {
                             if i != block {
                                 return graph.backward(forward, cotangent);

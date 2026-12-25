@@ -47,6 +47,91 @@ fn prepared_contextual_advance_owns_exact_checked_models_and_histories() {
 }
 
 #[test]
+fn checkpoint_comparison_tracks_contextual_weights_and_moments_independently() {
+    let request = bind(wrap(designs().pop().unwrap(), recipe()), active());
+    let study = ByteCorpusStudy::from_json(request.to_string().as_bytes()).unwrap();
+    let mut left = synthetic(&study, 2);
+    assert_eq!(left.cases.len(), 25);
+    let query = study.request.cases[23]
+        .parameters
+        .iter()
+        .position(|p| p.name == "geometry.query_projection.0.weight")
+        .unwrap();
+    left.cases[23].training[1].ce = 0.;
+    let mut right = left.clone();
+    let case = &mut right.cases[23];
+    case.training[1].ce = -0.;
+    case.validation[1].batch_losses[0] = 0.25;
+    let mut model: Value = serde_json::from_str(&case.model_json).unwrap();
+    model["model"]["token"]["values"][17] = json!(0.75);
+    let projection = &mut model["model"]["geometry"]["mixture"]["query_projections"][0];
+    projection["parameters"][0]["values"][0] = json!(-0.0);
+    projection["parameters"][0]["values"][1] = json!(0.5);
+    model["optimizer"]["slots"][query]["first"][1] = json!(0.25);
+    model["optimizer"]["slots"][0]["second"][17] = json!(0.125);
+    case.model_json = model.to_string();
+
+    let comparison = study.compare_checkpoints(&left, &right).unwrap();
+    let diff: Value = serde_json::from_str(&comparison).unwrap();
+    let split: Value = serde_json::from_str(
+        &study
+            .compare_resume_checkpoints(&synthetic(&study, 1), &left, &right)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(split["terminal"], diff);
+    let history = &split["checkpoint_loss_history"];
+    assert_eq!(history["saved_vs_full"]["different"], 0);
+    assert_eq!(history["saved_vs_resumed"]["different"], 0);
+    assert_eq!(history["after_cursor"]["different"], 2);
+    assert_eq!(
+        history["after_cursor"]["first"],
+        json!({"case":23,"revision":2,"metric":"training_ce"})
+    );
+    assert_eq!(diff["state_bits_equal"], false);
+    assert_eq!(diff["model_json_differences"], 1);
+    assert_eq!(diff["training"]["compared"], 50);
+    assert_eq!(
+        diff["training"]["first"],
+        json!({"case_index":23,"revision":2})
+    );
+    assert_eq!(
+        diff["validation"]["first"],
+        json!({"case_index":23,"revision":2,"batch_index":0})
+    );
+    assert_eq!(diff["geometry"]["differing"], 2);
+    assert_eq!(
+        diff["geometry"]["first"],
+        json!({"case_index":23,"parameter_index":query,"word_index":0})
+    );
+    assert_eq!(
+        diff["adamw_first"]["first"],
+        json!({"case_index":23,"parameter_index":query,"word_index":1})
+    );
+    assert_eq!(
+        diff["backbone"]["first"],
+        json!({"case_index":23,"parameter_index":0,"word_index":17})
+    );
+    assert_eq!(diff["adamw_second"]["first"], diff["backbone"]["first"]);
+    for group in [
+        "training",
+        "validation",
+        "backbone",
+        "adamw_first",
+        "adamw_second",
+    ] {
+        assert_eq!(diff[group]["differing"], 1);
+    }
+    // A difference in an earlier case must not hide a rejected update later.
+    let last = &mut right.cases[24].model_json;
+    let mut model: Value = serde_json::from_str(last).unwrap();
+    model["optimizer"]["slots"][0]["steps"] = json!(1);
+    *last = model.to_string();
+    assert!(study.compare_checkpoints(&left, &right).is_err());
+    assert!(study.compare_checkpoints(&right, &left).is_err());
+}
+
+#[test]
 fn captured_contextual_models_bind_readback_clock_and_noop_optimizer() {
     let request = bind(wrap(designs().pop().unwrap(), recipe()), active());
     let study = ByteCorpusStudy::from_json(request.to_string().as_bytes()).unwrap();

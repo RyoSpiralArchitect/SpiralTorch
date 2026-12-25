@@ -8,8 +8,9 @@ use crate::wgpu_tensor::{PyWgpuTensor, PyWgpuTensorDevice};
 use st_nn::resident::{AdamWConfig, AdamWStep, GlobalNormClip};
 #[cfg(feature = "wgpu")]
 use st_nn::resident::{
-    ByteDecoderBias, ByteDecoderCheckpointReadback, ByteDecoderQueryPullback, ResidentByteBatch,
-    ResidentByteDecoder, ResidentByteDecoderForward, ResidentByteDecoderVjp,
+    ByteDecoderBackwardOptions, ByteDecoderBias, ByteDecoderCheckpointReadback,
+    ByteDecoderQueryPullback, ResidentByteBatch, ResidentByteDecoder, ResidentByteDecoderForward,
+    ResidentByteDecoderVjp,
 };
 
 #[cfg(feature = "wgpu")]
@@ -181,6 +182,21 @@ impl PyResidentByteDecoder {
     fn parameter_layout(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         parameter_layout(py, self.inner.parameter_layout())
     }
+    /// Build rates for one mixture router; use with SGD or AdamW with rates.
+    #[pyo3(signature = (block, *, logit_rate=None, query_weight_rate=None))]
+    fn router_only_rates(
+        &self,
+        block: &Bound<'_, PyAny>,
+        logit_rate: Option<&Bound<'_, PyAny>>,
+        query_weight_rate: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<f32>> {
+        router_rates(
+            self.inner.parameter_layout(),
+            block,
+            logit_rate,
+            query_weight_rate,
+        )
+    }
     fn parameter_tensors(&self) -> Vec<PyWgpuTensor> {
         self.inner
             .parameter_snapshot()
@@ -254,7 +270,12 @@ impl PyResidentByteDecoder {
     /// StopCoordinates is an explicit ablation, not a freeze of router parameters.
     /// Set retain_geometry_split=True on a geometry model to keep both input
     /// gradient paths and the wave drive gradient on device before clipping.
-    #[pyo3(signature = (forward, cotangent, *, query_pullback="full", retain_geometry_split=false))]
+    /// retain_geometry_pair_block=i independently keeps the internal pair
+    /// score gradient for block i (one [batch, heads, time, time] tensor).
+    /// retain_geometry_router_block=i keeps the pre-softmax mixture logit
+    /// gradient in the same logical shape as the forward's router weights.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (forward, cotangent, *, query_pullback="full", retain_geometry_split=false, retain_geometry_pair_block=None, retain_geometry_router_block=None))]
     fn backward(
         &mut self,
         py: Python<'_>,
@@ -262,6 +283,8 @@ impl PyResidentByteDecoder {
         cotangent: &PyWgpuTensor,
         query_pullback: &str,
         retain_geometry_split: bool,
+        retain_geometry_pair_block: Option<&Bound<'_, PyAny>>,
+        retain_geometry_router_block: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyByteDecoderGradients> {
         let policy = match query_pullback {
             "full" => ByteDecoderQueryPullback::Full,
@@ -272,22 +295,21 @@ impl PyResidentByteDecoder {
                 ))
             }
         };
+        let options = ByteDecoderBackwardOptions {
+            query_pullback: policy,
+            retain_geometry_split,
+            retain_geometry_pair_block: retain_geometry_pair_block
+                .map(geometry_block)
+                .transpose()?,
+            retain_geometry_router_block: retain_geometry_router_block
+                .map(geometry_block)
+                .transpose()?,
+        };
         Ok(PyByteDecoderGradients {
             inner: py
                 .detach(|| {
-                    if retain_geometry_split {
-                        self.inner.backward_with_geometry_split(
-                            &forward.inner,
-                            &cotangent.inner,
-                            policy,
-                        )
-                    } else {
-                        self.inner.backward_with_query_pullback(
-                            &forward.inner,
-                            &cotangent.inner,
-                            policy,
-                        )
-                    }
+                    self.inner
+                        .backward_with_options(&forward.inner, &cotangent.inner, options)
                 })
                 .map_err(plan_error)?,
         })
@@ -471,6 +493,39 @@ impl PyByteDecoderGradients {
             .geometry_drive_gradient()
             .cloned()
             .map(|inner| PyWgpuTensor { inner })
+    }
+    /// Internal pair score VJP, or None for a valid but unselected block.
+    /// An additive external pair bias receives the same derivative.
+    fn geometry_pair_bias_gradient_tensor(
+        &self,
+        block: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<PyWgpuTensor>> {
+        let block = geometry_block(block)?;
+        let bias =
+            self.inner.bias_gradients().get(block).ok_or_else(|| {
+                pyo3::exceptions::PyIndexError::new_err("block index out of range")
+            })?;
+        Ok(bias
+            .geometry_pair_bias()
+            .cloned()
+            .map(|inner| PyWgpuTensor { inner }))
+    }
+    /// Selected mixture logit VJP, before the contextual bias reduction.
+    fn geometry_router_logits_gradient_tensor(
+        &self,
+        block: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<PyWgpuTensor>> {
+        let block = geometry_block(block)?;
+        if block >= self.inner.bias_gradients().len() {
+            return Err(pyo3::exceptions::PyIndexError::new_err(
+                "block index out of range",
+            ));
+        }
+        Ok(self
+            .inner
+            .geometry_router_logits_gradient(block)
+            .cloned()
+            .map(|inner| PyWgpuTensor { inner }))
     }
     fn z_bias_gradient_tensor(&self, block: usize) -> PyResult<Option<PyWgpuTensor>> {
         let bias =

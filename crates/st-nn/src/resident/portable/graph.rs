@@ -24,6 +24,7 @@ pub(crate) struct Record {
 struct Parameter {
     role: Role,
     shape: Vec<u32>,
+    #[serde(deserialize_with = "parameter_values")]
     values: Vec<f32>,
 }
 #[derive(Clone, Serialize, Deserialize)]

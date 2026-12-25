@@ -148,6 +148,41 @@ fn adamw_checkpoint_cannot_erase_nonzero_moments_when_narrowing() {
 }
 
 #[test]
+fn adamw_raw_decimal_transport_rejects_underflow_before_f64_rounding() {
+    let raw = checkpoint().to_json().unwrap();
+    for key in ["first", "second", "beta1", "beta2"] {
+        let mut model: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let optimizer = &mut model["optimizer"];
+        let moment = matches!(key, "first" | "second");
+        if moment {
+            optimizer["slots"][0][key][0] = json!("testword");
+        } else {
+            optimizer[key] = json!("testword");
+        }
+        let text = model.to_string();
+        let read = |literal: &str| {
+            ByteDecoderCheckpoint::from_json(&text.replace("\"testword\"", literal))
+        };
+        read("0e-500").unwrap();
+        for tiny in ["1e-400", "-1e-400"] {
+            assert!(read(tiny).is_err(), "{key}: {tiny}");
+        }
+        if moment {
+            let ambiguous = read("1.000000059604644775390626").err().unwrap();
+            assert!(ambiguous.to_string().contains("ambiguous optimizer moment"));
+            let restored = read("1.0000000596046449").unwrap();
+            let slot = &restored.adamw_state().unwrap().slots[0];
+            let actual = if key == "first" {
+                slot.first[0]
+            } else {
+                slot.second[0]
+            };
+            assert_eq!(actual.to_bits(), 1_f32.to_bits() + 1);
+        }
+    }
+}
+
+#[test]
 fn adamw_checkpoint_round_trips_representable_subnormal_moments() {
     let mut c = checkpoint();
     let slot = &mut c.optimizer.as_mut().unwrap().slots[0];

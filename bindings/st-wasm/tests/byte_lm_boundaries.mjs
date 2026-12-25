@@ -30,6 +30,10 @@ export async function cpuChecks(M, fixture) {
   assert(Object.getOwnPropertyDescriptor(M.ByteCorpusStudy.prototype, 'gradientClipRecipeJson')?.set === undefined,
     'clipping recipe must be read-only');
   const original = JSON.parse(fixture.request_json);
+  const tiny = JSON.parse(fixture.request_json);
+  for (const row of tiny.cases) row.parameters[0].values[0] = -1e-50;
+  await rejects(() => M.ByteCorpusStudy.fromJson(JSON.stringify(tiny)),
+    'nonzero input weight rounded away', /model parameter underflows float32/);
   const expectedClip = original.gradient_clip ?? {kind: 'disabled.v1'};
   const actualClip = JSON.parse(study.gradientClipRecipeJson);
   assert(actualClip.kind === expectedClip.kind &&
@@ -51,6 +55,34 @@ export async function cpuChecks(M, fixture) {
   }
   checks.push('Rust-owned explicit clipping metadata');
   const checkpoint = study.checkpointFromJson(fixture.checkpoint_json);
+  const same = JSON.parse(study.compareCheckpoints(checkpoint, checkpoint));
+  assert(same.state_bits_equal && same.training.compared === 0 && same.geometry.compared > 0,
+    'identical study boundaries differ');
+  // Only alter a synthetic evaluation; keep the model strings opaque.
+  const modified = JSON.parse(fixture.checkpoint_json);
+  modified.cases[1].validation[0].batch_losses[0] = 0.25;
+  const changed = study.checkpointFromJson(JSON.stringify(modified));
+  const diff = JSON.parse(study.compareCheckpoints(checkpoint, changed));
+  changed.free();
+  assert(!diff.state_bits_equal && diff.model_json_differences === 0 &&
+    diff.validation.differing === 1 && diff.validation.first.case_index === 1 &&
+    diff.validation.first.revision === 0 && diff.validation.first.batch_index === 0,
+    'lost a validation-only difference');
+  checks.push('Rust all-case checkpoint comparison');
+  modified.cases[1].validation[0].batch_losses[0] = 'testword';
+  const loss = word => study.checkpointFromJson(JSON.stringify(modified).replace('"testword"', word));
+  for (const word of ['1e-50', '-1e-50', '1e-400', '-1E-400']) {
+    await bad('erased checkpoint loss', () => loss(word), /cross entropy underflows float32/);
+  }
+  const zero = loss('0');
+  for (const word of ['-0e-500', '1.401298464324817e-45']) {
+    const other = loss(word);
+    const delta = JSON.parse(study.compareCheckpoints(zero, other));
+    other.free();
+    assert(delta.validation.differing === 1 && delta.validation.first.case_index === 1,
+      'lost the sign or subnormal value of a checkpoint loss');
+  }
+  zero.free();
   const selectedCase = fixture.case_names[0];
   study.validateRetainedAdvance(selectedCase, 2);
   for (const update of [0, 1, 3, -1, 1.5, NaN, true, '2']) {
@@ -80,6 +112,10 @@ export async function cpuChecks(M, fixture) {
     difference.mismatches[0].first_flat_index === 3 &&
     JSON.stringify(difference.direct_model_slots_not_compared) === '[0,1]',
   'Rust forward binding comparison missed the synthetic QKV bit');
+  const qkv = difference.initial_word_counts[2];
+  assert(qkv.model_slot === 4 && qkv.all_equal === 11 && qkv.only_bound_differs === 1 &&
+    qkv.only_initial_differs === 0 && qkv.only_reference_differs === 0 && qkv.all_distinct === 0,
+  'Revision-zero reference must match the initial QKV words');
   await bad('changed capture bytes', () => compare(comparison.capture_json + ' '), /files differ/);
   const swapped = fixture.swapped_qkv_axes;
   const compareLoss = (data, capture = data.capture_json) => study.compareForwardLoss(
@@ -101,6 +137,7 @@ export async function cpuChecks(M, fixture) {
   const foreignCheckpoint = /checkpoint schema, request identity, cursor or case count differs/;
   await bad('foreign checkpoint request', () => foreign.checkpointFromJson(fixture.checkpoint_json), foreignCheckpoint);
   await bad('foreign owner export', () => foreign.caseCheckpointJson(checkpoint, selectedCase), foreignCheckpoint);
+  await bad('foreign checkpoint comparison', () => foreign.compareCheckpoints(checkpoint, checkpoint), foreignCheckpoint);
   foreign.free();
   const name = fixture.case_names[0];
   const artifact = study.caseArtifact(checkpoint, name, 'fixed_window_frozen.v1');

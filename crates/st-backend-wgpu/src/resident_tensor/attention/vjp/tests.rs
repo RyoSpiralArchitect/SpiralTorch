@@ -290,7 +290,6 @@ fn projection_moves_statistics_behind_qkv_without_moving_biases_or_growing_stora
 #[test]
 fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
     let Some(device) = device() else { return };
-    let bits = |t: &ResidentTensor| read(t).into_iter().map(f32::to_bits).collect::<Vec<_>>();
     for (b, h, n, d) in [(2, 3, 5, 7), (1, 2, 3, 65), (1, 1, 128, 4)] {
         let input = device
             .upload(&[b, n, 3, h, d], &data(b * n * 3 * h * d, 0.1))
@@ -338,12 +337,34 @@ fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
                 .contiguous()
                 .unwrap()
                 .shares_storage_with(&direct.qkv));
-            assert_eq!(bits(&direct.qkv), bits(&joined));
-            for (actual, expected) in [
-                (direct.z_bias, split.z_bias),
-                (direct.pair_bias, split.pair_bias),
+            let bits = |role: &str, t: &ResidentTensor| {
+                t.snapshot()
+                    .and_then(TensorReadback::read)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{role}: b={b} h={h} n={n} d={d} mask={mask:?} z={} pair={}: {err:?}",
+                            z.is_some(),
+                            pair.is_some()
+                        )
+                    })
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits("direct.qkv", &direct.qkv), bits("joined", &joined));
+            for (left, actual, right, expected) in [
+                ("direct.z", direct.z_bias, "split.z", split.z_bias),
+                (
+                    "direct.pair",
+                    direct.pair_bias,
+                    "split.pair",
+                    split.pair_bias,
+                ),
             ] {
-                assert_eq!(actual.as_ref().map(bits), expected.as_ref().map(bits));
+                assert_eq!(
+                    actual.as_ref().map(|t| bits(left, t)),
+                    expected.as_ref().map(|t| bits(right, t))
+                );
                 if let Some(t) = actual {
                     assert!(direct.qkv.shares_storage_with(&t));
                 }

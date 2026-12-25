@@ -106,6 +106,41 @@ fn layer_norm_shaders_validate_without_adapter() {
 }
 
 #[test]
+fn layer_norm_row_check_uses_the_forward_tape_and_stage_guard() {
+    let text = source(include_str!("../shaders/layer_norm.wgsl"));
+    let module = naga::front::wgsl::parse_str(&text).unwrap();
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap();
+    let (index, entry) = module
+        .entry_points
+        .iter()
+        .enumerate()
+        .find(|(_, ep)| ep.name == "check_rows")
+        .unwrap();
+    assert_eq!(entry.workgroup_size, [256, 1, 1]);
+    let access = info.get_entry_point(index);
+    let mut used: Vec<_> = module
+        .global_variables
+        .iter()
+        .filter_map(|(id, var)| {
+            let binding = var.binding.as_ref()?;
+            (!access[id].is_empty()).then_some((binding.binding, access[id]))
+        })
+        .collect();
+    used.sort_by_key(|&(binding, _)| binding);
+    use naga::valid::GlobalUse;
+    assert_eq!(used.len(), 3);
+    assert_eq!(used[0], (4, GlobalUse::READ));
+    assert_eq!(used[1].0, 6);
+    assert!(used[1].1.contains(GlobalUse::WRITE));
+    assert_eq!(used[2], (7, GlobalUse::READ));
+}
+
+#[test]
 fn layer_norm_ordered_sum_preserves_sum_and_residual_bits() {
     let Some(tensor_device) = device() else {
         return;

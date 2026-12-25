@@ -13,6 +13,31 @@ export async function selectionChecks(M, fixture) {
   };
   const study = M.ByteCorpusStudy.fromJson(fixture.request_json);
   const checkpoints = fixture.checkpoint_jsons.map(raw => study.checkpointFromJson(raw));
+  if (fixture.source === 'synthetic_contract') {
+    const saved = study.checkpointFromJson(fixture.non_boundary_json);
+    const full = checkpoints[2];
+    const split = JSON.parse(study.compareResumeCheckpoints(saved, full, full));
+    const history = split.checkpoint_loss_history;
+    assert(split.schema === 'spiraltorch.byte_corpus.resume_comparison.v1' &&
+      history.cursor === 1 && history.after_cursor.compared === 10 &&
+      history.after_cursor.different === 0 && split.terminal.state_bits_equal,
+    'split comparison lost a non-evaluation boundary');
+    checks.push('Rust split history');
+    const changed = JSON.parse(fixture.checkpoint_jsons[2]);
+    const model = JSON.parse(changed.cases[0].model_json);
+    model.model.token.values[0] += 1;
+    changed.cases[0].model_json = JSON.stringify(model);
+    const terminal = study.checkpointFromJson(JSON.stringify(changed));
+    const noop = JSON.parse(study.compareResumeCheckpoints(terminal, full, full));
+    assert(split.saved_vs_resumed_terminal === null && noop.terminal.state_bits_equal &&
+      !noop.saved_vs_resumed_terminal.state_bits_equal &&
+      noop.saved_vs_resumed_terminal.backbone.differing === 1,
+    'terminal restart did not check the saved model');
+    terminal.free();
+    await bad('partial terminal comparison',
+      () => study.compareResumeCheckpoints(saved, full, checkpoints[1]), /terminal checkpoints/);
+    saved.free();
+  }
   const candidates = study.checkpointCandidates();
   assert(candidates.length === 0 && candidates.capacity === 32, 'candidate bounds differ');
   const policy = 'fixed_window_frozen.v1';

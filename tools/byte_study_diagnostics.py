@@ -3,6 +3,7 @@
 from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib
+import importlib.util
 import itertools
 import json
 import math
@@ -381,9 +382,108 @@ def retain_resume_failure(directory, request, *, full_report, first_report, resu
     return report
 
 
+def _checkpoint_loss_history(request, first, full, resumed):
+    """Offline JSON-only fallback for callers without native checkpoint handles.
+
+    The resumed prefix is copied history, not a second observation of those steps.
+    Inspect only returned checkpoint strings, never the runtime or nested models.
+    """
+    def require(condition):
+        if not condition:
+            raise ValueError("incompatible checkpoint histories")
+
+    def decode(raw):
+        require(isinstance(raw, (str, bytes)) and len(raw) <= 64 * 1024 * 1024)
+        return study.decode_json(raw)
+
+    def compare(left, right):
+        result = {"compared": 0, "different": 0, "first": None}
+        for a, b in itertools.zip_longest(left, right):
+            require(a is not None and b is not None and a[:-1] == b[:-1])
+            result["compared"] += 1
+            if study.loss_bits(a[-1]) != study.loss_bits(b[-1]):
+                result["different"] += 1
+                if result["first"] is None:
+                    revision, case, batch, _ = a
+                    position = dict(revision=revision, case=case, metric="training_ce")
+                    if batch is not None:
+                        position.update(metric="validation_ce", batch=batch)
+                    result["first"] = position
+        return result
+
+    try:
+        # Detached clients may lack the verifier. Never replace the original
+        # failure with an import error or a lower-precision comparison.
+        module = importlib.util.spec_from_file_location(
+            "byte_corpus_study", Path(__file__).with_name("byte_corpus_study.py"))
+        study = importlib.util.module_from_spec(module)
+        module.loader.exec_module(study)
+        raw = request.encode() if isinstance(request, str) else request
+        spec = decode(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        require(spec["schema"] in {f"spiraltorch.byte_corpus.request.v{n}" for n in range(1, 11)})
+        schema = study.checkpoint_schema(spec)
+        require(all(type(spec[k]) is list for k in ("cases", "train_batches", "validation_batches")))
+        names = [case["name"] for case in spec["cases"]]
+        require(names and all(type(n) is str and n for n in names) and len(set(names)) == len(names))
+        total, batches = len(spec["train_batches"]), len(spec["validation_batches"])
+        every = spec["checkpoint_every"]
+        require(total and batches and type(every) is int and every > 0)
+        del spec
+
+        saved, uninterrupted, restarted = map(decode, (first, full, resumed))
+        cursor = saved["completed_updates"]
+        require(type(cursor) is int and 0 <= cursor <= total)
+        evaluations = [i for i in range(total + 1) if i % every == 0 or i == total]
+        for checkpoint, stop in ((saved, cursor), (uninterrupted, total), (restarted, total)):
+            require(checkpoint["request_sha256"] == digest and checkpoint["schema"] == schema)
+            require(type(checkpoint["completed_updates"]) is int and checkpoint["completed_updates"] == stop)
+            require(type(checkpoint["cases"]) is list and len(checkpoint["cases"]) == len(names))
+            expected = [i for i in evaluations if i <= stop]
+            for case, name in zip(checkpoint["cases"], names):
+                require(case["name"] == name and type(case["model_json"]) is str)
+                train, valid = case["training"], case["validation"]
+                require(type(train) is list and len(train) == stop)
+                require(type(valid) is list and len(valid) == len(expected))
+                for i, point in enumerate(train, 1):
+                    require(type(point["revision"]) is int and point["revision"] == i)
+                    study.loss_bits(point["ce"])
+                for revision, point in zip(expected, valid):
+                    require(type(point["revision"]) is int and point["revision"] == revision)
+                    losses = point["batch_losses"]
+                    require(type(losses) is list and len(losses) == batches)
+                    for value in losses:
+                        study.loss_bits(value)
+
+        evaluation_index = {revision: i for i, revision in enumerate(evaluations)}
+
+        def losses_at(checkpoint, revisions):
+            # Training CE is observed before the update; evaluation follows it.
+            cases = checkpoint["cases"]
+            for revision in revisions:
+                if revision:
+                    for i, case in enumerate(cases):
+                        yield revision, i, None, case["training"][revision - 1]["ce"]
+                if revision in evaluation_index:
+                    for i, case in enumerate(cases):
+                        point = case["validation"][evaluation_index[revision]]
+                        for batch, value in enumerate(point["batch_losses"]):
+                            yield revision, i, batch, value
+
+        prefix, suffix = range(cursor + 1), range(cursor + 1, total + 1)
+        return {"status": "compared", "cursor": cursor,
+                "saved_vs_full": compare(losses_at(saved, prefix), losses_at(uninterrupted, prefix)),
+                "saved_vs_resumed": compare(losses_at(saved, prefix), losses_at(restarted, prefix)),
+                "after_cursor": compare(losses_at(uninterrupted, suffix), losses_at(restarted, suffix)),
+                "terminal_model_json_differences": sum(
+                    a["model_json"] != b["model_json"] for a, b in zip(uninterrupted["cases"], restarted["cases"]))}
+    except (ImportError, OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError, MemoryError):
+        return {"status": "unavailable"}
+
+
 def assert_exact_resume(directory, request, *, full_report, first_report, resumed_report,
                         full_checkpoint, first_checkpoint, resumed_checkpoint, runtime_context=None,
-                        contextual=True):
+                        contextual=True, resume_comparison=None):
     """Fail either exact comparison, whether or not retention is enabled."""
     if full_report == resumed_report and full_checkpoint == resumed_checkpoint:
         return
@@ -392,11 +492,37 @@ def assert_exact_resume(directory, request, *, full_report, first_report, resume
                     first_report=first_report, resumed_report=resumed_report,
                     full_checkpoint=full_checkpoint, first_checkpoint=first_checkpoint,
                     resumed_checkpoint=resumed_checkpoint, runtime_context=runtime_context)
+    # Inspect existing CPU handles only after attempting to retain the originals.
+    # A rejected native record must not be reinterpreted by the offline reader.
+    note = None
+    if resume_comparison is None:
+        history = _checkpoint_loss_history(request, first_checkpoint, full_checkpoint, resumed_checkpoint)
+    else:
+        try:
+            comparison = json.loads(resume_comparison(), object_pairs_hook=_unique_object,
+                                    parse_float=_finite_float, parse_constant=_reject_constant)
+            if comparison["schema"] != "spiraltorch.byte_corpus.resume_comparison.v1":
+                raise ValueError("unexpected resume comparison")
+            history = comparison["checkpoint_loss_history"]
+            terminal = comparison["terminal"]
+            saved = comparison.get("saved_vs_resumed_terminal")
+            # At a terminal cursor the saved model can disagree even when
+            # the two complete runs agree. Keep the ordinary note otherwise.
+            if saved is not None:
+                terminal = {"terminal": terminal, "saved_vs_resumed_terminal": saved}
+            note = json.dumps(terminal, allow_nan=False)
+        except Exception:
+            history = {"status": "unavailable"}
+            note = "Checkpoint comparison unavailable; the exact resume check still failed."
     label = "contextual-mixture" if contextual else "baseline"
-    raise AssertionError(f"exact {label} resume comparison: " + json.dumps({
+    error = AssertionError(f"exact {label} resume comparison: " + json.dumps({
         "reports": _resume_log_differences(full_report, resumed_report),
         "checkpoints": _resume_log_differences(full_checkpoint, resumed_checkpoint),
+        "checkpoint_loss_history": history,
     }))
+    if note is not None and hasattr(error, "add_note"):
+        error.add_note(note)
+    raise error
 
 
 def retain_run_resume_failure(directory, request, full_report, resumed_report, *,

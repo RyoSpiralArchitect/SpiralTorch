@@ -105,10 +105,14 @@ def checked_segments(raw, label, directory):
         if resumed is not None:
             check_resume_reports(full.report_json, resumed.report_json)
         raise
-    assert_exact_resume(directory, raw, full_report=full.report_json, first_report=first.report_json,
-                        resumed_report=resumed.report_json, full_checkpoint=full_checkpoint,
-                        first_checkpoint=saved, resumed_checkpoint=resumed_checkpoint,
-                        runtime_context=lambda: runtime_identity(st), contextual=label == "contextual")
+    assert_exact_resume(
+        directory, raw, full_report=full.report_json, first_report=first.report_json,
+        resumed_report=resumed.report_json, full_checkpoint=full_checkpoint,
+        first_checkpoint=saved, resumed_checkpoint=resumed_checkpoint,
+        runtime_context=lambda: runtime_identity(st), contextual=label == "contextual",
+        resume_comparison=lambda: study.compare_resume_checkpoints(
+            first.checkpoint, full.checkpoint, resumed.checkpoint),
+    )
     return study, full, first, saved
 
 
@@ -307,7 +311,8 @@ class StudyPortable(unittest.TestCase):
                 getattr(st.nn, name)()
         self.assertEqual(st.nn.BYTE_CORPUS_STUDY_MAX_BYTES, 64 * 1024 * 1024)
         self.assertIn("BYTE_CORPUS_STUDY_MAX_BYTES", namespace)
-        for method in ("case_checkpoint", "select_checkpoint", "gradient_clip_recipe_json", "compare_forward_parameters"):
+        for method in ("case_checkpoint", "select_checkpoint", "gradient_clip_recipe_json",
+                       "compare_forward_parameters", "compare_checkpoints", "compare_resume_checkpoints"):
             self.assertIn(method, {n.name for n in classes["_NnByteCorpusStudy"].body
                                   if isinstance(n, ast.FunctionDef)})
 
@@ -409,6 +414,10 @@ class StudyPortable(unittest.TestCase):
         self.assertEqual(result["word_differences"], 1)
         self.assertEqual(result["mismatches"], [dict(graph="block.0.attention.qkv", model_slot=4,
             parameter="block.0.qkv.weight", word_differences=1, first_flat_index=3, signed_zero_only=0)])
+        # Seeded request, constant reference, one flipped bit in the bound copy.
+        self.assertEqual(result["initial_word_counts"][2], dict(
+            model_slot=4, all_equal=0, only_initial_differs=11, only_reference_differs=0,
+            only_bound_differs=0, all_distinct=1))
         self.assertEqual(result["direct_model_slots_not_compared"], [0, 1])
         self.assertEqual(result["reference_relation"], "same_cursor_reference")
         self.assertEqual(result["execution_counts"], dict(submitted_forward="3",
@@ -457,6 +466,88 @@ class StudyPortable(unittest.TestCase):
         with self.assertRaises(ValueError):
             study.checkpoint_from_json(protocol.encoded(record))
         self.assertEqual(saved.to_json(), exact)
+
+    def test_checkpoint_losses_cannot_disappear_before_comparison(self):
+        study = st.nn.ByteCorpusStudy.from_json(fixture()[0])
+        for training in (True, False):
+            record = resume_fixture()[5]
+            record["request_sha256"] = study.request_sha256
+            case = record["cases"][1]
+            if training:
+                case["training"][0]["ce"] = "testword"
+            else:
+                case["validation"][0]["batch_losses"][0] = "testword"
+            wire = protocol.encoded(record)
+            self.assertEqual(wire.count(b'"testword"'), 1)
+
+            def read(number):
+                return study.checkpoint_from_json(wire.replace(b'"testword"', number))
+
+            for invalid in (b"1e-50", b"-1e-50", b"1e-400", b"-1E-400"):
+                with self.subTest(training=training, invalid=invalid), self.assertRaisesRegex(
+                    ValueError, "cross entropy underflows float32"
+                ):
+                    read(invalid)
+            group = "training" if training else "validation"
+            for literal in (b"-0e-500", b"1.401298464324817e-45"):
+                diff = json.loads(study.compare_checkpoints(read(b"0"), read(literal)))
+                self.assertEqual(diff[group]["differing"], 1)
+
+    def test_checkpoint_comparison_uses_validated_handles_without_a_device(self):
+        raw = fixture()[0]
+        study = st.nn.ByteCorpusStudy.from_json(raw)
+        record = resume_fixture()[5]
+        record["request_sha256"] = study.request_sha256
+        left = study.checkpoint_from_json(protocol.encoded(record))
+        self.assertTrue(json.loads(study.compare_checkpoints(left, left))["state_bits_equal"])
+        case = record["cases"][1]
+        model = json.loads(case["model_json"])
+        model["model"]["geometry"]["raw_phase"][0] = -0.0
+        case["model_json"] = json.dumps(model)
+        case["training"][0]["ce"] = 1.0
+        right = study.checkpoint_from_json(protocol.encoded(record))
+        diff = json.loads(study.compare_checkpoints(left, right))
+        self.assertFalse(diff["state_bits_equal"])
+        self.assertEqual(diff["training"]["first"], {"case_index": 1, "revision": 1})
+        self.assertEqual(diff["geometry"]["first"], {"case_index": 1, "parameter_index": 5, "word_index": 0})
+        self.assertEqual(diff["backbone"]["differing"], 0)
+        with self.assertRaises(TypeError):
+            study.compare_checkpoints(left, record)
+        with self.assertRaises(ValueError):
+            st.nn.ByteCorpusStudy.from_json(raw + b" ").compare_checkpoints(left, right)
+
+    def test_resume_comparison_uses_three_checked_owners_without_a_device(self):
+        raw = fixture()[0]
+        study = st.nn.ByteCorpusStudy.from_json(raw)
+        record = resume_fixture()[5]
+        record["request_sha256"] = study.request_sha256
+        saved = study.checkpoint_from_json(protocol.encoded(record))
+        record["completed_updates"] = 2
+        for case in record["cases"]:
+            model = json.loads(case["model_json"])
+            model["attempted_revision"] = "2"
+            case["model_json"] = json.dumps(model)
+            case["training"].append({"revision": 2, "ce": 0.0})
+            case["validation"].append({"revision": 2, "batch_losses": [1.0]})
+        full = study.checkpoint_from_json(protocol.encoded(record))
+        record["cases"][1]["training"][1]["ce"] = -0.0
+        record["cases"][0]["validation"][1]["batch_losses"][0] = 0.5
+        resumed = study.checkpoint_from_json(protocol.encoded(record))
+        diff = json.loads(study.compare_resume_checkpoints(saved, full, resumed))
+        history = diff["checkpoint_loss_history"]
+        self.assertEqual(history["saved_vs_full"]["different"], 0)
+        self.assertEqual(history["saved_vs_resumed"]["different"], 0)
+        self.assertEqual(history["after_cursor"], dict(compared=4, different=2,
+                         first=dict(case=1, revision=2, metric="training_ce")))
+        self.assertEqual(diff["terminal"], json.loads(study.compare_checkpoints(full, resumed)))
+        self.assertIsNone(diff["saved_vs_resumed_terminal"])
+        noop = json.loads(study.compare_resume_checkpoints(full, resumed, resumed))
+        self.assertTrue(noop["terminal"]["state_bits_equal"])
+        self.assertEqual(noop["saved_vs_resumed_terminal"], diff["terminal"])
+        with self.assertRaisesRegex(ValueError, "terminal checkpoints"):
+            study.compare_resume_checkpoints(saved, saved, resumed)
+        with self.assertRaises(TypeError):
+            study.compare_resume_checkpoints(saved.to_json(), full, resumed)
 
     def test_case_handoff_is_portable_typed_and_request_bound(self):
         raw = fixture()[0]

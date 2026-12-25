@@ -15,28 +15,41 @@ struct ProfilePass {
     operand: Option<usize>,
 }
 
+fn forward_passes(backend: wgpu::Backend, stages: &[GraphStage]) -> Vec<ProfilePass> {
+    let width = forward_stages_per_pass(backend, stages.len());
+    stages
+        .chunks(width)
+        .enumerate()
+        .map(|(part, chunk)| ProfilePass {
+            phase: match chunk {
+                [GraphStage::Linear { .. }] => "forward_dense",
+                [GraphStage::Pointwise { .. } | GraphStage::ToposResonator { .. }] => {
+                    "forward_pointwise"
+                }
+                [GraphStage::LayerNorm { .. }] => "forward_layer_norm",
+                _ => "forward_mixed",
+            },
+            node: (chunk.len() == 1).then_some(part * width),
+            part,
+            // LayerNormKernels::encode_rows checks completion in the same pass.
+            dispatches: chunk
+                .iter()
+                .map(|stage| match stage {
+                    GraphStage::LayerNorm { .. } => 2,
+                    GraphStage::Linear { .. }
+                    | GraphStage::Pointwise { .. }
+                    | GraphStage::ToposResonator { .. } => 1,
+                })
+                .sum(),
+            operand: None,
+        })
+        .collect()
+}
+
 impl ResidentGraphTraining {
     fn profile_passes(&self, split_layer_norm: bool) -> Vec<ProfilePass> {
         let backend = self.adapter_info().backend;
-        let mut passes = Vec::new();
-        let width = forward_dispatches_per_pass(backend, self.nodes.len());
-        for (part, nodes) in self.nodes.chunks(width).enumerate() {
-            passes.push(ProfilePass {
-                phase: if nodes.len() > 1 {
-                    "forward_mixed"
-                } else {
-                    match nodes[0] {
-                        Node::Linear { .. } => "forward_dense",
-                        Node::Pointwise { .. } => "forward_pointwise",
-                        Node::LayerNorm(_) => "forward_layer_norm",
-                    }
-                },
-                node: (nodes.len() == 1).then_some(part * width),
-                part,
-                dispatches: nodes.len(),
-                operand: None,
-            });
-        }
+        let mut passes = forward_passes(backend, self.definition.stages());
         let append = |passes: &mut Vec<ProfilePass>, phase, node, scheduled: &[Pass]| {
             for (part, chunk) in scheduled
                 .chunks(dispatches_per_pass(backend, scheduled.len()))
@@ -481,6 +494,69 @@ mod tests {
     use crate::runtime::timestamps::PassTimestamp;
 
     #[test]
+    fn forward_profiles_count_row_checks_without_adding_passes() {
+        let norm = |gain| GraphStage::LayerNorm {
+            gain,
+            bias: gain + 1,
+            epsilon: 1e-5,
+        };
+        let dense = GraphStage::Linear {
+            weight: 2,
+            bias: 3,
+            gelu: false,
+        };
+        let stages = [norm(0), dense, norm(4)];
+        let metal = forward_passes(wgpu::Backend::Metal, &stages);
+        assert_eq!(metal.len(), 1);
+        assert_eq!(metal[0].phase, "forward_mixed");
+        assert_eq!(metal[0].node, None);
+        assert_eq!(metal[0].dispatches, 5);
+
+        let web = forward_passes(wgpu::Backend::BrowserWebGpu, &stages);
+        assert_eq!(web.len(), 3);
+        for (i, (phase, count)) in [
+            ("forward_layer_norm", 2),
+            ("forward_dense", 1),
+            ("forward_layer_norm", 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(web[i].phase, phase);
+            assert_eq!(web[i].node, Some(i));
+            assert_eq!(web[i].part, i);
+            assert_eq!(web[i].dispatches, count);
+        }
+    }
+
+    #[test]
+    fn forward_profiles_keep_lowered_pointwise_stages_single_dispatch() {
+        use st_kernel_contracts::{
+            pointwise::{PointwiseChain, PointwiseStep},
+            topos_resonator::ToposResonatorKernel,
+        };
+
+        let stages = [
+            GraphStage::Pointwise {
+                chain: PointwiseChain::new(1, vec![PointwiseStep::named("relu", None).unwrap()])
+                    .unwrap(),
+                parameters: vec![],
+            },
+            GraphStage::ToposResonator {
+                gate: 0,
+                kernel: ToposResonatorKernel::new(0.25, 1., 0., 4).unwrap(),
+                max_volume: 1024,
+            },
+        ];
+        let passes = forward_passes(wgpu::Backend::BrowserWebGpu, &stages);
+        assert_eq!(passes.len(), 2);
+        for pass in passes {
+            assert_eq!(pass.phase, "forward_pointwise");
+            assert_eq!(pass.dispatches, 1);
+        }
+    }
+
+    #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn split_layer_norm_profile_preserves_state_and_labels() {
         if std::env::var_os("SPIRALTORCH_RUN_WGPU_TIMESTAMP_TESTS").is_none() {
@@ -572,6 +648,10 @@ mod tests {
         assert_eq!(split["pass_schedule"], "layer_norm_split");
         assert_eq!(original["timing_complete"], true);
         assert_eq!(split["timing_complete"], true);
+        for report in [&original, &split] {
+            assert_eq!(report["passes"][0]["phase"], "forward_layer_norm");
+            assert_eq!(report["passes"][0]["dispatches"], 2);
+        }
         assert_eq!(
             split["passes"].as_array().unwrap().len(),
             original["passes"].as_array().unwrap().len() + 1

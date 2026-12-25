@@ -185,6 +185,37 @@ impl PyByteCorpusStudy {
         })
     }
 
+    /// Host-only, same-cursor comparison of all cases. Returns counts and first
+    /// differing locations, not weights or a replacement for raw JSON equality.
+    fn compare_checkpoints(
+        &self,
+        py: Python<'_>,
+        left: &PyByteCorpusStudyCheckpoint,
+        right: &PyByteCorpusStudyCheckpoint,
+    ) -> PyResult<String> {
+        py.detach(|| {
+            self.inner
+                .compare_checkpoints(&left.inner, &right.inner)
+                .map_err(value_error)
+        })
+    }
+
+    /// Compare a restart boundary and both completed histories on the CPU.
+    /// The copied prefix is not independent evidence of the saved model.
+    fn compare_resume_checkpoints(
+        &self,
+        py: Python<'_>,
+        saved: &PyByteCorpusStudyCheckpoint,
+        full: &PyByteCorpusStudyCheckpoint,
+        resumed: &PyByteCorpusStudyCheckpoint,
+    ) -> PyResult<String> {
+        py.detach(|| {
+            self.inner
+                .compare_resume_checkpoints(&saved.inner, &full.inner, &resumed.inner)
+                .map_err(value_error)
+        })
+    }
+
     /// Raw staging bytes for a graph capture guaranteed to fit the comparison reader.
     /// Host-only; pass this value as max_bytes for the selected graph diagnostic.
     fn forward_comparison_capture_bytes(&self, py: Python<'_>, case_name: &str) -> PyResult<usize> {

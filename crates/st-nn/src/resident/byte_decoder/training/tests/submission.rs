@@ -1,15 +1,23 @@
-//! Cross the two submission changes, then compare reuse with restoration.
+//! Compare split schedules and a joined tail with a single block submission.
 //! This is a synthetic equivalence test, not a replay of a historical failure.
 use super::*;
+use st_backend_wgpu::resident_tensor::attention::AttentionSpec;
+use st_backend_wgpu::resident_training::graph::{ResidualAttentionGraphs, ResidualAttentionPass};
 use st_kernel_contracts::classification::ClassReduction;
 
 const MAX_NORM: f32 = 0.01;
 
+mod bias;
+
 #[derive(Clone, Copy, Debug)]
 enum Route {
     Split,
+    PlainEmbeddingSplit,
+    PlainResidualSplit,
     BindOnly,
     ResidualOnly,
+    SeparateProjection,
+    JoinedTail,
     Production,
 }
 
@@ -20,13 +28,29 @@ struct Control {
 }
 
 impl GraphSubmission for Control {
+    fn embedding_sum(
+        &mut self,
+        token: &ResidentTensor,
+        position: &ResidentTensor,
+    ) -> Result<ResidentTensor, GpuTensorError> {
+        // Compare with Split: same queues, bindings and block joins.
+        if matches!(self.route, Route::PlainEmbeddingSplit) {
+            token.add(position)
+        } else {
+            Joined.embedding_sum(token, position)
+        }
+    }
+
     fn bind(
         &mut self,
         graph: &mut ResidentGraphAutograd,
         input: &ResidentTensor,
     ) -> Result<GraphForward, TrainingError> {
         self.binds += 1;
-        if matches!(self.route, Route::BindOnly) {
+        if matches!(
+            self.route,
+            Route::BindOnly | Route::SeparateProjection | Route::JoinedTail
+        ) {
             Joined.bind(graph, input)
         } else {
             graph.set_input_tensor(input)?;
@@ -34,23 +58,62 @@ impl GraphSubmission for Control {
         }
     }
 
-    fn residual(
+    fn block(
         &mut self,
-        graph: &mut ResidentGraphAutograd,
+        graphs: ResidualAttentionGraphs<'_>,
         input: &ResidentTensor,
-        branch: &ResidentTensor,
-    ) -> Result<(GraphForward, ResidentTensor), TrainingError> {
+        spec: AttentionSpec,
+        z_bias: Option<&ResidentTensor>,
+        pair_bias: Option<&ResidentTensor>,
+    ) -> Result<ResidualAttentionPass, TrainingError> {
+        let pre = self.bind(graphs.pre, input)?;
+        let qkv = self.bind(graphs.qkv, pre.prediction())?;
+        let heads = qkv.prediction().self_attention_heads(spec)?;
+        let merged = heads[0].scaled_dot_attention_merged_heads(
+            &heads[1],
+            &heads[2],
+            spec.scale(),
+            spec.mask(),
+            z_bias,
+            pair_bias,
+        )?;
         self.residuals += 1;
-        if matches!(self.route, Route::ResidualOnly) {
-            return Joined.residual(graph, input, branch);
-        }
-        // Keep the feed input split here even in BindOnly: it belongs to the
-        // residual change, not to the six ordinary binding sites.
-        let skip = input.residual_add(branch)?;
-        graph.set_input_tensor(&skip)?;
-        let feed = graph.forward()?;
-        let output = skip.residual_add(feed.prediction())?;
-        Ok((feed, output))
+        let (projection, feed, prediction) = if matches!(self.route, Route::JoinedTail) {
+            graphs
+                .feed
+                .forward_projected_residual(input, graphs.projection, &merged)?
+        } else {
+            let projected = self.bind(graphs.projection, &merged)?;
+            let (feed, output) =
+                if matches!(self.route, Route::ResidualOnly | Route::SeparateProjection) {
+                    graphs
+                        .feed
+                        .forward_residual(input, projected.prediction())?
+                } else {
+                    // Hold the submission boundaries and input copies fixed
+                    // while changing only the two residual kernels.
+                    let join = if matches!(self.route, Route::PlainResidualSplit) {
+                        ResidentTensor::add
+                    } else {
+                        ResidentTensor::residual_add
+                    };
+                    let skip = join(input, projected.prediction())?;
+                    graphs.feed.set_input_tensor(&skip)?;
+                    let feed = graphs.feed.forward()?;
+                    let output = join(&skip, feed.prediction())?;
+                    (feed, output)
+                };
+            (projected, feed, output)
+        };
+        Ok(ResidualAttentionPass {
+            pre,
+            qkv,
+            heads,
+            merged,
+            projection,
+            feed,
+            prediction,
+        })
     }
 }
 
@@ -58,21 +121,31 @@ fn predict(
     model: &mut ResidentByteDecoder,
     route: Route,
     batch: &ResidentByteBatch,
+    biases: Option<&[ByteDecoderBias<'_>]>,
 ) -> (ResidentByteDecoderForward, ResidentLoss) {
     let forward = if matches!(route, Route::Production) {
-        model.forward(batch).unwrap()
+        match biases {
+            Some(biases) => model.forward_with_external_biases(batch, biases),
+            None => model.forward(batch),
+        }
+        .unwrap()
     } else {
         let mut control = Control {
             route,
             binds: 0,
             residuals: 0,
         };
-        let biases = [ByteDecoderBias::default(); 2];
+        let defaults = [ByteDecoderBias::default(); 2];
         let tape = model
-            .forward_scheduled(batch, &biases, &mut control)
+            .forward_scheduled(batch, biases.unwrap_or(&defaults), &mut control)
             .unwrap();
-        // Geometry + head, then query, pre, QKV and attention output per block.
-        assert_eq!((control.binds, control.residuals), (2 + 4 * 2, 2));
+        // Geometry + head, then query, pre, QKV and optional separate projection per block.
+        let per_block = if matches!(route, Route::JoinedTail) {
+            3
+        } else {
+            4
+        };
+        assert_eq!((control.binds, control.residuals), (2 + per_block * 2, 2));
         tape
     };
     assert_eq!(forward.head.submitted_forward(), forward.submission);
@@ -88,7 +161,7 @@ fn predict(
 fn initial_score(model: &mut ResidentByteDecoder, route: Route) -> u32 {
     let host = ByteLmBatch::from_windows(&[b"pqrs", b"stuv"]).unwrap();
     let batch = model.prepare_batch(&host).unwrap();
-    let (forward, loss) = predict(model, route, &batch);
+    let (forward, loss) = predict(model, route, &batch, None);
     assert_eq!((forward.submission, forward.parameter_revision()), (1, 0));
     let ce = read(loss.value()).unwrap()[0];
     assert!(valid_ce(ce));
@@ -104,14 +177,24 @@ fn step(
     let batch = model
         .prepare_batch(&ByteLmBatch::from_windows(windows).unwrap())
         .unwrap();
-    let (forward, loss) = predict(model, route, &batch);
+    let (forward, loss) = predict(model, route, &batch, None);
     assert_eq!(forward.parameter_revision(), revision - 1);
     let gradients = model
         .backward(&forward, loss.prediction_gradient())
         .unwrap();
+    let ce = accept(model, revision, &loss, &gradients);
+    (ce, forward, gradients)
+}
+
+fn accept(
+    model: &mut ResidentByteDecoder,
+    revision: u64,
+    loss: &ResidentLoss,
+    gradients: &ResidentByteDecoderVjp,
+) -> u32 {
     let steps = vec![AdamWStep::new(0.005, 0.).unwrap(); model.parameter_layout().len()];
     let update = model
-        .adamw_with_steps_clipped(&gradients, &steps, GlobalNormClip::new(MAX_NORM).unwrap())
+        .adamw_with_steps_clipped(gradients, &steps, GlobalNormClip::new(MAX_NORM).unwrap())
         .unwrap();
     let (accepted, ce) = update
         .snapshot_with_scalar(loss.value())
@@ -120,10 +203,11 @@ fn step(
         .unwrap();
     assert_eq!(accepted, revision);
     assert!(valid_ce(ce));
-    (ce.to_bits(), forward, gradients)
+    ce.to_bits()
 }
 
 struct Terminal {
+    revision: u64,
     ce: u32,
     tensors: Vec<(String, Vec<u32>)>,
     checkpoint: String,
@@ -131,16 +215,20 @@ struct Terminal {
 
 impl Terminal {
     fn check(&self, other: &Self, route: Route, restored: bool) {
-        let arm = format!("{route:?}, restored={restored}");
+        let arm = format!("{route:?}, restored={restored}, update={}", self.revision);
+        assert_eq!(self.revision, other.revision, "{arm}");
         assert_eq!(self.tensors.len(), other.tensors.len(), "{arm}");
         for ((name, expected), (actual_name, actual)) in self.tensors.iter().zip(&other.tensors) {
             assert_eq!(name, actual_name, "{arm}");
             assert_eq!(expected.len(), actual.len(), "{arm} {name}");
             if let Some(i) = expected.iter().zip(actual).position(|(a, b)| a != b) {
-                panic!("{arm}: {name} differs at word {i}");
+                panic!(
+                    "{arm}: {name} differs at word {i}: {:08x} vs {:08x}",
+                    expected[i], actual[i]
+                );
             }
         }
-        assert_eq!(self.ce, other.ce, "{arm} second CE");
+        assert_eq!(self.ce, other.ce, "{arm} CE");
         assert!(
             self.checkpoint == other.checkpoint,
             "{arm} final model or AdamW state differs"
@@ -151,6 +239,17 @@ impl Terminal {
 fn second(model: &mut ResidentByteDecoder, route: Route, restored: bool) -> Terminal {
     let (ce, forward, gradients) = step(model, route, 2, &[b"bcab", b"yzyx"]);
     assert_eq!(forward.submission, if restored { 1 } else { 3 });
+    capture(model, route, ce, &forward, &gradients)
+}
+
+fn capture(
+    model: &ResidentByteDecoder,
+    route: Route,
+    ce: u32,
+    forward: &ResidentByteDecoderForward,
+    gradients: &ResidentByteDecoderVjp,
+) -> Terminal {
+    let revision = forward.parameter_revision() + 1;
     // All extra copies follow acceptance. Do not consult recycled graph scratch.
     let mut probes = Vec::new();
     for (i, block) in forward.blocks.iter().enumerate() {
@@ -159,14 +258,37 @@ fn second(model: &mut ResidentByteDecoder, route: Route, restored: bool) -> Term
             forward.geometry_mixture_weights(i).unwrap(),
         ));
         probes.push((format!("bias.{i}"), forward.geometry_pair_bias(i).unwrap()));
-        probes.push((format!("qkv.{i}"), block.retained_heads().0));
-        probes.push((format!("residual.{i}"), block.prediction()));
+        let (qkv, merged) = block.retained_heads();
+        probes.push((format!("qkv.{i}"), qkv));
+        if let Some(merged) = merged {
+            probes.push((format!("merged.{i}"), merged));
+        }
+        for (site, tensor) in block.retained_test_predictions() {
+            probes.push((format!("{site}.{i}"), tensor));
+        }
     }
     probes.push(("logits".into(), forward.prediction()));
     probes.push((
         "embedding_vjp".into(),
         gradients.embedding_output_gradient(),
     ));
+    for (name, tensor) in [
+        ("blocks_vjp", gradients.block_stack_input_gradient()),
+        ("geometry_vjp", gradients.geometry_input_gradient()),
+        ("drive_vjp", gradients.geometry_drive_gradient()),
+    ] {
+        if let Some(tensor) = tensor {
+            probes.push((name.into(), tensor));
+        }
+    }
+    for (i, bias) in gradients.bias_gradients().iter().enumerate() {
+        if let Some(z) = bias.z_bias() {
+            probes.push((format!("z_vjp.{i}"), z));
+        }
+        if let Some(pair) = bias.geometry_pair_bias().or_else(|| bias.pair_bias()) {
+            probes.push((format!("pair_vjp.{i}"), pair));
+        }
+    }
     let first_gradient = probes.len();
     for (i, tensor) in gradients.parameter_gradients().iter().enumerate() {
         probes.push((format!("parameter_vjp.{i}"), tensor));
@@ -213,14 +335,15 @@ fn second(model: &mut ResidentByteDecoder, route: Route, restored: bool) -> Term
         .map(|((name, _), row)| (name, row.into_iter().map(f32::to_bits).collect()))
         .collect();
     let saved = model.checkpoint_snapshot().unwrap().read().unwrap();
-    assert_eq!(saved.attempted_revision(), 2);
+    assert_eq!(saved.attempted_revision(), revision);
     assert!(saved
         .adamw_state()
         .unwrap()
         .slots
         .iter()
-        .all(|slot| slot.steps == 2));
+        .all(|slot| u64::from(slot.steps) == revision));
     Terminal {
+        revision,
         ce,
         tensors,
         checkpoint: saved.to_json().unwrap(),
@@ -242,7 +365,11 @@ fn contextual_submission_matrix_preserves_clipped_adamw_and_resume() {
         Route::Split,
         Route::BindOnly,
         Route::ResidualOnly,
+        Route::SeparateProjection,
+        Route::JoinedTail,
         Route::Production,
+        Route::PlainResidualSplit,
+        Route::PlainEmbeddingSplit,
     ] {
         let mut live = plan.compile_training_wgpu(runtime.clone()).unwrap();
         live.enable_adamw(AdamWConfig::default()).unwrap();

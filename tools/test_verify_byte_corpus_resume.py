@@ -246,6 +246,15 @@ def calibrated_fixture():
 
 
 class ResumeVerifierTests(unittest.TestCase):
+    def test_strict_reports_keep_original_binary64_even_after_transport(self):
+        decode = RESUME.STUDY.decode_json
+        left = decode('{"ce":1.0000000596046448}')
+        right = decode('{"ce":1.000000059604645}')
+        self.assertEqual(RESUME.f32(left["ce"]), RESUME.f32(right["ce"]))
+        self.assertFalse(RESUME.exact(left, right))
+        self.assertTrue(RESUME.exact(left, decode('{"ce":1.0000000596046448}')))
+        self.assertFalse(RESUME.exact(left, decode('{"ce":1.000000059604644775390625}')))
+
     def test_completed_forward_fixture_pins_exact_embedded_report(self):
         for cursor in (0, 1):
             data = parameter_observation(observation_fixture(cursor), completed=True)
@@ -485,6 +494,49 @@ class ResumeVerifierTests(unittest.TestCase):
 
     def test_exact_resume_and_prefix(self):
         self.assertTrue(RESUME.verify(*fixture())["passed"])
+
+    def test_saved_nonzero_weight_cannot_disappear_into_paused_zero(self):
+        for slot in (0, 1, 5, -4):
+            for tiny in (1e-50, -1e-50, 2.0**-150, -(2.0**-150)):
+                args = fixture()
+                saved = args[5]["cases"][1]
+                record = json.loads(saved["model_json"])
+                model = record["model"]
+                values = {0: model["token"]["values"], 1: model["position"]["values"],
+                          5: model["geometry"]["raw_phase"], -4: model["head"]["parameters"][0]["values"]}
+                values[slot][0] = tiny
+                saved["model_json"] = json.dumps(record)
+                args[3]["cases"][1]["final_parameters"][slot][0] = math.copysign(0., tiny)
+                with self.subTest(slot=slot, tiny=tiny), self.assertRaisesRegex(ValueError, "underflows float32"):
+                    RESUME.verify(*args)
+
+    def test_parameter_words_keep_both_zero_signs_and_subnormals(self):
+        for value, word in [(0., 0), (-0., 0x80000000), (2.0**-149, 1), (-(2.0**-149), 0x80000001)]:
+            self.assertEqual(RESUME.f32(value), struct.pack("!I", word))
+
+    def test_nonzero_cursor_distinguishes_new_and_unmarked_rounding(self):
+        for raw in ("18446745173221179393", "18446745173221179393.0", "1.0000000596046448",
+                    str(2**128 - 2**103 - 1), str(2**128 - 2**103 - 1) + ".0"):
+            args = fixture()
+            args[0] = copy.deepcopy(args[0])
+            value = RESUME.STUDY.decode_json('{"values":[' + raw + ']}')["values"][0]
+            for case in args[0]["cases"]:
+                case["parameters"][0]["values"][0] = value
+            with self.assertRaisesRegex(ValueError, "checkpoint schema"):
+                RESUME.verify(*args)
+            args[5]["schema"] += ".direct_f32.v1"
+            self.assertTrue(RESUME.verify(*args)["passed"])
+            for bad in (None, {"direct_f32.v1": None}):
+                args[5]["initial_parameter_rounding"] = bad
+                with self.assertRaisesRegex(ValueError, "checkpoint schema"):
+                    RESUME.verify(*args)
+
+    def test_nonzero_cursor_still_checks_trainable_input_range(self):
+        args = fixture()
+        args[0] = copy.deepcopy(args[0])  # Do not also change the baseline report.
+        args[0]["cases"][0]["parameters"][0]["values"][0] = 1e-50
+        with self.assertRaisesRegex(ValueError, "underflows float32"):
+            RESUME.verify(*args)
 
     def test_zero_update_requires_request_bits_even_if_report_and_checkpoint_agree(self):
         for slot, initial, paused in ((0, 0.1, 0.25), (5, 0.0, -0.0)):

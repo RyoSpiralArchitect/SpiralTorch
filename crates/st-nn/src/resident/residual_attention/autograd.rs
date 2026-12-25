@@ -203,17 +203,24 @@ impl ResidualAutograd {
         schedule: &mut impl GraphSubmission,
     ) -> Result<ResidualTape, InferenceError> {
         self.validate_input(input, z_bias, pair_bias)?;
-        let pre = schedule.bind(&mut self.pre, input)?;
-        let attention = self
+        let spec = self.attention_spec();
+        let graphs = self
             .attention
-            .forward(pre.prediction(), z_bias, pair_bias, schedule)?;
-        let (feed_forward, prediction) =
-            schedule.residual(&mut self.feed_forward, input, attention.prediction())?;
+            .residual_graphs(&mut self.pre, &mut self.feed_forward);
+        let pass = schedule.block(graphs, input, spec, z_bias, pair_bias)?;
+        let attention = self.attention.tape(
+            pass.qkv,
+            pass.heads,
+            pass.merged,
+            pass.projection,
+            z_bias,
+            pair_bias,
+        );
         Ok(ResidualTape {
-            pre,
+            pre: pass.pre,
             attention,
-            feed_forward,
-            prediction,
+            feed_forward: pass.feed,
+            prediction: pass.prediction,
         })
     }
 

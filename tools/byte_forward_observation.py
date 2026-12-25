@@ -246,7 +246,7 @@ def _segment(outcome, files, load, step, submitted):
     )
     kind = "result" if stop == total else "partial"
     version = re.fullmatch(
-        r"spiraltorch\.byte_corpus\.checkpoint\.(v[1-9][0-9]*)",
+        r"spiraltorch\.byte_corpus\.checkpoint\.(v[1-9][0-9]*)(?:\.direct_f32\.v1)?",
         str(saved.get("schema")),
     )
     require(
@@ -439,16 +439,19 @@ def inspect_observation(directory, expected_sha256, **options):
         capture.get("parameter_revision") == str(step - 1),
         "wrong pre-update model revision",
     )
-    result = summarize(capture, **options)
+    cross_graph = ("check_graph_copies", "check_graph_residuals", "residual_contrasts", "skip_constraints")
     if capture["schema"] == GRAPH and (
-        options.get("check_graph_copies") or options.get("head_layer_norm_epsilon") is not None
+        any(options.get(key) for key in cross_graph) or options.get("head_layer_norm_epsilon") is not None
     ):
         # A study rebinds each graph once per local update. Validation adds
         # forwards but neither backwards nor parameter bindings.
         local = step - start
         submitted = capture.get("submitted_forward")
         _check_graph_clock(outcome, index, step, submitted)
+        require(type(capture.get("graphs")) is list, "missing graph diagnostics")
         for entry in capture["graphs"]:
+            require(type(entry) is dict and type(entry.get("diagnostic")) is dict,
+                    "invalid graph diagnostic")
             graph = entry["diagnostic"]
             require(
                 graph.get("submitted_forward") == graph.get("input_generation") == submitted
@@ -456,6 +459,7 @@ def inspect_observation(directory, expected_sha256, **options):
                 and graph.get("parameter_revision") == str(local),
                 "graph clocks differ from the selected study update",
             )
+    result = summarize(capture, **options)
     result["input_sha256"] = files["capture.json"]
     result["observation"] = {
         "sha256": expected_sha256,
@@ -499,6 +503,16 @@ def main():
         help="check pre-to-QKV and shared geometry input copies across all blocks of --batch",
     )
     parser.add_argument(
+        "--residual-contrasts",
+        action="store_true",
+        help="compare skips at the selected row, with and without a common channel shift",
+    )
+    parser.add_argument(
+        "--skip-constraints",
+        action="store_true",
+        help="test whether the selected row requires, permits or excludes a zero bypass",
+    )
+    parser.add_argument(
         "--check-graph-residuals",
         action="store_true",
         help="compare hypothetical skips against the successor's input (full graph only)",
@@ -521,6 +535,8 @@ def main():
             check_attention_values=args.check_attention_values,
             check_graph_copies=args.check_graph_copies,
             check_graph_residuals=args.check_graph_residuals,
+            residual_contrasts=args.residual_contrasts,
+            skip_constraints=args.skip_constraints,
         )
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(2, f"invalid observation: {error}\n")

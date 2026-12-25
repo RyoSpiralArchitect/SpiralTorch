@@ -259,3 +259,155 @@ fn resident_parameter_guards_survive_layer_norm_and_recover() {
         assert!(tensor.snapshot().unwrap().read().is_ok());
     }
 }
+
+#[test]
+fn missing_layer_norm_tail_rejects_replayed_vjps_and_preserves_adamw() {
+    use crate::resident_tensor::INVALID_TENSOR_FLAG;
+    use crate::resident_training::parameters::ResidentParameters;
+    use st_kernel_contracts::adamw::{AdamWConfig, AdamWStep};
+    use st_kernel_contracts::pointwise::{PointwiseChain, PointwiseStep};
+
+    if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let (runtime, _) = runtime::ensure_default_runtime_blocking("graph.norm.tail").unwrap();
+    assert_ne!(runtime.adapter_info().device_type, wgpu::DeviceType::Cpu);
+    const ROWS: usize = 257;
+    let shape = [ROWS, 2];
+    let definition = GraphDefinition::new(
+        NdLayout::contiguous(&shape).unwrap(),
+        vec![
+            GraphStage::Pointwise {
+                chain: PointwiseChain::new(1, vec![PointwiseStep::named("relu", None).unwrap()])
+                    .unwrap(),
+                parameters: vec![],
+            },
+            GraphStage::LayerNorm {
+                gain: 0,
+                bias: 1,
+                epsilon: 1.,
+            },
+        ],
+        vec![
+            GraphParameter {
+                role: ParameterRole::Gain,
+                shape: vec![2],
+                values: vec![1.; 2],
+            },
+            GraphParameter {
+                role: ParameterRole::Bias,
+                shape: vec![2],
+                values: vec![0.; 2],
+            },
+        ],
+    )
+    .unwrap();
+    let mut graph = ResidentGraphAutograd::new(
+        runtime,
+        definition,
+        Default::default(),
+        MatmulKernel::Scalar,
+        Default::default(),
+    )
+    .unwrap();
+    let device = graph.tensor_device().clone();
+    let mut owner = ResidentParameters::new(vec![
+        device.upload(&[2], &[1.; 2]).unwrap(),
+        device.upload(&[2], &[0.; 2]).unwrap(),
+    ])
+    .unwrap();
+    owner
+        .enable_adamw(AdamWConfig::new(0.9, 0.999, 1e-5).unwrap())
+        .unwrap();
+    let rate = AdamWStep::new(0.125, 0.).unwrap();
+    let ones = device.upload(&shape, &[1.; ROWS * 2]).unwrap();
+    let zero = device.upload(&shape, &[0.; ROWS * 2]).unwrap();
+    graph.upload(&[1., 3.].repeat(ROWS)).unwrap();
+    let read = |t: &ResidentTensor| t.snapshot().unwrap().read();
+    let state =
+        |owner: &ResidentParameters| owner.adamw_snapshot().unwrap().unwrap().read().unwrap();
+    for attempt in 1..=3 {
+        let before = owner.snapshot();
+        let previous = state(&owner);
+        graph.set_parameter_tensors(before.values()).unwrap();
+        let missing = attempt == 2;
+        if missing {
+            // The last row retains a plausible inverse from attempt 1 unless
+            // cleared. Its check must stride beyond the 256 launched lanes.
+            let Node::LayerNorm(node) = &mut graph.graph.nodes[1] else {
+                unreachable!()
+            };
+            assert_eq!(node.row_grid, [ROWS as u32, 1]);
+            node.row_grid[0] -= 1;
+        }
+        let forward = graph.forward().unwrap();
+        if missing {
+            // Only the forward is short; neither VJP may lose its rejection.
+            let Node::LayerNorm(node) = &mut graph.graph.nodes[1] else {
+                unreachable!()
+            };
+            node.row_grid[0] += 1;
+            let flags =
+                readback::capture_new(device.runtime().context(), &[&graph.forward_validation])
+                    .unwrap()
+                    .read()
+                    .unwrap();
+            assert_eq!(
+                flags.as_slice(),
+                bytemuck::bytes_of(&[0u32, 1, 0, 0, 0, 0].map(u32::to_le))
+            );
+            assert!(matches!(
+                read(forward.prediction()),
+                Err(TensorError::NonFinite)
+            ));
+            let first = graph.backward(&forward, &ones).unwrap();
+            for t in std::iter::once(first.input_gradient()).chain(first.parameter_gradients()) {
+                assert!(matches!(read(t), Err(TensorError::NonFinite)));
+            }
+        } else {
+            read(forward.prediction()).unwrap();
+        }
+        let vjp = graph
+            .backward(&forward, if missing { &zero } else { &ones })
+            .unwrap();
+        let gradients = before
+            .bind_gradients(vjp.parameter_gradients().to_vec())
+            .unwrap();
+        let receipt = owner
+            .adamw(&gradients, rate)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .read();
+        let after = owner.snapshot();
+        let current = state(&owner);
+        assert_eq!(after.revision(), attempt);
+        if missing {
+            for t in std::iter::once(vjp.input_gradient()).chain(vjp.parameter_gradients()) {
+                assert!(matches!(read(t), Err(TensorError::NonFinite)));
+            }
+            assert!(matches!(
+                receipt,
+                Err(TrainingError::Rejected {
+                    stage: 0,
+                    flags: INVALID_TENSOR_FLAG
+                })
+            ));
+            for (old, new) in before.values().iter().zip(after.values()) {
+                assert_eq!(read(old).unwrap(), read(new).unwrap());
+            }
+            assert_eq!(current, previous);
+        } else {
+            assert_eq!(receipt.unwrap(), attempt);
+            for (i, slot) in current.slots.iter().enumerate() {
+                assert_eq!(slot.steps, previous.slots[i].steps + 1);
+                assert!(slot.first.iter().all(|v| *v != 0.));
+                assert!(slot.second.iter().all(|v| *v > 0.));
+                assert_ne!(
+                    read(&after.values()[i]).unwrap(),
+                    read(&before.values()[i]).unwrap()
+                );
+            }
+        }
+    }
+}
