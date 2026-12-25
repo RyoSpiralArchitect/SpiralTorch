@@ -8,8 +8,8 @@
 
 use super::canonical_json::values_equivalent;
 use super::zspace_periodicity::{
-    longest_periodic_suffix_with_appended_token, PeriodicSuffix, ZSPACE_PERIODIC_SUFFIX_MAX_PERIOD,
-    ZSPACE_PERIODIC_SUFFIX_MIN_REPETITIONS,
+    longest_periodic_suffix_with_appended_token, ratio, PeriodicSuffix,
+    ZSPACE_PERIODIC_SUFFIX_MAX_PERIOD, ZSPACE_PERIODIC_SUFFIX_MIN_REPETITIONS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1095,10 +1095,6 @@ fn validate_proposal_values(
         }
     }
     Ok(())
-}
-
-fn ratio(numerator: usize, denominator: usize) -> Option<f64> {
-    (denominator != 0).then(|| numerator as f64 / denominator as f64)
 }
 
 fn repetition_unlikelihood_plan_id(

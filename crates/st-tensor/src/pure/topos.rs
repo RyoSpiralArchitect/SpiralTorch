@@ -610,7 +610,11 @@ pub fn topos_optimizer_gradient_clip_threshold(
     biased_gradient_rms: f64,
     gradient_clip_scale: f64,
 ) -> Option<f64> {
-    (gradient_clip_scale < 1.0).then(|| biased_gradient_rms / (1.0 - gradient_clip_scale))
+    if gradient_clip_scale < 1.0 {
+        Some(biased_gradient_rms / (1.0 - gradient_clip_scale))
+    } else {
+        None
+    }
 }
 
 /// Rust-owned gradient-state controls configured on Amega optimizer tapes.
@@ -6300,6 +6304,18 @@ mod tests {
                 .expect("gradient-bias basis array")
                 .len(),
             TOPOS_OPTIMIZER_GRADIENT_BIAS_BASIS_DIM
+        );
+    }
+
+    #[test]
+    fn clipping_threshold_requires_an_active_scale() {
+        for scale in [1.0, 1.25, f64::NAN] {
+            assert_eq!(topos_optimizer_gradient_clip_threshold(0.0, scale), None);
+        }
+        assert_eq!(topos_optimizer_gradient_clip_threshold(0.0, 0.5), Some(0.0));
+        assert_eq!(
+            topos_optimizer_gradient_clip_threshold(3.0, 0.25),
+            Some(4.0)
         );
     }
 

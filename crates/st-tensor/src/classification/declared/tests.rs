@@ -123,7 +123,27 @@ fn aliases_empty_or_full_sets_to_ce_and_retains_tiny_pair_loss() {
             .unwrap();
         assert_eq!((r.loss, g.data()), (loss, grad.data()));
         assert_eq!(r.declared_ce.is_none(), plan.is_empty());
+        assert_eq!(
+            r.mean_target_minus_declared_rival.is_none(),
+            plan.is_empty()
+        );
     }
+}
+
+#[test]
+fn declared_means_count_only_contrasted_rows() {
+    let x = Tensor::from_vec(4, 3, vec![3., 1., 1., 5., 0., 0., 2., 3., 8., 1., 2., 0.]).unwrap();
+    let plan = [decl(0, 0, &[1, 2]), decl(2, 0, &[1])];
+    let (r, _) = x
+        .declared_rival_cross_entropy_mean_gradient(&[0; 4], &plan, 1.)
+        .unwrap();
+    assert_eq!(
+        (r.target_tokens, r.contrasted_tokens, r.rival_ids),
+        (4, 2, 3)
+    );
+    assert_eq!(r.mean_target_minus_declared_rival, Some(0.5));
+    let expected = ((2. * (-2.0_f64).exp()).ln_1p() + 1.0_f64.exp().ln_1p()) / 2.;
+    assert!((r.declared_ce.unwrap() - expected).abs() < 1e-14);
 }
 
 #[test]

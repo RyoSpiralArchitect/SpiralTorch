@@ -7,7 +7,7 @@
 //! token IDs, together with canonical ordering, identity, and validation.
 
 use super::zspace_periodicity::{
-    longest_periodic_suffix as shared_longest_periodic_suffix, PeriodicSuffix,
+    longest_periodic_suffix as shared_longest_periodic_suffix, ratio, PeriodicSuffix,
     ZSPACE_PERIODIC_SUFFIX_MAX_PERIOD, ZSPACE_PERIODIC_SUFFIX_MIN_REPETITIONS,
 };
 use serde::{Deserialize, Serialize};
@@ -503,10 +503,6 @@ fn summarize_aggregate(
             .fold(0.0, f64::max),
         ngrams,
     }
-}
-
-fn ratio(numerator: usize, denominator: usize) -> Option<f64> {
-    (denominator != 0).then(|| numerator as f64 / denominator as f64)
 }
 
 fn generation_evidence_id(

@@ -64,13 +64,17 @@ fn visits_count_live_lanes_or_logical_groups_not_grid_padding() {
 }
 
 fn residual_without_last_store() -> String {
+    residual_without_store("i + 1u < params[0]")
+}
+
+fn residual_without_store(keep: &str) -> String {
     let store = "out[i] = checked_apply(OP_ADD, a[at.x], b[at.y]);";
     let shader = include_str!("../shaders/resident_tensor.wgsl");
     assert_eq!(shader.matches(store).count(), 1);
     // Preserve the completion count and all flags, omitting only one write.
     substitute_ops(
         shader
-            .replace(store, &format!("if (i + 1u < params[0]) {{ {store} }}"))
+            .replace(store, &format!("if ({keep}) {{ {store} }}"))
             .replace(
                 "CHECKED_ELEMENTWISE",
                 include_str!("../shaders/checked_elementwise.wgsl"),
@@ -131,6 +135,11 @@ fn residual_store_fault_shader_is_portable() {
     for (src, name) in [
         (source(), "residual_add"),
         (residual_without_last_store(), "residual_add"),
+        (residual_without_store("i != 0u"), "residual_add"),
+        (
+            residual_without_store("i != params[0] / 2u"),
+            "residual_add",
+        ),
         (missing_residual_visit(false), "residual_add"),
         (residual_check_source(), "verify_residual"),
         (missing_residual_visit(true), "verify_residual"),
@@ -265,7 +274,14 @@ fn compact_residual_separates_writer_verifier_and_published_summary() {
                 .set(ResidualCheck { layout, pipeline })
                 .unwrap();
         }
-        let x = device.upload(&[1, 4, 4], &[1.; 16]).unwrap();
+        // The injected shaders above target the layout-aware path. Keep the
+        // same 16 values but a nonzero offset so they always run.
+        let x = device
+            .upload(&[2, 4, 4], &[1.; 32])
+            .unwrap()
+            .narrow(0, 1, 1)
+            .unwrap();
+        assert!(packed_residual::Join::new(&x, &x).is_none());
         let mut encoder = gpu.create_command_encoder(&Default::default());
         let out = x.residual_add_into(&mut encoder, &x).unwrap();
         if submit {
@@ -377,7 +393,12 @@ fn residual_phases_reject_independent_missing_visits_on_real_gpu() {
                 .unwrap();
         }
         for n in [0, 16, 31, 32, 257, 258, 259, 260] {
-            let x = device.upload(&[n], &vec![0.; n]).unwrap();
+            let x = device
+                .upload(&[n + 1], &vec![0.; n + 1])
+                .unwrap()
+                .narrow(0, 1, n)
+                .unwrap();
+            assert!(packed_residual::Join::new(&x, &x).is_none());
             let output = x.residual_add(&x).unwrap();
             assert!(matches!(
                 output.snapshot().unwrap().read(),
@@ -445,7 +466,62 @@ impl TensorDevice {
             "residual_add",
         );
         device.0.residual_add.set(pipeline).unwrap();
+        // Inject on first use for every packed length as well as on views.
+        packed_residual::tests::drop_last_store(&device);
         device
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn layout_residual_verifier_rejects_missing_first_middle_and_last_stores() {
+    use crate::resident_training::graph::ForwardValueSource;
+    let Some(runtime) = runtime::resident_test_runtime("residual.store.positions") else {
+        return;
+    };
+    let bad = INVALID_TENSOR_FLAG;
+    for keep in [Some("i != 0u"), Some("i != params[0] / 2u"), None] {
+        let device = if let Some(keep) = keep {
+            let device = TensorDevice::new(runtime.clone()).unwrap();
+            let pipeline = elementwise_pipeline(
+                device.runtime().context().device(),
+                &device.0.layout,
+                &residual_without_store(keep),
+                "residual_add",
+            );
+            device.0.residual_add.set(pipeline).unwrap();
+            device
+        } else {
+            TensorDevice::missing_residual_store_for_test(runtime.clone())
+        };
+        for n in [16, 31] {
+            let x = device
+                .upload(&[n + 1], &vec![1.; n + 1])
+                .unwrap()
+                .narrow(0, 1, n)
+                .unwrap();
+            let exact = device.upload(&[n], &vec![1.; n]).unwrap();
+            assert!(packed_residual::Join::new(&x, &x).is_none());
+            let check = |t: &ResidentTensor| {
+                let out = t.residual_add(t).unwrap();
+                let proof = pollster::block_on(ForwardValueSource::read_single_guards_with_visits(
+                    &[ForwardValueSource::Tensor(&out)],
+                    &[n],
+                    Some(0),
+                ))
+                .unwrap();
+                assert_eq!(proof, ([bad], Some([0, bad])));
+                assert!(matches!(
+                    out.snapshot().unwrap().read(),
+                    Err(TensorError::NonFinite)
+                ));
+            };
+            check(&x);
+            if keep.is_none() {
+                assert!(packed_residual::Join::new(&exact, &exact).is_some());
+                check(&exact);
+            }
+        }
     }
 }
 

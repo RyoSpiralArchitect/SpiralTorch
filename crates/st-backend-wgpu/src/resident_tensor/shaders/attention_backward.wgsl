@@ -46,8 +46,9 @@ struct VjpParams {
 @group(0) @binding(7) var<storage, read_write> flags: array<atomic<u32>>;
 @group(0) @binding(8) var<uniform> params: VjpParams;
 
-var<workgroup> dots: array<f32, 64>;
-var<workgroup> dp_parts: array<WideSum, 64>;
+const VJP_LANES: u32 = VJP_PHYSICAL_LANES;
+var<workgroup> dots: array<f32, VJP_LANES>;
+var<workgroup> dp_parts: array<WideSum, VJP_LANES>;
 var<workgroup> pair_score: f32;
 var<workgroup> pair_dp: WideSum;
 var<workgroup> row_maximum: f32;
@@ -56,6 +57,7 @@ var<workgroup> row_sum: WideSum;
 var<workgroup> row_center: WideSum;
 var<workgroup> probability: Wide;
 var<workgroup> score_gradient: Wide;
+var<workgroup> scaled_gradient: Wide;
 
 fn checked(x: f32) -> f32 {
     if ((bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u) {
@@ -94,7 +96,8 @@ fn load_wide(offset: u32) -> Wide {
     return Wide(load_f32(offset), load_f32(offset + 1u), bitcast<i32>(packed_words[offset + 2u]), load_f32(offset + 3u));
 }
 
-// All callers enter with a uniform context/query/key and all 64 lanes.
+// All lanes enter with a uniform context/query/key. In an eight-lane group
+// both trees fit in a single tile, with no partials above lane seven.
 fn compute_pair(context: u32, query: u32, key: u32, lane: u32, with_dp: bool, reference: u32) {
     let qb = base(params.query, context, query);
     let kb = base(params.key, context, key);
@@ -112,7 +115,7 @@ fn compute_pair(context: u32, query: u32, key: u32, lane: u32, with_dp: bool, re
         }
     }
     if (with_dp) {
-        for (var i = lane; i < params.head_dim; i += 64u) {
+        for (var i = lane; i < params.head_dim; i += VJP_LANES) {
             // Keep the shifted dot's tail through centering. Collapsing Vk-Vref
             // first can lose a small value against a huge reference value.
             let u = parts(upstream[ub + i * params.upstream.strides.w]);
@@ -152,7 +155,7 @@ fn compute_pair(context: u32, query: u32, key: u32, lane: u32, with_dp: bool, re
 }
 
 ATTENTION_COVERAGE
-@compute @workgroup_size(64)
+@compute @workgroup_size(VJP_LANES)
 fn statistics(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let row = group.y * params.query_groups_x + group.x;
     if (row >= params.contexts * params.queries) { return; }
@@ -204,6 +207,7 @@ fn compute_derivatives(row: u32, lane: u32) {
         probability = wide_div(score_weight(pair_score, load_f32(offset)), load_wide(offset + 1u));
         let centered = wide_sum_add(wide_sum_add(pair_dp, wide_neg(load_wide(offset + 5u))), wide_neg(load_wide(offset + 9u)));
         score_gradient = wide_mul(probability, wide_sum_value(centered));
+        scaled_gradient = wide_mul(parts(params.scale), score_gradient);
     }
     workgroupBarrier();
 }
@@ -216,7 +220,7 @@ fn gradient_base(row: u32, context: u32, position: u32) -> u32 {
     return (token * 3u * params.heads + context % params.heads) * params.head_dim;
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(VJP_LANES)
 fn query_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let row = group.y * params.query_groups_x + group.x;
     if (row >= params.contexts * params.queries) { return; }
@@ -228,10 +232,9 @@ fn query_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoca
     for (var key = 0u; key < visible_keys(query); key += 1u) {
         compute_pair(context, query, key, lane, true, reference);
         compute_derivatives(row, lane);
-        let scaled = wide_mul(parts(params.scale), score_gradient);
         let kb = base(params.key, context, key);
-        for (var i = lane; i < params.head_dim; i += 64u) {
-            gradient[i / 64u] = wide_sum_add(gradient[i / 64u], wide_mul(scaled, parts(keys[kb + i * params.key.strides.w])));
+        for (var i = lane; i < params.head_dim; i += VJP_LANES) {
+            gradient[i / VJP_LANES] = wide_sum_add(gradient[i / VJP_LANES], wide_mul(scaled_gradient, parts(keys[kb + i * params.key.strides.w])));
         }
         if (lane == 0u && (params.flags & 2u) != 0u) {
             store_f32(params.pair_offset_out + row * params.keys + key, checked(wide_float(score_gradient)));
@@ -239,18 +242,18 @@ fn query_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoca
         workgroupBarrier();
     }
     if ((params.flags & 2u) != 0u) {
-        for (var key = visible_keys(query) + lane; key < params.keys; key += 64u) {
+        for (var key = visible_keys(query) + lane; key < params.keys; key += VJP_LANES) {
             packed_words[params.pair_offset_out + row * params.keys + key] = 0u;
         }
     }
     let destination = gradient_base(row, context, query);
-    for (var i = lane; i < params.head_dim; i += 64u) {
-        store_f32(params.query_offset_out + destination + i, checked(wide_float(wide_sum_value(gradient[i / 64u]))));
+    for (var i = lane; i < params.head_dim; i += VJP_LANES) {
+        store_f32(params.query_offset_out + destination + i, checked(wide_float(wide_sum_value(gradient[i / VJP_LANES]))));
     }
     finish_row(1u, row, lane);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(VJP_LANES)
 fn key_value_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let row = group.y * params.key_groups_x + group.x;
     if (row >= params.contexts * params.keys) { return; }
@@ -268,20 +271,19 @@ fn key_value_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_in
         let reference = packed_words[params.stats_offset + (context * params.queries + query) * 14u + 13u];
         compute_pair(context, query, key, lane, true, reference);
         compute_derivatives(context * params.queries + query, lane);
-        let scaled = wide_mul(parts(params.scale), score_gradient);
         let qb = base(params.query, context, query);
         let ub = base(params.upstream, context, query);
-        for (var i = lane; i < params.head_dim; i += 64u) {
-            gradient_a[i / 64u] = wide_sum_add(gradient_a[i / 64u], wide_mul(scaled, parts(queries[qb + i * params.query.strides.w])));
-            gradient_b[i / 64u] = wide_sum_add(gradient_b[i / 64u], wide_mul(probability, parts(upstream[ub + i * params.upstream.strides.w])));
+        for (var i = lane; i < params.head_dim; i += VJP_LANES) {
+            gradient_a[i / VJP_LANES] = wide_sum_add(gradient_a[i / VJP_LANES], wide_mul(scaled_gradient, parts(queries[qb + i * params.query.strides.w])));
+            gradient_b[i / VJP_LANES] = wide_sum_add(gradient_b[i / VJP_LANES], wide_mul(probability, parts(upstream[ub + i * params.upstream.strides.w])));
         }
         if (lane == 0u) { z_gradient = wide_sum_add(z_gradient, score_gradient); }
         workgroupBarrier();
     }
     let destination = gradient_base(row, context, key);
-    for (var i = lane; i < params.head_dim; i += 64u) {
-        store_f32(params.key_offset_out + destination + i, checked(wide_float(wide_sum_value(gradient_a[i / 64u]))));
-        store_f32(params.value_offset_out + destination + i, checked(wide_float(wide_sum_value(gradient_b[i / 64u]))));
+    for (var i = lane; i < params.head_dim; i += VJP_LANES) {
+        store_f32(params.key_offset_out + destination + i, checked(wide_float(wide_sum_value(gradient_a[i / VJP_LANES]))));
+        store_f32(params.value_offset_out + destination + i, checked(wide_float(wide_sum_value(gradient_b[i / VJP_LANES]))));
     }
     if (lane == 0u && (params.flags & 1u) != 0u) {
         store_f32(params.z_offset_out + row, checked(wide_float(wide_sum_value(z_gradient))));

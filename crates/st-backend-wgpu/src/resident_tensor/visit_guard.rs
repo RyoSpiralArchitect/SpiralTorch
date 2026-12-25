@@ -245,7 +245,14 @@ mod tests {
             .unwrap();
         for n in [1, 33, 257, 513, 8193, 8194] {
             let x = device.upload(&[n], &vec![1.; n]).unwrap();
-            for y in [x.add(&x).unwrap(), x.residual_add(&x).unwrap()] {
+            // A view forces the layout descriptor shortened by this test.
+            let rhs = device
+                .upload(&[n + 1], &vec![1.; n + 1])
+                .unwrap()
+                .narrow(0, 1, n)
+                .unwrap();
+            assert!(packed_residual::Join::new(&x, &rhs).is_none());
+            for y in [x.add(&x).unwrap(), x.residual_add(&rhs).unwrap()] {
                 assert!(matches!(
                     y.snapshot().unwrap().read(),
                     Err(TensorError::NonFinite)

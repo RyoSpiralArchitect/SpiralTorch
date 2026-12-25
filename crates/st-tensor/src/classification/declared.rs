@@ -145,6 +145,7 @@ impl Tensor {
             })?
             .data()[0];
         let count = plan.len();
+        let denominator = (count != 0).then_some(count as f64);
         Ok((
             DeclaredRivalReport {
                 mix,
@@ -152,8 +153,8 @@ impl Tensor {
                 contrasted_tokens: count,
                 rival_ids: plan.iter().map(|r| r.rivals.len()).sum(),
                 full_ce,
-                declared_ce: (count != 0).then(|| restricted_sum / count as f64),
-                mean_target_minus_declared_rival: (count != 0).then(|| margin_sum / count as f64),
+                declared_ce: denominator.map(|n| restricted_sum / n),
+                mean_target_minus_declared_rival: denominator.map(|n| margin_sum / n),
                 loss: checked_f32(total / n as f64, "declared_rival_loss")?,
             },
             grad,

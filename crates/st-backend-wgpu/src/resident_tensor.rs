@@ -22,6 +22,7 @@ pub(crate) mod guard_capture;
 pub mod loss;
 pub mod mixture;
 pub mod normalization;
+mod packed_residual;
 mod pass_coverage;
 pub mod poincare;
 pub mod pointwise;
@@ -107,6 +108,7 @@ struct Kernels {
     dense_convolution: std::sync::OnceLock<convolution::ConvolutionKernels>,
     dense_vjp: std::sync::OnceLock<convolution::dense_vjp::Conv2dVjpKernels>,
     residual_check: std::sync::OnceLock<ResidualCheck>,
+    packed_residual: packed_residual::Cache,
 }
 
 /// One reusable elementwise pipeline on an existing WGPU runtime. No device
@@ -332,6 +334,7 @@ impl TensorDevice {
             dense_convolution: std::sync::OnceLock::new(),
             dense_vjp: std::sync::OnceLock::new(),
             residual_check: std::sync::OnceLock::new(),
+            packed_residual: packed_residual::Cache::default(),
         })))
     }
 
@@ -650,6 +653,16 @@ impl TensorDevice {
             );
         }
         guard.finish(encoder);
+        Ok(self.finish_elementwise(layout, values, guard, producer))
+    }
+
+    fn finish_elementwise(
+        &self,
+        layout: NdLayout,
+        values: wgpu::Buffer,
+        guard: visit_guard::VisitGuard,
+        producer: Option<wgpu::Buffer>,
+    ) -> ResidentTensor {
         let (flags, residual_visits) = match producer {
             Some(writer) => guard.into_residual_parts(writer),
             None => (guard.result, None),
@@ -660,7 +673,7 @@ impl TensorDevice {
                 masks,
             })
         });
-        Ok(ResidentTensor {
+        ResidentTensor {
             storage: Shared::new(Storage {
                 values,
                 flags,
@@ -669,7 +682,7 @@ impl TensorDevice {
             layout,
             device: self.clone(),
             validation: None,
-        })
+        }
     }
 
     /// Crate-owned bridge: freeze a mutable NN result and all its guards now.
@@ -921,8 +934,8 @@ impl ResidentTensor {
         Ok(output)
     }
 
-    /// Graph joins require equal shapes. The residual entry point uses the
-    /// opcode slot for a packed addressing fast path (offsets still apply).
+    /// Exact, one-word-mask joins can use a fixed binding for every operand.
+    /// Views and larger joins retain the layout-aware pair of passes.
     pub(crate) fn residual_add_into(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -931,6 +944,9 @@ impl ResidentTensor {
         self.require_context(rhs.device.runtime().context())?;
         if self.layout.shape() != rhs.layout.shape() {
             return Err(TensorError::Operands);
+        }
+        if let Some(packed) = packed_residual::Join::new(self, rhs) {
+            return packed.encode(encoder);
         }
         self.device.encode_kernel(
             encoder,
