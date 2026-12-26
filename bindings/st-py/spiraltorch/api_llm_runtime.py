@@ -839,7 +839,12 @@ def _first_choice(response: Any) -> Any:
 def _response_message_text(item: Any) -> str:
     if isinstance(item, str):
         return item
-    if isinstance(item, Sequence) and not isinstance(item, (bytes, bytearray)):
+    # Named tuples can be SDK records, not lists of displayable strings.
+    # Resolve record fields before traversing plain sequence containers.
+    serialized = _maybe_mapping(item)
+    if serialized is not None:
+        item = serialized
+    elif type(item) in (tuple, list):
         return "".join(_response_message_text(part) for part in item)
     if _value(item, "type") not in (None, "message", "output_text", "text"):
         return ""
@@ -858,7 +863,11 @@ def api_llm_text_from_response(response: Any) -> str:
     """Extract message text, not reasoning or tool items in Responses output."""
 
     output = _value(response, "output")
-    if isinstance(output, Sequence) and not isinstance(output, (str, bytes, bytearray)) and output:
+    if (
+        isinstance(output, Sequence)
+        and not isinstance(output, (str, bytes, bytearray))
+        and output
+    ):
         # A non-message item can also have text/content. Do not fall back to
         # concatenated fields when only non-message output was returned.
         return _response_message_text(output)
@@ -899,12 +908,12 @@ def api_llm_usage_from_response(
     mapping = _maybe_mapping(usage) or {}
 
     def counter(*names: str) -> float | None:
-        for name in names:
-            value = _as_float(mapping.get(name))
-            if value is None:
-                value = _as_float(_value(usage, name))
-            if value is not None:
-                return value
+        # A compatibility property may default to zero despite a reported alias.
+        for source in (mapping, usage):
+            for name in names:
+                value = _as_float(_value(source, name))
+                if value is not None:
+                    return value
         return None
 
     prompt_tokens = counter("prompt_tokens", "input_tokens", "prompt")
@@ -921,6 +930,14 @@ def api_llm_usage_from_response(
     if total_tokens is not None:
         result["total_tokens"] = total_tokens
     return result
+
+
+def _trace_usage(response: Any) -> dict[str, float]:
+    # Unlike telemetry estimates, a partial sum is not an observed route cost.
+    counts = api_llm_usage_from_response(response, derive_total=False)
+    if "total_tokens" not in counts and "prompt_tokens" in counts and "completion_tokens" in counts:
+        counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+    return counts
 
 
 def _finish_reason_from_response(response: Any) -> str | None:
@@ -1641,7 +1658,7 @@ def api_llm_trace_from_response(
         text=api_llm_text_from_response(response),
         finish_reason=_finish_reason_from_response(response),
         latency_ms=latency_ms,
-        usage=api_llm_usage_from_response(response),
+        usage=_trace_usage(response),
         metrics=bundle.resolved(),
         telemetry=bundle.telemetry_payload() or {},
         inference=inference,
@@ -2362,10 +2379,11 @@ def summarize_api_llm_trace_events(
         "completion_tokens": _stats(row.get("completion_tokens") for row in usage_rows),
         "total_tokens": _stats(row.get("total_tokens") for row in usage_rows),
     }
-    total_tokens = sum(
-        value
-        for value in (_finite_float(row.get("total_tokens")) for row in usage_rows)
-        if value is not None
+    # Keep partial statistics but never rank a subtotal as the cost of a run.
+    total_tokens = (
+        sum(float(row["total_tokens"]) for row in usage_rows)
+        if usage_rows and usage["total_tokens"]["count"] == len(usage_rows)
+        else None
     )
     latency = _stats(event.get("latency_ms") for event in events)
     first = events[0] if events else {}
