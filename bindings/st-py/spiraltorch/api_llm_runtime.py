@@ -3616,16 +3616,13 @@ def _profile_winner_summary(
 
 
 def _route_report_summary(
-    report_rows: Sequence[Mapping[str, Any]],
-    reports_by_label: Mapping[str, Mapping[str, Any]],
+    report_pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
 ) -> list[dict[str, Any]]:
     route_values: dict[str, dict[str, list[float]]] = {}
     best_wins: dict[str, int] = {}
     profile_wins: dict[str, dict[str, int]] = {}
     appearances: dict[str, int] = {}
-    for report_row in report_rows:
-        report_label = str(report_row.get("label"))
-        report = reports_by_label.get(report_label, {})
+    for report_row, report in report_pairs:
         best = report_row.get("best_score")
         if best not in {None, ""}:
             best_label = str(best)
@@ -3692,15 +3689,15 @@ def compare_api_llm_matrix_reports(
     """Compare multiple live API LLM provider-matrix report JSON files."""
 
     entries = _report_entries(reports, labels=labels)
-    report_rows: list[dict[str, Any]] = []
-    reports_by_label: dict[str, dict[str, Any]] = {}
+    # Display labels (often just the parent directory) need not be unique.
+    report_pairs = []
     for label, path in entries:
         report = _read_json_mapping(path)
-        reports_by_label[label] = report
-        report_rows.append(_matrix_report_row(label, path, report))
+        report_pairs.append((_matrix_report_row(label, path, report), report))
 
+    report_rows = [row for row, _ in report_pairs]
     profile_winners = _profile_winner_summary(report_rows)
-    route_summaries = _route_report_summary(report_rows, reports_by_label)
+    route_summaries = _route_report_summary(report_pairs)
     wasm_context = _matrix_reports_wasm_context(report_rows)
     recommendations: list[str] = []
     if route_summaries:

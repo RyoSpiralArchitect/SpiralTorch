@@ -2222,6 +2222,31 @@ def test_topos_sweep_route_policy_leaves_agent_action_validation_to_rust() -> No
         st.train_stagent_topos_route_policy(report, agent)
 
 
+@pytest.mark.parametrize("labels", [None, ["same", "same"], ["first", "second"]])
+def test_matrix_reports_keep_each_input_even_if_display_labels_collide(tmp_path, labels):
+    paths = []
+    for name, a, b in [("early", 0.875, 0.25), ("late", 0.5, 0.75)]:
+        path = tmp_path / f"{name}.json"
+        runs = [
+            {"label": "A", "count": 4, "route_score": a},
+            {"label": "B", "count": 4, "route_score": b},
+        ]
+        path.write_text(json.dumps({"comparison": {
+            "runs": runs, "winners": {"best_score": "A" if a > b else "B"},
+        }}), encoding="utf-8")
+        paths.append(path)
+
+    for entries in (paths, paths[::-1]):
+        comparison = st.compare_api_llm_matrix_reports(entries, labels=labels)
+        first, second = comparison["routes"]
+        assert (first["label"], second["label"]) == ("A", "B")
+        assert first["route_score_mean"] == 0.6875
+        assert second["route_score_mean"] == 0.5
+        assert first["appearances"] == second["appearances"] == 2
+        assert first["best_score_wins"] == second["best_score_wins"] == 1
+        assert comparison["recommendations"][0].startswith("prefer A ")
+
+
 def test_compare_api_llm_matrix_reports_tracks_stable_profile_winners(tmp_path) -> None:
     def write_report(
         name: str,
