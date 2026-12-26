@@ -922,11 +922,7 @@ def api_llm_usage_from_response(
     usage = _value(response, "usage")
     mapping = _maybe_mapping(usage)
 
-    def counter(*names: str) -> float | None:
-        # A compatibility property may default to zero despite a reported alias.
-        # An absent field in a serialized record is not an implicit zero
-        # from a compatibility property. Use attributes for plain objects.
-        source = usage if mapping is None else mapping
+    def counter(source: Any, *names: str) -> float | None:
         for name in names:
             raw = _value(source, name)
             if isinstance(raw, bool):
@@ -937,22 +933,14 @@ def api_llm_usage_from_response(
                 continue
             if value is not None and value >= 0 and value.is_integer():
                 return value
-        if mapping is not None and mapping is not usage and not any(k in mapping for k in names):
-            # Some SDKs omit extension counters from the serialized record.
-            # A positive cache read cannot be ignored when inferring totals.
-            for name in names:
-                raw = _value(usage, name)
-                try:
-                    value = None if isinstance(raw, bool) else _as_float(raw)
-                except OverflowError:
-                    continue
-                if value is not None and value > 0 and value.is_integer():
-                    return value
         return None
 
-    prompt_tokens = counter("prompt_tokens", "input_tokens", "prompt")
-    completion_tokens = counter("completion_tokens", "output_tokens", "completion")
-    total_tokens = counter("total_tokens", "total")
+    # SDK properties can return estimates (including positive totals).
+    # Never promote them to observed costs when a wire representation exists.
+    source = usage if mapping is None else mapping
+    prompt_tokens = counter(source, "prompt_tokens", "input_tokens", "prompt")
+    completion_tokens = counter(source, "completion_tokens", "output_tokens", "completion")
+    total_tokens = counter(source, "total_tokens", "total")
     if total_tokens is None and derive_total:
         total_tokens = (prompt_tokens or 0.0) + (completion_tokens or 0.0)
 
@@ -965,7 +953,11 @@ def api_llm_usage_from_response(
         result["total_tokens"] = total_tokens
     if not derive_total:
         for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
-            value = counter(key)
+            value = counter(source, key)
+            if not value and source is not usage:
+                # Positive cache evidence rules out inferring a total even
+                # when the serialized extension field is absent or null.
+                value = counter(usage, key) or value
             if value is not None:
                 result[key] = value
     return result
@@ -974,7 +966,7 @@ def api_llm_usage_from_response(
 def _trace_usage(response: Any) -> dict[str, float]:
     # Unlike telemetry estimates, a partial sum is not an observed route cost.
     counts = api_llm_usage_from_response(response, derive_total=False)
-    if _value(_value(response, "stop_details"), "category") == "client_error":
+    if _response_stop_details(response).get("category") == "client_error":
         return counts
     # A provider may count cache hits separately or in its input total.
     # Never infer a route cost when the accounting basis is unclear.
@@ -1006,14 +998,30 @@ def _observed_usage(event: Mapping[str, Any]) -> dict[str, float]:
     return counts
 
 
+def _sdk_views(value: Any) -> Iterable[Any]:
+    if value is None:
+        return
+    yield value
+    mapped = _maybe_mapping(value)
+    if mapped is not None and mapped is not value:
+        yield mapped
+
+
+def _response_stop_details(response: Any) -> dict[str, Any]:
+    details: dict[str, Any] = {}
+    for source in _sdk_views(response):
+        for item in _sdk_views(_value(source, "stop_details")):
+            category = _value(item, "category")
+            if isinstance(item, Mapping):
+                details = {**item, **details}
+            if category == "client_error":
+                return {**details, "category": category}
+            if isinstance(category, str) and category:
+                details.setdefault("category", category)
+    return details
+
+
 def _finish_reason_from_response(response: Any) -> str | None:
-    def records(value: Any) -> Iterable[Any]:
-        if value is None:
-            return
-        yield value
-        mapped = _maybe_mapping(value)
-        if mapped is not None and mapped is not value:
-            yield mapped
 
     def parts(value: Any) -> Sequence[Any]:
         if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
@@ -1022,17 +1030,17 @@ def _finish_reason_from_response(response: Any) -> str | None:
 
     # A successful envelope cannot override a failed inner message (or vice
     # versa). Keep explicit truncation/errors even if refusal text is present.
-    envelopes = list(records(response))
-    choices = [c for source in envelopes for c in records(_first_choice(source))]
+    envelopes = list(_sdk_views(response))
+    choices = [c for source in envelopes for c in _sdk_views(_first_choice(source))]
     sources = choices + envelopes
     children = [_value(source, "message") for source in sources]
     children.extend(item for source in envelopes for item in parts(_value(source, "output")))
     # Failure information may be available only as an SDK attribute or only
     # in the serialized view. Inspect both, with a bounded message depth.
-    nested = [item for child in children for item in records(child)]
+    nested = [item for child in children for item in _sdk_views(child)]
     blocks = [
         item for parent in sources + nested for block in parts(_value(parent, "content"))
-        for item in records(block)
+        for item in _sdk_views(block)
     ]
     reason = None
     refused = False
@@ -1041,7 +1049,8 @@ def _finish_reason_from_response(response: Any) -> str | None:
         if _value(item, "error") is not None:
             return "failed"
         if (_value(item, "incomplete_details") is not None
-                or _value(_value(item, "stop_details"), "category") == "client_error"):
+                or any(_value(d, "category") == "client_error"
+                       for d in _sdk_views(_value(item, "stop_details")))):
             failure = failure or "incomplete"
         if _value(item, "type") == "refusal" or _value(item, "refusal"):
             refused = True
@@ -1067,12 +1076,11 @@ def _response_metadata(response: Any) -> dict[str, Any]:
     payload = {
         key: value
         for key, value in metadata.items()
-        if key in {"id", "created", "object", "system_fingerprint", "stop_details"}
+        if key in {"id", "created", "object", "system_fingerprint"}
     }
-    stop_details = _value(response, "stop_details")
-    stop_details_mapping = _maybe_mapping(stop_details)
-    if stop_details_mapping:
-        payload["stop_details"] = dict(stop_details_mapping)
+    details = _response_stop_details(response)
+    if details:
+        payload["stop_details"] = details
     return payload
 
 
@@ -2272,6 +2280,8 @@ def _trace_step(event: Mapping[str, Any]) -> int | None:
 
 
 def _finish_reason_label(event: Mapping[str, Any]) -> str:
+    if _trace_stop_details_category(event) == "client_error":
+        return "incomplete"
     value = event.get("finish_reason")
     return str(value).lower() if value else ""
 
@@ -2760,6 +2770,7 @@ def _comparison_row(label: str, path: Path, summary: Mapping[str, Any]) -> dict[
         "stop_detail_category": _dominant_label(summary.get("stop_detail_categories")),
         "total_tokens": _summary_total_tokens(summary),
         "latency_ms_mean": _response_route_stat(summary, "latency_ms"),
+        "latency_ms_count": _mapping_at(summary, "latency_ms").get("count"),
         "confidence_mean": _summary_stat(summary, "confidence"),
         "text_chars_mean": _summary_stat(summary, "text_chars"),
         "prompt_coverage_mean": _summary_stat(
@@ -4183,12 +4194,13 @@ class ApiLLMZSpaceRuntime:
         self.traces.append(trace)
         return trace
 
-    def _preflight_request(self, bundles: Sequence[ZSpacePartialBundle]) -> None:
-        # Reserve even optional provider/model counters; the model may be
-        # known only once the response is received.
+    def _preflight_request(
+        self, bundles: Sequence[ZSpacePartialBundle], provider: str | None = None,
+    ) -> None:
+        # Only the model can be supplied by the response.
         sample = api_llm_partial_from_response(
             {"output_text": "{}", "status": "completed"}, gradient_dim=self.gradient_dim,
-            provider="preflight", model="preflight",
+            provider=provider or self.provider, model="preflight",
         )
         self.pipeline._validate_partials([*bundles, sample])
 
@@ -4220,7 +4232,7 @@ class ApiLLMZSpaceRuntime:
             if context_prompt
             else prompt
         )
-        self._preflight_request(context_bundles)
+        self._preflight_request(context_bundles, provider)
         start = time.perf_counter()
         response = invoke(request_prompt, *args, **request_kwargs)
         latency_ms = (time.perf_counter() - start) * 1000.0
@@ -4290,7 +4302,7 @@ class ApiLLMZSpaceRuntime:
                 if context_prompt
                 else prompt
             )
-            self._preflight_request(context_bundles)
+            self._preflight_request(context_bundles, provider)
             start = time.perf_counter()
             response = invoke(request_prompt, *args, **request_kwargs)
             latency_ms = (time.perf_counter() - start) * 1000.0
@@ -4911,7 +4923,7 @@ def _topos_sweep_response_sample_row(
         "prompt_index": index,
         "provider": event.get("provider"),
         "model": event.get("model"),
-        "finish_reason": event.get("finish_reason"),
+        "finish_reason": _finish_reason_label(event) or None,
         "prompt_preview": _sample_preview(
             event.get("prompt"),
             limit=max_text_chars,
@@ -5020,7 +5032,7 @@ def _sample_text_overlap(left: Mapping[str, Any], right: Mapping[str, Any]) -> f
     left_tokens = set(_significant_tokens(left.get("text_preview")))
     right_tokens = set(_significant_tokens(right.get("text_preview")))
     if not left_tokens and not right_tokens:
-        return 1.0
+        return None
     union = left_tokens | right_tokens
     if not union:
         return 0.0
@@ -5272,7 +5284,10 @@ def _topos_sweep_selection_row(
     total_tokens = _response_route_stat(response, "total_tokens")
     latency = _response_route_stat(response, "latency_ms")
     if not response_count and trace_count > 0:
-        latency = _finite_float(trace.get("latency_ms_mean"))
+        # Older means excluded missing observations without recording
+        # their count. A mean alone cannot certify complete coverage.
+        if trace.get("latency_ms_count") == trace_count:
+            latency = _finite_float(trace.get("latency_ms_mean"))
         trace_total = _finite_float(trace.get("total_tokens"))
         if trace_total is not None:
             total_tokens = trace_total / trace_count

@@ -313,6 +313,20 @@ def test_ambiguous_envelopes_do_not_score_or_replay(bad):
         st.ApiLLMChoiceOrbit.from_traces("?", ["x", "y"], rt.traces * 2)
 
 
+@pytest.mark.parametrize("negative", [
+    {"message": {"tool_calls": [{"id": 1}]}},
+    {"delta": {"content": _REVERSED}},
+    {"message": {"content": _REVERSED}},
+    {"message": {"role": "user"}},
+])
+def test_sdk_conflict_does_not_certify_an_answer(negative):
+    choice = SimpleNamespace(
+        finish_reason="stop", message=SimpleNamespace(content=_PAIR),
+        model_dump=lambda: negative,
+    )
+    test_ambiguous_envelopes_do_not_score_or_replay(SimpleNamespace(choices=[choice]))
+
+
 def test_identical_chat_alias_is_one_replayable_answer():
     rt = runtime()
     answer = rt.call_choice_orbit(lambda _: _chat_choice(text=_PAIR), "?", ["x", "y"], max_calls=2)

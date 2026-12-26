@@ -14,9 +14,37 @@ def _list(value: Any) -> bool:
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
 
 
+_ANSWER_FIELDS = (
+    "role", "type", "status", "finish_reason", "stop_reason", "stop_details",
+    "category", "error", "incomplete_details", "refusal", "tool_calls",
+    "function_call", "output", "choices", "message", "delta", "text",
+    "content", "output_text",
+)
+
+
+def _consistent_answer(value: Any, wire: Any, depth: int = 0) -> bool:
+    """A partial SDK dump may omit fields, but cannot contradict an answer."""
+    from .api_llm_runtime import _value
+
+    if wire is None or value is wire:
+        return True
+    if depth > 8 or value is None:
+        return False
+    if _list(wire):
+        return _list(value) and len(value) == len(wire) and all(
+            _consistent_answer(x, y, depth + 1) for x, y in zip(value, wire)
+        )
+    if isinstance(wire, Mapping):
+        return not isinstance(value, (str, bytes)) and not _list(value) and all(
+            _consistent_answer(_value(value, key), wire[key], depth + 1)
+            for key in _ANSWER_FIELDS if key in wire
+        )
+    return value == wire
+
+
 def _answer_family(response: Any) -> str | None:
     """Reject mixed, truncated, tool or refusal envelopes even if they contain JSON."""
-    from .api_llm_runtime import _value as get, api_llm_text_from_response
+    from .api_llm_runtime import _maybe_mapping, _value as get, api_llm_text_from_response
 
     def matches(text: Any, *aliases: Any, responses: bool = False) -> bool:
         if not isinstance(text, str) or text != api_llm_text_from_response(response):
@@ -41,7 +69,8 @@ def _answer_family(response: Any) -> str | None:
 
     def valid(item: Any) -> bool:
         return (
-            get(item, "status") in (None, "completed")
+            _consistent_answer(item, _maybe_mapping(item))
+            and get(item, "status") in (None, "completed")
             and get(item, "type") not in ("refusal", "function_call", "tool_use", "tool_call")
             and get(item, "finish_reason") in (None, "stop")
             and get(item, "stop_reason") in (None, "end_turn", "stop_sequence")

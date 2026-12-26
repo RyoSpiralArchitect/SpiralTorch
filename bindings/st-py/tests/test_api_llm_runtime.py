@@ -633,18 +633,23 @@ def test_preflight_has_room_for_provider_telemetry(kind):
     assert calls == []
 
 
-def test_preflight_at_exact_provider_limit_keeps_the_request():
+@pytest.mark.parametrize(("provider", "available"), [("p", 16368), (None, 16369)])
+def test_preflight_at_exact_provider_limit_keeps_the_request(provider, available):
     calls = []
 
     def answer(prompt):
         calls.append(prompt)
         return {"output_text": "ok", "model": "m", "status": "completed"}
 
-    bundle = {"metrics": {"speed": .4}, "telemetry": {f"field{i}": 1. for i in range(16368)}}
-    rt = st.ApiLLMZSpaceRuntime([.2, .4, .6, .8], provider="p", model="m", create_session=False)
+    bundle = {"metrics": {"speed": .4}, "telemetry": {f"field{i}": 1. for i in range(available)}}
+    rt = st.ApiLLMZSpaceRuntime([.2, .4, .6, .8], provider=provider, model="m", create_session=False)
     trace = rt.call(answer, "test", context_partials=bundle)
     assert calls == ["test"] and rt.traces == [trace]
     assert len(trace.inference.fusion["telemetry"]["payload"]) == 16384
+    if not provider:
+        with pytest.raises((ValueError, RuntimeError), match="telemetry"):
+            rt.run_prompts(["test"], answer, provider="p", context_partials=bundle)
+        assert calls == ["test"]
 
 
 def test_partial_sdk_dump_cannot_conceal_negative_evidence():
@@ -678,12 +683,58 @@ def test_client_error_retains_provider_counters_without_ranking_them(tmp_path):
     assert st.compare_api_llm_trace_runs({"only": path})["winners"]["lowest_total_tokens"] is None
 
 
-def test_sweep_no_preview_is_not_identical_text():
+@pytest.mark.parametrize("cache", [{}, {"cache_read_input_tokens": None}])
+def test_sdk_conflict_does_not_infer_cost_from_compatibility_total(cache):
+    usage = SimpleNamespace(
+        cache_read_input_tokens=8, total_tokens=3,
+        model_dump=lambda: {"input_tokens": 2, "output_tokens": 1, **cache},
+    )
+    assert st.api_llm_trace_from_response({"usage": usage}).usage == {
+        "prompt_tokens": 2, "completion_tokens": 1, "cache_read_input_tokens": 8,
+    }
+
+
+@pytest.mark.parametrize("serialized", [False, True])
+def test_sdk_conflict_preserves_client_error_in_jsonl(tmp_path, serialized):
+    details = {"category": "client_error"}
+    reply = SimpleNamespace(usage={"total_tokens": 5}, status="completed")
+    if serialized:
+        reply.model_dump = lambda: {"stop_details": details}
+        reply.stop_details = {"category": "other"}
+    else:
+        reply.stop_details = SimpleNamespace(**details)
+    rt = st.ApiLLMZSpaceRuntime([.2, .4, .6, .8], create_session=False)
+    trace = rt.record_response(reply)
+    path = tmp_path / "transport.jsonl"
+    rt.write_jsonl(path)
+    assert trace.usage == {"total_tokens": 5}
+    assert st.compare_api_llm_trace_runs({"only": path})["winners"]["lowest_total_tokens"] is None
+    events = st.load_api_llm_trace_events(path)
+    assert events[0]["response_metadata"]["stop_details"]["category"] == "client_error"
+    events[0]["finish_reason"] = "completed"
+    legacy = tmp_path / "contradiction.jsonl"
+    st.write_api_llm_trace_jsonl(events, legacy)
+    assert st.summarize_api_llm_trace_events(legacy)["completion_rate"] == 0.0
+
+
+@pytest.mark.parametrize("observed", [None, 1, 2])
+def test_sweep_fallback_needs_complete_latency_evidence(observed):
+    from spiraltorch import api_llm_runtime as runtime
+
+    trace = {"count": 2, "latency_ms_mean": 1}
+    if observed is not None:
+        trace["latency_ms_count"] = observed
+    row = runtime._topos_sweep_selection_row("only", adapter={}, response={}, trace=trace)
+    assert row["latency_ms_mean"] == (1 if observed == 2 else None)
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_sweep_no_preview_is_not_identical_text(limit):
     sweep = {
         "labels": ["left", "right"],
         "suites": {k: {"traces": [{"text": k}]} for k in ("left", "right")},
     }
-    report = st.api_llm_topos_sweep_report(sweep, max_text_chars=0)
+    report = st.api_llm_topos_sweep_report(sweep, max_text_chars=limit)
     assert report["response_pair_rows"][0]["text_overlap"] is None
 
 
