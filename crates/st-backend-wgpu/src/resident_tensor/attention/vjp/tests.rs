@@ -1,5 +1,8 @@
 use super::*;
+use crate::resident_tensor::pass_coverage::probe;
 use st_kernel_contracts::attention::{attention_vjp_reference, AttentionGradients};
+
+mod guard_trace;
 
 fn device() -> Option<TensorDevice> {
     if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
@@ -321,9 +324,10 @@ fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
                 Some(&pair),
             ),
         ] {
-            let direct = q
-                .scaled_dot_attention_qkv_vjp(&k, &v, &u, 0.25, mask, z, pair)
-                .unwrap();
+            let (direct, guard) = probe::one(|| {
+                q.scaled_dot_attention_qkv_vjp(&k, &v, &u, 0.25, mask, z, pair)
+                    .unwrap()
+            });
             let split = q
                 .scaled_dot_attention_vjp(&k, &v, &u, 0.25, mask, z, pair)
                 .unwrap();
@@ -341,6 +345,9 @@ fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
                 t.snapshot()
                     .and_then(TensorReadback::read)
                     .unwrap_or_else(|err| {
+                        if role == "direct.qkv" && matches!(err, TensorError::NonFinite) {
+                            guard_trace::report(t, &guard, b * h * n, z.is_some(), pair.is_some());
+                        }
                         panic!(
                             "{role}: b={b} h={h} n={n} d={d} mask={mask:?} z={} pair={}: {err:?}",
                             z.is_some(),
@@ -380,8 +387,8 @@ fn direct_qkv_and_both_biases_inherit_incomplete_pullback_stages() {
     let z = device.upload(&[1, 2, 3], &[0.; 6]).unwrap();
     let p = device.upload(&[1, 2, 3, 3], &[0.; 18]).unwrap();
     for omitted in 0..3 {
-        let out = x
-            .vjp_with_dispatch::<ResidentAttentionQkvGradients>(
+        let (out, guard) = probe::one(|| {
+            x.vjp_with_dispatch::<ResidentAttentionQkvGradients>(
                 &x,
                 &x,
                 &x,
@@ -395,13 +402,15 @@ fn direct_qkv_and_both_biases_inherit_incomplete_pullback_stages() {
                     }
                 },
             )
-            .unwrap();
-        for t in [out.qkv, out.z_bias.unwrap(), out.pair_bias.unwrap()] {
+            .unwrap()
+        });
+        for t in [&out.qkv, &out.z_bias.unwrap(), &out.pair_bias.unwrap()] {
             assert!(matches!(
                 t.snapshot().unwrap().read(),
                 Err(TensorError::NonFinite)
             ));
         }
+        guard_trace::check_omission(&out.qkv, &guard, omitted);
     }
 }
 
