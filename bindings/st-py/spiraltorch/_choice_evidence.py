@@ -18,9 +18,14 @@ def _answer_family(response: Any) -> str | None:
     """Reject mixed, truncated, tool or refusal envelopes even if they contain JSON."""
     from .api_llm_runtime import _value as get, api_llm_text_from_response
 
-    def matches(text: Any, *, responses: bool = False) -> bool:
+    def matches(text: Any, *aliases: Any, responses: bool = False) -> bool:
         if not isinstance(text, str) or text != api_llm_text_from_response(response):
             return False
+        # A trace keeps just one answer. Don't certify a lossy choice between
+        # competing answers, even if the generic extractor prefers one of them.
+        for other in (get(response, "message"), *aliases):
+            if other is not None and (not isinstance(other, str) or other != text):
+                return False
         alias = get(response, "text")
         if alias is None or isinstance(alias, str):
             return alias is None or alias == text
@@ -59,7 +64,11 @@ def _answer_family(response: Any) -> str | None:
         if (
             valid(choice) and get(choice, "finish_reason") == "stop" and valid(message)
             and get(message, "role", "assistant") == "assistant"
-            and matches(get(message, "content"))
+            and get(choice, "delta") is None
+            and matches(
+                get(message, "content"), get(message, "text"), get(message, "output_text"),
+                get(choice, "text"), get(choice, "content"), get(choice, "output_text"),
+            )
         ):
             return "chat"
         return None
@@ -72,7 +81,7 @@ def _answer_family(response: Any) -> str | None:
             get(response, "stop_reason") in ("end_turn", "stop_sequence")
             and all(valid(part) for part in content)
             and len(blocks) == 1 and get(blocks[0], "type") == "text"
-            and matches(get(blocks[0], "text"))
+            and matches(get(blocks[0], "text"), get(blocks[0], "output_text"), get(blocks[0], "content"))
         ):
             return "messages"
         return None
@@ -95,7 +104,10 @@ def _answer_family(response: Any) -> str | None:
     ):
         return None
     text = get(parts[0], "text")
-    if not matches(text, responses=True) or (direct is not None and text != direct):
+    if not matches(
+        text, direct, get(message, "text"), get(message, "output_text"),
+        get(parts[0], "output_text"), get(parts[0], "content"), responses=True,
+    ):
         return None
     return "responses"
 

@@ -252,6 +252,7 @@ def test_strict_responses_preserves_parameters_and_stops_without_retry():
 
 
 _PAIR = '{"A":4,"B":2}'
+_REVERSED = '{"A":2,"B":4}'
 
 
 def _response_message(**kwargs):
@@ -267,6 +268,10 @@ def _chat(**changes):
     return {"choices": [{"message": message, "finish_reason": "stop"}]}
 
 
+def _chat_choice(**changes):
+    return {"choices": [{**_chat()["choices"][0], **changes}]}
+
+
 def _messages():
     return {"role": "assistant", "content": [{"type": "text", "text": _PAIR}], "stop_reason": "end_turn"}
 
@@ -274,10 +279,21 @@ def _messages():
 @pytest.mark.parametrize("bad", [
     {**_chat(), "status": "failed"},
     {**_chat(), "output_text": _PAIR},
+    _chat_choice(text=_REVERSED),
+    _chat_choice(content=_REVERSED),
+    _chat_choice(output_text=_REVERSED),
+    _chat_choice(delta={"content": _REVERSED}),
+    _chat(text=_REVERSED),
+    _chat(output_text=_REVERSED),
+    {**_chat(), "message": {"content": _REVERSED}},
     _chat(refusal="declined"),
     _chat(tool_calls=[{"id": 1}]),
     {"choices": _chat()["choices"] * 2},
     {"status": "completed", "output": [_response_message(status="incomplete")]},
+    {"status": "completed", "output": [_response_message(text=_REVERSED)]},
+    {"status": "completed", "output": [_response_message(content=[
+        {"type": "output_text", "text": _PAIR, "output_text": _REVERSED},
+    ])]},
     {"status": "completed", "output": [_response_message(), _response_message()]},
     {**completed(_PAIR), "output": [_response_message(), {"type": "tool_call"}]},
     {**completed(_PAIR), "output": [_response_message(content=[
@@ -285,6 +301,7 @@ def _messages():
     ])]},
     {**completed(_PAIR), "error": {"message": "failed"}},
     {**_messages(), "content": [*_messages()["content"], {"type": "tool_use"}]},
+    {**_messages(), "content": [{"type": "text", "text": _PAIR, "output_text": _REVERSED}]},
 ])
 def test_ambiguous_envelopes_do_not_score_or_replay(bad):
     rt = runtime()
@@ -294,6 +311,13 @@ def test_ambiguous_envelopes_do_not_score_or_replay(bad):
     assert rt.traces[0].response_metadata["choice_orbit"]["answer_family"] is None
     with pytest.raises(ValueError, match="envelope"):
         st.ApiLLMChoiceOrbit.from_traces("?", ["x", "y"], rt.traces * 2)
+
+
+def test_identical_chat_alias_is_one_replayable_answer():
+    rt = runtime()
+    answer = rt.call_choice_orbit(lambda _: _chat_choice(text=_PAIR), "?", ["x", "y"], max_calls=2)
+    assert answer.scores == ((4, 2), (4, 2))
+    assert st.ApiLLMChoiceOrbit.from_traces("?", ["x", "y"], rt.traces).scores == answer.scores
 
 
 _FACTORIES = [
