@@ -920,21 +920,23 @@ def api_llm_usage_from_response(
     """
 
     usage = _value(response, "usage")
-    mapping = _maybe_mapping(usage) or {}
+    mapping = _maybe_mapping(usage)
 
     def counter(*names: str) -> float | None:
         # A compatibility property may default to zero despite a reported alias.
-        for source in (mapping, usage):
-            for name in names:
-                raw = _value(source, name)
-                if isinstance(raw, bool):
-                    continue
-                try:
-                    value = _as_float(raw)
-                except OverflowError:
-                    continue
-                if value is not None and value >= 0 and value.is_integer():
-                    return value
+        # An absent field in a serialized record is not an implicit zero
+        # from a compatibility property. Use attributes for plain objects.
+        source = usage if mapping is None else mapping
+        for name in names:
+            raw = _value(source, name)
+            if isinstance(raw, bool):
+                continue
+            try:
+                value = _as_float(raw)
+            except OverflowError:
+                continue
+            if value is not None and value >= 0 and value.is_integer():
+                return value
         return None
 
     prompt_tokens = counter("prompt_tokens", "input_tokens", "prompt")
@@ -960,6 +962,8 @@ def api_llm_usage_from_response(
 
 def _trace_usage(response: Any) -> dict[str, float]:
     # Unlike telemetry estimates, a partial sum is not an observed route cost.
+    if _value(_value(response, "stop_details"), "category") == "client_error":
+        return {}
     counts = api_llm_usage_from_response(response, derive_total=False)
     # A provider may count cache hits separately or in its input total.
     # Never infer a route cost when the accounting basis is unclear.
@@ -975,6 +979,10 @@ def _trace_usage(response: Any) -> dict[str, float]:
 
 
 def _observed_usage(event: Mapping[str, Any]) -> dict[str, float]:
+    # Older matrix traces stored estimated word counts on transport errors.
+    metadata = _mapping_at(event, "response_metadata")
+    if _mapping_at(metadata, "stop_details").get("category") == "client_error":
+        return {}
     counts = api_llm_usage_from_response(event, derive_total=False)
     # v1 synthesized a total even if one or both components were missing.
     # Keep the original payload intact; don't use ambiguous sums as prices.
@@ -988,36 +996,49 @@ def _observed_usage(event: Mapping[str, Any]) -> dict[str, float]:
 
 
 def _finish_reason_from_response(response: Any) -> str | None:
-    choice = _first_choice(response)
-    reason = next((
-        str(value)
-        for source in (choice, response)
-        for key in ("finish_reason", "stop_reason", "status")
-        if (value := _value(source, key))
-    ), None)
-    # Preserve the provider's more specific failure or truncation reason.
-    if reason and reason.lower() not in {
-        "stop", "completed", "complete", "success", "end_turn", "stop_sequence",
-    }:
-        return reason
+    def record(value: Any) -> Any:
+        mapped = _maybe_mapping(value)
+        return value if mapped is None else mapped
 
-    def refused(item: Any) -> bool:
-        return _value(item, "type") == "refusal" or bool(_value(item, "refusal"))
+    def parts(value: Any) -> Sequence[Any]:
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            return value
+        return ()
 
-    def message_refused(item: Any) -> bool:
-        content = _value(item, "content")
-        return refused(item) or (
-            isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray))
-            and any(refused(part) for part in content)
-        )
-
-    if any(message_refused(item) for item in (response, choice, _value(choice, "message"))):
-        return "refusal"
-    output = _value(response, "output")
-    if (isinstance(output, Sequence) and not isinstance(output, (str, bytes, bytearray))
-            and any(message_refused(item) for item in output)):
-        return "refusal"
-    return reason
+    # A successful envelope cannot override a failed inner message (or vice
+    # versa). Keep explicit truncation/errors even if refusal text is present.
+    envelope = record(response)
+    choice = record(_first_choice(envelope))
+    sources = [choice, envelope, _value(choice, "message"), _value(envelope, "message"),
+               *parts(_value(envelope, "output"))]
+    reason = None
+    refused = False
+    failure = None
+    for index, value in enumerate(sources):
+        source = record(value)
+        for part, raw_item in enumerate((source, *parts(_value(source, "content")))):
+            item = record(raw_item)
+            if _value(item, "error") is not None:
+                return "failed"
+            if _value(item, "incomplete_details") is not None:
+                failure = failure or "incomplete"
+            if _value(item, "type") == "refusal" or _value(item, "refusal"):
+                refused = True
+            for key in ("finish_reason", "stop_reason", "status"):
+                raw = _value(item, key)
+                if not raw:
+                    continue
+                label = str(raw)
+                if label.lower() == "refusal":
+                    refused = True
+                elif not _finish_reason_completed(label.lower()):
+                    if failure is None or failure == "incomplete":
+                        failure = label
+                elif index < 2 and not part and reason is None:
+                    # Completion of a reasoning/tool block is not completion
+                    # of the enclosing request.
+                    reason = label
+    return failure or ("refusal" if refused else reason)
 
 
 def _response_metadata(response: Any) -> dict[str, Any]:
@@ -2717,7 +2738,7 @@ def _comparison_row(label: str, path: Path, summary: Mapping[str, Any]) -> dict[
         "refusal_rate": _finite_float(summary.get("refusal_rate")),
         "stop_detail_category": _dominant_label(summary.get("stop_detail_categories")),
         "total_tokens": _summary_total_tokens(summary),
-        "latency_ms_mean": _summary_stat(summary, "latency_ms"),
+        "latency_ms_mean": _response_route_stat(summary, "latency_ms"),
         "confidence_mean": _summary_stat(summary, "confidence"),
         "text_chars_mean": _summary_stat(summary, "text_chars"),
         "prompt_coverage_mean": _summary_stat(
@@ -4141,6 +4162,12 @@ class ApiLLMZSpaceRuntime:
         self.traces.append(trace)
         return trace
 
+    def _preflight_request(self, bundles: Sequence[ZSpacePartialBundle]) -> None:
+        sample = api_llm_partial_from_response(
+            {"output_text": "{}", "status": "completed"}, gradient_dim=self.gradient_dim,
+        )
+        self.pipeline._validate_partials([*bundles, sample])
+
     def call(
         self,
         invoke: Callable[..., Any],
@@ -4169,6 +4196,7 @@ class ApiLLMZSpaceRuntime:
             if context_prompt
             else prompt
         )
+        self._preflight_request(context_bundles)
         start = time.perf_counter()
         response = invoke(request_prompt, *args, **request_kwargs)
         latency_ms = (time.perf_counter() - start) * 1000.0
@@ -4238,6 +4266,7 @@ class ApiLLMZSpaceRuntime:
                 if context_prompt
                 else prompt
             )
+            self._preflight_request(context_bundles)
             start = time.perf_counter()
             response = invoke(request_prompt, *args, **request_kwargs)
             latency_ms = (time.perf_counter() - start) * 1000.0
@@ -5215,8 +5244,12 @@ def _topos_sweep_selection_row(
     trace_count = int(_finite_float(trace.get("count")) or 0)
     adapter_count = int(_finite_float(adapter.get("count")) or 0)
     total_tokens = _response_route_stat(response, "total_tokens")
-    if total_tokens is None and not response_count:
-        total_tokens = _finite_float(trace.get("total_tokens"))
+    latency = _response_route_stat(response, "latency_ms")
+    if not response_count and trace_count > 0:
+        latency = _finite_float(trace.get("latency_ms_mean"))
+        trace_total = _finite_float(trace.get("total_tokens"))
+        if trace_total is not None:
+            total_tokens = trace_total / trace_count
     return {
         "label": label,
         "count": max(response_count, trace_count, adapter_count),
@@ -5232,7 +5265,7 @@ def _topos_sweep_selection_row(
         "response_completion_rate": _finite_float(response.get("completion_rate")),
         "response_incomplete_rate": _finite_float(response.get("incomplete_rate")),
         "response_confidence": _response_route_stat(response, "confidence"),
-        "latency_ms_mean": _response_route_stat(response, "latency_ms"),
+        "latency_ms_mean": latency,
         "total_tokens": total_tokens,
         "adapter_runtime_route_score": _finite_float(
             adapter.get("runtime_route_score")
@@ -5321,11 +5354,20 @@ def _topos_sweep_selection_contract(
                 trace=_mapping_or_empty(traces.get(label_value)),
             )
         )
-    return _topos_route_policy_contract(
+    result = _topos_route_policy_contract(
         "_topos_route_policy_evaluate",
         {"rows": rows},
         expected_kind=_TOPOS_ROUTE_POLICY_KIND,
     )
+    # Older cores replaced unobserved winner costs with zero. Reject a
+    # mismatched core rather than publishing a different cost from its row.
+    by_label = {row["label"]: row for row in rows}
+    for winner in result["profiles"].values():
+        original = by_label.get(winner.get("label"), {})
+        for key in ("total_tokens", "latency_ms_mean"):
+            if winner.get(key) != original.get(key):
+                raise RuntimeError(f"native Topos winner {key} mismatch; rebuild SpiralTorch")
+    return result
 
 
 def _topos_sweep_report_or_self(payload: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -5667,7 +5709,7 @@ def api_llm_topos_sweep_report(
     max_text_chars: int = 360,
     max_pair_rows: int = 24,
 ) -> dict[str, Any]:
-    """Summarize every response; cap only the displayed samples and pairs."""
+    """Summarize every response; apply preview limits to all displayed copies."""
 
     adapters = _mapping_or_empty(sweep.get("adapters"))
     rows = [
@@ -5675,7 +5717,26 @@ def api_llm_topos_sweep_report(
         for label, adapter in adapters.items()
         if isinstance(adapter, Mapping)
     ]
-    comparison = _mapping_or_empty(sweep.get("comparison"))
+    comparison = dict(_mapping_or_empty(sweep.get("comparison")))
+    if "runs" in comparison:
+        # The comparison carries the *last* response, while samples take the
+        # first N. Do not leak it when the last response is outside that window.
+        run_fields = _comparison_row("", Path("."), {}).keys() | set(_API_LLM_ROUTE_POLICY_PROJECTION_KEYS)
+        runs = []
+        for run in _list_from_sequence(comparison["runs"]):
+            if not isinstance(run, Mapping):
+                continue
+            # Only comparison fields belong here, never a full trace or a
+            # summary's first_text_preview, even when supplied as a run.
+            row = {k: v for k, v in run.items() if k in run_fields}
+            count = _finite_float(row.get("count"))
+            if "last_text_preview" in row:
+                visible = count is not None and 0 < count <= int(max_samples_per_route)
+                row["last_text_preview"] = _sample_preview(
+                    row["last_text_preview"], limit=int(max_text_chars) if visible else 0,
+                )
+            runs.append(row)
+        comparison["runs"] = runs
     adapter_winners = _topos_sweep_adapter_winners(rows)
     mode_counts = _count_labels(row.get("mode") for row in rows)
     labels = [str(label) for label in _list_from_sequence(sweep.get("labels"))]

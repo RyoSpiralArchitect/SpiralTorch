@@ -267,8 +267,8 @@ pub struct ToposRoutePolicyProfileWinner {
     pub response_text_quality_score: f64,
     pub response_prompt_coverage: f64,
     pub response_completion_rate: f64,
-    pub latency_ms_mean: f64,
-    pub total_tokens: f64,
+    pub latency_ms_mean: Option<f64>,
+    pub total_tokens: Option<f64>,
     pub adapter_runtime_route_score: f64,
     pub adapter_guard_score: f64,
     pub adapter_context_score: f64,
@@ -289,8 +289,8 @@ impl Default for ToposRoutePolicyProfileWinner {
             response_text_quality_score: 0.0,
             response_prompt_coverage: 0.0,
             response_completion_rate: 0.0,
-            latency_ms_mean: 0.0,
-            total_tokens: 0.0,
+            latency_ms_mean: None,
+            total_tokens: None,
             adapter_runtime_route_score: 0.0,
             adapter_guard_score: 0.0,
             adapter_context_score: 0.0,
@@ -688,8 +688,8 @@ fn winner_from_row(
         response_text_quality_score: finite_or_zero(row.response_text_quality_score),
         response_prompt_coverage: finite_or_zero(row.response_prompt_coverage),
         response_completion_rate: finite_or_zero(row.response_completion_rate),
-        latency_ms_mean: finite_or_zero(row.latency_ms_mean),
-        total_tokens: finite_or_zero(row.total_tokens),
+        latency_ms_mean: row.latency_ms_mean,
+        total_tokens: row.total_tokens,
         adapter_runtime_route_score: finite_or_zero(row.adapter_runtime_route_score),
         adapter_guard_score: finite_or_zero(row.adapter_guard_score),
         adapter_context_score: finite_or_zero(row.adapter_context_score),
@@ -1100,6 +1100,24 @@ mod tests {
 
     fn assert_close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn profile_costs_preserve_absent_zero_and_positive_observations() {
+        for cost in [None, Some(0.0), Some(18.5)] {
+            let mut row = sample_row("only");
+            row.total_tokens = cost;
+            row.latency_ms_mean = cost;
+            let result =
+                evaluate_topos_route_policy(ToposRoutePolicyEvaluationRequest { rows: vec![row] })
+                    .unwrap();
+            assert!(!result.profiles.is_empty());
+            for winner in result.profiles.values() {
+                assert_eq!(winner.label.as_deref(), Some("only"));
+                assert_eq!(winner.latency_ms_mean, cost);
+                assert_eq!(winner.total_tokens, cost);
+            }
+        }
     }
 
     #[test]

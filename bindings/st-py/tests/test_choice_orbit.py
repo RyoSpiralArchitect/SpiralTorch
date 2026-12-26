@@ -405,6 +405,35 @@ def test_choice_non_answer_across_families(reply):
     assert rt.summary()["completed_count"] == 0
 
 
+@pytest.mark.parametrize("smoothing", [1.5, -0.5, float("nan")])
+def test_choice_preflight_checks_projection_before_invoke(smoothing):
+    seen = []
+    with pytest.raises((ValueError, TypeError, RuntimeError)):
+        rt = st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False, smoothing=smoothing)
+        rt.call_choice_orbit(
+            lambda prompt: seen.append(prompt) or completed(_PAIR), "?", ["x", "y"], max_calls=2,
+        )
+    assert seen == []
+
+
+@pytest.mark.parametrize(("reply", "reason"), [
+    ({**completed(_PAIR), "output": [_response_message(status="incomplete")]}, "incomplete"),
+    ({**_chat(), "stop_reason": "refusal"}, "refusal"),
+])
+def test_choice_conflicting_success_signals_do_not_survive_replay(tmp_path, reply, reason):
+    rt = runtime()
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert len(rt.traces) == 1
+    path = tmp_path / "conflict.jsonl"
+    rt.write_jsonl(path)
+    restored = st.load_api_llm_trace_events(path)
+    assert restored[0]["finish_reason"] == reason
+    summary = st.summarize_api_llm_trace_events(path)
+    assert summary["completion_rate"] == 0
+    assert summary[reason + "_rate"] == 1
+
+
 def test_choice_nested_refusal_not_counted_as_completed():
     rt = runtime()
     message = _response_message(content=[

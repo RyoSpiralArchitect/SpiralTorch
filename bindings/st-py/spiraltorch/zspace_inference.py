@@ -6,6 +6,7 @@ import inspect
 import math
 import operator
 import sys
+from copy import copy
 from dataclasses import dataclass, replace
 from collections.abc import (
     Iterable,
@@ -2915,12 +2916,14 @@ class ZSpaceInferencePipeline:
 
     def _validate_partials(self, partials: Sequence[ZSpacePartialBundle]) -> None:
         """Check prospective context without updating the posterior or queue."""
-        zspace_partial_fusion(
-            [*self._partials, *partials],
-            strategy=self._strategy,
-            gradient_alignment=self._gradient_alignment,
-            metric_gradient_dimension=self._metric_gradient_dimension,
-        )
+        # Exercise the actual fusion AND projection before the first paid
+        # request. Only the posterior (read-only) and input values are shared.
+        probe = copy(self)
+        probe._partials = [*self._partials, *partials]
+        probe._runtime = copy(self._runtime)
+        probe._runtime._cached = dict(self._runtime.cached_observations)
+        probe._runtime._telemetry = dict(self._runtime.telemetry)
+        probe.infer(clear=False)
 
     def _infer_with_partials(
         self, partials: Sequence[ZSpacePartialBundle], *, clear: bool,

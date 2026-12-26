@@ -454,6 +454,163 @@ def test_sweep_and_matrix_do_not_rank_missing_cost_as_zero(tmp_path):
         assert rows["zero"][f"total_tokens_{stat}"] == 0.0
 
 
+@pytest.mark.parametrize(("samples", "chars"), [(0, 0), (0, 60), (1, 4), (2, 0), (2, 4)])
+def test_sweep_limits_cover_jsonl_comparison_copies(tmp_path, samples, chars):
+    rt = st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False)
+    for text in ("first_reply", "sensitive_reply"):
+        rt.record_response({"output_text": text, "status": "completed"}, prompt="question")
+    path = tmp_path / "one.jsonl"
+    rt.write_jsonl(path)
+    comparison = st.compare_api_llm_trace_runs({"one": path})
+    sweep = {
+        "labels": ["one"], "trace_paths": {"one": str(path)}, "jsonl_dir": str(tmp_path),
+        "comparison": comparison,
+    }
+    original = json.dumps(comparison)
+    assert "sensitive_reply" in original
+    report = st.api_llm_topos_sweep_report(sweep, max_samples_per_route=samples, max_text_chars=chars)
+    assert "sensitive_reply" not in json.dumps(report)
+    for run in report["comparison"]["runs"]:
+        preview = run.get("last_text_preview")
+        assert len(preview or "") <= (chars if samples >= 2 else 0)
+    assert json.dumps(comparison) == original
+
+
+def test_sweep_profile_missing_cost_is_not_a_measured_zero():
+    for cost in (None, 0.0, 12.0):
+        trace = {"text": "ok", "latency_ms": cost, "usage": {"total_tokens": cost}}
+        sweep = {"labels": ["only"], "suites": {"only": {"traces": [trace]}}}
+        report = st.api_llm_topos_sweep_report(sweep)
+        assert report["selection_profiles"]
+        for winner in report["selection_profiles"].values():
+            assert winner["label"] == "only"
+            for key in ("total_tokens", "latency_ms_mean"):
+                assert winner[key] == report["selection_rows"][0][key] == cost
+
+
+def test_sweep_trace_fallback_uses_cost_per_response():
+    from spiraltorch import api_llm_runtime as runtime
+
+    for count, expected in [(0, None), (3, 5)]:
+        row = runtime._topos_sweep_selection_row(
+            "only", adapter={}, response={}, trace={"count": count, "total_tokens": 15},
+        )
+        assert row["total_tokens"] == expected
+
+
+def test_client_error_estimates_are_not_route_costs(tmp_path):
+    import runpy
+    from pathlib import Path
+
+    demo = runpy.run_path(str(Path(__file__).parents[1] / "examples/api_llm_live_provider_matrix.py"))
+    errors = []
+
+    def offline(prompt):
+        raise TimeoutError
+
+    failure = demo["_guarded"]("test", "example", offline, errors)("two words")
+    assert len(errors) == 1
+    rt = st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False)
+    trace = rt.record_response(failure, prompt="two words")
+    assert not trace.usage
+    path = tmp_path / "failure.jsonl"
+    rt.write_jsonl(path)
+    assert st.compare_api_llm_trace_runs({"only": path})["winners"]["lowest_total_tokens"] is None
+
+
+def test_legacy_client_error_usage_cannot_win(tmp_path):
+    rt = st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False)
+    rt.record_response({"status": "incomplete", "stop_details": {"category": "client_error"}})
+    path = tmp_path / "legacy.jsonl"
+    rt.write_jsonl(path)
+    events = st.load_api_llm_trace_events(path)
+    events[0]["usage"] = {"prompt_tokens": 2, "completion_tokens": 0, "total_tokens": 2}
+    legacy = tmp_path / "estimates.jsonl"
+    st.write_api_llm_trace_jsonl(events, legacy)
+    assert st.summarize_api_llm_trace_events(legacy)["total_tokens"] is None
+    assert events[0]["usage"]["total_tokens"] == 2
+
+
+@pytest.mark.parametrize("kind", ["single", "suite", "wrapped"])
+def test_preflight_all_calls_before_first_request(kind):
+    calls = []
+
+    def answer(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"output_text": "ok", "status": "completed"}
+
+    rt = st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False, smoothing=1.5)
+    with pytest.raises((ValueError, RuntimeError), match="smoothing"):
+        if kind == "single":
+            rt.call(answer, "test")
+        elif kind == "suite":
+            rt.run_prompts(["test", "second"], answer)
+        else:
+            client = SimpleNamespace(responses=SimpleNamespace(create=answer))
+            rt.call_openai_responses("test", client=client, model="mock")
+    assert not calls and not rt.traces
+
+
+@pytest.mark.parametrize(("reply", "reason"), [
+    ({"output": [{"type": "reasoning", "status": "completed"}], "error": {"message": "failed"}}, "failed"),
+    ({"output": [{"type": "reasoning", "status": "completed"}]}, None),
+    ({"status": "completed", "message": {"status": "incomplete", "content": "partial"}}, "incomplete"),
+    ({"status": "completed", "incomplete_details": {"reason": "max_output_tokens"}}, "incomplete"),
+    ({"status": "completed", "output": [
+        SimpleNamespace(model_dump=lambda: {"type": "message", "status": "incomplete"}),
+    ]}, "incomplete"),
+])
+def test_provider_envelope_nested_status_cannot_promote_success(reply, reason):
+    trace = st.api_llm_trace_from_response(reply)
+    assert trace.finish_reason == reason
+
+
+@pytest.mark.parametrize("counts", [
+    {"input_tokens": 11, "output_tokens": 2}, {"input_tokens": 11}, {},
+])
+def test_reported_usage_ignores_absent_sdk_defaults(counts):
+    usage = SimpleNamespace(total_tokens=0, completion_tokens=0, model_dump=lambda: counts)
+    trace = st.api_llm_trace_from_response({"usage": usage, "output_text": "test"})
+    assert trace.usage.get("total_tokens") == (13 if "output_tokens" in counts else None)
+    if "output_tokens" not in counts:
+        assert "completion_tokens" not in trace.usage
+
+
+def test_sweep_summary_preview_limit(tmp_path):
+    rt = st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False)
+    rt.record_response({"output_text": "first_secret", "status": "completed"})
+    path = tmp_path / "response.jsonl"
+    rt.write_jsonl(path)
+    run = {"label": "r", **st.summarize_api_llm_trace_events(path)}
+    report = st.api_llm_topos_sweep_report(
+        {"labels": ["r"], "comparison": {"runs": [run]}},
+        max_samples_per_route=0, max_text_chars=0,
+    )
+    assert "first_secret" not in json.dumps(report)
+
+
+def test_trace_latency_needs_all_measurements(tmp_path):
+    from spiraltorch import api_llm_runtime as runtime
+
+    paths = {}
+    for label, delays in [("partial", [1., None]), ("whole", [2., 2.])]:
+        path = tmp_path / (label + ".jsonl")
+        paths[label] = path
+        rt = st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False)
+        for delay in delays:
+            rt.record_response({"output_text": "test", "status": "completed"}, latency_ms=delay)
+        rt.write_jsonl(path)
+    comparison = st.compare_api_llm_trace_runs(paths)
+    assert comparison["winners"]["lowest_latency"] == "whole"
+    for row in comparison["runs"]:
+        expected = 2 if row["label"] == "whole" else None
+        assert row["latency_ms_mean"] == expected
+        recovered = runtime._topos_sweep_selection_row(
+            row["label"], adapter={}, response={}, trace=row,
+        )
+        assert recovered["latency_ms_mean"] == expected
+
+
 def test_sweep_preview_limit_never_changes_route_evidence():
     def route(values):
         return {"traces": [
