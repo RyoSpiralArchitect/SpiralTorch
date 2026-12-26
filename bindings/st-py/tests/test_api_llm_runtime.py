@@ -814,6 +814,34 @@ def test_sdk_wire_conflicting_ids_prevent_cross_message_explanation():
     assert st.api_llm_trace_from_response(reply).response_metadata["stop_details"] == b["stop_details"]
 
 
+@pytest.mark.parametrize("view", ["complete", "detail", "different", "separate"])
+def test_sdk_wire_only_the_first_selected_output_can_supply_its_explanation(view):
+    a = {"id": "a", "stop_details": {"category": "client_error"}}
+    complete = {"category": "client_error", "explanation": "TimeoutError"}
+    b = {
+        "id": "b" if view in {"different", "separate"} else "a",
+        "stop_details": {"explanation": "TimeoutError"} if view == "detail" else complete,
+    }
+    reply = ({"output": [a, b]} if view == "separate"
+             else SimpleNamespace(output=[a], model_dump=lambda: {"output": [b]}))
+    expected = a["stop_details"] if view in {"different", "separate"} else complete
+    assert st.api_llm_trace_from_response(reply).response_metadata["stop_details"] == expected
+
+
+def test_sdk_wire_nested_details_stay_with_their_own_output_across_reordering():
+    def item(name, details):
+        return {"id": name, "content": [{"id": "block", "stop_details": details}]}
+
+    error = {"category": "client_error"}
+    expected = dict(error, explanation="timeout")
+    other = item("a", {"explanation": "not the same block"})
+    reply = SimpleNamespace(
+        output=[other, item("b", error)],
+        model_dump=lambda: {"output": [item("b", {"explanation": "timeout"}), other]},
+    )
+    assert st.api_llm_trace_from_response(reply).response_metadata["stop_details"] == expected
+
+
 def test_sdk_wire_reason_precedence_is_independent_of_position_grouping():
     tail = {"finish_reason": "length"}
     reply = SimpleNamespace(
@@ -837,6 +865,28 @@ def test_sdk_wire_dominant_category_is_not_evidence_of_complete_cost(tmp_path):
     assert actual["client_error_count"] == 1
     assert actual["total_tokens_count"] == 1
     assert actual["total_tokens"] is None
+
+
+def test_sdk_wire_legacy_sweep_must_not_train_from_an_obsolete_composite():
+    # A saved compact report retains the former trace composite in a second
+    # location, in addition to the comparison. Neither is reusable for training.
+    trace = {"label": "r", "count": 1, "total_tokens": 18, "route_score": .2}
+    sweep = {
+        "kind": "spiraltorch.api_llm_topos_sweep",
+        "labels": ["r"], "suites": {"r": {"traces": [
+            {"text": "", "finish_reason": "refusal", "usage": {"total_tokens": 18}},
+        ]}},
+        "comparison": {"runs": [trace], "winners": {"best_score": "r"}},
+    }
+    fresh = st.api_llm_topos_sweep_report(sweep)
+    rewards = st.api_llm_topos_sweep_route_rewards(sweep, profile="latency")
+    assert rewards == st.api_llm_topos_sweep_route_rewards(fresh, profile="latency")
+    assert fresh["selection_rows"][0]["trace_route_score"] is None
+    old = dict(fresh, comparison=sweep["comparison"], selection_rows=[
+        dict(fresh["selection_rows"][0], trace_route_score=.2),
+    ])
+    with pytest.raises(ValueError, match="regenerate.*sweep"):
+        st.api_llm_topos_sweep_route_rewards(old, profile="latency")
 
 
 def test_sdk_wire_report_comparison_never_resurrects_a_rejected_score(tmp_path):

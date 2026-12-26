@@ -1029,14 +1029,43 @@ def _named_record(views: list[Any]) -> list[list[Any]]:
     return [views] if views else []
 
 
-def _child_records(parents: Sequence[Any], key: str) -> Iterable[list[Any]]:
-    # A dump can filter or reorder a sequence. Walk each view in full,
-    # pairing only an item with its own dump, never by list position.
-    for parent in parents:
+def _ordered_views(records: Sequence[list[Any]]) -> list[tuple[Any, list[Any]]]:
+    return [(v, record) for record in records for v in record]
+
+
+def _child_records(
+    parents: Sequence[tuple[Any, list[Any]]], key: str,
+) -> tuple[list[list[Any]], list[tuple[Any, list[Any]]]]:
+    # Keep reason traversal in SDK order, independent of how stop details
+    # are paired. A partial dump can filter or reorder an entire sequence.
+    records: list[list[Any]] = []
+    ordered: list[tuple[Any, list[Any]]] = []
+    indexed: dict[tuple[int, str], list[tuple[int, list[Any]]]] = {}
+    for pos, (parent, parent_record) in enumerate(parents):
         items = _value(parent, key)
         if isinstance(items, Sequence) and not isinstance(items, (str, bytes, bytearray)):
             for item in items:
-                yield from _named_record(list(_sdk_views(item)))
+                for record in _named_record(list(_sdk_views(item))):
+                    records.append(record)
+                    ordered.extend((v, record) for v in record)
+                    ident = next((_value(v, "id") for v in record if _value(v, "id")), None)
+                    if isinstance(ident, str):
+                        indexed.setdefault((id(parent_record), ident), []).append((pos, record))
+    aliases: dict[int, list[Any]] = {}
+    for matches in indexed.values():
+        # A unique id under one parent is evidence of identity. Never
+        # splice different outputs, or two occurrences in the same list.
+        if len(matches) < 2 or len({pos for pos, _ in matches}) != len(matches):
+            continue
+        merged = [v for _, record in matches for v in record]
+        if len(_named_record(merged)) != 1:
+            continue
+        first = matches[0][1]
+        first[:] = merged
+        for _, record in matches[1:]:
+            aliases[id(record)] = first
+    unique = [record for record in records if id(record) not in aliases]
+    return unique, [(v, aliases.get(id(record), record)) for v, record in ordered]
 
 
 def _record_stop(views: Sequence[Any], *, envelope: bool) -> dict[str, Any]:
@@ -1082,9 +1111,11 @@ def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
             item for view in record for item in _sdk_views(_value(view, "message"))
         ])
     ]
-    nested.extend(_child_records(envelopes, "output"))
-    blocks = [child for parent in sources + nested for child in _child_records(parent, "content")]
-    records = sources + nested + blocks
+    outer = _ordered_views(sources)
+    messages = _ordered_views(nested)
+    outputs, output_order = _child_records(_ordered_views(roots), "output")
+    blocks, block_order = _child_records(outer + messages + output_order, "content")
+    records = sources + nested + outputs + blocks
     details = max(
         (_record_stop(record, envelope=len(choices) <= i < len(sources))
          for i, record in enumerate(records)),
@@ -1094,8 +1125,8 @@ def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
     reason = None
     refused = False
     failure = "incomplete" if details.get("category") == "client_error" else None
-    views = ((i < len(sources), v) for i, group in enumerate(records) for v in group)
-    for is_outer, item in views:
+    for i, (item, _) in enumerate(outer + messages + output_order + block_order):
+        is_outer = i < len(outer)
         if _value(item, "error") is not None:
             return "failed", details
         if _value(item, "incomplete_details") is not None:
@@ -5508,6 +5539,12 @@ def _topos_sweep_selection_contract(
 def _topos_sweep_report_or_self(payload: Mapping[str, Any]) -> Mapping[str, Any]:
     if payload.get("kind") == "spiraltorch.api_llm_topos_sweep":
         return api_llm_topos_sweep_report(payload)
+    comparison = _mapping_or_empty(payload.get("comparison"))
+    if _checked_trace_comparison(comparison) is not comparison:
+        # A compact report can contain only the first few responses.
+        # Its selection rows embed the old scores, and cannot be repaired
+        # from those previews before calling the Rust reward contract.
+        raise ValueError("uncertified trace costs: regenerate the report from the original sweep")
     return payload
 
 

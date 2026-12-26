@@ -55,5 +55,10 @@ are excluded, including saved ranks and profile recommendations. A missing
 best trace score is `None`, not zero. Recompute from the original JSONL
 when available rather than filling missing counts.
 
+Do not train from cached selection rows that include these old composites.
+The rewards API raises `ValueError` on such compact reports. Pass the original
+sweep to `api_llm_topos_sweep_report` first; its previews alone cannot recover
+the missing observations.
+
 Trace files can contain prompts, generated text and identifying metadata.
 Keep them private unless independently reviewed for disclosure.
