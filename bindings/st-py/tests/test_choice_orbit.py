@@ -392,6 +392,46 @@ def test_orbit_adapter_one_attempt_even_when_default_is_permissive(factory, fami
         assert evidence["observed_model"] == "resolved"
 
 
+@pytest.mark.parametrize("reply", [
+    {**_chat(), "type": "refusal"}, {**_messages(), "type": "refusal"},
+    _chat(type="refusal"), _chat_choice(type="refusal"),
+])
+def test_choice_non_answer_across_families(reply):
+    rt = runtime()
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert len(rt.traces) == 1
+    assert rt.summary()["refusal_count"] == 1
+    assert rt.summary()["completed_count"] == 0
+
+
+def test_choice_retained_single_use_context_survives_direct_recording():
+    rt = runtime()
+    rt.record_response(
+        completed(_PAIR), context_partials={"gradient": iter([1., 2., 3., 4.])}, clear=False,
+    )
+    answer = rt.call_choice_orbit(lambda _: completed(_PAIR), "?", ["x", "y"], max_calls=2)
+    assert [len(t.inference.fusion["sources"]) for t in answer.traces] == [3, 1]
+
+
+def test_choice_callback_reports_only_explicitly_requested_model():
+    def invoke(prompt, *, model="B"):
+        return {**completed(_PAIR), "model": model}
+
+    rt = runtime()
+    rt.model = "A"
+    for request in ({}, {"model": "A"}):
+        answer = rt.call_choice_orbit(
+            invoke, "?", ["x", "y"], max_calls=2, runtime_adapter={"request": request},
+        )
+        for trace in answer.traces:
+            info = trace.response_metadata["choice_orbit"]
+            assert info["requested_model"] == request.get("model")
+            assert info["observed_model"] == request.get("model", "B")
+            assert info["runtime_model"] == trace.model == "A"
+        assert st.ApiLLMChoiceOrbit.from_traces("?", ["x", "y"], answer.traces).scores == answer.scores
+
+
 def test_changes_in_observed_model_or_family_stop_even_with_fixed_runtime_label():
     for other in (completed(_PAIR), {**completed(_PAIR), "model": "other"}, {**_chat(), "model": "v1"}):
         rt = runtime()

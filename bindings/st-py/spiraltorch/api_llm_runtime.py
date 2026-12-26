@@ -989,6 +989,9 @@ def _observed_usage(event: Mapping[str, Any]) -> dict[str, float]:
 
 def _finish_reason_from_response(response: Any) -> str | None:
     choice = _first_choice(response)
+    if any(_value(item, "type") == "refusal" or _value(item, "refusal")
+           for item in (response, choice, _value(choice, "message"))):
+        return "refusal"
     for source in (choice, response):
         for key in ("finish_reason", "stop_reason", "status"):
             value = _value(source, key)

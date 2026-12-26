@@ -66,14 +66,19 @@ The expected response is one completed JSON object with exactly the displayed
 letter keys and integer weights 0–100, at least one positive. These are
 **reported weights**, not provider probabilities. With a custom callback
 return an SDK-style response, e.g. `{"output_text": text, "status": "completed"}`.
+For structured Responses output, a single completed assistant message must
+contain one output-text block. Split answers and refusals are not scored.
 Do not put the answer key in the prompt or adapter.
 
 Use `ApiLLMChoiceOrbit.from_traces(question, choices, result.traces)` or
 `ApiLLMChoiceOrbit.from_events(question, choices, events)` for a contiguous
 slice from `load_api_llm_trace_events`. Supply the same `mirrored` setting and
 any original context adapter and `context_prompt=True` when used. Orbit traces
-store the **effective user prompt** and record requested and observed model
-names separately (a provider may resolve an alias). Replay checks the run,
+store the **effective user prompt** and distinguish the runtime label, the
+requested model, and the observed model (a provider may resolve an alias).
+For a custom callback only an explicit `model` argument is a request;
+SpiralTorch cannot inspect the callback's internal defaults. Older receipts
+could record the runtime label as the request. Replay checks the run,
 prompt and text digests, endpoint family and model consistency. It reconstructs
 the decision, not a posterior, wire request or proof of authenticity. A
 partial mirror run cannot be replayed as a complete forward-only run. Bare

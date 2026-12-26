@@ -42,6 +42,7 @@ def _answer_family(response: Any) -> str | None:
     def valid(item: Any) -> bool:
         return (
             get(item, "status") in (None, "completed")
+            and get(item, "type") not in ("refusal", "function_call", "tool_use", "tool_call")
             and get(item, "finish_reason") in (None, "stop")
             and get(item, "stop_reason") in (None, "end_turn", "stop_sequence")
             and not any(get(item, key) for key in (
@@ -49,7 +50,7 @@ def _answer_family(response: Any) -> str | None:
             ))
         )
 
-    if not valid(response):
+    if not valid(response) or get(response, "role", "assistant") != "assistant":
         return None
     output = get(response, "output")
     choices = get(response, "choices")
@@ -88,11 +89,8 @@ def _answer_family(response: Any) -> str | None:
             return "messages"
         return None
 
-    if (
-        get(response, "status") != "completed"
-        or get(response, "role", "assistant") != "assistant"
-        or get(response, "type") not in (None, "response", "message", "output_text")
-    ):
+    if (get(response, "status") != "completed"
+            or get(response, "type") not in (None, "response", "message", "output_text")):
         return None
     if output is None:
         return "responses" if matches(direct, responses=True) else None
@@ -124,7 +122,7 @@ def _digest(text: str) -> str:
 
 def receipt(
     response: Any, prompt: str, *, run: str, endpoint: str, model: str | None,
-    view: int, planned: int, mirrored: bool,
+    runtime_model: str | None, view: int, planned: int, mirrored: bool,
 ) -> dict[str, Any]:
     from .api_llm_runtime import _value, api_llm_text_from_response
 
@@ -134,6 +132,7 @@ def receipt(
         "planned": planned,
         "mirrored": mirrored,
         "endpoint": endpoint,
+        "runtime_model": runtime_model,
         "requested_model": model,
         "observed_model": _value(response, "model"),
         "answer_family": _answer_family(response),
@@ -160,16 +159,20 @@ def evidence(trace: ApiLLMTrace, view: int, planned: int, mirrored: bool) -> tup
     if family not in ("responses", "chat", "messages") or endpoint not in (family, "callback"):
         raise ValueError("incomplete or contradictory choice envelope")
     requested, observed = entry["requested_model"], entry["observed_model"]
+    # Older receipts did not distinguish a callback's runtime label.
+    runtime_model = entry.get("runtime_model")
     if (
         not isinstance(run, str) or not run
-        or any(m is not None and (not isinstance(m, str) or not m.strip()) for m in (requested, observed))
+        or any(m is not None and (not isinstance(m, str) or not m.strip())
+               for m in (runtime_model, requested, observed))
+        or (requested is not None and runtime_model is not None and requested != runtime_model)
         or (requested is None and endpoint != "callback")
-        or trace.model != (requested or observed)
+        or trace.model != (requested or runtime_model or observed)
         or not isinstance(trace.prompt, str) or _digest(trace.prompt) != entry.get("prompt_sha256")
         or not isinstance(trace.text, str) or _digest(trace.text) != entry.get("text_sha256")
     ):
         raise ValueError("inconsistent choice evidence")
-    return run, endpoint, family, requested, observed, trace.provider
+    return run, endpoint, family, runtime_model, requested, observed, trace.provider
 
 
 def event_trace(event: Mapping[str, Any]) -> ApiLLMTrace:

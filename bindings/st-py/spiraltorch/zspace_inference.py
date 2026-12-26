@@ -2926,8 +2926,9 @@ class ZSpaceInferencePipeline:
         self, partials: Sequence[ZSpacePartialBundle], *, clear: bool,
     ) -> ZSpaceInference:
         start = len(self._partials)
-        self._partials.extend(partials)
         try:
+            for bundle in partials:
+                self.add_partial(bundle)
             return self.infer(clear=clear)
         except Exception:
             del self._partials[start:]
