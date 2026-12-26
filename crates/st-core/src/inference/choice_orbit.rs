@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod orientation;
+mod supervision;
 pub use orientation::OrientationContrast;
+pub use supervision::{ChoiceOrbitPenalty, ChoiceOrbitPenaltyRequest, ChoiceOrbitSupervision};
 
 pub const MAX_ORBIT_SIZE: usize = 64;
 pub const CHOICE_ORBIT_VERSION: &str = "spiraltorch.choice_orbit.v1";
@@ -31,6 +33,10 @@ pub enum ChoiceOrbitError {
     Size,
     #[error("a two-orientation orbit needs 3..=32 choices")]
     DihedralSize,
+    #[error("canonical target must be an in-range choice ID")]
+    Target,
+    #[error("consistency and alignment must be finite nonnegative weights within f32 range")]
+    Weight,
     #[error("view {0} must map each slot to a different in-range choice")]
     Permutation(usize),
     #[error("expected one score per slot and one row per view")]
@@ -94,15 +100,19 @@ pub struct ChoiceOrbit {
 
 impl ChoiceOrbitRequest {
     pub fn evaluate(self) -> Result<ChoiceOrbitReadout, ChoiceOrbitError> {
-        let plan = match self.orders {
-            Some(orders) => ChoiceOrbit::new(orders)?,
-            None => ChoiceOrbit::cyclic(self.rows.len())?,
-        };
+        let plan = ChoiceOrbit::resolve(self.orders, self.rows.len())?;
         plan.readout(&self.rows, self.input)
     }
 }
 
 impl ChoiceOrbit {
+    fn resolve(orders: Option<Vec<Vec<usize>>>, views: usize) -> Result<Self, ChoiceOrbitError> {
+        match orders {
+            Some(orders) => Self::new(orders),
+            None => Self::cyclic(views),
+        }
+    }
+
     pub fn cyclic(size: usize) -> Result<Self, ChoiceOrbitError> {
         check_size(size)?;
         Self::new(
@@ -265,17 +275,22 @@ impl ChoiceOrbit {
     }
 
     fn pullback(&self, roots: &[Vec<f64>], mean: &[f64]) -> Vec<Vec<f64>> {
-        // d sqrt(softmax(z)) removes the radial component of the residual.
+        self.root_pullback(roots, |id, x| x - mean[id])
+    }
+
+    // d sqrt(softmax(z)) removes the radial component. The callback gives
+    // half the root cotangent before the mean reduction over views.
+    fn root_pullback(&self, roots: &[Vec<f64>], half: impl Fn(usize, f64) -> f64) -> Vec<Vec<f64>> {
         roots
             .iter()
             .zip(&self.orders)
             .map(|(root, order)| {
-                let radial: f64 = root.iter().zip(mean).map(|(x, m)| x * (x - m)).sum();
+                let radial: f64 = root.iter().enumerate().map(|(i, &x)| x * half(i, x)).sum();
                 order
                     .iter()
                     .map(|&id| {
                         let x = root[id];
-                        x * ((x - mean[id]) - radial * x) / roots.len() as f64
+                        x * (half(id, x) - radial * x) / roots.len() as f64
                     })
                     .collect()
             })

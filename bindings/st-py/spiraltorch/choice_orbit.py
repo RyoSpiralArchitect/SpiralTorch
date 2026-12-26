@@ -59,6 +59,26 @@ def zspace_choice_orbit(
     )
 
 
+def choice_orbit_penalty(
+    logits: Sequence[Sequence[float]],
+    target: int,
+    *,
+    consistency: float,
+    alignment: float,
+    orders: Sequence[Sequence[int]] | None = None,
+) -> dict[str, Any]:
+    """Local additive penalty and its derivative, not cross-entropy.
+
+    Supply one example with a logit row per presentation in display order.
+    The target here is the original canonical index, unlike the per-display
+    slot targets of nn.ChoiceOrbitCrossEntropy. No provider is called.
+    """
+    return _native("_choice_orbit_penalty")({
+        "logits": logits, "target": target, "orders": orders,
+        "consistency": consistency, "alignment": alignment,
+    })
+
+
 def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = dict(pairs)
     if len(result) != len(pairs):

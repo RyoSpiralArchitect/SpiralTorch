@@ -147,7 +147,8 @@ pub use lightning::{
     LightningStage, LightningStageReport, SpiralLightning,
 };
 pub use loss::{
-    CategoricalCrossEntropy, CrossEntropyWithLogits, HyperbolicCrossEntropy, Loss, MeanSquaredError,
+    CategoricalCrossEntropy, ChoiceOrbitCrossEntropy, CrossEntropyWithLogits,
+    HyperbolicCrossEntropy, Loss, MeanSquaredError,
 };
 pub use module::{Module, Parameter};
 pub use optim::{

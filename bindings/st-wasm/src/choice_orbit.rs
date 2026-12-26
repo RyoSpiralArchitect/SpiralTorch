@@ -2,12 +2,13 @@
 
 use crate::utils::bounded_json_value_from_str;
 use st_core::inference::choice_orbit::{
-    ChoiceOrbitReadout, ChoiceOrbitRequest, ORBIT_MAX_BYTES, ORBIT_MAX_DEPTH, ORBIT_MAX_NODES,
+    ChoiceOrbitPenalty, ChoiceOrbitPenaltyRequest, ChoiceOrbitReadout, ChoiceOrbitRequest,
+    ORBIT_MAX_BYTES, ORBIT_MAX_DEPTH, ORBIT_MAX_NODES,
 };
 
 const CONTEXT: &str = "choice orbit";
 
-pub fn zspace_choice_orbit_from_json(text: &str) -> Result<ChoiceOrbitReadout, String> {
+fn orbit_request<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     let value = bounded_json_value_from_str(
         text,
         ORBIT_MAX_BYTES,
@@ -18,8 +19,19 @@ pub fn zspace_choice_orbit_from_json(text: &str) -> Result<ChoiceOrbitReadout, S
     if !value.is_object() {
         return Err("choice orbit requires an object".into());
     }
-    let request: ChoiceOrbitRequest = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    request.evaluate().map_err(|e| e.to_string())
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+pub fn zspace_choice_orbit_from_json(text: &str) -> Result<ChoiceOrbitReadout, String> {
+    orbit_request::<ChoiceOrbitRequest>(text)?
+        .evaluate()
+        .map_err(|e| e.to_string())
+}
+
+pub fn choice_orbit_penalty_from_json(text: &str) -> Result<ChoiceOrbitPenalty, String> {
+    orbit_request::<ChoiceOrbitPenaltyRequest>(text)?
+        .evaluate()
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -55,8 +67,7 @@ mod web {
         serde_json::to_string(&result).map_err(js_error)
     }
 
-    #[wasm_bindgen(js_name = zspaceChoiceOrbitObject)]
-    pub fn zspace_choice_orbit_object(request: &JsValue) -> Result<JsValue, JsValue> {
+    fn snapshot_request(request: &JsValue) -> Result<JsString, JsValue> {
         let snapshot = snapshot_json_compatible_js_value(
             request,
             ORBIT_MAX_BYTES,
@@ -64,8 +75,24 @@ mod web {
             ORBIT_MAX_DEPTH,
             CONTEXT,
         )?;
-        let text = JSON::stringify(&snapshot)?;
-        json_to_js_value(&zspace_choice_orbit_json(&text)?)
+        JSON::stringify(&snapshot)
+    }
+
+    #[wasm_bindgen(js_name = zspaceChoiceOrbitObject)]
+    pub fn zspace_choice_orbit_object(request: &JsValue) -> Result<JsValue, JsValue> {
+        json_to_js_value(&zspace_choice_orbit_json(&snapshot_request(request)?)?)
+    }
+
+    #[wasm_bindgen(js_name = choiceOrbitPenaltyJson)]
+    pub fn choice_orbit_penalty_json(request: &JsString) -> Result<String, JsValue> {
+        let text = bounded_json_string_from_js(request, ORBIT_MAX_BYTES, CONTEXT)?;
+        let result = choice_orbit_penalty_from_json(&text).map_err(js_error)?;
+        serde_json::to_string(&result).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = choiceOrbitPenaltyObject)]
+    pub fn choice_orbit_penalty_object(request: &JsValue) -> Result<JsValue, JsValue> {
+        json_to_js_value(&choice_orbit_penalty_json(&snapshot_request(request)?)?)
     }
 }
 
@@ -86,5 +113,16 @@ mod tests {
         let result = zspace_choice_orbit_from_json(r#"{"rows":[[1,0],[0,1]]}"#).unwrap();
         assert_eq!(result.selected, Some(0));
         assert_eq!(result.probabilities, [1.0, 0.0]);
+    }
+
+    #[test]
+    fn supervision_cannot_leak_into_the_readout() {
+        let request = r#"{"logits":[[1,2],[2,1]],"target":0,"consistency":1,"alignment":1}"#;
+        assert!(zspace_choice_orbit_from_json(request).is_err());
+        let loss = choice_orbit_penalty_from_json(request).unwrap();
+        assert_eq!(loss.dispersion, 0.0);
+        assert!(loss.logit_gradient[0][0] < 0.0);
+        assert!(choice_orbit_penalty_from_json(&request.replace("target", "label")).is_err());
+        assert!(choice_orbit_penalty_from_json(&request.replace("0,", "0,\"target\":1,")).is_err());
     }
 }

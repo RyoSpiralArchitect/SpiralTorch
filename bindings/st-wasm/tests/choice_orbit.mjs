@@ -10,8 +10,10 @@ if (typeof mod.default === 'function') {
     const binary = new URL(specifier.href.replace(/\.js$/, '_bg.wasm'));
     await mod.default({ module_or_path: readFileSync(binary) });
 }
-const { choiceOrbitOrders, dihedralChoiceOrbitOrders, zspaceChoiceOrbitObject: evaluate, zspaceChoiceOrbitJson } =
-    typeof mod.default === 'object' ? mod.default : mod;
+const {
+    choiceOrbitOrders, dihedralChoiceOrbitOrders, zspaceChoiceOrbitObject: evaluate,
+    zspaceChoiceOrbitJson, choiceOrbitPenaltyObject: penalty, choiceOrbitPenaltyJson,
+} = typeof mod.default === 'object' ? mod.default : mod;
 
 const orders = choiceOrbitOrders(3);
 assert.deepEqual(orders, [[0, 1, 2], [1, 2, 0], [2, 0, 1]]);
@@ -74,4 +76,26 @@ const snapshot = evaluate({ get rows() { reads += 1; return reads === 1 ? first 
 assert.deepEqual(snapshot, split);
 assert.equal(reads, 1);
 assert.throws(() => evaluate({ get rows() { throw new Error('unavailable'); } }));
-console.log('Choice orbit: checked rotations, abstention, pullback and input guards.');
+const train = {logits: request.rows, orders: request.orders, target: 2, consistency: .5, alignment: .75};
+const supervised = penalty(train);
+assert.deepEqual(supervised, JSON.parse(choiceOrbitPenaltyJson(JSON.stringify(train))));
+assert.equal(supervised.dispersion, evaluate(request).dispersion);
+assert.ok(Math.abs(supervised.target_hellinger - (1 - Math.sqrt(evaluate(request).probabilities[2]))) < 1e-14);
+for (const [view, row] of supervised.logit_gradient.entries()) {
+    for (const [slot, value] of row.entries()) {
+        const sample = delta => {
+            const logits = train.logits.map(r => [...r]);
+            logits[view][slot] += delta;
+            return penalty({ ...train, logits }).penalty;
+        };
+        assert.ok(Math.abs((sample(1e-5) - sample(-1e-5)) / 2e-5 - value) < 1e-9);
+    }
+}
+const wrong = { logits: [[3, -1], [-1, 3]], target: 1, consistency: 1, alignment: 0 };
+assert.equal(penalty(wrong).penalty, 0);
+assert.ok(penalty({ ...wrong, alignment: 1 }).logit_gradient[0][1] < 0);
+assert.throws(() => evaluate({...request, target: 1}));
+for (const target of [-1, 3, 0.1, true, '1']) assert.throws(() => penalty({...train, target}));
+for (const consistency of [-1, NaN, Infinity, false]) assert.throws(() => penalty({...train, consistency}));
+assert.throws(() => choiceOrbitPenaltyJson('{"target":0,"target":1}'));
+console.log('Choice orbit: checked rotations, abstention, supervised and dispersion gradients, input guards.');
