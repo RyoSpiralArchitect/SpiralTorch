@@ -15,6 +15,9 @@ use super::zspace_coherence::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod orientation;
+pub use orientation::OrientationContrast;
+
 pub const MAX_ORBIT_SIZE: usize = 64;
 pub const CHOICE_ORBIT_VERSION: &str = "spiraltorch.choice_orbit.v1";
 // Two bounded 64 x 64 matrices plus their row containers and the envelope.
@@ -26,6 +29,8 @@ pub const ORBIT_MAX_DEPTH: u32 = 4;
 pub enum ChoiceOrbitError {
     #[error("choice orbit needs 2..=64 views and 2..=64 choices")]
     Size,
+    #[error("a two-orientation orbit needs 3..=32 choices")]
+    DihedralSize,
     #[error("view {0} must map each slot to a different in-range choice")]
     Permutation(usize),
     #[error("expected one score per slot and one row per view")]
@@ -69,6 +74,11 @@ pub struct ChoiceOrbitReadout {
     pub margin: f64,
     pub arithmetic: Vec<f64>,
     pub arithmetic_selected: Option<usize>,
+    /// Canonical vote counts iff every weight row has exactly one positive slot.
+    /// In this case the readout squares vote counts and cannot change their ranking.
+    pub point_mass_votes: Option<Vec<usize>>,
+    /// Present only for one full cycle in both directions. Not a correctness check.
+    pub orientation: Option<OrientationContrast>,
     /// Mean squared chord distance to the *unprojected* mean root.
     pub dispersion: f64,
     /// d(dispersion)/d(logits), in the original display order. Never an API gradient.
@@ -136,8 +146,7 @@ impl ChoiceOrbit {
     ) -> Result<ChoiceOrbitReadout, ChoiceOrbitError> {
         let roots = self.transport(rows, input)?;
         let mean = average(&roots, |x| x);
-        let energy: f64 = mean.iter().map(|x| x * x).sum();
-        let probabilities: Vec<_> = mean.iter().map(|x| x * x / energy).collect();
+        let (probabilities, energy) = project(&mean);
         let (selected, margin) = decide(&probabilities);
         let arithmetic = average(&roots, |x| x * x);
         let views = roots.len() as f64;
@@ -174,10 +183,34 @@ impl ChoiceOrbit {
             margin,
             arithmetic_selected: decide(&arithmetic).0,
             arithmetic,
+            point_mass_votes: self.point_mass_votes(rows, input),
+            orientation: self.orientation_contrast(&roots, selected),
             dispersion,
             logit_gradient: (input == ChoiceInput::Logits).then(|| self.pullback(&roots, &mean)),
             coherence,
         })
+    }
+
+    fn point_mass_votes(&self, rows: &[Vec<f64>], input: ChoiceInput) -> Option<Vec<usize>> {
+        if input != ChoiceInput::Weights {
+            return None;
+        }
+        let mut votes = vec![0; self.orders[0].len()];
+        for (row, order) in rows.iter().zip(&self.orders) {
+            let mut positive = row.iter().enumerate().filter(|(_, x)| **x > 0.0);
+            let (slot, _) = positive.next()?;
+            if positive.next().is_some() {
+                return None;
+            }
+            votes[order[slot]] += 1;
+        }
+        Some(votes)
+    }
+
+    /// Compute the agreement penalty alone, without a pullback or diagnostics.
+    pub fn dispersion(&self, logits: &[Vec<f64>]) -> Result<f64, ChoiceOrbitError> {
+        let roots = self.transport(logits, ChoiceInput::Logits)?;
+        Ok(spread(&roots, &average(&roots, |x| x)))
     }
 
     /// Label-free addend for a supervised objective; agreement alone admits collapse.
@@ -258,9 +291,18 @@ fn check_size(size: usize) -> Result<(), ChoiceOrbitError> {
 }
 
 fn average(roots: &[Vec<f64>], transform: impl Fn(f64) -> f64) -> Vec<f64> {
+    // Equal aligned rows have exactly zero dispersion and cotangent.
+    if roots[1..].iter().all(|row| row == &roots[0]) {
+        return roots[0].iter().copied().map(transform).collect();
+    }
     (0..roots[0].len())
         .map(|i| roots.iter().map(|row| transform(row[i])).sum::<f64>() / roots.len() as f64)
         .collect()
+}
+
+fn project(mean: &[f64]) -> (Vec<f64>, f64) {
+    let energy = mean.iter().map(|x| x * x).sum::<f64>();
+    (mean.iter().map(|x| x * x / energy).collect(), energy)
 }
 
 fn spread(roots: &[Vec<f64>], mean: &[f64]) -> f64 {

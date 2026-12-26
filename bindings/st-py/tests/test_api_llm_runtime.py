@@ -499,6 +499,24 @@ def test_api_llm_runtime_owns_one_gradient_dimension_contract() -> None:
         runtime.record_response(_chat_response(), gradient_dim=4)
 
 
+def test_request_only_adapters_and_single_pass_sequences():
+    rt = st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False)
+    calls = []
+
+    def invoke(prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        return _chat_response()
+
+    adapter = {"request": {"temperature": 0.2}}
+    rt.call(invoke, "one", runtime_adapter=iter([adapter]))
+    rt.run_prompts(["two", "three"], invoke, runtime_adapter=iter([adapter]), temperature=0.1)
+    assert calls == [("one", {"temperature": 0.2}), ("two", {"temperature": 0.1}),
+                     ("three", {"temperature": 0.1})]
+    with pytest.raises(TypeError, match="request must be a mapping"):
+        rt.call(invoke, "bad", runtime_adapter={"request": 42})
+    assert len(calls) == 3
+
+
 def test_api_llm_runtime_blends_wasm_context_partials_for_each_prompt() -> None:
     context = st.api_llm_wasm_context_partials(_canvas_wasm_report(), gradient_dim=4)
     runtime = st.ApiLLMZSpaceRuntime(

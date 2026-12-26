@@ -810,7 +810,12 @@ from .imaginary_time_schrodinger import zspace_imaginary_time_schrodinger
 from .temperature_control import zspace_temperature_control
 
 from .choice_orbit import (
-    ApiLLMChoiceOrbit, choice_orbit_orders, choice_orbit_prompts, zspace_choice_orbit,
+    ApiLLMChoiceOrbit,
+    ChoiceOrbitView,
+    choice_orbit_orders,
+    choice_orbit_prompts,
+    choice_orbit_views,
+    zspace_choice_orbit,
 )
 from .api_llm_runtime import (
     ApiLLMTrace,
@@ -2031,7 +2036,8 @@ _EXTRAS = [
     "scalar_scale_stack_partial","scalar_scale_stack_probe",
     "semantic_scale_stack_partial","semantic_scale_stack_probe",
     "ApiLLMTrace","ApiLLMZSpaceRuntime",
-    "ApiLLMChoiceOrbit", "choice_orbit_orders", "choice_orbit_prompts", "zspace_choice_orbit",
+    "ApiLLMChoiceOrbit", "ChoiceOrbitView", "choice_orbit_orders", "choice_orbit_prompts",
+    "choice_orbit_views", "zspace_choice_orbit",
     "api_llm_geometry_context_partials",
     "api_llm_zspace_inference_distortion_adapter",
     "api_llm_partial_from_response","api_llm_text_from_response",

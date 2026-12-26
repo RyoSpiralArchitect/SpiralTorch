@@ -10,7 +10,7 @@ if (typeof mod.default === 'function') {
     const binary = new URL(specifier.href.replace(/\.js$/, '_bg.wasm'));
     await mod.default({ module_or_path: readFileSync(binary) });
 }
-const { choiceOrbitOrders, zspaceChoiceOrbitObject: evaluate, zspaceChoiceOrbitJson } =
+const { choiceOrbitOrders, dihedralChoiceOrbitOrders, zspaceChoiceOrbitObject: evaluate, zspaceChoiceOrbitJson } =
     typeof mod.default === 'object' ? mod.default : mod;
 
 const orders = choiceOrbitOrders(3);
@@ -23,6 +23,8 @@ assert.equal(split.balanced, true);
 assert.equal(split.selected, null);
 assert.equal(split.arithmetic_selected, null);
 assert.equal(split.logit_gradient, null);
+assert.deepEqual(split.point_mass_votes, [1, 1, 1]);
+assert.equal(split.orientation, null);
 assert.ok(Math.abs(split.dispersion - 2 / 3) < 1e-14);
 const repeated = evaluate({ rows: first, orders: Array(3).fill(orders[0]) });
 assert.equal(repeated.balanced, false);
@@ -31,6 +33,19 @@ const aligned = evaluate({ rows: [[0, 1, 0], [1, 0, 0], [0, 0, 1]] });
 assert.deepEqual(aligned.probabilities, [0, 1, 0]);
 assert.equal(aligned.selected, 1);
 assert.equal(aligned.dispersion, 0);
+
+const both = dihedralChoiceOrbitOrders(3);
+assert.deepEqual(both, [...orders, [0, 2, 1], [2, 1, 0], [1, 0, 2]]);
+const reversal = evaluate({ orders: both, rows: both.map((order, view) =>
+    order.map(id => (view < 3 ? [70, 65, 26] : [58, 77, 26])[id])) });
+assert.equal(reversal.orientation.forward_selected, 0);
+assert.equal(reversal.orientation.reverse_selected, 1);
+assert.equal(reversal.orientation.stable_selected, null);
+assert.equal(reversal.orientation.within, 0);
+assert.ok(Math.abs(reversal.dispersion - reversal.orientation.between) < 1e-14);
+assert.equal(reversal.point_mass_votes, null);
+assert.throws(() => dihedralChoiceOrbitOrders(2));
+assert.throws(() => dihedralChoiceOrbitOrders(33));
 
 const request = { input: 'logits', orders: [[0, 2, 1], [1, 0, 2]], rows: [[2.3, -.8, .2], [.1, 2, -.7]] };
 const grad = evaluate(request).logit_gradient;

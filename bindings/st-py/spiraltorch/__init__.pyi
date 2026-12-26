@@ -11,8 +11,10 @@ from .optim import Amegagrad, amegagrad
 from . import byte_corpus_runs as byte_corpus_runs
 from .choice_orbit import (
     ApiLLMChoiceOrbit as ApiLLMChoiceOrbit,
+    ChoiceOrbitView as ChoiceOrbitView,
     choice_orbit_orders as choice_orbit_orders,
     choice_orbit_prompts as choice_orbit_prompts,
+    choice_orbit_views as choice_orbit_views,
     zspace_choice_orbit as zspace_choice_orbit,
 )
 from .byte_corpus_runs import (
@@ -7541,6 +7543,7 @@ class ApiLLMZSpaceRuntime:
         choices: Sequence[str],
         *,
         max_calls: int,
+        mirrored: bool = ...,
         runtime_adapter: Any = ...,
         context_prompt: bool = ...,
     ) -> ApiLLMChoiceOrbit: ...

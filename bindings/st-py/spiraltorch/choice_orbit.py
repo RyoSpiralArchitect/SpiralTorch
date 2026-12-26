@@ -27,11 +27,17 @@ def _native(name: str) -> Callable[..., Any]:
     return op
 
 
-def choice_orbit_orders(size: int) -> list[list[int]]:
-    """Return all left rotations. Each entry maps display slot to canonical index."""
+def choice_orbit_orders(size: int, *, mirrored: bool = False) -> list[list[int]]:
+    """Return left rotations and optionally those of the reversed ring.
+
+    Each entry maps display slot to canonical index. The ordinary plan has
+    2..64 choices; mirrored plans have 3..32 choices with two cycles.
+    """
     if type(size) is not int:
         raise TypeError("size must be an integer")
-    return _native("_choice_orbit_orders")(size)
+    if type(mirrored) is not bool:
+        raise TypeError("mirrored must be a bool")
+    return _native("_choice_orbit_orders")(size, mirrored=mirrored)
 
 
 def zspace_choice_orbit(
@@ -44,8 +50,9 @@ def zspace_choice_orbit(
 
     Provide lists or tuples, one per view. Without orders, supply one view per
     choice in choice_orbit_orders order. With explicit permutations repeated
-    views count repeatedly. Ties abstain (selected=None). Only "logits" yields
-    d(dispersion)/d(rows), not a gradient through a hosted model.
+    views count repeatedly. For the same three options displayed three times
+    WITHOUT rotation pass orders=[[0, 1, 2]] * 3. Ties abstain (selected=None).
+    Only "logits" yields d(dispersion)/d(rows), not a hosted-model gradient.
     """
     return _native("_zspace_choice_orbit")(
         {"rows": rows, "orders": orders, "input": input_kind}
@@ -79,6 +86,15 @@ def _scores(trace: ApiLLMTrace, labels: str) -> tuple[int, ...]:
 
 
 @dataclass(frozen=True)
+class ChoiceOrbitView:
+    """One local presentation, without having to parse the model-facing text."""
+
+    order: tuple[int, ...]
+    displayed: tuple[str, ...]
+    prompt: str
+
+
+@dataclass(frozen=True)
 class ApiLLMChoiceOrbit:
     """One completed experiment. All indices in the decision refer to choices."""
 
@@ -93,6 +109,8 @@ class ApiLLMChoiceOrbit:
         question: str,
         choices: Sequence[str],
         traces: Sequence[ApiLLMTrace],
+        *,
+        mirrored: bool = False,
     ) -> ApiLLMChoiceOrbit:
         """Replay recorded views in cyclic order without a provider call.
 
@@ -100,19 +118,27 @@ class ApiLLMChoiceOrbit:
         authenticity of a remote response. The caller owns request options.
         """
         options = _options(question, choices)
-        prompts = choice_orbit_prompts(question, options)
-        if len(traces) != len(prompts):
-            raise ValueError("one trace is required for each choice presentation")
+        views = choice_orbit_views(question, options, mirrored=mirrored)
         captured = tuple(traces)
+        if len(captured) != len(views):
+            raise ValueError("one trace is required for each choice presentation")
         scores = tuple(
-            _checked_scores(trace, view, prompts, captured[0])
-            for view, trace in enumerate(captured)
+            _checked_scores(trace, index, views[index], captured[0])
+            for index, trace in enumerate(captured)
         )
-        return cls(options, scores, captured, zspace_choice_orbit(scores))
+        readout = zspace_choice_orbit(scores, orders=[v.order for v in views])
+        return cls(options, scores, captured, readout)
 
     @property
     def choice(self) -> str | None:
         index = self.readout["selected"]
+        return None if index is None else self.choices[index]
+
+    @property
+    def orientation_choice(self) -> str | None:
+        """Only return a winner supported by both orientations, if measured."""
+        contrast = self.readout["orientation"]
+        index = contrast["stable_selected"] if contrast is not None else None
         return None if index is None else self.choices[index]
 
     def partial(self) -> ZSpacePartialBundle:
@@ -135,6 +161,8 @@ def _options(question: str, choices: Sequence[str]) -> tuple[str, ...]:
     if not 2 <= len(choices) <= len(ascii_uppercase):
         raise ValueError("provide 2..26 choices")
     options = tuple(choices)
+    if not 2 <= len(options) <= len(ascii_uppercase):
+        raise ValueError("provide 2..26 choices")
     if any(not isinstance(c, str) or not c.strip() for c in options):
         raise ValueError("each choice must be a nonempty string")
     if len({c.strip() for c in options}) != len(options):
@@ -142,37 +170,48 @@ def _options(question: str, choices: Sequence[str]) -> tuple[str, ...]:
     return options
 
 
-def choice_orbit_prompts(question: str, choices: Sequence[str]) -> tuple[str, ...]:
-    """Preview exactly the unconditioned prompts without invoking a provider."""
+def choice_orbit_views(
+    question: str, choices: Sequence[str], *, mirrored: bool = False,
+) -> tuple[ChoiceOrbitView, ...]:
+    """Prepare 2..26 labeled options for a local scorer or hosted prompts."""
     options = _options(question, choices)
-    orders = choice_orbit_orders(len(options))
+    orders = choice_orbit_orders(len(options), mirrored=mirrored)
     labels = ascii_uppercase[:len(options)]
-    prompts = []
+    views = []
     for order in orders:
-        display = {label: options[i] for label, i in zip(labels, order)}
-        prompts.append(
+        displayed = tuple(options[i] for i in order)
+        display = dict(zip(labels, displayed))
+        prompt = (
             question + "\nChoices: " + json.dumps(display, ensure_ascii=False)
             + "\nReturn only a JSON object with exactly those letter keys. "
             "Give each choice an integer plausibility weight from 0 to 100. "
             "At least one weight must be positive. Higher means more plausible."
         )
-    return tuple(prompts)
+        views.append(ChoiceOrbitView(tuple(order), displayed, prompt))
+    return tuple(views)
+
+
+def choice_orbit_prompts(
+    question: str, choices: Sequence[str], *, mirrored: bool = False,
+) -> tuple[str, ...]:
+    """Preview the unconditioned prompts without invoking a provider."""
+    return tuple(v.prompt for v in choice_orbit_views(question, choices, mirrored=mirrored))
 
 
 def _checked_scores(
     trace: ApiLLMTrace,
-    view: int,
-    prompts: tuple[str, ...],
+    index: int,
+    view: ChoiceOrbitView,
     first: ApiLLMTrace,
 ) -> tuple[int, ...]:
-    if trace.prompt != prompts[view]:
-        raise ValueError(f"choice prompt mismatch at view {view}")
+    if trace.prompt != view.prompt:
+        raise ValueError(f"choice prompt mismatch at view {index}")
     if (trace.provider, trace.model) != (first.provider, first.model):
-        raise ValueError(f"choice provider or model changed at view {view}")
+        raise ValueError(f"choice provider or model changed at view {index}")
     try:
-        return _scores(trace, ascii_uppercase[:len(prompts)])
+        return _scores(trace, ascii_uppercase[:len(view.displayed)])
     except ValueError as exc:
-        raise ValueError(f"invalid choice response at view {view}: {exc}") from exc
+        raise ValueError(f"invalid choice response at view {index}: {exc}") from exc
 
 
 def _run_choice_orbit(
@@ -182,24 +221,31 @@ def _run_choice_orbit(
     choices: Sequence[str],
     *,
     max_calls: int,
+    mirrored: bool,
     runtime_adapter: Any,
     context_prompt: bool,
 ) -> ApiLLMChoiceOrbit:
+    from .api_llm_runtime import _runtime_call_inputs
+
     options = _options(question, choices)
-    if type(max_calls) is not int or max_calls < len(options):
+    views = choice_orbit_views(question, options, mirrored=mirrored)
+    if type(max_calls) is not int or max_calls < len(views):
         raise ValueError("max_calls must cover the entire orbit")
+    bundles, request = _runtime_call_inputs(None, runtime_adapter, {})
+    if {"prompt", "input", "messages"} & request.keys():
+        raise ValueError("choice adapter must not override the presentation")
     _native("_zspace_choice_orbit")
-    prompts = choice_orbit_prompts(question, options)
     traces = []
     rows = []
-    for view, prompt in enumerate(prompts):
+    for index, view in enumerate(views):
         trace = runtime.call(
             invoke,
-            prompt,
-            runtime_adapter=runtime_adapter,
+            view.prompt,
+            context_partials=bundles,
+            runtime_adapter={"request": request},
             context_prompt=context_prompt,
         )
         traces.append(trace)
-        rows.append(_checked_scores(trace, view, prompts, traces[0]))
-    readout = zspace_choice_orbit(rows)
+        rows.append(_checked_scores(trace, index, view, traces[0]))
+    readout = zspace_choice_orbit(rows, orders=[v.order for v in views])
     return ApiLLMChoiceOrbit(options, tuple(rows), tuple(traces), readout)

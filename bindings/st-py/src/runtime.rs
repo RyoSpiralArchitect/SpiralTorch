@@ -28,8 +28,14 @@ use st_core::runtime::topos_route_policy::{
 use st_tensor::TensorExecutionReceipt;
 
 #[pyfunction]
-fn _choice_orbit_orders(size: usize) -> PyResult<Vec<Vec<usize>>> {
-    let plan = ChoiceOrbit::cyclic(size).map_err(|e| json_error("invalid choice orbit", e))?;
+#[pyo3(signature = (size, *, mirrored=false))]
+fn _choice_orbit_orders(size: usize, mirrored: bool) -> PyResult<Vec<Vec<usize>>> {
+    let plan = if mirrored {
+        ChoiceOrbit::dihedral(size)
+    } else {
+        ChoiceOrbit::cyclic(size)
+    }
+    .map_err(|e| json_error("invalid choice orbit", e))?;
     Ok(plan.orders().to_vec())
 }
 

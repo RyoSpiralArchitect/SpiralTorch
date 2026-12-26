@@ -48,6 +48,70 @@ def test_native_gradient_is_in_the_original_display_slots():
             assert (samples[1] - samples[0]) / 2e-5 == pytest.approx(g, abs=1e-9)
 
 
+def test_point_mass_votes_explain_sharpening_with_no_ranking_change():
+    out = st.zspace_choice_orbit([[9, 0, 0], [0, 0, 3], [0, 0, 1]])
+    assert out["point_mass_votes"] == [2, 1, 0]
+    assert out["probabilities"] == pytest.approx([0.8, 0.2, 0.0])
+    assert out["arithmetic"] == pytest.approx([2 / 3, 1 / 3, 0.0])
+    assert out["selected"] == out["arithmetic_selected"] == 0
+    assert out["orientation"] is None
+
+
+def test_mirrored_local_scores_separate_direction_from_slot_agreement():
+    choices = ("cove", "tower", "tide")
+    views = st.choice_orbit_views("Choices: is just text.", choices, mirrored=True)
+    assert len(views) == 6 and len({v.displayed for v in views}) == 6
+    assert views[3].displayed == ("cove", "tide", "tower")
+    assert [list(v.order) for v in views] == st.choice_orbit_orders(3, mirrored=True)
+    scores = []
+    for i, view in enumerate(views):
+        canonical = [70, 65, 26] if i < 3 else [58, 77, 26]
+        scores.append([canonical[j] for j in view.order])
+    result = st.zspace_choice_orbit(scores, orders=[v.order for v in views])
+    contrast = result["orientation"]
+    assert contrast["forward_selected"] == 0
+    assert contrast["reverse_selected"] == 1
+    assert contrast["stable_selected"] is None
+    assert contrast["within"] == 0
+    assert contrast["between"] == pytest.approx(result["dispersion"])
+    assert contrast["between"] > 0 and result["point_mass_votes"] is None
+
+
+def test_mirrored_prompt_budget_and_typed_replay():
+    rt = runtime()
+    options = ["one", "two", "three"]
+    table = {
+        v.prompt: dict(zip("ABC", [int(i == 1) for i in v.order]))
+        for v in st.choice_orbit_views("choose", options, mirrored=True)
+    }
+
+    def invoke(prompt, **kwargs):
+        assert kwargs == {"temperature": 0}
+        return completed(json.dumps(table[prompt]))
+
+    with pytest.raises(ValueError, match="max_calls"):
+        rt.call_choice_orbit(invoke, "choose", options, max_calls=5, mirrored=True)
+    with pytest.raises(ValueError, match="must not override"):
+        rt.call_choice_orbit(invoke, "choose", options, max_calls=6,
+                             runtime_adapter={"request": {"input": "stale"}})
+    assert not rt.traces
+    answer = rt.call_choice_orbit(
+        invoke, "choose", options, max_calls=6, mirrored=True,
+        runtime_adapter=iter([{"request": {"temperature": 0}}]),
+    )
+    assert len(rt.traces) == 6
+    assert answer.orientation_choice == answer.choice == "two"
+    assert answer.readout["point_mass_votes"] == [0, 6, 0]
+    replay = st.ApiLLMChoiceOrbit.from_traces("choose", options, rt.traces, mirrored=True)
+    assert replay.readout == answer.readout
+    with pytest.raises(ValueError, match="one trace"):
+        st.ApiLLMChoiceOrbit.from_traces("choose", options, rt.traces)
+    with pytest.raises(ValueError):
+        st.choice_orbit_orders(2, mirrored=True)
+    with pytest.raises(TypeError):
+        st.choice_orbit_orders(3, mirrored=1)
+
+
 @pytest.mark.parametrize("kwargs", [
     {"rows": [[1, 0]]},
     {"rows": [[1, 0], [0, 0]]},

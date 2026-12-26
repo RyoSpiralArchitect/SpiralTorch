@@ -42,6 +42,12 @@ mod web {
         serde_wasm_bindgen::to_value(plan.orders()).map_err(js_error)
     }
 
+    #[wasm_bindgen(js_name = dihedralChoiceOrbitOrders)]
+    pub fn dihedral_choice_orbit_orders(size: &JsValue) -> Result<JsValue, JsValue> {
+        let plan = ChoiceOrbit::dihedral(js_u32(size, CONTEXT)? as usize).map_err(js_error)?;
+        serde_wasm_bindgen::to_value(plan.orders()).map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = zspaceChoiceOrbitJson)]
     pub fn zspace_choice_orbit_json(request: &JsString) -> Result<String, JsValue> {
         let text = bounded_json_string_from_js(request, ORBIT_MAX_BYTES, CONTEXT)?;

@@ -1766,20 +1766,23 @@ def _iter_runtime_adapters(runtime_adapter: Any) -> list[Mapping[str, Any]]:
     return adapters
 
 
-def _runtime_adapter_context_partials(runtime_adapter: Any) -> list[ZSpacePartialBundle]:
-    return [
-        _context_bundle_from_mapping(adapter)
-        for adapter in _iter_runtime_adapters(runtime_adapter)
-    ]
-
-
-def _runtime_adapter_request(runtime_adapter: Any) -> dict[str, Any]:
+def _runtime_call_inputs(
+    context_partials: Any, runtime_adapter: Any, overrides: Mapping[str, Any],
+) -> tuple[list[ZSpacePartialBundle], dict[str, Any]]:
+    """Consume even a single-pass adapter sequence once, before invoking the provider."""
+    bundles = _normalise_context_partials(context_partials)
     request: dict[str, Any] = {}
     for adapter in _iter_runtime_adapters(runtime_adapter):
         payload = adapter.get("request")
-        if isinstance(payload, Mapping):
-            request.update(dict(payload))
-    return request
+        if payload is not None:
+            if not isinstance(payload, Mapping):
+                raise TypeError("runtime_adapter request must be a mapping")
+            request.update(payload)
+        context = {k: v for k, v in adapter.items() if k != "request"}
+        if context:
+            bundles.append(_context_bundle_from_mapping(context))
+    request.update(overrides)
+    return bundles, request
 
 
 def _format_prompt_scalar(value: Any, *, precision: int = 6) -> str | None:
@@ -4045,10 +4048,9 @@ class ApiLLMZSpaceRuntime:
     ) -> ApiLLMTrace:
         """Call an API-model function and immediately record the Z-space trace."""
 
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
-        request_kwargs = _runtime_adapter_request(runtime_adapter)
-        request_kwargs.update(kwargs)
+        context_bundles, request_kwargs = _runtime_call_inputs(
+            context_partials, runtime_adapter, kwargs,
+        )
         request_prompt = (
             format_api_llm_context_prompt(
                 prompt,
@@ -4077,11 +4079,13 @@ class ApiLLMZSpaceRuntime:
         choices: Sequence[str],
         *,
         max_calls: int,
+        mirrored: bool = False,
         runtime_adapter: Any = None,
         context_prompt: bool = False,
     ) -> ApiLLMChoiceOrbit:
         """Ask once per rotation; the Rust readout abstains on tied choices.
 
+        mirrored=True runs a second cycle with the ring reversed (2n calls).
         max_calls bounds invocations, not a client's internal retries. Callers
         supply an invoke that respects the prompt. The first bad response
         stops the run, preserving recorded traces but yielding no decision.
@@ -4089,7 +4093,7 @@ class ApiLLMZSpaceRuntime:
         """
         return _run_choice_orbit(
             self, invoke, question, choices, max_calls=max_calls,
-            runtime_adapter=runtime_adapter, context_prompt=context_prompt,
+            mirrored=mirrored, runtime_adapter=runtime_adapter, context_prompt=context_prompt,
         )
 
     def run_prompts(
@@ -4110,10 +4114,9 @@ class ApiLLMZSpaceRuntime:
         """Run a prompt suite through one runtime and return trace artifacts."""
 
         traces: list[ApiLLMTrace] = []
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
-        request_kwargs = _runtime_adapter_request(runtime_adapter)
-        request_kwargs.update(kwargs)
+        context_bundles, request_kwargs = _runtime_call_inputs(
+            context_partials, runtime_adapter, kwargs,
+        )
         for prompt in prompts:
             request_prompt = (
                 format_api_llm_context_prompt(
@@ -4177,10 +4180,6 @@ class ApiLLMZSpaceRuntime:
         """Call OpenAI's Responses API and record the resulting Z-space trace."""
 
         model_value = model or self.model
-        request_overrides = _runtime_adapter_request(runtime_adapter)
-        request_overrides.update(request)
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
         invoke = make_openai_responses_invoke(
             client=client,
             client_factory=client_factory,
@@ -4194,10 +4193,11 @@ class ApiLLMZSpaceRuntime:
             prompt,
             provider=provider,
             model=model_value,
-            context_partials=context_bundles,
+            context_partials=context_partials,
+            runtime_adapter=runtime_adapter,
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,
-            **request_overrides,
+            **request,
         )
 
     def call_openai_chat(
@@ -4220,10 +4220,6 @@ class ApiLLMZSpaceRuntime:
         """Call OpenAI chat completions and record the resulting Z-space trace."""
 
         model_value = model or self.model
-        request_overrides = _runtime_adapter_request(runtime_adapter)
-        request_overrides.update(request)
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
         invoke = make_openai_chat_invoke(
             client=client,
             client_factory=client_factory,
@@ -4237,10 +4233,11 @@ class ApiLLMZSpaceRuntime:
             prompt,
             provider=provider,
             model=model_value,
-            context_partials=context_bundles,
+            context_partials=context_partials,
+            runtime_adapter=runtime_adapter,
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,
-            **request_overrides,
+            **request,
         )
 
     def call_anthropic_messages(
@@ -4263,10 +4260,6 @@ class ApiLLMZSpaceRuntime:
         """Call Anthropic Messages and record the resulting Z-space trace."""
 
         model_value = model or self.model
-        request_overrides = _runtime_adapter_request(runtime_adapter)
-        request_overrides.update(request)
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
         invoke = make_anthropic_messages_invoke(
             client=client,
             client_factory=client_factory,
@@ -4280,10 +4273,11 @@ class ApiLLMZSpaceRuntime:
             prompt,
             provider=provider,
             model=model_value,
-            context_partials=context_bundles,
+            context_partials=context_partials,
+            runtime_adapter=runtime_adapter,
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,
-            **request_overrides,
+            **request,
         )
 
     def summary(self) -> dict[str, Any]:
