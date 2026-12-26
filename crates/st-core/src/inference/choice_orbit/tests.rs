@@ -19,6 +19,32 @@ fn weighted_gradients_conserve_shift_invariance_at_a_saturated_peak() {
 }
 
 #[test]
+fn weighted_pullback_survives_underflow_of_the_root_itself() {
+    let plan = ChoiceOrbit::cyclic(2).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 0.0, 1e30).unwrap();
+    let r = loss
+        .evaluate(&[vec![1500., 0.], vec![1500., 0.]], 0)
+        .unwrap();
+    let half = (-375_f64).exp();
+    let expected = (1e30 * half) * half / (4.0 * 2_f64.sqrt());
+    for (view, row) in r.logit_gradient.iter().enumerate() {
+        close(row[view] / expected, -1.0);
+        close(row[1 - view] / expected, 1.0);
+    }
+
+    // Both rows agree on a near-impossible target with two tied alternatives.
+    let plan = ChoiceOrbit::new(vec![vec![0, 1, 2], vec![1, 2, 0]]).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 0.0, 1e30).unwrap();
+    let rows = [vec![0., 1500., 1500.], vec![1500., 1500., 0.]];
+    let r = loss.evaluate(&rows, 0).unwrap();
+    for (row, order) in r.logit_gradient.iter().zip(loss.plan().orders()) {
+        for (&value, &id) in row.iter().zip(order) {
+            close(value / expected, if id == 0 { -1.0 } else { 0.5 });
+        }
+    }
+}
+
+#[test]
 fn representable_weighted_tails_survive_unweighted_underflow() {
     let plan = ChoiceOrbit::cyclic(2).unwrap();
     let tail = (-380_f64).exp();

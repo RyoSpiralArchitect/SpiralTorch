@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::{average, scaled_spread, spread, ChoiceInput, ChoiceOrbit, ChoiceOrbitError};
+use super::{
+    average, logit_root_product, scaled_spread, spread, ChoiceInput, ChoiceOrbit, ChoiceOrbitError,
+};
 use serde::{Deserialize, Serialize};
 
 /// Local supervision only. Targets are never part of a choice inference request.
@@ -128,12 +130,27 @@ impl ChoiceOrbitSupervision {
         };
         let penalty = weighted_dispersion + alignment_tail / (1.0 + correct);
         let logit_gradient = if backward {
+            // A vanishing target root also affects the non-target slots.
+            let weighted_correct = if correct < f64::MIN_POSITIVE && self.alignment > 1.0 {
+                roots
+                    .iter()
+                    .zip(self.plan.orders())
+                    .zip(logits)
+                    .map(|((root, order), row)| {
+                        logit_root_product(root, order, row, target, self.alignment)
+                    })
+                    .sum::<f64>()
+                    / roots.len() as f64
+                    / norm
+            } else {
+                self.alignment * correct
+            };
             // d(1 - u_y)/dm = (u_y u - e_y)/||m||, u = m / ||m||.
-            self.plan.root_pullback(&roots, |i, x| {
+            self.plan.root_pullback(logits, &roots, |i, x| {
                 let tangent = if i == target {
                     -alignment_tail
                 } else {
-                    self.alignment * correct * mean[i] / norm
+                    weighted_correct * mean[i] / norm
                 };
                 self.consistency * (x - mean[i]) + 0.5 * tangent / norm
             })

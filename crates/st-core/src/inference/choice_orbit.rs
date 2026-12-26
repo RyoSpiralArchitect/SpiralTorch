@@ -196,7 +196,8 @@ impl ChoiceOrbit {
             point_mass_votes: self.point_mass_votes(rows, input),
             orientation: self.orientation_contrast(&roots, selected),
             dispersion,
-            logit_gradient: (input == ChoiceInput::Logits).then(|| self.pullback(&roots, &mean)),
+            logit_gradient: (input == ChoiceInput::Logits)
+                .then(|| self.pullback(rows, &roots, &mean)),
             coherence,
         })
     }
@@ -231,7 +232,7 @@ impl ChoiceOrbit {
     ) -> Result<(f64, Vec<Vec<f64>>), ChoiceOrbitError> {
         let roots = self.transport(logits, ChoiceInput::Logits)?;
         let mean = average(&roots, |x| x);
-        Ok((spread(&roots, &mean), self.pullback(&roots, &mean)))
+        Ok((spread(&roots, &mean), self.pullback(logits, &roots, &mean)))
     }
 
     fn transport(
@@ -274,18 +275,29 @@ impl ChoiceOrbit {
         Ok(roots)
     }
 
-    fn pullback(&self, roots: &[Vec<f64>], mean: &[f64]) -> Vec<Vec<f64>> {
-        self.root_pullback(roots, |id, x| x - mean[id])
+    fn pullback(&self, logits: &[Vec<f64>], roots: &[Vec<f64>], mean: &[f64]) -> Vec<Vec<f64>> {
+        self.root_pullback(logits, roots, |id, x| x - mean[id])
     }
 
     // d sqrt(softmax(z)) removes the radial component. The callback gives
     // half the root cotangent before the mean reduction over views.
-    fn root_pullback(&self, roots: &[Vec<f64>], half: impl Fn(usize, f64) -> f64) -> Vec<Vec<f64>> {
+    fn root_pullback(
+        &self,
+        logits: &[Vec<f64>],
+        roots: &[Vec<f64>],
+        half: impl Fn(usize, f64) -> f64,
+    ) -> Vec<Vec<f64>> {
         roots
             .iter()
             .zip(&self.orders)
-            .map(|(root, order)| {
-                let radial: f64 = root.iter().enumerate().map(|(i, &x)| x * half(i, x)).sum();
+            .zip(logits)
+            .map(|((root, order), row)| {
+                let product = |i, scale| logit_root_product(root, order, row, i, scale);
+                let radial: f64 = root
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| product(i, half(i, x)))
+                    .sum();
                 let mut peak = 0;
                 let mut gradient = Vec::with_capacity(order.len());
                 for (slot, &id) in order.iter().enumerate() {
@@ -295,7 +307,7 @@ impl ChoiceOrbit {
                     let x = root[id];
                     // Normalize before multiplying by the possibly tiny root.
                     // Otherwise subnormal products round twice.
-                    gradient.push(x * ((half(id, x) - radial * x) / roots.len() as f64));
+                    gradient.push(product(id, (half(id, x) - radial * x) / roots.len() as f64));
                 }
                 // Adding the same logit shift to a row cannot change the loss.
                 // Recover a saturated peak without subtracting nearly equal terms.
@@ -305,6 +317,23 @@ impl ChoiceOrbit {
             })
             .collect()
     }
+}
+
+// A root can underflow even though its product with a loss coefficient is
+// representable. Split the exponential and apply the coefficient in between.
+fn logit_root_product(root: &[f64], order: &[usize], logits: &[f64], id: usize, scale: f64) -> f64 {
+    let x = root[id];
+    if x >= f64::MIN_POSITIVE || scale == 0.0 || (x == 0.0 && scale.abs() <= 1.0) {
+        return x * scale;
+    }
+    let slot = order
+        .iter()
+        .position(|&i| i == id)
+        .expect("validated permutation");
+    let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let peak_root = root.iter().copied().fold(0.0, f64::max);
+    let quarter = (0.25 * logits[slot] - 0.25 * peak).exp();
+    (scale * peak_root * quarter) * quarter
 }
 
 fn check_size(size: usize) -> Result<(), ChoiceOrbitError> {

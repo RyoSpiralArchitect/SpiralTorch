@@ -101,6 +101,8 @@ assert.ok(Math.abs(tiny.penalty / (1e30 * Math.exp(-380) * Math.exp(-380)) - 0.5
 const subnormal = penalty({ ...wrong, logits: [[760, 0], [0, 760]], target: 0, consistency: 0, alignment: 1e18 });
 const residual = (0.25e18 * Math.exp(-380)) * Math.exp(-380);
 assert.deepEqual(subnormal.logit_gradient[0], [-residual, residual]);
+const vanishing = penalty({ ...wrong, logits: [[1500, 0], [1500, 0]], target: 0, consistency: 0, alignment: 1e30 });
+assert.ok(Math.abs(vanishing.logit_gradient[1][1] / 3.361735833384173e-297 + 1) < 1e-12);
 assert.throws(() => evaluate({...request, target: 1}));
 for (const target of [-1, 3, 0.1, true, '1']) assert.throws(() => penalty({...train, target}));
 for (const consistency of [-1, NaN, Infinity, false]) assert.throws(() => penalty({...train, consistency}));

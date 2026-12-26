@@ -22,6 +22,14 @@ def flat(value):
     return [x for row in value.tolist() for x in row]
 
 
+def test_weighted_gradient_survives_underflow_of_target_root():
+    result = st.choice_orbit_penalty([[1500, 0], [1500, 0]], 0, consistency=0, alignment=1e30)
+    expected = 3.361735833384173e-297
+    for view, row in enumerate(result["logit_gradient"]):
+        assert row[view] / expected == pytest.approx(-1, abs=1e-12)
+        assert row[1 - view] / expected == pytest.approx(1, abs=1e-12)
+
+
 def test_constant_wrong_readout_needs_supervision_not_only_agreement():
     logits = [[3, -1], [-1, 3]]
     assert "choice_orbit_penalty" in st.__all__

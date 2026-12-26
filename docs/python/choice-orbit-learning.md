@@ -68,6 +68,11 @@ WASM exposes just the penalty via `choiceOrbitPenaltyObject` and
 `choiceOrbitPenaltyJson`, accepting `{logits, target, consistency, alignment}`
 and optional `orders`. Use the separate inference request without label fields.
 
+The standalone penalty and its gradient use `f64`. The host loss returns
+`f32` tensors: a tiny gradient visible in the penalty can round to zero
+when combined with CE or converted to `f32`. The two weights must be
+finite and in `[0, f32::MAX]`; a non-finite composite loss is rejected.
+
 ## Try a directional shortcut
 
 ```bash
