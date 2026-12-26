@@ -19,6 +19,9 @@ zspaceChoiceOrbitObject({ rows, orders: undefined });
 const supervised = { rows, target: 0 };
 // @ts-expect-error Even a variable must not carry a training target.
 zspaceChoiceOrbitObject(supervised);
+const alternate = { rows, logits: rows };
+// @ts-expect-error Raw score rows and the training logits key are distinct.
+zspaceChoiceOrbitObject(alternate);
 const orders: number[][] = dihedralChoiceOrbitOrders(3);
 const loss = choiceOrbitPenaltyObject({ logits: rows, target: 0, alignment: 1, consistency: 0 });
 const gradient: number = loss.logit_gradient[0][1];

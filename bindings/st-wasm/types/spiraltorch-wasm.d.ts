@@ -5306,6 +5306,7 @@ declare module "spiraltorch-wasm" {
         rows: number[][];
         orders?: number[][] | null;
         input?: "weights" | "logits";
+        logits?: never;
         target?: never;
         alignment?: never;
         consistency?: never;
