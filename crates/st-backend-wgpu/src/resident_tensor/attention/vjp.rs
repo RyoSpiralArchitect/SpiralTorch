@@ -54,6 +54,25 @@ struct VjpParams {
 const VJP_WORKGROUP_BYTES: u32 = 2560;
 const PROJECTION_ORDER: u32 = 1 << 4;
 
+type PhaseGroups = &'static [&'static [usize]];
+const ONE_BUFFER: PhaseGroups = &[&[0, 1, 2]];
+const PER_PHASE: PhaseGroups = &[&[0], &[1], &[2]];
+
+// Each pair is visited twice for statistics, once for Q and once for K/V.
+// On large Metal grids keep these phases in ordered command buffers so the
+// longest buffer covers two sweeps instead of four. No intervening host wait.
+fn command_phases(backend: wgpu::Backend, spec: AttentionSpec) -> PhaseGroups {
+    let pairs = spec
+        .contexts()
+        .saturating_mul(spec.queries())
+        .saturating_mul(spec.keys());
+    if backend == wgpu::Backend::Metal && pairs >= 16 * 1024 {
+        PER_PHASE
+    } else {
+        ONE_BUFFER
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VjpWorkgroup {
     Full,
@@ -354,6 +373,7 @@ impl ResidentTensor {
             mask,
             z_bias,
             pair_bias,
+            command_phases,
             |_, pass, grid| coverage::issue(pass, grid),
         )
     }
@@ -385,6 +405,7 @@ impl ResidentTensor {
             mask,
             z_bias,
             pair_bias,
+            command_phases,
             |_, pass, grid| coverage::issue(pass, grid),
         )
     }
@@ -399,6 +420,7 @@ impl ResidentTensor {
         mask: AttentionMask,
         z_bias: Option<&Self>,
         pair_bias: Option<&Self>,
+        schedule: impl FnOnce(wgpu::Backend, AttentionSpec) -> PhaseGroups,
         mut dispatch: impl FnMut(usize, &mut wgpu::ComputePass<'_>, [u32; 2]),
     ) -> Result<G, TensorError> {
         let spec = AttentionSpec::new(
@@ -530,20 +552,34 @@ impl ResidentTensor {
                 })
                 .collect::<Vec<_>>(),
         });
-        for (index, (count, grid)) in rows.into_iter().zip(grids).enumerate() {
-            if count == 0 {
-                continue;
+        let phases = schedule(self.device.runtime().adapter_info().backend, spec);
+        let mut prefix = Vec::with_capacity(phases.len() - 1);
+        for (chunk, indices) in phases.iter().enumerate() {
+            if chunk != 0 {
+                prefix.push(encoder.finish());
+                encoder = gpu.create_command_encoder(&Default::default());
             }
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("attention.vjp"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&kernels.pipelines[index]);
-            pass.set_bind_group(0, &binding, &[]);
-            dispatch(index, &mut pass, grid);
+            for &index in *indices {
+                if rows[index] == 0 {
+                    continue;
+                }
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("attention.vjp"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&kernels.pipelines[index]);
+                pass.set_bind_group(0, &binding, &[]);
+                dispatch(index, &mut pass, grids[index]);
+            }
         }
         coverage.finish(&self.device, &mut encoder);
-        context.queue().submit(Some(encoder.finish()));
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let submitted = prefix.len() + 1;
+        context
+            .queue()
+            .submit(prefix.into_iter().chain([encoder.finish()]));
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        tests::record_submission(submitted);
         Ok(gradients)
     }
 }
