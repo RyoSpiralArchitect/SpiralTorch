@@ -61,12 +61,14 @@ impl PassCoverage {
         })?;
         let initial = initial_flags(visits, inherited, &gpu.limits())?;
         let mut offset = (initial.len() - inherited) as u64 * 4;
-        let flags = runtime::upload_slice(
-            gpu,
-            "tensor.pass_coverage",
-            &initial,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        )?;
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let usage = if probe::active() {
+            usage | wgpu::BufferUsages::COPY_SRC
+        } else {
+            usage
+        };
+        let flags = runtime::upload_slice(gpu, "tensor.pass_coverage", &initial, usage)?;
         let result = runtime::upload_slice(
             gpu,
             "tensor.pass_validity",
@@ -102,8 +104,16 @@ impl PassCoverage {
         let binding = capture.bind(gpu, &self.flags, &self.validity);
         let mut pass = encoder.begin_compute_pass(descriptor);
         capture.encode_in_pass(&mut pass, &binding);
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if probe::active() {
+            drop(pass);
+            probe::retain(self.flags);
+        }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) mod probe;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
