@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -279,6 +280,34 @@ def test_api_llm_text_from_responses_shape() -> None:
     assert usage["prompt_tokens"] == 4
     assert usage["completion_tokens"] == 2
     assert usage["total_tokens"] == 6
+
+
+@pytest.mark.parametrize("shape", [dict, SimpleNamespace])
+@pytest.mark.parametrize("fields", [
+    {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    {"input_tokens": 0, "output_tokens": 0, "total": 0},
+    {"prompt": 0, "completion": 0, "total": 0},
+])
+def test_usage_zeroes_survive_normalization_and_metrics(shape, fields):
+    response = shape(usage=shape(**fields), output_text="not empty")
+    expected = {"prompt_tokens": 0.0, "completion_tokens": 0.0, "total_tokens": 0.0}
+    assert st.api_llm_usage_from_response(response) == expected
+    assert st.api_llm_usage_from_response(response, derive_total=False) == expected
+    partial = st.api_llm_partial_from_response(response, prompt="a question")
+    for key in expected:
+        assert partial.telemetry[f"api_llm.{key}"] == 0.0
+
+
+def test_usage_missing_counters_and_alias_precedence():
+    usage = st.api_llm_usage_from_response
+    assert usage({}) == {"total_tokens": 0.0}
+    assert usage({}, derive_total=False) == {}
+    assert usage({"usage": {"prompt_tokens": 11}}, derive_total=False) == {"prompt_tokens": 11}
+    raw = {"prompt_tokens": 11, "completion_tokens": 0, "output_tokens": 8}
+    assert usage({"usage": raw}) == {
+        "prompt_tokens": 11, "completion_tokens": 0, "total_tokens": 11,
+    }
+    assert usage({"usage": dict(raw, total_tokens=0, total=17)})["total_tokens"] == 0
 
 
 def test_api_llm_text_from_responses_skips_text_config_object() -> None:

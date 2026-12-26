@@ -885,32 +885,31 @@ def api_llm_text_from_response(response: Any) -> str:
     return ""
 
 
-def api_llm_usage_from_response(response: Any) -> dict[str, float]:
-    """Return normalized usage counters from OpenAI-compatible response shapes."""
+def api_llm_usage_from_response(
+    response: Any, *, derive_total: bool = True,
+) -> dict[str, float]:
+    """Normalize token counters, preserving explicitly reported zeroes.
+
+    Set derive_total=False to return only reported counters. By default, a
+    missing total is the sum of available components (zero if both are absent).
+    """
 
     usage = _value(response, "usage")
     mapping = _maybe_mapping(usage) or {}
 
-    prompt_tokens = _as_float(
-        mapping.get("prompt_tokens")
-        or mapping.get("input_tokens")
-        or mapping.get("prompt")
-        or _value(usage, "prompt_tokens")
-        or _value(usage, "input_tokens")
-    )
-    completion_tokens = _as_float(
-        mapping.get("completion_tokens")
-        or mapping.get("output_tokens")
-        or mapping.get("completion")
-        or _value(usage, "completion_tokens")
-        or _value(usage, "output_tokens")
-    )
-    total_tokens = _as_float(
-        mapping.get("total_tokens")
-        or mapping.get("total")
-        or _value(usage, "total_tokens")
-    )
-    if total_tokens is None:
+    def counter(*names: str) -> float | None:
+        for name in names:
+            value = _as_float(mapping.get(name))
+            if value is None:
+                value = _as_float(_value(usage, name))
+            if value is not None:
+                return value
+        return None
+
+    prompt_tokens = counter("prompt_tokens", "input_tokens", "prompt")
+    completion_tokens = counter("completion_tokens", "output_tokens", "completion")
+    total_tokens = counter("total_tokens", "total")
+    if total_tokens is None and derive_total:
         total_tokens = (prompt_tokens or 0.0) + (completion_tokens or 0.0)
 
     result: dict[str, float] = {}
@@ -1097,9 +1096,9 @@ def _runtime_metrics(
     top_probability: float | None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     stats = _text_stats(text)
-    prompt_tokens = float(usage.get("prompt_tokens") or _estimate_tokens(prompt or ""))
-    completion_tokens = float(usage.get("completion_tokens") or _estimate_tokens(text))
-    total_tokens = float(usage.get("total_tokens") or prompt_tokens + completion_tokens)
+    prompt_tokens = float(usage.get("prompt_tokens", _estimate_tokens(prompt or "")))
+    completion_tokens = float(usage.get("completion_tokens", _estimate_tokens(text)))
+    total_tokens = float(usage.get("total_tokens", prompt_tokens + completion_tokens))
     latency_seconds = max(0.0, float(latency_ms or 0.0) / 1000.0)
     tokens_per_second = (
         completion_tokens / max(latency_seconds, 1e-6)
@@ -1512,7 +1511,7 @@ def api_llm_partial_from_response(
     """Convert an API-model LLM response into a Z-space partial bundle."""
 
     text = api_llm_text_from_response(response)
-    usage = api_llm_usage_from_response(response)
+    usage = api_llm_usage_from_response(response, derive_total=False)
     finish_reason = _finish_reason_from_response(response)
     top_probability = _top_probability_from_response(response)
     metrics, telemetry = _runtime_metrics(
