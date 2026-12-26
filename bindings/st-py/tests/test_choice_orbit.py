@@ -434,6 +434,32 @@ def test_choice_conflicting_success_signals_do_not_survive_replay(tmp_path, repl
     assert summary[reason + "_rate"] == 1
 
 
+def test_choice_rejects_unencodable_prompts_before_calling():
+    calls = []
+    with pytest.raises(ValueError):
+        runtime().call_choice_orbit(
+            lambda p: calls.append(p) or completed(_PAIR), "\ud800", ["x", "y"], max_calls=2,
+        )
+    assert calls == []
+
+
+def test_choice_client_error_is_not_a_completed_view_even_on_replay(tmp_path):
+    rt = runtime()
+    reply = {**completed(_PAIR), "stop_details": {"category": "client_error"}}
+    with pytest.raises(ValueError):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert len(rt.traces) == 1
+    assert rt.traces[0].finish_reason == "incomplete"
+    valid = runtime()
+    valid.call_choice_orbit(lambda _: completed(_PAIR), "?", ["x", "y"], max_calls=2)
+    path = tmp_path / "example.jsonl"
+    valid.write_jsonl(path)
+    events = st.load_api_llm_trace_events(path)
+    events[0]["response_metadata"]["stop_details"] = {"category": "client_error"}
+    with pytest.raises(ValueError):
+        st.ApiLLMChoiceOrbit.from_events("?", ["x", "y"], events)
+
+
 def test_choice_nested_refusal_not_counted_as_completed():
     rt = runtime()
     message = _response_message(content=[

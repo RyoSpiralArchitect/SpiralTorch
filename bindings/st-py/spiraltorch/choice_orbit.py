@@ -280,6 +280,8 @@ def _run_choice_orbit(
     _native("_zspace_choice_orbit")
     runtime._preflight_request(bundles)
     prompts = _effective_prompts(views, bundles, context_prompt)
+    for prompt in prompts:
+        prompt.encode("utf-8")  # Receipts hash exactly these bytes after the call.
     runtime_model = runtime.model
     if isinstance(invoke, _HostedInvoke):
         endpoint = invoke.family

@@ -146,6 +146,9 @@ def evidence(trace: ApiLLMTrace, view: int, planned: int, mirrored: bool) -> tup
 
     if not isinstance(trace, ApiLLMTrace) or not isinstance(trace.response_metadata, Mapping):
         raise ValueError("expected a recorded choice trace")
+    stop = trace.response_metadata.get("stop_details")
+    if isinstance(stop, Mapping) and stop.get("category") == "client_error":
+        raise ValueError("incomplete or contradictory choice envelope")
     entry = trace.response_metadata.get("choice_orbit")
     if not isinstance(entry, Mapping) or not all(k in entry for k in ("requested_model", "observed_model")):
         raise ValueError("missing choice evidence")

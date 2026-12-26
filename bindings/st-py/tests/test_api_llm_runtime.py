@@ -611,6 +611,82 @@ def test_trace_latency_needs_all_measurements(tmp_path):
         assert recovered["latency_ms_mean"] == expected
 
 
+@pytest.mark.parametrize("kind", ["single", "suite", "orbit"])
+def test_preflight_has_room_for_provider_telemetry(kind):
+    calls = []
+
+    def answer(prompt):
+        calls.append(prompt)
+        return {"output_text": '{"A":1,"B":2}', "model": "m", "status": "completed"}
+
+    bundle = {"metrics": {"speed": .4}, "telemetry": {f"field{i}": 1. for i in range(16370)}}
+    rt = st.ApiLLMZSpaceRuntime([.2, .4, .6, .8], provider="p", model="m", create_session=False)
+    with pytest.raises((ValueError, RuntimeError), match="telemetry"):
+        if kind == "single":
+            rt.call(answer, "test", context_partials=bundle)
+        elif kind == "suite":
+            rt.run_prompts(["test"], answer, context_partials=bundle)
+        else:
+            rt.call_choice_orbit(
+                answer, "test", ["x", "y"], max_calls=2, runtime_adapter={"context_partial": bundle},
+            )
+    assert calls == []
+
+
+def test_preflight_at_exact_provider_limit_keeps_the_request():
+    calls = []
+
+    def answer(prompt):
+        calls.append(prompt)
+        return {"output_text": "ok", "model": "m", "status": "completed"}
+
+    bundle = {"metrics": {"speed": .4}, "telemetry": {f"field{i}": 1. for i in range(16368)}}
+    rt = st.ApiLLMZSpaceRuntime([.2, .4, .6, .8], provider="p", model="m", create_session=False)
+    trace = rt.call(answer, "test", context_partials=bundle)
+    assert calls == ["test"] and rt.traces == [trace]
+    assert len(trace.inference.fusion["telemetry"]["payload"]) == 16384
+
+
+def test_partial_sdk_dump_cannot_conceal_negative_evidence():
+    response = SimpleNamespace(
+        status="completed", refusal="declined", model_dump=lambda: {"status": "completed"},
+    )
+    assert st.api_llm_trace_from_response(response).finish_reason == "refusal"
+
+
+def test_partial_sdk_dump_cannot_conceal_cache_reads():
+    usage = SimpleNamespace(
+        cache_read_input_tokens=8, total_tokens=0,
+        model_dump=lambda: {"input_tokens": 2, "output_tokens": 1},
+    )
+    assert st.api_llm_trace_from_response({"usage": usage}).usage == {
+        "prompt_tokens": 2, "completion_tokens": 1, "cache_read_input_tokens": 8,
+    }
+
+
+def test_client_error_retains_provider_counters_without_ranking_them(tmp_path):
+    rt = st.ApiLLMZSpaceRuntime([.2, .4, .6, .8], create_session=False)
+    trace = rt.record_response({
+        "stop_details": {"category": "client_error"}, "status": "completed",
+        "usage": {"total_tokens": 5},
+    })
+    path = tmp_path / "failure.jsonl"
+    rt.write_jsonl(path)
+    assert trace.usage == {"total_tokens": 5}
+    assert rt.summary()["usage"]["total_tokens"]["count"] == 0
+    assert st.summarize_api_llm_trace_events(path)["total_tokens"] is None
+    assert st.compare_api_llm_trace_runs({"only": path})["winners"]["lowest_total_tokens"] is None
+
+
+def test_sweep_no_preview_is_not_identical_text():
+    sweep = {
+        "labels": ["left", "right"],
+        "suites": {k: {"traces": [{"text": k}]} for k in ("left", "right")},
+    }
+    report = st.api_llm_topos_sweep_report(sweep, max_text_chars=0)
+    assert report["response_pair_rows"][0]["text_overlap"] is None
+
+
 def test_sweep_preview_limit_never_changes_route_evidence():
     def route(values):
         return {"traces": [

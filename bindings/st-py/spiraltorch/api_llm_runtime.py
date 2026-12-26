@@ -937,6 +937,17 @@ def api_llm_usage_from_response(
                 continue
             if value is not None and value >= 0 and value.is_integer():
                 return value
+        if mapping is not None and mapping is not usage and not any(k in mapping for k in names):
+            # Some SDKs omit extension counters from the serialized record.
+            # A positive cache read cannot be ignored when inferring totals.
+            for name in names:
+                raw = _value(usage, name)
+                try:
+                    value = None if isinstance(raw, bool) else _as_float(raw)
+                except OverflowError:
+                    continue
+                if value is not None and value > 0 and value.is_integer():
+                    return value
         return None
 
     prompt_tokens = counter("prompt_tokens", "input_tokens", "prompt")
@@ -962,9 +973,9 @@ def api_llm_usage_from_response(
 
 def _trace_usage(response: Any) -> dict[str, float]:
     # Unlike telemetry estimates, a partial sum is not an observed route cost.
-    if _value(_value(response, "stop_details"), "category") == "client_error":
-        return {}
     counts = api_llm_usage_from_response(response, derive_total=False)
+    if _value(_value(response, "stop_details"), "category") == "client_error":
+        return counts
     # A provider may count cache hits separately or in its input total.
     # Never infer a route cost when the accounting basis is unclear.
     if (
@@ -996,9 +1007,13 @@ def _observed_usage(event: Mapping[str, Any]) -> dict[str, float]:
 
 
 def _finish_reason_from_response(response: Any) -> str | None:
-    def record(value: Any) -> Any:
+    def records(value: Any) -> Iterable[Any]:
+        if value is None:
+            return
+        yield value
         mapped = _maybe_mapping(value)
-        return value if mapped is None else mapped
+        if mapped is not None and mapped is not value:
+            yield mapped
 
     def parts(value: Any) -> Sequence[Any]:
         if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
@@ -1007,37 +1022,43 @@ def _finish_reason_from_response(response: Any) -> str | None:
 
     # A successful envelope cannot override a failed inner message (or vice
     # versa). Keep explicit truncation/errors even if refusal text is present.
-    envelope = record(response)
-    choice = record(_first_choice(envelope))
-    sources = [choice, envelope, _value(choice, "message"), _value(envelope, "message"),
-               *parts(_value(envelope, "output"))]
+    envelopes = list(records(response))
+    choices = [c for source in envelopes for c in records(_first_choice(source))]
+    sources = choices + envelopes
+    children = [_value(source, "message") for source in sources]
+    children.extend(item for source in envelopes for item in parts(_value(source, "output")))
+    # Failure information may be available only as an SDK attribute or only
+    # in the serialized view. Inspect both, with a bounded message depth.
+    nested = [item for child in children for item in records(child)]
+    blocks = [
+        item for parent in sources + nested for block in parts(_value(parent, "content"))
+        for item in records(block)
+    ]
     reason = None
     refused = False
     failure = None
-    for index, value in enumerate(sources):
-        source = record(value)
-        for part, raw_item in enumerate((source, *parts(_value(source, "content")))):
-            item = record(raw_item)
-            if _value(item, "error") is not None:
-                return "failed"
-            if _value(item, "incomplete_details") is not None:
-                failure = failure or "incomplete"
-            if _value(item, "type") == "refusal" or _value(item, "refusal"):
+    for index, item in enumerate(sources + nested + blocks):
+        if _value(item, "error") is not None:
+            return "failed"
+        if (_value(item, "incomplete_details") is not None
+                or _value(_value(item, "stop_details"), "category") == "client_error"):
+            failure = failure or "incomplete"
+        if _value(item, "type") == "refusal" or _value(item, "refusal"):
+            refused = True
+        for key in ("finish_reason", "stop_reason", "status"):
+            raw = _value(item, key)
+            if not raw:
+                continue
+            label = str(raw)
+            if label.lower() == "refusal":
                 refused = True
-            for key in ("finish_reason", "stop_reason", "status"):
-                raw = _value(item, key)
-                if not raw:
-                    continue
-                label = str(raw)
-                if label.lower() == "refusal":
-                    refused = True
-                elif not _finish_reason_completed(label.lower()):
-                    if failure is None or failure == "incomplete":
-                        failure = label
-                elif index < 2 and not part and reason is None:
-                    # Completion of a reasoning/tool block is not completion
-                    # of the enclosing request.
-                    reason = label
+            elif not _finish_reason_completed(label.lower()):
+                if failure is None or failure == "incomplete":
+                    failure = label
+            elif index < len(sources) and reason is None:
+                # Completion of a reasoning/tool block is not completion
+                # of the enclosing request.
+                reason = label
     return failure or ("refusal" if refused else reason)
 
 
@@ -4163,8 +4184,11 @@ class ApiLLMZSpaceRuntime:
         return trace
 
     def _preflight_request(self, bundles: Sequence[ZSpacePartialBundle]) -> None:
+        # Reserve even optional provider/model counters; the model may be
+        # known only once the response is received.
         sample = api_llm_partial_from_response(
             {"output_text": "{}", "status": "completed"}, gradient_dim=self.gradient_dim,
+            provider="preflight", model="preflight",
         )
         self.pipeline._validate_partials([*bundles, sample])
 
@@ -4424,7 +4448,7 @@ class ApiLLMZSpaceRuntime:
         """Summarize traces already recorded by this runtime instance."""
 
         trace_dicts = [trace.as_dict() for trace in self.traces]
-        usage_rows = [_mapping_at(trace, "usage") for trace in trace_dicts]
+        usage_rows = [_observed_usage(trace) for trace in trace_dicts]
         metric_rows = [_mapping_at(trace, "metrics") for trace in trace_dicts]
         text_quality_rows = [_trace_text_quality(trace) for trace in trace_dicts]
         ready_values = [_trace_runtime_ready(trace) for trace in trace_dicts]
@@ -4990,7 +5014,9 @@ def _sample_index(sample: Mapping[str, Any]) -> int | None:
     return int(value)
 
 
-def _sample_text_overlap(left: Mapping[str, Any], right: Mapping[str, Any]) -> float:
+def _sample_text_overlap(left: Mapping[str, Any], right: Mapping[str, Any]) -> float | None:
+    if left.get("text_preview") is None or right.get("text_preview") is None:
+        return None
     left_tokens = set(_significant_tokens(left.get("text_preview")))
     right_tokens = set(_significant_tokens(right.get("text_preview")))
     if not left_tokens and not right_tokens:
@@ -5881,7 +5907,7 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
         ),
         "response_pair_count": int(_finite_float(report.get("response_pair_count")) or 0),
         "response_text_overlap_mean": (
-            response_text_overlap["mean"] if pair_rows else None
+            response_text_overlap["mean"] if response_text_overlap["count"] else None
         ),
         "best_response_text_quality_route": response_winners.get(
             "highest_text_quality_score"
