@@ -22,6 +22,11 @@ assert "total_tokens" not in trace.usage
 - In a runtime trace an explicit total takes precedence. Otherwise a total
   needs **both** input and output and no nonzero separate cache counters.
   Cache accounting is provider-specific; do not assume those counters add.
+  When available, serialized usage counters on both the response and its
+  usage record take precedence over SDK convenience properties. A positive
+  cache property can prevent inference, not override a reported zero.
+  Contradictory serialized totals are omitted. Transport errors marked
+  `client_error` retain their reported counters but cannot supply a price.
 - If any observation lacks a complete total, the run total is `None`.
   Per-counter summaries still show how many observations were available.
   Compare complete runs on the same accounting basis, not partial sums.
@@ -38,6 +43,24 @@ their pairwise comparisons, not route statistics or selection. Even at zero,
 all recorded responses count, including missing usage and incomplete answers.
 For Responses output, only message text contributes to text-derived metrics;
 reasoning and tool items are not appended to the answer.
+
+**Compatibility:** Topos winner `total_tokens` and `latency_ms_mean` can now
+be `None` (JSON/TypeScript `null`) instead of a placeholder zero. Check for
+missing values before formatting or ranking; a measured zero is still valid.
+For saved sweep comparisons, `latency_ms_count` and `total_tokens_count`
+must cover every request for that counter to qualify. A token total also
+requires an explicit zero `client_error_count`; the most frequent stop reason
+alone cannot rule out transport failures. Composites of an uncertified cost
+are excluded, including saved ranks and profile recommendations. A missing
+best trace score is `None`, not zero. Recompute from the original JSONL
+when available rather than filling missing counts.
+
+Do not train from cached selection rows that include these old composites.
+The rewards API raises `ValueError` on such compact reports. Pass the original
+sweep to `api_llm_topos_sweep_report` first; its previews alone cannot recover
+the missing observations. Reusing an already trained policy does not need
+these cached scores: route selection returns the policy's own reward and
+omits the uncertified `selection_row`.
 
 Trace files can contain prompts, generated text and identifying metadata.
 Keep them private unless independently reviewed for disclosure.

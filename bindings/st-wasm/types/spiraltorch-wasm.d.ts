@@ -4883,8 +4883,8 @@ declare module "spiraltorch-wasm" {
         response_text_quality_score: number;
         response_prompt_coverage: number;
         response_completion_rate: number;
-        latency_ms_mean: number;
-        total_tokens: number;
+        latency_ms_mean: number | null;
+        total_tokens: number | null;
         adapter_runtime_route_score: number;
         adapter_guard_score: number;
         adapter_context_score: number;

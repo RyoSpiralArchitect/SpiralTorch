@@ -313,6 +313,44 @@ def test_ambiguous_envelopes_do_not_score_or_replay(bad):
         st.ApiLLMChoiceOrbit.from_traces("?", ["x", "y"], rt.traces * 2)
 
 
+@pytest.mark.parametrize("negative", [
+    {"message": {"tool_calls": [{"id": 1}]}},
+    {"delta": {"content": _REVERSED}},
+    {"message": {"content": _REVERSED}},
+    {"message": {"role": "user"}},
+])
+def test_sdk_conflict_does_not_certify_an_answer(negative):
+    choice = SimpleNamespace(
+        finish_reason="stop", message=SimpleNamespace(content=_PAIR),
+        model_dump=lambda: negative,
+    )
+    test_ambiguous_envelopes_do_not_score_or_replay(SimpleNamespace(choices=[choice]))
+
+
+def test_sdk_wire_forbidden_field_cannot_hide_behind_empty_attributes():
+    message = SimpleNamespace(
+        content=_PAIR, function_call={},
+        model_dump=lambda: {"function_call": {"name": "f", "arguments": "{}"}},
+    )
+    test_ambiguous_envelopes_do_not_score_or_replay(_chat_choice(message=message))
+
+
+def test_sdk_wire_record_is_not_a_sequence_of_messages():
+    from collections import namedtuple
+
+    message = namedtuple("Message", ["content"])(_PAIR)
+    choice = SimpleNamespace(
+        message=message, finish_reason="stop",
+        model_dump=lambda: {"message": {"content": _PAIR}},
+    )
+    rt = runtime()
+    answer = rt.call_choice_orbit(
+        lambda _: SimpleNamespace(choices=[choice]), "?", ["x", "y"], max_calls=2,
+    )
+    assert answer.scores == ((4, 2), (4, 2))
+    assert st.ApiLLMChoiceOrbit.from_traces("?", ["x", "y"], rt.traces).scores == answer.scores
+
+
 def test_identical_chat_alias_is_one_replayable_answer():
     rt = runtime()
     answer = rt.call_choice_orbit(lambda _: _chat_choice(text=_PAIR), "?", ["x", "y"], max_calls=2)
@@ -403,6 +441,61 @@ def test_choice_non_answer_across_families(reply):
     assert len(rt.traces) == 1
     assert rt.summary()["refusal_count"] == 1
     assert rt.summary()["completed_count"] == 0
+
+
+@pytest.mark.parametrize("smoothing", [1.5, -0.5, float("nan")])
+def test_choice_preflight_checks_projection_before_invoke(smoothing):
+    seen = []
+    with pytest.raises((ValueError, TypeError, RuntimeError)):
+        rt = st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False, smoothing=smoothing)
+        rt.call_choice_orbit(
+            lambda prompt: seen.append(prompt) or completed(_PAIR), "?", ["x", "y"], max_calls=2,
+        )
+    assert seen == []
+
+
+@pytest.mark.parametrize(("reply", "reason"), [
+    ({**completed(_PAIR), "output": [_response_message(status="incomplete")]}, "incomplete"),
+    ({**_chat(), "stop_reason": "refusal"}, "refusal"),
+])
+def test_choice_conflicting_success_signals_do_not_survive_replay(tmp_path, reply, reason):
+    rt = runtime()
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert len(rt.traces) == 1
+    path = tmp_path / "conflict.jsonl"
+    rt.write_jsonl(path)
+    restored = st.load_api_llm_trace_events(path)
+    assert restored[0]["finish_reason"] == reason
+    summary = st.summarize_api_llm_trace_events(path)
+    assert summary["completion_rate"] == 0
+    assert summary[reason + "_rate"] == 1
+
+
+def test_choice_rejects_unencodable_prompts_before_calling():
+    calls = []
+    with pytest.raises(ValueError):
+        runtime().call_choice_orbit(
+            lambda p: calls.append(p) or completed(_PAIR), "\ud800", ["x", "y"], max_calls=2,
+        )
+    assert calls == []
+
+
+def test_choice_client_error_is_not_a_completed_view_even_on_replay(tmp_path):
+    rt = runtime()
+    reply = {**completed(_PAIR), "stop_details": {"category": "client_error"}}
+    with pytest.raises(ValueError):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert len(rt.traces) == 1
+    assert rt.traces[0].finish_reason == "incomplete"
+    valid = runtime()
+    valid.call_choice_orbit(lambda _: completed(_PAIR), "?", ["x", "y"], max_calls=2)
+    path = tmp_path / "example.jsonl"
+    valid.write_jsonl(path)
+    events = st.load_api_llm_trace_events(path)
+    events[0]["response_metadata"]["stop_details"] = {"category": "client_error"}
+    with pytest.raises(ValueError):
+        st.ApiLLMChoiceOrbit.from_events("?", ["x", "y"], events)
 
 
 def test_choice_nested_refusal_not_counted_as_completed():

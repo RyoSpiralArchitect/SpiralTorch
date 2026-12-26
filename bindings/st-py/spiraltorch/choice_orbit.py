@@ -287,7 +287,7 @@ def _run_choice_orbit(
     context_prompt: bool,
 ) -> ApiLLMChoiceOrbit:
     from .api_llm_runtime import (
-        _HostedInvoke, _call_model, _runtime_call_inputs, api_llm_partial_from_response,
+        _HostedInvoke, _call_model, _runtime_call_inputs,
     )
 
     options = _options(question, choices)
@@ -298,10 +298,10 @@ def _run_choice_orbit(
     if {"prompt", "input", "messages", "extra_body"} & request.keys():
         raise ValueError("choice adapter must not override the presentation")
     _native("_zspace_choice_orbit")
-    runtime.pipeline._validate_partials([*bundles, api_llm_partial_from_response(
-        {"output_text": "{}", "status": "completed"}, gradient_dim=runtime.gradient_dim,
-    )])
+    runtime._preflight_request(bundles)
     prompts = _effective_prompts(views, bundles, context_prompt)
+    for prompt in prompts:
+        prompt.encode("utf-8")  # Receipts hash exactly these bytes after the call.
     runtime_model = runtime.model
     if isinstance(invoke, _HostedInvoke):
         endpoint = invoke.family

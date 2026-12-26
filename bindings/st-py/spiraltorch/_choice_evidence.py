@@ -11,12 +11,58 @@ if TYPE_CHECKING:
 
 
 def _list(value: Any) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+    return (isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+            and not hasattr(value, "_fields"))
+
+
+def _forbidden(item: Any) -> bool:
+    from .api_llm_runtime import _value
+
+    return (
+        _value(item, "type") in ("refusal", "function_call", "tool_use", "tool_call")
+        or _value(item, "function_call") is not None
+        or _value(item, "error") is not None
+        or _value(item, "incomplete_details") is not None
+        or _value(_value(item, "stop_details"), "category") == "client_error"
+        or bool(_value(item, "refusal") or _value(item, "tool_calls"))
+    )
+
+
+_ANSWER_FIELDS = (
+    "role", "type", "status", "finish_reason", "stop_reason", "stop_details",
+    "category", "error", "incomplete_details", "refusal", "tool_calls",
+    "function_call", "output", "choices", "message", "delta", "text",
+    "content", "output_text",
+)
+
+
+def _consistent_answer(value: Any, wire: Any, depth: int = 0) -> bool:
+    """A partial SDK dump may omit fields, but cannot contradict an answer."""
+    from .api_llm_runtime import _value
+
+    if wire is None:
+        return True
+    if isinstance(wire, Mapping) and _forbidden(wire):
+        return False
+    if value is wire:
+        return True
+    if depth > 8 or value is None:
+        return False
+    if _list(wire):
+        return _list(value) and len(value) == len(wire) and all(
+            _consistent_answer(x, y, depth + 1) for x, y in zip(value, wire)
+        )
+    if isinstance(wire, Mapping):
+        return not isinstance(value, (str, bytes)) and not _list(value) and all(
+            _consistent_answer(_value(value, key), wire[key], depth + 1)
+            for key in _ANSWER_FIELDS if key in wire
+        )
+    return value == wire
 
 
 def _answer_family(response: Any) -> str | None:
     """Reject mixed, truncated, tool or refusal envelopes even if they contain JSON."""
-    from .api_llm_runtime import _value as get, api_llm_text_from_response
+    from .api_llm_runtime import _maybe_mapping, _value as get, api_llm_text_from_response
 
     def matches(text: Any, *aliases: Any, responses: bool = False) -> bool:
         if not isinstance(text, str) or text != api_llm_text_from_response(response):
@@ -41,13 +87,11 @@ def _answer_family(response: Any) -> str | None:
 
     def valid(item: Any) -> bool:
         return (
-            get(item, "status") in (None, "completed")
-            and get(item, "type") not in ("refusal", "function_call", "tool_use", "tool_call")
+            not _forbidden(item)
+            and _consistent_answer(item, _maybe_mapping(item))
+            and get(item, "status") in (None, "completed")
             and get(item, "finish_reason") in (None, "stop")
             and get(item, "stop_reason") in (None, "end_turn", "stop_sequence")
-            and not any(get(item, key) for key in (
-                "error", "incomplete_details", "refusal", "tool_calls", "function_call",
-            ))
         )
 
     if not valid(response) or get(response, "role", "assistant") != "assistant":
@@ -146,6 +190,9 @@ def evidence(trace: ApiLLMTrace, view: int, planned: int, mirrored: bool) -> tup
 
     if not isinstance(trace, ApiLLMTrace) or not isinstance(trace.response_metadata, Mapping):
         raise ValueError("expected a recorded choice trace")
+    stop = trace.response_metadata.get("stop_details")
+    if isinstance(stop, Mapping) and stop.get("category") == "client_error":
+        raise ValueError("incomplete or contradictory choice envelope")
     entry = trace.response_metadata.get("choice_orbit")
     if not isinstance(entry, Mapping) or not all(k in entry for k in ("requested_model", "observed_model")):
         raise ValueError("missing choice evidence")

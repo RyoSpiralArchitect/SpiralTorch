@@ -1,6 +1,10 @@
-//! Retain one producer's unreduced guard for a possible post-failure read.
+//! Retain one producer's unreduced guard for the same stamped snapshot.
 //! The public operation still owns the dispatch, reduction and submission.
 use std::cell::Cell;
+
+// Neither the clear nor the rejected state written by guard capture.
+// The high invalid bit remains set if the publication pass never ran.
+pub(in crate::resident_tensor) const UNPUBLISHED: u32 = super::INVALID_TENSOR_FLAG | 2;
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -35,6 +39,19 @@ fn with_slot<B, T>(slot: &Cell<Option<B>>, run: impl FnOnce() -> T) -> (T, B) {
     let _reset = Reset(slot);
     let output = run();
     (output, slot.take().expect("missing coverage buffer"))
+}
+
+#[test]
+fn ordinary_producers_start_invalid() {
+    assert_eq!(super::initial_publication(), super::INVALID_TENSOR_FLAG);
+}
+
+pub(super) fn observe_for_test<T>(run: impl FnOnce() -> T) -> (T, ()) {
+    let slot = Cell::new(None);
+    with_slot(&slot, || {
+        slot.set(Some(()));
+        run()
+    })
 }
 
 #[test]
