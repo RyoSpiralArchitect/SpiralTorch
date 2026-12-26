@@ -745,6 +745,30 @@ def test_sdk_wire_legacy_comparison_client_error_estimates_are_not_used():
     assert row["total_tokens"] is None
 
 
+@pytest.mark.parametrize("field", ["latency_ms_mean", "trace_efficiency_score", "trace_route_score"])
+def test_sdk_wire_old_error_prices_do_not_discard_real_latency(field):
+    from spiraltorch import api_llm_runtime as runtime
+
+    trace = {
+        "label": "r", "count": 2, "stop_detail_category": "client_error",
+        "total_tokens": 2, "route_score": .95, "efficiency_score": .8,
+        "latency_ms_count": 2, "latency_ms_mean": 150,
+    }
+    row = runtime._topos_sweep_selection_row("r", adapter={}, response={}, trace=trace)
+    assert row[field] == (150 if field == "latency_ms_mean" else None)
+    assert row["total_tokens"] is None
+
+
+def test_sdk_wire_stop_explanation_belongs_to_the_chosen_category():
+    inner = {"category": "client_error", "explanation": "TimeoutError"}
+    reply = {
+        "stop_details": {"category": "policy", "explanation": "outer"},
+        "message": {"stop_details": dict(inner, private_body="not a stop reason")},
+    }
+    trace = st.api_llm_trace_from_response(reply)
+    assert trace.response_metadata["stop_details"] == inner
+
+
 def test_sdk_wire_usage_includes_envelope_only_costs():
     short = {"input_tokens": 2, "output_tokens": 1}
     complete = dict(short, total_tokens=11, cache_read_input_tokens=8)

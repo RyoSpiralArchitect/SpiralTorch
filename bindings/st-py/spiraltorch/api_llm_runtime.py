@@ -1043,22 +1043,33 @@ def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
     refused = False
     failure = None
     details: dict[str, Any] = {}
-    client_error = False
     for index, item in enumerate(sources + nested + blocks):
         if _value(item, "error") is not None:
             failure = "failed"
         # Do not stop scanning at the first failure: another representation
         # of the same stop may hold the explanation or the transport category.
+        candidate: dict[str, Any] = {}
         for stop in _sdk_views(_value(item, "stop_details")):
             category = _value(stop, "category")
-            if isinstance(stop, Mapping):
+            if isinstance(stop, Mapping) and any(item is source for source in envelopes):
                 for key, value in stop.items():
                     if value is not None:
-                        details.setdefault(key, value)
+                        candidate.setdefault(key, value)
+            explanation = _value(stop, "explanation")
+            if isinstance(explanation, str):
+                candidate.setdefault("explanation", explanation)
             if isinstance(category, str) and category:
-                details.setdefault("category", category)
-                client_error |= category == "client_error"
-        if _value(item, "incomplete_details") is not None or client_error:
+                if category == "client_error":
+                    candidate["category"] = category
+                else:
+                    candidate.setdefault("category", category)
+        # A transport error outranks a policy stop, but its explanation
+        # belongs to that same stop. Never promote arbitrary nested payloads.
+        if candidate.get("category") == details.get("category"):
+            details = {**candidate, **details}
+        elif not details.get("category") or candidate.get("category") == "client_error":
+            details = candidate
+        if _value(item, "incomplete_details") is not None or details.get("category") == "client_error":
             failure = failure or "incomplete"
         if _value(item, "type") == "refusal" or _value(item, "refusal"):
             refused = True
@@ -1076,8 +1087,6 @@ def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
                 # Completion of a reasoning/tool block is not completion
                 # of the enclosing request.
                 reason = label
-    if client_error:
-        details["category"] = "client_error"
     return failure or ("refusal" if refused else reason), details
 
 
@@ -5292,24 +5301,32 @@ def _topos_sweep_selection_row(
     trace_count = int(_finite_float(trace.get("count")) or 0)
     adapter_count = int(_finite_float(adapter.get("count")) or 0)
     count = max(response_count, trace_count, adapter_count)
+    complete_latency = trace_count > 0 and trace.get("latency_ms_count") == trace_count
+    transport_error = trace.get("stop_detail_category") == "client_error"
+    # Older composite scores can embed a charge estimated on failure or a
+    # partial latency. These cannot be separated from the aggregate score.
+    invalid_cost = (
+        (transport_error and trace.get("total_tokens") is not None)
+        or (trace.get("latency_ms_mean") is not None and not complete_latency)
+    )
     total_tokens = latency = None
     if count and response_count == count:
         total_tokens = _response_route_stat(response, "total_tokens")
         latency = _response_route_stat(response, "latency_ms")
-    elif not response_count and count and trace_count == count and trace.get("stop_detail_category") != "client_error":
+    elif not response_count and count and trace_count == count:
         # Older means excluded missing observations without recording
         # their count. A mean alone cannot certify complete coverage.
-        if trace.get("latency_ms_count") == trace_count:
+        if complete_latency:
             latency = _finite_float(trace.get("latency_ms_mean"))
         trace_total = _finite_float(trace.get("total_tokens"))
-        if trace_total is not None:
+        if trace_total is not None and not transport_error:
             total_tokens = trace_total / trace_count
     return {
         "label": label,
         "count": count,
-        "trace_route_score": _finite_float(trace.get("route_score")),
+        "trace_route_score": None if invalid_cost else _finite_float(trace.get("route_score")),
         "trace_quality_score": _finite_float(trace.get("quality_score")),
-        "trace_efficiency_score": _finite_float(trace.get("efficiency_score")),
+        "trace_efficiency_score": None if invalid_cost else _finite_float(trace.get("efficiency_score")),
         "trace_text_quality_score": _finite_float(trace.get("text_quality_score")),
         "response_text_quality_score": _response_route_stat(
             response,
