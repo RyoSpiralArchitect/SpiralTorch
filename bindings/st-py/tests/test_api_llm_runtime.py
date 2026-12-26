@@ -454,6 +454,44 @@ def test_sweep_and_matrix_do_not_rank_missing_cost_as_zero(tmp_path):
         assert rows["zero"][f"total_tokens_{stat}"] == 0.0
 
 
+def test_sweep_preview_limit_never_changes_route_evidence():
+    def route(values):
+        return {"traces": [
+            {
+                "prompt": f"prompt {i}",
+                "text": f"output {i}",
+                "finish_reason": "stop" if v is not None else "length",
+                "usage": {} if v is None else {"total_tokens": v},
+                "latency_ms": v,
+            }
+            for i, v in enumerate(values)
+        ]}
+
+    sweep = {
+        "labels": ["partial", "complete"],
+        "prompt_count": 3,
+        "suites": {"partial": route([1, 1, None]), "complete": route([2, 2, 2])},
+    }
+    full = st.api_llm_topos_sweep_report(sweep, max_samples_per_route=3)
+    for limit in (0, 1, 2):
+        report = st.api_llm_topos_sweep_report(sweep, max_samples_per_route=limit)
+        assert report["response_sample_count"] == 2 * limit
+        assert report["response_pair_count"] == limit
+        assert "output 2" not in json.dumps(report)
+        assert "prompt 2" not in json.dumps(report)
+        for key in ("response_route_rows", "response_winners", "selection_rows", "selection_profiles"):
+            assert report[key] == full[key]
+    partial = full["response_route_rows"][0]
+    assert partial["count"] == 3 and partial["total_tokens"]["count"] == 2
+    assert partial["completion_rate"] == pytest.approx(2 / 3)
+    for metric in ("total_tokens", "latency_ms"):
+        assert full["response_winners"][f"lowest_{metric}"] == "complete"
+    selected = {row["label"]: row for row in full["selection_rows"]}
+    assert selected["partial"]["total_tokens"] is None
+    assert selected["partial"]["latency_ms_mean"] is None
+    assert selected["complete"]["total_tokens"] == 2
+
+
 def test_api_llm_text_from_responses_skips_text_config_object() -> None:
     class ResponseTextConfig:
         def __str__(self) -> str:
