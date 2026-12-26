@@ -4861,31 +4861,33 @@ def _topos_sweep_response_sample_row(
     }
 
 
-def _topos_sweep_response_samples(
+def _topos_sweep_response_data(
     sweep: Mapping[str, Any],
     labels: Sequence[Any],
     *,
     max_samples_per_route: int,
     max_text_chars: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sample_limit = max(0, int(max_samples_per_route))
     text_limit = max(0, int(max_text_chars))
-    if sample_limit <= 0:
-        return []
     samples: list[dict[str, Any]] = []
+    routes: list[dict[str, Any]] = []
     for label in labels:
         label_value = str(label)
         events = _topos_sweep_suite_events(label_value, sweep)
-        for index, event in enumerate(events[:sample_limit]):
-            samples.append(
-                _topos_sweep_response_sample_row(
-                    label_value,
-                    event,
-                    index=index,
-                    max_text_chars=text_limit,
-                )
+        # A preview cap must not hide missing usage from the route policy.
+        observations = [
+            _topos_sweep_response_sample_row(
+                label_value,
+                event,
+                index=index,
+                max_text_chars=text_limit if index < sample_limit else 0,
             )
-    return samples
+            for index, event in enumerate(events)
+        ]
+        routes.append(_topos_sweep_response_route_row(label_value, observations))
+        samples.extend(observations[:sample_limit])
+    return samples, routes
 
 
 def _finish_reason_completed(label: str) -> bool:
@@ -4903,71 +4905,28 @@ def _finish_reason_incomplete(label: str) -> bool:
     return label in {"incomplete", "length", "max_tokens"}
 
 
-def _topos_sweep_response_route_rows(
-    samples: Sequence[Mapping[str, Any]],
-    labels: Sequence[Any],
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for label in labels:
-        label_value = str(label)
-        route_samples = [
-            sample for sample in samples if str(sample.get("label")) == label_value
-        ]
-        count = len(route_samples)
-        finish_reasons = [_finish_reason_label(sample) for sample in route_samples]
-        completed = sum(
-            1 for reason in finish_reasons if _finish_reason_completed(reason)
-        )
-        incomplete = sum(
-            1 for reason in finish_reasons if _finish_reason_incomplete(reason)
-        )
-        rows.append(
-            {
-                "label": label_value,
-                "count": count,
-                "finish_reasons": _count_labels(finish_reasons),
-                "completion_rate": completed / count if count else 0.0,
-                "incomplete_rate": incomplete / count if count else 0.0,
-                "text_chars": _stats(
-                    sample.get("text_chars") for sample in route_samples
-                ),
-                "latency_ms": _stats(
-                    sample.get("latency_ms") for sample in route_samples
-                ),
-                "prompt_tokens": _stats(
-                    sample.get("prompt_tokens") for sample in route_samples
-                ),
-                "completion_tokens": _stats(
-                    sample.get("completion_tokens") for sample in route_samples
-                ),
-                "total_tokens": _stats(
-                    sample.get("total_tokens") for sample in route_samples
-                ),
-                "confidence": _stats(
-                    sample.get("confidence") for sample in route_samples
-                ),
-                "text_quality_score": _stats(
-                    sample.get("text_quality_score") for sample in route_samples
-                ),
-                "prompt_coverage": _stats(
-                    sample.get("prompt_coverage") for sample in route_samples
-                ),
-                "topos_runtime_route_score": _stats(
-                    sample.get("topos_runtime_route_score") for sample in route_samples
-                ),
-                "topos_closure_pressure": _stats(
-                    sample.get("topos_closure_pressure") for sample in route_samples
-                ),
-                "topos_openness": _stats(
-                    sample.get("topos_openness") for sample in route_samples
-                ),
-                "topos_inference_context_weight": _stats(
-                    sample.get("topos_inference_context_weight")
-                    for sample in route_samples
-                ),
-            }
-        )
-    return rows
+def _topos_sweep_response_route_row(
+    label: str,
+    observations: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    count = len(observations)
+    reasons = [_finish_reason_label(row) for row in observations]
+    completed = sum(_finish_reason_completed(reason) for reason in reasons)
+    incomplete = sum(_finish_reason_incomplete(reason) for reason in reasons)
+    metrics = (
+        "text_chars", "latency_ms", "prompt_tokens", "completion_tokens",
+        "total_tokens", "confidence", "text_quality_score", "prompt_coverage",
+        "topos_runtime_route_score", "topos_closure_pressure", "topos_openness",
+        "topos_inference_context_weight",
+    )
+    return {
+        "label": label,
+        "count": count,
+        "finish_reasons": _count_labels(reasons),
+        "completion_rate": completed / count if count else 0.0,
+        "incomplete_rate": incomplete / count if count else 0.0,
+        **{key: _stats(row.get(key) for row in observations) for key in metrics},
+    }
 
 
 def _sample_index(sample: Mapping[str, Any]) -> int | None:
@@ -5683,7 +5642,7 @@ def api_llm_topos_sweep_report(
     max_text_chars: int = 360,
     max_pair_rows: int = 24,
 ) -> dict[str, Any]:
-    """Build a compact, serializable report from a topos sweep result."""
+    """Summarize every response; cap only the displayed samples and pairs."""
 
     adapters = _mapping_or_empty(sweep.get("adapters"))
     rows = [
@@ -5697,13 +5656,12 @@ def api_llm_topos_sweep_report(
     labels = [str(label) for label in _list_from_sequence(sweep.get("labels"))]
     if not labels:
         labels = [str(label) for label in adapters.keys()]
-    response_samples = _topos_sweep_response_samples(
+    response_samples, response_route_rows = _topos_sweep_response_data(
         sweep,
         labels,
         max_samples_per_route=max_samples_per_route,
         max_text_chars=max_text_chars,
     )
-    response_route_rows = _topos_sweep_response_route_rows(response_samples, labels)
     response_pair_rows = _topos_sweep_response_pair_rows(
         response_samples,
         labels,

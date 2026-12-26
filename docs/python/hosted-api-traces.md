@@ -33,6 +33,9 @@ assert "total_tokens" not in trace.usage
 
 Matrix labels are for display. Two files in the same directory, or two
 identically labeled runs, still contribute their own report to the comparison.
+In `api_llm_topos_sweep_report`, `max_samples_per_route` limits previews and
+their pairwise comparisons, not route statistics or selection. Even at zero,
+all recorded responses count, including missing usage and incomplete answers.
 For Responses output, only message text contributes to text-derived metrics;
 reasoning and tool items are not appended to the answer.
 
