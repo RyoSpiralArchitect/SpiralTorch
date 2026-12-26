@@ -93,14 +93,113 @@ pub(super) fn close_root_difference(
     left: &[(f64, f64)],
     right: &[(f64, f64)],
 ) -> f64 {
-    sum(left.iter().zip(right).map(|(&(u, l), &(v, r))| {
-        let d = gap(x, u, y, v);
-        if d > 0. {
+    paired_difference((x, a), (y, b), left, right, None)
+}
+
+// As above, but allow a = root(x) * exp((i-p)/2). Keep i and p
+// separate: adding them to x first may round away the perturbation.
+fn paired_difference(
+    (x, a): (f64, f64),
+    (y, b): (f64, f64),
+    left: &[(f64, f64)],
+    right: &[(f64, f64)],
+    shift: Option<(f64, f64)>,
+) -> f64 {
+    // Collect neighboring ranks against the same reference. For close
+    // logits, exp(d)-1 rounds to d; opposite perturbations then lose the
+    // entire change of the partition function. Keep the linear and
+    // nonlinear terms separate until the whole cluster has been summed.
+    let mut groups = Vec::new();
+    let mut terms = Vec::new();
+    let mut anchor: Option<(f64, f64)> = None;
+    for (&(u, l), &(v, r)) in left.iter().zip(right) {
+        let d = if let Some((i, p)) = shift {
+            let terms = [x, -u, -y, v, i, -p];
+            if terms.iter().any(|a| a.abs() >= f64::MAX / 8.) {
+                8. * sum(terms.map(|a| 0.125 * a))
+            } else {
+                sum(terms)
+            }
+        } else {
+            gap(x, u, y, v)
+        };
+        if d == 0. {
+            continue;
+        }
+        if d.abs() <= 0.01 {
+            if anchor.is_none_or(|(z, _)| (u - z).abs() > 0.01) {
+                if let Some((_, scale)) = anchor {
+                    groups.push(scale * sum(terms.drain(..)));
+                }
+                anchor = Some((u, (b / (a + b)) * b * l * l));
+            }
+            let shift = u - anchor.unwrap().0;
+            // exp(shift) expm1(d), with the first-order term isolated.
+            let rest = if d.abs() < 1e-3 {
+                d * d * (0.5 + d * (1. / 6. + d * (1. / 24. + d * (1. / 120. + d / 720.))))
+            } else {
+                d.exp_m1() - d
+            };
+            terms.extend([d, rest, shift.exp_m1() * d.exp_m1()]);
+            continue;
+        }
+        groups.push(if d > 0. {
             -(-d).exp_m1() * (a / (a + b)) * a * r * r
         } else {
             d.exp_m1() * (b / (a + b)) * b * l * l
-        }
-    }))
+        });
+    }
+    if let Some((_, scale)) = anchor {
+        groups.push(scale * sum(terms));
+    }
+    sum(groups)
+}
+
+// Cancellation between *different* views can be as sharp as a tie
+// inside one view. In that case subtract matched ranks before rounding
+// root values. The permutation is legal because each column is summed.
+struct Opposites<'a> {
+    roots: &'a [Vec<f64>],
+    logits: &'a [Vec<f64>],
+    profiles: std::cell::OnceCell<Vec<Vec<(f64, f64)>>>,
+}
+
+impl Opposites<'_> {
+    fn tangent(&self, v: usize, p: usize, i: usize, ratio: f64) -> f64 {
+        let rank = |id: usize| {
+            let mut rows: Vec<_> = (0..self.roots.len()).filter(|&j| j != v).collect();
+            rows.sort_unstable_by(|&s, &t| self.roots[t][id].total_cmp(&self.roots[s][id]));
+            rows
+        };
+        let r = self.roots;
+        let z = self.logits;
+        let profiles = self.profiles.get_or_init(|| {
+            z.iter()
+                .zip(r)
+                .map(|(row, root)| {
+                    let mut ordered: Vec<_> =
+                        row.iter().copied().zip(root.iter().copied()).collect();
+                    ordered.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                    ordered
+                })
+                .collect()
+        });
+        sum(rank(p).into_iter().zip(rank(i)).flat_map(|(s, t)| {
+            let a = r[s][p] * ratio;
+            let b = r[t][i];
+            if a == 0. || b == 0. || (a - b).abs() >= 0.125 * a.max(b) {
+                return [a, -b, r[s][p].mul_add(ratio, -a)];
+            }
+            let difference = paired_difference(
+                (z[s][p], a),
+                (z[t][i], b),
+                &profiles[s],
+                &profiles[t],
+                Some((z[v][i], z[v][p])),
+            );
+            [difference, 0., 0.]
+        }))
+    }
 }
 
 impl ChoiceOrbit {
@@ -127,6 +226,11 @@ impl ChoiceOrbit {
             .iter()
             .map(|x| (0..x.len()).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap())
             .collect();
+        let opposites = Opposites {
+            roots,
+            logits: &canonical,
+            profiles: std::cell::OnceCell::new(),
+        };
         self.root_pullback(rows, roots, |v, i, xi| {
             let p = peaks[v];
             if i == p || scale == 0. {
@@ -136,10 +240,12 @@ impl ChoiceOrbit {
             let z = &canonical[v];
             // Modulo the radial direction, x_i - y_i becomes
             // y_p * x_i/x_p - y_i. Recover near ties from log ratios.
-            let tangent = sum(roots.iter().zip(&canonical).flat_map(|(y, other)| {
+            let mut largest = 0f64;
+            let mut tangent = sum(roots.iter().zip(&canonical).flat_map(|(y, other)| {
                 let a = y[p] * ratio;
                 let b = y[i];
                 if a == 0. || b == 0. || (a - b).abs() >= 0.125 * a.max(b) {
+                    largest = largest.max((a - b).abs());
                     // A tiny term lost to a local subtraction can be the
                     // one that cancels a tail elsewhere in the orbit.
                     return [a, -b, y[p].mul_add(ratio, -a)];
@@ -152,6 +258,9 @@ impl ChoiceOrbit {
                 };
                 [difference, 0., 0.]
             }));
+            if ratio > 0. && tangent.abs() < largest * 1e-6 {
+                tangent = opposites.tangent(v, p, i, ratio);
+            }
             scale * tangent / roots.len() as f64
         })
     }

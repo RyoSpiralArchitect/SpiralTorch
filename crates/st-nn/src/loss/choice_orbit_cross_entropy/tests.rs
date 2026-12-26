@@ -2,6 +2,30 @@
 
 use super::*;
 
+#[test]
+fn a_sub_ulp_asymmetry_can_reverse_the_cross_entropy_update() {
+    let x = Tensor::from_vec(
+        3,
+        3,
+        vec![0., 0., -2000., 0., -2000., 2., -2000., 2f32.powi(-54), 2.],
+    )
+    .unwrap();
+    let y = Tensor::from_vec(3, 1, vec![1., 0., 2.]).unwrap();
+    let mut loss = ChoiceOrbitCrossEntropy::new(3, 2f64.powi(60), 0.).unwrap();
+    let e = std::f64::consts::E;
+    let slope = (e + e * e) / (2. * (1. + e * e).powf(1.5));
+    let expected = 1. / 6. - 64. * slope * std::f64::consts::FRAC_1_SQRT_2 / 18.;
+    assert!(expected < -0.35);
+    for layout in [Layout::RowMajor, Layout::ColMajor] {
+        let g = loss.backward(&x.to_layout(layout).unwrap(), &y).unwrap();
+        assert!(
+            (f64::from(g.data()[0]) - expected).abs() < 2e-7,
+            "{} vs {expected}",
+            g.data()[0]
+        );
+    }
+}
+
 fn batch() -> (Tensor, Tensor) {
     let logits = Tensor::from_vec(
         6,

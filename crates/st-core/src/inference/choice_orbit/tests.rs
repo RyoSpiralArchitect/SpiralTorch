@@ -6,6 +6,29 @@ fn close(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-12, "{a} vs {b}");
 }
 
+#[test]
+fn distant_views_retain_sub_ulp_asymmetry_in_both_directions() {
+    let plan = ChoiceOrbit::cyclic(3).unwrap();
+    let scale = 2f64.powi(60);
+    let loss = ChoiceOrbitSupervision::new(plan, scale, 0.).unwrap();
+    let e = std::f64::consts::E;
+    // d/du [(exp(u/2) - 1) / sqrt(1 + exp(u))] at u = 2.
+    let slope = (e + e * e) / (2. * (1. + e * e).powf(1.5));
+    for d in [2f64.powi(-54), -2f64.powi(-54)] {
+        let rows = [
+            vec![0., 0., -2000.],
+            vec![0., -2000., 2.],
+            vec![-2000., d, 2.],
+        ];
+        let expected = -scale * slope * d * std::f64::consts::FRAC_1_SQRT_2 / 18.;
+        let g = loss.evaluate(&rows, 1).unwrap().logit_gradient;
+        close(g[0][0], expected);
+        close(g[0][1], -expected);
+        let (_, g) = loss.plan().consistency(&rows).unwrap();
+        close(g[0][0] * scale, expected);
+    }
+}
+
 fn displayed(plan: &ChoiceOrbit, rows: &[[f64; 6]]) -> Vec<Vec<f64>> {
     plan.orders()
         .iter()
