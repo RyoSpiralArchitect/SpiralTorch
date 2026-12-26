@@ -18,11 +18,19 @@ def _answer_family(response: Any) -> str | None:
     """Reject mixed, truncated, tool or refusal envelopes even if they contain JSON."""
     from .api_llm_runtime import _value as get, api_llm_text_from_response
 
-    def matches(text: Any) -> bool:
-        return (
-            isinstance(text, str) and text == api_llm_text_from_response(response)
-            and get(response, "text") in (None, text)
-        )
+    def matches(text: Any, *, responses: bool = False) -> bool:
+        if not isinstance(text, str) or text != api_llm_text_from_response(response):
+            return False
+        alias = get(response, "text")
+        if alias is None or isinstance(alias, str):
+            return alias is None or alias == text
+        # Responses.text describes output formatting, not a second answer.
+        # Keep rejecting competing answer fields, including nested text.
+        if not responses or any(get(alias, k) is not None for k in ("text", "output_text", "content")):
+            return False
+        if isinstance(alias, Mapping):
+            return not alias or "format" in alias or "verbosity" in alias
+        return type(alias).__name__ == "ResponseTextConfig" or hasattr(alias, "format")
 
     def valid(item: Any) -> bool:
         return (
@@ -72,7 +80,7 @@ def _answer_family(response: Any) -> str | None:
     if get(response, "status") != "completed":
         return None
     if output is None:
-        return "responses" if matches(direct) else None
+        return "responses" if matches(direct, responses=True) else None
     if not _list(output) or not all(valid(item) for item in output):
         return None
     messages = [item for item in output if get(item, "type") != "reasoning"]
@@ -87,7 +95,7 @@ def _answer_family(response: Any) -> str | None:
     ):
         return None
     text = get(parts[0], "text")
-    if not matches(text) or (direct is not None and text != direct):
+    if not matches(text, responses=True) or (direct is not None and text != direct):
         return None
     return "responses"
 
