@@ -1019,57 +1019,69 @@ def _sdk_views(value: Any) -> Iterable[Any]:
         yield mapped
 
 
-def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
-    def parts(value: Any) -> Sequence[Any]:
-        if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-            return value
-        return ()
+def _child_records(parents: Sequence[Any], key: str) -> Iterable[list[Any]]:
+    # Match views by position inside one parent. Two distinct outputs
+    # (or two content blocks) must never share a stop explanation.
+    children: dict[int, list[Any]] = {}
+    for parent in parents:
+        items = _value(parent, key)
+        if isinstance(items, Sequence) and not isinstance(items, (str, bytes, bytearray)):
+            for i, item in enumerate(items):
+                children.setdefault(i, []).extend(_sdk_views(item))
+    return children.values()
 
-    # A successful envelope cannot override a failed inner message (or vice
-    # versa). Keep explicit truncation/errors even if refusal text is present.
-    envelopes = list(_sdk_views(response))
-    choices = [c for source in envelopes for c in _sdk_views(_first_choice(source))]
-    sources = choices + envelopes
-    children = [_value(source, "message") for source in sources]
-    children.extend(item for source in envelopes for item in parts(_value(source, "output")))
-    # Failure information may be available only as an SDK attribute or only
-    # in the serialized view. Inspect both, with a bounded message depth.
-    nested = [item for child in children for item in _sdk_views(child)]
-    blocks = [
-        item for parent in sources + nested for block in parts(_value(parent, "content"))
-        for item in _sdk_views(block)
-    ]
-    reason = None
-    refused = False
-    failure = None
-    details: dict[str, Any] = {}
-    for index, item in enumerate(sources + nested + blocks):
-        if _value(item, "error") is not None:
-            failure = "failed"
-        # Do not stop scanning at the first failure: another representation
-        # of the same stop may hold the explanation or the transport category.
-        candidate: dict[str, Any] = {}
-        for stop in _sdk_views(_value(item, "stop_details")):
-            category = _value(stop, "category")
-            if isinstance(stop, Mapping) and any(item is source for source in envelopes):
+
+def _record_stop(views: Sequence[Any], *, envelope: bool) -> dict[str, Any]:
+    by_category: dict[str, dict[str, Any]] = {}
+    for view in views:
+        for stop in _sdk_views(_value(view, "stop_details")):
+            raw = _value(stop, "category")
+            category = raw if isinstance(raw, str) else ""
+            fields = by_category.setdefault(category, {})
+            if envelope and isinstance(stop, Mapping):
                 for key, value in stop.items():
-                    if value is not None:
-                        candidate.setdefault(key, value)
+                    if key != "category" and value is not None:
+                        fields.setdefault(key, value)
             explanation = _value(stop, "explanation")
             if isinstance(explanation, str):
-                candidate.setdefault("explanation", explanation)
-            if isinstance(category, str) and category:
-                if category == "client_error":
-                    candidate["category"] = category
-                else:
-                    candidate.setdefault("category", category)
-        # A transport error outranks a policy stop, but its explanation
-        # belongs to that same stop. Never promote arbitrary nested payloads.
-        if candidate.get("category") == details.get("category"):
-            details = {**candidate, **details}
-        elif not details.get("category") or candidate.get("category") == "client_error":
-            details = candidate
-        if _value(item, "incomplete_details") is not None or details.get("category") == "client_error":
+                fields.setdefault("explanation", explanation)
+
+    # A partial SDK view may contribute a missing detail only when there
+    # is no ambiguity about which category it describes.
+    extra = by_category.pop("", {})
+    if not by_category:
+        return extra
+    selected = "client_error" if "client_error" in by_category else next(iter(by_category))
+    return {
+        **(extra if len(by_category) == 1 else {}),
+        **by_category[selected],
+        "category": selected,
+    }
+
+
+def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
+    envelopes = list(_sdk_views(response))
+    choices = [c for source in envelopes for c in _sdk_views(_first_choice(source))]
+    sources = [choices, envelopes]
+    nested = [
+        [item for view in record for item in _sdk_views(_value(view, "message"))]
+        for record in sources
+    ]
+    nested.extend(_child_records(envelopes, "output"))
+    blocks = [child for parent in sources + nested for child in _child_records(parent, "content")]
+    records = sources + nested + blocks
+    details = max(
+        (_record_stop(record, envelope=record is envelopes) for record in records),
+        key=lambda d: (d.get("category") == "client_error", bool(d.get("category")), bool(d)),
+    )
+    reason = None
+    refused = False
+    failure = "incomplete" if details.get("category") == "client_error" else None
+    views = ((group is choices or group is envelopes, v) for group in records for v in group)
+    for is_outer, item in views:
+        if _value(item, "error") is not None:
+            return "failed", details
+        if _value(item, "incomplete_details") is not None:
             failure = failure or "incomplete"
         if _value(item, "type") == "refusal" or _value(item, "refusal"):
             refused = True
@@ -1083,7 +1095,7 @@ def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
             elif not _finish_reason_completed(label.lower()):
                 if failure is None or failure == "incomplete":
                     failure = label
-            elif index < len(sources) and reason is None:
+            elif is_outer and reason is None:
                 # Completion of a reasoning/tool block is not completion
                 # of the enclosing request.
                 reason = label

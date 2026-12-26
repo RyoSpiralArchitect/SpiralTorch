@@ -769,6 +769,41 @@ def test_sdk_wire_stop_explanation_belongs_to_the_chosen_category():
     assert trace.response_metadata["stop_details"] == inner
 
 
+@pytest.mark.parametrize("location", ["stop", "message", "response", "separate"])
+def test_sdk_wire_merges_only_views_of_the_same_stop(location):
+    complete = {"category": "client_error", "explanation": "TimeoutError"}
+    expected = complete
+    category = {"category": "client_error"}
+    detail = {"explanation": "TimeoutError"}
+    if location == "stop":
+        reply = {"stop_details": SimpleNamespace(
+            category="policy", explanation="outer", model_dump=lambda: complete,
+        )}
+    elif location == "message":
+        reply = {"message": SimpleNamespace(
+            stop_details=category, model_dump=lambda: {"stop_details": detail},
+        )}
+    elif location == "response":
+        reply = SimpleNamespace(
+            message={"stop_details": detail},
+            model_dump=lambda: {"message": {"stop_details": category}},
+        )
+    else:
+        reply = {"output": [{"stop_details": detail}, {"stop_details": category}]}
+        expected = category
+    trace = st.api_llm_trace_from_response(reply)
+    assert trace.finish_reason == "incomplete"
+    assert trace.response_metadata["stop_details"] == expected
+
+
+def test_sdk_wire_legacy_latency_must_not_return_through_composite_scores():
+    from spiraltorch import api_llm_runtime as runtime
+
+    trace = {"count": 2, "latency_ms_mean": 1, "route_score": .9, "efficiency_score": .7}
+    row = runtime._topos_sweep_selection_row("r", adapter={}, response={}, trace=trace)
+    assert row["latency_ms_mean"] is row["trace_route_score"] is row["trace_efficiency_score"] is None
+
+
 def test_sdk_wire_usage_includes_envelope_only_costs():
     short = {"input_tokens": 2, "output_tokens": 1}
     complete = dict(short, total_tokens=11, cache_read_input_tokens=8)
