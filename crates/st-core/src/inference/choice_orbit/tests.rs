@@ -23,6 +23,40 @@ fn point(i: usize) -> [f64; 6] {
 }
 
 #[test]
+fn orbit_empty_expansions_return_positive_zero() {
+    assert_eq!(sum([0., -0.]).to_bits(), 0);
+    assert_eq!(sum([1., -1.]).to_bits(), 0);
+    let rows = [vec![0., 1., 0.], vec![1., 0., 0.], vec![0., 0., 1.]];
+    let r = ChoiceOrbit::cyclic(3)
+        .unwrap()
+        .readout(&rows, ChoiceInput::Weights)
+        .unwrap();
+    assert_eq!(r.dispersion.to_bits(), 0);
+}
+
+#[test]
+fn orbit_halfway_rounding_does_not_depend_on_the_column_order() {
+    let h = 2f64.powi(-53);
+    let e = 2f64.powi(-106);
+    let plan = ChoiceOrbit::new(vec![vec![0, 1, 2, 3]; 2]).unwrap();
+    let rows = [
+        vec![1., h / 2., h / 2. - e, 2. * h],
+        vec![1., h / 2., h / 2. - 2. * e, 2. * h],
+    ];
+    let reordered = rows.clone().map(|mut row| {
+        row[1..].rotate_right(1);
+        row
+    });
+    let dispersion = |w: &[Vec<f64>]| plan.readout(w, ChoiceInput::Weights).unwrap().dispersion;
+    assert_eq!(dispersion(&rows), dispersion(&reordered));
+    for sign in [1., -1.] {
+        assert_eq!(sum(rows[0].iter().map(|x| sign * x)), sign * (1. + 2. * h));
+        assert_eq!(sum([sign, sign * h, sign * e]), sign * (1. + 2. * h));
+        assert_eq!(sum([sign, sign * h]), sign);
+    }
+}
+
+#[test]
 fn weighted_distant_opposites_cancel_in_every_order() {
     let plan = ChoiceOrbit::new(vec![vec![0, 1]; 5]).unwrap();
     let loss = ChoiceOrbitSupervision::new(plan, 2f64.powi(127), 0.).unwrap();
@@ -388,7 +422,7 @@ fn mirrored_orbits_decompose_disagreement_and_expose_a_reversal() {
     assert_eq!(c.forward_selected, Some(0));
     assert_eq!(c.reverse_selected, Some(1));
     assert_eq!(c.stable_selected, None);
-    assert_eq!(c.within, 0.0);
+    assert_eq!(c.within.to_bits(), 0);
     assert!(c.between > 0.0);
     close(c.between, r.dispersion);
     assert!(r.point_mass_votes.is_none());

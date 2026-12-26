@@ -29,7 +29,32 @@ pub(super) fn sum(values: impl IntoIterator<Item = f64>) -> f64 {
             parts.push(x);
         }
     }
-    parts.into_iter().sum()
+    // Equal terms can cancel down to an empty expansion. Return positive
+    // zero on every client, including JavaScript's signed-zero comparison.
+    let Some(mut high) = parts.pop() else {
+        return 0.;
+    };
+    // Round only once, from the largest nonoverlapping terms downward.
+    // At a midpoint the sign of the next smaller part breaks the tie.
+    while let Some(next) = parts.pop() {
+        let previous = high;
+        high += next;
+        let error = next - (high - previous);
+        if error != 0. {
+            if parts
+                .last()
+                .is_some_and(|tail| tail.is_sign_negative() == error.is_sign_negative())
+            {
+                let step = 2. * error;
+                let neighbor = high + step;
+                if neighbor - high == step {
+                    high = neighbor;
+                }
+            }
+            break;
+        }
+    }
+    high
 }
 
 pub(super) fn ranked_roots(z: &[f64], root: &[f64], order: &[usize]) -> Vec<(f64, f64)> {
