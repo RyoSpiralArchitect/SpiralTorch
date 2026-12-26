@@ -293,7 +293,9 @@ impl ChoiceOrbit {
                         peak = slot;
                     }
                     let x = root[id];
-                    gradient.push(x * (half(id, x) - radial * x) / roots.len() as f64);
+                    // Normalize before multiplying by the possibly tiny root.
+                    // Otherwise subnormal products round twice.
+                    gradient.push(x * ((half(id, x) - radial * x) / roots.len() as f64));
                 }
                 // Adding the same logit shift to a row cannot change the loss.
                 // Recover a saturated peak without subtracting nearly equal terms.

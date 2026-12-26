@@ -29,6 +29,13 @@ fn representable_weighted_tails_survive_unweighted_underflow() {
     close(r.penalty / expected, 0.5);
     close(r.logit_gradient[0][0] / expected, -0.25);
     close(r.logit_gradient[0][1] / expected, 0.25);
+    // At this smaller scale a gradient is subnormal. Round it once,
+    // not once before and once after dividing by the view count.
+    let small = ChoiceOrbitSupervision::new(plan.clone(), 0.0, 1e18).unwrap();
+    let tiny = small.evaluate(&same, 0).unwrap();
+    let component = (0.25e18 * tail) * tail;
+    assert!(component.is_subnormal());
+    assert_eq!(tiny.logit_gradient[0], [-component, component]);
     let agreement = ChoiceOrbitSupervision::new(plan, 1e30, 0.0).unwrap();
     let shifted = [vec![760., 0.], vec![0., 2000.]];
     close(agreement.value(&shifted, 0).unwrap() / expected, 0.25);
