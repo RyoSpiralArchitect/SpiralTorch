@@ -89,7 +89,26 @@ fn snapshot_detail(raw: &[u8], rows: usize, z: bool, pair: bool) -> Option<Strin
         .map(u32::from_le_bytes)
         .collect::<Vec<_>>();
     let detail = describe(&sources, rows, z, pair)?;
-    Some(format!("published={guard:#x} status={status} {detail}"))
+    let evidence_only = guard == 0 && sources.iter().any(|&v| v != 0);
+    Some(format!(
+        "published={guard:#x} status={status} {detail} evidence_only_guard={evidence_only}"
+    ))
+}
+
+fn capture(
+    output: &ResidentTensor,
+    flags: &wgpu::Buffer,
+    rows: usize,
+    z: bool,
+    pair: bool,
+    inspect: impl FnOnce(&[u8]),
+) -> Result<Vec<f32>, TensorError> {
+    if flags.size() != word_count(rows, z, pair) as u64 * 4 || output.flags().size() != 4 {
+        return Err(TensorError::Readback);
+    }
+    output
+        .snapshot_inner(Some(flags))?
+        .read_inspecting_guards(inspect)
 }
 
 pub(super) fn observe(
@@ -99,18 +118,12 @@ pub(super) fn observe(
     z: bool,
     pair: bool,
 ) -> Result<Vec<f32>, TensorError> {
-    if flags.size() != word_count(rows, z, pair) as u64 * 4 || output.flags().size() != 4 {
-        return Err(TensorError::Readback);
-    }
-    output
-        .snapshot_inner(Some(flags))?
-        .read_inspecting_guards(|raw| {
-            if raw.iter().any(|&v| v != 0) {
-                let detail =
-                    snapshot_detail(raw, rows, z, pair).unwrap_or_else(|| "malformed".into());
-                let _ = writeln!(std::io::stderr().lock(), "direct.qkv first guard: {detail}");
-            }
-        })
+    capture(output, flags, rows, z, pair, |raw| {
+        if raw.iter().any(|&v| v != 0) {
+            let detail = snapshot_detail(raw, rows, z, pair).unwrap_or_else(|| "malformed".into());
+            let _ = writeln!(std::io::stderr().lock(), "direct.qkv first guard: {detail}");
+        }
+    })
 }
 
 #[test]
@@ -136,10 +149,56 @@ fn first_snapshot_distinguishes_unpublished_rejected_and_unknown() {
     ));
     let detail = snapshot_detail(&raw, 128, false, false).unwrap();
     assert!(detail.contains("status=clear sticky=0x1"));
+    assert!(detail.contains("evidence_only_guard=true"));
 }
+
+fn omission_matches(raw: &[u8], omitted: usize) -> bool {
+    let mut expected = [0u32; 11];
+    expected[0] = INVALID_TENSOR_FLAG;
+    expected[2 + omitted] = 0x3f;
+    raw.iter()
+        .copied()
+        .eq(expected.into_iter().flat_map(u32::to_le_bytes))
+}
+
+#[test]
+fn omission_needs_both_rejection_and_the_exact_pending_stage() {
+    for stage in 0..3 {
+        let mut raw = vec![0; (1 + word_count(6, true, true)) * 4];
+        raw[..4].copy_from_slice(&INVALID_TENSOR_FLAG.to_le_bytes());
+        // A dropped probe copy still fails the public guard but proves
+        // nothing about the intended negative control.
+        assert!(matches!(
+            TensorReadback::decode(&raw, 0, 11),
+            Err(TensorError::NonFinite)
+        ));
+        assert!(!omission_matches(&raw, stage));
+        raw[4 * (2 + stage)] = 0x3f;
+        assert!(omission_matches(&raw, stage));
+        for offset in 0..raw.len() {
+            raw[offset] ^= 1;
+            assert!(!omission_matches(&raw, stage), "{stage} {offset}");
+            raw[offset] ^= 1;
+        }
+    }
+}
+
 // The existing negative control omits one whole stage over six logical rows.
 // Check the device-to-host path even on runs where the bitwise comparison passes.
 pub(super) fn check_omission(output: &ResidentTensor, flags: &wgpu::Buffer, omitted: usize) {
+    let mut observed = false;
+    let result = capture(output, flags, 6, true, true, |raw| {
+        assert!(
+            omission_matches(raw, omitted),
+            "{:?}",
+            snapshot_detail(raw, 6, true, true)
+        );
+        observed = true;
+    });
+    assert!(matches!(result, Err(TensorError::NonFinite)));
+    assert!(observed);
+
+    // Keep the independent batch check; never substitute it for the first read.
     let spans = read(output, flags, word_count(6, true, true)).unwrap();
     let detail = decode(&spans, 6, true, true).unwrap();
     let mut pending = [0; 3];

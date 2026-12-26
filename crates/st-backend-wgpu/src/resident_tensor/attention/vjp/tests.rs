@@ -267,6 +267,77 @@ fn complete_allocation_and_both_grids_are_preflighted() {
 }
 
 #[test]
+fn large_metal_vjps_split_only_at_ordered_phase_boundaries() {
+    use wgpu::Backend::{BrowserWebGpu, Metal, Vulkan};
+    for (contexts, queries, keys, backend, chunks) in [
+        (1, 128, 128, Metal, 3),
+        (1, 127, 129, Metal, 1),
+        (2, 64, 128, Metal, 3),
+        (2, 128, 64, Metal, 3),
+        (1, 0, 128, Metal, 1),
+        (1, 128, 128, Vulkan, 1),
+        (1, 128, 128, BrowserWebGpu, 1),
+    ] {
+        let q = [1, contexts, queries, 4];
+        let kv = [1, contexts, keys, 4];
+        let spec = AttentionSpec::new(&q, &kv, &kv, 0.25, AttentionMask::None).unwrap();
+        let phases = command_phases(backend, spec);
+        let expected: &[&[usize]] = if chunks == 3 {
+            &[&[0], &[1], &[2]]
+        } else {
+            &[&[0, 1, 2]]
+        };
+        assert_eq!(phases, expected);
+        assert_eq!(phases.concat(), [0, 1, 2]);
+        let sweeps = phases
+            .iter()
+            .map(|ids| ids.iter().map(|&i| [2, 1, 1][i]).sum::<usize>())
+            .collect::<Vec<_>>();
+        assert_eq!(sweeps.iter().sum::<usize>(), 4);
+        assert_eq!(
+            sweeps.into_iter().max(),
+            Some(if chunks == 3 { 2 } else { 4 })
+        );
+    }
+}
+
+#[test]
+fn vjp_phase_boundaries_preserve_bits_and_reject_missing_work() {
+    let Some(device) = device() else { return };
+    let x = device.upload(&[1, 2, 3, 1], &data(6, 0.3)).unwrap();
+    let u = device.upload(&[1, 2, 3, 1], &data(6, -0.6)).unwrap();
+    let z = device.upload(&[1, 2, 3], &[0.; 6]).unwrap();
+    let pair = device.upload(&[1, 2, 3, 3], &[0.; 18]).unwrap();
+    let run = |groups: PhaseGroups, omit: Option<usize>| {
+        x.vjp_with_dispatch::<ResidentAttentionQkvGradients>(
+            &x,
+            &x,
+            &u,
+            0.25,
+            AttentionMask::None,
+            Some(&z),
+            Some(&pair),
+            |_, _| groups,
+            |index, pass, grid| {
+                if Some(index) != omit {
+                    coverage::issue(pass, grid);
+                }
+            },
+        )
+        .unwrap()
+        .qkv
+    };
+    let bits = |g: &ResidentTensor| read(g).into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let baseline = bits(&run(ONE_BUFFER, None));
+    assert!(baseline.iter().any(|&v| f32::from_bits(v) != 0.));
+    assert_eq!(bits(&run(PER_PHASE, None)), baseline);
+    for stage in 0..3 {
+        let (output, guard) = probe::one(|| run(PER_PHASE, Some(stage)));
+        guard_trace::check_omission(&output, &guard, stage);
+    }
+}
+
+#[test]
 fn projection_moves_statistics_behind_qkv_without_moving_biases_or_growing_storage() {
     let limits = wgpu::Limits::default();
     for shape in [[2, 3, 5, 7], [1, 2, 128, 4], [0, 3, 5, 7], [2, 0, 5, 7]] {
@@ -288,6 +359,62 @@ fn projection_moves_statistics_behind_qkv_without_moving_biases_or_growing_stora
     let spec = AttentionSpec::new(&q, &k, &k, 1., AttentionMask::None).unwrap();
     let packed = PackedLayout::new(spec, false, false, &limits).unwrap();
     assert!(packed.projection(spec).is_err());
+}
+
+#[test]
+fn narrow_projection_oracle_rejects_all_zero_agreement() {
+    for (mask, z, pair) in [
+        (AttentionMask::None, false, false),
+        (AttentionMask::None, true, false),
+        (AttentionMask::None, false, true),
+        (AttentionMask::Causal { query_offset: 0 }, true, true),
+    ] {
+        let expected = narrow_projection_reference(mask, z, pair);
+        let (tokens, tail) = expected.as_chunks::<12>();
+        assert!(tail.is_empty());
+        assert_eq!(tokens.len(), 128);
+        for field in 0..3 {
+            assert!(tokens.iter().any(|qkv| {
+                qkv[4 * field..4 * (field + 1)]
+                    .iter()
+                    .any(|v| v.abs() > 1e-4)
+            }));
+        }
+    }
+}
+
+// For the 8-lane case direct and joined both use the same Metal command
+// grouping. Compare their existing bits to an independent host calculation.
+fn narrow_projection_reference(mask: AttentionMask, z: bool, pair: bool) -> Vec<f32> {
+    let shape = [1, 1, 128, 4];
+    let spec = AttentionSpec::new(&shape, &shape, &shape, 0.25, mask).unwrap();
+    let packed = data(128 * 12, 0.1);
+    let (tokens, tail) = packed.as_chunks::<12>();
+    assert!(tail.is_empty());
+    assert_eq!(tokens.len(), 128);
+    let [q, k, v] = [0, 4, 8].map(|start| {
+        tokens
+            .iter()
+            .flat_map(|row| row[start..start + 4].iter().copied())
+            .collect::<Vec<_>>()
+    });
+    let grad = attention_vjp_reference(
+        spec,
+        &q,
+        &k,
+        &v,
+        z.then(|| data(128, -0.4)).as_deref(),
+        pair.then(|| data(128 * 128, 0.6)).as_deref(),
+        &data(128 * 4, 0.9),
+    )
+    .unwrap();
+    let mut expected = Vec::with_capacity(packed.len());
+    for token in 0..128 {
+        for field in [&grad.query, &grad.key, &grad.value] {
+            expected.extend_from_slice(&field[4 * token..4 * (token + 1)]);
+        }
+    }
+    expected
 }
 
 #[test]
@@ -359,7 +486,15 @@ fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
                     .map(f32::to_bits)
                     .collect::<Vec<_>>()
             };
-            assert_eq!(bits("direct.qkv", &direct.qkv), bits("joined", &joined));
+            let actual = bits("direct.qkv", &direct.qkv);
+            assert_eq!(actual, bits("joined", &joined));
+            if (b, h, n, d) == (1, 1, 128, 4) {
+                let expected = narrow_projection_reference(mask, z.is_some(), pair.is_some());
+                close(
+                    &actual.into_iter().map(f32::from_bits).collect::<Vec<_>>(),
+                    &expected,
+                );
+            }
             for (left, actual, right, expected) in [
                 ("direct.z", direct.z_bias, "split.z", split.z_bias),
                 (
@@ -397,6 +532,7 @@ fn direct_qkv_and_both_biases_inherit_incomplete_pullback_stages() {
                 AttentionMask::None,
                 Some(&z),
                 Some(&p),
+                command_phases,
                 |index, pass, grid| {
                     if index != omitted {
                         coverage::issue(pass, grid);
@@ -405,13 +541,13 @@ fn direct_qkv_and_both_biases_inherit_incomplete_pullback_stages() {
             )
             .unwrap()
         });
+        guard_trace::check_omission(&out.qkv, &guard, omitted);
         for t in [&out.qkv, &out.z_bias.unwrap(), &out.pair_bias.unwrap()] {
             assert!(matches!(
                 t.snapshot().unwrap().read(),
                 Err(TensorError::NonFinite)
             ));
         }
-        guard_trace::check_omission(&out.qkv, &guard, omitted);
     }
 }
 
@@ -661,6 +797,7 @@ fn missing_statistics_query_or_key_rows_reject_the_entire_zero_pullback() {
                     AttentionMask::None,
                     Some(&z),
                     Some(&pair),
+                    command_phases,
                     |index, pass, [x, y]| {
                         assert_eq!([x, y], [rows[index] as u32, 1]);
                         let count = x - u32::from(index == omitted);
@@ -705,6 +842,7 @@ fn replaying_a_row_cannot_mask_a_missing_row_in_any_pullback_pass() {
                 AttentionMask::None,
                 None,
                 None,
+                command_phases,
                 |index, pass, [x, y]| {
                     assert_eq!([x, y], [[66, 1], [66, 1], [33, 1]][index]);
                     if let Some((_, omit_tail)) = replay.filter(|&(stage, _)| stage == index) {
