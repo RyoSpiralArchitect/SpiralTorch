@@ -573,9 +573,13 @@ impl ResidentTensor {
             }
         }
         coverage.finish(&self.device, &mut encoder);
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let submitted = prefix.len() + 1;
         context
             .queue()
             .submit(prefix.into_iter().chain([encoder.finish()]));
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        tests::record_submission(submitted);
         Ok(gradients)
     }
 }

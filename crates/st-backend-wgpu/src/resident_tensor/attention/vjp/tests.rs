@@ -4,6 +4,19 @@ use st_kernel_contracts::attention::{attention_vjp_reference, AttentionGradients
 
 mod guard_trace;
 
+thread_local! {
+    static SUBMISSIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+pub(super) fn record_submission(buffers: usize) {
+    let (calls, commands) = SUBMISSIONS.get();
+    SUBMISSIONS.set((calls + 1, commands + buffers));
+}
+
+fn check_submission(expected: usize) {
+    assert_eq!(SUBMISSIONS.take(), (1, expected));
+}
+
 fn device() -> Option<TensorDevice> {
     if std::env::var("SPIRALTORCH_RUN_WGPU_RUNTIME_TESTS").as_deref() != Ok("1") {
         return None;
@@ -370,9 +383,18 @@ fn narrow_projection_oracle_rejects_all_zero_agreement() {
         (AttentionMask::Causal { query_offset: 0 }, true, true),
     ] {
         let expected = narrow_projection_reference(mask, z, pair);
-        let (tokens, tail) = expected.as_chunks::<12>();
+        let (tokens, tail) = expected.qkv.as_chunks::<12>();
         assert!(tail.is_empty());
         assert_eq!(tokens.len(), 128);
+        for (bias, size) in [
+            (expected.z, z.then_some(128)),
+            (expected.pair, pair.then_some(128 * 128)),
+        ] {
+            assert_eq!(bias.as_ref().map(Vec::len), size);
+            if let Some(bias) = bias {
+                assert!(bias.iter().any(|v| v.abs() > 1e-4));
+            }
+        }
         for field in 0..3 {
             assert!(tokens.iter().any(|qkv| {
                 qkv[4 * field..4 * (field + 1)]
@@ -383,9 +405,15 @@ fn narrow_projection_oracle_rejects_all_zero_agreement() {
     }
 }
 
+struct NarrowReference {
+    qkv: Vec<f32>,
+    z: Option<Vec<f32>>,
+    pair: Option<Vec<f32>>,
+}
+
 // For the 8-lane case direct and joined both use the same Metal command
 // grouping. Compare their existing bits to an independent host calculation.
-fn narrow_projection_reference(mask: AttentionMask, z: bool, pair: bool) -> Vec<f32> {
+fn narrow_projection_reference(mask: AttentionMask, z: bool, pair: bool) -> NarrowReference {
     let shape = [1, 1, 128, 4];
     let spec = AttentionSpec::new(&shape, &shape, &shape, 0.25, mask).unwrap();
     let packed = data(128 * 12, 0.1);
@@ -414,13 +442,27 @@ fn narrow_projection_reference(mask: AttentionMask, z: bool, pair: bool) -> Vec<
             expected.extend_from_slice(&field[4 * token..4 * (token + 1)]);
         }
     }
-    expected
+    NarrowReference {
+        qkv: expected,
+        z: grad.z_bias,
+        pair: grad.pair_bias,
+    }
 }
 
 #[test]
 fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
     let Some(device) = device() else { return };
+    let backend = device.runtime().adapter_info().backend;
+    #[cfg(target_os = "macos")]
+    assert_eq!(backend, wgpu::Backend::Metal);
+    SUBMISSIONS.set((0, 0));
     for (b, h, n, d) in [(2, 3, 5, 7), (1, 2, 3, 65), (1, 1, 128, 4)] {
+        let narrow = (b, h, n, d) == (1, 1, 128, 4);
+        let commands = if narrow && backend == wgpu::Backend::Metal {
+            3
+        } else {
+            1
+        };
         let input = device
             .upload(&[b, n, 3, h, d], &data(b * n * 3 * h * d, 0.1))
             .unwrap();
@@ -455,9 +497,11 @@ fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
                 q.scaled_dot_attention_qkv_vjp(&k, &v, &u, 0.25, mask, z, pair)
                     .unwrap()
             });
+            check_submission(commands);
             let split = q
                 .scaled_dot_attention_vjp(&k, &v, &u, 0.25, mask, z, pair)
                 .unwrap();
+            check_submission(commands);
             let [dq, dk, dv] =
                 [&split.query, &split.key, &split.value].map(|g| g.permute(&[0, 2, 1, 3]).unwrap());
             let joined = ResidentTensor::concatenate(&[&dq, &dk, &dv], 2).unwrap();
@@ -488,26 +532,55 @@ fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
             };
             let actual = bits("direct.qkv", &direct.qkv);
             assert_eq!(actual, bits("joined", &joined));
-            if (b, h, n, d) == (1, 1, 128, 4) {
-                let expected = narrow_projection_reference(mask, z.is_some(), pair.is_some());
+            let reference =
+                narrow.then(|| narrow_projection_reference(mask, z.is_some(), pair.is_some()));
+            let compare_bits = |a: &[u32], e: &[f32]| {
                 close(
-                    &actual.into_iter().map(f32::from_bits).collect::<Vec<_>>(),
-                    &expected,
+                    &a.iter().copied().map(f32::from_bits).collect::<Vec<_>>(),
+                    e,
                 );
+            };
+            if let Some(expected) = &reference {
+                compare_bits(&actual, &expected.qkv);
+                if z.is_some() && pair.is_some() {
+                    // Same boundary without a diagnostic guard or extra source usage.
+                    let ordinary = q
+                        .scaled_dot_attention_qkv_vjp(&k, &v, &u, 0.25, mask, z, pair)
+                        .unwrap();
+                    check_submission(commands);
+                    assert_eq!(bits("ordinary.qkv", &ordinary.qkv), actual);
+                    for (left, right) in [
+                        (&ordinary.z_bias, &expected.z),
+                        (&ordinary.pair_bias, &expected.pair),
+                    ] {
+                        close(&read(left.as_ref().unwrap()), right.as_ref().unwrap());
+                    }
+                }
             }
-            for (left, actual, right, expected) in [
-                ("direct.z", direct.z_bias, "split.z", split.z_bias),
+            for (left, actual, right, expected, host) in [
+                (
+                    "direct.z",
+                    direct.z_bias,
+                    "split.z",
+                    split.z_bias,
+                    reference.as_ref().map(|r| &r.z),
+                ),
                 (
                     "direct.pair",
                     direct.pair_bias,
                     "split.pair",
                     split.pair_bias,
+                    reference.as_ref().map(|r| &r.pair),
                 ),
             ] {
-                assert_eq!(
-                    actual.as_ref().map(|t| bits(left, t)),
-                    expected.as_ref().map(|t| bits(right, t))
-                );
+                let observed = actual.as_ref().map(|t| bits(left, t));
+                assert_eq!(observed, expected.as_ref().map(|t| bits(right, t)));
+                if let Some(bias) = host {
+                    assert_eq!(observed.is_some(), bias.is_some());
+                    if let (Some(a), Some(e)) = (&observed, bias) {
+                        compare_bits(a, e);
+                    }
+                }
                 if let Some(t) = actual {
                     assert!(direct.qkv.shares_storage_with(&t));
                 }
