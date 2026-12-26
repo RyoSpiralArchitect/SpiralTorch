@@ -23,6 +23,45 @@ fn point(i: usize) -> [f64; 6] {
 }
 
 #[test]
+fn weighted_distant_cyclic_tails_cancel_at_a_uniform_view() {
+    let plan = ChoiceOrbit::new(vec![vec![0, 1, 2]; 4]).unwrap();
+    let rows = [
+        vec![0.; 3],
+        vec![0., -80., -160.],
+        vec![-160., 0., -80.],
+        vec![-80., -160., 0.],
+    ];
+    let loss = ChoiceOrbitSupervision::new(plan, 2f64.powi(60), 0.).unwrap();
+    assert_eq!(loss.evaluate(&rows, 0).unwrap().logit_gradient[0], [0.; 3]);
+}
+
+#[test]
+fn mirrored_orbits_keep_small_within_group_variation_against_a_distant_group() {
+    let plan = ChoiceOrbit::dihedral(3).unwrap();
+    let tail = 2f64.powi(-120);
+    let rows = plan
+        .orders()
+        .iter()
+        .enumerate()
+        .map(|(i, order)| {
+            let w = match i {
+                0 | 1 => [1., 0., 0.],
+                2 => [1., tail, 0.],
+                _ => [0., 1., 0.],
+            };
+            order.iter().map(|&id| w[id]).collect()
+        })
+        .collect::<Vec<_>>();
+    let c = plan
+        .readout(&rows, ChoiceInput::Weights)
+        .unwrap()
+        .orientation
+        .unwrap();
+    close(c.within / tail, 1. / 9.);
+    close(c.between, 0.5);
+}
+
+#[test]
 fn weighted_tangent_preserves_close_views_among_distant_ones() {
     let plan = ChoiceOrbit::cyclic(3).unwrap();
     let d = 2f64.powi(-54);
@@ -64,6 +103,11 @@ fn mirrored_orbits_keep_sub_ulp_orientation_differences() {
         let c = r.orientation.unwrap();
         assert!(r.dispersion > 0.);
         close((c.within + c.between) / r.dispersion, 1.);
+        close(c.within / r.dispersion, if changed == 1 { 0.8 } else { 1. });
+        close(
+            c.between / r.dispersion,
+            if changed == 1 { 0.2 } else { 0. },
+        );
     }
 }
 

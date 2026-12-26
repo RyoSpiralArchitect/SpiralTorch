@@ -197,7 +197,7 @@ impl ChoiceOrbit {
             arithmetic_selected: decide(&arithmetic).0,
             arithmetic,
             point_mass_votes: self.point_mass_votes(rows, input),
-            orientation: self.orientation_contrast(&roots, &offsets, selected),
+            orientation: self.orientation_contrast(rows, input, &roots, &offsets, selected),
             dispersion,
             logit_gradient: (input == ChoiceInput::Logits)
                 .then(|| self.agreement_pullback(rows, &roots, 1.)),
@@ -371,23 +371,6 @@ fn average(roots: &[Vec<f64>], transform: impl Fn(f64) -> f64) -> Vec<f64> {
 fn project(mean: &[f64]) -> (Vec<f64>, f64) {
     let energy = sum(mean.iter().map(|x| x * x));
     (mean.iter().map(|x| x * x / energy).collect(), energy)
-}
-
-fn spread(roots: &[Vec<f64>], mean: &[f64]) -> f64 {
-    scaled_spread(roots, mean, 1.0)
-}
-
-fn scaled_spread(roots: &[Vec<f64>], mean: &[f64], scale: f64) -> f64 {
-    roots
-        .iter()
-        .map(|row| {
-            row.iter()
-                .zip(mean)
-                .map(|(x, m)| scale * (x - m) * (x - m))
-                .sum::<f64>()
-        })
-        .sum::<f64>()
-        / roots.len() as f64
 }
 
 fn decide(scores: &[f64]) -> (Option<usize>, f64) {

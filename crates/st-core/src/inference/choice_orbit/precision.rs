@@ -97,18 +97,21 @@ impl ChoiceOrbit {
             let z = &canonical[v];
             // Modulo the radial direction, x_i - y_i becomes
             // y_p * x_i/x_p - y_i. Recover near ties from log ratios.
-            let tangent = sum(roots.iter().zip(&canonical).map(|(y, other)| {
+            let tangent = sum(roots.iter().zip(&canonical).flat_map(|(y, other)| {
                 let a = y[p] * ratio;
                 let b = y[i];
                 if a == 0. || b == 0. || (a - b).abs() >= 0.125 * a.max(b) {
-                    return a - b;
+                    // A tiny term lost to a local subtraction can be the
+                    // one that cancels a tail elsewhere in the orbit.
+                    return [a, -b, y[p].mul_add(ratio, -a)];
                 }
                 let d = 0.5 * gap(z[i], z[p], other[i], other[p]);
-                if d > 0. {
+                let difference = if d > 0. {
                     -a * (-d).exp_m1()
                 } else {
                     b * d.exp_m1()
-                }
+                };
+                [difference, 0., 0.]
             }));
             scale * tangent / roots.len() as f64
         })

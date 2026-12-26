@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::{average, decide, project, spread, ChoiceOrbit, ChoiceOrbitError, MAX_ORBIT_SIZE};
+use super::{
+    average, decide, project, variance, ChoiceInput, ChoiceOrbit, ChoiceOrbitError, MAX_ORBIT_SIZE,
+};
 use serde::Serialize;
 
 /// Compare rotations of the ring of canonical IDs with rotations of its mirror.
@@ -32,6 +34,8 @@ impl ChoiceOrbit {
 
     pub(super) fn orientation_contrast(
         &self,
+        rows: &[Vec<f64>],
+        input: ChoiceInput,
         roots: &[Vec<f64>],
         offsets: &[Vec<f64>],
         pooled: Option<usize>,
@@ -63,12 +67,20 @@ impl ChoiceOrbit {
             groups[group].push(view);
         }
         let [(a, forward, d1), (b, reverse, d2)] = groups.map(|group| {
+            // Keep a common origin for between-group comparisons, but not
+            // for within-group variance: a distant opposite orientation
+            // could otherwise hide a small spread in this group.
+            let subgroup = Self {
+                orders: group.iter().map(|&v| self.orders[v].clone()).collect(),
+                balanced: true,
+            };
+            let inputs: Vec<_> = group.iter().map(|&v| rows[v].clone()).collect();
             let values: Vec<_> = group.iter().map(|&v| roots[v].clone()).collect();
             let residuals: Vec<_> = group.iter().map(|&v| offsets[v].clone()).collect();
-            let mean = average(&residuals, |x| x);
-            let d = spread(&residuals, &mean);
-            let winner = decide(&project(&average(&values, |x| x)).0).0;
-            (mean, winner, d)
+            let mean = average(&values, |x| x);
+            let local = subgroup.offsets(&inputs, input, &values, &mean);
+            let winner = decide(&project(&mean).0).0;
+            (average(&residuals, |x| x), winner, variance(&local, 1.))
         });
         let between = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f64>() / 4.0;
         Some(OrientationContrast {
