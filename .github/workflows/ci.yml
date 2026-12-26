@@ -549,6 +549,8 @@ jobs:
           node bindings/st-wasm/tests/row_indexing.cjs "$module"
           node bindings/st-wasm/tests/tensor_mean.cjs "$module"
           node bindings/st-wasm/tests/classification.cjs "$module"
+          node bindings/st-wasm/tests/choice_orbit.mjs "$module"
+          node bindings/st-wasm/tests/choice_orbit.mjs "$RUNNER_TEMP/spiraltorch-wasm-web/spiraltorch_wasm.js"
           node bindings/st-wasm/tests/rank_adaptation.cjs "$module"
           node bindings/st-wasm/tests/fractional_learning.mjs "$module"
           node bindings/st-wasm/tests/fractional_history.mjs "$module"
@@ -1002,6 +1004,7 @@ jobs:
           PYTHONNOUSERSITE: "1"
         run: |
           python -P bindings/st-py/examples/canvas_projector_quickstart.py
+          python -P bindings/st-py/examples/api_llm_choice_orbit.py
           python -P bindings/st-py/examples/atlas_quickstart.py
           python -P bindings/st-py/examples/amegagrad_session_quickstart.py --steps 8
           python -P bindings/st-py/examples/canvas_atlas_session_quickstart.py --steps 8
@@ -1055,6 +1058,8 @@ jobs:
           python -I -c 'import spiraltorch as st; assert hasattr(st, "FractionalGlKernel"); assert hasattr(st, "FractionalMemoryAdapter"); assert hasattr(st, "FractionalHistoryAdapter")'
           python -I -c 'import spiraltorch as st; import torch; import transformers; assert hasattr(st, "WaveGateKernel"); assert hasattr(st, "WaveGateAdapter"); assert hasattr(st, "EllipticLearningBatch"); assert hasattr(st, "EllipticResidualAdapter"); assert hasattr(st, "EllipticCausalLearningBatch"); assert hasattr(st, "EllipticCausalResidualAdapter"); assert hasattr(st, "ToposResonatorKernel")'
           python -I -m pytest --import-mode=importlib -q \
+            bindings/st-py/tests/test_choice_orbit.py \
+            bindings/st-py/tests/test_api_llm_runtime.py \
             bindings/st-py/tests/test_geometry_autograd.py \
             bindings/st-py/tests/test_topos_capture.py \
             bindings/st-py/tests/test_topos_shared_transport.py \

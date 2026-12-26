@@ -7,6 +7,11 @@ import pytest
 
 import spiraltorch as st
 
+pytestmark = pytest.mark.skipif(
+    getattr(st, "_rs", None) is None,
+    reason="the choice-orbit contract requires the compiled Rust extension",
+)
+
 
 def runtime():
     return st.ApiLLMZSpaceRuntime([0.3, -0.1, 0.1, 0.3], create_session=False)
@@ -223,7 +228,7 @@ def test_strict_responses_preserves_parameters_and_stops_without_retry():
             raise ValueError("Unsupported parameter: 'text'")
         return completed('{"A":1,"B":0,"C":0}')
 
-    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    client = SimpleNamespace(responses=SimpleNamespace(create=create), max_retries=0)
     invoke = st.make_openai_responses_invoke(
         client=client, strict_request=True, model="fixture", text={"format": {}}, store=False,
     )
@@ -244,3 +249,269 @@ def test_strict_responses_preserves_parameters_and_stops_without_retry():
     other = SimpleNamespace(responses=SimpleNamespace(create=fixed))
     with pytest.raises(TypeError, match="unexpected keyword argument"):
         rt.call_openai_responses("?", client=other, model="fixed", strict_request=True, store=False)
+
+
+_PAIR = '{"A":4,"B":2}'
+
+
+def _response_message(**kwargs):
+    message = dict(
+        type="message", role="assistant", status="completed",
+        content=[dict(type="output_text", text=_PAIR)],
+    )
+    return {**message, **kwargs}
+
+
+def _chat(**changes):
+    message = {"role": "assistant", "content": _PAIR, **changes}
+    return {"choices": [{"message": message, "finish_reason": "stop"}]}
+
+
+def _messages():
+    return {"role": "assistant", "content": [{"type": "text", "text": _PAIR}], "stop_reason": "end_turn"}
+
+
+@pytest.mark.parametrize("bad", [
+    {**_chat(), "status": "failed"},
+    {**_chat(), "output_text": _PAIR},
+    _chat(refusal="declined"),
+    _chat(tool_calls=[{"id": 1}]),
+    {"choices": _chat()["choices"] * 2},
+    {"status": "completed", "output": [_response_message(status="incomplete")]},
+    {"status": "completed", "output": [_response_message(), _response_message()]},
+    {**completed(_PAIR), "output": [_response_message(), {"type": "tool_call"}]},
+    {**completed(_PAIR), "output": [_response_message(content=[
+        {"type": "output_text", "text": _PAIR}, {"type": "refusal", "refusal": "no"},
+    ])]},
+    {**completed(_PAIR), "error": {"message": "failed"}},
+    {**_messages(), "content": [*_messages()["content"], {"type": "tool_use"}]},
+])
+def test_ambiguous_envelopes_do_not_score_or_replay(bad):
+    rt = runtime()
+    with pytest.raises(ValueError, match="view 0"):
+        rt.call_choice_orbit(lambda _: bad, "?", ["x", "y"], max_calls=2)
+    assert len(rt.traces) == 1
+    assert rt.traces[0].response_metadata["choice_orbit"]["answer_family"] is None
+    with pytest.raises(ValueError, match="envelope"):
+        st.ApiLLMChoiceOrbit.from_traces("?", ["x", "y"], rt.traces * 2)
+
+
+_FACTORIES = [
+    (st.make_openai_responses_invoke, "responses", {"status": "completed", "output": [
+        {"type": "reasoning"}, _response_message(),
+    ]}),
+    (st.make_openai_chat_invoke, "chat", _chat()),
+    (st.make_anthropic_messages_invoke, "messages", _messages()),
+]
+
+
+def _client(create, retries=0):
+    endpoint = SimpleNamespace(create=create)
+    return SimpleNamespace(
+        max_retries=retries, responses=endpoint, messages=endpoint,
+        chat=SimpleNamespace(completions=endpoint),
+    )
+
+
+@pytest.mark.parametrize("factory,family,reply", _FACTORIES)
+def test_orbit_adapter_one_attempt_even_when_default_is_permissive(factory, family, reply):
+    calls = []
+
+    def fail(**request):
+        calls.append(request)
+        raise ValueError("Unsupported parameter: 'temperature'")
+
+    rt = runtime()
+    invoke = factory(client=_client(fail), model="alias", temperature=0.1)
+    with pytest.raises(ValueError, match="Unsupported"):
+        rt.call_choice_orbit(invoke, "?", ["x", "y"], max_calls=2)
+    assert len(calls) == 1 and not rt.traces
+    assert invoke.last_request_filter is None
+    for other in (
+        factory(client=_client(fail, 2), model="alias"),
+        factory(client=_client(fail), model="alias", extra_body={"model": "wrong"}),
+        factory(client=_client(fail), model="alias", stream=True),
+        factory(client=_client(fail), model="alias", n=2),
+        factory(client=_client(fail), model="alias", input="fixed"),
+    ):
+        with pytest.raises(ValueError):
+            rt.call_choice_orbit(other, "?", ["x", "y"], max_calls=2)
+    with pytest.raises(ValueError, match="model disagree"):
+        rt.call_choice_orbit(invoke, "?", ["x", "y"], max_calls=2,
+                             runtime_adapter={"request": {"model": "other"}})
+    rt.model = "not-alias"
+    with pytest.raises(ValueError, match="model disagree"):
+        rt.call_choice_orbit(invoke, "?", ["x", "y"], max_calls=2)
+    assert len(calls) == 1 and not rt.traces
+
+    def constructor(**kwargs):
+        assert kwargs == {"max_retries": 0}
+
+        def create(**req):
+            calls.append(req)
+            return SimpleNamespace(**reply, model="resolved")
+
+        return _client(create)
+
+    rt.model = "alias"
+    invoke = factory(client_factory=constructor, model="alias", temperature=0.1)
+    orbit = rt.call_choice_orbit(invoke, "?", ["x", "y"], max_calls=2)
+    assert orbit.scores == ((4, 2), (4, 2))
+    for req, trace in zip(calls[1:], orbit.traces):
+        assert req["model"] == trace.model == "alias"
+        assert req["temperature"] == 0.1
+        prompt = req["input"] if family == "responses" else req["messages"][-1]["content"]
+        assert trace.prompt == prompt
+        evidence = trace.response_metadata["choice_orbit"]
+        assert evidence["endpoint"] == evidence["answer_family"] == family
+        assert evidence["requested_model"] == "alias"
+        assert evidence["observed_model"] == "resolved"
+
+
+def test_changes_in_observed_model_or_family_stop_even_with_fixed_runtime_label():
+    for other in (completed(_PAIR), {**completed(_PAIR), "model": "other"}, {**_chat(), "model": "v1"}):
+        rt = runtime()
+        rt.model = "alias"
+        replies = iter([{**completed(_PAIR), "model": "v1"}, other])
+        with pytest.raises(ValueError, match="view 1"):
+            rt.call_choice_orbit(lambda _: next(replies), "?", ["x", "y"], max_calls=2)
+        assert len(rt.traces) == 2
+
+
+def test_preflight_suppressed_context_and_failed_fusion_isolation():
+    bad = {"metrics": {"speed": "bad"}}
+    rt = runtime()
+    queued = rt.pipeline.add_partial({"speed": 0.25})
+    with pytest.raises((ValueError, TypeError)):
+        rt.call_choice_orbit(lambda _: pytest.fail("must not send"), "?", ["x", "y"],
+                             max_calls=2, runtime_adapter={"context_partial": bad})
+    with pytest.raises((ValueError, TypeError)):
+        rt.record_response(completed(_PAIR), context_partials=[bad])
+    assert not rt.traces and rt.pipeline._partials == [queued]
+    rt.pipeline.clear()
+    result = rt.call_choice_orbit(
+        lambda _: completed(_PAIR), "?", ["x", "y"], max_calls=2, context_prompt=True,
+        runtime_adapter={"context_partial": {"metrics": {"speed": 0.1}, "weight": 0}},
+    )
+    assert result.traces[0].inference.fusion["sources"][0]["status"] == "suppressed"
+    assert result.traces[0].prompt == st.choice_orbit_prompts("?", ["x", "y"])[0]
+
+
+def test_trace_jsonl_replay_binds_run_display_prompt_endpoint_and_text(tmp_path):
+    choices = ["x", "y"]
+    adapter = {"context_partial": {"metrics": {"speed": 0.4}}}
+    kwargs = {"context_prompt": True, "runtime_adapter": adapter}
+    rt = runtime()
+    sent = []
+
+    def invoke(prompt):
+        sent.append(prompt)
+        return completed(_PAIR)
+
+    first = rt.call_choice_orbit(invoke, "?", choices, max_calls=2, **kwargs)
+    assert [trace.prompt for trace in first.traces] == sent
+    assert sent[0].startswith("SpiralTorch Z-space context:")
+    rt.call_choice_orbit(invoke, "?", choices, max_calls=2, **kwargs)
+    path = tmp_path / "events.jsonl"
+    rt.write_jsonl(path)
+    events = st.load_api_llm_trace_events(path)
+    replay = st.ApiLLMChoiceOrbit.from_events
+    assert replay("?", choices, events[:2], **kwargs).readout == first.readout
+    with pytest.raises(ValueError, match="prompt mismatch"):
+        replay("?", choices, events[:2])
+    a, b = events[:2]
+    for replacement in [
+        {**b, "step": 3}, {**b, "text": '{"A":4,"B":1}'}, {**b, "schema": "unknown"},
+        {**events[3], "step": 1}, {**b, "response_metadata": None},
+        {**b, "response_metadata": {"choice_orbit": {**b["response_metadata"]["choice_orbit"],
+                                                        "endpoint": "chat"}}},
+    ]:
+        with pytest.raises(ValueError):
+            replay("?", choices, [a, replacement], **kwargs)
+
+
+def test_partial_is_invariant_to_relabeling():
+    def observation(options):
+        table = {v.prompt: dict(zip("ABC", [dict(x=9, y=4, z=2)[key] for key in v.displayed]))
+                 for v in st.choice_orbit_views("?", options)}
+        result = runtime().call_choice_orbit(
+            lambda p: completed(json.dumps(table[p])), "?", options, max_calls=3,
+        )
+        assert result.choice == "x"
+        return result.partial()
+
+    a, b = observation(["x", "y", "z"]), observation(["z", "x", "y"])
+    assert "coherence_dominant" not in a.metrics
+    assert a.metrics == pytest.approx(b.metrics)
+    assert a.telemetry == pytest.approx(b.telemetry)
+
+
+@pytest.mark.parametrize("method", [
+    "call_openai_responses", "call_openai_chat", "call_anthropic_messages",
+])
+def test_provider_wrapper_rejects_conflicting_request_and_trace_models(method):
+    calls = []
+
+    def create(**request):
+        calls.append(request)
+        return completed(_PAIR)
+
+    rt = runtime()
+    invoke = getattr(rt, method)
+    adapter = {"request": {"model": "B"}}
+    with pytest.raises(ValueError, match="model"):
+        invoke("?", model="A", client=_client(create), runtime_adapter=adapter)
+    assert not calls and not rt.traces
+    trace = invoke("?", client=_client(create), runtime_adapter=adapter)
+    assert trace.model == calls[0]["model"] == "B"
+
+
+def test_failed_mirror_is_not_a_completed_cyclic_run():
+    rt = runtime()
+    options = ["u", "v", "w"]
+
+    def invoke(_):
+        if len(rt.traces) == 3:
+            raise TimeoutError("interrupted")
+        return completed('{"A":1,"B":2,"C":3}')
+
+    with pytest.raises(TimeoutError):
+        rt.call_choice_orbit(invoke, "?", options, mirrored=True, max_calls=6)
+    assert len(rt.traces) == 3
+    with pytest.raises(ValueError, match="plan"):
+        st.ApiLLMChoiceOrbit.from_traces("?", options, rt.traces)
+
+
+def test_builtin_rejects_nonzero_or_unknown_client_retry_budget():
+    for value in (2, None):
+        client = vars(_client(lambda **kwargs: completed(_PAIR), value))
+        if value is None:
+            del client["max_retries"]
+        invoke = st.make_openai_chat_invoke(client=client, model="trial")
+        with pytest.raises(ValueError, match="max_retries"):
+            runtime().call_choice_orbit(invoke, "?", ["x", "y"], max_calls=2)
+
+
+def test_validated_block_must_be_the_actual_text_that_is_scored():
+    for other in (
+        {**_messages(), "text": '{"A":0,"B":6}'},
+        {**_messages(), "content": [
+            {"type": "thinking", "text": '{"A":0,"B":6}'}, *_messages()["content"],
+        ]},
+    ):
+        with pytest.raises(ValueError, match="envelope"):
+            runtime().call_choice_orbit(lambda _: other, "?", ["x", "y"], max_calls=2)
+
+
+def test_suppressed_context_is_not_sent_by_regular_or_suite_calls():
+    sent = []
+
+    def invoke(prompt):
+        sent.append(prompt)
+        return completed(_PAIR)
+
+    adapter = {"context_partial": {"metrics": {"speed": 0.1}, "origin": "unused", "weight": 0}}
+    rt = runtime()
+    rt.call(invoke, "first", runtime_adapter=adapter, context_prompt=True)
+    rt.run_prompts(["second"], invoke, runtime_adapter=adapter, context_prompt=True)
+    assert sent == ["first", "second"]
