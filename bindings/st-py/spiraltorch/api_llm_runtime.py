@@ -70,7 +70,7 @@ __all__ = [
 
 _OPENAI_INSTALL_HINT = "pip install openai"
 _ANTHROPIC_INSTALL_HINT = "pip install anthropic"
-_API_LLM_TRACE_SCHEMA = "spiraltorch.api_llm_trace.v1"
+_API_LLM_TRACE_SCHEMA = "spiraltorch.api_llm_trace.v2"
 _SELECTION_PROFILES = ("balanced", "quality", "grounded", "efficiency", "latency")
 _API_LLM_ROUTE_POLICY_CONTRACT_VERSION = "spiraltorch.api_llm_route_policy.v1"
 _API_LLM_ROUTE_POLICY_SCORE_FORMULA_VERSION = (
@@ -843,10 +843,20 @@ def _response_message_text(item: Any) -> str:
         return item
     # Named tuples can be SDK records, not lists of displayable strings.
     # Resolve record fields before traversing plain sequence containers.
+    if _value(item, "type") not in (None, "message", "output_text", "text"):
+        return ""
+    if _value(item, "role") not in (None, "assistant"):
+        return ""
     serialized = _maybe_mapping(item)
     if serialized is not None:
         item = serialized
-    elif type(item) in (tuple, list):
+    elif (
+        isinstance(item, Sequence)
+        and not isinstance(item, (bytes, bytearray))
+        and not hasattr(item, "_fields")
+        and _value(item, "type") is None
+        and _value(item, "role") is None
+    ):
         return "".join(_response_message_text(part) for part in item)
     if _value(item, "type") not in (None, "message", "output_text", "text"):
         return ""
@@ -904,7 +914,8 @@ def api_llm_usage_from_response(
 
     Set derive_total=False to return only reported counters. By default, a
     missing total is the sum of available input and output counters (zero if
-    both are absent). Separate cache counters are not added implicitly.
+    both are absent). Only derive_total=False includes separate cache counters;
+    they are not added implicitly.
     """
 
     usage = _value(response, "usage")
@@ -938,10 +949,11 @@ def api_llm_usage_from_response(
         result["completion_tokens"] = completion_tokens
     if total_tokens is not None:
         result["total_tokens"] = total_tokens
-    for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
-        value = counter(key)
-        if value is not None:
-            result[key] = value
+    if not derive_total:
+        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            value = counter(key)
+            if value is not None:
+                result[key] = value
     return result
 
 
@@ -958,6 +970,19 @@ def _trace_usage(response: Any) -> dict[str, float]:
         and not counts.get("cache_creation_input_tokens")
     ):
         counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+    return counts
+
+
+def _observed_usage(event: Mapping[str, Any]) -> dict[str, float]:
+    counts = api_llm_usage_from_response(event, derive_total=False)
+    # v1 synthesized a total even if one or both components were missing.
+    # Keep the original payload intact; don't use ambiguous sums as prices.
+    if (
+        event.get("schema") == "spiraltorch.api_llm_trace.v1"
+        and not {"prompt_tokens", "completion_tokens"} <= counts.keys()
+        and counts.get("total_tokens") == counts.get("prompt_tokens", 0) + counts.get("completion_tokens", 0)
+    ):
+        counts.pop("total_tokens", None)
     return counts
 
 
@@ -2373,7 +2398,7 @@ def summarize_api_llm_trace_events(
     """Summarize API LLM Z-space trace JSONL rows for experiment comparison."""
 
     events = load_api_llm_trace_events(path, event_type=event_type)
-    usage_rows = [_mapping_at(event, "usage") for event in events]
+    usage_rows = [_observed_usage(event) for event in events]
     metric_rows = [_mapping_at(event, "metrics") for event in events]
     text_quality_rows = [_trace_text_quality(event) for event in events]
     confidence_values = [_trace_confidence(event) for event in events]
@@ -3716,9 +3741,11 @@ def _route_report_summary(
         for metric in _REPORT_ROUTE_METRICS:
             stats = _stats(metrics.get(metric, []))
             prefix = metric[:-5] if metric.endswith("_mean") else metric
-            row[f"{prefix}_mean"] = stats["mean"]
-            row[f"{prefix}_min"] = stats["min"]
-            row[f"{prefix}_max"] = stats["max"]
+            cost = metric in {"total_tokens", "latency_ms_mean"}
+            if cost:
+                row[f"{prefix}_count"] = int(stats["count"])
+            for stat in ("mean", "min", "max"):
+                row[f"{prefix}_{stat}"] = stats[stat] if not cost or stats["count"] else None
         summaries.append(row)
     summaries.sort(
         key=lambda row: (
@@ -4754,7 +4781,7 @@ def _topos_sweep_response_sample_row(
     index: int,
     max_text_chars: int,
 ) -> dict[str, Any]:
-    usage = _mapping_at(event, "usage")
+    usage = _observed_usage(event)
     telemetry = _mapping_at(event, "telemetry")
     text_quality = _trace_text_quality(event)
     text = str(event.get("text") or "")
@@ -5038,6 +5065,13 @@ def _response_route_stat(
 ) -> float | None:
     value = row.get(key)
     if isinstance(value, Mapping):
+        if "count" in value:
+            observed = _finite_float(value["count"]) or 0
+            if observed <= 0 or (
+                key in {"total_tokens", "latency_ms"}
+                and observed != _finite_float(row.get("count"))
+            ):
+                return None
         return _finite_float(value.get(stat))
     return _finite_float(value)
 
@@ -5155,7 +5189,7 @@ def _topos_sweep_selection_row(
     trace_count = int(_finite_float(trace.get("count")) or 0)
     adapter_count = int(_finite_float(adapter.get("count")) or 0)
     total_tokens = _response_route_stat(response, "total_tokens")
-    if total_tokens is None:
+    if total_tokens is None and not response_count:
         total_tokens = _finite_float(trace.get("total_tokens"))
     return {
         "label": label,
@@ -5791,15 +5825,13 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
             if response_winner_rows
             else None
         ),
-        "lowest_response_latency_ms": (
-            _stats(row.get("latency_ms_mean") for row in response_winner_rows)["min"]
-            if response_winner_rows
-            else None
+        "lowest_response_latency_ms": min(
+            (row["latency_ms_mean"] for row in response_winner_rows if row["latency_ms_mean"] is not None),
+            default=None,
         ),
-        "lowest_response_total_tokens": (
-            _stats(row.get("total_tokens_mean") for row in response_winner_rows)["min"]
-            if response_winner_rows
-            else None
+        "lowest_response_total_tokens": min(
+            (row["total_tokens_mean"] for row in response_winner_rows if row["total_tokens_mean"] is not None),
+            default=None,
         ),
         "best_response_completion_rate": (
             _stats(row.get("completion_rate") for row in response_winner_rows)["max"]
