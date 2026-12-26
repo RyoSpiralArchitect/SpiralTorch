@@ -7,6 +7,41 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn weighted_tied_peaks_have_no_artificial_tangent() {
+    let plan = ChoiceOrbit::cyclic(4).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan.clone(), 2f64.powi(60), 0.).unwrap();
+    let logits = vec![vec![0., -2000., 0., -2000.]; 4];
+    for row in loss.evaluate(&logits, 0).unwrap().logit_gradient {
+        assert_eq!(row, [0.; 4]);
+    }
+    let mixed = ChoiceOrbitSupervision::new(plan.clone(), 2f64.powi(60), 1.).unwrap();
+    let alignment = ChoiceOrbitSupervision::new(plan, 0., 1.).unwrap();
+    assert_eq!(
+        mixed.evaluate(&logits, 0).unwrap().logit_gradient,
+        alignment.evaluate(&logits, 0).unwrap().logit_gradient
+    );
+}
+
+#[test]
+fn weighted_variance_counts_only_the_distinct_tail() {
+    let plan = ChoiceOrbit::new(vec![vec![0, 1, 2]; 7]).unwrap();
+    let scale = 2f64.powi(105);
+    let loss = ChoiceOrbitSupervision::new(plan, scale, 0.).unwrap();
+    let mut logits = vec![vec![0., 0., -2000.]; 7];
+    logits[6][2] = -100.;
+    // Six zero tails and one exp(-50)/sqrt(2): p(1-p) times the squared gap.
+    let expected = scale * (3. / 49.) * (-100f64).exp();
+    for _ in 0..7 {
+        let actual = loss.value(&logits, 0).unwrap();
+        assert!(
+            (actual / expected - 1.).abs() < 1e-12,
+            "{actual} vs {expected}"
+        );
+        logits.rotate_left(1);
+    }
+}
+
+#[test]
 fn weighted_gradients_conserve_shift_invariance_at_a_saturated_peak() {
     let plan = ChoiceOrbit::cyclic(2).unwrap();
     let loss = ChoiceOrbitSupervision::new(plan, 0.0, 1e18).unwrap();

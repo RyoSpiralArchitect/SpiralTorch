@@ -145,15 +145,38 @@ impl ChoiceOrbitSupervision {
             } else {
                 self.alignment * correct
             };
+            // Pull back independently: a large radial component of one term
+            // must not round away the other term before tangent projection.
+            let consistency = || {
+                self.plan
+                    .root_pullback(logits, &roots, |_, i, x| self.consistency * (x - mean[i]))
+            };
             // d(1 - u_y)/dm = (u_y u - e_y)/||m||, u = m / ||m||.
-            self.plan.root_pullback(logits, &roots, |i, x| {
-                let tangent = if i == target {
-                    -alignment_tail
-                } else {
-                    weighted_correct * mean[i] / norm
-                };
-                self.consistency * (x - mean[i]) + 0.5 * tangent / norm
-            })
+            let alignment = || {
+                self.plan.root_pullback(logits, &roots, |_, i, _| {
+                    let tangent = if i == target {
+                        -alignment_tail
+                    } else {
+                        weighted_correct * mean[i] / norm
+                    };
+                    0.5 * tangent / norm
+                })
+            };
+            if self.alignment == 0.0 {
+                consistency()
+            } else {
+                let mut result = alignment();
+                if self.consistency != 0.0 {
+                    for (dst, add) in result
+                        .iter_mut()
+                        .flatten()
+                        .zip(consistency().into_iter().flatten())
+                    {
+                        *dst += add;
+                    }
+                }
+                result
+            }
         } else {
             Vec::new()
         };

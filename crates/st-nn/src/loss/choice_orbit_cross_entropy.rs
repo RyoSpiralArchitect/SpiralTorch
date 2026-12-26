@@ -14,6 +14,8 @@ use st_tensor::{class_indices_from_tensor, Layout, TensorError, TensorUtilBacken
 /// in plan order. Shuffle groups, never rows. The labels must map to the same
 /// canonical ID in each group; they are not example IDs and cannot detect all
 /// accidental mixing. No ignored rows, no resident implementation.
+/// With both weights zero, forward and standalone backward preserve native
+/// CE behavior; backward does not require the scalar loss to fit in f32.
 #[derive(Clone, Debug)]
 pub struct ChoiceOrbitCrossEntropy {
     objective: ChoiceOrbitSupervision,
@@ -89,13 +91,16 @@ impl ChoiceOrbitCrossEntropy {
         // Reuse the host CE kernel, including its strict backend guard and
         // small-tail arithmetic. Its backward tensor is row-major.
         let mut base = CrossEntropyWithLogits::default();
-        let mut output = if backward {
-            base.backward(prediction, target)?
+        let enabled = self.objective.consistency() != 0.0 || self.objective.alignment() != 0.0;
+        let (mut output, ce) = if backward {
+            (base.backward(prediction, target)?, 0.0)
+        } else if enabled {
+            CrossEntropyWithLogits::default_mean_wide(prediction, target)?
         } else {
-            base.forward(prediction, target)?
+            (base.forward(prediction, target)?, 0.0)
         };
         let batch = targets.len() as f64;
-        if self.objective.consistency() != 0.0 || self.objective.alignment() != 0.0 {
+        if enabled {
             let input = prediction.to_layout(Layout::RowMajor)?;
             let width = input.shape().1;
             let block = width * self.objective.plan().orders().len();
@@ -132,14 +137,11 @@ impl ChoiceOrbitCrossEntropy {
                 // recompute it if we cannot rule out overflow by a wide margin.
                 let guard = f32::MAX / 4.0;
                 if addition >= f64::from(guard) || input.data().iter().any(|x| x.abs() >= guard) {
-                    let ce = base.forward(prediction, target)?;
-                    checked_loss_value(
-                        "choice_orbit_loss",
-                        (f64::from(ce.data()[0]) + addition) as f32,
-                    )?;
+                    let (_, wide) = CrossEntropyWithLogits::default_mean_wide(prediction, target)?;
+                    checked_loss_value("choice_orbit_loss", (wide + addition) as f32)?;
                 }
             } else {
-                let loss = f64::from(output.data()[0]) + addition;
+                let loss = ce + addition;
                 output.data_mut()[0] = checked_loss_value("choice_orbit_loss", loss as f32)?;
             }
         }

@@ -74,6 +74,21 @@ fn batch_reduction_and_gradient_match_independent_groups_and_differences() {
 }
 
 #[test]
+fn combined_loss_rounds_only_after_adding_the_penalty() {
+    let d = 3. * 2f32.powi(101);
+    let x = Tensor::from_vec(2, 2, vec![-d, f32::MAX, f32::MAX, -d]).unwrap();
+    let y = Tensor::from_vec(2, 1, vec![0., 1.]).unwrap();
+    let mut loss = ChoiceOrbitCrossEntropy::new(2, 0., f64::from(d)).unwrap();
+    let forward = loss.forward(&x, &y);
+    let backward = loss.backward(&x, &y);
+    assert!(
+        matches!(forward, Err(TensorError::NonFiniteValue { .. }))
+            && matches!(backward, Err(TensorError::NonFiniteValue { .. })),
+        "accepted out-of-range objective: {forward:?}, {backward:?}"
+    );
+}
+
+#[test]
 fn backward_rejects_nonfinite_composite_loss_even_when_each_gradient_fits() {
     let y = Tensor::from_vec(3, 1, vec![0., 2., 1.]).unwrap();
     let mut huge = ChoiceOrbitCrossEntropy::new(3, 3e38, 3e38).unwrap();

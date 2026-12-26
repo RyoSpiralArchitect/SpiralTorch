@@ -276,7 +276,7 @@ impl ChoiceOrbit {
     }
 
     fn pullback(&self, logits: &[Vec<f64>], roots: &[Vec<f64>], mean: &[f64]) -> Vec<Vec<f64>> {
-        self.root_pullback(logits, roots, |id, x| x - mean[id])
+        self.root_pullback(logits, roots, |_, id, x| x - mean[id])
     }
 
     // d sqrt(softmax(z)) removes the radial component. The callback gives
@@ -285,29 +285,41 @@ impl ChoiceOrbit {
         &self,
         logits: &[Vec<f64>],
         roots: &[Vec<f64>],
-        half: impl Fn(usize, f64) -> f64,
+        half: impl Fn(usize, usize, f64) -> f64,
     ) -> Vec<Vec<f64>> {
         roots
             .iter()
             .zip(&self.orders)
             .zip(logits)
-            .map(|((root, order), row)| {
+            .enumerate()
+            .map(|(view, ((root, order), row))| {
                 let product = |i, scale| logit_root_product(root, order, row, i, scale);
-                let radial: f64 = root
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &x)| product(i, half(i, x)))
-                    .sum();
                 let mut peak = 0;
-                let mut gradient = Vec::with_capacity(order.len());
-                for (slot, &id) in order.iter().enumerate() {
+                for (slot, &id) in order.iter().enumerate().skip(1) {
                     if root[id] > root[order[peak]] {
                         peak = slot;
                     }
+                }
+                // A radial cotangent has zero pullback. Remove the peak's
+                // contribution before the dot product, so tied saturated
+                // peaks cannot amplify a one-ulp error in the root norm.
+                let p = order[peak];
+                let reference = half(view, p, root[p]);
+                let centered = |i, x| half(view, i, x) - reference * (x / root[p]);
+                let radial: f64 = root
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| product(i, centered(i, x)))
+                    .sum();
+                let mut gradient = Vec::with_capacity(order.len());
+                for &id in order {
                     let x = root[id];
                     // Normalize before multiplying by the possibly tiny root.
                     // Otherwise subnormal products round twice.
-                    gradient.push(product(id, (half(id, x) - radial * x) / roots.len() as f64));
+                    gradient.push(product(
+                        id,
+                        (centered(id, x) - radial * x) / roots.len() as f64,
+                    ));
                 }
                 // Adding the same logit shift to a row cannot change the loss.
                 // Recover a saturated peak without subtracting nearly equal terms.
@@ -344,12 +356,14 @@ fn check_size(size: usize) -> Result<(), ChoiceOrbitError> {
 }
 
 fn average(roots: &[Vec<f64>], transform: impl Fn(f64) -> f64) -> Vec<f64> {
-    // Equal aligned rows have exactly zero dispersion and cotangent.
-    if roots[1..].iter().all(|row| row == &roots[0]) {
-        return roots[0].iter().copied().map(transform).collect();
-    }
+    // Center each coordinate independently, even if other coordinates differ.
+    // A lower anchor keeps all residuals nonnegative and equal entries exact.
     (0..roots[0].len())
-        .map(|i| roots.iter().map(|row| transform(row[i])).sum::<f64>() / roots.len() as f64)
+        .map(|i| {
+            let values = roots.iter().map(|row| transform(row[i]));
+            let low = values.clone().fold(f64::INFINITY, f64::min);
+            low + values.map(|x| x - low).sum::<f64>() / roots.len() as f64
+        })
         .collect()
 }
 
