@@ -598,7 +598,7 @@ jobs:
           echo "$RUNNER_TEMP/typescript/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Browser WebGPU binding build
         run: |
-          tsc --strict --noEmit --target es2022 --module esnext --moduleResolution bundler bindings/st-wasm/types/spiraltorch-wasm.d.ts bindings/st-wasm/tests/choice_orbit_types.ts
+          tsc --strict --exactOptionalPropertyTypes --noEmit --target es2022 --module esnext --moduleResolution bundler bindings/st-wasm/types/spiraltorch-wasm.d.ts bindings/st-wasm/tests/choice_orbit_types.ts
           node bindings/st-wasm/tests/byte_lm_selection_types.cjs "$RUNNER_TEMP/spiraltorch-wasm-nn-cpu/spiraltorch_wasm.js"
           cargo build --locked -p st-backend-wgpu --target wasm32-unknown-unknown --release --example resident_embedding_browser
           cargo build --locked -p st-backend-wgpu --target wasm32-unknown-unknown --release --example causal_zspace_wave_browser

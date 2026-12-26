@@ -5306,6 +5306,9 @@ declare module "spiraltorch-wasm" {
         rows: number[][];
         orders?: number[][] | null;
         input?: "weights" | "logits";
+        target?: never;
+        alignment?: never;
+        consistency?: never;
     };
 
     export type ChoiceOrbitReadout = {
@@ -5329,7 +5332,7 @@ declare module "spiraltorch-wasm" {
         } | null;
         dispersion: number;
         logit_gradient: number[][] | null;
-        coherence: ZSpaceCoherenceProjection;
+        coherence: Omit<ZSpaceCoherenceProjection, "execution_client">;
     };
 
     export type ChoiceOrbitPenaltyRequest = {

@@ -9,6 +9,14 @@ const rows = [[1, 0], [0, 1]];
 const read = zspaceChoiceOrbitObject({ rows, orders: choiceOrbitOrders(2) });
 const decision: number | null = read.selected;
 const stable: number | null | undefined = read.orientation?.stable_selected;
+// @ts-expect-error This nested Rust payload has no WASM client tag.
+read.coherence.execution_client.toUpperCase();
+zspaceChoiceOrbitObject({ rows, orders: null });
+// @ts-expect-error Omit orders or pass null, not an explicit undefined.
+zspaceChoiceOrbitObject({ rows, orders: undefined });
+const supervised = { rows, target: 0 };
+// @ts-expect-error Even a variable must not carry a training target.
+zspaceChoiceOrbitObject(supervised);
 const orders: number[][] = dihedralChoiceOrbitOrders(3);
 const loss = choiceOrbitPenaltyObject({ logits: rows, target: 0, alignment: 1, consistency: 0 });
 const gradient: number = loss.logit_gradient[0][1];
