@@ -6,6 +6,7 @@ mod autograd;
 mod causal_lm;
 #[cfg(all(target_arch = "wasm32", feature = "nn"))]
 mod channel_affine;
+mod choice_orbit;
 mod cobol;
 mod concept_diffusion;
 mod cosmology;
@@ -108,6 +109,7 @@ pub use canvas::*;
 pub use causal_lm::*;
 #[cfg(all(target_arch = "wasm32", feature = "nn"))]
 pub use channel_affine::*;
+pub use choice_orbit::*;
 pub use cobol::*;
 #[cfg(target_arch = "wasm32")]
 pub use cobol_bridge::*;

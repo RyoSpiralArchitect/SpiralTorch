@@ -20,6 +20,7 @@ import sys
 import time
 from typing import Any
 
+from .choice_orbit import ApiLLMChoiceOrbit, _run_choice_orbit
 from .zspace_inference import (
     ZSpaceInferencePipeline,
     ZSpacePartialBundle,
@@ -32,6 +33,7 @@ from .zspace_inference import (
 )
 
 __all__ = [
+    "ApiLLMChoiceOrbit",
     "ApiLLMTrace",
     "ApiLLMZSpaceRuntime",
     "api_llm_geometry_context_partials",
@@ -1345,19 +1347,23 @@ def make_openai_responses_invoke(
     client_kwargs: Mapping[str, Any] | None = None,
     model: str | None = None,
     input_key: str = "input",
+    strict_request: bool = False,
     **request_defaults: Any,
 ) -> Callable[..., Any]:
     """Return a callable that sends prompts through OpenAI's Responses API.
 
     The returned callable is compatible with :meth:`ApiLLMZSpaceRuntime.call`.
     It imports ``openai`` lazily, so SpiralTorch remains usable without the SDK
-    until this adapter is invoked.
+    until this adapter is invoked. With strict_request=True, never remove an
+    argument or retry a rejected request. SDK-level retries are independent:
+    use client_kwargs={"max_retries": 0} or an equivalent configured client.
     """
 
     cached_client = client
 
     def _invoke(prompt: str, **request_overrides: Any) -> Any:
         nonlocal cached_client
+        _invoke.last_request_filter = None  # type: ignore[attr-defined]
         if cached_client is None:
             cached_client = _create_openai_client(
                 client=None,
@@ -1365,12 +1371,17 @@ def make_openai_responses_invoke(
                 client_kwargs=client_kwargs,
             )
         request = _merge_request(request_defaults, request_overrides, model=model)
+        if strict_request and input_key in request:
+            raise ValueError("strict_request does not allow overriding the prompt")
         request.setdefault(input_key, prompt)
         create = _resolve_create(cached_client, ("responses",))
-        response, filtered, retry_dropped = _create_with_unsupported_param_retry(
-            create,
-            request,
-        )
+        if strict_request:
+            response, filtered, retry_dropped = create(**request), request, []
+        else:
+            response, filtered, retry_dropped = _create_with_unsupported_param_retry(
+                create,
+                request,
+            )
         _invoke.last_request_filter = _request_filter_report(  # type: ignore[attr-defined]
             request,
             filtered,
@@ -4041,6 +4052,28 @@ class ApiLLMZSpaceRuntime:
             context_partials=context_bundles,
         )
 
+    def call_choice_orbit(
+        self,
+        invoke: Callable[..., Any],
+        question: str,
+        choices: Sequence[str],
+        *,
+        max_calls: int,
+        runtime_adapter: Any = None,
+        context_prompt: bool = False,
+    ) -> ApiLLMChoiceOrbit:
+        """Ask once per rotation; the Rust readout abstains on tied choices.
+
+        max_calls bounds invocations, not a client's internal retries. Callers
+        supply an invoke that respects the prompt. The first bad response
+        stops the run, preserving recorded traces but yielding no decision.
+        Use result.partial() explicitly to condition subsequent inference.
+        """
+        return _run_choice_orbit(
+            self, invoke, question, choices, max_calls=max_calls,
+            runtime_adapter=runtime_adapter, context_prompt=context_prompt,
+        )
+
     def run_prompts(
         self,
         prompts: Iterable[str],
@@ -4115,6 +4148,7 @@ class ApiLLMZSpaceRuntime:
         client_kwargs: Mapping[str, Any] | None = None,
         model: str | None = None,
         input_key: str = "input",
+        strict_request: bool = False,
         provider: str | None = "openai",
         context_partials: Any = None,
         runtime_adapter: Any = None,
@@ -4135,6 +4169,7 @@ class ApiLLMZSpaceRuntime:
             client_kwargs=client_kwargs,
             model=model_value,
             input_key=input_key,
+            strict_request=strict_request,
         )
         return self.call(
             invoke,

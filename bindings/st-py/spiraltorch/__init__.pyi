@@ -9,6 +9,12 @@ from types import ModuleType
 
 from .optim import Amegagrad, amegagrad
 from . import byte_corpus_runs as byte_corpus_runs
+from .choice_orbit import (
+    ApiLLMChoiceOrbit as ApiLLMChoiceOrbit,
+    choice_orbit_orders as choice_orbit_orders,
+    choice_orbit_prompts as choice_orbit_prompts,
+    zspace_choice_orbit as zspace_choice_orbit,
+)
 from .byte_corpus_runs import (
     ByteCorpusSavedSegment as ByteCorpusSavedSegment,
     load_byte_corpus_segment as load_byte_corpus_segment,
@@ -7528,6 +7534,16 @@ class ApiLLMZSpaceRuntime:
         context_prompt_options: Mapping[str, Any] | None = ...,
         **kwargs: Any,
     ) -> ApiLLMTrace: ...
+    def call_choice_orbit(
+        self,
+        invoke: Callable[..., Any],
+        question: str,
+        choices: Sequence[str],
+        *,
+        max_calls: int,
+        runtime_adapter: Any = ...,
+        context_prompt: bool = ...,
+    ) -> ApiLLMChoiceOrbit: ...
     def run_prompts(
         self,
         prompts: Iterable[str],
@@ -7552,6 +7568,7 @@ class ApiLLMZSpaceRuntime:
         client_kwargs: Mapping[str, Any] | None = ...,
         model: str | None = ...,
         input_key: str = ...,
+        strict_request: bool = ...,
         provider: str | None = ...,
         context_partials: Any = ...,
         runtime_adapter: Any = ...,
@@ -7971,6 +7988,7 @@ def make_openai_responses_invoke(
     client_kwargs: Mapping[str, Any] | None = ...,
     model: str | None = ...,
     input_key: str = ...,
+    strict_request: bool = ...,
     **request_defaults: Any,
 ) -> Callable[..., Any]: ...
 
