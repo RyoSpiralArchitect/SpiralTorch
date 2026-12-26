@@ -1,5 +1,5 @@
 //! Diagnostics only for the self-attention projection fixture, which uploads
-//! one guard word per input. These are later observations, not the snapshot.
+//! one guard word per input. Inspect the first snapshot, not a later submission.
 use super::*;
 use std::io::Write;
 
@@ -70,27 +70,73 @@ fn read(
     batch.read().map_err(|_| "unavailable")
 }
 
-pub(super) fn report(
+fn snapshot_detail(raw: &[u8], rows: usize, z: bool, pair: bool) -> Option<String> {
+    let (words, tail) = raw.as_chunks::<4>();
+    let (published, sources) = words.split_first()?;
+    if !tail.is_empty() || sources.len() != word_count(rows, z, pair) {
+        return None;
+    }
+    let guard = u32::from_le_bytes(*published);
+    let status = match guard {
+        0 => "clear",
+        INVALID_TENSOR_FLAG => "rejected",
+        probe::UNPUBLISHED => "unpublished",
+        _ => "unknown",
+    };
+    let sources = sources
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect::<Vec<_>>();
+    let detail = describe(&sources, rows, z, pair)?;
+    Some(format!("published={guard:#x} status={status} {detail}"))
+}
+
+pub(super) fn observe(
     output: &ResidentTensor,
     flags: &wgpu::Buffer,
     rows: usize,
     z: bool,
     pair: bool,
-) {
-    // A diagnostic error must not replace the original test failure.
-    let observation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let spans = read(output, flags, word_count(rows, z, pair))?;
-        decode(&spans, rows, z, pair).ok_or("malformed")
-    }));
-    let message = observation
-        .unwrap_or(Err("unavailable"))
-        .unwrap_or_else(String::from);
-    let _ = writeln!(
-        std::io::stderr().lock(),
-        "direct.qkv post-failure guard: {message}"
-    );
+) -> Result<Vec<f32>, TensorError> {
+    if flags.size() != word_count(rows, z, pair) as u64 * 4 || output.flags().size() != 4 {
+        return Err(TensorError::Readback);
+    }
+    output
+        .snapshot_inner(Some(flags))?
+        .read_inspecting_guards(|raw| {
+            if raw.iter().any(|&v| v != 0) {
+                let detail =
+                    snapshot_detail(raw, rows, z, pair).unwrap_or_else(|| "malformed".into());
+                let _ = writeln!(std::io::stderr().lock(), "direct.qkv first guard: {detail}");
+            }
+        })
 }
 
+#[test]
+fn first_snapshot_distinguishes_unpublished_rejected_and_unknown() {
+    let mut raw = vec![0; 4 * (1 + word_count(128, false, false))];
+    for (guard, status) in [
+        (0u32, "clear"),
+        (INVALID_TENSOR_FLAG, "rejected"),
+        (probe::UNPUBLISHED, "unpublished"),
+        (4, "unknown"),
+    ] {
+        raw[..4].copy_from_slice(&guard.to_le_bytes());
+        let detail = snapshot_detail(&raw, 128, false, false).unwrap();
+        assert!(detail.contains(&format!("status={status} ")));
+        assert_eq!(TensorReadback::decode(&raw, 0, 18).is_ok(), guard == 0);
+        assert!(snapshot_detail(&raw[..raw.len() - 1], 128, false, false).is_none());
+    }
+    raw[..4].fill(0);
+    raw[4] = 1;
+    assert!(matches!(
+        TensorReadback::decode(&raw, 0, 18),
+        Err(TensorError::NonFinite)
+    ));
+    let detail = snapshot_detail(&raw, 128, false, false).unwrap();
+    assert!(detail.contains("status=clear sticky=0x1"));
+}
 // The existing negative control omits one whole stage over six logical rows.
 // Check the device-to-host path even on runs where the bitwise comparison passes.
 pub(super) fn check_omission(output: &ResidentTensor, flags: &wgpu::Buffer, omitted: usize) {
@@ -99,6 +145,8 @@ pub(super) fn check_omission(output: &ResidentTensor, flags: &wgpu::Buffer, omit
     let mut pending = [0; 3];
     pending[omitted] = 0x3f_u32.to_le();
     assert_eq!(&spans[0][1..4], &pending, "{detail}");
+    assert_eq!(spans[0][0], 0, "{detail}");
+    assert!(spans[0][4..].iter().all(|&word| word == 0), "{detail}");
     assert_eq!(u32::from_le(spans[1][0]), INVALID_TENSOR_FLAG, "{detail}");
 }
 

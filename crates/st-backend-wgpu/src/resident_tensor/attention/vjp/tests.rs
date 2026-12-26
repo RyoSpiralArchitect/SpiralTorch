@@ -342,12 +342,13 @@ fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
                 .unwrap()
                 .shares_storage_with(&direct.qkv));
             let bits = |role: &str, t: &ResidentTensor| {
-                t.snapshot()
-                    .and_then(TensorReadback::read)
+                let result = if role == "direct.qkv" {
+                    guard_trace::observe(t, &guard, b * h * n, z.is_some(), pair.is_some())
+                } else {
+                    t.snapshot().and_then(TensorReadback::read)
+                };
+                result
                     .unwrap_or_else(|err| {
-                        if role == "direct.qkv" && matches!(err, TensorError::NonFinite) {
-                            guard_trace::report(t, &guard, b * h * n, z.is_some(), pair.is_some());
-                        }
                         panic!(
                             "{role}: b={b} h={h} n={n} d={d} mask={mask:?} z={} pair={}: {err:?}",
                             z.is_some(),
