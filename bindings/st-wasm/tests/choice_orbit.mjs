@@ -106,5 +106,7 @@ assert.ok(Math.abs(vanishing.logit_gradient[1][1] / 3.361735833384173e-297 + 1) 
 assert.throws(() => evaluate({...request, target: 1}));
 for (const target of [-1, 3, 0.1, true, '1']) assert.throws(() => penalty({...train, target}));
 for (const consistency of [-1, NaN, Infinity, false]) assert.throws(() => penalty({...train, consistency}));
-assert.throws(() => choiceOrbitPenaltyJson('{"target":0,"target":1}'));
+const duplicateTarget = JSON.stringify(train).replace('"target":2', '"target":0,"target":2');
+assert.deepEqual(JSON.parse(duplicateTarget), train);
+assert.throws(() => choiceOrbitPenaltyJson(duplicateTarget));
 console.log('Choice orbit: checked rotations, abstention, supervised and dispersion gradients, input guards.');

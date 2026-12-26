@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod orientation;
+mod precision;
 mod supervision;
 pub use orientation::OrientationContrast;
+use precision::{sum, variance};
 pub use supervision::{ChoiceOrbitPenalty, ChoiceOrbitPenaltyRequest, ChoiceOrbitSupervision};
 
 pub const MAX_ORBIT_SIZE: usize = 64;
@@ -160,7 +162,8 @@ impl ChoiceOrbit {
         let (selected, margin) = decide(&probabilities);
         let arithmetic = average(&roots, |x| x * x);
         let views = roots.len() as f64;
-        let dispersion = spread(&roots, &mean);
+        let offsets = self.offsets(rows, input, &roots, &mean);
+        let dispersion = variance(&offsets, 1.);
         // Average pairwise root affinity, excluding the diagonal.
         let affinity = (1.0 - dispersion * views / (views - 1.0)).clamp(0.0, 1.0);
         let distribution = summarize_zspace_coherence_distribution(&probabilities)?;
@@ -197,7 +200,7 @@ impl ChoiceOrbit {
             orientation: self.orientation_contrast(&roots, selected),
             dispersion,
             logit_gradient: (input == ChoiceInput::Logits)
-                .then(|| self.pullback(rows, &roots, &mean)),
+                .then(|| self.pullback(rows, &roots, &offsets)),
             coherence,
         })
     }
@@ -221,7 +224,8 @@ impl ChoiceOrbit {
     /// Compute the agreement penalty alone, without a pullback or diagnostics.
     pub fn dispersion(&self, logits: &[Vec<f64>]) -> Result<f64, ChoiceOrbitError> {
         let roots = self.transport(logits, ChoiceInput::Logits)?;
-        Ok(spread(&roots, &average(&roots, |x| x)))
+        let offsets = self.offsets(logits, ChoiceInput::Logits, &roots, &average(&roots, |x| x));
+        Ok(variance(&offsets, 1.))
     }
 
     /// Label-free addend for a supervised objective; agreement alone admits collapse.
@@ -232,7 +236,11 @@ impl ChoiceOrbit {
     ) -> Result<(f64, Vec<Vec<f64>>), ChoiceOrbitError> {
         let roots = self.transport(logits, ChoiceInput::Logits)?;
         let mean = average(&roots, |x| x);
-        Ok((spread(&roots, &mean), self.pullback(logits, &roots, &mean)))
+        let offsets = self.offsets(logits, ChoiceInput::Logits, &roots, &mean);
+        Ok((
+            variance(&offsets, 1.),
+            self.pullback(logits, &roots, &offsets),
+        ))
     }
 
     fn transport(
@@ -266,7 +274,7 @@ impl ChoiceOrbit {
                     ChoiceInput::Logits => (0.5 * value - 0.5 * peak).exp(),
                 };
             }
-            let norm = root.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let norm = sum(root.iter().map(|x| x * x)).sqrt();
             for x in &mut root {
                 *x /= norm;
             }
@@ -275,8 +283,13 @@ impl ChoiceOrbit {
         Ok(roots)
     }
 
-    fn pullback(&self, logits: &[Vec<f64>], roots: &[Vec<f64>], mean: &[f64]) -> Vec<Vec<f64>> {
-        self.root_pullback(logits, roots, |_, id, x| x - mean[id])
+    fn pullback(
+        &self,
+        logits: &[Vec<f64>],
+        roots: &[Vec<f64>],
+        offsets: &[Vec<f64>],
+    ) -> Vec<Vec<f64>> {
+        self.root_pullback(logits, roots, |v, id, _| offsets[v][id])
     }
 
     // d sqrt(softmax(z)) removes the radial component. The callback gives
@@ -294,38 +307,30 @@ impl ChoiceOrbit {
             .enumerate()
             .map(|(view, ((root, order), row))| {
                 let product = |i, scale| logit_root_product(root, order, row, i, scale);
-                let mut peak = 0;
-                for (slot, &id) in order.iter().enumerate().skip(1) {
-                    if root[id] > root[order[peak]] {
-                        peak = slot;
-                    }
-                }
+                // Select and reduce in canonical rather than display order.
+                let p = (0..root.len())
+                    .max_by(|&a, &b| root[a].total_cmp(&root[b]))
+                    .unwrap();
                 // A radial cotangent has zero pullback. Remove the peak's
                 // contribution before the dot product, so tied saturated
                 // peaks cannot amplify a one-ulp error in the root norm.
-                let p = order[peak];
                 let reference = half(view, p, root[p]);
                 let centered = |i, x| half(view, i, x) - reference * (x / root[p]);
-                let radial: f64 = root
+                let radial = sum(root
                     .iter()
                     .enumerate()
-                    .map(|(i, &x)| product(i, centered(i, x)))
-                    .sum();
-                let mut gradient = Vec::with_capacity(order.len());
-                for &id in order {
-                    let x = root[id];
+                    .map(|(i, &x)| product(i, centered(i, x))));
+                let mut gradient = [0.; MAX_ORBIT_SIZE];
+                for (id, &x) in root.iter().enumerate() {
                     // Normalize before multiplying by the possibly tiny root.
                     // Otherwise subnormal products round twice.
-                    gradient.push(product(
-                        id,
-                        (centered(id, x) - radial * x) / roots.len() as f64,
-                    ));
+                    gradient[id] = product(id, (centered(id, x) - radial * x) / roots.len() as f64);
                 }
                 // Adding the same logit shift to a row cannot change the loss.
                 // Recover a saturated peak without subtracting nearly equal terms.
-                gradient[peak] = 0.0;
-                gradient[peak] = -gradient.iter().sum::<f64>();
-                gradient
+                gradient[p] = 0.0;
+                gradient[p] = -sum(gradient[..root.len()].iter().copied());
+                order.iter().map(|&id| gradient[id]).collect()
             })
             .collect()
     }
@@ -362,13 +367,13 @@ fn average(roots: &[Vec<f64>], transform: impl Fn(f64) -> f64) -> Vec<f64> {
         .map(|i| {
             let values = roots.iter().map(|row| transform(row[i]));
             let low = values.clone().fold(f64::INFINITY, f64::min);
-            low + values.map(|x| x - low).sum::<f64>() / roots.len() as f64
+            low + sum(values.map(|x| x - low)) / roots.len() as f64
         })
         .collect()
 }
 
 fn project(mean: &[f64]) -> (Vec<f64>, f64) {
-    let energy = mean.iter().map(|x| x * x).sum::<f64>();
+    let energy = sum(mean.iter().map(|x| x * x));
     (mean.iter().map(|x| x * x / energy).collect(), energy)
 }
 

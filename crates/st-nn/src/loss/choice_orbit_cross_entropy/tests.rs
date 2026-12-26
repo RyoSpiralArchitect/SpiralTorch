@@ -74,6 +74,24 @@ fn batch_reduction_and_gradient_match_independent_groups_and_differences() {
 }
 
 #[test]
+fn weighted_zero_target_does_not_hide_loss_overflow() {
+    let mut logits = vec![0.; 16];
+    for (i, id) in [1, 1, 2, 2].into_iter().enumerate() {
+        logits[4 * i + (id + 4 - i) % 4] = f32::MAX / 2.;
+    }
+    let x = Tensor::from_vec(4, 4, logits).unwrap();
+    let y = Tensor::from_vec(4, 1, vec![0., 3., 2., 1.]).unwrap();
+    let mut loss = ChoiceOrbitCrossEntropy::new(4, 2f64.powi(73), 2f64.powi(127)).unwrap();
+    let forward = loss.forward(&x, &y);
+    let backward = loss.backward(&x, &y);
+    assert!(
+        matches!(forward, Err(TensorError::NonFiniteValue { .. }))
+            && matches!(backward, Err(TensorError::NonFiniteValue { .. })),
+        "accepted out-of-range objective: {forward:?}, {backward:?}"
+    );
+}
+
+#[test]
 fn combined_loss_rounds_only_after_adding_the_penalty() {
     let d = 3. * 2f32.powi(101);
     let x = Tensor::from_vec(2, 2, vec![-d, f32::MAX, f32::MAX, -d]).unwrap();

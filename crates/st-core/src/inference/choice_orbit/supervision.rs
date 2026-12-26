@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::{
-    average, logit_root_product, scaled_spread, spread, ChoiceInput, ChoiceOrbit, ChoiceOrbitError,
+    average, logit_root_product, sum, variance, ChoiceInput, ChoiceOrbit, ChoiceOrbitError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,8 +102,11 @@ impl ChoiceOrbitSupervision {
         }
         let roots = self.plan.transport(logits, ChoiceInput::Logits)?;
         let mean = average(&roots, |x| x);
-        let dispersion = spread(&roots, &mean);
-        let norm = mean.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let offsets = self
+            .plan
+            .offsets(logits, ChoiceInput::Logits, &roots, &mean);
+        let dispersion = variance(&offsets, 1.);
+        let norm = sum(mean.iter().map(|x| x * x)).sqrt();
         let correct = mean[target] / norm;
         // 1 - correct = (1 - correct^2) / (1 + correct). Sum the tail
         // explicitly to retain both loss and gradient near a confident hit.
@@ -115,20 +118,24 @@ impl ChoiceOrbitSupervision {
                 .sum::<f64>()
         };
         let tail = scaled_tail(1.0);
-        let target_hellinger = tail / (1.0 + correct);
+        let target_hellinger = if correct <= 0.5 {
+            1. - correct
+        } else {
+            tail / (1.0 + correct)
+        };
         // A squared root can round to zero even when its weighted contribution
         // is representable. Scale before squaring only in that narrow regime.
-        let alignment_tail = if self.alignment > 1.0 && tail < f64::MIN_POSITIVE {
-            scaled_tail(self.alignment)
+        let weighted_alignment = if self.alignment > 1.0 && tail < f64::MIN_POSITIVE {
+            scaled_tail(self.alignment) / (1. + correct)
         } else {
-            self.alignment * tail
+            self.alignment * target_hellinger
         };
         let weighted_dispersion = if self.consistency > 1.0 && dispersion < f64::MIN_POSITIVE {
-            scaled_spread(&roots, &mean, self.consistency)
+            variance(&offsets, self.consistency)
         } else {
             self.consistency * dispersion
         };
-        let penalty = weighted_dispersion + alignment_tail / (1.0 + correct);
+        let penalty = weighted_dispersion + weighted_alignment;
         let logit_gradient = if backward {
             // A vanishing target root also affects the non-target slots.
             let weighted_correct = if correct < f64::MIN_POSITIVE && self.alignment > 1.0 {
@@ -145,38 +152,28 @@ impl ChoiceOrbitSupervision {
             } else {
                 self.alignment * correct
             };
-            // Pull back independently: a large radial component of one term
-            // must not round away the other term before tangent projection.
-            let consistency = || {
-                self.plan
-                    .root_pullback(logits, &roots, |_, i, x| self.consistency * (x - mean[i]))
-            };
-            // d(1 - u_y)/dm = (u_y u - e_y)/||m||, u = m / ||m||.
-            let alignment = || {
-                self.plan.root_pullback(logits, &roots, |_, i, _| {
-                    let tangent = if i == target {
-                        -alignment_tail
+            // Modulo each row's radial direction, the derivative of
+            // 1 - mean[target]/norm is a multiple of the agreement residual
+            // plus a target impulse. Combine equal directions before applying
+            // the Jacobian; project the impulse separately to preserve small
+            // label signals in the presence of a large radial term.
+            let weight = self.consistency - weighted_correct / (2. * norm * norm);
+            let mut result = self
+                .plan
+                .root_pullback(logits, &roots, |v, i, _| weight * offsets[v][i]);
+            if self.alignment != 0. {
+                let label = self.plan.root_pullback(logits, &roots, |_, i, _| {
+                    if i == target {
+                        -self.alignment / (2. * norm)
                     } else {
-                        weighted_correct * mean[i] / norm
-                    };
-                    0.5 * tangent / norm
-                })
-            };
-            if self.alignment == 0.0 {
-                consistency()
-            } else {
-                let mut result = alignment();
-                if self.consistency != 0.0 {
-                    for (dst, add) in result
-                        .iter_mut()
-                        .flatten()
-                        .zip(consistency().into_iter().flatten())
-                    {
-                        *dst += add;
+                        0.
                     }
+                });
+                for (dst, add) in result.iter_mut().flatten().zip(label.into_iter().flatten()) {
+                    *dst += add;
                 }
-                result
             }
+            result
         } else {
             Vec::new()
         };

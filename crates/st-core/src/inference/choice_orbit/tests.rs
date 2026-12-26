@@ -6,6 +6,74 @@ fn close(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-12, "{a} vs {b}");
 }
 
+fn displayed(plan: &ChoiceOrbit, rows: &[[f64; 6]]) -> Vec<Vec<f64>> {
+    plan.orders()
+        .iter()
+        .zip(rows)
+        .map(|(order, row)| order.iter().map(|&i| row[i]).collect())
+        .collect()
+}
+
+const FOUR_WAY: [f64; 6] = [0., 0., 0., 0., -2000., -2000.];
+
+fn point(i: usize) -> [f64; 6] {
+    let mut row = [-2000.; 6];
+    row[i] = 0.;
+    row
+}
+
+#[test]
+fn weighted_mixed_tangents_are_independent_of_display_slot() {
+    let plan = ChoiceOrbit::cyclic(6).unwrap();
+    let logits = displayed(
+        &plan,
+        &[FOUR_WAY, point(3), point(4), FOUR_WAY, point(3), point(4)],
+    );
+    let scale = 2f64.powi(56);
+    let loss = ChoiceOrbitSupervision::new(plan, 9. * scale, 16. * scale).unwrap();
+    let result = loss.evaluate(&logits, 4).unwrap();
+    for (view, order) in loss.plan().orders().iter().enumerate().step_by(3) {
+        for (slot, &id) in order.iter().enumerate() {
+            assert_eq!(result.logit_gradient[view][slot], 0., "view {view} id {id}");
+        }
+    }
+}
+
+#[test]
+fn weighted_symmetric_peak_means_do_not_depend_on_view_order() {
+    let plan = ChoiceOrbit::cyclic(6).unwrap();
+    let tail = [-73., -73., -73., -73., 0., -2000.];
+    let logits = displayed(
+        &plan,
+        &[point(0), FOUR_WAY, tail, point(1), point(2), point(3)],
+    );
+    let loss = ChoiceOrbitSupervision::new(plan, 2f64.powi(60), 0.).unwrap();
+    assert_eq!(
+        loss.evaluate(&logits, 4).unwrap().logit_gradient[1],
+        [0.; 6]
+    );
+}
+
+#[test]
+fn weighted_logit_gap_survives_rounding_to_identical_roots() {
+    let plan = ChoiceOrbit::cyclic(2).unwrap();
+    let logits = [vec![0., 0.], vec![0., -2f64.powi(-54)]];
+    let scale = 2f64.powi(114);
+    let loss = ChoiceOrbitSupervision::new(plan, scale, 0.).unwrap();
+    let result = loss.evaluate(&logits, 0).unwrap();
+    // At equal probabilities the squared speed is 1/16 per unit logit gap;
+    // two equally weighted views contribute one quarter of that separation.
+    close(result.penalty, 1.);
+    for g in result.logit_gradient {
+        close(g[0] / 2f64.powi(55), 1.);
+        close(g[1] / 2f64.powi(55), -1.);
+    }
+    let readout = loss.plan().readout(&logits, ChoiceInput::Logits).unwrap();
+    close(readout.dispersion * scale, 1.);
+    close(loss.plan().dispersion(&logits).unwrap() * scale, 1.);
+    close(loss.plan().consistency(&logits).unwrap().0 * scale, 1.);
+}
+
 #[test]
 fn weighted_tied_peaks_have_no_artificial_tangent() {
     let plan = ChoiceOrbit::cyclic(4).unwrap();
