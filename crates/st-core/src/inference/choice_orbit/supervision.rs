@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::{average, spread, ChoiceInput, ChoiceOrbit, ChoiceOrbitError};
+use super::{average, scaled_spread, spread, ChoiceInput, ChoiceOrbit, ChoiceOrbitError};
 use serde::{Deserialize, Serialize};
 
 /// Local supervision only. Targets are never part of a choice inference request.
@@ -105,23 +105,37 @@ impl ChoiceOrbitSupervision {
         let correct = mean[target] / norm;
         // 1 - correct = (1 - correct^2) / (1 + correct). Sum the tail
         // explicitly to retain both loss and gradient near a confident hit.
-        let tail = mean
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != target)
-            .map(|(_, x)| (x / norm).powi(2))
-            .sum::<f64>();
+        let scaled_tail = |scale: f64| {
+            mean.iter()
+                .enumerate()
+                .filter(|(i, _)| *i != target)
+                .map(|(_, x)| scale * (x / norm) * (x / norm))
+                .sum::<f64>()
+        };
+        let tail = scaled_tail(1.0);
         let target_hellinger = tail / (1.0 + correct);
-        let penalty = self.consistency * dispersion + self.alignment * target_hellinger;
+        // A squared root can round to zero even when its weighted contribution
+        // is representable. Scale before squaring only in that narrow regime.
+        let alignment_tail = if self.alignment > 1.0 && tail < f64::MIN_POSITIVE {
+            scaled_tail(self.alignment)
+        } else {
+            self.alignment * tail
+        };
+        let weighted_dispersion = if self.consistency > 1.0 && dispersion < f64::MIN_POSITIVE {
+            scaled_spread(&roots, &mean, self.consistency)
+        } else {
+            self.consistency * dispersion
+        };
+        let penalty = weighted_dispersion + alignment_tail / (1.0 + correct);
         let logit_gradient = if backward {
             // d(1 - u_y)/dm = (u_y u - e_y)/||m||, u = m / ||m||.
             self.plan.root_pullback(&roots, |i, x| {
                 let tangent = if i == target {
-                    -tail
+                    -alignment_tail
                 } else {
-                    correct * mean[i] / norm
+                    self.alignment * correct * mean[i] / norm
                 };
-                self.consistency * (x - mean[i]) + 0.5 * self.alignment * tangent / norm
+                self.consistency * (x - mean[i]) + 0.5 * tangent / norm
             })
         } else {
             Vec::new()

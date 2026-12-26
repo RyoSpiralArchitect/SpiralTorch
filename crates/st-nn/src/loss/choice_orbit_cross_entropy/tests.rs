@@ -74,6 +74,26 @@ fn batch_reduction_and_gradient_match_independent_groups_and_differences() {
 }
 
 #[test]
+fn backward_rejects_nonfinite_composite_loss_even_when_each_gradient_fits() {
+    let y = Tensor::from_vec(3, 1, vec![0., 2., 1.]).unwrap();
+    let mut huge = ChoiceOrbitCrossEntropy::new(3, 3e38, 3e38).unwrap();
+    let x = Tensor::from_vec(3, 3, vec![0., 10., 0., 10., 0., 0., 10., 0., 0.]).unwrap();
+    assert!(matches!(
+        huge.forward(&x, &y),
+        Err(TensorError::NonFiniteValue { .. })
+    ));
+    assert!(matches!(
+        huge.backward(&x, &y),
+        Err(TensorError::NonFiniteValue { .. })
+    ));
+    // Both terms fit separately but their sum cannot be represented.
+    let mut combined = ChoiceOrbitCrossEntropy::new(3, 0., 2e38).unwrap();
+    let x = Tensor::from_vec(3, 3, vec![0., 2e38, 0., 0., 2e38, 0., 2e38, 0., 0.]).unwrap();
+    assert!(combined.forward(&x, &y).is_err());
+    assert!(combined.backward(&x, &y).is_err());
+}
+
+#[test]
 fn rejects_partial_groups_ignored_and_inconsistent_targets_even_without_a_penalty() {
     let (x, y) = batch();
     let mut loss = ChoiceOrbitCrossEntropy::new(3, 0., 0.).unwrap();

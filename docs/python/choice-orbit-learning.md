@@ -43,6 +43,10 @@ assert loss.backward(x, y).shape() == x.shape()
   Do not shuffle them in a row-based loader. A strict accelerator-only policy
   does not silently transfer this loss to a resident backend.
 
+`evaluate_epoch` reports the unweighted loss. During training, the Roundtable
+step can reweight the objective reported by `train_epoch`; do not compare that
+number directly to the scalar returned by `loss(x, y)`.
+
 ## Objective
 
 Let r be each view's square-root softmax probabilities in canonical order, m

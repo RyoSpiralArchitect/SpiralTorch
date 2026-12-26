@@ -94,6 +94,10 @@ for (const [view, row] of supervised.logit_gradient.entries()) {
 const wrong = { logits: [[3, -1], [-1, 3]], target: 1, consistency: 1, alignment: 0 };
 assert.equal(penalty(wrong).penalty, 0);
 assert.ok(penalty({ ...wrong, alignment: 1 }).logit_gradient[0][1] < 0);
+const saturated = penalty({ ...wrong, logits: [[80, 0], [80, 0]], target: 0, consistency: 0, alignment: 1e18 });
+assert.ok(Math.abs(saturated.logit_gradient[0][0] + 0.7510100256998516) < 1e-12);
+const tiny = penalty({ ...wrong, logits: [[760, 0], [0, 760]], target: 0, consistency: 0, alignment: 1e30 });
+assert.ok(Math.abs(tiny.penalty / (1e30 * Math.exp(-380) * Math.exp(-380)) - 0.5) < 1e-12);
 assert.throws(() => evaluate({...request, target: 1}));
 for (const target of [-1, 3, 0.1, true, '1']) assert.throws(() => penalty({...train, target}));
 for (const consistency of [-1, NaN, Infinity, false]) assert.throws(() => penalty({...train, consistency}));

@@ -110,6 +110,7 @@ impl ChoiceOrbitCrossEntropy {
                     .collect();
                 if backward {
                     let result = self.objective.evaluate(&logits, id).map_err(invalid)?;
+                    penalty += result.penalty;
                     let dst = &mut output.data_mut()[i * block..(i + 1) * block];
                     for (g, add) in dst
                         .iter_mut()
@@ -124,8 +125,21 @@ impl ChoiceOrbitCrossEntropy {
                     penalty += self.objective.value(&logits, id).map_err(invalid)?;
                 }
             }
-            if !backward {
-                let loss = f64::from(output.data()[0]) + penalty / batch;
+            let addition = penalty / batch;
+            if backward {
+                // Standalone VJPs must reject an unrepresentable objective too.
+                // Mean CE <= 2*max_abs(logit) + ln(C), with C <= 64. Only
+                // recompute it if we cannot rule out overflow by a wide margin.
+                let guard = f32::MAX / 4.0;
+                if addition >= f64::from(guard) || input.data().iter().any(|x| x.abs() >= guard) {
+                    let ce = base.forward(prediction, target)?;
+                    checked_loss_value(
+                        "choice_orbit_loss",
+                        (f64::from(ce.data()[0]) + addition) as f32,
+                    )?;
+                }
+            } else {
+                let loss = f64::from(output.data()[0]) + addition;
                 output.data_mut()[0] = checked_loss_value("choice_orbit_loss", loss as f32)?;
             }
         }

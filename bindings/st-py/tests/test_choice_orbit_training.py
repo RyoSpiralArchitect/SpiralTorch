@@ -115,12 +115,25 @@ def test_native_trainer_routes_grouped_loss_and_updates_weights():
                                   hyper_learning_rate=0.01, fallback_learning_rate=0.01)
     model = st.nn.Sequential()
     model.add(st.nn.Linear("items", 2, 3))
+    model.load_state_dict([
+        ("items::bias", tensor([[0.5, 0, -0.5]])),
+        ("items::weight", tensor([[1, 0.25, 0], [0, -0.25, 1]])),
+    ])
     trainer.prepare(model)
     before = {name: flat(value) for name, value in model.state_dict()}
     schedule = trainer.roundtable(3, 3, st.nn.RoundtableConfig(top_k=1, mid_k=1, bottom_k=1))
     inputs = tensor([[1, 0], [0, 1], [-1, -1]])
     targets = tensor([[0], [2], [1]])
     loss = st.nn.ChoiceOrbitCrossEntropy(3, consistency=0.5, alignment=1)
+    logits = model.forward(inputs)
+    expected = flat(loss(logits, targets))[0]
+    assert expected > flat(st.nn.CrossEntropyWithLogits()(logits, targets))[0]
+    # Training reports the Roundtable-weighted loss; evaluation reports raw CE + penalty.
+    evaluated = trainer.evaluate_epoch(model, loss, [(inputs, targets)])
+    assert evaluated.average_loss == pytest.approx(expected)
     stats = trainer.train_epoch(model, loss, [(inputs, targets)], schedule)
-    assert stats.batches == 1
+    assert stats.batches == 1 and stats.average_loss > 0
     assert any(flat(value) != before[name] for name, value in model.state_dict())
+    # Tuple training propagates module errors through the trainer's runtime wrapper.
+    with pytest.raises(RuntimeError, match="choice targets disagree"):
+        trainer.train_epoch(model, loss, [(inputs, tensor([[0], [1], [2]]))], schedule)

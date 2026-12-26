@@ -286,13 +286,20 @@ impl ChoiceOrbit {
             .zip(&self.orders)
             .map(|(root, order)| {
                 let radial: f64 = root.iter().enumerate().map(|(i, &x)| x * half(i, x)).sum();
-                order
-                    .iter()
-                    .map(|&id| {
-                        let x = root[id];
-                        x * (half(id, x) - radial * x) / roots.len() as f64
-                    })
-                    .collect()
+                let mut peak = 0;
+                let mut gradient = Vec::with_capacity(order.len());
+                for (slot, &id) in order.iter().enumerate() {
+                    if root[id] > root[order[peak]] {
+                        peak = slot;
+                    }
+                    let x = root[id];
+                    gradient.push(x * (half(id, x) - radial * x) / roots.len() as f64);
+                }
+                // Adding the same logit shift to a row cannot change the loss.
+                // Recover a saturated peak without subtracting nearly equal terms.
+                gradient[peak] = 0.0;
+                gradient[peak] = -gradient.iter().sum::<f64>();
+                gradient
             })
             .collect()
     }
@@ -321,12 +328,16 @@ fn project(mean: &[f64]) -> (Vec<f64>, f64) {
 }
 
 fn spread(roots: &[Vec<f64>], mean: &[f64]) -> f64 {
+    scaled_spread(roots, mean, 1.0)
+}
+
+fn scaled_spread(roots: &[Vec<f64>], mean: &[f64], scale: f64) -> f64 {
     roots
         .iter()
         .map(|row| {
             row.iter()
                 .zip(mean)
-                .map(|(x, m)| (x - m).powi(2))
+                .map(|(x, m)| scale * (x - m) * (x - m))
                 .sum::<f64>()
         })
         .sum::<f64>()

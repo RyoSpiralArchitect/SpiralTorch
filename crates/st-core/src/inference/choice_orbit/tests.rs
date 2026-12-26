@@ -7,6 +7,34 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn weighted_gradients_conserve_shift_invariance_at_a_saturated_peak() {
+    let plan = ChoiceOrbit::cyclic(2).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 0.0, 1e18).unwrap();
+    let result = loss.evaluate(&[vec![80., 0.], vec![80., 0.]], 0).unwrap();
+    let expected = 1e18 * (-40_f64).exp() / (4.0 * 2_f64.sqrt());
+    for (view, row) in result.logit_gradient.iter().enumerate() {
+        close(row[view] / expected, -1.0);
+        close(row[1 - view] / expected, 1.0);
+    }
+}
+
+#[test]
+fn representable_weighted_tails_survive_unweighted_underflow() {
+    let plan = ChoiceOrbit::cyclic(2).unwrap();
+    let tail = (-380_f64).exp();
+    let expected = (1e30 * tail) * tail;
+    let alignment = ChoiceOrbitSupervision::new(plan.clone(), 0.0, 1e30).unwrap();
+    let same = [vec![760., 0.], vec![0., 760.]];
+    let r = alignment.evaluate(&same, 0).unwrap();
+    close(r.penalty / expected, 0.5);
+    close(r.logit_gradient[0][0] / expected, -0.25);
+    close(r.logit_gradient[0][1] / expected, 0.25);
+    let agreement = ChoiceOrbitSupervision::new(plan, 1e30, 0.0).unwrap();
+    let shifted = [vec![760., 0.], vec![0., 2000.]];
+    close(agreement.value(&shifted, 0).unwrap() / expected, 0.25);
+}
+
+#[test]
 fn supervised_penalty_matches_public_readout_and_slot_differences() {
     let plan = ChoiceOrbit::dihedral(3).unwrap();
     let logits: Vec<Vec<f64>> = (0..6)
