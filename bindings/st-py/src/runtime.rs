@@ -15,6 +15,9 @@ use st_core::backend::runtime_route::{
     evaluate_runtime_device_route, evaluate_runtime_device_route_from_probes,
     RuntimeDeviceRoutePayload, RuntimeDeviceRouteProbeRequest, RuntimeDeviceRouteRequest,
 };
+use st_core::inference::choice_orbit::{
+    ChoiceOrbit, ChoiceOrbitRequest, ORBIT_MAX_BYTES, ORBIT_MAX_DEPTH, ORBIT_MAX_NODES,
+};
 use st_core::runtime::api_llm_route_policy::{
     evaluate_api_llm_route_policy, ApiLlmRoutePolicyEvaluationRequest,
 };
@@ -23,6 +26,38 @@ use st_core::runtime::topos_route_policy::{
     ToposRoutePolicyEvaluationRequest, ToposRoutePolicyResolveRequest, ToposRouteRewardsRequest,
 };
 use st_tensor::TensorExecutionReceipt;
+
+#[pyfunction]
+#[pyo3(signature = (size, *, mirrored=false))]
+fn _choice_orbit_orders(size: usize, mirrored: bool) -> PyResult<Vec<Vec<usize>>> {
+    let plan = if mirrored {
+        ChoiceOrbit::dihedral(size)
+    } else {
+        ChoiceOrbit::cyclic(size)
+    }
+    .map_err(|e| json_error("invalid choice orbit", e))?;
+    Ok(plan.orders().to_vec())
+}
+
+#[pyfunction]
+fn _zspace_choice_orbit(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let value = crate::json::py_to_json_bounded(
+        request,
+        ORBIT_MAX_BYTES,
+        ORBIT_MAX_NODES,
+        ORBIT_MAX_DEPTH as usize,
+        "choice orbit",
+    )?;
+    if !value.is_object() {
+        return Err(PyValueError::new_err("choice orbit requires an object"));
+    }
+    let request: ChoiceOrbitRequest =
+        serde_json::from_value(value).map_err(|e| json_error("invalid choice orbit", e))?;
+    let output = request
+        .evaluate()
+        .map_err(|e| json_error("invalid choice orbit", e))?;
+    payload_to_py(py, output, "choice orbit encoding failed")
+}
 
 #[pyfunction]
 fn _api_llm_route_policy_evaluate(
@@ -357,6 +392,8 @@ fn _tensor_execution_receipt_validate_against_runtime_plan(
 }
 
 pub(crate) fn register(_py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
+    parent.add_function(wrap_pyfunction!(_choice_orbit_orders, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_zspace_choice_orbit, parent)?)?;
     parent.add_function(wrap_pyfunction!(_api_llm_route_policy_evaluate, parent)?)?;
     parent.add_function(wrap_pyfunction!(_runtime_device_route_evaluate, parent)?)?;
     parent.add_function(wrap_pyfunction!(

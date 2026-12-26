@@ -2902,6 +2902,26 @@ class ZSpaceInferencePipeline:
 
         self._partials.clear()
 
+    def _validate_partials(self, partials: Sequence[ZSpacePartialBundle]) -> None:
+        """Check prospective context without updating the posterior or queue."""
+        zspace_partial_fusion(
+            [*self._partials, *partials],
+            strategy=self._strategy,
+            gradient_alignment=self._gradient_alignment,
+            metric_gradient_dimension=self._metric_gradient_dimension,
+        )
+
+    def _infer_with_partials(
+        self, partials: Sequence[ZSpacePartialBundle], *, clear: bool,
+    ) -> ZSpaceInference:
+        start = len(self._partials)
+        self._partials.extend(partials)
+        try:
+            return self.infer(clear=clear)
+        except Exception:
+            del self._partials[start:]
+            raise
+
     def set_telemetry(
         self, telemetry: Mapping[str, Any] | ZSpaceTelemetryFrame | None
     ) -> None:
