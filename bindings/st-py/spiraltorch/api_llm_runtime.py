@@ -989,15 +989,35 @@ def _observed_usage(event: Mapping[str, Any]) -> dict[str, float]:
 
 def _finish_reason_from_response(response: Any) -> str | None:
     choice = _first_choice(response)
-    if any(_value(item, "type") == "refusal" or _value(item, "refusal")
-           for item in (response, choice, _value(choice, "message"))):
+    reason = next((
+        str(value)
+        for source in (choice, response)
+        for key in ("finish_reason", "stop_reason", "status")
+        if (value := _value(source, key))
+    ), None)
+    # Preserve the provider's more specific failure or truncation reason.
+    if reason and reason.lower() not in {
+        "stop", "completed", "complete", "success", "end_turn", "stop_sequence",
+    }:
+        return reason
+
+    def refused(item: Any) -> bool:
+        return _value(item, "type") == "refusal" or bool(_value(item, "refusal"))
+
+    def message_refused(item: Any) -> bool:
+        content = _value(item, "content")
+        return refused(item) or (
+            isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray))
+            and any(refused(part) for part in content)
+        )
+
+    if any(message_refused(item) for item in (response, choice, _value(choice, "message"))):
         return "refusal"
-    for source in (choice, response):
-        for key in ("finish_reason", "stop_reason", "status"):
-            value = _value(source, key)
-            if value:
-                return str(value)
-    return None
+    output = _value(response, "output")
+    if (isinstance(output, Sequence) and not isinstance(output, (str, bytes, bytearray))
+            and any(message_refused(item) for item in output)):
+        return "refusal"
+    return reason
 
 
 def _response_metadata(response: Any) -> dict[str, Any]:

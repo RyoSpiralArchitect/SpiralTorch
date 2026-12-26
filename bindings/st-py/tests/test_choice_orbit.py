@@ -405,6 +405,28 @@ def test_choice_non_answer_across_families(reply):
     assert rt.summary()["completed_count"] == 0
 
 
+def test_choice_nested_refusal_not_counted_as_completed():
+    rt = runtime()
+    message = _response_message(content=[
+        {"type": "output_text", "text": _PAIR}, {"type": "refusal", "refusal": "no"},
+    ])
+    reply = {**completed(_PAIR), "output": [message]}
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert rt.summary()["refusal_count"] == 1
+    assert rt.summary()["completed_count"] == 0
+
+
+def test_choice_explicit_truncation_not_hidden_by_refusal():
+    rt = runtime()
+    reply = _chat(refusal="declined")
+    reply["choices"][0]["finish_reason"] = "length"
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert rt.traces[0].finish_reason == "length"
+    assert rt.summary()["incomplete_count"] == 1
+
+
 def test_choice_retained_single_use_context_survives_direct_recording():
     rt = runtime()
     rt.record_response(
