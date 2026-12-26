@@ -912,7 +912,8 @@ def api_llm_usage_from_response(
 
     Set derive_total=False to return only reported counters. By default, a
     missing total is the sum of available input and output counters (zero if
-    both are absent). Separate cache counters are not added implicitly.
+    both are absent). Only derive_total=False includes separate cache counters;
+    they are not added implicitly.
     """
 
     usage = _value(response, "usage")
@@ -946,10 +947,11 @@ def api_llm_usage_from_response(
         result["completion_tokens"] = completion_tokens
     if total_tokens is not None:
         result["total_tokens"] = total_tokens
-    for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
-        value = counter(key)
-        if value is not None:
-            result[key] = value
+    if not derive_total:
+        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            value = counter(key)
+            if value is not None:
+                result[key] = value
     return result
 
 

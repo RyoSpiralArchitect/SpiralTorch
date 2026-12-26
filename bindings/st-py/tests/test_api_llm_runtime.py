@@ -364,7 +364,11 @@ def test_invalid_token_counts_are_not_observed_costs(bad):
 
 def test_separate_cache_usage_is_preserved_without_guessing_a_total():
     usage = {"input_tokens": 2, "output_tokens": 1, "cache_read_input_tokens": 8}
+    assert st.api_llm_usage_from_response({"usage": usage}) == {
+        "prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3,
+    }
     trace = st.api_llm_trace_from_response({"usage": usage})
+    assert trace.usage == st.api_llm_usage_from_response({"usage": usage}, derive_total=False)
     assert trace.usage == {
         "prompt_tokens": 2, "completion_tokens": 1, "cache_read_input_tokens": 8,
     }
