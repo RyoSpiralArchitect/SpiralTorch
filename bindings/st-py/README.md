@@ -80,6 +80,15 @@ or [direct Rust use](https://github.com/RyoSpiralArchitect/SpiralTorch#native-au
 - [Paired byte-corpus studies](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/byte-corpus-studies.md): the shared experiment runner and geometry-control preparation, available from 0.4.31.
 - [DLPack interoperability](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/dlpack_interop.md): ownership and copy policies for tensor exchange.
 
+## Hosted Model Traces
+
+On this source branch, `api_llm_usage_from_response(reply, derive_total=False)`
+keeps reported zeroes and omits missing counters. A runtime trace can infer the
+total from **both** components when no separate cache usage is present. Estimates
+in telemetry are not costs: if a trace lacks a complete total, the run total is
+`None`. Per-counter summaries still show how many observations were available.
+Matrix report labels are for display only; files in one directory count separately.
+
 ## Native Language Models
 
 The 0.4.33 source exposes `NativeCausalLm`, `NativeCausalLmTrainer` and
