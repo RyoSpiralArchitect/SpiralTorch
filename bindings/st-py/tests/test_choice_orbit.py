@@ -503,6 +503,21 @@ def test_validated_block_must_be_the_actual_text_that_is_scored():
             runtime().call_choice_orbit(lambda _: other, "?", ["x", "y"], max_calls=2)
 
 
+@pytest.mark.parametrize("config", [
+    {"format": {"type": "json_schema"}, "verbosity": "low"},
+    SimpleNamespace(format=SimpleNamespace(type="text")),
+])
+def test_response_text_configuration_is_not_an_alternate_answer(config):
+    reply = {"status": "completed", "output": [_response_message()], "text": config}
+    rt = runtime()
+    answer = rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert answer.scores == ((4, 2), (4, 2))
+    assert all(t.text == _PAIR for t in answer.traces)
+    for bad in ('{"A":1,"B":5}', {"text": "an alternate answer"}):
+        with pytest.raises(ValueError, match="envelope"):
+            rt.call_choice_orbit(lambda _: {**reply, "text": bad}, "?", ["x", "y"], max_calls=2)
+
+
 def test_suppressed_context_is_not_sent_by_regular_or_suite_calls():
     sent = []
 
