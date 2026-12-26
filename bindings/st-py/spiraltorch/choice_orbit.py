@@ -6,12 +6,16 @@ Only the Rust core defines the action, the readout and its logit pullback.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 import json
 from string import ascii_uppercase
+import time
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
+from ._choice_evidence import evidence, event_trace, receipt
 from .zspace_inference import ZSpacePartialBundle
 
 if TYPE_CHECKING:
@@ -69,7 +73,7 @@ def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _scores(trace: ApiLLMTrace, labels: str) -> tuple[int, ...]:
     from .api_llm_runtime import _finish_reason_completed
 
-    if trace.finish_reason is None or not _finish_reason_completed(trace.finish_reason.lower()):
+    if not isinstance(trace.finish_reason, str) or not _finish_reason_completed(trace.finish_reason.lower()):
         raise ValueError("choice response requires a completed finish reason")
     if len(trace.text) > 4096:
         raise ValueError("choice response too long")
@@ -111,23 +115,44 @@ class ApiLLMChoiceOrbit:
         traces: Sequence[ApiLLMTrace],
         *,
         mirrored: bool = False,
+        runtime_adapter: Any = None,
+        context_prompt: bool = False,
     ) -> ApiLLMChoiceOrbit:
-        """Replay recorded views in cyclic order without a provider call.
+        """Replay traces from call_choice_orbit without invoking the provider.
 
-        Check the recorded prompts and provider/model labels, not the
-        authenticity of a remote response. The caller owns request options.
+        Supply the original adapter for context-prefixed prompts. Checks
+        consistency, not authenticity. Use zspace_choice_orbit for bare scores.
         """
+        from .api_llm_runtime import _runtime_call_inputs
+
         options = _options(question, choices)
         views = choice_orbit_views(question, options, mirrored=mirrored)
-        captured = tuple(traces)
+        captured = tuple(islice(traces, len(views) + 1))
         if len(captured) != len(views):
             raise ValueError("one trace is required for each choice presentation")
+        bundles, _ = _runtime_call_inputs(None, runtime_adapter, {})
+        prompts = _effective_prompts(views, bundles, context_prompt)
         scores = tuple(
-            _checked_scores(trace, index, views[index], captured[0])
+            _checked_scores(trace, index, prompts[index], len(options), captured[0])
             for index, trace in enumerate(captured)
         )
         readout = zspace_choice_orbit(scores, orders=[v.order for v in views])
         return cls(options, scores, captured, readout)
+
+    @classmethod
+    def from_events(
+        cls, question: str, choices: Sequence[str], events: Sequence[Mapping[str, Any]],
+        *, mirrored: bool = False, runtime_adapter: Any = None, context_prompt: bool = False,
+    ) -> ApiLLMChoiceOrbit:
+        """Read a contiguous orbit from load_api_llm_trace_events, not a posterior."""
+        records = tuple(islice(events, 2 * len(ascii_uppercase) + 1))
+        captured = tuple(event_trace(event) for event in records)
+        if any(event["step"] != records[0]["step"] + i for i, event in enumerate(records)):
+            raise ValueError("non-contiguous choice trace events")
+        return cls.from_traces(
+            question, choices, captured, mirrored=mirrored,
+            runtime_adapter=runtime_adapter, context_prompt=context_prompt,
+        )
 
     @property
     def choice(self) -> str | None:
@@ -144,7 +169,8 @@ class ApiLLMChoiceOrbit:
     def partial(self) -> ZSpacePartialBundle:
         """Explicitly carry coherence into another inference, never the answer key."""
         return ZSpacePartialBundle(
-            metrics=dict(self.readout["coherence"]["partial"]),
+            metrics={k: v for k, v in self.readout["coherence"]["partial"].items()
+                     if k != "coherence_dominant"},
             origin="api_llm:choice_orbit",
             telemetry={
                 "choice_orbit.dispersion": self.readout["dispersion"],
@@ -158,9 +184,7 @@ def _options(question: str, choices: Sequence[str]) -> tuple[str, ...]:
         raise ValueError("question must be a nonempty string")
     if isinstance(choices, (str, bytes)) or not isinstance(choices, Sequence):
         raise TypeError("choices must be a sequence of strings")
-    if not 2 <= len(choices) <= len(ascii_uppercase):
-        raise ValueError("provide 2..26 choices")
-    options = tuple(choices)
+    options = tuple(islice(choices, len(ascii_uppercase) + 1))
     if not 2 <= len(options) <= len(ascii_uppercase):
         raise ValueError("provide 2..26 choices")
     if any(not isinstance(c, str) or not c.strip() for c in options):
@@ -198,18 +222,34 @@ def choice_orbit_prompts(
     return tuple(v.prompt for v in choice_orbit_views(question, choices, mirrored=mirrored))
 
 
+def _effective_prompts(
+    views: Sequence[ChoiceOrbitView], bundles: Sequence[ZSpacePartialBundle], context_prompt: bool,
+) -> tuple[str, ...]:
+    from .api_llm_runtime import format_api_llm_context_prompt
+
+    if type(context_prompt) is not bool:
+        raise TypeError("context_prompt must be a bool")
+    active = [bundle for bundle in bundles if bundle.weight > 0]
+    return tuple(
+        format_api_llm_context_prompt(view.prompt, active) if context_prompt else view.prompt
+        for view in views
+    )
+
+
 def _checked_scores(
     trace: ApiLLMTrace,
     index: int,
-    view: ChoiceOrbitView,
+    prompt: str,
+    size: int,
     first: ApiLLMTrace,
 ) -> tuple[int, ...]:
-    if trace.prompt != view.prompt:
-        raise ValueError(f"choice prompt mismatch at view {index}")
-    if (trace.provider, trace.model) != (first.provider, first.model):
-        raise ValueError(f"choice provider or model changed at view {index}")
     try:
-        return _scores(trace, ascii_uppercase[:len(view.displayed)])
+        identity = evidence(trace)
+        if trace.prompt != prompt:
+            raise ValueError("choice prompt mismatch")
+        if identity != evidence(first):
+            raise ValueError("choice run, endpoint, provider or model changed")
+        return _scores(trace, ascii_uppercase[:size])
     except ValueError as exc:
         raise ValueError(f"invalid choice response at view {index}: {exc}") from exc
 
@@ -225,27 +265,46 @@ def _run_choice_orbit(
     runtime_adapter: Any,
     context_prompt: bool,
 ) -> ApiLLMChoiceOrbit:
-    from .api_llm_runtime import _runtime_call_inputs
+    from .api_llm_runtime import _HostedInvoke, _runtime_call_inputs, api_llm_partial_from_response
 
     options = _options(question, choices)
     views = choice_orbit_views(question, options, mirrored=mirrored)
     if type(max_calls) is not int or max_calls < len(views):
         raise ValueError("max_calls must cover the entire orbit")
     bundles, request = _runtime_call_inputs(None, runtime_adapter, {})
-    if {"prompt", "input", "messages"} & request.keys():
+    if {"prompt", "input", "messages", "extra_body"} & request.keys():
         raise ValueError("choice adapter must not override the presentation")
     _native("_zspace_choice_orbit")
+    runtime.pipeline._validate_partials([*bundles, api_llm_partial_from_response(
+        {"output_text": "{}", "status": "completed"}, gradient_dim=runtime.gradient_dim,
+    )])
+    prompts = _effective_prompts(views, bundles, context_prompt)
+    if isinstance(invoke, _HostedInvoke):
+        endpoint = invoke.family
+        send, model = invoke.prepare_orbit(request, runtime.model)
+    else:
+        endpoint = "callback"
+        model = request.get("model", runtime.model)
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise ValueError("invalid choice model")
+        if runtime.model is not None and model != runtime.model:
+            raise ValueError("choice adapter and runtime model disagree")
+
+        def send(prompt: str) -> Any:
+            return invoke(prompt, **request)
+
+    run = uuid4().hex
     traces = []
     rows = []
-    for index, view in enumerate(views):
-        trace = runtime.call(
-            invoke,
-            view.prompt,
-            context_partials=bundles,
-            runtime_adapter={"request": request},
-            context_prompt=context_prompt,
+    for index, prompt in enumerate(prompts):
+        start = time.perf_counter()
+        response = send(prompt)
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        trace = runtime.record_response(
+            response, prompt=prompt, model=model, context_partials=bundles, latency_ms=latency_ms,
+            _choice_receipt=receipt(response, prompt, run=run, endpoint=endpoint, model=model),
         )
         traces.append(trace)
-        rows.append(_checked_scores(trace, index, view, traces[0]))
+        rows.append(_checked_scores(trace, index, prompt, len(options), traces[0]))
     readout = zspace_choice_orbit(rows, orders=[v.order for v in views])
     return ApiLLMChoiceOrbit(options, tuple(rows), tuple(traces), readout)

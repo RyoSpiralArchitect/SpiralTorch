@@ -10,7 +10,8 @@ probability-like fields.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 import inspect
 import json
 import math
@@ -1385,6 +1386,9 @@ def _create_with_unsupported_param_retry(
     max_retries: int = 8,
 ) -> tuple[Any, dict[str, Any], list[str]]:
     filtered = _filter_supported_request_kwargs(create, request)
+    required = {"input", "messages", "model", "prompt"} & request.keys()
+    if not required.issubset(filtered):
+        raise TypeError("client does not accept a required request field")
     retry_dropped: list[str] = []
     while True:
         try:
@@ -1394,11 +1398,112 @@ def _create_with_unsupported_param_retry(
             if (
                 param is None
                 or param not in filtered
+                or param in required
                 or len(retry_dropped) >= max(0, int(max_retries))
             ):
                 raise
             retry_dropped.append(param)
             filtered = {key: value for key, value in filtered.items() if key != param}
+
+
+class _HostedInvoke:
+    """Keep normal SDK compatibility separate from fixed, single-attempt views."""
+
+    def __init__(
+        self, family: str, client: Any, client_factory: Callable[..., Any] | None,
+        client_kwargs: Mapping[str, Any] | None, model: str | None,
+        defaults: Mapping[str, Any], *, input_key: str = "input",
+        strict_request: bool = False, system: str | None = None,
+        messages: Sequence[Mapping[str, Any]] | None = None,
+    ) -> None:
+        self.family = family
+        self._client = client
+        self._factory = client_factory
+        self._client_kwargs = dict(client_kwargs or {})
+        self._model = model
+        self._defaults = defaults
+        self._input_key = input_key
+        self._strict = strict_request
+        self._system = system
+        self._messages = messages
+        self.last_request_filter: dict[str, Any] | None = None
+
+    def _create(self, *, orbit: bool) -> Callable[..., Any]:
+        kwargs = dict(self._client_kwargs)
+        if orbit:
+            if kwargs.setdefault("max_retries", 0) != 0:
+                raise ValueError("choice orbits require max_retries=0")
+        factory = (
+            _create_anthropic_client if self.family == "messages" else _create_openai_client
+        )
+        client = factory(client=self._client, client_factory=self._factory, client_kwargs=kwargs)
+        if orbit and getattr(client, "max_retries", 0) != 0:
+            raise ValueError("choice orbits require a client with max_retries=0")
+        if not orbit:
+            self._client = client
+        path = ("chat", "completions") if self.family == "chat" else (self.family,)
+        return _resolve_create(client, path)
+
+    def _request(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
+        request = _merge_request(self._defaults, overrides, model=self._model)
+        if self.family == "messages" and self._system is not None:
+            request.setdefault("system", self._system)
+        return request
+
+    def _send(
+        self, create: Callable[..., Any], prompt: str, request: dict[str, Any],
+        *, strict: bool, messages: Sequence[Mapping[str, Any]] | None,
+    ) -> Any:
+        self.last_request_filter = None
+        if self.family == "responses":
+            if strict and self._input_key in request:
+                raise ValueError("strict_request does not allow overriding the prompt")
+            request.setdefault(self._input_key, prompt)
+        else:
+            prior = request.pop("messages", None)
+            request["messages"] = _chat_messages(
+                prompt, system=self._system if self.family == "chat" else None,
+                messages=prior if prior is not None else messages,
+            )
+        if strict:
+            response, filtered, dropped = create(**request), request, []
+        else:
+            response, filtered, dropped = _create_with_unsupported_param_retry(create, request)
+        self.last_request_filter = _request_filter_report(
+            request, filtered, retry_dropped_keys=dropped,
+        )
+        return response
+
+    def __call__(self, prompt: str, **overrides: Any) -> Any:
+        self.last_request_filter = None
+        return self._send(
+            self._create(orbit=False), prompt, self._request(overrides),
+            strict=self._strict, messages=self._messages,
+        )
+
+    def prepare_orbit(
+        self, overrides: Mapping[str, Any], model: str | None,
+    ) -> tuple[Callable[[str], Any], str]:
+        self.last_request_filter = None
+        request = deepcopy(self._request(overrides))
+        if self._input_key != "input" or {"input", "messages", "prompt", "extra_body"} & request.keys():
+            raise ValueError("choice adapter must not override the presentation")
+        if request.get("stream") or request.get("n", 1) != 1:
+            raise ValueError("choice adapter requires one non-streaming response")
+        requested = request.setdefault("model", model)
+        if not isinstance(requested, str) or not requested.strip():
+            raise ValueError("choice adapter needs a model")
+        if any(m is not None and m != requested for m in (model, self._model)):
+            raise ValueError("choice adapter and runtime model disagree")
+        messages = deepcopy(self._messages)
+        create = self._create(orbit=True)
+
+        def send(prompt: str) -> Any:
+            return self._send(
+                create, prompt, deepcopy(request), strict=True, messages=deepcopy(messages),
+            )
+
+        return send, requested
 
 
 def make_openai_responses_invoke(
@@ -1420,49 +1525,10 @@ def make_openai_responses_invoke(
     use client_kwargs={"max_retries": 0} or an equivalent configured client.
     """
 
-    cached_client = client
-
-    def _invoke(prompt: str, **request_overrides: Any) -> Any:
-        nonlocal cached_client
-        _invoke.last_request_filter = None  # type: ignore[attr-defined]
-        if cached_client is None:
-            cached_client = _create_openai_client(
-                client=None,
-                client_factory=client_factory,
-                client_kwargs=client_kwargs,
-            )
-        request = _merge_request(request_defaults, request_overrides, model=model)
-        if strict_request and input_key in request:
-            raise ValueError("strict_request does not allow overriding the prompt")
-        request.setdefault(input_key, prompt)
-        create = _resolve_create(cached_client, ("responses",))
-        if strict_request:
-            response, filtered, retry_dropped = create(**request), request, []
-        else:
-            response, filtered, retry_dropped = _create_with_unsupported_param_retry(
-                create,
-                request,
-            )
-        _invoke.last_request_filter = _request_filter_report(  # type: ignore[attr-defined]
-            request,
-            filtered,
-            retry_dropped_keys=retry_dropped,
-        )
-        return response
-
-    return _invoke
-
-
-def _anthropic_messages(
-    prompt: str,
-    *,
-    messages: Sequence[Mapping[str, Any]] | None,
-) -> list[Mapping[str, Any]]:
-    result: list[Mapping[str, Any]] = []
-    if messages:
-        result.extend(dict(message) for message in messages)
-    result.append({"role": "user", "content": prompt})
-    return result
+    return _HostedInvoke(
+        "responses", client, client_factory, client_kwargs, model, request_defaults,
+        input_key=input_key, strict_request=strict_request,
+    )
 
 
 def make_anthropic_messages_invoke(
@@ -1477,37 +1543,10 @@ def make_anthropic_messages_invoke(
 ) -> Callable[..., Any]:
     """Return a callable that sends prompts through Anthropic Messages."""
 
-    cached_client = client
-
-    def _invoke(prompt: str, **request_overrides: Any) -> Any:
-        nonlocal cached_client
-        if cached_client is None:
-            cached_client = _create_anthropic_client(
-                client=None,
-                client_factory=client_factory,
-                client_kwargs=client_kwargs,
-            )
-        request = _merge_request(request_defaults, request_overrides, model=model)
-        if system is not None:
-            request.setdefault("system", system)
-        override_messages = request.pop("messages", None)
-        request["messages"] = _anthropic_messages(
-            prompt,
-            messages=override_messages if override_messages is not None else messages,
-        )
-        create = _resolve_create(cached_client, ("messages",))
-        response, filtered, retry_dropped = _create_with_unsupported_param_retry(
-            create,
-            request,
-        )
-        _invoke.last_request_filter = _request_filter_report(  # type: ignore[attr-defined]
-            request,
-            filtered,
-            retry_dropped_keys=retry_dropped,
-        )
-        return response
-
-    return _invoke
+    return _HostedInvoke(
+        "messages", client, client_factory, client_kwargs, model, request_defaults,
+        system=system, messages=messages,
+    )
 
 
 def _chat_messages(
@@ -1537,36 +1576,10 @@ def make_openai_chat_invoke(
 ) -> Callable[..., Any]:
     """Return a callable that sends prompts through OpenAI chat completions."""
 
-    cached_client = client
-
-    def _invoke(prompt: str, **request_overrides: Any) -> Any:
-        nonlocal cached_client
-        if cached_client is None:
-            cached_client = _create_openai_client(
-                client=None,
-                client_factory=client_factory,
-                client_kwargs=client_kwargs,
-            )
-        request = _merge_request(request_defaults, request_overrides, model=model)
-        override_messages = request.pop("messages", None)
-        request["messages"] = _chat_messages(
-            prompt,
-            system=system,
-            messages=override_messages if override_messages is not None else messages,
-        )
-        create = _resolve_create(cached_client, ("chat", "completions"))
-        response, filtered, retry_dropped = _create_with_unsupported_param_retry(
-            create,
-            request,
-        )
-        _invoke.last_request_filter = _request_filter_report(  # type: ignore[attr-defined]
-            request,
-            filtered,
-            retry_dropped_keys=retry_dropped,
-        )
-        return response
-
-    return _invoke
+    return _HostedInvoke(
+        "chat", client, client_factory, client_kwargs, model, request_defaults,
+        system=system, messages=messages,
+    )
 
 
 def api_llm_partial_from_response(
@@ -1744,7 +1757,7 @@ def _context_bundle_from_mapping(mapping: Mapping[str, Any]) -> ZSpacePartialBun
     if isinstance(metrics, Mapping):
         return ZSpacePartialBundle(
             metrics,
-            weight=float(mapping.get("weight", 1.0) or 1.0),
+            weight=float(1.0 if mapping.get("weight") is None else mapping["weight"]),
             origin=None if mapping.get("origin") is None else str(mapping.get("origin")),
             telemetry=(
                 dict(mapping.get("telemetry"))
@@ -4035,6 +4048,7 @@ class ApiLLMZSpaceRuntime:
         gradient_dim: int | None = None,
         context_partials: Any = None,
         clear: bool = True,
+        _choice_receipt: Mapping[str, Any] | None = None,
     ) -> ApiLLMTrace:
         """Record an API response, fuse it into Z-space, and return a trace."""
 
@@ -4060,10 +4074,8 @@ class ApiLLMZSpaceRuntime:
             telemetry_prefix=telemetry_prefix,
             gradient_dim=resolved_gradient_dim,
         )
-        for context in _normalise_context_partials(context_partials):
-            self.pipeline.add_partial(context)
-        self.pipeline.add_partial(bundle)
-        inference = self.pipeline.infer(clear=clear)
+        contexts = _normalise_context_partials(context_partials)
+        inference = self.pipeline._infer_with_partials([*contexts, bundle], clear=clear)
         trace = api_llm_trace_from_response(
             response,
             prompt=prompt,
@@ -4076,6 +4088,10 @@ class ApiLLMZSpaceRuntime:
             telemetry_prefix=telemetry_prefix,
             gradient_dim=resolved_gradient_dim,
         )
+        if _choice_receipt is not None:
+            trace = replace(trace, response_metadata={
+                **(trace.response_metadata or {}), "choice_orbit": dict(_choice_receipt),
+            })
         self.traces.append(trace)
         return trace
 
@@ -4132,8 +4148,9 @@ class ApiLLMZSpaceRuntime:
         """Ask once per rotation; the Rust readout abstains on tied choices.
 
         mirrored=True runs a second cycle with the ring reversed (2n calls).
-        max_calls bounds invocations, not a client's internal retries. Callers
-        supply an invoke that respects the prompt. The first bad response
+        The three built-in adapters require a single-attempt client and do not
+        filter or retry. For custom callbacks max_calls only bounds invocations;
+        the caller owns transport and prompt integrity. The first bad response
         stops the run, preserving recorded traces but yielding no decision.
         Use result.partial() explicitly to condition subsequent inference.
         """
