@@ -11,7 +11,21 @@ if TYPE_CHECKING:
 
 
 def _list(value: Any) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+    return (isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+            and not hasattr(value, "_fields"))
+
+
+def _forbidden(item: Any) -> bool:
+    from .api_llm_runtime import _value
+
+    return (
+        _value(item, "type") in ("refusal", "function_call", "tool_use", "tool_call")
+        or _value(item, "function_call") is not None
+        or _value(item, "error") is not None
+        or _value(item, "incomplete_details") is not None
+        or _value(_value(item, "stop_details"), "category") == "client_error"
+        or bool(_value(item, "refusal") or _value(item, "tool_calls"))
+    )
 
 
 _ANSWER_FIELDS = (
@@ -26,7 +40,11 @@ def _consistent_answer(value: Any, wire: Any, depth: int = 0) -> bool:
     """A partial SDK dump may omit fields, but cannot contradict an answer."""
     from .api_llm_runtime import _value
 
-    if wire is None or value is wire:
+    if wire is None:
+        return True
+    if isinstance(wire, Mapping) and _forbidden(wire):
+        return False
+    if value is wire:
         return True
     if depth > 8 or value is None:
         return False
@@ -69,14 +87,11 @@ def _answer_family(response: Any) -> str | None:
 
     def valid(item: Any) -> bool:
         return (
-            _consistent_answer(item, _maybe_mapping(item))
+            not _forbidden(item)
+            and _consistent_answer(item, _maybe_mapping(item))
             and get(item, "status") in (None, "completed")
-            and get(item, "type") not in ("refusal", "function_call", "tool_use", "tool_call")
             and get(item, "finish_reason") in (None, "stop")
             and get(item, "stop_reason") in (None, "end_turn", "stop_sequence")
-            and not any(get(item, key) for key in (
-                "error", "incomplete_details", "refusal", "tool_calls", "function_call",
-            ))
         )
 
     if not valid(response) or get(response, "role", "assistant") != "assistant":

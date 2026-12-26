@@ -327,6 +327,30 @@ def test_sdk_conflict_does_not_certify_an_answer(negative):
     test_ambiguous_envelopes_do_not_score_or_replay(SimpleNamespace(choices=[choice]))
 
 
+def test_sdk_wire_forbidden_field_cannot_hide_behind_empty_attributes():
+    message = SimpleNamespace(
+        content=_PAIR, function_call={},
+        model_dump=lambda: {"function_call": {"name": "f", "arguments": "{}"}},
+    )
+    test_ambiguous_envelopes_do_not_score_or_replay(_chat_choice(message=message))
+
+
+def test_sdk_wire_record_is_not_a_sequence_of_messages():
+    from collections import namedtuple
+
+    message = namedtuple("Message", ["content"])(_PAIR)
+    choice = SimpleNamespace(
+        message=message, finish_reason="stop",
+        model_dump=lambda: {"message": {"content": _PAIR}},
+    )
+    rt = runtime()
+    answer = rt.call_choice_orbit(
+        lambda _: SimpleNamespace(choices=[choice]), "?", ["x", "y"], max_calls=2,
+    )
+    assert answer.scores == ((4, 2), (4, 2))
+    assert st.ApiLLMChoiceOrbit.from_traces("?", ["x", "y"], rt.traces).scores == answer.scores
+
+
 def test_identical_chat_alias_is_one_replayable_answer():
     rt = runtime()
     answer = rt.call_choice_orbit(lambda _: _chat_choice(text=_PAIR), "?", ["x", "y"], max_calls=2)

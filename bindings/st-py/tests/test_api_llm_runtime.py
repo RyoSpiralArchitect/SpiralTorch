@@ -717,6 +717,84 @@ def test_sdk_conflict_preserves_client_error_in_jsonl(tmp_path, serialized):
     assert st.summarize_api_llm_trace_events(legacy)["completion_rate"] == 0.0
 
 
+def test_sdk_wire_total_on_outer_record_survives_empty_usage_dump():
+    reply = SimpleNamespace(
+        usage=SimpleNamespace(total_tokens=5, model_dump=lambda: {}),
+        model_dump=lambda: {"usage": {"total_tokens": 5}},
+    )
+    assert st.api_llm_trace_from_response(reply).usage == {"total_tokens": 5}
+
+
+def test_sdk_wire_nested_client_error_does_not_win(tmp_path):
+    rt = st.ApiLLMZSpaceRuntime([.2, .4, .6, .8], create_session=False)
+    trace = rt.record_response({
+        "status": "completed", "message": {"stop_details": {"category": "client_error"}},
+        "usage": {"total_tokens": 1},
+    })
+    assert trace.finish_reason == "incomplete"
+    path = tmp_path / "nested.jsonl"
+    rt.write_jsonl(path)
+    assert st.compare_api_llm_trace_runs({"only": path})["winners"]["lowest_total_tokens"] is None
+
+
+def test_sdk_wire_legacy_comparison_client_error_estimates_are_not_used():
+    from spiraltorch import api_llm_runtime as runtime
+
+    trace = {"label": "r", "count": 1, "stop_detail_category": "client_error", "total_tokens": 2}
+    row = runtime._topos_sweep_selection_row("r", adapter={}, response={}, trace=trace)
+    assert row["total_tokens"] is None
+
+
+def test_sdk_wire_usage_includes_envelope_only_costs():
+    short = {"input_tokens": 2, "output_tokens": 1}
+    complete = dict(short, total_tokens=11, cache_read_input_tokens=8)
+    reply = SimpleNamespace(
+        usage=SimpleNamespace(total_tokens=11, model_dump=lambda: short),
+        model_dump=lambda: {"usage": complete},
+    )
+    assert st.api_llm_trace_from_response(reply).usage == {
+        "prompt_tokens": 2, "completion_tokens": 1,
+        "cache_read_input_tokens": 8, "total_tokens": 11,
+    }
+
+
+def test_sdk_wire_cache_zero_is_preserved_but_conflict_blocks_inference():
+    usage = SimpleNamespace(
+        cache_read_input_tokens=8,
+        model_dump=lambda: {"input_tokens": 2, "output_tokens": 1, "cache_read_input_tokens": 0},
+    )
+    assert st.api_llm_trace_from_response({"usage": usage}).usage == {
+        "prompt_tokens": 2, "completion_tokens": 1, "cache_read_input_tokens": 0,
+    }
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_sdk_wire_stop_details_keep_category_and_explanation(tmp_path, nested):
+    stop = SimpleNamespace(
+        category="client_error",
+        model_dump=lambda: {"category": "client_error", "explanation": "TimeoutError"},
+    )
+    failure = {"stop_details": stop}
+    reply = {"choices": [{"message": failure}]} if nested else failure
+    rt = st.ApiLLMZSpaceRuntime([.2, .4, .6, .8], create_session=False)
+    trace = rt.record_response({**reply, "usage": {"total_tokens": 5}})
+    path = tmp_path / "failure.jsonl"
+    rt.write_jsonl(path)
+    assert trace.response_metadata["stop_details"] == stop.model_dump()
+    assert st.compare_api_llm_trace_runs({"only": path})["winners"]["lowest_total_tokens"] is None
+
+
+def test_sdk_wire_observations_must_cover_the_final_selection_count():
+    from spiraltorch import api_llm_runtime as runtime
+
+    partial = {"count": 1, "mean": 1}
+    response = {"count": 1, "latency_ms": partial, "total_tokens": partial}
+    trace = {"count": 2, "latency_ms_count": 1, "latency_ms_mean": 1}
+    row = runtime._topos_sweep_selection_row("only", adapter={}, response=response, trace=trace)
+    assert row["count"] == 2
+    assert row["latency_ms_mean"] is row["total_tokens"] is None
+
+
 @pytest.mark.parametrize("observed", [None, 1, 2])
 def test_sweep_fallback_needs_complete_latency_evidence(observed):
     from spiraltorch import api_llm_runtime as runtime

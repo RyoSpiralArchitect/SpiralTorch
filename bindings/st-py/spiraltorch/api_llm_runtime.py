@@ -919,8 +919,20 @@ def api_llm_usage_from_response(
     they are not added implicitly.
     """
 
+    counts, _ = _usage_evidence(response)
+    if derive_total:
+        counts.pop("cache_creation_input_tokens", None)
+        counts.pop("cache_read_input_tokens", None)
+        counts.setdefault("total_tokens", counts.get("prompt_tokens", 0.) + counts.get("completion_tokens", 0.))
+    return counts
+
+
+def _usage_evidence(response: Any) -> tuple[dict[str, float], bool]:
+    """Return observed counters and whether an uncached sum is defensible."""
     usage = _value(response, "usage")
-    mapping = _maybe_mapping(usage)
+    envelope = _maybe_mapping(response)
+    outer = _maybe_mapping(_value(envelope, "usage")) if envelope is not response else None
+    records = [r for r in (outer, _maybe_mapping(usage)) if r is not None] or [usage]
 
     def counter(source: Any, *names: str) -> float | None:
         for name in names:
@@ -935,38 +947,39 @@ def api_llm_usage_from_response(
                 return value
         return None
 
-    # SDK properties can return estimates (including positive totals).
-    # Never promote them to observed costs when a wire representation exists.
-    source = usage if mapping is None else mapping
-    prompt_tokens = counter(source, "prompt_tokens", "input_tokens", "prompt")
-    completion_tokens = counter(source, "completion_tokens", "output_tokens", "completion")
-    total_tokens = counter(source, "total_tokens", "total")
-    if total_tokens is None and derive_total:
-        total_tokens = (prompt_tokens or 0.0) + (completion_tokens or 0.0)
-
     result: dict[str, float] = {}
-    if prompt_tokens is not None:
-        result["prompt_tokens"] = prompt_tokens
-    if completion_tokens is not None:
-        result["completion_tokens"] = completion_tokens
-    if total_tokens is not None:
-        result["total_tokens"] = total_tokens
-    if not derive_total:
-        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
-            value = counter(source, key)
-            if not value and source is not usage:
-                # Positive cache evidence rules out inferring a total even
-                # when the serialized extension field is absent or null.
-                value = counter(usage, key) or value
-            if value is not None:
-                result[key] = value
-    return result
+    infer = True
+    for key, aliases in (
+        ("prompt_tokens", ("input_tokens", "prompt")),
+        ("completion_tokens", ("output_tokens", "completion")),
+        ("total_tokens", ("total",)),
+        ("cache_creation_input_tokens", ()),
+        ("cache_read_input_tokens", ()),
+    ):
+        # A compatibility property can be an estimate, even when positive.
+        # Trust explicit wire counters, not a synthetic SDK total.
+        observed = {counter(source, key, *aliases) for source in records}
+        observed.discard(None)
+        if len(observed) > 1:
+            infer = False
+            continue
+        if observed:
+            result[key] = observed.pop()
+        if not aliases:
+            # A positive cache attribute prevents a sum, but cannot replace
+            # an explicit wire zero. Some clients omit extension counters.
+            extra = counter(usage, key)
+            if extra:
+                result.setdefault(key, extra)
+            if extra or result.get(key):
+                infer = False
+    return result, infer
 
 
-def _trace_usage(response: Any) -> dict[str, float]:
+def _trace_usage(response: Any, details: Mapping[str, Any]) -> dict[str, float]:
     # Unlike telemetry estimates, a partial sum is not an observed route cost.
-    counts = api_llm_usage_from_response(response, derive_total=False)
-    if _response_stop_details(response).get("category") == "client_error":
+    counts, infer = _usage_evidence(response)
+    if details.get("category") == "client_error":
         return counts
     # A provider may count cache hits separately or in its input total.
     # Never infer a route cost when the accounting basis is unclear.
@@ -974,8 +987,7 @@ def _trace_usage(response: Any) -> dict[str, float]:
         "total_tokens" not in counts
         and "prompt_tokens" in counts
         and "completion_tokens" in counts
-        and not counts.get("cache_read_input_tokens")
-        and not counts.get("cache_creation_input_tokens")
+        and infer
     ):
         counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
     return counts
@@ -1007,22 +1019,7 @@ def _sdk_views(value: Any) -> Iterable[Any]:
         yield mapped
 
 
-def _response_stop_details(response: Any) -> dict[str, Any]:
-    details: dict[str, Any] = {}
-    for source in _sdk_views(response):
-        for item in _sdk_views(_value(source, "stop_details")):
-            category = _value(item, "category")
-            if isinstance(item, Mapping):
-                details = {**item, **details}
-            if category == "client_error":
-                return {**details, "category": category}
-            if isinstance(category, str) and category:
-                details.setdefault("category", category)
-    return details
-
-
-def _finish_reason_from_response(response: Any) -> str | None:
-
+def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
     def parts(value: Any) -> Sequence[Any]:
         if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
             return value
@@ -1045,12 +1042,23 @@ def _finish_reason_from_response(response: Any) -> str | None:
     reason = None
     refused = False
     failure = None
+    details: dict[str, Any] = {}
+    client_error = False
     for index, item in enumerate(sources + nested + blocks):
         if _value(item, "error") is not None:
-            return "failed"
-        if (_value(item, "incomplete_details") is not None
-                or any(_value(d, "category") == "client_error"
-                       for d in _sdk_views(_value(item, "stop_details")))):
+            failure = "failed"
+        # Do not stop scanning at the first failure: another representation
+        # of the same stop may hold the explanation or the transport category.
+        for stop in _sdk_views(_value(item, "stop_details")):
+            category = _value(stop, "category")
+            if isinstance(stop, Mapping):
+                for key, value in stop.items():
+                    if value is not None:
+                        details.setdefault(key, value)
+            if isinstance(category, str) and category:
+                details.setdefault("category", category)
+                client_error |= category == "client_error"
+        if _value(item, "incomplete_details") is not None or client_error:
             failure = failure or "incomplete"
         if _value(item, "type") == "refusal" or _value(item, "refusal"):
             refused = True
@@ -1068,19 +1076,20 @@ def _finish_reason_from_response(response: Any) -> str | None:
                 # Completion of a reasoning/tool block is not completion
                 # of the enclosing request.
                 reason = label
-    return failure or ("refusal" if refused else reason)
+    if client_error:
+        details["category"] = "client_error"
+    return failure or ("refusal" if refused else reason), details
 
 
-def _response_metadata(response: Any) -> dict[str, Any]:
+def _response_metadata(response: Any, details: Mapping[str, Any]) -> dict[str, Any]:
     metadata = _maybe_mapping(response) or {}
     payload = {
         key: value
         for key, value in metadata.items()
         if key in {"id", "created", "object", "system_fingerprint"}
     }
-    details = _response_stop_details(response)
     if details:
-        payload["stop_details"] = details
+        payload["stop_details"] = dict(details)
     return payload
 
 
@@ -1671,7 +1680,7 @@ def api_llm_partial_from_response(
 
     text = api_llm_text_from_response(response)
     usage = api_llm_usage_from_response(response, derive_total=False)
-    finish_reason = _finish_reason_from_response(response)
+    finish_reason, _ = _response_outcome(response)
     top_probability = _top_probability_from_response(response)
     metrics, telemetry = _runtime_metrics(
         prompt=prompt,
@@ -1792,19 +1801,20 @@ def api_llm_trace_from_response(
         telemetry_prefix=telemetry_prefix,
         gradient_dim=gradient_dim,
     )
+    finish_reason, details = _response_outcome(response)
     return ApiLLMTrace(
         provider=provider,
         model=model or _response_model(response),
         prompt=prompt,
         text=api_llm_text_from_response(response),
-        finish_reason=_finish_reason_from_response(response),
+        finish_reason=finish_reason,
         latency_ms=latency_ms,
-        usage=_trace_usage(response),
+        usage=_trace_usage(response, details),
         metrics=bundle.resolved(),
         telemetry=bundle.telemetry_payload() or {},
         inference=inference,
         device_preflight=device_preflight,
-        response_metadata=_response_metadata(response),
+        response_metadata=_response_metadata(response, details),
     )
 
 
@@ -5281,9 +5291,12 @@ def _topos_sweep_selection_row(
     response_count = int(_finite_float(response.get("count")) or 0)
     trace_count = int(_finite_float(trace.get("count")) or 0)
     adapter_count = int(_finite_float(adapter.get("count")) or 0)
-    total_tokens = _response_route_stat(response, "total_tokens")
-    latency = _response_route_stat(response, "latency_ms")
-    if not response_count and trace_count > 0:
+    count = max(response_count, trace_count, adapter_count)
+    total_tokens = latency = None
+    if count and response_count == count:
+        total_tokens = _response_route_stat(response, "total_tokens")
+        latency = _response_route_stat(response, "latency_ms")
+    elif not response_count and count and trace_count == count and trace.get("stop_detail_category") != "client_error":
         # Older means excluded missing observations without recording
         # their count. A mean alone cannot certify complete coverage.
         if trace.get("latency_ms_count") == trace_count:
@@ -5293,7 +5306,7 @@ def _topos_sweep_selection_row(
             total_tokens = trace_total / trace_count
     return {
         "label": label,
-        "count": max(response_count, trace_count, adapter_count),
+        "count": count,
         "trace_route_score": _finite_float(trace.get("route_score")),
         "trace_quality_score": _finite_float(trace.get("quality_score")),
         "trace_efficiency_score": _finite_float(trace.get("efficiency_score")),
