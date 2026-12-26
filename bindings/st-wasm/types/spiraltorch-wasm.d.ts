@@ -5332,11 +5332,15 @@ declare module "spiraltorch-wasm" {
         } | null;
         dispersion: number;
         logit_gradient: number[][] | null;
-        coherence: Omit<ZSpaceCoherenceProjection, "execution_client">;
+        coherence: Omit<ZSpaceCoherenceProjection, "execution_client" | "partial"> & {
+            partial: Partial<Record<string, number>>;
+        };
     };
 
     export type ChoiceOrbitPenaltyRequest = {
         logits: number[][];
+        rows?: never;
+        input?: never;
         orders?: number[][] | null;
         target: number;
         consistency: number;

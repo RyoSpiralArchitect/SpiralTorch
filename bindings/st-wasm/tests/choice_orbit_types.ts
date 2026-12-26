@@ -10,7 +10,9 @@ const read = zspaceChoiceOrbitObject({ rows, orders: choiceOrbitOrders(2) });
 const decision: number | null = read.selected;
 const stable: number | null | undefined = read.orientation?.stable_selected;
 // @ts-expect-error This nested Rust payload has no WASM client tag.
-read.coherence.execution_client.toUpperCase();
+read.coherence.execution_client;
+// @ts-expect-error A tie does not supply a dominant channel.
+read.coherence.partial.coherence_dominant.toFixed();
 zspaceChoiceOrbitObject({ rows, orders: null });
 // @ts-expect-error Omit orders or pass null, not an explicit undefined.
 zspaceChoiceOrbitObject({ rows, orders: undefined });
@@ -20,6 +22,11 @@ zspaceChoiceOrbitObject(supervised);
 const orders: number[][] = dihedralChoiceOrbitOrders(3);
 const loss = choiceOrbitPenaltyObject({ logits: rows, target: 0, alignment: 1, consistency: 0 });
 const gradient: number = loss.logit_gradient[0][1];
+const mixed = { rows, logits: rows, target: 0, alignment: 1, consistency: 0 };
+// @ts-expect-error A penalty request cannot also contain readout rows.
+choiceOrbitPenaltyObject(mixed);
+// @ts-expect-error Explicit undefined is not JSON.
+choiceOrbitPenaltyObject({ logits: rows, orders: undefined, target: 0, alignment: 1, consistency: 0 });
 const encoded: string[] = [zspaceChoiceOrbitJson("{}"), choiceOrbitPenaltyJson("{}")];
 // @ts-expect-error Supervision cannot be supplied to the readout.
 zspaceChoiceOrbitObject({ rows, target: 0 });
