@@ -7,6 +7,129 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn weighted_gradients_conserve_shift_invariance_at_a_saturated_peak() {
+    let plan = ChoiceOrbit::cyclic(2).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 0.0, 1e18).unwrap();
+    let result = loss.evaluate(&[vec![80., 0.], vec![80., 0.]], 0).unwrap();
+    let expected = 1e18 * (-40_f64).exp() / (4.0 * 2_f64.sqrt());
+    for (view, row) in result.logit_gradient.iter().enumerate() {
+        close(row[view] / expected, -1.0);
+        close(row[1 - view] / expected, 1.0);
+    }
+}
+
+#[test]
+fn weighted_pullback_survives_underflow_of_the_root_itself() {
+    let plan = ChoiceOrbit::cyclic(2).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 0.0, 1e30).unwrap();
+    let r = loss
+        .evaluate(&[vec![1500., 0.], vec![1500., 0.]], 0)
+        .unwrap();
+    let half = (-375_f64).exp();
+    let expected = (1e30 * half) * half / (4.0 * 2_f64.sqrt());
+    for (view, row) in r.logit_gradient.iter().enumerate() {
+        close(row[view] / expected, -1.0);
+        close(row[1 - view] / expected, 1.0);
+    }
+
+    // Both rows agree on a near-impossible target with two tied alternatives.
+    let plan = ChoiceOrbit::new(vec![vec![0, 1, 2], vec![1, 2, 0]]).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 0.0, 1e30).unwrap();
+    let rows = [vec![0., 1500., 1500.], vec![1500., 1500., 0.]];
+    let r = loss.evaluate(&rows, 0).unwrap();
+    for (row, order) in r.logit_gradient.iter().zip(loss.plan().orders()) {
+        for (&value, &id) in row.iter().zip(order) {
+            close(value / expected, if id == 0 { -1.0 } else { 0.5 });
+        }
+    }
+}
+
+#[test]
+fn representable_weighted_tails_survive_unweighted_underflow() {
+    let plan = ChoiceOrbit::cyclic(2).unwrap();
+    let tail = (-380_f64).exp();
+    let expected = (1e30 * tail) * tail;
+    let alignment = ChoiceOrbitSupervision::new(plan.clone(), 0.0, 1e30).unwrap();
+    let same = [vec![760., 0.], vec![0., 760.]];
+    let r = alignment.evaluate(&same, 0).unwrap();
+    close(r.penalty / expected, 0.5);
+    close(r.logit_gradient[0][0] / expected, -0.25);
+    close(r.logit_gradient[0][1] / expected, 0.25);
+    // At this smaller scale a gradient is subnormal. Round it once,
+    // not once before and once after dividing by the view count.
+    let small = ChoiceOrbitSupervision::new(plan.clone(), 0.0, 1e18).unwrap();
+    let tiny = small.evaluate(&same, 0).unwrap();
+    let component = (0.25e18 * tail) * tail;
+    assert!(component.is_subnormal());
+    assert_eq!(tiny.logit_gradient[0], [-component, component]);
+    let agreement = ChoiceOrbitSupervision::new(plan, 1e30, 0.0).unwrap();
+    let shifted = [vec![760., 0.], vec![0., 2000.]];
+    close(agreement.value(&shifted, 0).unwrap() / expected, 0.25);
+}
+
+#[test]
+fn supervised_penalty_matches_public_readout_and_slot_differences() {
+    let plan = ChoiceOrbit::dihedral(3).unwrap();
+    let logits: Vec<Vec<f64>> = (0..6)
+        .map(|v| vec![0.31 * v as f64, 0.6 - 0.13 * v as f64, -0.5])
+        .collect();
+    let readout = plan.readout(&logits, ChoiceInput::Logits).unwrap();
+    for (d, a) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.7, 1.3)] {
+        let objective = ChoiceOrbitSupervision::new(plan.clone(), d, a).unwrap();
+        let result = objective.evaluate(&logits, 2).unwrap();
+        close(result.dispersion, readout.dispersion);
+        close(
+            result.target_hellinger,
+            1.0 - readout.probabilities[2].sqrt(),
+        );
+        close(
+            result.penalty,
+            d * result.dispersion + a * result.target_hellinger,
+        );
+        close(result.penalty, objective.value(&logits, 2).unwrap());
+        if d == 1.0 {
+            assert_eq!(
+                result.logit_gradient,
+                *readout.logit_gradient.as_ref().unwrap()
+            );
+        }
+        for (v, row) in result.logit_gradient.iter().enumerate() {
+            close(row.iter().sum(), 0.0);
+            for (j, g) in row.iter().enumerate() {
+                let sample = |delta| {
+                    let mut changed = logits.clone();
+                    changed[v][j] += delta;
+                    objective.value(&changed, 2).unwrap()
+                };
+                let numeric = (sample(1e-5) - sample(-1e-5)) / 2e-5;
+                assert!((numeric - g).abs() < 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn agreement_is_not_a_label_and_alignment_retains_tiny_tails() {
+    let plan = ChoiceOrbit::cyclic(2).unwrap();
+    let agree = ChoiceOrbitSupervision::new(plan.clone(), 1.0, 0.0).unwrap();
+    let align = ChoiceOrbitSupervision::new(plan.clone(), 0.0, 1.0).unwrap();
+    let same = [vec![-1., 1.], vec![1., -1.]];
+    assert_eq!(agree.value(&same, 0).unwrap(), 0.0);
+    let result = align.evaluate(&same, 0).unwrap();
+    assert!(result.penalty > 0.6);
+    assert!(result.logit_gradient[0][0] < 0.0 && result.logit_gradient[1][1] < 0.0);
+    let near = [vec![50., 0.], vec![0., 50.]];
+    let r = align.evaluate(&near, 0).unwrap();
+    assert!(r.target_hellinger > 0.0 && r.target_hellinger < 1e-20);
+    assert!(r.logit_gradient[0][0] < 0.0 && r.logit_gradient[0][1] > 0.0);
+    assert!(align.value(&near, 2).is_err());
+    for bad in [-0.1, f64::NAN, f64::INFINITY, f64::MAX] {
+        assert!(ChoiceOrbitSupervision::new(plan.clone(), 0.0, bad).is_err());
+        assert!(ChoiceOrbitSupervision::new(plan.clone(), bad, 0.0).is_err());
+    }
+}
+
+#[test]
 fn mirrored_orbits_decompose_disagreement_and_expose_a_reversal() {
     let plan = ChoiceOrbit::dihedral(3).unwrap();
     assert_eq!(plan.orders()[3], [0, 2, 1]);

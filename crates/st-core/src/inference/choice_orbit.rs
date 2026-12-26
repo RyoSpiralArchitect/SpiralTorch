@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod orientation;
+mod supervision;
 pub use orientation::OrientationContrast;
+pub use supervision::{ChoiceOrbitPenalty, ChoiceOrbitPenaltyRequest, ChoiceOrbitSupervision};
 
 pub const MAX_ORBIT_SIZE: usize = 64;
 pub const CHOICE_ORBIT_VERSION: &str = "spiraltorch.choice_orbit.v1";
@@ -31,6 +33,10 @@ pub enum ChoiceOrbitError {
     Size,
     #[error("a two-orientation orbit needs 3..=32 choices")]
     DihedralSize,
+    #[error("canonical target must be an in-range choice ID")]
+    Target,
+    #[error("consistency and alignment must be finite nonnegative weights within f32 range")]
+    Weight,
     #[error("view {0} must map each slot to a different in-range choice")]
     Permutation(usize),
     #[error("expected one score per slot and one row per view")]
@@ -94,15 +100,19 @@ pub struct ChoiceOrbit {
 
 impl ChoiceOrbitRequest {
     pub fn evaluate(self) -> Result<ChoiceOrbitReadout, ChoiceOrbitError> {
-        let plan = match self.orders {
-            Some(orders) => ChoiceOrbit::new(orders)?,
-            None => ChoiceOrbit::cyclic(self.rows.len())?,
-        };
+        let plan = ChoiceOrbit::resolve(self.orders, self.rows.len())?;
         plan.readout(&self.rows, self.input)
     }
 }
 
 impl ChoiceOrbit {
+    fn resolve(orders: Option<Vec<Vec<usize>>>, views: usize) -> Result<Self, ChoiceOrbitError> {
+        match orders {
+            Some(orders) => Self::new(orders),
+            None => Self::cyclic(views),
+        }
+    }
+
     pub fn cyclic(size: usize) -> Result<Self, ChoiceOrbitError> {
         check_size(size)?;
         Self::new(
@@ -186,7 +196,8 @@ impl ChoiceOrbit {
             point_mass_votes: self.point_mass_votes(rows, input),
             orientation: self.orientation_contrast(&roots, selected),
             dispersion,
-            logit_gradient: (input == ChoiceInput::Logits).then(|| self.pullback(&roots, &mean)),
+            logit_gradient: (input == ChoiceInput::Logits)
+                .then(|| self.pullback(rows, &roots, &mean)),
             coherence,
         })
     }
@@ -221,7 +232,7 @@ impl ChoiceOrbit {
     ) -> Result<(f64, Vec<Vec<f64>>), ChoiceOrbitError> {
         let roots = self.transport(logits, ChoiceInput::Logits)?;
         let mean = average(&roots, |x| x);
-        Ok((spread(&roots, &mean), self.pullback(&roots, &mean)))
+        Ok((spread(&roots, &mean), self.pullback(logits, &roots, &mean)))
     }
 
     fn transport(
@@ -264,23 +275,65 @@ impl ChoiceOrbit {
         Ok(roots)
     }
 
-    fn pullback(&self, roots: &[Vec<f64>], mean: &[f64]) -> Vec<Vec<f64>> {
-        // d sqrt(softmax(z)) removes the radial component of the residual.
+    fn pullback(&self, logits: &[Vec<f64>], roots: &[Vec<f64>], mean: &[f64]) -> Vec<Vec<f64>> {
+        self.root_pullback(logits, roots, |id, x| x - mean[id])
+    }
+
+    // d sqrt(softmax(z)) removes the radial component. The callback gives
+    // half the root cotangent before the mean reduction over views.
+    fn root_pullback(
+        &self,
+        logits: &[Vec<f64>],
+        roots: &[Vec<f64>],
+        half: impl Fn(usize, f64) -> f64,
+    ) -> Vec<Vec<f64>> {
         roots
             .iter()
             .zip(&self.orders)
-            .map(|(root, order)| {
-                let radial: f64 = root.iter().zip(mean).map(|(x, m)| x * (x - m)).sum();
-                order
+            .zip(logits)
+            .map(|((root, order), row)| {
+                let product = |i, scale| logit_root_product(root, order, row, i, scale);
+                let radial: f64 = root
                     .iter()
-                    .map(|&id| {
-                        let x = root[id];
-                        x * ((x - mean[id]) - radial * x) / roots.len() as f64
-                    })
-                    .collect()
+                    .enumerate()
+                    .map(|(i, &x)| product(i, half(i, x)))
+                    .sum();
+                let mut peak = 0;
+                let mut gradient = Vec::with_capacity(order.len());
+                for (slot, &id) in order.iter().enumerate() {
+                    if root[id] > root[order[peak]] {
+                        peak = slot;
+                    }
+                    let x = root[id];
+                    // Normalize before multiplying by the possibly tiny root.
+                    // Otherwise subnormal products round twice.
+                    gradient.push(product(id, (half(id, x) - radial * x) / roots.len() as f64));
+                }
+                // Adding the same logit shift to a row cannot change the loss.
+                // Recover a saturated peak without subtracting nearly equal terms.
+                gradient[peak] = 0.0;
+                gradient[peak] = -gradient.iter().sum::<f64>();
+                gradient
             })
             .collect()
     }
+}
+
+// A root can underflow even though its product with a loss coefficient is
+// representable. Split the exponential and apply the coefficient in between.
+fn logit_root_product(root: &[f64], order: &[usize], logits: &[f64], id: usize, scale: f64) -> f64 {
+    let x = root[id];
+    if x >= f64::MIN_POSITIVE || scale == 0.0 || (x == 0.0 && scale.abs() <= 1.0) {
+        return x * scale;
+    }
+    let slot = order
+        .iter()
+        .position(|&i| i == id)
+        .expect("validated permutation");
+    let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let peak_root = root.iter().copied().fold(0.0, f64::max);
+    let quarter = (0.25 * logits[slot] - 0.25 * peak).exp();
+    (scale * peak_root * quarter) * quarter
 }
 
 fn check_size(size: usize) -> Result<(), ChoiceOrbitError> {
@@ -306,12 +359,16 @@ fn project(mean: &[f64]) -> (Vec<f64>, f64) {
 }
 
 fn spread(roots: &[Vec<f64>], mean: &[f64]) -> f64 {
+    scaled_spread(roots, mean, 1.0)
+}
+
+fn scaled_spread(roots: &[Vec<f64>], mean: &[f64], scale: f64) -> f64 {
     roots
         .iter()
         .map(|row| {
             row.iter()
                 .zip(mean)
-                .map(|(x, m)| (x - m).powi(2))
+                .map(|(x, m)| scale * (x - m) * (x - m))
                 .sum::<f64>()
         })
         .sum::<f64>()

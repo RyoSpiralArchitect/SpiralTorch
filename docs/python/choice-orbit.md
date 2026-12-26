@@ -24,11 +24,28 @@ rotated = st.zspace_choice_orbit(rows)
 fixed = st.zspace_choice_orbit(rows, orders=[[0, 1, 2]] * 3)
 assert rotated["selected"] is None
 assert fixed["selected"] == 0 and not fixed["balanced"]
+assert rotated["orientation"] is None  # No reverse cycle to compare.
 
 views = st.choice_orbit_views("Choose a color.", ["red", "blue", "green"], mirrored=True)
 assert views[1].displayed == ("blue", "green", "red")
 assert views[1].order == (1, 2, 0)
+orders = [v.order for v in views]
+red = [[int(i == 0) for i in order] for order in orders]
+agreed = st.zspace_choice_orbit(red, orders=orders)
+assert agreed["orientation"]["stable_selected"] == 0  # Red, not an abstention.
+
+# The reverse cycle weakly prefers blue. Pooling still picks red.
+reverse = [[(4, 6, 0)[i] for i in order] for order in orders[3:]]
+split = st.zspace_choice_orbit(red[:3] + reverse, orders=orders)
+assert split["selected"] == 0
+assert split["orientation"]["stable_selected"] is None  # Measured, but abstained.
 ```
+
+For the strict decision, the hosted wrapper's `orientation_choice` gives the
+choice text. With local scores, check `result["orientation"] is not None`
+first, then use its `stable_selected` **index** only if it `is not None`.
+It requires the forward, reverse and pooled winners to agree. Do not fall
+back to `selected` on abstention or treat index zero as false.
 
 Each `order[slot]` is the canonical index in the original list, **not** its inverse.
 Use `view.displayed` for a local model. Pass one score row in **display order** per
@@ -79,6 +96,7 @@ the decision, not a posterior, wire request or proof of authenticity. A
 partial mirror run cannot be replayed as a complete forward-only run. Bare
 traces without orbit receipts cannot be replayed as a verified orbit.
 See [private trace handling](hosted-api-traces.md).
+For labeled **local** logits see [learning from complete choice groups](choice-orbit-learning.md).
 
 `result.partial()` carries coherence, margin and dispersion but not the winner
 index. Use `context_partials=[result.partial()]` on a subsequent runtime call for

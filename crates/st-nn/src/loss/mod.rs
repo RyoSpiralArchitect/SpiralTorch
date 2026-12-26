@@ -4,6 +4,7 @@
 // Unauthorized derivative works or closed redistribution prohibited under AGPL §13.
 
 mod categorical_cross_entropy;
+mod choice_orbit_cross_entropy;
 mod contrastive_loss;
 mod cross_entropy_with_logits;
 mod focal_loss;
@@ -16,6 +17,7 @@ use crate::{PureResult, Tensor};
 use st_tensor::{emit_tensor_op, emit_tensor_op_meta, TensorError};
 
 pub use categorical_cross_entropy::CategoricalCrossEntropy;
+pub use choice_orbit_cross_entropy::ChoiceOrbitCrossEntropy;
 pub use contrastive_loss::ContrastiveLoss;
 pub use cross_entropy_with_logits::CrossEntropyWithLogits;
 pub use focal_loss::FocalLoss;

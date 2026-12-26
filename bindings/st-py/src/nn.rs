@@ -87,14 +87,15 @@ use st_nn::{
         PreDiscardPolicy, PreDiscardSnapshot, PreDiscardTelemetry,
         ZSpaceCoherenceClassificationPolicy,
     },
-    AvgPool2d, BatchNorm1d, CategoricalCrossEntropy, ConceptHint, CrossEntropyWithLogits,
-    DataLoader, Dataset, DesireAutomation, DesireLagrangian, DesirePhase, DesirePipeline,
-    DesireRoundtableBridge, DesireRoundtableSummary, DesireTelemetryBundle, DesireTrainerBridge,
-    DesireWeights, EpochStats as RustEpochStats, Gelu, GeometryBiasContext, GeometryBiasMetrics,
-    GeometryBiasUpdate, GeometryCoherenceSample, HyperbolicCrossEntropy, LayerNorm, Linear,
-    LoraLinear as RustLoraLinear, MaxPool2d, MaxwellDesireBridge, MeanSquaredError, MellinBasis,
-    ModuleTrainer as RustModuleTrainer, NarrativeHint, NarrativeSummary, Relu, RepressionField,
-    RoundtableBandSignal, RoundtableConfig as RustRoundtableConfig, RoundtableGnnBridge,
+    AvgPool2d, BatchNorm1d, CategoricalCrossEntropy, ChoiceOrbitCrossEntropy, ConceptHint,
+    CrossEntropyWithLogits, DataLoader, Dataset, DesireAutomation, DesireLagrangian, DesirePhase,
+    DesirePipeline, DesireRoundtableBridge, DesireRoundtableSummary, DesireTelemetryBundle,
+    DesireTrainerBridge, DesireWeights, EpochStats as RustEpochStats, Gelu, GeometryBiasContext,
+    GeometryBiasMetrics, GeometryBiasUpdate, GeometryCoherenceSample, HyperbolicCrossEntropy,
+    LayerNorm, Linear, LoraLinear as RustLoraLinear, MaxPool2d, MaxwellDesireBridge,
+    MeanSquaredError, MellinBasis, ModuleTrainer as RustModuleTrainer, NarrativeHint,
+    NarrativeSummary, Relu, RepressionField, RoundtableBandSignal,
+    RoundtableConfig as RustRoundtableConfig, RoundtableGnnBridge,
     RoundtableSchedule as RustRoundtableSchedule, RuntimeExecutionPlanPayload, SemanticBridge,
     Sequential, SparseKernel, SymbolGeometry, TemperatureController, TextInfusionEvery,
     TextInfusionMode, TrainingRunConfig as RustTrainingRunConfig,
@@ -4354,6 +4355,72 @@ impl PyCategoricalCrossEntropy {
 }
 
 #[cfg(feature = "nn")]
+#[pyclass(
+    module = "spiraltorch.nn",
+    name = "ChoiceOrbitCrossEntropy",
+    unsendable
+)]
+pub(crate) struct PyChoiceOrbitCrossEntropy {
+    inner: ChoiceOrbitCrossEntropy,
+}
+
+#[cfg(feature = "nn")]
+#[pymethods]
+impl PyChoiceOrbitCrossEntropy {
+    /// Host CE plus consistency and supervised readout penalties.
+    /// Stack complete groups in choice_orbit_orders order. Each target is
+    /// the zero-based slot of the correct answer in that display, not its ID.
+    #[new]
+    #[pyo3(signature = (size, *, consistency=0.0, alignment=0.0, mirrored=false))]
+    fn new(size: usize, consistency: f64, alignment: f64, mirrored: bool) -> PyResult<Self> {
+        use st_core::inference::choice_orbit::ChoiceOrbit;
+        let plan = if mirrored {
+            ChoiceOrbit::dihedral(size)
+        } else {
+            ChoiceOrbit::cyclic(size)
+        }
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
+            inner: ChoiceOrbitCrossEntropy::with_plan(plan, consistency, alignment)
+                .map_err(tensor_err_to_py)?,
+        })
+    }
+
+    #[getter]
+    fn orders(&self) -> Vec<Vec<usize>> {
+        self.inner.objective().plan().orders().to_vec()
+    }
+
+    #[getter]
+    fn consistency(&self) -> f64 {
+        self.inner.objective().consistency()
+    }
+
+    #[getter]
+    fn alignment(&self) -> f64 {
+        self.inner.objective().alignment()
+    }
+
+    fn forward(&mut self, prediction: &PyTensor, target: &PyTensor) -> PyResult<PyTensor> {
+        self.inner
+            .forward(&prediction.inner, &target.inner)
+            .map(PyTensor::from_tensor)
+            .map_err(tensor_err_to_py)
+    }
+
+    fn backward(&mut self, prediction: &PyTensor, target: &PyTensor) -> PyResult<PyTensor> {
+        self.inner
+            .backward(&prediction.inner, &target.inner)
+            .map(PyTensor::from_tensor)
+            .map_err(tensor_err_to_py)
+    }
+
+    fn __call__(&mut self, prediction: &PyTensor, target: &PyTensor) -> PyResult<PyTensor> {
+        self.forward(prediction, target)
+    }
+}
+
+#[cfg(feature = "nn")]
 #[pyclass(module = "spiraltorch.nn", name = "CrossEntropyWithLogits", unsendable)]
 pub(crate) struct PyCrossEntropyWithLogits {
     inner: CrossEntropyWithLogits,
@@ -5386,6 +5453,10 @@ fn with_loss_mut<R>(
         let mut inner = handle.bind(py).borrow_mut();
         return f(&mut inner.inner).map_err(tensor_err_to_py);
     }
+    if let Ok(handle) = loss.extract::<Py<PyChoiceOrbitCrossEntropy>>() {
+        let mut inner = handle.bind(py).borrow_mut();
+        return f(&mut inner.inner).map_err(tensor_err_to_py);
+    }
     if let Ok(handle) = loss.extract::<Py<PyCrossEntropyWithLogits>>() {
         let mut inner = handle.bind(py).borrow_mut();
         return f(&mut inner.inner).map_err(tensor_err_to_py);
@@ -5408,7 +5479,7 @@ fn with_loss_mut<R>(
     }
 
     Err(PyTypeError::new_err(
-        "loss must be a spiraltorch.nn loss (supported: MeanSquaredError, CategoricalCrossEntropy, CrossEntropyWithLogits, HyperbolicCrossEntropy, FocalLoss, ContrastiveLoss, TripletLoss)",
+        "loss must be a spiraltorch.nn loss (supported: MeanSquaredError, CategoricalCrossEntropy, ChoiceOrbitCrossEntropy, CrossEntropyWithLogits, HyperbolicCrossEntropy, FocalLoss, ContrastiveLoss, TripletLoss)",
     ))
 }
 
@@ -10975,6 +11046,7 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
     module.add_class::<PyMeanSquaredError>()?;
     module.add_class::<PyCategoricalCrossEntropy>()?;
     module.add_class::<PyCrossEntropyWithLogits>()?;
+    module.add_class::<PyChoiceOrbitCrossEntropy>()?;
     module.add_class::<PyHyperbolicCrossEntropy>()?;
     if let Ok(loss) = module.getattr("HyperbolicCrossEntropy") {
         module.add("CrossEntropy", loss)?;
@@ -11159,6 +11231,7 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
             "MeanSquaredError",
             "CategoricalCrossEntropy",
             "CrossEntropyWithLogits",
+            "ChoiceOrbitCrossEntropy",
             "HyperbolicCrossEntropy",
             "CrossEntropy",
             "FocalLoss",
@@ -11254,6 +11327,10 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
     parent.add(
         "CrossEntropyWithLogits",
         module.getattr("CrossEntropyWithLogits")?,
+    )?;
+    parent.add(
+        "ChoiceOrbitCrossEntropy",
+        module.getattr("ChoiceOrbitCrossEntropy")?,
     )?;
     if let Ok(non_liner) = module.getattr("NonLiner") {
         parent.add("NonLiner", non_liner)?;

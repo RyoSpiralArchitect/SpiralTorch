@@ -13,6 +13,7 @@ from .choice_orbit import (
     ApiLLMChoiceOrbit as ApiLLMChoiceOrbit,
     ChoiceOrbitView as ChoiceOrbitView,
     choice_orbit_orders as choice_orbit_orders,
+    choice_orbit_penalty as choice_orbit_penalty,
     choice_orbit_prompts as choice_orbit_prompts,
     choice_orbit_views as choice_orbit_views,
     zspace_choice_orbit as zspace_choice_orbit,
@@ -13426,6 +13427,22 @@ class _NnCategoricalCrossEntropy:
     def __call__(self, prediction: Tensor, target: Tensor) -> Tensor: ...
 
 
+class _NnChoiceOrbitCrossEntropy:
+    def __init__(
+        self, size: int, *, consistency: float = ..., alignment: float = ...,
+        mirrored: bool = ...,
+    ) -> None: ...
+    @property
+    def orders(self) -> list[list[int]]: ...
+    @property
+    def consistency(self) -> float: ...
+    @property
+    def alignment(self) -> float: ...
+    def forward(self, prediction: Tensor, target: Tensor) -> Tensor: ...
+    def backward(self, prediction: Tensor, target: Tensor) -> Tensor: ...
+    def __call__(self, prediction: Tensor, target: Tensor) -> Tensor: ...
+
+
 class _NnCrossEntropyWithLogits:
     def __init__(
         self, *, reduction: Literal["none", "sum", "mean"] = ...,
@@ -14138,6 +14155,7 @@ class _NnModule(ModuleType):
     ResidentLoss: type[_NnResidentLoss]
     CategoricalCrossEntropy: type[_NnCategoricalCrossEntropy]
     CrossEntropyWithLogits: type[_NnCrossEntropyWithLogits]
+    ChoiceOrbitCrossEntropy: type[_NnChoiceOrbitCrossEntropy]
     SoftmaxCrossEntropy: type[_NnCategoricalCrossEntropy]
     HyperbolicCrossEntropy: type[_NnHyperbolicCrossEntropy]
     CrossEntropy: type[_NnHyperbolicCrossEntropy]
@@ -14306,6 +14324,7 @@ class SoftmaxCrossEntropy(_NnCategoricalCrossEntropy):
 
 
 class CrossEntropyWithLogits(_NnCrossEntropyWithLogits): ...
+class ChoiceOrbitCrossEntropy(_NnChoiceOrbitCrossEntropy): ...
 
 class HyperbolicCrossEntropy(_NnHyperbolicCrossEntropy):
     ...

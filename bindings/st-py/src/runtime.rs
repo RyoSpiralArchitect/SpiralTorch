@@ -16,7 +16,8 @@ use st_core::backend::runtime_route::{
     RuntimeDeviceRoutePayload, RuntimeDeviceRouteProbeRequest, RuntimeDeviceRouteRequest,
 };
 use st_core::inference::choice_orbit::{
-    ChoiceOrbit, ChoiceOrbitRequest, ORBIT_MAX_BYTES, ORBIT_MAX_DEPTH, ORBIT_MAX_NODES,
+    ChoiceOrbit, ChoiceOrbitPenaltyRequest, ChoiceOrbitRequest, ORBIT_MAX_BYTES, ORBIT_MAX_DEPTH,
+    ORBIT_MAX_NODES,
 };
 use st_core::runtime::api_llm_route_policy::{
     evaluate_api_llm_route_policy, ApiLlmRoutePolicyEvaluationRequest,
@@ -39,8 +40,7 @@ fn _choice_orbit_orders(size: usize, mirrored: bool) -> PyResult<Vec<Vec<usize>>
     Ok(plan.orders().to_vec())
 }
 
-#[pyfunction]
-fn _zspace_choice_orbit(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+fn orbit_request<T: serde::de::DeserializeOwned>(request: &Bound<'_, PyAny>) -> PyResult<T> {
     let value = crate::json::py_to_json_bounded(
         request,
         ORBIT_MAX_BYTES,
@@ -51,12 +51,23 @@ fn _zspace_choice_orbit(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<
     if !value.is_object() {
         return Err(PyValueError::new_err("choice orbit requires an object"));
     }
-    let request: ChoiceOrbitRequest =
-        serde_json::from_value(value).map_err(|e| json_error("invalid choice orbit", e))?;
-    let output = request
+    serde_json::from_value(value).map_err(|e| json_error("invalid choice orbit", e))
+}
+
+#[pyfunction]
+fn _zspace_choice_orbit(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let output = orbit_request::<ChoiceOrbitRequest>(request)?
         .evaluate()
         .map_err(|e| json_error("invalid choice orbit", e))?;
     payload_to_py(py, output, "choice orbit encoding failed")
+}
+
+#[pyfunction]
+fn _choice_orbit_penalty(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let output = orbit_request::<ChoiceOrbitPenaltyRequest>(request)?
+        .evaluate()
+        .map_err(|e| json_error("invalid choice orbit penalty", e))?;
+    payload_to_py(py, output, "choice orbit penalty encoding failed")
 }
 
 #[pyfunction]
@@ -394,6 +405,7 @@ fn _tensor_execution_receipt_validate_against_runtime_plan(
 pub(crate) fn register(_py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
     parent.add_function(wrap_pyfunction!(_choice_orbit_orders, parent)?)?;
     parent.add_function(wrap_pyfunction!(_zspace_choice_orbit, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_orbit_penalty, parent)?)?;
     parent.add_function(wrap_pyfunction!(_api_llm_route_policy_evaluate, parent)?)?;
     parent.add_function(wrap_pyfunction!(_runtime_device_route_evaluate, parent)?)?;
     parent.add_function(wrap_pyfunction!(
