@@ -59,7 +59,7 @@ The example requires **both** `--live` and `--model MODEL` to send six paid
 OpenAI Responses requests. It uses the SDK's environment configuration.
 Use a model supporting the request fields and output budget. Built-in
 Responses, Chat Completions and Messages adapters do not strip parameters or
-retry here. Supply a client with retries off. A custom callback must honor
+retry here. A supplied client must expose `max_retries=0`. A custom callback must honor
 the prompt and enforce its own transport limits: `max_calls` counts invocations.
 
 The expected response is one completed JSON object with exactly the displayed
@@ -75,7 +75,8 @@ any original context adapter and `context_prompt=True` when used. Orbit traces
 store the **effective user prompt** and record requested and observed model
 names separately (a provider may resolve an alias). Replay checks the run,
 prompt and text digests, endpoint family and model consistency. It reconstructs
-the decision, not a posterior, wire request or proof of authenticity. Bare
+the decision, not a posterior, wire request or proof of authenticity. A
+partial mirror run cannot be replayed as a complete forward-only run. Bare
 traces without orbit receipts cannot be replayed as a verified orbit.
 See [private trace handling](hosted-api-traces.md).
 

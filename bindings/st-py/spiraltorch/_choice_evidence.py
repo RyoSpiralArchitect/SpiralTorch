@@ -16,7 +16,13 @@ def _list(value: Any) -> bool:
 
 def _answer_family(response: Any) -> str | None:
     """Reject mixed, truncated, tool or refusal envelopes even if they contain JSON."""
-    from .api_llm_runtime import _value as get
+    from .api_llm_runtime import _value as get, api_llm_text_from_response
+
+    def matches(text: Any) -> bool:
+        return (
+            isinstance(text, str) and text == api_llm_text_from_response(response)
+            and get(response, "text") in (None, text)
+        )
 
     def valid(item: Any) -> bool:
         return (
@@ -45,7 +51,7 @@ def _answer_family(response: Any) -> str | None:
         if (
             valid(choice) and get(choice, "finish_reason") == "stop" and valid(message)
             and get(message, "role", "assistant") == "assistant"
-            and isinstance(get(message, "content"), str)
+            and matches(get(message, "content"))
         ):
             return "chat"
         return None
@@ -58,7 +64,7 @@ def _answer_family(response: Any) -> str | None:
             get(response, "stop_reason") in ("end_turn", "stop_sequence")
             and all(valid(part) for part in content)
             and len(blocks) == 1 and get(blocks[0], "type") == "text"
-            and isinstance(get(blocks[0], "text"), str)
+            and matches(get(blocks[0], "text"))
         ):
             return "messages"
         return None
@@ -66,7 +72,7 @@ def _answer_family(response: Any) -> str | None:
     if get(response, "status") != "completed":
         return None
     if output is None:
-        return "responses" if isinstance(direct, str) else None
+        return "responses" if matches(direct) else None
     if not _list(output) or not all(valid(item) for item in output):
         return None
     messages = [item for item in output if get(item, "type") != "reasoning"]
@@ -81,7 +87,7 @@ def _answer_family(response: Any) -> str | None:
     ):
         return None
     text = get(parts[0], "text")
-    if not isinstance(text, str) or (direct is not None and text != direct):
+    if not matches(text) or (direct is not None and text != direct):
         return None
     return "responses"
 
@@ -92,11 +98,15 @@ def _digest(text: str) -> str:
 
 def receipt(
     response: Any, prompt: str, *, run: str, endpoint: str, model: str | None,
+    view: int, planned: int, mirrored: bool,
 ) -> dict[str, Any]:
     from .api_llm_runtime import _value, api_llm_text_from_response
 
     return {
         "run": run,
+        "view": view,
+        "planned": planned,
+        "mirrored": mirrored,
         "endpoint": endpoint,
         "requested_model": model,
         "observed_model": _value(response, "model"),
@@ -106,7 +116,7 @@ def receipt(
     }
 
 
-def evidence(trace: ApiLLMTrace) -> tuple[Any, ...]:
+def evidence(trace: ApiLLMTrace, view: int, planned: int, mirrored: bool) -> tuple[Any, ...]:
     from .api_llm_runtime import ApiLLMTrace
 
     if not isinstance(trace, ApiLLMTrace) or not isinstance(trace.response_metadata, Mapping):
@@ -114,6 +124,12 @@ def evidence(trace: ApiLLMTrace) -> tuple[Any, ...]:
     entry = trace.response_metadata.get("choice_orbit")
     if not isinstance(entry, Mapping) or not all(k in entry for k in ("requested_model", "observed_model")):
         raise ValueError("missing choice evidence")
+    if (
+        entry.get("mirrored") is not mirrored
+        or type(entry.get("view")) is not int or entry["view"] != view
+        or type(entry.get("planned")) is not int or entry["planned"] != planned
+    ):
+        raise ValueError("choice plan does not match the recorded view")
     run, endpoint, family = (entry.get(k) for k in ("run", "endpoint", "answer_family"))
     if family not in ("responses", "chat", "messages") or endpoint not in (family, "callback"):
         raise ValueError("incomplete or contradictory choice envelope")

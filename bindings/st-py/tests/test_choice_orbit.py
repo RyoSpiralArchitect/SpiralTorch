@@ -228,7 +228,7 @@ def test_strict_responses_preserves_parameters_and_stops_without_retry():
             raise ValueError("Unsupported parameter: 'text'")
         return completed('{"A":1,"B":0,"C":0}')
 
-    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    client = SimpleNamespace(responses=SimpleNamespace(create=create), max_retries=0)
     invoke = st.make_openai_responses_invoke(
         client=client, strict_request=True, model="fixture", text={"format": {}}, store=False,
     )
@@ -444,3 +444,74 @@ def test_partial_is_invariant_to_relabeling():
     assert "coherence_dominant" not in a.metrics
     assert a.metrics == pytest.approx(b.metrics)
     assert a.telemetry == pytest.approx(b.telemetry)
+
+
+@pytest.mark.parametrize("method", [
+    "call_openai_responses", "call_openai_chat", "call_anthropic_messages",
+])
+def test_provider_wrapper_rejects_conflicting_request_and_trace_models(method):
+    calls = []
+
+    def create(**request):
+        calls.append(request)
+        return completed(_PAIR)
+
+    rt = runtime()
+    invoke = getattr(rt, method)
+    adapter = {"request": {"model": "B"}}
+    with pytest.raises(ValueError, match="model"):
+        invoke("?", model="A", client=_client(create), runtime_adapter=adapter)
+    assert not calls and not rt.traces
+    trace = invoke("?", client=_client(create), runtime_adapter=adapter)
+    assert trace.model == calls[0]["model"] == "B"
+
+
+def test_failed_mirror_is_not_a_completed_cyclic_run():
+    rt = runtime()
+    options = ["u", "v", "w"]
+
+    def invoke(_):
+        if len(rt.traces) == 3:
+            raise TimeoutError("interrupted")
+        return completed('{"A":1,"B":2,"C":3}')
+
+    with pytest.raises(TimeoutError):
+        rt.call_choice_orbit(invoke, "?", options, mirrored=True, max_calls=6)
+    assert len(rt.traces) == 3
+    with pytest.raises(ValueError, match="plan"):
+        st.ApiLLMChoiceOrbit.from_traces("?", options, rt.traces)
+
+
+def test_builtin_rejects_nonzero_or_unknown_client_retry_budget():
+    for value in (2, None):
+        client = vars(_client(lambda **kwargs: completed(_PAIR), value))
+        if value is None:
+            del client["max_retries"]
+        invoke = st.make_openai_chat_invoke(client=client, model="trial")
+        with pytest.raises(ValueError, match="max_retries"):
+            runtime().call_choice_orbit(invoke, "?", ["x", "y"], max_calls=2)
+
+
+def test_validated_block_must_be_the_actual_text_that_is_scored():
+    for other in (
+        {**_messages(), "text": '{"A":0,"B":6}'},
+        {**_messages(), "content": [
+            {"type": "thinking", "text": '{"A":0,"B":6}'}, *_messages()["content"],
+        ]},
+    ):
+        with pytest.raises(ValueError, match="envelope"):
+            runtime().call_choice_orbit(lambda _: other, "?", ["x", "y"], max_calls=2)
+
+
+def test_suppressed_context_is_not_sent_by_regular_or_suite_calls():
+    sent = []
+
+    def invoke(prompt):
+        sent.append(prompt)
+        return completed(_PAIR)
+
+    adapter = {"context_partial": {"metrics": {"speed": 0.1}, "origin": "unused", "weight": 0}}
+    rt = runtime()
+    rt.call(invoke, "first", runtime_adapter=adapter, context_prompt=True)
+    rt.run_prompts(["second"], invoke, runtime_adapter=adapter, context_prompt=True)
+    assert sent == ["first", "second"]

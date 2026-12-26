@@ -133,7 +133,7 @@ class ApiLLMChoiceOrbit:
         bundles, _ = _runtime_call_inputs(None, runtime_adapter, {})
         prompts = _effective_prompts(views, bundles, context_prompt)
         scores = tuple(
-            _checked_scores(trace, index, prompts[index], len(options), captured[0])
+            _checked_scores(trace, index, prompts[index], len(options), captured[0], mirrored)
             for index, trace in enumerate(captured)
         )
         readout = zspace_choice_orbit(scores, orders=[v.order for v in views])
@@ -229,9 +229,8 @@ def _effective_prompts(
 
     if type(context_prompt) is not bool:
         raise TypeError("context_prompt must be a bool")
-    active = [bundle for bundle in bundles if bundle.weight > 0]
     return tuple(
-        format_api_llm_context_prompt(view.prompt, active) if context_prompt else view.prompt
+        format_api_llm_context_prompt(view.prompt, bundles) if context_prompt else view.prompt
         for view in views
     )
 
@@ -242,12 +241,14 @@ def _checked_scores(
     prompt: str,
     size: int,
     first: ApiLLMTrace,
+    mirrored: bool,
 ) -> tuple[int, ...]:
     try:
-        identity = evidence(trace)
+        planned = size * (2 if mirrored else 1)
+        identity = evidence(trace, index, planned, mirrored)
         if trace.prompt != prompt:
             raise ValueError("choice prompt mismatch")
-        if identity != evidence(first):
+        if identity != evidence(first, 0, planned, mirrored):
             raise ValueError("choice run, endpoint, provider or model changed")
         return _scores(trace, ascii_uppercase[:size])
     except ValueError as exc:
@@ -265,7 +266,9 @@ def _run_choice_orbit(
     runtime_adapter: Any,
     context_prompt: bool,
 ) -> ApiLLMChoiceOrbit:
-    from .api_llm_runtime import _HostedInvoke, _runtime_call_inputs, api_llm_partial_from_response
+    from .api_llm_runtime import (
+        _HostedInvoke, _call_model, _runtime_call_inputs, api_llm_partial_from_response,
+    )
 
     options = _options(question, choices)
     views = choice_orbit_views(question, options, mirrored=mirrored)
@@ -284,11 +287,7 @@ def _run_choice_orbit(
         send, model = invoke.prepare_orbit(request, runtime.model)
     else:
         endpoint = "callback"
-        model = request.get("model", runtime.model)
-        if model is not None and (not isinstance(model, str) or not model.strip()):
-            raise ValueError("invalid choice model")
-        if runtime.model is not None and model != runtime.model:
-            raise ValueError("choice adapter and runtime model disagree")
+        model = _call_model(invoke, request, runtime.model)
 
         def send(prompt: str) -> Any:
             return invoke(prompt, **request)
@@ -302,9 +301,12 @@ def _run_choice_orbit(
         latency_ms = (time.perf_counter() - start) * 1000.0
         trace = runtime.record_response(
             response, prompt=prompt, model=model, context_partials=bundles, latency_ms=latency_ms,
-            _choice_receipt=receipt(response, prompt, run=run, endpoint=endpoint, model=model),
+            _choice_receipt=receipt(
+                response, prompt, run=run, endpoint=endpoint, model=model,
+                view=index, planned=len(prompts), mirrored=mirrored,
+            ),
         )
         traces.append(trace)
-        rows.append(_checked_scores(trace, index, prompt, len(options), traces[0]))
+        rows.append(_checked_scores(trace, index, prompt, len(options), traces[0], mirrored))
     readout = zspace_choice_orbit(rows, orders=[v.order for v in views])
     return ApiLLMChoiceOrbit(options, tuple(rows), tuple(traces), readout)

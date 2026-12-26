@@ -1437,7 +1437,7 @@ class _HostedInvoke:
             _create_anthropic_client if self.family == "messages" else _create_openai_client
         )
         client = factory(client=self._client, client_factory=self._factory, client_kwargs=kwargs)
-        if orbit and getattr(client, "max_retries", 0) != 0:
+        if orbit and _value(client, "max_retries") != 0:
             raise ValueError("choice orbits require a client with max_retries=0")
         if not orbit:
             self._client = client
@@ -1842,6 +1842,29 @@ def _runtime_call_inputs(
     return bundles, request
 
 
+def _call_model(
+    invoke: Callable[..., Any], request: dict[str, Any], model: str | None,
+) -> str | None:
+    """Keep the request and trace on a single model, including suite calls."""
+    candidates = [model]
+    if "model" in request:
+        if not isinstance(request["model"], str) or not request["model"].strip():
+            raise ValueError("invalid requested model")
+        candidates.append(request["model"])
+    if isinstance(invoke, _HostedInvoke):
+        candidates.append(invoke._model)
+        if any(isinstance(body, Mapping) and "model" in body for body in (
+            invoke._defaults.get("extra_body"), request.get("extra_body"),
+        )):
+            raise ValueError("model must not be overridden via extra_body")
+    resolved = next((name for name in candidates if name is not None), None)
+    if any(name is not None and name != resolved for name in candidates):
+        raise ValueError("adapter and runtime model disagree")
+    if isinstance(invoke, _HostedInvoke) and resolved is not None:
+        request["model"] = resolved
+    return resolved
+
+
 def _format_prompt_scalar(value: Any, *, precision: int = 6) -> str | None:
     number = _finite_float(value)
     if number is not None:
@@ -1922,7 +1945,7 @@ def format_api_llm_context_prompt(
     the original user prompt in traces.
     """
 
-    bundles = _normalise_context_partials(context_partials)
+    bundles = [b for b in _normalise_context_partials(context_partials) if b.weight > 0]
     if not bundles:
         return prompt
 
@@ -4113,6 +4136,7 @@ class ApiLLMZSpaceRuntime:
         context_bundles, request_kwargs = _runtime_call_inputs(
             context_partials, runtime_adapter, kwargs,
         )
+        model = _call_model(invoke, request_kwargs, model or self.model)
         request_prompt = (
             format_api_llm_context_prompt(
                 prompt,
@@ -4180,6 +4204,7 @@ class ApiLLMZSpaceRuntime:
         context_bundles, request_kwargs = _runtime_call_inputs(
             context_partials, runtime_adapter, kwargs,
         )
+        model = _call_model(invoke, request_kwargs, model or self.model)
         for prompt in prompts:
             request_prompt = (
                 format_api_llm_context_prompt(
