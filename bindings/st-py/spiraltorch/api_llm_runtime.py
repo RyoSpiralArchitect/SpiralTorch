@@ -903,7 +903,8 @@ def api_llm_usage_from_response(
     """Normalize token counters, preserving explicitly reported zeroes.
 
     Set derive_total=False to return only reported counters. By default, a
-    missing total is the sum of available components (zero if both are absent).
+    missing total is the sum of available input and output counters (zero if
+    both are absent). Separate cache counters are not added implicitly.
     """
 
     usage = _value(response, "usage")
@@ -913,8 +914,14 @@ def api_llm_usage_from_response(
         # A compatibility property may default to zero despite a reported alias.
         for source in (mapping, usage):
             for name in names:
-                value = _as_float(_value(source, name))
-                if value is not None:
+                raw = _value(source, name)
+                if isinstance(raw, bool):
+                    continue
+                try:
+                    value = _as_float(raw)
+                except OverflowError:
+                    continue
+                if value is not None and value >= 0 and value.is_integer():
                     return value
         return None
 
@@ -931,13 +938,25 @@ def api_llm_usage_from_response(
         result["completion_tokens"] = completion_tokens
     if total_tokens is not None:
         result["total_tokens"] = total_tokens
+    for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+        value = counter(key)
+        if value is not None:
+            result[key] = value
     return result
 
 
 def _trace_usage(response: Any) -> dict[str, float]:
     # Unlike telemetry estimates, a partial sum is not an observed route cost.
     counts = api_llm_usage_from_response(response, derive_total=False)
-    if "total_tokens" not in counts and "prompt_tokens" in counts and "completion_tokens" in counts:
+    # A provider may count cache hits separately or in its input total.
+    # Never infer a route cost when the accounting basis is unclear.
+    if (
+        "total_tokens" not in counts
+        and "prompt_tokens" in counts
+        and "completion_tokens" in counts
+        and not counts.get("cache_read_input_tokens")
+        and not counts.get("cache_creation_input_tokens")
+    ):
         counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
     return counts
 

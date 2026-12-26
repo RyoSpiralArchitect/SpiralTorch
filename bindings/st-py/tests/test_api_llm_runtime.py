@@ -354,6 +354,22 @@ def test_usage_prefers_reported_counters_over_default_sdk_attributes():
     }
 
 
+@pytest.mark.parametrize("bad", [-1, 0.1, True, float("inf"), float("nan"), 10 ** 400])
+def test_invalid_token_counts_are_not_observed_costs(bad):
+    trace = st.api_llm_trace_from_response({"usage": {"input_tokens": bad, "output_tokens": 0}})
+    assert trace.usage == {"completion_tokens": 0}
+
+
+def test_separate_cache_usage_is_preserved_without_guessing_a_total():
+    usage = {"input_tokens": 2, "output_tokens": 1, "cache_read_input_tokens": 8}
+    trace = st.api_llm_trace_from_response({"usage": usage})
+    assert trace.usage == {
+        "prompt_tokens": 2, "completion_tokens": 1, "cache_read_input_tokens": 8,
+    }
+    trace = st.api_llm_trace_from_response({"usage": dict(usage, total_tokens=11)})
+    assert trace.usage["total_tokens"] == 11
+
+
 def test_trace_costs_require_complete_observations(tmp_path):
     observed = {"input_tokens": 4, "output_tokens": 2}
     paths = {}
