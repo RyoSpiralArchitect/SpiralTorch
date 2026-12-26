@@ -493,7 +493,10 @@ def test_sweep_trace_fallback_uses_cost_per_response():
 
     for count, expected in [(0, None), (3, 5)]:
         row = runtime._topos_sweep_selection_row(
-            "only", adapter={}, response={}, trace={"count": count, "total_tokens": 15},
+            "only", adapter={}, response={}, trace={
+                "count": count, "total_tokens": 15, "total_tokens_count": count,
+                "client_error_count": 0,
+            },
         )
         assert row["total_tokens"] == expected
 
@@ -802,6 +805,61 @@ def test_sdk_wire_legacy_latency_must_not_return_through_composite_scores():
     trace = {"count": 2, "latency_ms_mean": 1, "route_score": .9, "efficiency_score": .7}
     row = runtime._topos_sweep_selection_row("r", adapter={}, response={}, trace=trace)
     assert row["latency_ms_mean"] is row["trace_route_score"] is row["trace_efficiency_score"] is None
+
+
+def test_sdk_wire_conflicting_ids_prevent_cross_message_explanation():
+    a = {"id": "a", "stop_details": {"explanation": "only A"}}
+    b = {"id": "b", "stop_details": {"category": "client_error"}}
+    reply = SimpleNamespace(output=[a, b], model_dump=lambda: {"output": [b]})
+    assert st.api_llm_trace_from_response(reply).response_metadata["stop_details"] == b["stop_details"]
+
+
+def test_sdk_wire_reason_precedence_is_independent_of_position_grouping():
+    tail = {"finish_reason": "length"}
+    reply = SimpleNamespace(
+        output=[{}, tail], model_dump=lambda: {"output": [{"status": "failed"}, tail]},
+    )
+    assert st.api_llm_trace_from_response(reply).finish_reason == "length"
+
+
+def test_sdk_wire_dominant_category_is_not_evidence_of_complete_cost(tmp_path):
+    from spiraltorch import api_llm_runtime as runtime
+
+    rt = st.ApiLLMZSpaceRuntime([.2, .4, .6, .8], create_session=False)
+    for kind, tokens in [("client_error", 2), ("policy", 12)]:
+        rt.record_response({"stop_details": {"category": kind}, "usage": {"total_tokens": tokens}})
+    path = tmp_path / "mixed.jsonl"
+    rt.write_jsonl(path)
+    legacy = {"count": 2, "stop_detail_category": "policy", "total_tokens": 14, "route_score": .95}
+    row = runtime._topos_sweep_selection_row("r", adapter={}, response={}, trace=legacy)
+    assert row["total_tokens"] is row["trace_route_score"] is None
+    actual = st.compare_api_llm_trace_runs({"r": path})["runs"][0]
+    assert actual["client_error_count"] == 1
+    assert actual["total_tokens_count"] == 1
+    assert actual["total_tokens"] is None
+
+
+def test_sdk_wire_report_comparison_never_resurrects_a_rejected_score(tmp_path):
+    reports = {}
+    for name, score, certified in [("obsolete", .95, False), ("current", .80, True)]:
+        row = {"count": 2, "label": "r", "latency_ms_mean": 1, "route_score": score}
+        if certified:
+            row["latency_ms_count"] = 2
+        comparison = {"runs": [row], "winners": {"best_score": "r"}}
+        reports[name] = tmp_path / (name + ".json")
+        reports[name].write_text(json.dumps({"route_count": 1, "comparison": comparison}))
+    combined = st.compare_api_llm_topos_sweep_reports(reports)
+    assert combined["winners"]["highest_best_trace_route_score"] == "current"
+    stale = next(row for row in combined["rows"] if row["label"] == "obsolete")
+    assert stale["best_trace_route"] is stale["best_trace_route_score"] is None
+    assert not any("prefer obsolete" in x for x in combined["recommendations"])
+    standalone = st.compare_api_llm_topos_sweep_reports({"obsolete": reports["obsolete"]})
+    assert standalone["winners"]["highest_best_trace_route_score"] is None
+    report = st.api_llm_topos_sweep_report({
+        "labels": ["r"], "comparison": json.loads(reports["obsolete"].read_text())["comparison"],
+    })
+    assert report["comparison"]["winners"]["best_score"] is None
+    assert not any("highest traced route score" in x for x in report["recommendations"])
 
 
 def test_sdk_wire_usage_includes_envelope_only_costs():

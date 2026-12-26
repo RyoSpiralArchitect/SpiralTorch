@@ -1019,16 +1019,24 @@ def _sdk_views(value: Any) -> Iterable[Any]:
         yield mapped
 
 
+def _named_record(views: list[Any]) -> list[list[Any]]:
+    # A singular SDK field can be split across its attribute and dump.
+    # Conflicting ids/indices mean even that pairing is not justified.
+    for key in ("id", "index"):
+        ids = [_value(v, key) for v in views if _value(v, key) is not None]
+        if ids and any(value != ids[0] for value in ids[1:]):
+            return [[v] for v in views]
+    return [views] if views else []
+
+
 def _child_records(parents: Sequence[Any], key: str) -> Iterable[list[Any]]:
-    # Match views by position inside one parent. Two distinct outputs
-    # (or two content blocks) must never share a stop explanation.
-    children: dict[int, list[Any]] = {}
+    # A dump can filter or reorder a sequence. Walk each view in full,
+    # pairing only an item with its own dump, never by list position.
     for parent in parents:
         items = _value(parent, key)
         if isinstance(items, Sequence) and not isinstance(items, (str, bytes, bytearray)):
-            for i, item in enumerate(items):
-                children.setdefault(i, []).extend(_sdk_views(item))
-    return children.values()
+            for item in items:
+                yield from _named_record(list(_sdk_views(item)))
 
 
 def _record_stop(views: Sequence[Any], *, envelope: bool) -> dict[str, Any]:
@@ -1061,23 +1069,32 @@ def _record_stop(views: Sequence[Any], *, envelope: bool) -> dict[str, Any]:
 
 def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
     envelopes = list(_sdk_views(response))
-    choices = [c for source in envelopes for c in _sdk_views(_first_choice(source))]
-    sources = [choices, envelopes]
+    choices = [
+        group for source in envelopes
+        for group in _named_record(list(_sdk_views(_first_choice(source))))
+    ]
+    roots = _named_record(envelopes)
+    sources = choices + roots
     nested = [
-        [item for view in record for item in _sdk_views(_value(view, "message"))]
+        group
         for record in sources
+        for group in _named_record([
+            item for view in record for item in _sdk_views(_value(view, "message"))
+        ])
     ]
     nested.extend(_child_records(envelopes, "output"))
     blocks = [child for parent in sources + nested for child in _child_records(parent, "content")]
     records = sources + nested + blocks
     details = max(
-        (_record_stop(record, envelope=record is envelopes) for record in records),
+        (_record_stop(record, envelope=len(choices) <= i < len(sources))
+         for i, record in enumerate(records)),
         key=lambda d: (d.get("category") == "client_error", bool(d.get("category")), bool(d)),
+        default={},
     )
     reason = None
     refused = False
     failure = "incomplete" if details.get("category") == "client_error" else None
-    views = ((group is choices or group is envelopes, v) for group in records for v in group)
+    views = ((i < len(sources), v) for i, group in enumerate(records) for v in group)
     for is_outer, item in views:
         if _value(item, "error") is not None:
             return "failed", details
@@ -2799,6 +2816,8 @@ def _comparison_row(label: str, path: Path, summary: Mapping[str, Any]) -> dict[
         "empty_text_rate": _finite_float(summary.get("empty_text_rate")),
         "refusal_rate": _finite_float(summary.get("refusal_rate")),
         "stop_detail_category": _dominant_label(summary.get("stop_detail_categories")),
+        "client_error_count": _mapping_at(summary, "stop_detail_categories").get("client_error", 0),
+        "total_tokens_count": _mapping_at(_mapping_at(summary, "usage"), "total_tokens").get("count"),
         "total_tokens": _summary_total_tokens(summary),
         "latency_ms_mean": _response_route_stat(summary, "latency_ms"),
         "latency_ms_count": _mapping_at(summary, "latency_ms").get("count"),
@@ -5302,6 +5321,49 @@ def _topos_sweep_trace_rows(
     }
 
 
+def _checked_trace_costs(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    # A dominant stop category cannot rule out a minority of transport
+    # failures. Older writers sometimes charged for those estimates.
+    count = _finite_float(row.get("count")) or 0
+    complete = count > 0 and count.is_integer() and not isinstance(row.get("count"), bool)
+    invalid_tokens = row.get("total_tokens") is not None and not (
+        complete and row.get("total_tokens_count") == count and row.get("client_error_count") == 0
+        and not isinstance(row.get("total_tokens_count"), bool)
+        and not isinstance(row.get("client_error_count"), bool)
+        and row.get("stop_detail_category") != "client_error"
+    )
+    invalid_latency = row.get("latency_ms_mean") is not None and not (
+        complete and row.get("latency_ms_count") == count
+        and not isinstance(row.get("latency_ms_count"), bool)
+    )
+    if not invalid_tokens and not invalid_latency:
+        return row
+    checked = dict(row)
+    if invalid_tokens:
+        checked["total_tokens"] = checked["token_cost"] = None
+    if invalid_latency:
+        checked["latency_ms_mean"] = checked["latency_cost"] = None
+    # The cost contributions can't be recovered from a composite score.
+    checked["route_score"] = checked["efficiency_score"] = None
+    checked.pop("selection_scores", None)
+    checked.pop("selection_evidence", None)
+    return checked
+
+
+def _checked_trace_comparison(comparison: Mapping[str, Any]) -> Mapping[str, Any]:
+    runs = [r for r in _list_from_sequence(comparison.get("runs")) if isinstance(r, Mapping)]
+    checked = [_checked_trace_costs(r) for r in runs]
+    if all(before is after for before, after in zip(runs, checked)):
+        return comparison
+    # Rankings, profile recommendations and near-best lists include the
+    # rejected scores too. Keep only a winner supported by surviving rows.
+    return {
+        **{k: comparison[k] for k in ("kind", "event_type", "count") if k in comparison},
+        "runs": checked,
+        "winners": {"best_score": _winner(checked, "route_score")},
+    }
+
+
 def _topos_sweep_selection_row(
     label: str,
     *,
@@ -5313,32 +5375,22 @@ def _topos_sweep_selection_row(
     trace_count = int(_finite_float(trace.get("count")) or 0)
     adapter_count = int(_finite_float(adapter.get("count")) or 0)
     count = max(response_count, trace_count, adapter_count)
-    complete_latency = trace_count > 0 and trace.get("latency_ms_count") == trace_count
-    transport_error = trace.get("stop_detail_category") == "client_error"
-    # Older composite scores can embed a charge estimated on failure or a
-    # partial latency. These cannot be separated from the aggregate score.
-    invalid_cost = (
-        (transport_error and trace.get("total_tokens") is not None)
-        or (trace.get("latency_ms_mean") is not None and not complete_latency)
-    )
+    trace = _checked_trace_costs(trace)
     total_tokens = latency = None
     if count and response_count == count:
         total_tokens = _response_route_stat(response, "total_tokens")
         latency = _response_route_stat(response, "latency_ms")
     elif not response_count and count and trace_count == count:
-        # Older means excluded missing observations without recording
-        # their count. A mean alone cannot certify complete coverage.
-        if complete_latency:
-            latency = _finite_float(trace.get("latency_ms_mean"))
+        latency = _finite_float(trace.get("latency_ms_mean"))
         trace_total = _finite_float(trace.get("total_tokens"))
-        if trace_total is not None and not transport_error:
+        if trace_total is not None:
             total_tokens = trace_total / trace_count
     return {
         "label": label,
         "count": count,
-        "trace_route_score": None if invalid_cost else _finite_float(trace.get("route_score")),
+        "trace_route_score": _finite_float(trace.get("route_score")),
         "trace_quality_score": _finite_float(trace.get("quality_score")),
-        "trace_efficiency_score": None if invalid_cost else _finite_float(trace.get("efficiency_score")),
+        "trace_efficiency_score": _finite_float(trace.get("efficiency_score")),
         "trace_text_quality_score": _finite_float(trace.get("text_quality_score")),
         "response_text_quality_score": _response_route_stat(
             response,
@@ -5800,7 +5852,7 @@ def api_llm_topos_sweep_report(
         for label, adapter in adapters.items()
         if isinstance(adapter, Mapping)
     ]
-    comparison = dict(_mapping_or_empty(sweep.get("comparison")))
+    comparison = dict(_checked_trace_comparison(_mapping_or_empty(sweep.get("comparison"))))
     if "runs" in comparison:
         # The comparison carries the *last* response, while samples take the
         # first N. Do not leak it when the last response is outside that window.
@@ -5930,11 +5982,15 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
     response_route_rows = _topos_sweep_report_response_route_rows(report)
     response_winner_rows = _topos_sweep_response_winner_rows(response_route_rows)
     pair_rows = _topos_sweep_report_pair_rows(report)
-    comparison = _mapping_or_empty(report.get("comparison"))
+    original = _mapping_or_empty(report.get("comparison"))
+    comparison = _checked_trace_comparison(original)
     trace_winners = _mapping_or_empty(comparison.get("winners"))
     response_winners = _mapping_or_empty(report.get("response_winners"))
-    selection_profiles = _mapping_or_empty(report.get("selection_profiles"))
+    selection_profiles = (
+        _mapping_or_empty(report.get("selection_profiles")) if comparison is original else {}
+    )
     selection_winners, selection_scores = _report_profile_winners(selection_profiles)
+    selection_scores = {key: value for key, value in selection_scores.items() if selection_winners[key]}
     comparison_rows = [
         row for row in _list_from_sequence(comparison.get("runs")) if isinstance(row, Mapping)
     ]
@@ -5982,11 +6038,11 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
         "selection_grounded_route": selection_winners.get("grounded"),
         "selection_efficiency_route": selection_winners.get("efficiency"),
         "selection_latency_route": selection_winners.get("latency"),
-        "selection_balanced_score": selection_scores.get("balanced", 0.0),
-        "selection_quality_score": selection_scores.get("quality", 0.0),
-        "selection_grounded_score": selection_scores.get("grounded", 0.0),
-        "selection_efficiency_score": selection_scores.get("efficiency", 0.0),
-        "selection_latency_score": selection_scores.get("latency", 0.0),
+        "selection_balanced_score": selection_scores.get("balanced"),
+        "selection_quality_score": selection_scores.get("quality"),
+        "selection_grounded_score": selection_scores.get("grounded"),
+        "selection_efficiency_score": selection_scores.get("efficiency"),
+        "selection_latency_score": selection_scores.get("latency"),
         "best_response_text_quality_score": (
             _stats(row.get("text_quality_score_mean") for row in response_winner_rows)[
                 "max"
@@ -6009,11 +6065,11 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
         ),
         "mode_counts": mode_counts_map,
         "mode_count": len(mode_counts_map),
-        "best_trace_route": trace_winners.get("best_score"),
+        "best_trace_route": trace_winners.get("best_score") if route_scores else None,
         "best_adapter_route": _mapping_or_empty(report.get("adapter_winners")).get(
             "highest_runtime_route_score"
         ),
-        "best_trace_route_score": max(route_scores) if route_scores else 0.0,
+        "best_trace_route_score": max(route_scores, default=None),
         "adapter_runtime_route_score_mean": _stats(
             row.get("runtime_route_score") for row in rows
         )["mean"],

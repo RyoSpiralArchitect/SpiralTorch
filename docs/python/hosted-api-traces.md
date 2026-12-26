@@ -47,9 +47,13 @@ reasoning and tool items are not appended to the answer.
 **Compatibility:** Topos winner `total_tokens` and `latency_ms_mean` can now
 be `None` (JSON/TypeScript `null`) instead of a placeholder zero. Check for
 missing values before formatting or ranking; a measured zero is still valid.
-A latency mean from an older comparison without `latency_ms_count` does not
-establish that every request was measured. Recompute from the original JSONL
-when available rather than filling the missing count.
+For saved sweep comparisons, `latency_ms_count` and `total_tokens_count`
+must cover every request for that counter to qualify. A token total also
+requires an explicit zero `client_error_count`; the most frequent stop reason
+alone cannot rule out transport failures. Composites of an uncertified cost
+are excluded, including saved ranks and profile recommendations. A missing
+best trace score is `None`, not zero. Recompute from the original JSONL
+when available rather than filling missing counts.
 
 Trace files can contain prompts, generated text and identifying metadata.
 Keep them private unless independently reviewed for disclosure.
