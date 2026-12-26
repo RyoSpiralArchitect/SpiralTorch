@@ -88,6 +88,9 @@ total from **both** components when no separate cache usage is present. Estimate
 in telemetry are not costs: if a trace lacks a complete total, the run total is
 `None`. Per-counter summaries still show how many observations were available.
 Matrix report labels are for display only; files in one directory count separately.
+New JSONL events use `spiraltorch.api_llm_trace.v2`. The loader preserves v1
+payloads, but summaries exclude ambiguous v1 totals equal to a partial sum,
+including a lone zero: older writers also emitted those for missing usage.
 
 ## Native Language Models
 

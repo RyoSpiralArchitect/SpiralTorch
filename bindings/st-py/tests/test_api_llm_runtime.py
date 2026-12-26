@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections import namedtuple
+from collections import UserList, namedtuple
 from types import SimpleNamespace
 
 import pytest
@@ -343,6 +343,8 @@ def test_response_sequence_records_and_dump_only_blocks():
         Message("message", "assistant", [dump_only]),
     ]}
     assert st.api_llm_text_from_response(reply) == "OK"
+    hidden = SimpleNamespace(type="reasoning", model_dump=lambda: {"text": "draft"})
+    assert st.api_llm_text_from_response({"output": UserList([hidden, {"text": "OK"}])}) == "OK"
 
 
 def test_usage_prefers_reported_counters_over_default_sdk_attributes():
@@ -399,6 +401,53 @@ def test_trace_costs_require_complete_observations(tmp_path):
     for run in comparison["runs"]:
         assert run["total_tokens"] == {"complete": 6, "zero": 0}.get(run["label"])
     assert comparison["winners"]["lowest_total_tokens"] == "zero"
+
+
+@pytest.mark.parametrize("usage", [{"total_tokens": 0}, {"prompt_tokens": 3, "total_tokens": 3}])
+def test_legacy_partial_usage_is_preserved_but_ambiguous_for_ranking(tmp_path, usage):
+    previous = tmp_path / "previous.jsonl"
+    entry = {
+        "event_type": "ApiLLMTrace", "schema": "spiraltorch.api_llm_trace.v1",
+        "payload": {"text": "OK", "usage": usage},
+    }
+    previous.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    assert st.load_api_llm_trace_events(previous)[0]["usage"] == usage
+    assert st.summarize_api_llm_trace_events(previous)["total_tokens"] is None
+    current = tmp_path / "current.jsonl"
+    st.write_api_llm_trace_jsonl([entry["payload"]], current)
+    assert st.load_api_llm_trace_events(current)[0]["schema"] == "spiraltorch.api_llm_trace.v2"
+    assert st.summarize_api_llm_trace_events(current)["total_tokens"] == usage["total_tokens"]
+
+
+def test_sweep_and_matrix_do_not_rank_missing_cost_as_zero(tmp_path):
+    from spiraltorch import api_llm_runtime as runtime
+
+    def row(label, observed, mean):
+        return {
+            "label": label, "count": 2,
+            "total_tokens": {"count": observed, "mean": mean},
+            "latency_ms": {"count": observed, "mean": mean},
+        }
+
+    partial = [row("missing", 0, 0), row("partial", 1, 2)]
+    assert runtime._topos_sweep_response_winners(partial)["lowest_total_tokens"] is None
+    complete = partial + [row("observed", 2, 6)]
+    winners = runtime._topos_sweep_response_winners(complete)
+    assert winners["lowest_total_tokens"] == winners["lowest_latency_ms"] == "observed"
+    report = runtime._topos_sweep_report_row("one", tmp_path, {"response_route_rows": partial})
+    assert report["lowest_response_total_tokens"] is None
+    assert report["lowest_response_latency_ms"] is None
+
+    path = tmp_path / "matrix.json"
+    path.write_text(json.dumps({"comparison": {"runs": [
+        {"label": "missing", "total_tokens": None}, {"label": "zero", "total_tokens": 0},
+    ]}}), encoding="utf-8")
+    rows = {r["label"]: r for r in st.compare_api_llm_matrix_reports(path)["routes"]}
+    assert rows["missing"]["total_tokens_count"] == 0
+    assert rows["zero"]["total_tokens_count"] == 1
+    for stat in ("mean", "min", "max"):
+        assert rows["missing"][f"total_tokens_{stat}"] is None
+        assert rows["zero"][f"total_tokens_{stat}"] == 0.0
 
 
 def test_api_llm_text_from_responses_skips_text_config_object() -> None:
