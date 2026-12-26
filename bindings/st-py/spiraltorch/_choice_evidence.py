@@ -31,10 +31,12 @@ def _answer_family(response: Any) -> str | None:
             return alias is None or alias == text
         # Responses.text describes output formatting, not a second answer.
         # Keep rejecting competing answer fields, including nested text.
-        if not responses or any(get(alias, k) is not None for k in ("text", "output_text", "content")):
+        if not responses or any(get(alias, k) is not None for k in (
+            "text", "output_text", "content", "message", "output", "choices", "refusal",
+        )):
             return False
         if isinstance(alias, Mapping):
-            return not alias or "format" in alias or "verbosity" in alias
+            return set(alias) <= {"format", "verbosity"}
         return type(alias).__name__ == "ResponseTextConfig" or hasattr(alias, "format")
 
     def valid(item: Any) -> bool:
@@ -86,7 +88,11 @@ def _answer_family(response: Any) -> str | None:
             return "messages"
         return None
 
-    if get(response, "status") != "completed":
+    if (
+        get(response, "status") != "completed"
+        or get(response, "role", "assistant") != "assistant"
+        or get(response, "type") not in (None, "response", "message", "output_text")
+    ):
         return None
     if output is None:
         return "responses" if matches(direct, responses=True) else None

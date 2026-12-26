@@ -421,6 +421,42 @@ def test_preflight_suppressed_context_and_failed_fusion_isolation():
     assert result.traces[0].prompt == st.choice_orbit_prompts("?", ["x", "y"])[0]
 
 
+@pytest.mark.parametrize("queued", [False, True])
+def test_choice_preflight_preserves_single_pass_gradient(queued):
+    rt = runtime()
+    sent = []
+
+    def invoke(prompt):
+        sent.append(prompt)
+        return completed(_PAIR)
+
+    context = {"gradient": iter([1.0, 2.0, 3.0, 4.0])}
+    if queued:
+        rt.pipeline.add_partial(context)
+    result = rt.call_choice_orbit(
+        invoke, "?", ["x", "y"], max_calls=2,
+        runtime_adapter=None if queued else {"context_partial": context},
+    )
+    assert len(sent) == len(rt.traces) == len(result.traces) == 2
+    assert [len(t.inference.fusion["sources"]) for t in result.traces] == (
+        [2, 1] if queued else [2, 2]
+    )
+
+
+@pytest.mark.parametrize("extra", [
+    {"type": "refusal"}, {"role": "user"}, {"type": "function_call"},
+    {"text": {"format": {}, "message": {"content": _REVERSED}}},
+    {"text": SimpleNamespace(format={}, message={"content": _REVERSED})},
+])
+def test_choice_rejects_explicit_non_answers_in_direct_responses(extra):
+    rt = runtime()
+    reply = {**completed(_PAIR), **extra}
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert len(rt.traces) == 1
+    assert rt.traces[0].response_metadata["choice_orbit"]["answer_family"] is None
+
+
 def test_trace_jsonl_replay_binds_run_display_prompt_endpoint_and_text(tmp_path):
     choices = ["x", "y"]
     adapter = {"context_partial": {"metrics": {"speed": 0.4}}}

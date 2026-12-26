@@ -1839,7 +1839,7 @@ def _runtime_call_inputs(
         if context:
             bundles.append(_context_bundle_from_mapping(context))
     request.update(overrides)
-    return bundles, request
+    return [bundle._replayable() for bundle in bundles], request
 
 
 def _call_model(
@@ -4578,6 +4578,8 @@ def run_api_llm_prompt_suite_matrix(
     resolved_gradient_dim = _api_llm_gradient_dim(z_state, gradient_dim)
     provider_map = dict(providers or {})
     model_map = dict(models or {})
+    # Keep adapter defaults separate: suite and per-route kwargs still override them.
+    shared, defaults = _runtime_call_inputs(context_partials, runtime_adapter, {})
     request_kwargs_map = dict(request_kwargs or {})
     out_dir = Path(jsonl_dir) if jsonl_dir is not None else None
     if out_dir is not None:
@@ -4611,8 +4613,8 @@ def run_api_llm_prompt_suite_matrix(
             gradient_dim=resolved_gradient_dim,
             gradient_alignment=gradient_alignment,
             jsonl_out=jsonl_out,
-            context_partials=context_partials,
-            runtime_adapter=runtime_adapter,
+            context_partials=shared,
+            runtime_adapter={"request": defaults},
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,
             clear=clear,
@@ -6004,6 +6006,7 @@ def run_api_llm_topos_sweep(
     prompt_list = list(prompts)
     resolved_gradient_dim = _api_llm_gradient_dim(z_state, gradient_dim)
     entries = _topos_sweep_entries(topos_profiles, labels=labels)
+    shared, _ = _runtime_call_inputs(context_partials, None, {})
     request_kwargs_map = dict(request_kwargs or {})
     out_dir = Path(jsonl_dir) if jsonl_dir is not None else None
     if out_dir is not None:
@@ -6049,7 +6052,7 @@ def run_api_llm_topos_sweep(
             gradient_dim=resolved_gradient_dim,
             gradient_alignment=gradient_alignment,
             jsonl_out=jsonl_out,
-            context_partials=context_partials,
+            context_partials=shared,
             runtime_adapter=adapter,
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,

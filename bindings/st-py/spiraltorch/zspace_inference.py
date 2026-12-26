@@ -1782,6 +1782,16 @@ class ZSpacePartialBundle:
     telemetry: Mapping[str, Any] | None = None
     gradient_basis: str | None = None
 
+    def _replayable(self) -> ZSpacePartialBundle:
+        """Snapshot single-pass metrics before validation, formatting or fusion."""
+        streams = {
+            key: _metric_input(value)
+            for key, value in self.metrics.items()
+            if isinstance(value, Iterable)
+            and not isinstance(value, (MappingABC, SequenceABC, memoryview))
+        }
+        return replace(self, metrics={**self.metrics, **streams}) if streams else self
+
     def resolved(self) -> dict[str, Any]:
         """Return canonical metrics and any Rust-preserved gradient basis."""
 
@@ -2733,6 +2743,7 @@ class ZSpaceInferencePipeline:
                 telemetry=telemetry,
                 gradient_basis=gradient_basis,
             )
+        bundle = bundle._replayable()
         self._partials.append(bundle)
         return bundle
 
