@@ -836,32 +836,33 @@ def _first_choice(response: Any) -> Any:
     return None
 
 
-def _response_output_text(response: Any) -> str:
-    output_text = _content_text(_value(response, "output_text"))
-    if output_text:
-        return output_text
-
-    output = _value(response, "output")
-    if isinstance(output, Sequence) and not isinstance(output, (str, bytes, bytearray)):
-        chunks: list[str] = []
-        for item in output:
-            text = _content_text(_value(item, "text"))
+def _response_message_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, Sequence) and not isinstance(item, (bytes, bytearray)):
+        return "".join(_response_message_text(part) for part in item)
+    if _value(item, "type") not in (None, "message", "output_text", "text"):
+        return ""
+    if _value(item, "role") not in (None, "assistant"):
+        return ""
+    for key in ("text", "output_text", "content"):
+        part = _value(item, key)
+        if part is not None and part is not item:
+            text = _response_message_text(part)
             if text:
-                chunks.append(text)
-                continue
-            content = _value(item, "content")
-            text = _content_text(content)
-            if text:
-                chunks.append(text)
-        if chunks:
-            return "".join(chunks)
+                return text
     return ""
 
 
 def api_llm_text_from_response(response: Any) -> str:
-    """Extract the primary text from common hosted-LLM response shapes."""
+    """Extract message text, not reasoning or tool items in Responses output."""
 
-    text = _response_output_text(response)
+    output = _value(response, "output")
+    if isinstance(output, Sequence) and not isinstance(output, (str, bytes, bytearray)) and output:
+        # A non-message item can also have text/content. Do not fall back to
+        # concatenated fields when only non-message output was returned.
+        return _response_message_text(output)
+    text = _content_text(_value(response, "output_text"))
     if text:
         return text
 

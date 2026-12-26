@@ -310,6 +310,25 @@ def test_usage_missing_counters_and_alias_precedence():
     assert usage({"usage": dict(raw, total_tokens=0, total=17)})["total_tokens"] == 0
 
 
+@pytest.mark.parametrize("shape", [dict, SimpleNamespace])
+def test_response_output_keeps_only_assistant_text(shape):
+    hidden = shape(type="reasoning_text", text="draft")
+    not_messages = [
+        shape(type="reasoning", content=[hidden]),
+        shape(type="function_call", text="call"),
+        shape(type="message", role="user", content="not an answer"),
+    ]
+    assert st.api_llm_text_from_response(shape(output=not_messages, text="config")) == ""
+    message = shape(type="message", role="assistant", content=[
+        shape(type="output_text", text="blue"), hidden, shape(type="output_text", text=" tide"),
+    ])
+    reply = shape(output=not_messages + [message, shape(content="!")])
+    assert st.api_llm_text_from_response(reply) == "blue tide!"
+    trace = st.api_llm_trace_from_response(reply)
+    assert trace.text == "blue tide!"
+    assert trace.telemetry["api_llm.response_chars"] == len(trace.text)
+
+
 def test_api_llm_text_from_responses_skips_text_config_object() -> None:
     class ResponseTextConfig:
         def __str__(self) -> str:
