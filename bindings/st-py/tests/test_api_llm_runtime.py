@@ -1828,6 +1828,38 @@ def test_run_api_llm_prompt_suite_creates_runtime(tmp_path) -> None:
     assert result["jsonl"] == str(path)
 
 
+def test_matrix_reuses_single_pass_adapter_and_respects_route_overrides():
+    calls = []
+
+    def send(prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        return {"output_text": "ok", "status": "completed"}
+
+    st.run_api_llm_prompt_suite_matrix(
+        ["test"], {"a": send, "b": send, "c": send},
+        z_state=[0.2, -0.1, 0.4, 0.05], create_session=False,
+        runtime_adapter=iter([{"request": {"temperature": 0, "limit": 1}}]),
+        request_kwargs={"c": {"temperature": 0.5}}, limit=3,
+    )
+    assert calls == [("test", {"temperature": t, "limit": 3}) for t in (0, 0, 0.5)]
+
+
+def test_matrix_reuses_nested_single_pass_context():
+    sent = []
+
+    def send(prompt):
+        sent.append(prompt)
+        return {"output_text": "ok", "status": "completed"}
+
+    st.run_api_llm_prompt_suite_matrix(
+        ["test"], {"a": send, "b": send},
+        z_state=[0.2, -0.1, 0.4, 0.05], create_session=False,
+        context_partials=iter([{"speed": 0.5, "gradient": iter([1, 2, 3, 4])}]),
+        context_prompt=True,
+    )
+    assert len(sent) == 2 and sent[0] == sent[1] and sent[0] != "test"
+
+
 def test_run_api_llm_prompt_suite_matrix_compares_providers(tmp_path) -> None:
     calls: list[tuple[str, str, str]] = []
 

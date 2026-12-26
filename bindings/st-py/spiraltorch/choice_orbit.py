@@ -302,12 +302,15 @@ def _run_choice_orbit(
         {"output_text": "{}", "status": "completed"}, gradient_dim=runtime.gradient_dim,
     )])
     prompts = _effective_prompts(views, bundles, context_prompt)
+    runtime_model = runtime.model
     if isinstance(invoke, _HostedInvoke):
         endpoint = invoke.family
-        send, model = invoke.prepare_orbit(request, runtime.model)
+        send, model = invoke.prepare_orbit(request, runtime_model)
+        requested = model
     else:
         endpoint = "callback"
-        model = _call_model(invoke, request, runtime.model)
+        model = _call_model(invoke, request, runtime_model)
+        requested = request.get("model")
 
         def send(prompt: str) -> Any:
             return invoke(prompt, **request)
@@ -322,7 +325,8 @@ def _run_choice_orbit(
         trace = runtime.record_response(
             response, prompt=prompt, model=model, context_partials=bundles, latency_ms=latency_ms,
             _choice_receipt=receipt(
-                response, prompt, run=run, endpoint=endpoint, model=model,
+                response, prompt, run=run, endpoint=endpoint, model=requested,
+                runtime_model=runtime_model,
                 view=index, planned=len(prompts), mirrored=mirrored,
             ),
         )

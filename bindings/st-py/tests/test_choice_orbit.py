@@ -392,6 +392,68 @@ def test_orbit_adapter_one_attempt_even_when_default_is_permissive(factory, fami
         assert evidence["observed_model"] == "resolved"
 
 
+@pytest.mark.parametrize("reply", [
+    {**_chat(), "type": "refusal"}, {**_messages(), "type": "refusal"},
+    _chat(type="refusal"), _chat_choice(type="refusal"),
+])
+def test_choice_non_answer_across_families(reply):
+    rt = runtime()
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert len(rt.traces) == 1
+    assert rt.summary()["refusal_count"] == 1
+    assert rt.summary()["completed_count"] == 0
+
+
+def test_choice_nested_refusal_not_counted_as_completed():
+    rt = runtime()
+    message = _response_message(content=[
+        {"type": "output_text", "text": _PAIR}, {"type": "refusal", "refusal": "no"},
+    ])
+    reply = {**completed(_PAIR), "output": [message]}
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert rt.summary()["refusal_count"] == 1
+    assert rt.summary()["completed_count"] == 0
+
+
+def test_choice_explicit_truncation_not_hidden_by_refusal():
+    rt = runtime()
+    reply = _chat(refusal="declined")
+    reply["choices"][0]["finish_reason"] = "length"
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert rt.traces[0].finish_reason == "length"
+    assert rt.summary()["incomplete_count"] == 1
+
+
+def test_choice_retained_single_use_context_survives_direct_recording():
+    rt = runtime()
+    rt.record_response(
+        completed(_PAIR), context_partials={"gradient": iter([1., 2., 3., 4.])}, clear=False,
+    )
+    answer = rt.call_choice_orbit(lambda _: completed(_PAIR), "?", ["x", "y"], max_calls=2)
+    assert [len(t.inference.fusion["sources"]) for t in answer.traces] == [3, 1]
+
+
+def test_choice_callback_reports_only_explicitly_requested_model():
+    def invoke(prompt, *, model="B"):
+        return {**completed(_PAIR), "model": model}
+
+    rt = runtime()
+    rt.model = "A"
+    for request in ({}, {"model": "A"}):
+        answer = rt.call_choice_orbit(
+            invoke, "?", ["x", "y"], max_calls=2, runtime_adapter={"request": request},
+        )
+        for trace in answer.traces:
+            info = trace.response_metadata["choice_orbit"]
+            assert info["requested_model"] == request.get("model")
+            assert info["observed_model"] == request.get("model", "B")
+            assert info["runtime_model"] == trace.model == "A"
+        assert st.ApiLLMChoiceOrbit.from_traces("?", ["x", "y"], answer.traces).scores == answer.scores
+
+
 def test_changes_in_observed_model_or_family_stop_even_with_fixed_runtime_label():
     for other in (completed(_PAIR), {**completed(_PAIR), "model": "other"}, {**_chat(), "model": "v1"}):
         rt = runtime()
@@ -419,6 +481,42 @@ def test_preflight_suppressed_context_and_failed_fusion_isolation():
     )
     assert result.traces[0].inference.fusion["sources"][0]["status"] == "suppressed"
     assert result.traces[0].prompt == st.choice_orbit_prompts("?", ["x", "y"])[0]
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_choice_preflight_preserves_single_pass_gradient(queued):
+    rt = runtime()
+    sent = []
+
+    def invoke(prompt):
+        sent.append(prompt)
+        return completed(_PAIR)
+
+    context = {"gradient": iter([1.0, 2.0, 3.0, 4.0])}
+    if queued:
+        rt.pipeline.add_partial(context)
+    result = rt.call_choice_orbit(
+        invoke, "?", ["x", "y"], max_calls=2,
+        runtime_adapter=None if queued else {"context_partial": context},
+    )
+    assert len(sent) == len(rt.traces) == len(result.traces) == 2
+    assert [len(t.inference.fusion["sources"]) for t in result.traces] == (
+        [2, 1] if queued else [2, 2]
+    )
+
+
+@pytest.mark.parametrize("extra", [
+    {"type": "refusal"}, {"role": "user"}, {"type": "function_call"},
+    {"text": {"format": {}, "message": {"content": _REVERSED}}},
+    {"text": SimpleNamespace(format={}, message={"content": _REVERSED})},
+])
+def test_choice_rejects_explicit_non_answers_in_direct_responses(extra):
+    rt = runtime()
+    reply = {**completed(_PAIR), **extra}
+    with pytest.raises(ValueError, match="envelope"):
+        rt.call_choice_orbit(lambda _: reply, "?", ["x", "y"], max_calls=2)
+    assert len(rt.traces) == 1
+    assert rt.traces[0].response_metadata["choice_orbit"]["answer_family"] is None
 
 
 def test_trace_jsonl_replay_binds_run_display_prompt_endpoint_and_text(tmp_path):
