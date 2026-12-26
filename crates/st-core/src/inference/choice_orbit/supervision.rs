@@ -106,8 +106,16 @@ impl ChoiceOrbitSupervision {
             .plan
             .offsets(logits, ChoiceInput::Logits, &roots, &mean);
         let dispersion = variance(&offsets, 1.);
-        let norm = sum(mean.iter().map(|x| x * x)).sqrt();
-        let correct = mean[target] / norm;
+        // Delay division by the view count. Even for exactly representable
+        // roots the mean norm (e.g. 3/5) can round before cancellation.
+        let n = roots.len() as f64;
+        let total: Vec<_> = (0..mean.len())
+            .map(|i| sum(roots.iter().map(|r| r[i])))
+            .collect();
+        let squared = sum(total.iter().map(|x| x * x));
+        let length = squared.sqrt();
+        let norm = length / n;
+        let correct = total[target] / length;
         // 1 - correct = (1 - correct^2) / (1 + correct). Sum the tail
         // explicitly to retain both loss and gradient near a confident hit.
         let scaled_tail = |scale: f64| {
@@ -138,8 +146,10 @@ impl ChoiceOrbitSupervision {
         let penalty = weighted_dispersion + weighted_alignment;
         let logit_gradient = if backward {
             // A vanishing target root also affects the non-target slots.
-            let weighted_correct = if correct < f64::MIN_POSITIVE && self.alignment > 1.0 {
-                roots
+            let weight = if self.alignment == 0. {
+                self.consistency
+            } else if correct < f64::MIN_POSITIVE && self.alignment > 1.0 {
+                let weighted_correct = roots
                     .iter()
                     .zip(self.plan.orders())
                     .zip(logits)
@@ -148,19 +158,24 @@ impl ChoiceOrbitSupervision {
                     })
                     .sum::<f64>()
                     / roots.len() as f64
-                    / norm
+                    / norm;
+                self.consistency - weighted_correct / (2. * norm * norm)
             } else {
-                self.alignment * correct
+                // c - a * target * n^2 / (2 * length^3), retaining the
+                // low part of the second product when the terms cancel.
+                let denom = 2. * squared * length;
+                let factor = total[target] * n * n;
+                let product = self.alignment * factor;
+                (self.consistency.mul_add(denom, -product)
+                    - self.alignment.mul_add(factor, -product))
+                    / denom
             };
             // Modulo each row's radial direction, the derivative of
             // 1 - mean[target]/norm is a multiple of the agreement residual
             // plus a target impulse. Combine equal directions before applying
             // the Jacobian; project the impulse separately to preserve small
             // label signals in the presence of a large radial term.
-            let weight = self.consistency - weighted_correct / (2. * norm * norm);
-            let mut result = self
-                .plan
-                .root_pullback(logits, &roots, |v, i, _| weight * offsets[v][i]);
+            let mut result = self.plan.agreement_pullback(logits, &roots, weight);
             if self.alignment != 0. {
                 let label = self.plan.root_pullback(logits, &roots, |_, i, _| {
                     if i == target {

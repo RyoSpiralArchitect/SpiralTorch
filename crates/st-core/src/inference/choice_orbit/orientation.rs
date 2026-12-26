@@ -33,6 +33,7 @@ impl ChoiceOrbit {
     pub(super) fn orientation_contrast(
         &self,
         roots: &[Vec<f64>],
+        offsets: &[Vec<f64>],
         pooled: Option<usize>,
     ) -> Option<OrientationContrast> {
         let n = self.orders[0].len();
@@ -43,7 +44,7 @@ impl ChoiceOrbit {
         // Each (orientation, first ID) must occur exactly once.
         let mut seen = [[false; MAX_ORBIT_SIZE]; 2];
         let mut groups = [Vec::with_capacity(n), Vec::with_capacity(n)];
-        for (order, root) in self.orders.iter().zip(roots) {
+        for (view, order) in self.orders.iter().enumerate() {
             let start = order[0];
             let direction = (n + order[1] - start) % n;
             if direction != 1 && direction != n - 1 {
@@ -59,12 +60,14 @@ impl ChoiceOrbit {
                 return None;
             }
             seen[group][start] = true;
-            groups[group].push(root.clone());
+            groups[group].push(view);
         }
         let [(a, forward, d1), (b, reverse, d2)] = groups.map(|group| {
-            let mean = average(&group, |x| x);
-            let d = spread(&group, &mean);
-            let winner = decide(&project(&mean).0).0;
+            let values: Vec<_> = group.iter().map(|&v| roots[v].clone()).collect();
+            let residuals: Vec<_> = group.iter().map(|&v| offsets[v].clone()).collect();
+            let mean = average(&residuals, |x| x);
+            let d = spread(&residuals, &mean);
+            let winner = decide(&project(&average(&values, |x| x)).0).0;
             (mean, winner, d)
         });
         let between = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f64>() / 4.0;

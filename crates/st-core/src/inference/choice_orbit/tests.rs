@@ -23,6 +23,51 @@ fn point(i: usize) -> [f64; 6] {
 }
 
 #[test]
+fn weighted_tangent_preserves_close_views_among_distant_ones() {
+    let plan = ChoiceOrbit::cyclic(3).unwrap();
+    let d = 2f64.powi(-54);
+    let rows = [
+        vec![0., 0., -2000.],
+        vec![-d, -2000., 0.],
+        vec![0., -2000., -2000.],
+    ];
+    let loss = ChoiceOrbitSupervision::new(plan, 72. / d, 0.).unwrap();
+    let g = loss.evaluate(&rows, 0).unwrap().logit_gradient;
+    // View 2 lies on a disjoint support; only view 1 contributes.
+    close(g[0][0], -1.);
+    close(g[0][1], 1.);
+    assert_eq!(g[0][2], 0.);
+    let (_, unweighted) = loss.plan().consistency(&rows).unwrap();
+    close(unweighted[0][0] * loss.consistency(), -1.);
+}
+
+#[test]
+fn weighted_alignment_cancels_agreement_before_normalizing_the_mean() {
+    let plan = ChoiceOrbit::new(vec![vec![0, 1, 2, 3, 4, 5]; 5]).unwrap();
+    let rows = displayed(&plan, &[FOUR_WAY, point(3), point(3), point(4), point(5)]);
+    // The total root norm is exactly 3, but the mean norm 3/5 rounds.
+    let scale = 2f64.powi(56);
+    let loss = ChoiceOrbitSupervision::new(plan, 25. * scale, 54. * scale).unwrap();
+    let g = loss.evaluate(&rows, 4).unwrap().logit_gradient;
+    assert_eq!(g[0], [0.; 6]);
+}
+
+#[test]
+fn mirrored_orbits_keep_sub_ulp_orientation_differences() {
+    let plan = ChoiceOrbit::dihedral(3).unwrap();
+    for changed in [1, 3] {
+        let mut rows = vec![vec![0.; 3]; 6];
+        for row in &mut rows[..changed] {
+            row[0] = 2f64.powi(-54);
+        }
+        let r = plan.readout(&rows, ChoiceInput::Logits).unwrap();
+        let c = r.orientation.unwrap();
+        assert!(r.dispersion > 0.);
+        close((c.within + c.between) / r.dispersion, 1.);
+    }
+}
+
+#[test]
 fn weighted_mixed_tangents_are_independent_of_display_slot() {
     let plan = ChoiceOrbit::cyclic(6).unwrap();
     let logits = displayed(

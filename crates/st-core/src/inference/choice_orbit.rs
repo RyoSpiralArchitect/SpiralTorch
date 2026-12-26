@@ -197,10 +197,10 @@ impl ChoiceOrbit {
             arithmetic_selected: decide(&arithmetic).0,
             arithmetic,
             point_mass_votes: self.point_mass_votes(rows, input),
-            orientation: self.orientation_contrast(&roots, selected),
+            orientation: self.orientation_contrast(&roots, &offsets, selected),
             dispersion,
             logit_gradient: (input == ChoiceInput::Logits)
-                .then(|| self.pullback(rows, &roots, &offsets)),
+                .then(|| self.agreement_pullback(rows, &roots, 1.)),
             coherence,
         })
     }
@@ -239,7 +239,7 @@ impl ChoiceOrbit {
         let offsets = self.offsets(logits, ChoiceInput::Logits, &roots, &mean);
         Ok((
             variance(&offsets, 1.),
-            self.pullback(logits, &roots, &offsets),
+            self.agreement_pullback(logits, &roots, 1.),
         ))
     }
 
@@ -283,15 +283,6 @@ impl ChoiceOrbit {
         Ok(roots)
     }
 
-    fn pullback(
-        &self,
-        logits: &[Vec<f64>],
-        roots: &[Vec<f64>],
-        offsets: &[Vec<f64>],
-    ) -> Vec<Vec<f64>> {
-        self.root_pullback(logits, roots, |v, id, _| offsets[v][id])
-    }
-
     // d sqrt(softmax(z)) removes the radial component. The callback gives
     // half the root cotangent before the mean reduction over views.
     fn root_pullback(
@@ -315,16 +306,21 @@ impl ChoiceOrbit {
                 // contribution before the dot product, so tied saturated
                 // peaks cannot amplify a one-ulp error in the root norm.
                 let reference = half(view, p, root[p]);
-                let centered = |i, x| half(view, i, x) - reference * (x / root[p]);
+                let mut centered = [0.; MAX_ORBIT_SIZE];
+                for (i, &x) in root.iter().enumerate() {
+                    if i != p {
+                        centered[i] = half(view, i, x) - reference * (x / root[p]);
+                    }
+                }
                 let radial = sum(root
                     .iter()
                     .enumerate()
-                    .map(|(i, &x)| product(i, centered(i, x))));
+                    .map(|(i, _)| product(i, centered[i])));
                 let mut gradient = [0.; MAX_ORBIT_SIZE];
                 for (id, &x) in root.iter().enumerate() {
                     // Normalize before multiplying by the possibly tiny root.
                     // Otherwise subnormal products round twice.
-                    gradient[id] = product(id, (centered(id, x) - radial * x) / roots.len() as f64);
+                    gradient[id] = product(id, (centered[id] - radial * x) / roots.len() as f64);
                 }
                 // Adding the same logit shift to a row cannot change the loss.
                 // Recover a saturated peak without subtracting nearly equal terms.

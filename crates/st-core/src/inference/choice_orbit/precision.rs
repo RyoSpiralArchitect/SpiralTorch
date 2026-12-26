@@ -65,6 +65,55 @@ pub(super) fn close_root_difference(
 }
 
 impl ChoiceOrbit {
+    // Project before averaging. A distant third view can round a real
+    // difference between two almost identical views out of the mean.
+    pub(super) fn agreement_pullback(
+        &self,
+        rows: &[Vec<f64>],
+        roots: &[Vec<f64>],
+        scale: f64,
+    ) -> Vec<Vec<f64>> {
+        let canonical: Vec<_> = rows
+            .iter()
+            .zip(&self.orders)
+            .map(|(row, order)| {
+                let mut z = vec![0.; order.len()];
+                for (&id, &value) in order.iter().zip(row) {
+                    z[id] = value;
+                }
+                z
+            })
+            .collect();
+        let peaks: Vec<_> = roots
+            .iter()
+            .map(|x| (0..x.len()).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap())
+            .collect();
+        self.root_pullback(rows, roots, |v, i, xi| {
+            let p = peaks[v];
+            if i == p || scale == 0. {
+                return 0.;
+            }
+            let ratio = xi / roots[v][p];
+            let z = &canonical[v];
+            // Modulo the radial direction, x_i - y_i becomes
+            // y_p * x_i/x_p - y_i. Recover near ties from log ratios.
+            let tangent = sum(roots.iter().zip(&canonical).map(|(y, other)| {
+                let a = y[p] * ratio;
+                let b = y[i];
+                if a == 0. || b == 0. || (a - b).abs() >= 0.125 * a.max(b) {
+                    return a - b;
+                }
+                let d = 0.5 * gap(z[i], z[p], other[i], other[p]);
+                if d > 0. {
+                    -a * (-d).exp_m1()
+                } else {
+                    b * d.exp_m1()
+                }
+            }));
+            scale * tangent / roots.len() as f64
+        })
+    }
+
     /// Root residuals shared by inference, consistency and supervised loss.
     /// Use a common origin for near-coincident coordinates: their accurately
     /// computed differences can be representable even when the roots tie.
