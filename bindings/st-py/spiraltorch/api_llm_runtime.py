@@ -5536,11 +5536,17 @@ def _topos_sweep_selection_contract(
     return result
 
 
-def _topos_sweep_report_or_self(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+def _topos_sweep_report_or_self(
+    payload: Mapping[str, Any], *, for_rewards: bool,
+) -> Mapping[str, Any]:
     if payload.get("kind") == "spiraltorch.api_llm_topos_sweep":
         return api_llm_topos_sweep_report(payload)
     comparison = _mapping_or_empty(payload.get("comparison"))
     if _checked_trace_comparison(comparison) is not comparison:
+        if not for_rewards:
+            # Selection resolves the policy's own rewards. It can still
+            # attach the adapter, but not a stale selection row.
+            return {**payload, "selection_rows": []}
         # A compact report can contain only the first few responses.
         # Its selection rows embed the old scores, and cannot be repaired
         # from those previews before calling the Rust reward contract.
@@ -5567,7 +5573,7 @@ def api_llm_topos_sweep_route_rewards(
 ) -> list[dict[str, Any]]:
     """Convert a topos sweep report into bounded route rewards for stAgent."""
 
-    report = _topos_sweep_report_or_self(report)
+    report = _topos_sweep_report_or_self(report, for_rewards=True)
     rows = [
         row
         for row in _list_from_sequence(report.get("selection_rows"))
@@ -5659,7 +5665,10 @@ def api_llm_topos_route_policy_selection(
         raise ValueError("policy does not contain a selected topos route label")
     label_value = str(selected_label)
 
-    report_map = _topos_sweep_report_or_self(report) if isinstance(report, Mapping) else {}
+    report_map = (
+        _topos_sweep_report_or_self(report, for_rewards=False)
+        if isinstance(report, Mapping) else {}
+    )
     selection_row = _topos_row_by_label(report_map.get("selection_rows"), label_value)
     adapter_row = _topos_row_by_label(report_map.get("adapter_rows"), label_value)
     response_route_row = _topos_row_by_label(

@@ -58,7 +58,9 @@ when available rather than filling missing counts.
 Do not train from cached selection rows that include these old composites.
 The rewards API raises `ValueError` on such compact reports. Pass the original
 sweep to `api_llm_topos_sweep_report` first; its previews alone cannot recover
-the missing observations.
+the missing observations. Reusing an already trained policy does not need
+these cached scores: route selection returns the policy's own reward and
+omits the uncertified `selection_row`.
 
 Trace files can contain prompts, generated text and identifying metadata.
 Keep them private unless independently reviewed for disclosure.

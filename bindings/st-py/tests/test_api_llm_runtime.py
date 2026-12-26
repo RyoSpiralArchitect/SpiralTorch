@@ -843,9 +843,10 @@ def test_sdk_wire_nested_details_stay_with_their_own_output_across_reordering():
 
 
 def test_sdk_wire_reason_precedence_is_independent_of_position_grouping():
-    tail = {"finish_reason": "length"}
+    tail = {"id": "tail", "finish_reason": "length"}
     reply = SimpleNamespace(
-        output=[{}, tail], model_dump=lambda: {"output": [{"status": "failed"}, tail]},
+        output=[{"id": "first"}, tail],
+        model_dump=lambda: {"output": [{"id": "first", "status": "failed"}, tail]},
     )
     assert st.api_llm_trace_from_response(reply).finish_reason == "length"
 
@@ -887,6 +888,13 @@ def test_sdk_wire_legacy_sweep_must_not_train_from_an_obsolete_composite():
     ])
     with pytest.raises(ValueError, match="regenerate.*sweep"):
         st.api_llm_topos_sweep_route_rewards(old, profile="latency")
+    policy = {"selected_label": "r", "route_rewards": rewards}
+    selected = st.api_llm_topos_route_policy_selection(policy, report=old)
+    assert selected["selected_reward"] == rewards[0]["reward"]
+    assert selected["selected_label"] == "r"
+    assert selected["selection_row"] is None
+    clean = st.api_llm_topos_route_policy_selection(policy, report=fresh)
+    assert clean["selection_row"] == fresh["selection_rows"][0]
 
 
 def test_sdk_wire_report_comparison_never_resurrects_a_rejected_score(tmp_path):
