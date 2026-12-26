@@ -5302,6 +5302,61 @@ declare module "spiraltorch-wasm" {
         timbre_spread?: number | null;
     };
 
+    export type ChoiceOrbitRequest = {
+        rows: number[][];
+        orders?: number[][] | null;
+        input?: "weights" | "logits";
+        logits?: never;
+        target?: never;
+        alignment?: never;
+        consistency?: never;
+    };
+
+    export type ChoiceOrbitReadout = {
+        contract_version: "spiraltorch.choice_orbit.v1";
+        semantic_owner: "st-core::inference::choice_orbit";
+        input: "weights" | "logits";
+        orders: number[][];
+        balanced: boolean;
+        probabilities: number[];
+        selected: number | null;
+        margin: number;
+        arithmetic: number[];
+        arithmetic_selected: number | null;
+        point_mass_votes: number[] | null;
+        orientation: {
+            forward_selected: number | null;
+            reverse_selected: number | null;
+            stable_selected: number | null;
+            within: number;
+            between: number;
+        } | null;
+        dispersion: number;
+        logit_gradient: number[][] | null;
+        coherence: Omit<ZSpaceCoherenceProjection, "execution_client" | "partial"> & {
+            partial: Partial<Record<string, number>>;
+        };
+    };
+
+    export type ChoiceOrbitPenaltyRequest = {
+        logits: number[][];
+        rows?: never;
+        input?: never;
+        orders?: number[][] | null;
+        target: number;
+        consistency: number;
+        alignment: number;
+    };
+
+    export type ChoiceOrbitPenalty = {
+        contract_version: "spiraltorch.choice_orbit_penalty.v1";
+        semantic_owner: "st-core::inference::choice_orbit";
+        dispersion: number;
+        target_hellinger: number;
+        penalty: number;
+        logit_gradient: number[][];
+    };
+
     export type ZSpaceCoherenceProjectionConfig = {
         speed_gain?: number;
         stability_gain?: number;
@@ -6581,6 +6636,12 @@ declare module "spiraltorch-wasm" {
     export function zspaceMetricGradientProjectionObject(
         request: ZSpaceMetricGradientProjectionRequest,
     ): ZSpaceMetricGradientProjection;
+    export function choiceOrbitOrders(size: number): number[][];
+    export function dihedralChoiceOrbitOrders(size: number): number[][];
+    export function zspaceChoiceOrbitJson(requestJson: string): string;
+    export function zspaceChoiceOrbitObject(request: ChoiceOrbitRequest): ChoiceOrbitReadout;
+    export function choiceOrbitPenaltyJson(requestJson: string): string;
+    export function choiceOrbitPenaltyObject(request: ChoiceOrbitPenaltyRequest): ChoiceOrbitPenalty;
     export function zspaceCoherenceProjectJson(requestJson: string): string;
     export function zspaceCoherenceProjectObject(
         request: ZSpaceCoherenceProjectionRequest,
