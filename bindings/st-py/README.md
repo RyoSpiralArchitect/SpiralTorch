@@ -79,6 +79,7 @@ or [direct Rust use](https://github.com/RyoSpiralArchitect/SpiralTorch#native-au
 - [Geometric byte language models](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/byte-language-models.md): Rust-owned QKV learning, four metrics, query routing, and exact model resume.
 - [Paired byte-corpus studies](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/byte-corpus-studies.md): the shared experiment runner and geometry-control preparation, available from 0.4.31.
 - [DLPack interoperability](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/dlpack_interop.md): ownership and copy policies for tensor exchange.
+- [Hosted model traces](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/hosted-api-traces.md): distinguish observed tokens, missing usage and estimates.
 
 ## Native Language Models
 

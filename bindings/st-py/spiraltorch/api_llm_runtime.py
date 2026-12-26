@@ -68,7 +68,7 @@ __all__ = [
 
 _OPENAI_INSTALL_HINT = "pip install openai"
 _ANTHROPIC_INSTALL_HINT = "pip install anthropic"
-_API_LLM_TRACE_SCHEMA = "spiraltorch.api_llm_trace.v1"
+_API_LLM_TRACE_SCHEMA = "spiraltorch.api_llm_trace.v2"
 _SELECTION_PROFILES = ("balanced", "quality", "grounded", "efficiency", "latency")
 _API_LLM_ROUTE_POLICY_CONTRACT_VERSION = "spiraltorch.api_llm_route_policy.v1"
 _API_LLM_ROUTE_POLICY_SCORE_FORMULA_VERSION = (
@@ -836,32 +836,52 @@ def _first_choice(response: Any) -> Any:
     return None
 
 
-def _response_output_text(response: Any) -> str:
-    output_text = _content_text(_value(response, "output_text"))
-    if output_text:
-        return output_text
-
-    output = _value(response, "output")
-    if isinstance(output, Sequence) and not isinstance(output, (str, bytes, bytearray)):
-        chunks: list[str] = []
-        for item in output:
-            text = _content_text(_value(item, "text"))
+def _response_message_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    # Named tuples can be SDK records, not lists of displayable strings.
+    # Resolve record fields before traversing plain sequence containers.
+    if _value(item, "type") not in (None, "message", "output_text", "text"):
+        return ""
+    if _value(item, "role") not in (None, "assistant"):
+        return ""
+    serialized = _maybe_mapping(item)
+    if serialized is not None:
+        item = serialized
+    elif (
+        isinstance(item, Sequence)
+        and not isinstance(item, (bytes, bytearray))
+        and not hasattr(item, "_fields")
+        and _value(item, "type") is None
+        and _value(item, "role") is None
+    ):
+        return "".join(_response_message_text(part) for part in item)
+    if _value(item, "type") not in (None, "message", "output_text", "text"):
+        return ""
+    if _value(item, "role") not in (None, "assistant"):
+        return ""
+    for key in ("text", "output_text", "content"):
+        part = _value(item, key)
+        if part is not None and part is not item:
+            text = _response_message_text(part)
             if text:
-                chunks.append(text)
-                continue
-            content = _value(item, "content")
-            text = _content_text(content)
-            if text:
-                chunks.append(text)
-        if chunks:
-            return "".join(chunks)
+                return text
     return ""
 
 
 def api_llm_text_from_response(response: Any) -> str:
-    """Extract the primary text from common hosted-LLM response shapes."""
+    """Extract message text, not reasoning or tool items in Responses output."""
 
-    text = _response_output_text(response)
+    output = _value(response, "output")
+    if (
+        isinstance(output, Sequence)
+        and not isinstance(output, (str, bytes, bytearray))
+        and output
+    ):
+        # A non-message item can also have text/content. Do not fall back to
+        # concatenated fields when only non-message output was returned.
+        return _response_message_text(output)
+    text = _content_text(_value(response, "output_text"))
     if text:
         return text
 
@@ -885,32 +905,39 @@ def api_llm_text_from_response(response: Any) -> str:
     return ""
 
 
-def api_llm_usage_from_response(response: Any) -> dict[str, float]:
-    """Return normalized usage counters from OpenAI-compatible response shapes."""
+def api_llm_usage_from_response(
+    response: Any, *, derive_total: bool = True,
+) -> dict[str, float]:
+    """Normalize token counters, preserving explicitly reported zeroes.
+
+    Set derive_total=False to return only reported counters. By default, a
+    missing total is the sum of available input and output counters (zero if
+    both are absent). Only derive_total=False includes separate cache counters;
+    they are not added implicitly.
+    """
 
     usage = _value(response, "usage")
     mapping = _maybe_mapping(usage) or {}
 
-    prompt_tokens = _as_float(
-        mapping.get("prompt_tokens")
-        or mapping.get("input_tokens")
-        or mapping.get("prompt")
-        or _value(usage, "prompt_tokens")
-        or _value(usage, "input_tokens")
-    )
-    completion_tokens = _as_float(
-        mapping.get("completion_tokens")
-        or mapping.get("output_tokens")
-        or mapping.get("completion")
-        or _value(usage, "completion_tokens")
-        or _value(usage, "output_tokens")
-    )
-    total_tokens = _as_float(
-        mapping.get("total_tokens")
-        or mapping.get("total")
-        or _value(usage, "total_tokens")
-    )
-    if total_tokens is None:
+    def counter(*names: str) -> float | None:
+        # A compatibility property may default to zero despite a reported alias.
+        for source in (mapping, usage):
+            for name in names:
+                raw = _value(source, name)
+                if isinstance(raw, bool):
+                    continue
+                try:
+                    value = _as_float(raw)
+                except OverflowError:
+                    continue
+                if value is not None and value >= 0 and value.is_integer():
+                    return value
+        return None
+
+    prompt_tokens = counter("prompt_tokens", "input_tokens", "prompt")
+    completion_tokens = counter("completion_tokens", "output_tokens", "completion")
+    total_tokens = counter("total_tokens", "total")
+    if total_tokens is None and derive_total:
         total_tokens = (prompt_tokens or 0.0) + (completion_tokens or 0.0)
 
     result: dict[str, float] = {}
@@ -920,7 +947,41 @@ def api_llm_usage_from_response(response: Any) -> dict[str, float]:
         result["completion_tokens"] = completion_tokens
     if total_tokens is not None:
         result["total_tokens"] = total_tokens
+    if not derive_total:
+        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            value = counter(key)
+            if value is not None:
+                result[key] = value
     return result
+
+
+def _trace_usage(response: Any) -> dict[str, float]:
+    # Unlike telemetry estimates, a partial sum is not an observed route cost.
+    counts = api_llm_usage_from_response(response, derive_total=False)
+    # A provider may count cache hits separately or in its input total.
+    # Never infer a route cost when the accounting basis is unclear.
+    if (
+        "total_tokens" not in counts
+        and "prompt_tokens" in counts
+        and "completion_tokens" in counts
+        and not counts.get("cache_read_input_tokens")
+        and not counts.get("cache_creation_input_tokens")
+    ):
+        counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+    return counts
+
+
+def _observed_usage(event: Mapping[str, Any]) -> dict[str, float]:
+    counts = api_llm_usage_from_response(event, derive_total=False)
+    # v1 synthesized a total even if one or both components were missing.
+    # Keep the original payload intact; don't use ambiguous sums as prices.
+    if (
+        event.get("schema") == "spiraltorch.api_llm_trace.v1"
+        and not {"prompt_tokens", "completion_tokens"} <= counts.keys()
+        and counts.get("total_tokens") == counts.get("prompt_tokens", 0) + counts.get("completion_tokens", 0)
+    ):
+        counts.pop("total_tokens", None)
+    return counts
 
 
 def _finish_reason_from_response(response: Any) -> str | None:
@@ -1097,9 +1158,9 @@ def _runtime_metrics(
     top_probability: float | None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     stats = _text_stats(text)
-    prompt_tokens = float(usage.get("prompt_tokens") or _estimate_tokens(prompt or ""))
-    completion_tokens = float(usage.get("completion_tokens") or _estimate_tokens(text))
-    total_tokens = float(usage.get("total_tokens") or prompt_tokens + completion_tokens)
+    prompt_tokens = float(usage.get("prompt_tokens", _estimate_tokens(prompt or "")))
+    completion_tokens = float(usage.get("completion_tokens", _estimate_tokens(text)))
+    total_tokens = float(usage.get("total_tokens", prompt_tokens + completion_tokens))
     latency_seconds = max(0.0, float(latency_ms or 0.0) / 1000.0)
     tokens_per_second = (
         completion_tokens / max(latency_seconds, 1e-6)
@@ -1512,7 +1573,7 @@ def api_llm_partial_from_response(
     """Convert an API-model LLM response into a Z-space partial bundle."""
 
     text = api_llm_text_from_response(response)
-    usage = api_llm_usage_from_response(response)
+    usage = api_llm_usage_from_response(response, derive_total=False)
     finish_reason = _finish_reason_from_response(response)
     top_probability = _top_probability_from_response(response)
     metrics, telemetry = _runtime_metrics(
@@ -1641,7 +1702,7 @@ def api_llm_trace_from_response(
         text=api_llm_text_from_response(response),
         finish_reason=_finish_reason_from_response(response),
         latency_ms=latency_ms,
-        usage=api_llm_usage_from_response(response),
+        usage=_trace_usage(response),
         metrics=bundle.resolved(),
         telemetry=bundle.telemetry_payload() or {},
         inference=inference,
@@ -2323,7 +2384,7 @@ def summarize_api_llm_trace_events(
     """Summarize API LLM Z-space trace JSONL rows for experiment comparison."""
 
     events = load_api_llm_trace_events(path, event_type=event_type)
-    usage_rows = [_mapping_at(event, "usage") for event in events]
+    usage_rows = [_observed_usage(event) for event in events]
     metric_rows = [_mapping_at(event, "metrics") for event in events]
     text_quality_rows = [_trace_text_quality(event) for event in events]
     confidence_values = [_trace_confidence(event) for event in events]
@@ -2362,10 +2423,11 @@ def summarize_api_llm_trace_events(
         "completion_tokens": _stats(row.get("completion_tokens") for row in usage_rows),
         "total_tokens": _stats(row.get("total_tokens") for row in usage_rows),
     }
-    total_tokens = sum(
-        value
-        for value in (_finite_float(row.get("total_tokens")) for row in usage_rows)
-        if value is not None
+    # Keep partial statistics but never rank a subtotal as the cost of a run.
+    total_tokens = (
+        sum(float(row["total_tokens"]) for row in usage_rows)
+        if usage_rows and usage["total_tokens"]["count"] == len(usage_rows)
+        else None
     )
     latency = _stats(event.get("latency_ms") for event in events)
     first = events[0] if events else {}
@@ -3616,16 +3678,13 @@ def _profile_winner_summary(
 
 
 def _route_report_summary(
-    report_rows: Sequence[Mapping[str, Any]],
-    reports_by_label: Mapping[str, Mapping[str, Any]],
+    report_pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
 ) -> list[dict[str, Any]]:
     route_values: dict[str, dict[str, list[float]]] = {}
     best_wins: dict[str, int] = {}
     profile_wins: dict[str, dict[str, int]] = {}
     appearances: dict[str, int] = {}
-    for report_row in report_rows:
-        report_label = str(report_row.get("label"))
-        report = reports_by_label.get(report_label, {})
+    for report_row, report in report_pairs:
         best = report_row.get("best_score")
         if best not in {None, ""}:
             best_label = str(best)
@@ -3668,9 +3727,11 @@ def _route_report_summary(
         for metric in _REPORT_ROUTE_METRICS:
             stats = _stats(metrics.get(metric, []))
             prefix = metric[:-5] if metric.endswith("_mean") else metric
-            row[f"{prefix}_mean"] = stats["mean"]
-            row[f"{prefix}_min"] = stats["min"]
-            row[f"{prefix}_max"] = stats["max"]
+            cost = metric in {"total_tokens", "latency_ms_mean"}
+            if cost:
+                row[f"{prefix}_count"] = int(stats["count"])
+            for stat in ("mean", "min", "max"):
+                row[f"{prefix}_{stat}"] = stats[stat] if not cost or stats["count"] else None
         summaries.append(row)
     summaries.sort(
         key=lambda row: (
@@ -3692,15 +3753,15 @@ def compare_api_llm_matrix_reports(
     """Compare multiple live API LLM provider-matrix report JSON files."""
 
     entries = _report_entries(reports, labels=labels)
-    report_rows: list[dict[str, Any]] = []
-    reports_by_label: dict[str, dict[str, Any]] = {}
+    # Display labels (often just the parent directory) need not be unique.
+    report_pairs = []
     for label, path in entries:
         report = _read_json_mapping(path)
-        reports_by_label[label] = report
-        report_rows.append(_matrix_report_row(label, path, report))
+        report_pairs.append((_matrix_report_row(label, path, report), report))
 
+    report_rows = [row for row, _ in report_pairs]
     profile_winners = _profile_winner_summary(report_rows)
-    route_summaries = _route_report_summary(report_rows, reports_by_label)
+    route_summaries = _route_report_summary(report_pairs)
     wasm_context = _matrix_reports_wasm_context(report_rows)
     recommendations: list[str] = []
     if route_summaries:
@@ -4691,7 +4752,7 @@ def _topos_sweep_response_sample_row(
     index: int,
     max_text_chars: int,
 ) -> dict[str, Any]:
-    usage = _mapping_at(event, "usage")
+    usage = _observed_usage(event)
     telemetry = _mapping_at(event, "telemetry")
     text_quality = _trace_text_quality(event)
     text = str(event.get("text") or "")
@@ -4729,31 +4790,33 @@ def _topos_sweep_response_sample_row(
     }
 
 
-def _topos_sweep_response_samples(
+def _topos_sweep_response_data(
     sweep: Mapping[str, Any],
     labels: Sequence[Any],
     *,
     max_samples_per_route: int,
     max_text_chars: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sample_limit = max(0, int(max_samples_per_route))
     text_limit = max(0, int(max_text_chars))
-    if sample_limit <= 0:
-        return []
     samples: list[dict[str, Any]] = []
+    routes: list[dict[str, Any]] = []
     for label in labels:
         label_value = str(label)
         events = _topos_sweep_suite_events(label_value, sweep)
-        for index, event in enumerate(events[:sample_limit]):
-            samples.append(
-                _topos_sweep_response_sample_row(
-                    label_value,
-                    event,
-                    index=index,
-                    max_text_chars=text_limit,
-                )
+        # A preview cap must not hide missing usage from the route policy.
+        observations = [
+            _topos_sweep_response_sample_row(
+                label_value,
+                event,
+                index=index,
+                max_text_chars=text_limit if index < sample_limit else 0,
             )
-    return samples
+            for index, event in enumerate(events)
+        ]
+        routes.append(_topos_sweep_response_route_row(label_value, observations))
+        samples.extend(observations[:sample_limit])
+    return samples, routes
 
 
 def _finish_reason_completed(label: str) -> bool:
@@ -4771,71 +4834,28 @@ def _finish_reason_incomplete(label: str) -> bool:
     return label in {"incomplete", "length", "max_tokens"}
 
 
-def _topos_sweep_response_route_rows(
-    samples: Sequence[Mapping[str, Any]],
-    labels: Sequence[Any],
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for label in labels:
-        label_value = str(label)
-        route_samples = [
-            sample for sample in samples if str(sample.get("label")) == label_value
-        ]
-        count = len(route_samples)
-        finish_reasons = [_finish_reason_label(sample) for sample in route_samples]
-        completed = sum(
-            1 for reason in finish_reasons if _finish_reason_completed(reason)
-        )
-        incomplete = sum(
-            1 for reason in finish_reasons if _finish_reason_incomplete(reason)
-        )
-        rows.append(
-            {
-                "label": label_value,
-                "count": count,
-                "finish_reasons": _count_labels(finish_reasons),
-                "completion_rate": completed / count if count else 0.0,
-                "incomplete_rate": incomplete / count if count else 0.0,
-                "text_chars": _stats(
-                    sample.get("text_chars") for sample in route_samples
-                ),
-                "latency_ms": _stats(
-                    sample.get("latency_ms") for sample in route_samples
-                ),
-                "prompt_tokens": _stats(
-                    sample.get("prompt_tokens") for sample in route_samples
-                ),
-                "completion_tokens": _stats(
-                    sample.get("completion_tokens") for sample in route_samples
-                ),
-                "total_tokens": _stats(
-                    sample.get("total_tokens") for sample in route_samples
-                ),
-                "confidence": _stats(
-                    sample.get("confidence") for sample in route_samples
-                ),
-                "text_quality_score": _stats(
-                    sample.get("text_quality_score") for sample in route_samples
-                ),
-                "prompt_coverage": _stats(
-                    sample.get("prompt_coverage") for sample in route_samples
-                ),
-                "topos_runtime_route_score": _stats(
-                    sample.get("topos_runtime_route_score") for sample in route_samples
-                ),
-                "topos_closure_pressure": _stats(
-                    sample.get("topos_closure_pressure") for sample in route_samples
-                ),
-                "topos_openness": _stats(
-                    sample.get("topos_openness") for sample in route_samples
-                ),
-                "topos_inference_context_weight": _stats(
-                    sample.get("topos_inference_context_weight")
-                    for sample in route_samples
-                ),
-            }
-        )
-    return rows
+def _topos_sweep_response_route_row(
+    label: str,
+    observations: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    count = len(observations)
+    reasons = [_finish_reason_label(row) for row in observations]
+    completed = sum(_finish_reason_completed(reason) for reason in reasons)
+    incomplete = sum(_finish_reason_incomplete(reason) for reason in reasons)
+    metrics = (
+        "text_chars", "latency_ms", "prompt_tokens", "completion_tokens",
+        "total_tokens", "confidence", "text_quality_score", "prompt_coverage",
+        "topos_runtime_route_score", "topos_closure_pressure", "topos_openness",
+        "topos_inference_context_weight",
+    )
+    return {
+        "label": label,
+        "count": count,
+        "finish_reasons": _count_labels(reasons),
+        "completion_rate": completed / count if count else 0.0,
+        "incomplete_rate": incomplete / count if count else 0.0,
+        **{key: _stats(row.get(key) for row in observations) for key in metrics},
+    }
 
 
 def _sample_index(sample: Mapping[str, Any]) -> int | None:
@@ -4975,6 +4995,13 @@ def _response_route_stat(
 ) -> float | None:
     value = row.get(key)
     if isinstance(value, Mapping):
+        if "count" in value:
+            observed = _finite_float(value["count"]) or 0
+            if observed <= 0 or (
+                key in {"total_tokens", "latency_ms"}
+                and observed != _finite_float(row.get("count"))
+            ):
+                return None
         return _finite_float(value.get(stat))
     return _finite_float(value)
 
@@ -5092,7 +5119,7 @@ def _topos_sweep_selection_row(
     trace_count = int(_finite_float(trace.get("count")) or 0)
     adapter_count = int(_finite_float(adapter.get("count")) or 0)
     total_tokens = _response_route_stat(response, "total_tokens")
-    if total_tokens is None:
+    if total_tokens is None and not response_count:
         total_tokens = _finite_float(trace.get("total_tokens"))
     return {
         "label": label,
@@ -5544,7 +5571,7 @@ def api_llm_topos_sweep_report(
     max_text_chars: int = 360,
     max_pair_rows: int = 24,
 ) -> dict[str, Any]:
-    """Build a compact, serializable report from a topos sweep result."""
+    """Summarize every response; cap only the displayed samples and pairs."""
 
     adapters = _mapping_or_empty(sweep.get("adapters"))
     rows = [
@@ -5558,13 +5585,12 @@ def api_llm_topos_sweep_report(
     labels = [str(label) for label in _list_from_sequence(sweep.get("labels"))]
     if not labels:
         labels = [str(label) for label in adapters.keys()]
-    response_samples = _topos_sweep_response_samples(
+    response_samples, response_route_rows = _topos_sweep_response_data(
         sweep,
         labels,
         max_samples_per_route=max_samples_per_route,
         max_text_chars=max_text_chars,
     )
-    response_route_rows = _topos_sweep_response_route_rows(response_samples, labels)
     response_pair_rows = _topos_sweep_response_pair_rows(
         response_samples,
         labels,
@@ -5728,15 +5754,13 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
             if response_winner_rows
             else None
         ),
-        "lowest_response_latency_ms": (
-            _stats(row.get("latency_ms_mean") for row in response_winner_rows)["min"]
-            if response_winner_rows
-            else None
+        "lowest_response_latency_ms": min(
+            (row["latency_ms_mean"] for row in response_winner_rows if row["latency_ms_mean"] is not None),
+            default=None,
         ),
-        "lowest_response_total_tokens": (
-            _stats(row.get("total_tokens_mean") for row in response_winner_rows)["min"]
-            if response_winner_rows
-            else None
+        "lowest_response_total_tokens": min(
+            (row["total_tokens_mean"] for row in response_winner_rows if row["total_tokens_mean"] is not None),
+            default=None,
         ),
         "best_response_completion_rate": (
             _stats(row.get("completion_rate") for row in response_winner_rows)["max"]

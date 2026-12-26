@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+from collections import UserList, namedtuple
+from types import SimpleNamespace
 
 import pytest
 
@@ -279,6 +281,215 @@ def test_api_llm_text_from_responses_shape() -> None:
     assert usage["prompt_tokens"] == 4
     assert usage["completion_tokens"] == 2
     assert usage["total_tokens"] == 6
+
+
+@pytest.mark.parametrize("shape", [dict, SimpleNamespace])
+@pytest.mark.parametrize("fields", [
+    {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    {"input_tokens": 0, "output_tokens": 0, "total": 0},
+    {"prompt": 0, "completion": 0, "total": 0},
+])
+def test_usage_zeroes_survive_normalization_and_metrics(shape, fields):
+    response = shape(usage=shape(**fields), output_text="not empty")
+    expected = {"prompt_tokens": 0.0, "completion_tokens": 0.0, "total_tokens": 0.0}
+    assert st.api_llm_usage_from_response(response) == expected
+    assert st.api_llm_usage_from_response(response, derive_total=False) == expected
+    partial = st.api_llm_partial_from_response(response, prompt="a question")
+    for key in expected:
+        assert partial.telemetry[f"api_llm.{key}"] == 0.0
+
+
+def test_usage_missing_counters_and_alias_precedence():
+    usage = st.api_llm_usage_from_response
+    assert usage({}) == {"total_tokens": 0.0}
+    assert usage({}, derive_total=False) == {}
+    assert usage({"usage": {"prompt_tokens": 11}}, derive_total=False) == {"prompt_tokens": 11}
+    raw = {"prompt_tokens": 11, "completion_tokens": 0, "output_tokens": 8}
+    assert usage({"usage": raw}) == {
+        "prompt_tokens": 11, "completion_tokens": 0, "total_tokens": 11,
+    }
+    assert usage({"usage": dict(raw, total_tokens=0, total=17)})["total_tokens"] == 0
+
+
+@pytest.mark.parametrize("shape", [dict, SimpleNamespace])
+def test_response_output_keeps_only_assistant_text(shape):
+    hidden = shape(type="reasoning_text", text="draft")
+    not_messages = [
+        shape(type="reasoning", content=[hidden]),
+        shape(type="function_call", text="call"),
+        shape(type="message", role="user", content="not an answer"),
+    ]
+    assert st.api_llm_text_from_response(shape(output=not_messages, text="config")) == ""
+    message = shape(type="message", role="assistant", content=[
+        shape(type="output_text", text="blue"), hidden, shape(type="output_text", text=" tide"),
+    ])
+    reply = shape(output=not_messages + [message, shape(content="!")])
+    assert st.api_llm_text_from_response(reply) == "blue tide!"
+    trace = st.api_llm_trace_from_response(reply)
+    assert trace.text == "blue tide!"
+    assert trace.telemetry["api_llm.response_chars"] == len(trace.text)
+
+
+def test_response_sequence_records_and_dump_only_blocks():
+    Item = namedtuple("Item", ["type", "arguments"])
+    Message = namedtuple("Message", ["type", "role", "content"])
+    dump_only = SimpleNamespace(model_dump=lambda: {"type": "output_text", "text": "OK"})
+    assert st.api_llm_text_from_response({"output": [
+        Item("function_call", "tool data"),
+        Item("reasoning", "draft"),
+        Message("message", "user", "question"),
+    ]}) == ""
+    reply = {"output_text": "progress OK", "output": [
+        Message("message", "assistant", [dump_only]),
+    ]}
+    assert st.api_llm_text_from_response(reply) == "OK"
+    hidden = SimpleNamespace(type="reasoning", model_dump=lambda: {"text": "draft"})
+    assert st.api_llm_text_from_response({"output": UserList([hidden, {"text": "OK"}])}) == "OK"
+
+
+def test_usage_prefers_reported_counters_over_default_sdk_attributes():
+    usage = SimpleNamespace(
+        prompt_tokens=0, model_dump=lambda: {"input_tokens": 11, "output_tokens": 2},
+    )
+    assert st.api_llm_usage_from_response({"usage": usage}) == {
+        "prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13,
+    }
+
+
+@pytest.mark.parametrize("bad", [-1, 0.1, True, float("inf"), float("nan"), 10 ** 400])
+def test_invalid_token_counts_are_not_observed_costs(bad):
+    trace = st.api_llm_trace_from_response({"usage": {"input_tokens": bad, "output_tokens": 0}})
+    assert trace.usage == {"completion_tokens": 0}
+
+
+def test_separate_cache_usage_is_preserved_without_guessing_a_total():
+    usage = {"input_tokens": 2, "output_tokens": 1, "cache_read_input_tokens": 8}
+    assert st.api_llm_usage_from_response({"usage": usage}) == {
+        "prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3,
+    }
+    trace = st.api_llm_trace_from_response({"usage": usage})
+    assert trace.usage == st.api_llm_usage_from_response({"usage": usage}, derive_total=False)
+    assert trace.usage == {
+        "prompt_tokens": 2, "completion_tokens": 1, "cache_read_input_tokens": 8,
+    }
+    trace = st.api_llm_trace_from_response({"usage": dict(usage, total_tokens=11)})
+    assert trace.usage["total_tokens"] == 11
+
+
+def test_trace_costs_require_complete_observations(tmp_path):
+    observed = {"input_tokens": 4, "output_tokens": 2}
+    paths = {}
+    for label, inputs in {
+        "unknown": [{}], "partial": [{"prompt_tokens": 2}],
+        "mixed": [observed, {}], "complete": [observed],
+        "zero": [{"prompt_tokens": 0, "completion_tokens": 0}],
+    }.items():
+        traces = [
+            st.api_llm_trace_from_response(
+                {"output_text": "abcdefgh", "usage": usage}, prompt="abcd",
+            )
+            for usage in inputs
+        ]
+        path = tmp_path / f"{label}.jsonl"
+        paths[label] = path
+        st.write_api_llm_trace_jsonl(traces, path)
+        if label == "unknown":
+            assert traces[0].telemetry["api_llm.total_tokens"] > 0
+            assert traces[0].usage == {}
+        if label == "partial":
+            assert traces[0].usage == {"prompt_tokens": 2}
+        summary = st.summarize_api_llm_trace_events(path)
+        assert summary["usage"]["total_tokens"]["count"] == int(label in {"mixed", "complete", "zero"})
+        assert summary["total_tokens"] == {"complete": 6, "zero": 0}.get(label)
+    comparison = st.compare_api_llm_trace_runs(paths)
+    for run in comparison["runs"]:
+        assert run["total_tokens"] == {"complete": 6, "zero": 0}.get(run["label"])
+    assert comparison["winners"]["lowest_total_tokens"] == "zero"
+
+
+@pytest.mark.parametrize("usage", [{"total_tokens": 0}, {"prompt_tokens": 3, "total_tokens": 3}])
+def test_legacy_partial_usage_is_preserved_but_ambiguous_for_ranking(tmp_path, usage):
+    previous = tmp_path / "previous.jsonl"
+    entry = {
+        "event_type": "ApiLLMTrace", "schema": "spiraltorch.api_llm_trace.v1",
+        "payload": {"text": "OK", "usage": usage},
+    }
+    previous.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    assert st.load_api_llm_trace_events(previous)[0]["usage"] == usage
+    assert st.summarize_api_llm_trace_events(previous)["total_tokens"] is None
+    current = tmp_path / "current.jsonl"
+    st.write_api_llm_trace_jsonl([entry["payload"]], current)
+    assert st.load_api_llm_trace_events(current)[0]["schema"] == "spiraltorch.api_llm_trace.v2"
+    assert st.summarize_api_llm_trace_events(current)["total_tokens"] == usage["total_tokens"]
+
+
+def test_sweep_and_matrix_do_not_rank_missing_cost_as_zero(tmp_path):
+    from spiraltorch import api_llm_runtime as runtime
+
+    def row(label, observed, mean):
+        return {
+            "label": label, "count": 2,
+            "total_tokens": {"count": observed, "mean": mean},
+            "latency_ms": {"count": observed, "mean": mean},
+        }
+
+    partial = [row("missing", 0, 0), row("partial", 1, 2)]
+    assert runtime._topos_sweep_response_winners(partial)["lowest_total_tokens"] is None
+    complete = partial + [row("observed", 2, 6)]
+    winners = runtime._topos_sweep_response_winners(complete)
+    assert winners["lowest_total_tokens"] == winners["lowest_latency_ms"] == "observed"
+    report = runtime._topos_sweep_report_row("one", tmp_path, {"response_route_rows": partial})
+    assert report["lowest_response_total_tokens"] is None
+    assert report["lowest_response_latency_ms"] is None
+
+    path = tmp_path / "matrix.json"
+    path.write_text(json.dumps({"comparison": {"runs": [
+        {"label": "missing", "total_tokens": None}, {"label": "zero", "total_tokens": 0},
+    ]}}), encoding="utf-8")
+    rows = {r["label"]: r for r in st.compare_api_llm_matrix_reports(path)["routes"]}
+    assert rows["missing"]["total_tokens_count"] == 0
+    assert rows["zero"]["total_tokens_count"] == 1
+    for stat in ("mean", "min", "max"):
+        assert rows["missing"][f"total_tokens_{stat}"] is None
+        assert rows["zero"][f"total_tokens_{stat}"] == 0.0
+
+
+def test_sweep_preview_limit_never_changes_route_evidence():
+    def route(values):
+        return {"traces": [
+            {
+                "prompt": f"prompt {i}",
+                "text": f"output {i}",
+                "finish_reason": "stop" if v is not None else "length",
+                "usage": {} if v is None else {"total_tokens": v},
+                "latency_ms": v,
+            }
+            for i, v in enumerate(values)
+        ]}
+
+    sweep = {
+        "labels": ["partial", "complete"],
+        "prompt_count": 3,
+        "suites": {"partial": route([1, 1, None]), "complete": route([2, 2, 2])},
+    }
+    full = st.api_llm_topos_sweep_report(sweep, max_samples_per_route=3)
+    for limit in (0, 1, 2):
+        report = st.api_llm_topos_sweep_report(sweep, max_samples_per_route=limit)
+        assert report["response_sample_count"] == 2 * limit
+        assert report["response_pair_count"] == limit
+        assert "output 2" not in json.dumps(report)
+        assert "prompt 2" not in json.dumps(report)
+        for key in ("response_route_rows", "response_winners", "selection_rows", "selection_profiles"):
+            assert report[key] == full[key]
+    partial = full["response_route_rows"][0]
+    assert partial["count"] == 3 and partial["total_tokens"]["count"] == 2
+    assert partial["completion_rate"] == pytest.approx(2 / 3)
+    for metric in ("total_tokens", "latency_ms"):
+        assert full["response_winners"][f"lowest_{metric}"] == "complete"
+    selected = {row["label"]: row for row in full["selection_rows"]}
+    assert selected["partial"]["total_tokens"] is None
+    assert selected["partial"]["latency_ms_mean"] is None
+    assert selected["complete"]["total_tokens"] == 2
 
 
 def test_api_llm_text_from_responses_skips_text_config_object() -> None:
@@ -2220,6 +2431,31 @@ def test_topos_sweep_route_policy_leaves_agent_action_validation_to_rust() -> No
 
     with pytest.raises(ValueError, match="expected u32"):
         st.train_stagent_topos_route_policy(report, agent)
+
+
+@pytest.mark.parametrize("labels", [None, ["same", "same"], ["first", "second"]])
+def test_matrix_reports_keep_each_input_even_if_display_labels_collide(tmp_path, labels):
+    paths = []
+    for name, a, b in [("early", 0.875, 0.25), ("late", 0.5, 0.75)]:
+        path = tmp_path / f"{name}.json"
+        runs = [
+            {"label": "A", "count": 4, "route_score": a},
+            {"label": "B", "count": 4, "route_score": b},
+        ]
+        path.write_text(json.dumps({"comparison": {
+            "runs": runs, "winners": {"best_score": "A" if a > b else "B"},
+        }}), encoding="utf-8")
+        paths.append(path)
+
+    for entries in (paths, paths[::-1]):
+        comparison = st.compare_api_llm_matrix_reports(entries, labels=labels)
+        first, second = comparison["routes"]
+        assert (first["label"], second["label"]) == ("A", "B")
+        assert first["route_score_mean"] == 0.6875
+        assert second["route_score_mean"] == 0.5
+        assert first["appearances"] == second["appearances"] == 2
+        assert first["best_score_wins"] == second["best_score_wins"] == 1
+        assert comparison["recommendations"][0].startswith("prefer A ")
 
 
 def test_compare_api_llm_matrix_reports_tracks_stable_profile_winners(tmp_path) -> None:
