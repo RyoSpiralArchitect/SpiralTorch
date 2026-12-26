@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import namedtuple
 from types import SimpleNamespace
 
 import pytest
@@ -327,6 +328,61 @@ def test_response_output_keeps_only_assistant_text(shape):
     trace = st.api_llm_trace_from_response(reply)
     assert trace.text == "blue tide!"
     assert trace.telemetry["api_llm.response_chars"] == len(trace.text)
+
+
+def test_response_sequence_records_and_dump_only_blocks():
+    Item = namedtuple("Item", ["type", "arguments"])
+    Message = namedtuple("Message", ["type", "role", "content"])
+    dump_only = SimpleNamespace(model_dump=lambda: {"type": "output_text", "text": "OK"})
+    assert st.api_llm_text_from_response({"output": [
+        Item("function_call", "tool data"),
+        Item("reasoning", "draft"),
+        Message("message", "user", "question"),
+    ]}) == ""
+    reply = {"output_text": "progress OK", "output": [
+        Message("message", "assistant", [dump_only]),
+    ]}
+    assert st.api_llm_text_from_response(reply) == "OK"
+
+
+def test_usage_prefers_reported_counters_over_default_sdk_attributes():
+    usage = SimpleNamespace(
+        prompt_tokens=0, model_dump=lambda: {"input_tokens": 11, "output_tokens": 2},
+    )
+    assert st.api_llm_usage_from_response({"usage": usage}) == {
+        "prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13,
+    }
+
+
+def test_trace_costs_require_complete_observations(tmp_path):
+    observed = {"input_tokens": 4, "output_tokens": 2}
+    paths = {}
+    for label, inputs in {
+        "unknown": [{}], "partial": [{"prompt_tokens": 2}],
+        "mixed": [observed, {}], "complete": [observed],
+        "zero": [{"prompt_tokens": 0, "completion_tokens": 0}],
+    }.items():
+        traces = [
+            st.api_llm_trace_from_response(
+                {"output_text": "abcdefgh", "usage": usage}, prompt="abcd",
+            )
+            for usage in inputs
+        ]
+        path = tmp_path / f"{label}.jsonl"
+        paths[label] = path
+        st.write_api_llm_trace_jsonl(traces, path)
+        if label == "unknown":
+            assert traces[0].telemetry["api_llm.total_tokens"] > 0
+            assert traces[0].usage == {}
+        if label == "partial":
+            assert traces[0].usage == {"prompt_tokens": 2}
+        summary = st.summarize_api_llm_trace_events(path)
+        assert summary["usage"]["total_tokens"]["count"] == int(label in {"mixed", "complete", "zero"})
+        assert summary["total_tokens"] == {"complete": 6, "zero": 0}.get(label)
+    comparison = st.compare_api_llm_trace_runs(paths)
+    for run in comparison["runs"]:
+        assert run["total_tokens"] == {"complete": 6, "zero": 0}.get(run["label"])
+    assert comparison["winners"]["lowest_total_tokens"] == "zero"
 
 
 def test_api_llm_text_from_responses_skips_text_config_object() -> None:
