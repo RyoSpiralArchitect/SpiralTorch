@@ -79,6 +79,7 @@ the decision, not a posterior, wire request or proof of authenticity. A
 partial mirror run cannot be replayed as a complete forward-only run. Bare
 traces without orbit receipts cannot be replayed as a verified orbit.
 See [private trace handling](hosted-api-traces.md).
+For labeled **local** logits see [learning from complete choice groups](choice-orbit-learning.md).
 
 `result.partial()` carries coherence, margin and dispersion but not the winner
 index. Use `context_partials=[result.partial()]` on a subsequent runtime call for

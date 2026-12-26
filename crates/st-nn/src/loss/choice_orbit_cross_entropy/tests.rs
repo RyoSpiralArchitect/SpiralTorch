@@ -49,12 +49,10 @@ fn batch_reduction_and_gradient_match_independent_groups_and_differences() {
     let mut loss = ChoiceOrbitCrossEntropy::new(3, 0.8, 1.15).unwrap();
     let grad = loss.backward(&x, &y).unwrap();
     let mut summed = 0.0;
-    for (i, (a, b)) in x
-        .data()
-        .chunks_exact(9)
-        .zip(y.data().chunks_exact(3))
-        .enumerate()
-    {
+    let (examples, extra_x) = x.data().as_chunks::<9>();
+    let (targets, extra_y) = y.data().as_chunks::<3>();
+    assert!(extra_x.is_empty() && extra_y.is_empty());
+    for (i, (a, b)) in examples.iter().zip(targets).enumerate() {
         let a = Tensor::from_vec(3, 3, a.to_vec()).unwrap();
         let b = Tensor::from_vec(3, 1, b.to_vec()).unwrap();
         summed += loss.forward(&a, &b).unwrap().data()[0];
