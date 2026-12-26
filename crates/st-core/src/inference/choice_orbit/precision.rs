@@ -2,20 +2,34 @@
 
 use super::{ChoiceInput, ChoiceOrbit};
 
-// Keep the low part when the running sum changes scale.
+// Maintain a nonoverlapping expansion. A single compensation value still
+// loses the smallest tail when three or more scales cancel in mixed order.
 pub(super) fn sum(values: impl IntoIterator<Item = f64>) -> f64 {
-    let mut total = 0f64;
-    let mut low = 0.;
-    for x in values {
-        let next = total + x;
-        low += if total.abs() >= x.abs() {
-            (total - next) + x
-        } else {
-            (x - next) + total
-        };
-        total = next;
+    let mut parts: Vec<f64> = Vec::new();
+    for mut x in values {
+        if x == 0. {
+            continue;
+        }
+        let mut used = 0;
+        for i in 0..parts.len() {
+            let mut y = parts[i];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let high = x + y;
+            let low = y - (high - x);
+            if low != 0. {
+                parts[used] = low;
+                used += 1;
+            }
+            x = high;
+        }
+        parts.truncate(used);
+        if x != 0. {
+            parts.push(x);
+        }
     }
-    total + low
+    parts.into_iter().sum()
 }
 
 pub(super) fn ranked_roots(z: &[f64], root: &[f64], order: &[usize]) -> Vec<(f64, f64)> {
@@ -131,13 +145,19 @@ impl ChoiceOrbit {
             .iter()
             .map(|r| r.iter().zip(mean).map(|(x, m)| x - m).collect())
             .collect();
-        if input != ChoiceInput::Logits {
-            return offsets;
-        }
         let mut ranked = None;
         for (slot, &id) in self.orders[0].iter().enumerate() {
             let b = roots[0][id];
-            if b == 0. || !roots.iter().all(|r| (r[id] - b).abs() < 1e-6 * b) {
+            if input != ChoiceInput::Logits
+                || b == 0.
+                || !roots.iter().all(|r| (r[id] - b).abs() < 1e-6 * b)
+            {
+                // A rounded mean can coincide with a sample. Subtract
+                // its residual in the much smaller offset coordinates.
+                let center = sum(offsets.iter().map(|r| r[id])) / offsets.len() as f64;
+                for row in &mut offsets {
+                    row[id] -= center;
+                }
                 continue;
             }
             let pairs = ranked.get_or_insert_with(|| {

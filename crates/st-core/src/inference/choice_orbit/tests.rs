@@ -23,6 +23,47 @@ fn point(i: usize) -> [f64; 6] {
 }
 
 #[test]
+fn weighted_distant_opposites_cancel_in_every_order() {
+    let plan = ChoiceOrbit::new(vec![vec![0, 1]; 5]).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 2f64.powi(127), 0.).unwrap();
+    let tails = [[-80., 0.], [-160., 0.], [0., -80.], [0., -160.]];
+    let mut count = 0;
+    for a in 0..4 {
+        for b in (0..4).filter(|&b| b != a) {
+            for c in (0..4).filter(|&c| c != a && c != b) {
+                let d = 6 - a - b - c;
+                let mut rows = vec![vec![0., 0.]];
+                rows.extend([a, b, c, d].map(|i| tails[i].to_vec()));
+                let g = loss.evaluate(&rows, 0).unwrap().logit_gradient;
+                assert_eq!(g[0], [0.; 2], "{rows:?}");
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 24);
+}
+
+#[test]
+fn mirrored_orbits_center_each_group_below_one_ulp() {
+    let plan = ChoiceOrbit::dihedral(3).unwrap();
+    let rows = plan
+        .orders()
+        .iter()
+        .zip([0., 0., 1., 1., 2., 2.])
+        .map(|(order, j)| {
+            let w = [1., 2f64.powi(-60) * (1. + j * 2f64.powi(-51)), 0.];
+            order.iter().map(|&id| w[id]).collect()
+        })
+        .collect::<Vec<_>>();
+    let r = plan.readout(&rows, ChoiceInput::Weights).unwrap();
+    let c = r.orientation.unwrap();
+    let square = 2f64.powi(-164);
+    close(c.within / square, 2. / 9.);
+    close(c.between / square, 4. / 9.);
+    close(r.dispersion / square, 2. / 3.);
+}
+
+#[test]
 fn weighted_distant_cyclic_tails_cancel_at_a_uniform_view() {
     let plan = ChoiceOrbit::new(vec![vec![0, 1, 2]; 4]).unwrap();
     let rows = [
@@ -32,7 +73,14 @@ fn weighted_distant_cyclic_tails_cancel_at_a_uniform_view() {
         vec![-80., -160., 0.],
     ];
     let loss = ChoiceOrbitSupervision::new(plan, 2f64.powi(60), 0.).unwrap();
-    assert_eq!(loss.evaluate(&rows, 0).unwrap().logit_gradient[0], [0.; 3]);
+    let mut rows = rows;
+    for _ in 0..2 {
+        for _ in 0..3 {
+            assert_eq!(loss.evaluate(&rows, 0).unwrap().logit_gradient[0], [0.; 3]);
+            rows[1..].rotate_left(1);
+        }
+        rows[1..].reverse();
+    }
 }
 
 #[test]
