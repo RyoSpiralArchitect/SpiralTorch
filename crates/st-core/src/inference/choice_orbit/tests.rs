@@ -7,6 +7,45 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn distant_views_do_not_discard_a_nearby_view() {
+    let d = 2f64.powi(-54);
+    let l = -2000.;
+    let rows = [
+        vec![0., 0., l, l, l],
+        vec![0., l, l, l, d],
+        vec![l, l, l, 0., l],
+        vec![0., 0., l, 0., 0.],
+        vec![0., l, 0., 0., 0.],
+    ];
+    let loss =
+        ChoiceOrbitSupervision::new(ChoiceOrbit::cyclic(5).unwrap(), 2f64.powi(60), 0.).unwrap();
+    let g = loss.evaluate(&rows, 1).unwrap().logit_gradient;
+    close(g[0][0], -0.32);
+    close(g[0][1], 0.32);
+}
+
+#[test]
+fn different_support_sizes_cancel_without_spurious_agreement() {
+    let supports = [
+        vec![0, 1],
+        (1..=8).collect(),
+        (1..=8).collect(),
+        (1..=10).collect(),
+        vec![0, 2],
+        (0..=10).filter(|&i| i != 1).collect(),
+    ];
+    let rows = supports.map(|ids| {
+        (0..11)
+            .map(|id| if ids.contains(&id) { 0. } else { -2000. })
+            .collect()
+    });
+    let plan = ChoiceOrbit::new(vec![(0..11).collect(); 6]).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 2f64.powi(60), 0.).unwrap();
+    // At frame 0, 2/sqrt(8) + 1/sqrt(10) = 1/sqrt(2) + 1/sqrt(10).
+    assert_eq!(loss.evaluate(&rows, 0).unwrap().logit_gradient[0], [0.; 11]);
+}
+
+#[test]
 fn distant_views_retain_sub_ulp_asymmetry_in_both_directions() {
     let plan = ChoiceOrbit::cyclic(3).unwrap();
     let scale = 2f64.powi(60);
