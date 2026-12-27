@@ -7,6 +7,40 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn alignment_and_consistency_share_the_final_rounding() {
+    let mut failures = Vec::new();
+    for (n, points, c, a, scale) in [
+        (12, (1..12).collect::<Vec<_>>(), 36260., 2160., 50),
+        (
+            10,
+            [vec![0; 6], (2..8).cycle().take(12).collect(), vec![9; 4]].concat(),
+            3125.,
+            47916.,
+            46,
+        ),
+    ] {
+        let mut uniform = vec![-2000.; n];
+        uniform[..9].fill(0.);
+        let mut logits = vec![uniform; 3];
+        for id in points {
+            let mut row = vec![-2000.; n];
+            row[id] = 0.;
+            logits.push(row);
+        }
+        let plan = ChoiceOrbit::new(vec![(0..n).collect(); logits.len()]).unwrap();
+        let s = 2f64.powi(scale);
+        let loss = ChoiceOrbitSupervision::new(plan, c * s, a * s).unwrap();
+        let value = loss.evaluate(&logits, 0).unwrap().logit_gradient[0][1];
+        // The two terms cancel exactly: their magnitudes are 20s/3
+        // and 242s/3 respectively, with opposite agreement signs.
+        if value != 0. {
+            failures.push((n, value));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn projector_retains_cancelling_column_totals_until_after_the_radial_dot() {
     let d = 2f64.powi(-57);
     let s = 2f64.powi(-117);

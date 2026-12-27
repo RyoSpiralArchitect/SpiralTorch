@@ -90,28 +90,43 @@ impl Columns {
         Self { rows, totals }
     }
 
-    pub(super) fn project(&self, orders: &[Vec<usize>], scale: f64) -> Vec<Vec<f64>> {
-        let weight = encode(scale);
+    pub(super) fn project(
+        &self,
+        orders: &[Vec<usize>],
+        scale: f64,
+        target: usize,
+        alignment: f64,
+    ) -> Vec<Vec<f64>> {
         let count = self.rows.len().pow(2);
+        // The negative cotangent, scaled by V^2. The label contributes
+        // V^2 a/(2 |T|) (e_target - T T_target/|T|^2). Build both terms
+        // on the same squared grid BEFORE projecting through each row.
+        let weight = encode(scale);
+        let mut field: Vec<_> = self.totals.iter().map(|t| t * &weight).collect();
+        if alignment != 0. {
+            let squared = self.totals.iter().map(|v| v * v).sum::<BigInt>();
+            let impulse = (encode(alignment) * count << (2 * BITS - 1)) / squared.sqrt();
+            let radial = &impulse * &self.totals[target];
+            for (dst, t) in field.iter_mut().zip(&self.totals) {
+                *dst -= t * &radial / &squared;
+            }
+            field[target] += impulse;
+        }
         self.rows
             .iter()
             .zip(orders)
             .map(|(x, order)| {
-                // With column totals T, the gradient is proportional to
-                // x_i (x_i <x,T> - T_i <x,x>). Keep all five factors on
+                // With field F, the gradient is proportional to
+                // x_i (x_i <x,F> - F_i <x,x>). Keep all five factors on
                 // the grid until after the radial cancellation, including
-                // the row norm so an exactly parallel T gives exact zero.
-                let dot = x
-                    .iter()
-                    .zip(&self.totals)
-                    .map(|(a, b)| a * b)
-                    .sum::<BigInt>();
+                // the row norm so an exactly parallel F gives exact zero.
+                let dot = x.iter().zip(&field).map(|(a, b)| a * b).sum::<BigInt>();
                 let norm = x.iter().map(|a| a * a).sum::<BigInt>();
                 order
                     .iter()
                     .map(|&i| {
-                        let residual = &x[i] * &dot - &self.totals[i] * &norm;
-                        decode(&x[i] * residual * &weight / count, 5 * BITS)
+                        let residual = &x[i] * &dot - &field[i] * &norm;
+                        decode(&x[i] * residual / count, 5 * BITS)
                     })
                     .collect()
             })

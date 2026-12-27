@@ -144,7 +144,17 @@ impl ChoiceOrbitSupervision {
             self.consistency * dispersion
         };
         let penalty = weighted_dispersion + weighted_alignment;
-        let logit_gradient = if backward {
+        let logit_gradient = if !backward {
+            Vec::new()
+        } else if self.consistency.max(self.alignment) >= 1_048_576.
+            || (self.alignment > 0. && roots.iter().flatten().any(|&x| x < f64::MIN_POSITIVE))
+        {
+            // A rounded-away root can still affect the derivative. Use
+            // the same projection even for a label-only objective, so
+            // adding a stationary consistency term changes nothing.
+            self.plan
+                .joint_pullback(logits, self.consistency, target, self.alignment)
+        } else {
             // A vanishing target root also affects the non-target slots.
             let weight = if self.alignment == 0. {
                 self.consistency
@@ -184,13 +194,18 @@ impl ChoiceOrbitSupervision {
                         0.
                     }
                 });
+                let mut cancellation = false;
                 for (dst, add) in result.iter_mut().flatten().zip(label.into_iter().flatten()) {
                     *dst += add;
+                    cancellation |= dst.abs() < add.abs() * 1e-6;
+                }
+                if cancellation {
+                    result =
+                        self.plan
+                            .joint_pullback(logits, self.consistency, target, self.alignment);
                 }
             }
             result
-        } else {
-            Vec::new()
         };
         Ok(ChoiceOrbitPenalty {
             contract_version: "spiraltorch.choice_orbit_penalty.v1",

@@ -103,6 +103,19 @@ for (const [view, row] of supervised.logit_gradient.entries()) {
         assert.ok(Math.abs((sample(1e-5) - sample(-1e-5)) / 2e-5 - value) < 1e-9);
     }
 }
+// A separately rounded label pullback leaves -1 instead of zero.
+for (const [size, points, c, a, scale] of [
+    [12, Array.from({length: 11}, (_, i) => i + 1), 36260, 2160, 2 ** 50],
+    [10, [...Array(6).fill(0), ...Array.from({length: 12}, (_, i) => i % 6 + 2), ...Array(4).fill(9)], 3125, 47916, 2 ** 46],
+]) {
+    const ids = Array.from({length: size}, (_, i) => i);
+    const logits = [...Array(3).fill(ids.map(i => i < 9 ? 0 : -2000)),
+        ...points.map(id => ids.map(i => i === id ? 0 : -2000))];
+    const request = { logits, orders: logits.map(() => ids), target: 0,
+        consistency: c * scale, alignment: a * scale };
+    assert.equal(penalty(request).logit_gradient[0][1], 0);
+    assert.equal(JSON.parse(choiceOrbitPenaltyJson(JSON.stringify(request))).logit_gradient[0][1], 0);
+}
 const wrong = { logits: [[3, -1], [-1, 3]], target: 1, consistency: 1, alignment: 0 };
 assert.equal(penalty(wrong).penalty, 0);
 assert.ok(penalty({ ...wrong, alignment: 1 }).logit_gradient[0][1] < 0);

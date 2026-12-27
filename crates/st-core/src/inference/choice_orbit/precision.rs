@@ -137,16 +137,8 @@ pub(super) fn close_root_difference(
 }
 
 impl ChoiceOrbit {
-    // Project before averaging. A distant third view can round a real
-    // difference between two almost identical views out of the mean.
-    pub(super) fn agreement_pullback(
-        &self,
-        rows: &[Vec<f64>],
-        roots: &[Vec<f64>],
-        scale: f64,
-    ) -> Vec<Vec<f64>> {
-        let canonical: Vec<_> = rows
-            .iter()
+    pub(super) fn canonical_logits(&self, rows: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        rows.iter()
             .zip(&self.orders)
             .map(|(row, order)| {
                 let mut z = vec![0.; order.len()];
@@ -155,7 +147,33 @@ impl ChoiceOrbit {
                 }
                 z
             })
-            .collect();
+            .collect()
+    }
+
+    pub(super) fn joint_pullback(
+        &self,
+        rows: &[Vec<f64>],
+        consistency: f64,
+        target: usize,
+        alignment: f64,
+    ) -> Vec<Vec<f64>> {
+        wide::Columns::new(&self.canonical_logits(rows)).project(
+            &self.orders,
+            consistency,
+            target,
+            alignment,
+        )
+    }
+
+    // Project before averaging. A distant third view can round a real
+    // difference between two almost identical views out of the mean.
+    pub(super) fn agreement_pullback(
+        &self,
+        rows: &[Vec<f64>],
+        roots: &[Vec<f64>],
+        scale: f64,
+    ) -> Vec<Vec<f64>> {
+        let canonical = self.canonical_logits(rows);
         let peaks: Vec<_> = roots
             .iter()
             .map(|x| (0..x.len()).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap())
@@ -163,7 +181,7 @@ impl ChoiceOrbit {
         // Large coefficients can turn one ULP in the radial projection
         // into a material gradient even when every tangent is well scaled.
         if scale.abs() >= 1_048_576. {
-            return wide::Columns::new(&canonical).project(&self.orders, scale);
+            return wide::Columns::new(&canonical).project(&self.orders, scale, 0, 0.);
         }
         let cancelled = std::cell::Cell::new(false);
         let ordinary = self.root_pullback(rows, roots, |v, i, xi| {
@@ -199,8 +217,19 @@ impl ChoiceOrbit {
             }
             scale * tangent / roots.len() as f64
         });
-        if cancelled.get() {
-            wide::Columns::new(&canonical).project(&self.orders, scale)
+        // A radial cancellation need not be visible in any one tangent.
+        let projected_tie = ordinary
+            .iter()
+            .zip(roots)
+            .zip(&self.orders)
+            .any(|((g, x), order)| {
+                let largest = g.iter().map(|v| v.abs()).fold(0., f64::max);
+                g.iter()
+                    .zip(order)
+                    .any(|(v, &id)| x[id] > 0.01 && v.abs() < largest * 1e-8)
+            });
+        if cancelled.get() || projected_tie {
+            wide::Columns::new(&canonical).project(&self.orders, scale, 0, 0.)
         } else {
             ordinary
         }
