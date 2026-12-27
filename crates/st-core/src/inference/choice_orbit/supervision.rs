@@ -144,9 +144,19 @@ impl ChoiceOrbitSupervision {
             self.consistency * dispersion
         };
         let penalty = weighted_dispersion + weighted_alignment;
+        let denom = 2. * squared * length;
+        let factor = total[target] * n * n;
+        let product = self.alignment * factor;
+        // Test the effective coefficient itself before projecting. If
+        // rounded roots make the coefficient vanish, there may be no
+        // downstream cancellation left to detect.
+        let consistency_term = self.consistency * denom;
+        let cancellation =
+            (consistency_term - product).abs() < consistency_term.max(product) * 1e-6;
         let logit_gradient = if !backward {
             Vec::new()
-        } else if self.consistency.max(self.alignment) >= 1_048_576.
+        } else if cancellation
+            || self.consistency.max(self.alignment) >= 1_048_576.
             || (self.alignment > 0. && roots.iter().flatten().any(|&x| x < f64::MIN_POSITIVE))
         {
             // A rounded-away root can still affect the derivative. Use
@@ -173,9 +183,6 @@ impl ChoiceOrbitSupervision {
             } else {
                 // c - a * target * n^2 / (2 * length^3), retaining the
                 // low part of the second product when the terms cancel.
-                let denom = 2. * squared * length;
-                let factor = total[target] * n * n;
-                let product = self.alignment * factor;
                 (self.consistency.mul_add(denom, -product)
                     - self.alignment.mul_add(factor, -product))
                     / denom

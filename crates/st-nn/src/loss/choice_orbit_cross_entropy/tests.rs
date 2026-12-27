@@ -3,6 +3,43 @@
 use super::*;
 
 #[test]
+fn a_nearly_cancelled_effective_weight_keeps_the_small_ce_direction() {
+    let plan = ChoiceOrbit::new(vec![(0..6).collect(); 5]).unwrap();
+    let mut objective = ChoiceOrbitCrossEntropy::with_plan(plan, 25., 54.).unwrap();
+    let mut z = vec![-78.; 30];
+    z[..4].fill(0.);
+    for (r, id) in [3, 3, 4, 5].into_iter().enumerate() {
+        z[(r + 1) * 6 + id] = 0.;
+    }
+    let x = Tensor::from_vec(5, 6, z).unwrap();
+    let y = Tensor::from_vec(5, 1, vec![4.; 5]).unwrap();
+    let g = objective.backward(&x, &y).unwrap();
+    // At slot 5, CE contributes t^2/20. The joint term contributes
+    // -1.25 t^2 + O(t^3) with t=exp(-39).
+    assert!(
+        (f64::from(g.data()[5]) / (-78f64).exp() + 1.20).abs() < 1e-6,
+        "{}",
+        g.data()[5]
+    );
+}
+
+#[test]
+fn rounding_the_joint_penalty_preserves_a_small_negative_ce_update() {
+    let order = vec![0, 1, 2, 3];
+    let plan = ChoiceOrbit::new(vec![order; 2]).unwrap();
+    let u = f64::EPSILON;
+    let c = 4. / 3. + 4. * u;
+    let a = (3. - 2f64.powi(-10)) * 3f64.sqrt() * u;
+    let mut objective = ChoiceOrbitCrossEntropy::with_plan(plan, c, a).unwrap();
+    let x = Tensor::from_vec(2, 4, vec![0., 0., 0., 0., 0., -2000., -2000., -2000.]).unwrap();
+    let y = Tensor::from_vec(2, 1, vec![1., 1.]).unwrap();
+    // At [0][0] CE contributes 1/8; -3(c-a/sqrt(3))/32 rounds to
+    // the next more negative f64, not -1/8 itself.
+    let g = objective.backward(&x, &y).unwrap();
+    assert_eq!(g.data()[0], -2f32.powi(-55));
+}
+
+#[test]
 fn a_sub_ulp_asymmetry_can_reverse_the_cross_entropy_update() {
     let x = Tensor::from_vec(
         3,

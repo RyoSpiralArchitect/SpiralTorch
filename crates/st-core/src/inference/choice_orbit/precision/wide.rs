@@ -27,9 +27,18 @@ fn decode(n: BigInt, bits: usize) -> f64 {
     if top + 1075 <= bits {
         return 0.;
     }
-    let shift = top.saturating_sub(62);
-    let digits = (n.magnitude() >> shift).to_u64_digits();
-    let hi = digits[0] as f64;
+    // Round exactly once from the grid to the destination significand.
+    // The subnormal spacing is 2^-1074 irrespective of the leading bit.
+    let shift = top.saturating_sub(53).max(bits.saturating_sub(1074));
+    let mag = n.magnitude();
+    let mut leading = (mag >> shift).to_u64_digits().first().copied().unwrap_or(0);
+    if shift != 0 {
+        let half = (shift - 1) as u64;
+        if mag.bit(half) && (leading & 1 != 0 || mag.trailing_zeros().is_some_and(|z| z < half)) {
+            leading += 1;
+        }
+    }
+    let hi = leading as f64;
     let e = shift as i32 - bits as i32;
     let value = (hi * 2f64.powi(e / 2)) * 2f64.powi(e - e / 2);
     if n.sign() == Sign::Minus {

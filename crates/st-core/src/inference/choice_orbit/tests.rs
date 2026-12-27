@@ -7,6 +7,54 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn wide_uneven_grid_keeps_the_correct_rounding_direction() {
+    let plan = ChoiceOrbit::new(vec![(0..25).collect(); 7]).unwrap();
+    let a = 875. * 2f64.powi(43) + 599.;
+    let loss = ChoiceOrbitSupervision::new(plan, 0., a).unwrap();
+    let g = loss
+        .evaluate(&vec![vec![0.; 25]; 7], 0)
+        .unwrap()
+        .logit_gradient;
+    assert_eq!(g[0][1], a / 1750.);
+}
+
+#[test]
+fn wide_label_gradient_keeps_the_sticky_bit_at_a_halfway_output() {
+    let order = vec![0, 1, 2, 3];
+    let plan = ChoiceOrbit::new(vec![order; 2]).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 0., 2f64.powi(56) + 48.).unwrap();
+    for (delta, units) in [(2f64.powi(-65), 5.), (0., 4.), (-2f64.powi(-65), 4.)] {
+        let rows = vec![vec![delta, 0., 0., 0.]; 2];
+        let g = loss.evaluate(&rows, 0).unwrap().logit_gradient;
+        // At zero, a*x*(1-x^2)/4 with x=1/2 is 3*2^51+4.5.
+        // Its first derivative is positive, so even a tiny positive
+        // perturbation must choose the odd neighbor.
+        assert_eq!(-g[0][0], 3. * 2f64.powi(51) + units, "delta {delta}");
+    }
+}
+
+#[test]
+fn cancellation_of_the_effective_weight_is_not_an_exact_zero() {
+    let plan = ChoiceOrbit::new(vec![vec![0, 1, 2, 3, 4, 5]; 5]).unwrap();
+    let mut z = displayed(&plan, &[FOUR_WAY, point(3), point(3), point(4), point(5)]);
+    let loss = ChoiceOrbitSupervision::new(plan, 25., 54.).unwrap();
+    for tail in [-2000., -900.] {
+        for r in &mut z {
+            for v in r {
+                if *v < -800. {
+                    *v = tail;
+                }
+            }
+        }
+        for d in [2f64.powi(-54), -2f64.powi(-54)] {
+            z[0][3] = d;
+            let g = loss.evaluate(&z, 4).unwrap().logit_gradient;
+            close(g[0][3] / d, -3. / 32.);
+        }
+    }
+}
+
+#[test]
 fn alignment_and_consistency_share_the_final_rounding() {
     let mut failures = Vec::new();
     for (n, points, c, a, scale) in [
@@ -30,9 +78,13 @@ fn alignment_and_consistency_share_the_final_rounding() {
         let plan = ChoiceOrbit::new(vec![(0..n).collect(); logits.len()]).unwrap();
         let s = 2f64.powi(scale);
         let loss = ChoiceOrbitSupervision::new(plan, c * s, a * s).unwrap();
-        let value = loss.evaluate(&logits, 0).unwrap().logit_gradient[0][1];
-        // The two terms cancel exactly: their magnitudes are 20s/3
-        // and 242s/3 respectively, with opposite agreement signs.
+        let g = loss.evaluate(&logits, 0).unwrap().logit_gradient;
+        if n == 10 {
+            assert_eq!(g[0][0], -484. * s);
+        }
+        let value = g[0][1];
+        // After regrouping, the effective agreement and target impulse
+        // cancel. Their magnitudes are 20s/3 and 242s/3 respectively.
         if value != 0. {
             failures.push((n, value));
         }
