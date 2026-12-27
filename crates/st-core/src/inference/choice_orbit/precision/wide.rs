@@ -105,7 +105,7 @@ impl Columns {
         let mut field: Vec<_> = self.totals.iter().map(|t| t * &weight).collect();
         if alignment != 0. {
             let squared = self.totals.iter().map(|v| v * v).sum::<BigInt>();
-            let impulse = (encode(alignment) * count << (2 * BITS - 1)) / squared.sqrt();
+            let impulse = ((encode(alignment) * count) << (2 * BITS - 1)) / squared.sqrt();
             let radial = &impulse * &self.totals[target];
             for (dst, t) in field.iter_mut().zip(&self.totals) {
                 *dst -= t * &radial / &squared;
