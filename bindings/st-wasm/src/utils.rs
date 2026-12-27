@@ -72,6 +72,36 @@ pub(crate) fn js_is_typed_array(value: &JsValue, brand: &str) -> Result<bool, Js
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) struct TypedView {
+    pub(crate) buffer: JsValue,
+    pub(crate) offset: u32,
+    pub(crate) count: u32,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn typed_view(value: &JsValue, brand: &str, name: &str) -> Result<TypedView, JsValue> {
+    use wasm_bindgen::JsCast;
+    if !js_is_typed_array(value, brand)? {
+        return Err(js_error(format!("{name} must be a {brand}")));
+    }
+    // Read internal slots, not shadowable properties. Fix the view length before copying,
+    // including for subarrays, other realms and growable backing buffers.
+    let float_proto = js_sys::Object::get_prototype_of(&js_sys::Float32Array::new_with_length(0));
+    let typed_proto = js_sys::Object::get_prototype_of(float_proto.as_ref());
+    let slot = |key: &str| -> Result<JsValue, JsValue> {
+        let desc = js_sys::Object::get_own_property_descriptor(&typed_proto, &key.into());
+        js_sys::Reflect::get(&desc, &"get".into())?
+            .dyn_into::<js_sys::Function>()?
+            .call0(value)
+    };
+    Ok(TypedView {
+        buffer: slot("buffer")?,
+        offset: js_u32(&slot("byteOffset")?, "byteOffset")?,
+        count: js_u32(&slot("length")?, name)?,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn js_i32(value: &JsValue, context: &str) -> Result<i32, JsValue> {
     checked_i32(js_number(value, context)?, context).map_err(js_error)
 }
@@ -255,6 +285,10 @@ function utf8StringBytes(value, maximumBytes) {
             && value.charCodeAt(index + 1) <= 0xdfff) {
             bytes += 4;
             index += 1;
+        } else if (unit >= 0xd800 && unit <= 0xdfff) {
+            // Converting an unpaired JS code unit to a Rust string loses
+            // identity. Reject it before the UTF-8 bridge substitutes U+FFFD.
+            throw new Error('unpaired UTF-16 surrogate');
         } else {
             bytes += 3;
         }
@@ -363,6 +397,9 @@ export function spiraltorchSnapshotJsonCompatible(
             charge(Math.max(length - 1, 0) + 2, 0);
             const snapshot = new Array(length);
             for (let index = 0; index < length; index += 1) {
+                if (!Object.prototype.hasOwnProperty.call(current, index)) {
+                    fail(`${context} must use dense arrays; use explicit null for a missing value where allowed`);
+                }
                 snapshot[index] = visit(current[index], depth + 1);
             }
             return snapshot;
@@ -370,6 +407,20 @@ export function spiraltorchSnapshotJsonCompatible(
         if (kind === "object") {
             charge(2, 0);
             const snapshot = Object.create(null);
+            // A hidden/inherited constraint is not the same as none.
+            // Remember presence before reading any getters.
+            let keys = [];
+            if (context === "Z-space text" && depth === 0) {
+                keys = ["normalization", "encoding", "curvature", "temperature"];
+            } else if (context === "choice orbit") {
+                keys = depth === 0 ? [
+                    "write_mask", "event_mask", "limits", "orders", "geometry",
+                    "input", "logits", "rows", "target", "alignment", "consistency",
+                    "ridge", "watch", "include_hits",
+                    "mistake_cost", "hold_cost", "shared", "maps", "holders",
+                ] : ["lower", "upper"];
+            }
+            const constraints = keys.filter(key => key in current);
             let first = true;
             for (const key in current) {
                 if (!Object.prototype.hasOwnProperty.call(current, key)) {
@@ -378,6 +429,11 @@ export function spiraltorchSnapshotJsonCompatible(
                 charge((first ? 0 : 1) + jsonStringBytes(key) + 3, 0);
                 first = false;
                 snapshot[key] = visit(current[key], depth + 1);
+            }
+            for (const key of constraints) {
+                if (!Object.prototype.hasOwnProperty.call(snapshot, key)) {
+                    fail(key + " must be an enumerable own field");
+                }
             }
             return snapshot;
         }

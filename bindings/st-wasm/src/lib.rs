@@ -23,6 +23,8 @@ mod imaginary_time_schrodinger;
 #[cfg(all(target_arch = "wasm32", feature = "nn"))]
 mod language_supervision;
 mod periodicity;
+#[cfg(target_arch = "wasm32")]
+mod poincare;
 #[cfg(all(target_arch = "wasm32", feature = "nn"))]
 mod query_mixture;
 mod rank_adaptation;
@@ -54,6 +56,7 @@ mod zspace_optimizer;
 mod zspace_posterior;
 mod zspace_schrodinger_complex;
 mod zspace_stochastic_schrodinger;
+mod zspace_text;
 
 #[cfg(all(target_arch = "wasm32", feature = "nn"))]
 mod byte_lm;
@@ -134,6 +137,8 @@ pub use language_supervision::*;
 pub use mellin::*;
 pub use periodicity::*;
 #[cfg(target_arch = "wasm32")]
+pub use poincare::*;
+#[cfg(target_arch = "wasm32")]
 pub use rank_adaptation::*;
 #[cfg(target_arch = "wasm32")]
 pub use rank_plan::*;
@@ -167,3 +172,4 @@ pub use zspace_optimizer::*;
 pub use zspace_posterior::*;
 pub use zspace_schrodinger_complex::*;
 pub use zspace_stochastic_schrodinger::*;
+pub use zspace_text::*;
