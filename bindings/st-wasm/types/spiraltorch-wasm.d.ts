@@ -4883,8 +4883,8 @@ declare module "spiraltorch-wasm" {
         response_text_quality_score: number;
         response_prompt_coverage: number;
         response_completion_rate: number;
-        latency_ms_mean: number;
-        total_tokens: number;
+        latency_ms_mean: number | null;
+        total_tokens: number | null;
         adapter_runtime_route_score: number;
         adapter_guard_score: number;
         adapter_context_score: number;
@@ -5300,6 +5300,61 @@ declare module "spiraltorch-wasm" {
         prosody_index: number;
         articulation_bias: number;
         timbre_spread?: number | null;
+    };
+
+    export type ChoiceOrbitRequest = {
+        rows: number[][];
+        orders?: number[][] | null;
+        input?: "weights" | "logits";
+        logits?: never;
+        target?: never;
+        alignment?: never;
+        consistency?: never;
+    };
+
+    export type ChoiceOrbitReadout = {
+        contract_version: "spiraltorch.choice_orbit.v1";
+        semantic_owner: "st-core::inference::choice_orbit";
+        input: "weights" | "logits";
+        orders: number[][];
+        balanced: boolean;
+        probabilities: number[];
+        selected: number | null;
+        margin: number;
+        arithmetic: number[];
+        arithmetic_selected: number | null;
+        point_mass_votes: number[] | null;
+        orientation: {
+            forward_selected: number | null;
+            reverse_selected: number | null;
+            stable_selected: number | null;
+            within: number;
+            between: number;
+        } | null;
+        dispersion: number;
+        logit_gradient: number[][] | null;
+        coherence: Omit<ZSpaceCoherenceProjection, "execution_client" | "partial"> & {
+            partial: Partial<Record<string, number>>;
+        };
+    };
+
+    export type ChoiceOrbitPenaltyRequest = {
+        logits: number[][];
+        rows?: never;
+        input?: never;
+        orders?: number[][] | null;
+        target: number;
+        consistency: number;
+        alignment: number;
+    };
+
+    export type ChoiceOrbitPenalty = {
+        contract_version: "spiraltorch.choice_orbit_penalty.v1";
+        semantic_owner: "st-core::inference::choice_orbit";
+        dispersion: number;
+        target_hellinger: number;
+        penalty: number;
+        logit_gradient: number[][];
     };
 
     export type ZSpaceCoherenceProjectionConfig = {
@@ -6581,6 +6636,12 @@ declare module "spiraltorch-wasm" {
     export function zspaceMetricGradientProjectionObject(
         request: ZSpaceMetricGradientProjectionRequest,
     ): ZSpaceMetricGradientProjection;
+    export function choiceOrbitOrders(size: number): number[][];
+    export function dihedralChoiceOrbitOrders(size: number): number[][];
+    export function zspaceChoiceOrbitJson(requestJson: string): string;
+    export function zspaceChoiceOrbitObject(request: ChoiceOrbitRequest): ChoiceOrbitReadout;
+    export function choiceOrbitPenaltyJson(requestJson: string): string;
+    export function choiceOrbitPenaltyObject(request: ChoiceOrbitPenaltyRequest): ChoiceOrbitPenalty;
     export function zspaceCoherenceProjectJson(requestJson: string): string;
     export function zspaceCoherenceProjectObject(
         request: ZSpaceCoherenceProjectionRequest,

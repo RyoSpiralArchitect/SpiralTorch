@@ -1128,9 +1128,28 @@ impl ResidentTensor {
 
     /// Capture logical values and validity now; awaiting does not re-read the source.
     pub fn snapshot(&self) -> Result<TensorReadback, TensorError> {
+        self.snapshot_inner(
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            None,
+        )
+    }
+
+    fn snapshot_inner(
+        &self,
+        #[cfg(all(test, not(target_arch = "wasm32")))] probe: Option<&wgpu::Buffer>,
+    ) -> Result<TensorReadback, TensorError> {
         let context = self.device.runtime().context();
         let mut encoder = context.device().create_command_encoder(&Default::default());
         let (packed, guard_words) = self.snapshot_source(&mut encoder)?;
+        // Only the projection fixture appends unreduced coverage, after the
+        // public flags. The very same stamp and fail-closed decoder cover both.
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let guard_words = match probe {
+            Some(buf) => guard_words
+                .checked_add(guard_word_count(buf.size())?)
+                .ok_or(TensorError::Limit("readback"))?,
+            None => guard_words,
+        };
         let layout = NdLayout::contiguous(self.layout.shape())?;
         let len = self.layout.len();
         let words = len
@@ -1154,6 +1173,16 @@ impl ResidentTensor {
         }
         let flags = packed.flags();
         staging.copy_from(&mut encoder, flags, 0, len as u64 * 4, flags.size());
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if let Some(buf) = probe {
+            staging.copy_from(
+                &mut encoder,
+                buf,
+                0,
+                len as u64 * 4 + flags.size(),
+                buf.size(),
+            );
+        }
         staging.stamp(&mut encoder, self.device.readback_stamp());
         context.queue().submit(Some(encoder.finish()));
         Ok(TensorReadback {
@@ -1274,9 +1303,20 @@ impl TensorReadback {
         Ok(values)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn read(mut self) -> Result<Vec<f32>, TensorError> {
+    pub fn read(self) -> Result<Vec<f32>, TensorError> {
+        self.read_inspecting_guards(|_| {})
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_inspecting_guards(
+        mut self,
+        inspect: impl FnOnce(&[u8]),
+    ) -> Result<Vec<f32>, TensorError> {
         let bytes = self.staging.read(&self.context, "tensor.snapshot")?;
         let result = Self::decode(&bytes, self.layout.len(), self.guard_words);
+        if let Some(guards) = bytes.get(self.layout.len() * 4..) {
+            inspect(guards);
+        }
         #[cfg(test)]
         if matches!(result, Err(TensorError::NonFinite)) {
             use std::io::Write;

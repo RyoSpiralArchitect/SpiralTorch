@@ -37,6 +37,14 @@ pub(super) struct PassCoverage {
     pub(super) validity: Shared<wgpu::Buffer>,
 }
 
+fn initial_publication() -> u32 {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    if probe::active() {
+        return probe::UNPUBLISHED;
+    }
+    INVALID_TENSOR_FLAG
+}
+
 impl PassCoverage {
     /// Encode after any input packing. Bind only flags to the producer;
     /// validity must be overwritten by the final reduction, never by a producer.
@@ -61,16 +69,18 @@ impl PassCoverage {
         })?;
         let initial = initial_flags(visits, inherited, &gpu.limits())?;
         let mut offset = (initial.len() - inherited) as u64 * 4;
-        let flags = runtime::upload_slice(
-            gpu,
-            "tensor.pass_coverage",
-            &initial,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        )?;
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let usage = if probe::active() {
+            usage | wgpu::BufferUsages::COPY_SRC
+        } else {
+            usage
+        };
+        let flags = runtime::upload_slice(gpu, "tensor.pass_coverage", &initial, usage)?;
         let result = runtime::upload_slice(
             gpu,
             "tensor.pass_validity",
-            &[INVALID_TENSOR_FLAG],
+            &[initial_publication()],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         )?;
         for input in inputs {
@@ -102,12 +112,45 @@ impl PassCoverage {
         let binding = capture.bind(gpu, &self.flags, &self.validity);
         let mut pass = encoder.begin_compute_pass(descriptor);
         capture.encode_in_pass(&mut pass, &binding);
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if probe::active() {
+            drop(pass);
+            probe::retain(self.flags);
+        }
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) mod probe;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_publication_cannot_pass_as_a_completed_rejection() {
+        let rejects = INVALID_TENSOR_FLAG;
+        let (actual, _) = probe::observe_for_test(initial_publication);
+        assert_ne!(actual, 0);
+        assert_ne!(actual, rejects);
+        assert_eq!(actual & rejects, rejects);
+    }
+
+    #[test]
+    fn projection_hits_each_of_the_384_pending_rows_once() {
+        let mut flags = initial_flags(&[128; 3], 4, &wgpu::Limits::default()).unwrap();
+        assert_eq!(flags.len(), 17);
+        for stage in 0..3 {
+            for row in 0..128 {
+                let word = &mut flags[1 + stage * 4 + row / 32];
+                let bit = 1u32 << (row % 32);
+                assert_ne!(*word & bit, 0);
+                *word &= !bit;
+            }
+        }
+        assert_eq!(&flags[..13], &[0; 13]);
+        assert_eq!(&flags[13..], &[INVALID_TENSOR_FLAG; 4]);
+    }
 
     #[test]
     fn only_logical_visits_are_pending_and_input_words_start_invalid() {

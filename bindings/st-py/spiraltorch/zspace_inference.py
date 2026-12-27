@@ -6,6 +6,7 @@ import inspect
 import math
 import operator
 import sys
+from copy import copy
 from dataclasses import dataclass, replace
 from collections.abc import (
     Iterable,
@@ -1782,6 +1783,16 @@ class ZSpacePartialBundle:
     telemetry: Mapping[str, Any] | None = None
     gradient_basis: str | None = None
 
+    def _replayable(self) -> ZSpacePartialBundle:
+        """Snapshot single-pass metrics before validation, formatting or fusion."""
+        streams = {
+            key: _metric_input(value)
+            for key, value in self.metrics.items()
+            if isinstance(value, Iterable)
+            and not isinstance(value, (MappingABC, SequenceABC, memoryview))
+        }
+        return replace(self, metrics={**self.metrics, **streams}) if streams else self
+
     def resolved(self) -> dict[str, Any]:
         """Return canonical metrics and any Rust-preserved gradient basis."""
 
@@ -2733,6 +2744,7 @@ class ZSpaceInferencePipeline:
                 telemetry=telemetry,
                 gradient_basis=gradient_basis,
             )
+        bundle = bundle._replayable()
         self._partials.append(bundle)
         return bundle
 
@@ -2901,6 +2913,29 @@ class ZSpaceInferencePipeline:
         """Discard any buffered partial observations."""
 
         self._partials.clear()
+
+    def _validate_partials(self, partials: Sequence[ZSpacePartialBundle]) -> None:
+        """Check prospective context without updating the posterior or queue."""
+        # Exercise the actual fusion AND projection before the first paid
+        # request. Only the posterior (read-only) and input values are shared.
+        probe = copy(self)
+        probe._partials = [*self._partials, *partials]
+        probe._runtime = copy(self._runtime)
+        probe._runtime._cached = dict(self._runtime.cached_observations)
+        probe._runtime._telemetry = dict(self._runtime.telemetry)
+        probe.infer(clear=False)
+
+    def _infer_with_partials(
+        self, partials: Sequence[ZSpacePartialBundle], *, clear: bool,
+    ) -> ZSpaceInference:
+        start = len(self._partials)
+        try:
+            for bundle in partials:
+                self.add_partial(bundle)
+            return self.infer(clear=clear)
+        except Exception:
+            del self._partials[start:]
+            raise
 
     def set_telemetry(
         self, telemetry: Mapping[str, Any] | ZSpaceTelemetryFrame | None

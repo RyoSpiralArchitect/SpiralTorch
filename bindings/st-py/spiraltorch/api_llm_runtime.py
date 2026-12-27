@@ -10,7 +10,8 @@ probability-like fields.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 import inspect
 import json
 import math
@@ -20,6 +21,7 @@ import sys
 import time
 from typing import Any
 
+from .choice_orbit import ApiLLMChoiceOrbit, _run_choice_orbit
 from .zspace_inference import (
     ZSpaceInferencePipeline,
     ZSpacePartialBundle,
@@ -32,6 +34,7 @@ from .zspace_inference import (
 )
 
 __all__ = [
+    "ApiLLMChoiceOrbit",
     "ApiLLMTrace",
     "ApiLLMZSpaceRuntime",
     "api_llm_geometry_context_partials",
@@ -68,7 +71,7 @@ __all__ = [
 
 _OPENAI_INSTALL_HINT = "pip install openai"
 _ANTHROPIC_INSTALL_HINT = "pip install anthropic"
-_API_LLM_TRACE_SCHEMA = "spiraltorch.api_llm_trace.v1"
+_API_LLM_TRACE_SCHEMA = "spiraltorch.api_llm_trace.v2"
 _SELECTION_PROFILES = ("balanced", "quality", "grounded", "efficiency", "latency")
 _API_LLM_ROUTE_POLICY_CONTRACT_VERSION = "spiraltorch.api_llm_route_policy.v1"
 _API_LLM_ROUTE_POLICY_SCORE_FORMULA_VERSION = (
@@ -836,32 +839,52 @@ def _first_choice(response: Any) -> Any:
     return None
 
 
-def _response_output_text(response: Any) -> str:
-    output_text = _content_text(_value(response, "output_text"))
-    if output_text:
-        return output_text
-
-    output = _value(response, "output")
-    if isinstance(output, Sequence) and not isinstance(output, (str, bytes, bytearray)):
-        chunks: list[str] = []
-        for item in output:
-            text = _content_text(_value(item, "text"))
+def _response_message_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    # Named tuples can be SDK records, not lists of displayable strings.
+    # Resolve record fields before traversing plain sequence containers.
+    if _value(item, "type") not in (None, "message", "output_text", "text"):
+        return ""
+    if _value(item, "role") not in (None, "assistant"):
+        return ""
+    serialized = _maybe_mapping(item)
+    if serialized is not None:
+        item = serialized
+    elif (
+        isinstance(item, Sequence)
+        and not isinstance(item, (bytes, bytearray))
+        and not hasattr(item, "_fields")
+        and _value(item, "type") is None
+        and _value(item, "role") is None
+    ):
+        return "".join(_response_message_text(part) for part in item)
+    if _value(item, "type") not in (None, "message", "output_text", "text"):
+        return ""
+    if _value(item, "role") not in (None, "assistant"):
+        return ""
+    for key in ("text", "output_text", "content"):
+        part = _value(item, key)
+        if part is not None and part is not item:
+            text = _response_message_text(part)
             if text:
-                chunks.append(text)
-                continue
-            content = _value(item, "content")
-            text = _content_text(content)
-            if text:
-                chunks.append(text)
-        if chunks:
-            return "".join(chunks)
+                return text
     return ""
 
 
 def api_llm_text_from_response(response: Any) -> str:
-    """Extract the primary text from common hosted-LLM response shapes."""
+    """Extract message text, not reasoning or tool items in Responses output."""
 
-    text = _response_output_text(response)
+    output = _value(response, "output")
+    if (
+        isinstance(output, Sequence)
+        and not isinstance(output, (str, bytes, bytearray))
+        and output
+    ):
+        # A non-message item can also have text/content. Do not fall back to
+        # concatenated fields when only non-message output was returned.
+        return _response_message_text(output)
+    text = _content_text(_value(response, "output_text"))
     if text:
         return text
 
@@ -885,65 +908,257 @@ def api_llm_text_from_response(response: Any) -> str:
     return ""
 
 
-def api_llm_usage_from_response(response: Any) -> dict[str, float]:
-    """Return normalized usage counters from OpenAI-compatible response shapes."""
+def api_llm_usage_from_response(
+    response: Any, *, derive_total: bool = True,
+) -> dict[str, float]:
+    """Normalize token counters, preserving explicitly reported zeroes.
 
+    Set derive_total=False to return only reported counters. By default, a
+    missing total is the sum of available input and output counters (zero if
+    both are absent). Only derive_total=False includes separate cache counters;
+    they are not added implicitly.
+    """
+
+    counts, _ = _usage_evidence(response)
+    if derive_total:
+        counts.pop("cache_creation_input_tokens", None)
+        counts.pop("cache_read_input_tokens", None)
+        counts.setdefault("total_tokens", counts.get("prompt_tokens", 0.) + counts.get("completion_tokens", 0.))
+    return counts
+
+
+def _usage_evidence(response: Any) -> tuple[dict[str, float], bool]:
+    """Return observed counters and whether an uncached sum is defensible."""
     usage = _value(response, "usage")
-    mapping = _maybe_mapping(usage) or {}
+    envelope = _maybe_mapping(response)
+    outer = _maybe_mapping(_value(envelope, "usage")) if envelope is not response else None
+    records = [r for r in (outer, _maybe_mapping(usage)) if r is not None] or [usage]
 
-    prompt_tokens = _as_float(
-        mapping.get("prompt_tokens")
-        or mapping.get("input_tokens")
-        or mapping.get("prompt")
-        or _value(usage, "prompt_tokens")
-        or _value(usage, "input_tokens")
-    )
-    completion_tokens = _as_float(
-        mapping.get("completion_tokens")
-        or mapping.get("output_tokens")
-        or mapping.get("completion")
-        or _value(usage, "completion_tokens")
-        or _value(usage, "output_tokens")
-    )
-    total_tokens = _as_float(
-        mapping.get("total_tokens")
-        or mapping.get("total")
-        or _value(usage, "total_tokens")
-    )
-    if total_tokens is None:
-        total_tokens = (prompt_tokens or 0.0) + (completion_tokens or 0.0)
+    def counter(source: Any, *names: str) -> float | None:
+        for name in names:
+            raw = _value(source, name)
+            if isinstance(raw, bool):
+                continue
+            try:
+                value = _as_float(raw)
+            except OverflowError:
+                continue
+            if value is not None and value >= 0 and value.is_integer():
+                return value
+        return None
 
     result: dict[str, float] = {}
-    if prompt_tokens is not None:
-        result["prompt_tokens"] = prompt_tokens
-    if completion_tokens is not None:
-        result["completion_tokens"] = completion_tokens
-    if total_tokens is not None:
-        result["total_tokens"] = total_tokens
-    return result
+    infer = True
+    for key, aliases in (
+        ("prompt_tokens", ("input_tokens", "prompt")),
+        ("completion_tokens", ("output_tokens", "completion")),
+        ("total_tokens", ("total",)),
+        ("cache_creation_input_tokens", ()),
+        ("cache_read_input_tokens", ()),
+    ):
+        # A compatibility property can be an estimate, even when positive.
+        # Trust explicit wire counters, not a synthetic SDK total.
+        observed = {counter(source, key, *aliases) for source in records}
+        observed.discard(None)
+        if len(observed) > 1:
+            infer = False
+            continue
+        if observed:
+            result[key] = observed.pop()
+        if not aliases:
+            # A positive cache attribute prevents a sum, but cannot replace
+            # an explicit wire zero. Some clients omit extension counters.
+            extra = counter(usage, key)
+            if extra:
+                result.setdefault(key, extra)
+            if extra or result.get(key):
+                infer = False
+    return result, infer
 
 
-def _finish_reason_from_response(response: Any) -> str | None:
-    choice = _first_choice(response)
-    for source in (choice, response):
+def _trace_usage(response: Any, details: Mapping[str, Any]) -> dict[str, float]:
+    # Unlike telemetry estimates, a partial sum is not an observed route cost.
+    counts, infer = _usage_evidence(response)
+    if details.get("category") == "client_error":
+        return counts
+    # A provider may count cache hits separately or in its input total.
+    # Never infer a route cost when the accounting basis is unclear.
+    if (
+        "total_tokens" not in counts
+        and "prompt_tokens" in counts
+        and "completion_tokens" in counts
+        and infer
+    ):
+        counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+    return counts
+
+
+def _observed_usage(event: Mapping[str, Any]) -> dict[str, float]:
+    # Older matrix traces stored estimated word counts on transport errors.
+    metadata = _mapping_at(event, "response_metadata")
+    if _mapping_at(metadata, "stop_details").get("category") == "client_error":
+        return {}
+    counts = api_llm_usage_from_response(event, derive_total=False)
+    # v1 synthesized a total even if one or both components were missing.
+    # Keep the original payload intact; don't use ambiguous sums as prices.
+    if (
+        event.get("schema") == "spiraltorch.api_llm_trace.v1"
+        and not {"prompt_tokens", "completion_tokens"} <= counts.keys()
+        and counts.get("total_tokens") == counts.get("prompt_tokens", 0) + counts.get("completion_tokens", 0)
+    ):
+        counts.pop("total_tokens", None)
+    return counts
+
+
+def _sdk_views(value: Any) -> Iterable[Any]:
+    if value is None:
+        return
+    yield value
+    mapped = _maybe_mapping(value)
+    if mapped is not None and mapped is not value:
+        yield mapped
+
+
+def _named_record(views: list[Any]) -> list[list[Any]]:
+    # A singular SDK field can be split across its attribute and dump.
+    # Conflicting ids/indices mean even that pairing is not justified.
+    for key in ("id", "index"):
+        ids = [_value(v, key) for v in views if _value(v, key) is not None]
+        if ids and any(value != ids[0] for value in ids[1:]):
+            return [[v] for v in views]
+    return [views] if views else []
+
+
+def _ordered_views(records: Sequence[list[Any]]) -> list[tuple[Any, list[Any]]]:
+    return [(v, record) for record in records for v in record]
+
+
+def _child_records(
+    parents: Sequence[tuple[Any, list[Any]]], key: str,
+) -> tuple[list[list[Any]], list[tuple[Any, list[Any]]]]:
+    # Keep reason traversal in SDK order, independent of how stop details
+    # are paired. A partial dump can filter or reorder an entire sequence.
+    records: list[list[Any]] = []
+    ordered: list[tuple[Any, list[Any]]] = []
+    indexed: dict[tuple[int, str], list[tuple[int, list[Any]]]] = {}
+    for pos, (parent, parent_record) in enumerate(parents):
+        items = _value(parent, key)
+        if isinstance(items, Sequence) and not isinstance(items, (str, bytes, bytearray)):
+            for item in items:
+                for record in _named_record(list(_sdk_views(item))):
+                    records.append(record)
+                    ordered.extend((v, record) for v in record)
+                    ident = next((_value(v, "id") for v in record if _value(v, "id")), None)
+                    if isinstance(ident, str):
+                        indexed.setdefault((id(parent_record), ident), []).append((pos, record))
+    aliases: dict[int, list[Any]] = {}
+    for matches in indexed.values():
+        # A unique id under one parent is evidence of identity. Never
+        # splice different outputs, or two occurrences in the same list.
+        if len(matches) < 2 or len({pos for pos, _ in matches}) != len(matches):
+            continue
+        merged = [v for _, record in matches for v in record]
+        if len(_named_record(merged)) != 1:
+            continue
+        first = matches[0][1]
+        first[:] = merged
+        for _, record in matches[1:]:
+            aliases[id(record)] = first
+    unique = [record for record in records if id(record) not in aliases]
+    return unique, [(v, aliases.get(id(record), record)) for v, record in ordered]
+
+
+def _record_stop(views: Sequence[Any], *, envelope: bool) -> dict[str, Any]:
+    by_category: dict[str, dict[str, Any]] = {}
+    for view in views:
+        for stop in _sdk_views(_value(view, "stop_details")):
+            raw = _value(stop, "category")
+            category = raw if isinstance(raw, str) else ""
+            fields = by_category.setdefault(category, {})
+            if envelope and isinstance(stop, Mapping):
+                for key, value in stop.items():
+                    if key != "category" and value is not None:
+                        fields.setdefault(key, value)
+            explanation = _value(stop, "explanation")
+            if isinstance(explanation, str):
+                fields.setdefault("explanation", explanation)
+
+    # A partial SDK view may contribute a missing detail only when there
+    # is no ambiguity about which category it describes.
+    extra = by_category.pop("", {})
+    if not by_category:
+        return extra
+    selected = "client_error" if "client_error" in by_category else next(iter(by_category))
+    return {
+        **(extra if len(by_category) == 1 else {}),
+        **by_category[selected],
+        "category": selected,
+    }
+
+
+def _response_outcome(response: Any) -> tuple[str | None, dict[str, Any]]:
+    envelopes = list(_sdk_views(response))
+    choices = [
+        group for source in envelopes
+        for group in _named_record(list(_sdk_views(_first_choice(source))))
+    ]
+    roots = _named_record(envelopes)
+    sources = choices + roots
+    nested = [
+        group
+        for record in sources
+        for group in _named_record([
+            item for view in record for item in _sdk_views(_value(view, "message"))
+        ])
+    ]
+    outer = _ordered_views(sources)
+    messages = _ordered_views(nested)
+    outputs, output_order = _child_records(_ordered_views(roots), "output")
+    blocks, block_order = _child_records(outer + messages + output_order, "content")
+    records = sources + nested + outputs + blocks
+    details = max(
+        (_record_stop(record, envelope=len(choices) <= i < len(sources))
+         for i, record in enumerate(records)),
+        key=lambda d: (d.get("category") == "client_error", bool(d.get("category")), bool(d)),
+        default={},
+    )
+    reason = None
+    refused = False
+    failure = "incomplete" if details.get("category") == "client_error" else None
+    for i, (item, _) in enumerate(outer + messages + output_order + block_order):
+        is_outer = i < len(outer)
+        if _value(item, "error") is not None:
+            return "failed", details
+        if _value(item, "incomplete_details") is not None:
+            failure = failure or "incomplete"
+        if _value(item, "type") == "refusal" or _value(item, "refusal"):
+            refused = True
         for key in ("finish_reason", "stop_reason", "status"):
-            value = _value(source, key)
-            if value:
-                return str(value)
-    return None
+            raw = _value(item, key)
+            if not raw:
+                continue
+            label = str(raw)
+            if label.lower() == "refusal":
+                refused = True
+            elif not _finish_reason_completed(label.lower()):
+                if failure is None or failure == "incomplete":
+                    failure = label
+            elif is_outer and reason is None:
+                # Completion of a reasoning/tool block is not completion
+                # of the enclosing request.
+                reason = label
+    return failure or ("refusal" if refused else reason), details
 
 
-def _response_metadata(response: Any) -> dict[str, Any]:
+def _response_metadata(response: Any, details: Mapping[str, Any]) -> dict[str, Any]:
     metadata = _maybe_mapping(response) or {}
     payload = {
         key: value
         for key, value in metadata.items()
-        if key in {"id", "created", "object", "system_fingerprint", "stop_details"}
+        if key in {"id", "created", "object", "system_fingerprint"}
     }
-    stop_details = _value(response, "stop_details")
-    stop_details_mapping = _maybe_mapping(stop_details)
-    if stop_details_mapping:
-        payload["stop_details"] = dict(stop_details_mapping)
+    if details:
+        payload["stop_details"] = dict(details)
     return payload
 
 
@@ -1097,9 +1312,9 @@ def _runtime_metrics(
     top_probability: float | None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     stats = _text_stats(text)
-    prompt_tokens = float(usage.get("prompt_tokens") or _estimate_tokens(prompt or ""))
-    completion_tokens = float(usage.get("completion_tokens") or _estimate_tokens(text))
-    total_tokens = float(usage.get("total_tokens") or prompt_tokens + completion_tokens)
+    prompt_tokens = float(usage.get("prompt_tokens", _estimate_tokens(prompt or "")))
+    completion_tokens = float(usage.get("completion_tokens", _estimate_tokens(text)))
+    total_tokens = float(usage.get("total_tokens", prompt_tokens + completion_tokens))
     latency_seconds = max(0.0, float(latency_ms or 0.0) / 1000.0)
     tokens_per_second = (
         completion_tokens / max(latency_seconds, 1e-6)
@@ -1322,6 +1537,9 @@ def _create_with_unsupported_param_retry(
     max_retries: int = 8,
 ) -> tuple[Any, dict[str, Any], list[str]]:
     filtered = _filter_supported_request_kwargs(create, request)
+    required = {"input", "messages", "model", "prompt"} & request.keys()
+    if not required.issubset(filtered):
+        raise TypeError("client does not accept a required request field")
     retry_dropped: list[str] = []
     while True:
         try:
@@ -1331,11 +1549,112 @@ def _create_with_unsupported_param_retry(
             if (
                 param is None
                 or param not in filtered
+                or param in required
                 or len(retry_dropped) >= max(0, int(max_retries))
             ):
                 raise
             retry_dropped.append(param)
             filtered = {key: value for key, value in filtered.items() if key != param}
+
+
+class _HostedInvoke:
+    """Keep normal SDK compatibility separate from fixed, single-attempt views."""
+
+    def __init__(
+        self, family: str, client: Any, client_factory: Callable[..., Any] | None,
+        client_kwargs: Mapping[str, Any] | None, model: str | None,
+        defaults: Mapping[str, Any], *, input_key: str = "input",
+        strict_request: bool = False, system: str | None = None,
+        messages: Sequence[Mapping[str, Any]] | None = None,
+    ) -> None:
+        self.family = family
+        self._client = client
+        self._factory = client_factory
+        self._client_kwargs = dict(client_kwargs or {})
+        self._model = model
+        self._defaults = defaults
+        self._input_key = input_key
+        self._strict = strict_request
+        self._system = system
+        self._messages = messages
+        self.last_request_filter: dict[str, Any] | None = None
+
+    def _create(self, *, orbit: bool) -> Callable[..., Any]:
+        kwargs = dict(self._client_kwargs)
+        if orbit:
+            if kwargs.setdefault("max_retries", 0) != 0:
+                raise ValueError("choice orbits require max_retries=0")
+        factory = (
+            _create_anthropic_client if self.family == "messages" else _create_openai_client
+        )
+        client = factory(client=self._client, client_factory=self._factory, client_kwargs=kwargs)
+        if orbit and _value(client, "max_retries") != 0:
+            raise ValueError("choice orbits require a client with max_retries=0")
+        if not orbit:
+            self._client = client
+        path = ("chat", "completions") if self.family == "chat" else (self.family,)
+        return _resolve_create(client, path)
+
+    def _request(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
+        request = _merge_request(self._defaults, overrides, model=self._model)
+        if self.family == "messages" and self._system is not None:
+            request.setdefault("system", self._system)
+        return request
+
+    def _send(
+        self, create: Callable[..., Any], prompt: str, request: dict[str, Any],
+        *, strict: bool, messages: Sequence[Mapping[str, Any]] | None,
+    ) -> Any:
+        self.last_request_filter = None
+        if self.family == "responses":
+            if strict and self._input_key in request:
+                raise ValueError("strict_request does not allow overriding the prompt")
+            request.setdefault(self._input_key, prompt)
+        else:
+            prior = request.pop("messages", None)
+            request["messages"] = _chat_messages(
+                prompt, system=self._system if self.family == "chat" else None,
+                messages=prior if prior is not None else messages,
+            )
+        if strict:
+            response, filtered, dropped = create(**request), request, []
+        else:
+            response, filtered, dropped = _create_with_unsupported_param_retry(create, request)
+        self.last_request_filter = _request_filter_report(
+            request, filtered, retry_dropped_keys=dropped,
+        )
+        return response
+
+    def __call__(self, prompt: str, **overrides: Any) -> Any:
+        self.last_request_filter = None
+        return self._send(
+            self._create(orbit=False), prompt, self._request(overrides),
+            strict=self._strict, messages=self._messages,
+        )
+
+    def prepare_orbit(
+        self, overrides: Mapping[str, Any], model: str | None,
+    ) -> tuple[Callable[[str], Any], str]:
+        self.last_request_filter = None
+        request = deepcopy(self._request(overrides))
+        if self._input_key != "input" or {"input", "messages", "prompt", "extra_body"} & request.keys():
+            raise ValueError("choice adapter must not override the presentation")
+        if request.get("stream") or request.get("n", 1) != 1:
+            raise ValueError("choice adapter requires one non-streaming response")
+        requested = request.setdefault("model", model)
+        if not isinstance(requested, str) or not requested.strip():
+            raise ValueError("choice adapter needs a model")
+        if any(m is not None and m != requested for m in (model, self._model)):
+            raise ValueError("choice adapter and runtime model disagree")
+        messages = deepcopy(self._messages)
+        create = self._create(orbit=True)
+
+        def send(prompt: str) -> Any:
+            return self._send(
+                create, prompt, deepcopy(request), strict=True, messages=deepcopy(messages),
+            )
+
+        return send, requested
 
 
 def make_openai_responses_invoke(
@@ -1345,52 +1664,22 @@ def make_openai_responses_invoke(
     client_kwargs: Mapping[str, Any] | None = None,
     model: str | None = None,
     input_key: str = "input",
+    strict_request: bool = False,
     **request_defaults: Any,
 ) -> Callable[..., Any]:
     """Return a callable that sends prompts through OpenAI's Responses API.
 
     The returned callable is compatible with :meth:`ApiLLMZSpaceRuntime.call`.
     It imports ``openai`` lazily, so SpiralTorch remains usable without the SDK
-    until this adapter is invoked.
+    until this adapter is invoked. With strict_request=True, never remove an
+    argument or retry a rejected request. SDK-level retries are independent:
+    use client_kwargs={"max_retries": 0} or an equivalent configured client.
     """
 
-    cached_client = client
-
-    def _invoke(prompt: str, **request_overrides: Any) -> Any:
-        nonlocal cached_client
-        if cached_client is None:
-            cached_client = _create_openai_client(
-                client=None,
-                client_factory=client_factory,
-                client_kwargs=client_kwargs,
-            )
-        request = _merge_request(request_defaults, request_overrides, model=model)
-        request.setdefault(input_key, prompt)
-        create = _resolve_create(cached_client, ("responses",))
-        response, filtered, retry_dropped = _create_with_unsupported_param_retry(
-            create,
-            request,
-        )
-        _invoke.last_request_filter = _request_filter_report(  # type: ignore[attr-defined]
-            request,
-            filtered,
-            retry_dropped_keys=retry_dropped,
-        )
-        return response
-
-    return _invoke
-
-
-def _anthropic_messages(
-    prompt: str,
-    *,
-    messages: Sequence[Mapping[str, Any]] | None,
-) -> list[Mapping[str, Any]]:
-    result: list[Mapping[str, Any]] = []
-    if messages:
-        result.extend(dict(message) for message in messages)
-    result.append({"role": "user", "content": prompt})
-    return result
+    return _HostedInvoke(
+        "responses", client, client_factory, client_kwargs, model, request_defaults,
+        input_key=input_key, strict_request=strict_request,
+    )
 
 
 def make_anthropic_messages_invoke(
@@ -1405,37 +1694,10 @@ def make_anthropic_messages_invoke(
 ) -> Callable[..., Any]:
     """Return a callable that sends prompts through Anthropic Messages."""
 
-    cached_client = client
-
-    def _invoke(prompt: str, **request_overrides: Any) -> Any:
-        nonlocal cached_client
-        if cached_client is None:
-            cached_client = _create_anthropic_client(
-                client=None,
-                client_factory=client_factory,
-                client_kwargs=client_kwargs,
-            )
-        request = _merge_request(request_defaults, request_overrides, model=model)
-        if system is not None:
-            request.setdefault("system", system)
-        override_messages = request.pop("messages", None)
-        request["messages"] = _anthropic_messages(
-            prompt,
-            messages=override_messages if override_messages is not None else messages,
-        )
-        create = _resolve_create(cached_client, ("messages",))
-        response, filtered, retry_dropped = _create_with_unsupported_param_retry(
-            create,
-            request,
-        )
-        _invoke.last_request_filter = _request_filter_report(  # type: ignore[attr-defined]
-            request,
-            filtered,
-            retry_dropped_keys=retry_dropped,
-        )
-        return response
-
-    return _invoke
+    return _HostedInvoke(
+        "messages", client, client_factory, client_kwargs, model, request_defaults,
+        system=system, messages=messages,
+    )
 
 
 def _chat_messages(
@@ -1465,36 +1727,10 @@ def make_openai_chat_invoke(
 ) -> Callable[..., Any]:
     """Return a callable that sends prompts through OpenAI chat completions."""
 
-    cached_client = client
-
-    def _invoke(prompt: str, **request_overrides: Any) -> Any:
-        nonlocal cached_client
-        if cached_client is None:
-            cached_client = _create_openai_client(
-                client=None,
-                client_factory=client_factory,
-                client_kwargs=client_kwargs,
-            )
-        request = _merge_request(request_defaults, request_overrides, model=model)
-        override_messages = request.pop("messages", None)
-        request["messages"] = _chat_messages(
-            prompt,
-            system=system,
-            messages=override_messages if override_messages is not None else messages,
-        )
-        create = _resolve_create(cached_client, ("chat", "completions"))
-        response, filtered, retry_dropped = _create_with_unsupported_param_retry(
-            create,
-            request,
-        )
-        _invoke.last_request_filter = _request_filter_report(  # type: ignore[attr-defined]
-            request,
-            filtered,
-            retry_dropped_keys=retry_dropped,
-        )
-        return response
-
-    return _invoke
+    return _HostedInvoke(
+        "chat", client, client_factory, client_kwargs, model, request_defaults,
+        system=system, messages=messages,
+    )
 
 
 def api_llm_partial_from_response(
@@ -1512,8 +1748,8 @@ def api_llm_partial_from_response(
     """Convert an API-model LLM response into a Z-space partial bundle."""
 
     text = api_llm_text_from_response(response)
-    usage = api_llm_usage_from_response(response)
-    finish_reason = _finish_reason_from_response(response)
+    usage = api_llm_usage_from_response(response, derive_total=False)
+    finish_reason, _ = _response_outcome(response)
     top_probability = _top_probability_from_response(response)
     metrics, telemetry = _runtime_metrics(
         prompt=prompt,
@@ -1634,19 +1870,20 @@ def api_llm_trace_from_response(
         telemetry_prefix=telemetry_prefix,
         gradient_dim=gradient_dim,
     )
+    finish_reason, details = _response_outcome(response)
     return ApiLLMTrace(
         provider=provider,
         model=model or _response_model(response),
         prompt=prompt,
         text=api_llm_text_from_response(response),
-        finish_reason=_finish_reason_from_response(response),
+        finish_reason=finish_reason,
         latency_ms=latency_ms,
-        usage=api_llm_usage_from_response(response),
+        usage=_trace_usage(response, details),
         metrics=bundle.resolved(),
         telemetry=bundle.telemetry_payload() or {},
         inference=inference,
         device_preflight=device_preflight,
-        response_metadata=_response_metadata(response),
+        response_metadata=_response_metadata(response, details),
     )
 
 
@@ -1672,7 +1909,7 @@ def _context_bundle_from_mapping(mapping: Mapping[str, Any]) -> ZSpacePartialBun
     if isinstance(metrics, Mapping):
         return ZSpacePartialBundle(
             metrics,
-            weight=float(mapping.get("weight", 1.0) or 1.0),
+            weight=float(1.0 if mapping.get("weight") is None else mapping["weight"]),
             origin=None if mapping.get("origin") is None else str(mapping.get("origin")),
             telemetry=(
                 dict(mapping.get("telemetry"))
@@ -1738,20 +1975,46 @@ def _iter_runtime_adapters(runtime_adapter: Any) -> list[Mapping[str, Any]]:
     return adapters
 
 
-def _runtime_adapter_context_partials(runtime_adapter: Any) -> list[ZSpacePartialBundle]:
-    return [
-        _context_bundle_from_mapping(adapter)
-        for adapter in _iter_runtime_adapters(runtime_adapter)
-    ]
-
-
-def _runtime_adapter_request(runtime_adapter: Any) -> dict[str, Any]:
+def _runtime_call_inputs(
+    context_partials: Any, runtime_adapter: Any, overrides: Mapping[str, Any],
+) -> tuple[list[ZSpacePartialBundle], dict[str, Any]]:
+    """Consume even a single-pass adapter sequence once, before invoking the provider."""
+    bundles = _normalise_context_partials(context_partials)
     request: dict[str, Any] = {}
     for adapter in _iter_runtime_adapters(runtime_adapter):
         payload = adapter.get("request")
-        if isinstance(payload, Mapping):
-            request.update(dict(payload))
-    return request
+        if payload is not None:
+            if not isinstance(payload, Mapping):
+                raise TypeError("runtime_adapter request must be a mapping")
+            request.update(payload)
+        context = {k: v for k, v in adapter.items() if k != "request"}
+        if context:
+            bundles.append(_context_bundle_from_mapping(context))
+    request.update(overrides)
+    return [bundle._replayable() for bundle in bundles], request
+
+
+def _call_model(
+    invoke: Callable[..., Any], request: dict[str, Any], model: str | None,
+) -> str | None:
+    """Keep the request and trace on a single model, including suite calls."""
+    candidates = [model]
+    if "model" in request:
+        if not isinstance(request["model"], str) or not request["model"].strip():
+            raise ValueError("invalid requested model")
+        candidates.append(request["model"])
+    if isinstance(invoke, _HostedInvoke):
+        candidates.append(invoke._model)
+        if any(isinstance(body, Mapping) and "model" in body for body in (
+            invoke._defaults.get("extra_body"), request.get("extra_body"),
+        )):
+            raise ValueError("model must not be overridden via extra_body")
+    resolved = next((name for name in candidates if name is not None), None)
+    if any(name is not None and name != resolved for name in candidates):
+        raise ValueError("adapter and runtime model disagree")
+    if isinstance(invoke, _HostedInvoke) and resolved is not None:
+        request["model"] = resolved
+    return resolved
 
 
 def _format_prompt_scalar(value: Any, *, precision: int = 6) -> str | None:
@@ -1834,7 +2097,7 @@ def format_api_llm_context_prompt(
     the original user prompt in traces.
     """
 
-    bundles = _normalise_context_partials(context_partials)
+    bundles = [b for b in _normalise_context_partials(context_partials) if b.weight > 0]
     if not bundles:
         return prompt
 
@@ -2096,6 +2359,8 @@ def _trace_step(event: Mapping[str, Any]) -> int | None:
 
 
 def _finish_reason_label(event: Mapping[str, Any]) -> str:
+    if _trace_stop_details_category(event) == "client_error":
+        return "incomplete"
     value = event.get("finish_reason")
     return str(value).lower() if value else ""
 
@@ -2323,7 +2588,7 @@ def summarize_api_llm_trace_events(
     """Summarize API LLM Z-space trace JSONL rows for experiment comparison."""
 
     events = load_api_llm_trace_events(path, event_type=event_type)
-    usage_rows = [_mapping_at(event, "usage") for event in events]
+    usage_rows = [_observed_usage(event) for event in events]
     metric_rows = [_mapping_at(event, "metrics") for event in events]
     text_quality_rows = [_trace_text_quality(event) for event in events]
     confidence_values = [_trace_confidence(event) for event in events]
@@ -2362,10 +2627,11 @@ def summarize_api_llm_trace_events(
         "completion_tokens": _stats(row.get("completion_tokens") for row in usage_rows),
         "total_tokens": _stats(row.get("total_tokens") for row in usage_rows),
     }
-    total_tokens = sum(
-        value
-        for value in (_finite_float(row.get("total_tokens")) for row in usage_rows)
-        if value is not None
+    # Keep partial statistics but never rank a subtotal as the cost of a run.
+    total_tokens = (
+        sum(float(row["total_tokens"]) for row in usage_rows)
+        if usage_rows and usage["total_tokens"]["count"] == len(usage_rows)
+        else None
     )
     latency = _stats(event.get("latency_ms") for event in events)
     first = events[0] if events else {}
@@ -2581,8 +2847,11 @@ def _comparison_row(label: str, path: Path, summary: Mapping[str, Any]) -> dict[
         "empty_text_rate": _finite_float(summary.get("empty_text_rate")),
         "refusal_rate": _finite_float(summary.get("refusal_rate")),
         "stop_detail_category": _dominant_label(summary.get("stop_detail_categories")),
+        "client_error_count": _mapping_at(summary, "stop_detail_categories").get("client_error", 0),
+        "total_tokens_count": _mapping_at(_mapping_at(summary, "usage"), "total_tokens").get("count"),
         "total_tokens": _summary_total_tokens(summary),
-        "latency_ms_mean": _summary_stat(summary, "latency_ms"),
+        "latency_ms_mean": _response_route_stat(summary, "latency_ms"),
+        "latency_ms_count": _mapping_at(summary, "latency_ms").get("count"),
         "confidence_mean": _summary_stat(summary, "confidence"),
         "text_chars_mean": _summary_stat(summary, "text_chars"),
         "prompt_coverage_mean": _summary_stat(
@@ -3616,16 +3885,13 @@ def _profile_winner_summary(
 
 
 def _route_report_summary(
-    report_rows: Sequence[Mapping[str, Any]],
-    reports_by_label: Mapping[str, Mapping[str, Any]],
+    report_pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
 ) -> list[dict[str, Any]]:
     route_values: dict[str, dict[str, list[float]]] = {}
     best_wins: dict[str, int] = {}
     profile_wins: dict[str, dict[str, int]] = {}
     appearances: dict[str, int] = {}
-    for report_row in report_rows:
-        report_label = str(report_row.get("label"))
-        report = reports_by_label.get(report_label, {})
+    for report_row, report in report_pairs:
         best = report_row.get("best_score")
         if best not in {None, ""}:
             best_label = str(best)
@@ -3668,9 +3934,11 @@ def _route_report_summary(
         for metric in _REPORT_ROUTE_METRICS:
             stats = _stats(metrics.get(metric, []))
             prefix = metric[:-5] if metric.endswith("_mean") else metric
-            row[f"{prefix}_mean"] = stats["mean"]
-            row[f"{prefix}_min"] = stats["min"]
-            row[f"{prefix}_max"] = stats["max"]
+            cost = metric in {"total_tokens", "latency_ms_mean"}
+            if cost:
+                row[f"{prefix}_count"] = int(stats["count"])
+            for stat in ("mean", "min", "max"):
+                row[f"{prefix}_{stat}"] = stats[stat] if not cost or stats["count"] else None
         summaries.append(row)
     summaries.sort(
         key=lambda row: (
@@ -3692,15 +3960,15 @@ def compare_api_llm_matrix_reports(
     """Compare multiple live API LLM provider-matrix report JSON files."""
 
     entries = _report_entries(reports, labels=labels)
-    report_rows: list[dict[str, Any]] = []
-    reports_by_label: dict[str, dict[str, Any]] = {}
+    # Display labels (often just the parent directory) need not be unique.
+    report_pairs = []
     for label, path in entries:
         report = _read_json_mapping(path)
-        reports_by_label[label] = report
-        report_rows.append(_matrix_report_row(label, path, report))
+        report_pairs.append((_matrix_report_row(label, path, report), report))
 
+    report_rows = [row for row, _ in report_pairs]
     profile_winners = _profile_winner_summary(report_rows)
-    route_summaries = _route_report_summary(report_rows, reports_by_label)
+    route_summaries = _route_report_summary(report_pairs)
     wasm_context = _matrix_reports_wasm_context(report_rows)
     recommendations: list[str] = []
     if route_summaries:
@@ -3960,6 +4228,7 @@ class ApiLLMZSpaceRuntime:
         gradient_dim: int | None = None,
         context_partials: Any = None,
         clear: bool = True,
+        _choice_receipt: Mapping[str, Any] | None = None,
     ) -> ApiLLMTrace:
         """Record an API response, fuse it into Z-space, and return a trace."""
 
@@ -3985,10 +4254,8 @@ class ApiLLMZSpaceRuntime:
             telemetry_prefix=telemetry_prefix,
             gradient_dim=resolved_gradient_dim,
         )
-        for context in _normalise_context_partials(context_partials):
-            self.pipeline.add_partial(context)
-        self.pipeline.add_partial(bundle)
-        inference = self.pipeline.infer(clear=clear)
+        contexts = _normalise_context_partials(context_partials)
+        inference = self.pipeline._infer_with_partials([*contexts, bundle], clear=clear)
         trace = api_llm_trace_from_response(
             response,
             prompt=prompt,
@@ -4001,8 +4268,22 @@ class ApiLLMZSpaceRuntime:
             telemetry_prefix=telemetry_prefix,
             gradient_dim=resolved_gradient_dim,
         )
+        if _choice_receipt is not None:
+            trace = replace(trace, response_metadata={
+                **(trace.response_metadata or {}), "choice_orbit": dict(_choice_receipt),
+            })
         self.traces.append(trace)
         return trace
+
+    def _preflight_request(
+        self, bundles: Sequence[ZSpacePartialBundle], provider: str | None = None,
+    ) -> None:
+        # Only the model can be supplied by the response.
+        sample = api_llm_partial_from_response(
+            {"output_text": "{}", "status": "completed"}, gradient_dim=self.gradient_dim,
+            provider=provider or self.provider, model="preflight",
+        )
+        self.pipeline._validate_partials([*bundles, sample])
 
     def call(
         self,
@@ -4019,10 +4300,10 @@ class ApiLLMZSpaceRuntime:
     ) -> ApiLLMTrace:
         """Call an API-model function and immediately record the Z-space trace."""
 
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
-        request_kwargs = _runtime_adapter_request(runtime_adapter)
-        request_kwargs.update(kwargs)
+        context_bundles, request_kwargs = _runtime_call_inputs(
+            context_partials, runtime_adapter, kwargs,
+        )
+        model = _call_model(invoke, request_kwargs, model or self.model)
         request_prompt = (
             format_api_llm_context_prompt(
                 prompt,
@@ -4032,6 +4313,7 @@ class ApiLLMZSpaceRuntime:
             if context_prompt
             else prompt
         )
+        self._preflight_request(context_bundles, provider)
         start = time.perf_counter()
         response = invoke(request_prompt, *args, **request_kwargs)
         latency_ms = (time.perf_counter() - start) * 1000.0
@@ -4042,6 +4324,31 @@ class ApiLLMZSpaceRuntime:
             model=model,
             latency_ms=latency_ms,
             context_partials=context_bundles,
+        )
+
+    def call_choice_orbit(
+        self,
+        invoke: Callable[..., Any],
+        question: str,
+        choices: Sequence[str],
+        *,
+        max_calls: int,
+        mirrored: bool = False,
+        runtime_adapter: Any = None,
+        context_prompt: bool = False,
+    ) -> ApiLLMChoiceOrbit:
+        """Ask once per rotation; the Rust readout abstains on tied choices.
+
+        mirrored=True runs a second cycle with the ring reversed (2n calls).
+        The three built-in adapters require a single-attempt client and do not
+        filter or retry. For custom callbacks max_calls only bounds invocations;
+        the caller owns transport and prompt integrity. The first bad response
+        stops the run, preserving recorded traces but yielding no decision.
+        Use result.partial() explicitly to condition subsequent inference.
+        """
+        return _run_choice_orbit(
+            self, invoke, question, choices, max_calls=max_calls,
+            mirrored=mirrored, runtime_adapter=runtime_adapter, context_prompt=context_prompt,
         )
 
     def run_prompts(
@@ -4062,10 +4369,10 @@ class ApiLLMZSpaceRuntime:
         """Run a prompt suite through one runtime and return trace artifacts."""
 
         traces: list[ApiLLMTrace] = []
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
-        request_kwargs = _runtime_adapter_request(runtime_adapter)
-        request_kwargs.update(kwargs)
+        context_bundles, request_kwargs = _runtime_call_inputs(
+            context_partials, runtime_adapter, kwargs,
+        )
+        model = _call_model(invoke, request_kwargs, model or self.model)
         for prompt in prompts:
             request_prompt = (
                 format_api_llm_context_prompt(
@@ -4076,6 +4383,7 @@ class ApiLLMZSpaceRuntime:
                 if context_prompt
                 else prompt
             )
+            self._preflight_request(context_bundles, provider)
             start = time.perf_counter()
             response = invoke(request_prompt, *args, **request_kwargs)
             latency_ms = (time.perf_counter() - start) * 1000.0
@@ -4118,6 +4426,7 @@ class ApiLLMZSpaceRuntime:
         client_kwargs: Mapping[str, Any] | None = None,
         model: str | None = None,
         input_key: str = "input",
+        strict_request: bool = False,
         provider: str | None = "openai",
         context_partials: Any = None,
         runtime_adapter: Any = None,
@@ -4128,26 +4437,24 @@ class ApiLLMZSpaceRuntime:
         """Call OpenAI's Responses API and record the resulting Z-space trace."""
 
         model_value = model or self.model
-        request_overrides = _runtime_adapter_request(runtime_adapter)
-        request_overrides.update(request)
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
         invoke = make_openai_responses_invoke(
             client=client,
             client_factory=client_factory,
             client_kwargs=client_kwargs,
             model=model_value,
             input_key=input_key,
+            strict_request=strict_request,
         )
         return self.call(
             invoke,
             prompt,
             provider=provider,
             model=model_value,
-            context_partials=context_bundles,
+            context_partials=context_partials,
+            runtime_adapter=runtime_adapter,
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,
-            **request_overrides,
+            **request,
         )
 
     def call_openai_chat(
@@ -4170,10 +4477,6 @@ class ApiLLMZSpaceRuntime:
         """Call OpenAI chat completions and record the resulting Z-space trace."""
 
         model_value = model or self.model
-        request_overrides = _runtime_adapter_request(runtime_adapter)
-        request_overrides.update(request)
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
         invoke = make_openai_chat_invoke(
             client=client,
             client_factory=client_factory,
@@ -4187,10 +4490,11 @@ class ApiLLMZSpaceRuntime:
             prompt,
             provider=provider,
             model=model_value,
-            context_partials=context_bundles,
+            context_partials=context_partials,
+            runtime_adapter=runtime_adapter,
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,
-            **request_overrides,
+            **request,
         )
 
     def call_anthropic_messages(
@@ -4213,10 +4517,6 @@ class ApiLLMZSpaceRuntime:
         """Call Anthropic Messages and record the resulting Z-space trace."""
 
         model_value = model or self.model
-        request_overrides = _runtime_adapter_request(runtime_adapter)
-        request_overrides.update(request)
-        context_bundles = _normalise_context_partials(context_partials)
-        context_bundles.extend(_runtime_adapter_context_partials(runtime_adapter))
         invoke = make_anthropic_messages_invoke(
             client=client,
             client_factory=client_factory,
@@ -4230,17 +4530,18 @@ class ApiLLMZSpaceRuntime:
             prompt,
             provider=provider,
             model=model_value,
-            context_partials=context_bundles,
+            context_partials=context_partials,
+            runtime_adapter=runtime_adapter,
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,
-            **request_overrides,
+            **request,
         )
 
     def summary(self) -> dict[str, Any]:
         """Summarize traces already recorded by this runtime instance."""
 
         trace_dicts = [trace.as_dict() for trace in self.traces]
-        usage_rows = [_mapping_at(trace, "usage") for trace in trace_dicts]
+        usage_rows = [_observed_usage(trace) for trace in trace_dicts]
         metric_rows = [_mapping_at(trace, "metrics") for trace in trace_dicts]
         text_quality_rows = [_trace_text_quality(trace) for trace in trace_dicts]
         ready_values = [_trace_runtime_ready(trace) for trace in trace_dicts]
@@ -4446,6 +4747,8 @@ def run_api_llm_prompt_suite_matrix(
     resolved_gradient_dim = _api_llm_gradient_dim(z_state, gradient_dim)
     provider_map = dict(providers or {})
     model_map = dict(models or {})
+    # Keep adapter defaults separate: suite and per-route kwargs still override them.
+    shared, defaults = _runtime_call_inputs(context_partials, runtime_adapter, {})
     request_kwargs_map = dict(request_kwargs or {})
     out_dir = Path(jsonl_dir) if jsonl_dir is not None else None
     if out_dir is not None:
@@ -4479,8 +4782,8 @@ def run_api_llm_prompt_suite_matrix(
             gradient_dim=resolved_gradient_dim,
             gradient_alignment=gradient_alignment,
             jsonl_out=jsonl_out,
-            context_partials=context_partials,
-            runtime_adapter=runtime_adapter,
+            context_partials=shared,
+            runtime_adapter={"request": defaults},
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,
             clear=clear,
@@ -4691,7 +4994,7 @@ def _topos_sweep_response_sample_row(
     index: int,
     max_text_chars: int,
 ) -> dict[str, Any]:
-    usage = _mapping_at(event, "usage")
+    usage = _observed_usage(event)
     telemetry = _mapping_at(event, "telemetry")
     text_quality = _trace_text_quality(event)
     text = str(event.get("text") or "")
@@ -4701,7 +5004,7 @@ def _topos_sweep_response_sample_row(
         "prompt_index": index,
         "provider": event.get("provider"),
         "model": event.get("model"),
-        "finish_reason": event.get("finish_reason"),
+        "finish_reason": _finish_reason_label(event) or None,
         "prompt_preview": _sample_preview(
             event.get("prompt"),
             limit=max_text_chars,
@@ -4729,31 +5032,33 @@ def _topos_sweep_response_sample_row(
     }
 
 
-def _topos_sweep_response_samples(
+def _topos_sweep_response_data(
     sweep: Mapping[str, Any],
     labels: Sequence[Any],
     *,
     max_samples_per_route: int,
     max_text_chars: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sample_limit = max(0, int(max_samples_per_route))
     text_limit = max(0, int(max_text_chars))
-    if sample_limit <= 0:
-        return []
     samples: list[dict[str, Any]] = []
+    routes: list[dict[str, Any]] = []
     for label in labels:
         label_value = str(label)
         events = _topos_sweep_suite_events(label_value, sweep)
-        for index, event in enumerate(events[:sample_limit]):
-            samples.append(
-                _topos_sweep_response_sample_row(
-                    label_value,
-                    event,
-                    index=index,
-                    max_text_chars=text_limit,
-                )
+        # A preview cap must not hide missing usage from the route policy.
+        observations = [
+            _topos_sweep_response_sample_row(
+                label_value,
+                event,
+                index=index,
+                max_text_chars=text_limit if index < sample_limit else 0,
             )
-    return samples
+            for index, event in enumerate(events)
+        ]
+        routes.append(_topos_sweep_response_route_row(label_value, observations))
+        samples.extend(observations[:sample_limit])
+    return samples, routes
 
 
 def _finish_reason_completed(label: str) -> bool:
@@ -4771,71 +5076,28 @@ def _finish_reason_incomplete(label: str) -> bool:
     return label in {"incomplete", "length", "max_tokens"}
 
 
-def _topos_sweep_response_route_rows(
-    samples: Sequence[Mapping[str, Any]],
-    labels: Sequence[Any],
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for label in labels:
-        label_value = str(label)
-        route_samples = [
-            sample for sample in samples if str(sample.get("label")) == label_value
-        ]
-        count = len(route_samples)
-        finish_reasons = [_finish_reason_label(sample) for sample in route_samples]
-        completed = sum(
-            1 for reason in finish_reasons if _finish_reason_completed(reason)
-        )
-        incomplete = sum(
-            1 for reason in finish_reasons if _finish_reason_incomplete(reason)
-        )
-        rows.append(
-            {
-                "label": label_value,
-                "count": count,
-                "finish_reasons": _count_labels(finish_reasons),
-                "completion_rate": completed / count if count else 0.0,
-                "incomplete_rate": incomplete / count if count else 0.0,
-                "text_chars": _stats(
-                    sample.get("text_chars") for sample in route_samples
-                ),
-                "latency_ms": _stats(
-                    sample.get("latency_ms") for sample in route_samples
-                ),
-                "prompt_tokens": _stats(
-                    sample.get("prompt_tokens") for sample in route_samples
-                ),
-                "completion_tokens": _stats(
-                    sample.get("completion_tokens") for sample in route_samples
-                ),
-                "total_tokens": _stats(
-                    sample.get("total_tokens") for sample in route_samples
-                ),
-                "confidence": _stats(
-                    sample.get("confidence") for sample in route_samples
-                ),
-                "text_quality_score": _stats(
-                    sample.get("text_quality_score") for sample in route_samples
-                ),
-                "prompt_coverage": _stats(
-                    sample.get("prompt_coverage") for sample in route_samples
-                ),
-                "topos_runtime_route_score": _stats(
-                    sample.get("topos_runtime_route_score") for sample in route_samples
-                ),
-                "topos_closure_pressure": _stats(
-                    sample.get("topos_closure_pressure") for sample in route_samples
-                ),
-                "topos_openness": _stats(
-                    sample.get("topos_openness") for sample in route_samples
-                ),
-                "topos_inference_context_weight": _stats(
-                    sample.get("topos_inference_context_weight")
-                    for sample in route_samples
-                ),
-            }
-        )
-    return rows
+def _topos_sweep_response_route_row(
+    label: str,
+    observations: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    count = len(observations)
+    reasons = [_finish_reason_label(row) for row in observations]
+    completed = sum(_finish_reason_completed(reason) for reason in reasons)
+    incomplete = sum(_finish_reason_incomplete(reason) for reason in reasons)
+    metrics = (
+        "text_chars", "latency_ms", "prompt_tokens", "completion_tokens",
+        "total_tokens", "confidence", "text_quality_score", "prompt_coverage",
+        "topos_runtime_route_score", "topos_closure_pressure", "topos_openness",
+        "topos_inference_context_weight",
+    )
+    return {
+        "label": label,
+        "count": count,
+        "finish_reasons": _count_labels(reasons),
+        "completion_rate": completed / count if count else 0.0,
+        "incomplete_rate": incomplete / count if count else 0.0,
+        **{key: _stats(row.get(key) for row in observations) for key in metrics},
+    }
 
 
 def _sample_index(sample: Mapping[str, Any]) -> int | None:
@@ -4845,11 +5107,13 @@ def _sample_index(sample: Mapping[str, Any]) -> int | None:
     return int(value)
 
 
-def _sample_text_overlap(left: Mapping[str, Any], right: Mapping[str, Any]) -> float:
+def _sample_text_overlap(left: Mapping[str, Any], right: Mapping[str, Any]) -> float | None:
+    if left.get("text_preview") is None or right.get("text_preview") is None:
+        return None
     left_tokens = set(_significant_tokens(left.get("text_preview")))
     right_tokens = set(_significant_tokens(right.get("text_preview")))
     if not left_tokens and not right_tokens:
-        return 1.0
+        return None
     union = left_tokens | right_tokens
     if not union:
         return 0.0
@@ -4975,6 +5239,13 @@ def _response_route_stat(
 ) -> float | None:
     value = row.get(key)
     if isinstance(value, Mapping):
+        if "count" in value:
+            observed = _finite_float(value["count"]) or 0
+            if observed <= 0 or (
+                key in {"total_tokens", "latency_ms"}
+                and observed != _finite_float(row.get("count"))
+            ):
+                return None
         return _finite_float(value.get(stat))
     return _finite_float(value)
 
@@ -5081,6 +5352,49 @@ def _topos_sweep_trace_rows(
     }
 
 
+def _checked_trace_costs(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    # A dominant stop category cannot rule out a minority of transport
+    # failures. Older writers sometimes charged for those estimates.
+    count = _finite_float(row.get("count")) or 0
+    complete = count > 0 and count.is_integer() and not isinstance(row.get("count"), bool)
+    invalid_tokens = row.get("total_tokens") is not None and not (
+        complete and row.get("total_tokens_count") == count and row.get("client_error_count") == 0
+        and not isinstance(row.get("total_tokens_count"), bool)
+        and not isinstance(row.get("client_error_count"), bool)
+        and row.get("stop_detail_category") != "client_error"
+    )
+    invalid_latency = row.get("latency_ms_mean") is not None and not (
+        complete and row.get("latency_ms_count") == count
+        and not isinstance(row.get("latency_ms_count"), bool)
+    )
+    if not invalid_tokens and not invalid_latency:
+        return row
+    checked = dict(row)
+    if invalid_tokens:
+        checked["total_tokens"] = checked["token_cost"] = None
+    if invalid_latency:
+        checked["latency_ms_mean"] = checked["latency_cost"] = None
+    # The cost contributions can't be recovered from a composite score.
+    checked["route_score"] = checked["efficiency_score"] = None
+    checked.pop("selection_scores", None)
+    checked.pop("selection_evidence", None)
+    return checked
+
+
+def _checked_trace_comparison(comparison: Mapping[str, Any]) -> Mapping[str, Any]:
+    runs = [r for r in _list_from_sequence(comparison.get("runs")) if isinstance(r, Mapping)]
+    checked = [_checked_trace_costs(r) for r in runs]
+    if all(before is after for before, after in zip(runs, checked)):
+        return comparison
+    # Rankings, profile recommendations and near-best lists include the
+    # rejected scores too. Keep only a winner supported by surviving rows.
+    return {
+        **{k: comparison[k] for k in ("kind", "event_type", "count") if k in comparison},
+        "runs": checked,
+        "winners": {"best_score": _winner(checked, "route_score")},
+    }
+
+
 def _topos_sweep_selection_row(
     label: str,
     *,
@@ -5091,12 +5405,20 @@ def _topos_sweep_selection_row(
     response_count = int(_finite_float(response.get("count")) or 0)
     trace_count = int(_finite_float(trace.get("count")) or 0)
     adapter_count = int(_finite_float(adapter.get("count")) or 0)
-    total_tokens = _response_route_stat(response, "total_tokens")
-    if total_tokens is None:
-        total_tokens = _finite_float(trace.get("total_tokens"))
+    count = max(response_count, trace_count, adapter_count)
+    trace = _checked_trace_costs(trace)
+    total_tokens = latency = None
+    if count and response_count == count:
+        total_tokens = _response_route_stat(response, "total_tokens")
+        latency = _response_route_stat(response, "latency_ms")
+    elif not response_count and count and trace_count == count:
+        latency = _finite_float(trace.get("latency_ms_mean"))
+        trace_total = _finite_float(trace.get("total_tokens"))
+        if trace_total is not None:
+            total_tokens = trace_total / trace_count
     return {
         "label": label,
-        "count": max(response_count, trace_count, adapter_count),
+        "count": count,
         "trace_route_score": _finite_float(trace.get("route_score")),
         "trace_quality_score": _finite_float(trace.get("quality_score")),
         "trace_efficiency_score": _finite_float(trace.get("efficiency_score")),
@@ -5109,7 +5431,7 @@ def _topos_sweep_selection_row(
         "response_completion_rate": _finite_float(response.get("completion_rate")),
         "response_incomplete_rate": _finite_float(response.get("incomplete_rate")),
         "response_confidence": _response_route_stat(response, "confidence"),
-        "latency_ms_mean": _response_route_stat(response, "latency_ms"),
+        "latency_ms_mean": latency,
         "total_tokens": total_tokens,
         "adapter_runtime_route_score": _finite_float(
             adapter.get("runtime_route_score")
@@ -5198,16 +5520,37 @@ def _topos_sweep_selection_contract(
                 trace=_mapping_or_empty(traces.get(label_value)),
             )
         )
-    return _topos_route_policy_contract(
+    result = _topos_route_policy_contract(
         "_topos_route_policy_evaluate",
         {"rows": rows},
         expected_kind=_TOPOS_ROUTE_POLICY_KIND,
     )
+    # Older cores replaced unobserved winner costs with zero. Reject a
+    # mismatched core rather than publishing a different cost from its row.
+    by_label = {row["label"]: row for row in rows}
+    for winner in result["profiles"].values():
+        original = by_label.get(winner.get("label"), {})
+        for key in ("total_tokens", "latency_ms_mean"):
+            if winner.get(key) != original.get(key):
+                raise RuntimeError(f"native Topos winner {key} mismatch; rebuild SpiralTorch")
+    return result
 
 
-def _topos_sweep_report_or_self(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+def _topos_sweep_report_or_self(
+    payload: Mapping[str, Any], *, for_rewards: bool,
+) -> Mapping[str, Any]:
     if payload.get("kind") == "spiraltorch.api_llm_topos_sweep":
         return api_llm_topos_sweep_report(payload)
+    comparison = _mapping_or_empty(payload.get("comparison"))
+    if _checked_trace_comparison(comparison) is not comparison:
+        if not for_rewards:
+            # Selection resolves the policy's own rewards. It can still
+            # attach the adapter, but not a stale selection row.
+            return {**payload, "selection_rows": []}
+        # A compact report can contain only the first few responses.
+        # Its selection rows embed the old scores, and cannot be repaired
+        # from those previews before calling the Rust reward contract.
+        raise ValueError("uncertified trace costs: regenerate the report from the original sweep")
     return payload
 
 
@@ -5230,7 +5573,7 @@ def api_llm_topos_sweep_route_rewards(
 ) -> list[dict[str, Any]]:
     """Convert a topos sweep report into bounded route rewards for stAgent."""
 
-    report = _topos_sweep_report_or_self(report)
+    report = _topos_sweep_report_or_self(report, for_rewards=True)
     rows = [
         row
         for row in _list_from_sequence(report.get("selection_rows"))
@@ -5322,7 +5665,10 @@ def api_llm_topos_route_policy_selection(
         raise ValueError("policy does not contain a selected topos route label")
     label_value = str(selected_label)
 
-    report_map = _topos_sweep_report_or_self(report) if isinstance(report, Mapping) else {}
+    report_map = (
+        _topos_sweep_report_or_self(report, for_rewards=False)
+        if isinstance(report, Mapping) else {}
+    )
     selection_row = _topos_row_by_label(report_map.get("selection_rows"), label_value)
     adapter_row = _topos_row_by_label(report_map.get("adapter_rows"), label_value)
     response_route_row = _topos_row_by_label(
@@ -5544,7 +5890,7 @@ def api_llm_topos_sweep_report(
     max_text_chars: int = 360,
     max_pair_rows: int = 24,
 ) -> dict[str, Any]:
-    """Build a compact, serializable report from a topos sweep result."""
+    """Summarize every response; apply preview limits to all displayed copies."""
 
     adapters = _mapping_or_empty(sweep.get("adapters"))
     rows = [
@@ -5552,19 +5898,37 @@ def api_llm_topos_sweep_report(
         for label, adapter in adapters.items()
         if isinstance(adapter, Mapping)
     ]
-    comparison = _mapping_or_empty(sweep.get("comparison"))
+    comparison = dict(_checked_trace_comparison(_mapping_or_empty(sweep.get("comparison"))))
+    if "runs" in comparison:
+        # The comparison carries the *last* response, while samples take the
+        # first N. Do not leak it when the last response is outside that window.
+        run_fields = _comparison_row("", Path("."), {}).keys() | set(_API_LLM_ROUTE_POLICY_PROJECTION_KEYS)
+        runs = []
+        for run in _list_from_sequence(comparison["runs"]):
+            if not isinstance(run, Mapping):
+                continue
+            # Only comparison fields belong here, never a full trace or a
+            # summary's first_text_preview, even when supplied as a run.
+            row = {k: v for k, v in run.items() if k in run_fields}
+            count = _finite_float(row.get("count"))
+            if "last_text_preview" in row:
+                visible = count is not None and 0 < count <= int(max_samples_per_route)
+                row["last_text_preview"] = _sample_preview(
+                    row["last_text_preview"], limit=int(max_text_chars) if visible else 0,
+                )
+            runs.append(row)
+        comparison["runs"] = runs
     adapter_winners = _topos_sweep_adapter_winners(rows)
     mode_counts = _count_labels(row.get("mode") for row in rows)
     labels = [str(label) for label in _list_from_sequence(sweep.get("labels"))]
     if not labels:
         labels = [str(label) for label in adapters.keys()]
-    response_samples = _topos_sweep_response_samples(
+    response_samples, response_route_rows = _topos_sweep_response_data(
         sweep,
         labels,
         max_samples_per_route=max_samples_per_route,
         max_text_chars=max_text_chars,
     )
-    response_route_rows = _topos_sweep_response_route_rows(response_samples, labels)
     response_pair_rows = _topos_sweep_response_pair_rows(
         response_samples,
         labels,
@@ -5664,11 +6028,15 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
     response_route_rows = _topos_sweep_report_response_route_rows(report)
     response_winner_rows = _topos_sweep_response_winner_rows(response_route_rows)
     pair_rows = _topos_sweep_report_pair_rows(report)
-    comparison = _mapping_or_empty(report.get("comparison"))
+    original = _mapping_or_empty(report.get("comparison"))
+    comparison = _checked_trace_comparison(original)
     trace_winners = _mapping_or_empty(comparison.get("winners"))
     response_winners = _mapping_or_empty(report.get("response_winners"))
-    selection_profiles = _mapping_or_empty(report.get("selection_profiles"))
+    selection_profiles = (
+        _mapping_or_empty(report.get("selection_profiles")) if comparison is original else {}
+    )
     selection_winners, selection_scores = _report_profile_winners(selection_profiles)
+    selection_scores = {key: value for key, value in selection_scores.items() if selection_winners[key]}
     comparison_rows = [
         row for row in _list_from_sequence(comparison.get("runs")) if isinstance(row, Mapping)
     ]
@@ -5698,7 +6066,7 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
         ),
         "response_pair_count": int(_finite_float(report.get("response_pair_count")) or 0),
         "response_text_overlap_mean": (
-            response_text_overlap["mean"] if pair_rows else None
+            response_text_overlap["mean"] if response_text_overlap["count"] else None
         ),
         "best_response_text_quality_route": response_winners.get(
             "highest_text_quality_score"
@@ -5716,11 +6084,11 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
         "selection_grounded_route": selection_winners.get("grounded"),
         "selection_efficiency_route": selection_winners.get("efficiency"),
         "selection_latency_route": selection_winners.get("latency"),
-        "selection_balanced_score": selection_scores.get("balanced", 0.0),
-        "selection_quality_score": selection_scores.get("quality", 0.0),
-        "selection_grounded_score": selection_scores.get("grounded", 0.0),
-        "selection_efficiency_score": selection_scores.get("efficiency", 0.0),
-        "selection_latency_score": selection_scores.get("latency", 0.0),
+        "selection_balanced_score": selection_scores.get("balanced"),
+        "selection_quality_score": selection_scores.get("quality"),
+        "selection_grounded_score": selection_scores.get("grounded"),
+        "selection_efficiency_score": selection_scores.get("efficiency"),
+        "selection_latency_score": selection_scores.get("latency"),
         "best_response_text_quality_score": (
             _stats(row.get("text_quality_score_mean") for row in response_winner_rows)[
                 "max"
@@ -5728,15 +6096,13 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
             if response_winner_rows
             else None
         ),
-        "lowest_response_latency_ms": (
-            _stats(row.get("latency_ms_mean") for row in response_winner_rows)["min"]
-            if response_winner_rows
-            else None
+        "lowest_response_latency_ms": min(
+            (row["latency_ms_mean"] for row in response_winner_rows if row["latency_ms_mean"] is not None),
+            default=None,
         ),
-        "lowest_response_total_tokens": (
-            _stats(row.get("total_tokens_mean") for row in response_winner_rows)["min"]
-            if response_winner_rows
-            else None
+        "lowest_response_total_tokens": min(
+            (row["total_tokens_mean"] for row in response_winner_rows if row["total_tokens_mean"] is not None),
+            default=None,
         ),
         "best_response_completion_rate": (
             _stats(row.get("completion_rate") for row in response_winner_rows)["max"]
@@ -5745,11 +6111,11 @@ def _topos_sweep_report_row(label: str, path: Path, report: Mapping[str, Any]) -
         ),
         "mode_counts": mode_counts_map,
         "mode_count": len(mode_counts_map),
-        "best_trace_route": trace_winners.get("best_score"),
+        "best_trace_route": trace_winners.get("best_score") if route_scores else None,
         "best_adapter_route": _mapping_or_empty(report.get("adapter_winners")).get(
             "highest_runtime_route_score"
         ),
-        "best_trace_route_score": max(route_scores) if route_scores else 0.0,
+        "best_trace_route_score": max(route_scores, default=None),
         "adapter_runtime_route_score_mean": _stats(
             row.get("runtime_route_score") for row in rows
         )["mean"],
@@ -5909,6 +6275,7 @@ def run_api_llm_topos_sweep(
     prompt_list = list(prompts)
     resolved_gradient_dim = _api_llm_gradient_dim(z_state, gradient_dim)
     entries = _topos_sweep_entries(topos_profiles, labels=labels)
+    shared, _ = _runtime_call_inputs(context_partials, None, {})
     request_kwargs_map = dict(request_kwargs or {})
     out_dir = Path(jsonl_dir) if jsonl_dir is not None else None
     if out_dir is not None:
@@ -5954,7 +6321,7 @@ def run_api_llm_topos_sweep(
             gradient_dim=resolved_gradient_dim,
             gradient_alignment=gradient_alignment,
             jsonl_out=jsonl_out,
-            context_partials=context_partials,
+            context_partials=shared,
             runtime_adapter=adapter,
             context_prompt=context_prompt,
             context_prompt_options=context_prompt_options,

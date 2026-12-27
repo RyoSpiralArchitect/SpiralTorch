@@ -24,6 +24,26 @@ impl CrossEntropyWithLogits {
         self.config
     }
 
+    /// Keep the native CE receipt and its unrounded mean for composite losses.
+    pub(super) fn default_mean_wide(
+        prediction: &Tensor,
+        target: &Tensor,
+    ) -> PureResult<(Tensor, f64)> {
+        let base = Self::default();
+        let route = base.validate_execution(prediction)?;
+        let rows = prediction.shape().0;
+        let (mean, groups) =
+            prediction.grouped_class_scores(&class_indices_from_tensor(target)?, &[rows])?;
+        let output = Tensor::from_vec(1, 1, vec![mean])?;
+        base.emit_route(
+            "cross_entropy_logits_loss_forward",
+            prediction,
+            &output,
+            route,
+        );
+        Ok((output, groups[0].nll_sum / groups[0].active as f64))
+    }
+
     fn validate_execution(&self, prediction: &Tensor) -> PureResult<TensorUtilRoute> {
         let route = crate::execution::current_tensor_util_route(prediction.len());
         if crate::execution::current_accelerator_fallback().is_strict()

@@ -9,6 +9,15 @@ from types import ModuleType
 
 from .optim import Amegagrad, amegagrad
 from . import byte_corpus_runs as byte_corpus_runs
+from .choice_orbit import (
+    ApiLLMChoiceOrbit as ApiLLMChoiceOrbit,
+    ChoiceOrbitView as ChoiceOrbitView,
+    choice_orbit_orders as choice_orbit_orders,
+    choice_orbit_penalty as choice_orbit_penalty,
+    choice_orbit_prompts as choice_orbit_prompts,
+    choice_orbit_views as choice_orbit_views,
+    zspace_choice_orbit as zspace_choice_orbit,
+)
 from .byte_corpus_runs import (
     ByteCorpusSavedSegment as ByteCorpusSavedSegment,
     load_byte_corpus_segment as load_byte_corpus_segment,
@@ -7528,6 +7537,17 @@ class ApiLLMZSpaceRuntime:
         context_prompt_options: Mapping[str, Any] | None = ...,
         **kwargs: Any,
     ) -> ApiLLMTrace: ...
+    def call_choice_orbit(
+        self,
+        invoke: Callable[..., Any],
+        question: str,
+        choices: Sequence[str],
+        *,
+        max_calls: int,
+        mirrored: bool = ...,
+        runtime_adapter: Any = ...,
+        context_prompt: bool = ...,
+    ) -> ApiLLMChoiceOrbit: ...
     def run_prompts(
         self,
         prompts: Iterable[str],
@@ -7552,6 +7572,7 @@ class ApiLLMZSpaceRuntime:
         client_kwargs: Mapping[str, Any] | None = ...,
         model: str | None = ...,
         input_key: str = ...,
+        strict_request: bool = ...,
         provider: str | None = ...,
         context_partials: Any = ...,
         runtime_adapter: Any = ...,
@@ -7606,7 +7627,7 @@ class ApiLLMZSpaceRuntime:
 def api_llm_text_from_response(response: Any) -> str: ...
 
 
-def api_llm_usage_from_response(response: Any) -> Dict[str, float]: ...
+def api_llm_usage_from_response(response: Any, *, derive_total: bool = ...) -> Dict[str, float]: ...
 
 
 def api_llm_partial_from_response(
@@ -7971,6 +7992,7 @@ def make_openai_responses_invoke(
     client_kwargs: Mapping[str, Any] | None = ...,
     model: str | None = ...,
     input_key: str = ...,
+    strict_request: bool = ...,
     **request_defaults: Any,
 ) -> Callable[..., Any]: ...
 
@@ -13405,6 +13427,22 @@ class _NnCategoricalCrossEntropy:
     def __call__(self, prediction: Tensor, target: Tensor) -> Tensor: ...
 
 
+class _NnChoiceOrbitCrossEntropy:
+    def __init__(
+        self, size: int, *, consistency: float = ..., alignment: float = ...,
+        mirrored: bool = ...,
+    ) -> None: ...
+    @property
+    def orders(self) -> list[list[int]]: ...
+    @property
+    def consistency(self) -> float: ...
+    @property
+    def alignment(self) -> float: ...
+    def forward(self, prediction: Tensor, target: Tensor) -> Tensor: ...
+    def backward(self, prediction: Tensor, target: Tensor) -> Tensor: ...
+    def __call__(self, prediction: Tensor, target: Tensor) -> Tensor: ...
+
+
 class _NnCrossEntropyWithLogits:
     def __init__(
         self, *, reduction: Literal["none", "sum", "mean"] = ...,
@@ -14117,6 +14155,7 @@ class _NnModule(ModuleType):
     ResidentLoss: type[_NnResidentLoss]
     CategoricalCrossEntropy: type[_NnCategoricalCrossEntropy]
     CrossEntropyWithLogits: type[_NnCrossEntropyWithLogits]
+    ChoiceOrbitCrossEntropy: type[_NnChoiceOrbitCrossEntropy]
     SoftmaxCrossEntropy: type[_NnCategoricalCrossEntropy]
     HyperbolicCrossEntropy: type[_NnHyperbolicCrossEntropy]
     CrossEntropy: type[_NnHyperbolicCrossEntropy]
@@ -14285,6 +14324,7 @@ class SoftmaxCrossEntropy(_NnCategoricalCrossEntropy):
 
 
 class CrossEntropyWithLogits(_NnCrossEntropyWithLogits): ...
+class ChoiceOrbitCrossEntropy(_NnChoiceOrbitCrossEntropy): ...
 
 class HyperbolicCrossEntropy(_NnHyperbolicCrossEntropy):
     ...

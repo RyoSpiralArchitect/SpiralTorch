@@ -102,7 +102,6 @@ def build_wasm_context(
 def _client_error_response(
     *,
     model: str,
-    prompt: str,
     exc: Exception,
 ) -> dict[str, Any]:
     return {
@@ -112,10 +111,6 @@ def _client_error_response(
         "stop_details": {
             "category": "client_error",
             "explanation": exc.__class__.__name__,
-        },
-        "usage": {
-            "input_tokens": max(1, len(prompt.split())),
-            "output_tokens": 0,
         },
     }
 
@@ -131,7 +126,7 @@ def _guarded(
             return invoke(prompt, **request)
         except Exception as exc:  # pragma: no cover - live provider behavior varies.
             errors.append({"label": label, "error_type": exc.__class__.__name__})
-            return _client_error_response(model=model, prompt=prompt, exc=exc)
+            return _client_error_response(model=model, exc=exc)
 
     return _invoke
 

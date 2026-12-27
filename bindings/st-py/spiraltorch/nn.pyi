@@ -32,6 +32,7 @@ CoherenceDiagnostics = _st.CoherenceDiagnostics
 ContrastiveLoss = _st._NnContrastiveLoss
 CrossEntropy = _st._NnHyperbolicCrossEntropy
 CrossEntropyWithLogits = _st._NnCrossEntropyWithLogits
+ChoiceOrbitCrossEntropy = _st._NnChoiceOrbitCrossEntropy
 DataLoader = _st._NnDataLoader
 DataLoaderIter = _st._NnDataLoaderIter
 Dataset = _st._NnDataset

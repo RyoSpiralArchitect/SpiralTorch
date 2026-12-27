@@ -2,6 +2,7 @@
 
 //! Canonical inference-time semantic contracts.
 
+pub mod choice_orbit;
 pub mod concept_diffusion;
 pub mod generation_control;
 pub mod gnn_roundtable;
