@@ -6,6 +6,10 @@
 //! view to that common frame, average its square-root probabilities and project
 //! back onto the positive unit sphere. Squaring gives the equal-weight minimizer
 //! of mean squared Hellinger distance. Agreement is not correctness.
+//!
+//! JSON requests require named objects. Deserialize directly from the
+//! source to reject duplicate and unknown fields. Operations validate
+//! semantic constraints (such as permutations) separately.
 
 use super::zspace_coherence::{
     project_zspace_coherence, summarize_zspace_coherence_distribution,
@@ -15,12 +19,46 @@ use super::zspace_coherence::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod bounds;
+mod decision;
 mod orientation;
+mod paths;
 mod precision;
+mod probes;
 mod supervision;
+mod trace;
+mod transport;
+mod weave;
+pub(super) mod wire;
+pub use bounds::{
+    ChoiceCellLimit, ChoiceCellQuestion, ChoiceEventBounds, ChoiceEventError, ChoiceEventQuestion,
+    ChoiceEventQuestionError, ChoiceEventQuestionReason, ChoiceEventQuestionRequest,
+    ChoiceEventRange, ChoiceEventRequest, ChoiceEventSplit, ChoiceEventWitness, ChoiceLimitError,
+    ChoiceLimitObstruction, ChoiceLimitedEventBounds, ChoiceLimitedEventRequest,
+    ChoiceLimitedEventWitness,
+};
+pub use decision::{
+    ChoiceDecision, ChoiceDecisionCosts, ChoiceDecisionError, ChoiceDecisionReason,
+    ChoiceDecisionRequest,
+};
 pub use orientation::OrientationContrast;
+pub use paths::{ChoiceFrontier, ChoicePathError, ChoicePathReport, ChoicePathRequest};
 use precision::{sum, variance};
+pub use probes::{
+    ChoiceDesignGain, ChoiceProbeError, ChoiceProbeGeometry, ChoiceProbePlan, ChoiceProbeRequest,
+    ChoiceTargetError, ChoiceTargetPlan, ChoiceTargetRequest,
+};
 pub use supervision::{ChoiceOrbitPenalty, ChoiceOrbitPenaltyRequest, ChoiceOrbitSupervision};
+pub use trace::{
+    ChoiceTrace, ChoiceTraceEdit, ChoiceTraceError, ChoiceTraceOutcome, ChoiceTraceOutcomes,
+    ChoiceTraceQuery, ChoiceTraceSpec, ChoiceWeightedOutcome,
+};
+pub use transport::{
+    ChoiceTransport, ChoiceTransportEdge, ChoiceTransportError, ChoiceTransportPenalty,
+    ChoiceTransportRequest, ChoiceTransportSpec,
+};
+pub use weave::{ChoiceWeave, ChoiceWeaveError, ChoiceWeaveSpec};
+pub use wire::check_choice_integers;
 
 pub const MAX_ORBIT_SIZE: usize = 64;
 pub const CHOICE_ORBIT_VERSION: &str = "spiraltorch.choice_orbit.v1";
@@ -59,14 +97,15 @@ pub enum ChoiceInput {
     Logits,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChoiceOrbitRequest {
-    pub rows: Vec<Vec<f64>>,
-    /// Omit for all left rotations, starting with the identity.
-    pub orders: Option<Vec<Vec<usize>>>,
-    #[serde(default)]
-    pub input: ChoiceInput,
+wire::named_request! {
+    #[derive(Debug)]
+    pub struct ChoiceOrbitRequest {
+        pub rows: Vec<Vec<f64>>,
+        /// Omit for all left rotations, starting with the identity.
+        pub orders: Option<Vec<Vec<usize>>>,
+        #[serde(default)]
+        pub input: ChoiceInput,
+    }
 }
 
 #[derive(Debug, Serialize)]

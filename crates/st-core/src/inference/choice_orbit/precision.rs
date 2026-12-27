@@ -3,6 +3,13 @@
 use super::{ChoiceInput, ChoiceOrbit};
 
 mod wide;
+pub(super) use wide::decode;
+
+pub(super) struct PathProjection {
+    pub penalty: f64,
+    pub edges: Vec<super::transport::ChoiceTransportEdge>,
+    pub gradient: Vec<Vec<f64>>,
+}
 
 // Maintain a nonoverlapping expansion. A single compensation value still
 // loses the smallest tail when three or more scales cancel in mixed order.
@@ -71,7 +78,7 @@ pub(super) fn ranked_roots(z: &[f64], root: &[f64], order: &[usize]) -> Vec<(f64
 
 // (x-u)-(y-v). A gap such as (1-0)-(1-1e-17) must not disappear
 // before the two differences are compared. Scale only to avoid overflow.
-fn gap(x: f64, u: f64, y: f64, v: f64) -> f64 {
+pub(super) fn gap(x: f64, u: f64, y: f64, v: f64) -> f64 {
     if x == y {
         return v - u;
     }
@@ -148,6 +155,19 @@ impl ChoiceOrbit {
                 z
             })
             .collect()
+    }
+
+    pub(super) fn path_pullback(
+        &self,
+        rows: &[Vec<f64>],
+        move_weight: f64,
+        keep_weight: f64,
+    ) -> PathProjection {
+        wide::Columns::new(&self.canonical_logits(rows)).project_path(
+            &self.orders,
+            move_weight,
+            keep_weight,
+        )
     }
 
     pub(super) fn joint_pullback(
