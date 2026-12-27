@@ -160,8 +160,13 @@ impl ChoiceOrbit {
             .iter()
             .map(|x| (0..x.len()).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap())
             .collect();
-        let wide = std::cell::OnceCell::new();
-        self.root_pullback(rows, roots, |v, i, xi| {
+        // Large coefficients can turn one ULP in the radial projection
+        // into a material gradient even when every tangent is well scaled.
+        if scale.abs() >= 1_048_576. {
+            return wide::Columns::new(&canonical).project(&self.orders, scale);
+        }
+        let cancelled = std::cell::Cell::new(false);
+        let ordinary = self.root_pullback(rows, roots, |v, i, xi| {
             let p = peaks[v];
             if i == p || scale == 0. {
                 return 0.;
@@ -190,13 +195,15 @@ impl ChoiceOrbit {
                 [difference, 0., 0.]
             }));
             if ratio > 0. && tangent.abs() < largest * 1e-6 {
-                // All views in the cancellation need the same precision.
-                return wide
-                    .get_or_init(|| wide::Columns::new(&canonical))
-                    .tangent(v, p, i, scale);
+                cancelled.set(true);
             }
             scale * tangent / roots.len() as f64
-        })
+        });
+        if cancelled.get() {
+            wide::Columns::new(&canonical).project(&self.orders, scale)
+        } else {
+            ordinary
+        }
     }
 
     /// Root residuals shared by inference, consistency and supervised loss.

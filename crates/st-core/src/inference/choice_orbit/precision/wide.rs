@@ -90,10 +90,31 @@ impl Columns {
         Self { rows, totals }
     }
 
-    pub(super) fn tangent(&self, view: usize, p: usize, i: usize, scale: f64) -> f64 {
-        let x = &self.rows[view];
-        let difference = &x[i] * &self.totals[p] - &x[p] * &self.totals[i];
-        let scaled = difference * encode(scale) / (&x[p] * self.rows.len());
-        decode(scaled, 2 * BITS)
+    pub(super) fn project(&self, orders: &[Vec<usize>], scale: f64) -> Vec<Vec<f64>> {
+        let weight = encode(scale);
+        let count = self.rows.len().pow(2);
+        self.rows
+            .iter()
+            .zip(orders)
+            .map(|(x, order)| {
+                // With column totals T, the gradient is proportional to
+                // x_i (x_i <x,T> - T_i <x,x>). Keep all five factors on
+                // the grid until after the radial cancellation, including
+                // the row norm so an exactly parallel T gives exact zero.
+                let dot = x
+                    .iter()
+                    .zip(&self.totals)
+                    .map(|(a, b)| a * b)
+                    .sum::<BigInt>();
+                let norm = x.iter().map(|a| a * a).sum::<BigInt>();
+                order
+                    .iter()
+                    .map(|&i| {
+                        let residual = &x[i] * &dot - &self.totals[i] * &norm;
+                        decode(&x[i] * residual * &weight / count, 5 * BITS)
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }

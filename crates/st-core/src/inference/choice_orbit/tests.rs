@@ -7,6 +7,32 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn projector_retains_cancelling_column_totals_until_after_the_radial_dot() {
+    let d = 2f64.powi(-57);
+    let s = 2f64.powi(-117);
+    let mut z = vec![vec![0., 0., 0., 0., -2000.]; 4];
+    for (i, t) in [[d, -s, 0.], [-s; 3], [d, d, 0.], [d, 0., 0.]]
+        .iter()
+        .enumerate()
+    {
+        for &value in t {
+            let mut r = vec![-2000.; 5];
+            r[4] = 0.;
+            r[i] = value;
+            z.push(r);
+        }
+    }
+    let p = ChoiceOrbit::new(vec![(0..5).collect(); 16]).unwrap();
+    let loss = ChoiceOrbitSupervision::new(p, 2f64.powi(127), 0.).unwrap();
+    // The total of column 0 is exactly the mean of columns 0..4:
+    // d,-s and zero each occur four times in the twelve two-slot rows.
+    let g = loss.evaluate(&z, 0).unwrap().logit_gradient;
+    for r in &g[..4] {
+        assert_eq!(r[0], 0.);
+    }
+}
+
+#[test]
 fn distant_views_do_not_discard_a_nearby_view() {
     let d = 2f64.powi(-54);
     let l = -2000.;
