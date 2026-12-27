@@ -184,7 +184,7 @@ impl ChoiceOrbit {
             return wide::Columns::new(&canonical).project(&self.orders, scale, 0, 0.);
         }
         let cancelled = std::cell::Cell::new(false);
-        let ordinary = self.root_pullback(rows, roots, |v, i, xi| {
+        let ordinary = self.root_pullback(rows, roots, &cancelled, |v, i, xi| {
             let p = peaks[v];
             if i == p || scale == 0. {
                 return 0.;
@@ -217,18 +217,7 @@ impl ChoiceOrbit {
             }
             scale * tangent / roots.len() as f64
         });
-        // A radial cancellation need not be visible in any one tangent.
-        let projected_tie = ordinary
-            .iter()
-            .zip(roots)
-            .zip(&self.orders)
-            .any(|((g, x), order)| {
-                let largest = g.iter().map(|v| v.abs()).fold(0., f64::max);
-                g.iter()
-                    .zip(order)
-                    .any(|(v, &id)| x[id] > 0.01 && v.abs() < largest * 1e-8)
-            });
-        if cancelled.get() || projected_tie {
+        if cancelled.get() {
             wide::Columns::new(&canonical).project(&self.orders, scale, 0, 0.)
         } else {
             ordinary

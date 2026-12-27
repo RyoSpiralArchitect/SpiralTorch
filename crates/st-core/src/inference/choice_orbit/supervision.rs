@@ -209,7 +209,8 @@ impl ChoiceOrbitSupervision {
             // label signals in the presence of a large radial term.
             let mut result = self.plan.agreement_pullback(logits, &roots, weight);
             if self.alignment != 0. {
-                let label = self.plan.root_pullback(logits, &roots, |_, i, _| {
+                let radial = std::cell::Cell::new(false);
+                let label = self.plan.root_pullback(logits, &roots, &radial, |_, i, _| {
                     if i == target {
                         -self.alignment / (2. * norm)
                     } else {
@@ -221,7 +222,7 @@ impl ChoiceOrbitSupervision {
                     *dst += add;
                     cancellation |= dst.abs() < add.abs() * 1e-6;
                 }
-                if cancellation {
+                if cancellation || radial.get() {
                     result =
                         self.plan
                             .joint_pullback(logits, self.consistency, target, self.alignment);

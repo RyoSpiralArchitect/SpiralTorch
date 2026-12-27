@@ -2,6 +2,33 @@
 
 use super::*;
 
+#[test]
+fn radial_cancellation_preserves_a_small_roots_direction() {
+    let plan = ChoiceOrbit::new(vec![vec![0, 1, 2]; 2]).unwrap();
+    let loss = ChoiceOrbitSupervision::new(plan, 1., 0.).unwrap();
+    let aa = 12f64.exp() + 6f64.exp() + 1.;
+    let bb = 18f64.exp() + 2.;
+    let mut observed = vec![];
+    let mut expected = vec![];
+    for d in [0., 2f64.powi(-60), -2f64.powi(-60)] {
+        let g = loss
+            .evaluate(&[vec![12., 6., d], vec![-18., 0., -18.]], 0)
+            .unwrap()
+            .logit_gradient;
+        // At zero, <x,y> = sqrt(aa/bb). Differentiate x2(x2<x,y>-y2)/4.
+        let slope = (1. - 1. / aa) / (8. * (aa * bb).sqrt());
+        observed.push(g[0][2]);
+        expected.push(d * slope);
+    }
+    assert!(
+        observed
+            .iter()
+            .zip(&expected)
+            .all(|(&g, &e)| (g - e).abs() <= 1e-12 * e.abs()),
+        "{observed:?} vs {expected:?}"
+    );
+}
+
 fn close(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-12, "{a} vs {b}");
 }

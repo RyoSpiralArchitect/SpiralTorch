@@ -3,6 +3,27 @@
 use super::*;
 
 #[test]
+fn label_radial_term_keeps_its_common_denominator_through_projection() {
+    let plan = ChoiceOrbit::new(vec![(0..5).collect(); 20]).unwrap();
+    let p = f64::from(1f32 / 80.);
+    let c = 297600. * 2f64.powi(-60);
+    let a = 121. * (2. * p + 2f64.powi(-49));
+    let mut loss = ChoiceOrbitCrossEntropy::with_plan(plan, c, a).unwrap();
+    let mut z = vec![-4000.; 100];
+    z[..4].fill(0.);
+    for (r, id) in [1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4]
+        .into_iter()
+        .enumerate()
+    {
+        z[5 * (r + 1) + id] = 0.;
+    }
+    let x = Tensor::from_vec(20, 5, z).unwrap();
+    let y = Tensor::from_vec(20, 1, vec![4.; 20]).unwrap();
+    // ||T||=11. 11c/3200 - a/242 = -p - 2^-60, which rounds to -p.
+    assert_eq!(loss.backward(&x, &y).unwrap().data()[0], 0.);
+}
+
+#[test]
 fn exact_halfway_from_three_ninths_rows_does_not_invent_a_ce_update() {
     let plan = ChoiceOrbit::new(vec![(0..11).collect(); 8]).unwrap();
     let mut objective = ChoiceOrbitCrossEntropy::with_plan(plan, 5.333333333333334, 0.).unwrap();

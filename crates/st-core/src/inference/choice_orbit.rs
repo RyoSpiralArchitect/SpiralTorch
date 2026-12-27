@@ -289,6 +289,7 @@ impl ChoiceOrbit {
         &self,
         logits: &[Vec<f64>],
         roots: &[Vec<f64>],
+        cancelled: &std::cell::Cell<bool>,
         half: impl Fn(usize, usize, f64) -> f64,
     ) -> Vec<Vec<f64>> {
         roots
@@ -320,12 +321,23 @@ impl ChoiceOrbit {
                 for (id, &x) in root.iter().enumerate() {
                     // Normalize before multiplying by the possibly tiny root.
                     // Otherwise subnormal products round twice.
-                    gradient[id] = product(id, (centered[id] - radial * x) / roots.len() as f64);
+                    let subtract = radial * x;
+                    let residual = centered[id] - subtract;
+                    if residual.abs() < centered[id].abs().max(subtract.abs()) * 1e-6 {
+                        cancelled.set(true);
+                    }
+                    gradient[id] = product(id, residual / roots.len() as f64);
                 }
                 // Adding the same logit shift to a row cannot change the loss.
                 // Recover a saturated peak without subtracting nearly equal terms.
                 gradient[p] = 0.0;
                 gradient[p] = -sum(gradient[..root.len()].iter().copied());
+                if gradient[..root.len()]
+                    .iter()
+                    .any(|g| gradient[p].abs() < g.abs() * 1e-6)
+                {
+                    cancelled.set(true);
+                }
                 order.iter().map(|&id| gradient[id]).collect()
             })
             .collect()

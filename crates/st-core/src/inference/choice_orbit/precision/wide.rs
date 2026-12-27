@@ -121,17 +121,22 @@ impl Columns {
         // on the same squared grid BEFORE projecting through each row.
         let weight = encode(scale) * DEN;
         let mut field: Vec<_> = self.totals.iter().map(|t| t * &weight).collect();
+        let mut divisor = BigInt::from(DEN).pow(5) * count;
         if alignment != 0. {
             let squared = self.totals.iter().map(|v| v * v).sum::<BigInt>();
-            let impulse =
-                ((encode(alignment) * DEN.pow(3) * count) << (2 * BITS - 1)) / squared.sqrt();
+            // Divide by |T|^3 only once after projection. Dividing the
+            // columns separately discards unequal remainders that can
+            // break a midpoint even for exactly representable roots.
+            let common = squared.sqrt() * &squared;
+            let impulse = (encode(alignment) * DEN.pow(3) * count) << (2 * BITS - 1);
             let radial = &impulse * &self.totals[target];
             for (dst, t) in field.iter_mut().zip(&self.totals) {
-                *dst -= t * &radial / &squared;
+                *dst *= &common;
+                *dst -= t * &radial;
             }
-            field[target] += impulse;
+            field[target] += impulse * squared;
+            divisor *= common;
         }
-        let divisor = BigInt::from(DEN).pow(5) * count;
         self.rows
             .iter()
             .zip(orders)
