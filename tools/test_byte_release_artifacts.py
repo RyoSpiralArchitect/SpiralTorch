@@ -12,22 +12,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import byte_release_artifacts as artifacts
 
 
-def files(target="macosx_14_0_universal2"):
+def files(target="macosx_14_0_universal2", version="0.4.33"):
     native = "spiraltorch/spiraltorch.pyd" if target == "win_amd64" else "spiraltorch/spiraltorch.abi3.so"
     return {
         "spiraltorch/__init__.py": b"# synthetic, never executed\n",
         "spiraltorch/helper.py": b"value = 1\n",
         native: b"synthetic native bytes, never loaded",
-        "spiraltorch-0.4.33.dist-info/METADATA": b"Name: spiraltorch\nVersion: 0.4.33\n",
-        "spiraltorch-0.4.33.dist-info/WHEEL": ("Wheel-Version: 1.0\nTag: cp38-abi3-" + target + "\n").encode(),
-        "spiraltorch-0.4.33.dist-info/RECORD": b"",
+        f"spiraltorch-{version}.dist-info/METADATA": f"Name: spiraltorch\nVersion: {version}\n".encode(),
+        f"spiraltorch-{version}.dist-info/WHEEL": ("Wheel-Version: 1.0\nTag: cp38-abi3-" + target + "\n").encode(),
+        f"spiraltorch-{version}.dist-info/RECORD": b"",
     }
 
 
-def wheel(directory, contents=None, target="macosx_14_0_universal2"):
-    path = Path(directory) / f"spiraltorch-0.4.33-cp38-abi3-{target}.whl"
+def wheel(directory, contents=None, target="macosx_14_0_universal2", version="0.4.33"):
+    path = Path(directory) / f"spiraltorch-{version}-cp38-abi3-{target}.whl"
     with zipfile.ZipFile(path, "w") as archive:
-        for name, raw in (files(target) if contents is None else contents).items():
+        for name, raw in (files(target, version) if contents is None else contents).items():
             archive.writestr(name, raw)
     return path
 

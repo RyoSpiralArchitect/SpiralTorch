@@ -51,7 +51,7 @@ def short_evidence(index, directory):
 
 def fake_children(directory, record, admission, package):
     audit = dict(foreign_import_attempts=[], blocked_setup_import_attempts=[],
-                 unexpected_child_spawns=0, setup_subprocesses=[])
+                 unexpected_child_spawns=0, setup_subprocesses=[list(runner.replay.SETUP_COMMANDS[-1])])
     for index in range(4):
         location = directory / "children" / f"{index:04d}"
         location.mkdir(parents=True)
@@ -69,16 +69,25 @@ def fake_children(directory, record, admission, package):
         record["child_runs"].append(row)
 
 
-def fake_round(directory, admission, package):
+def fake_round(directory, admission, package, start=None):
     """A structural fixture, never evidence of native execution."""
     directory.mkdir()
+    if start is None:
+        start = dict(round=1, admission_sha256=c.digest(admission), status="started",
+                     environment="local-metal", command_sha256="b" * 64, claim_sha256="c" * 64,
+                     budget_remaining_seconds=5400)
+    c.save(directory / "start.json", start)
+    c.save(directory / "worker-start.json", dict(pid=1, admission_sha256=c.digest(admission),
+                                                  interpreter_file=runner.replay.interpreter_file_command()[2],
+                                                  invocation_sha256=c.digest(start)))
     native = {"filename": Path(admission["wheels"]["macos"]["native"]["path"]).name,
               "sha256": admission["wheels"]["macos"]["native"]["sha256"]}
     source_sha = runner.replay.hashlib.sha256(inference_source().encode()).hexdigest()
     audit = dict(foreign_import_attempts=[], blocked_setup_import_attempts=[],
-                 unexpected_child_spawns=0, setup_subprocesses=[])
+                 unexpected_child_spawns=0, setup_subprocesses=[list(runner.replay.SETUP_COMMANDS[-1])])
     record = dict(schema="spiraltorch.byte_release.worker.v1", outcome="completed", release_ready=False,
-                  admission_sha256=c.digest(admission), round=1, returncode=0, package=package,
+                  invocation_sha256=c.digest(start), interpreter_file=runner.replay.interpreter_file_command()[2],
+                  admission_sha256=c.digest(admission), round=start["round"], returncode=0, package=package,
                   native_library=native, harness_sha256=runner.artifacts.sha256(runner.replay.__file__),
                   tests=[], child_runs=[], inference_source_sha256=source_sha, **audit)
     c.save(directory / "runtime.json", runtime(native))
@@ -92,6 +101,9 @@ def fake_round(directory, admission, package):
         record["tests"].append(row)
     runner.long_resume.exercise(FakeStudy().client(), directory / "test-09/long")
     fake_children(directory, record, admission, package)
+    numeric = dict(record, outcome="tests_passed")
+    numeric.pop("returncode")
+    c.save(directory / "numeric-result.json", numeric)
     c.save(directory / "worker-result.json", record)
     return record
 
@@ -198,6 +210,23 @@ class EvidenceOffline(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "retained event|payload filenames"):
                         runner.verify_retained(root, {label: 1})
 
+    def test_seal_requires_both_worker_records_from_this_invocation(self):
+        admission, package = fabricated_admission(), {"synthetic": True}
+        for which in ("missing", "worker-start", "worker-result", "start"):
+            with self.subTest(which=which), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(c, "source_identity", return_value=admission["source"]):
+                root = Path(temporary) / "round"
+                fake_round(root, admission, package)
+                if which == "missing":
+                    (root / "worker-start.json").unlink()
+                else:
+                    path = root / (which + ".json")
+                    key = "claim_sha256" if which == "start" else "invocation_sha256"
+                    path.write_bytes(c.encoded(dict(c.read(path), **{key: "0" * 64})))
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    runner.verify_round(root, 0, admission, package)
+                self.assertFalse((root / "verified-files.json").exists())
+
     def test_complete_fabricated_round_and_each_missing_audit_rejects(self):
         admission, package = fabricated_admission(), {"synthetic": True}
         with tempfile.TemporaryDirectory() as temporary, patch.object(c, "source_identity", return_value=admission["source"]):
@@ -285,6 +314,124 @@ class EvidenceOffline(unittest.TestCase):
 
 
 class WorkerOffline(unittest.TestCase):
+    def test_missing_worker_claim_stops_the_supervisor_immediately(self):
+        admission = fabricated_admission()
+        package = {"synthetic": True}
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = Path(temporary) / "ledger"
+            c.initialize_ledger(ledger)
+            output = ledger / "candidate-1/local-metal"
+
+            def invoke(command, **kwargs):
+                work = output / "round-1"
+                fixture = Path(temporary) / "synthetic"
+                fake_round(fixture, admission, package, c.read(work / "start.json"))
+                for path in fixture.iterdir():
+                    if path.name not in ("start.json", "worker-start.json"):
+                        path.rename(work / path.name)
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(runner, "preflight", return_value=(admission, package)), \
+                    patch.object(c, "source_identity", return_value=admission["source"]), \
+                    patch.object(runner.schedule, "owned_run", side_effect=invoke) as spawn, \
+                    self.assertRaisesRegex(FileNotFoundError, "worker-start.json"):
+                runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
+            self.assertEqual(spawn.call_count, 1)
+            self.assertEqual(c.read(output / "result.json")["status"], "failed")
+            self.assertEqual(c.read(output.parent / "local-metal.result.json")["status"], "failed")
+            self.assertFalse((output / "round-1/verified-files.json").exists())
+            self.assertFalse((output / "round-2").exists())
+
+    def test_replaced_invocation_stops_before_verification_or_the_next_worker(self):
+        admission = fabricated_admission()
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = Path(temporary) / "ledger"
+            c.initialize_ledger(ledger)
+            output = ledger / "candidate-1/local-metal"
+
+            def replace(command, **kwargs):
+                path = output / "round-1/start.json"
+                path.write_bytes(c.encoded(dict(c.read(path), claim_sha256="f" * 64)))
+                return runner.schedule.subprocess.CompletedProcess(command, 0)
+
+            with patch.object(runner, "preflight", return_value=(admission, {})), \
+                    patch.object(runner.schedule, "owned_run", side_effect=replace) as spawn, \
+                    patch.object(runner, "verify_round") as verify, self.assertRaisesRegex(ValueError, "claim changed"):
+                runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
+            verify.assert_not_called()
+            self.assertEqual(spawn.call_count, 1)
+            self.assertEqual(c.read(output / "result.json")["status"], "failed")
+            self.assertFalse((output / "round-2").exists())
+
+    def test_claim_does_not_finalize_an_output_created_by_another_owner(self):
+        admission = fabricated_admission()
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = Path(temporary) / "ledger"
+            c.initialize_ledger(ledger)
+            original = runner.schedule.run_three_rounds
+
+            def other_owner(output, *args, **kwargs):
+                output.mkdir()
+                c.save(output / "start.json", {"foreign": True})
+                return original(output, *args, **kwargs)
+
+            with patch.object(runner, "preflight", return_value=(admission, {})), \
+                    patch.object(runner.schedule, "run_three_rounds", side_effect=other_owner), \
+                    patch.object(runner.schedule, "owned_run") as spawn, self.assertRaises(FileExistsError):
+                runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
+            spawn.assert_not_called()
+            candidate = ledger / "candidate-1"
+            self.assertTrue((candidate / "local-metal.start.json").exists())
+            self.assertFalse((candidate / "local-metal.result.json").exists())
+            self.assertFalse((candidate / "local-metal/result.json").exists())
+
+    def test_changed_claim_is_not_certified(self):
+        admission = fabricated_admission()
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = Path(temporary) / "ledger"
+            c.initialize_ledger(ledger)
+            directory = ledger / "candidate-1"
+
+            def replace_claim(output, digest, environment, *_args, on_created, claim_sha256):
+                output.mkdir()
+                on_created()
+                claim = directory / "local-metal.start.json"
+                claim.write_bytes(c.encoded(dict(c.read(claim), pid=-1)))
+                result = dict(schema="spiraltorch.byte_release.environment_schedule.v1", status="failed",
+                              admission_sha256=digest, environment=environment, release_ready=False)
+                c.save(output / "result.json", result)
+                return result
+
+            with patch.object(runner, "preflight", return_value=(admission, {})), \
+                    patch.object(runner.schedule, "run_three_rounds", side_effect=replace_claim), \
+                    self.assertRaisesRegex(ValueError, "claim changed"):
+                runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
+            self.assertFalse((directory / "local-metal.result.json").exists())
+
+    def test_unowned_output_is_never_completed_or_rebound(self):
+        admission = fabricated_admission()
+        for stale_result in (False, True):
+            with self.subTest(stale_result=stale_result), tempfile.TemporaryDirectory() as temporary:
+                ledger = Path(temporary) / "ledger"
+                c.initialize_ledger(ledger)
+                directory = c.admit(ledger, admission)
+                output = directory / "local-metal"
+                output.mkdir()
+                c.save(output / "start.json", {"foreign": True})
+                if stale_result:
+                    c.save(output / "result.json", {
+                        "schema": "spiraltorch.byte_release.environment_schedule.v1", "status": "failed",
+                        "admission_sha256": c.digest(admission), "environment": "local-metal", "release_ready": False,
+                    })
+                before = {p.name: p.read_bytes() for p in output.iterdir()}
+                with patch.object(runner, "preflight", return_value=(admission, {})), \
+                        patch.object(runner.schedule, "owned_run") as spawn, self.assertRaises(FileExistsError):
+                    runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
+                spawn.assert_not_called()
+                self.assertEqual(before, {p.name: p.read_bytes() for p in output.iterdir()})
+                self.assertFalse((directory / "local-metal.start.json").exists())
+                self.assertFalse((directory / "local-metal.result.json").exists())
+
     def test_fresh_child_checks_package_and_keeps_postlude_failures(self):
         for changed in (False, True):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
@@ -324,7 +471,8 @@ class WorkerOffline(unittest.TestCase):
             self.assertEqual((directory / "stderr.log").read_bytes(), b"original failure")
 
     def test_complete_worker_and_three_round_supervisor_with_synthetic_native(self):
-        admission, package = fabricated_admission(), {"synthetic": True}
+        admission = fabricated_admission()
+        package = runner.artifacts.expected_installed_identity(admission["wheels"]["macos"])
         native = {"filename": "spiraltorch.abi3.so", "sha256": "d" * 64}
         executed, modules = [], {}
         def method(index):
@@ -343,7 +491,7 @@ class WorkerOffline(unittest.TestCase):
                 setattr(modules[path], class_name, type(class_name, (unittest.TestCase,), {}))
             setattr(getattr(modules[path], class_name), name, method(index))
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             ledger = root / "ledger"
             c.initialize_ledger(ledger)
             wheel = root / "wheel.whl"
@@ -374,6 +522,8 @@ class WorkerOffline(unittest.TestCase):
             self.assertEqual(executed, list(range(10)) * 3)
             self.assertFalse(result["release_ready"])
             self.assertEqual(c.read(ledger / "candidate-1/local-metal.result.json")["status"], "verified_rounds")
+            import byte_release_handoff as handoff
+            self.assertEqual(handoff.verify_environment(ledger / "candidate-1", "local-metal"), admission)
 
     def test_preflight_failure_never_imports_native_or_starts_tests(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -422,17 +572,27 @@ class WorkerOffline(unittest.TestCase):
 
     def test_supervisor_claim_and_failure_are_retained_without_retry(self):
         admission = fabricated_admission()
+        def fail_after_reservation(output, *args, on_created, claim_sha256):
+            output.mkdir()
+            on_created()
+            raise RuntimeError("synthetic failure")
+
         with tempfile.TemporaryDirectory() as temporary:
             ledger = Path(temporary) / "ledger"
             c.initialize_ledger(ledger)
             with patch.object(runner, "preflight", return_value=(admission, {})), \
-                    patch.object(runner.schedule, "run_three_rounds", side_effect=RuntimeError("synthetic failure")) as run:
+                    patch.object(runner.schedule, "run_three_rounds", side_effect=fail_after_reservation) as run:
                 with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
                     runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
                 with self.assertRaises(FileExistsError):
                     runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
                 self.assertEqual(run.call_count, 1)
-            self.assertEqual(c.read(ledger / "candidate-1/local-metal.result.json")["status"], "failed")
+            receipt = c.read(ledger / "candidate-1/local-metal.result.json")
+            self.assertEqual(receipt["status"], "failed")
+            result = c.read(ledger / "candidate-1/local-metal/result.json")
+            self.assertEqual(receipt["evidence_sha256"], c.digest(result))
+            self.assertEqual(result["origin"], "supervisor_missing_schedule")
+            self.assertEqual(result["gpu_execution"], "not_inferred")
 
 
 if __name__ == "__main__":

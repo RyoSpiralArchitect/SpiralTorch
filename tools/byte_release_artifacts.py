@@ -160,6 +160,15 @@ def verify_installed_files(inventory, root, package_origin, metadata_version, lo
         path = Path(origin).resolve(strict=True)
         if not path.is_relative_to(root) or path.relative_to(root).as_posix() not in expected:
             raise ValueError("loaded SpiralTorch module is outside the admitted wheel")
+    return expected_installed_identity(inventory)
+
+
+def expected_installed_identity(inventory):
+    """Derive the installation receipt from the admitted wheel, not the worker."""
+    roots = tuple(p + "/" for p in PACKAGE_ROOTS)
+    if not isinstance(inventory.get("files"), dict) or inventory["native"]["path"] not in inventory["files"]:
+        raise ValueError("admitted wheel lacks the native package inventory")
+    expected = {name for name in inventory["files"] if name.startswith(roots)}
     return {"version": inventory["version"], "wheel_sha256": inventory["sha256"],
             "package_files": len(expected), "native_sha256": inventory["native"]["sha256"],
             "all_original_files_match": True, "python_bytecode_absent": True}

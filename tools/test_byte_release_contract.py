@@ -18,15 +18,33 @@ def fabricated_admission():
                  tests=[list(row) for row in contract.TESTS], rounds=3,
                  environment_budget_seconds={"local-metal": 5400, "hosted-metal": 14400},
                  long_request_sha256=contract.long_resume.REQUEST_SHA256, release_ready=False,
-                 version="0.4.33", source={"commit": "a" * 40, "tree": "b" * 40,
+                 version="0.4.34", source={"commit": "a" * 40, "tree": "b" * 40,
                                           "files": {"Cargo.lock": "c" * 64}}, wheels={}, builds={})
     for index, platform in enumerate(("linux", "macos", "windows")):
         value["wheels"][platform] = dict(platform=platform, version=value["version"], sha256=str(index) * 64,
-                                         native={"path": "spiraltorch/spiraltorch.abi3.so", "sha256": "d" * 64})
+                                         native={"path": "spiraltorch/spiraltorch.abi3.so", "sha256": "d" * 64},
+                                         files={"spiraltorch/spiraltorch.abi3.so": {"sha256": "d" * 64, "bytes": 1}})
         value["builds"][platform] = dict(source_commit=value["source"]["commit"],
                                          wheel_sha256=value["wheels"][platform]["sha256"],
                                          receipt_sha256="e" * 64, toolchain="synthetic test only", features=["wgpu"])
     return value
+
+
+def fabricated_repair(previous):
+    value = copy.deepcopy(previous)
+    value.update(candidate=2, version="0.4.35", prior_admission_sha256=contract.digest(previous),
+                 repair_review="https://github.com/RyoSpiralArchitect/SpiralTorch/pull/999999")
+    value["source"].update(commit="9" * 40, tree="f" * 40)
+    for index, (platform, wheel) in enumerate(value["wheels"].items(), 4):
+        wheel.update(version=value["version"], sha256=str(index) * 64)
+        value["builds"][platform].update(source_commit=value["source"]["commit"], wheel_sha256=wheel["sha256"],
+                                        receipt_sha256="b" * 64)
+    return value
+
+
+def reviewed_repair(value):
+    return patch.object(contract, "REVIEWED_REPAIR",
+                        (value["version"], value["repair_review"], value["prior_admission_sha256"]))
 
 
 def fabricated_result(admission, environment="local-metal", status="verified_rounds"):
@@ -39,6 +57,47 @@ def fabricated_result(admission, environment="local-metal", status="verified_rou
 
 
 class AdmissionOffline(unittest.TestCase):
+    def test_a_fractional_rounds_type_changes_the_decision_identity(self):
+        with self.assertRaises(ValueError):
+            contract.validate_admission(dict(fabricated_admission(), rounds=3.0))
+
+    def test_unsuccessful_native_results_still_require_the_exact_schedule(self):
+        admission = fabricated_admission()
+        start = dict(environment="local-metal", admission_sha256=contract.digest(admission), release_ready=False)
+        for status in ("timeout", "failed", "cancelled"):
+            result = fabricated_result(admission, status=status)
+            contract.validate_result(admission, "local-metal", start, result)
+            for wrong in (dict(planned_rounds=3.0), dict(planned_rounds=1), dict(budget_seconds=14400),
+                          dict(budget_seconds=None), dict(budget_seconds=5400.0)):
+                with self.subTest(status=status, wrong=wrong), self.assertRaises(ValueError):
+                    contract.validate_result(admission, "local-metal", start, dict(result, **wrong))
+
+    def test_future_version_cannot_consume_the_initial_slot(self):
+        value = fabricated_admission()
+        value["version"] = "0.4.35"
+        for wheel in value["wheels"].values():
+            wheel["version"] = value["version"]
+        with self.assertRaises(ValueError):
+            contract.validate_admission(value)
+
+    def test_published_version_cannot_qualify_for_the_next_decision(self):
+        value = fabricated_admission()
+        value["version"] = "0.4.33"
+        for wheel in value["wheels"].values():
+            wheel["version"] = value["version"]
+        with self.assertRaises(ValueError):
+            contract.validate_admission(value)
+
+    def test_old_ledger_cannot_supply_a_new_attempt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = Path(temporary)
+            contract.save(ledger / "decision.json", {
+                "decision": "spiraltorch.byte_release.2026-10-25.v1", "candidate_limit": 2,
+            })
+            with self.assertRaisesRegex(ValueError, "another decision"):
+                contract.admit(ledger, fabricated_admission())
+            self.assertFalse((ledger / "candidate-1").exists())
+
     def test_freeze_inventories_all_final_bytes_and_original_receipts(self):
         source = fabricated_admission()["source"]
         with tempfile.TemporaryDirectory() as temporary, patch.object(contract, "source_identity", return_value=source):
@@ -46,7 +105,7 @@ class AdmissionOffline(unittest.TestCase):
             wheels, receipts = {}, {}
             for platform, target in (("linux", "manylinux2014_x86_64"), ("macos", "macosx_14_0_universal2"),
                                      ("windows", "win_amd64")):
-                wheels[platform] = fabricated_wheel(root, target=target)
+                wheels[platform] = fabricated_wheel(root, target=target, version="0.4.34")
                 receipts[platform] = root / (platform + ".json")
                 contract.save(receipts[platform], dict(source_commit=source["commit"],
                               wheel_sha256=contract.artifacts.sha256(wheels[platform]),
@@ -136,18 +195,23 @@ class LedgerOffline(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.ledger = Path(self.temporary.name) / "ledger"
+        self.ledger = Path(self.temporary.name).resolve() / "ledger"
         self.admission = fabricated_admission()
 
     def admitted(self):
         contract.initialize_ledger(self.ledger)
         return contract.admit(self.ledger, self.admission)
 
+    def test_candidate_cannot_authorize_its_own_repair(self):
+        with patch.object(contract, "REVIEWED_REPAIR", None):
+            with self.assertRaisesRegex(ValueError, "no reviewed repair"):
+                contract.validate_admission(fabricated_repair(self.admission))
+
     def repair(self):
-        value = copy.deepcopy(self.admission)
-        value.update(candidate=2, prior_admission_sha256=contract.digest(self.admission),
-                     repair_review="https://github.com/RyoSpiralArchitect/SpiralTorch/pull/999999")
-        value["source"]["tree"] = "f" * 40
+        value = fabricated_repair(self.admission)
+        approval = reviewed_repair(value)
+        approval.start()
+        self.addCleanup(approval.stop)
         return value
 
     def test_execution_never_creates_or_resets_a_ledger(self):
@@ -162,6 +226,17 @@ class LedgerOffline(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             contract.initialize_ledger(self.ledger)
 
+    def test_orphan_receipt_stops_before_claim(self):
+        directory = self.admitted()
+        for environment in ("local-metal", "hosted-metal"):
+            with self.subTest(environment=environment):
+                result = directory / (environment + ".result.json")
+                contract.save(result, {"foreign": True})
+                with self.assertRaises(FileExistsError):
+                    contract.claim_environment(directory, environment)
+                self.assertEqual(contract.read(result), {"foreign": True})
+                self.assertFalse((directory / (environment + ".start.json")).exists())
+
     def test_local_claim_is_single_use_even_without_output(self):
         directory = self.admitted()
         output = contract.claim_environment(directory, "local-metal")
@@ -170,6 +245,78 @@ class LedgerOffline(unittest.TestCase):
             contract.claim_environment(directory, "local-metal")
         with self.assertRaises(FileNotFoundError):
             contract.claim_environment(directory, "hosted-metal")
+
+    def test_receipt_without_local_rounds_cannot_start_hosted(self):
+        directory = self.admitted()
+        contract.claim_environment(directory, "local-metal")
+        contract.finish_environment(directory, "local-metal", fabricated_result(self.admission))
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            contract.reserve_environment(directory, "hosted-metal")
+        for suffix in ("start", "owner"):
+            self.assertFalse((directory / f"hosted-metal.{suffix}.json").exists())
+
+    def finish_local(self, directory):
+        from test_byte_release_handoff import verified_body
+        start = contract.read(directory / "local-metal.start.json")
+        result = verified_body(directory / "local-metal", self.admission, start)
+        contract.finish_environment(directory, "local-metal", result)
+
+    def test_reserved_dispatch_excludes_a_second_execution_on_the_origin(self):
+        for marker in ("dispatch", "dispatch-response", "run", "import"):
+            with self.subTest(marker=marker):
+                ledger = self.ledger.parent / marker
+                contract.initialize_ledger(ledger)
+                directory = contract.admit(ledger, self.admission)
+                contract.claim_environment(directory, "local-metal")
+                self.finish_local(directory)
+                path = directory / f"hosted-metal.{marker}.json"
+                contract.save(path, {})
+                with self.assertRaises((ValueError, FileExistsError)):
+                    contract.reserve_environment(directory, "hosted-metal")
+                self.assertFalse((directory / "hosted-metal.start.json").exists())
+
+    def test_interleaved_dispatch_and_execution_cannot_both_win(self):
+        for marker in ("start", "dispatch"):
+            with self.subTest(first=marker):
+                ledger = self.ledger.parent / marker
+                contract.initialize_ledger(ledger)
+                directory = contract.admit(ledger, self.admission)
+                contract.claim_environment(directory, "local-metal")
+                self.finish_local(directory)
+                original = contract.save
+
+                def execute():
+                    contract.reserve_environment(directory, "hosted-metal")
+
+                def dispatch():
+                    contract.reserve_dispatch(directory, {"synthetic": True})
+
+                first, other = (execute, dispatch) if marker == "start" else (dispatch, execute)
+
+                def interrupt(path, data):
+                    if path.name in ("hosted-metal.owner.json", f"hosted-metal.{marker}.json"):
+                        with patch.object(contract, "save", original):
+                            other()
+                    original(path, data)
+
+                with patch.object(contract, "save", side_effect=interrupt), self.assertRaises(FileExistsError):
+                    first()
+                # The losing writer must not make the winner's result unrecoverable.
+                self.assertEqual(sum((directory / f"hosted-metal.{suffix}.json").exists()
+                                     for suffix in ("start", "dispatch")), 1)
+                self.assertFalse((directory / f"hosted-metal.{marker}.json").exists())
+
+    def test_interrupted_ownership_is_never_reusable(self):
+        directory = self.admitted()
+        contract.claim_environment(directory, "local-metal")
+        self.finish_local(directory)
+        contract.save(directory / "hosted-metal.owner.json", {})
+        with self.assertRaises(FileExistsError):
+            contract.reserve_environment(directory, "hosted-metal")
+        with self.assertRaises(FileExistsError):
+            contract.reserve_dispatch(directory, {"synthetic": True})
+        self.assertFalse((directory / "hosted-metal.start.json").exists())
+        self.assertFalse((directory / "hosted-metal.dispatch.json").exists())
 
     def test_hosted_requires_matching_three_round_local_success(self):
         directory = self.admitted()
@@ -183,7 +330,7 @@ class LedgerOffline(unittest.TestCase):
             mutate(bad)
             with self.assertRaises(ValueError):
                 contract.finish_environment(directory, "local-metal", bad)
-        contract.finish_environment(directory, "local-metal", result)
+        self.finish_local(directory)
         self.assertEqual(contract.claim_environment(directory, "hosted-metal"), directory / "hosted-metal")
         with self.assertRaises(FileExistsError):
             contract.claim_environment(directory, "hosted-metal")
@@ -192,17 +339,65 @@ class LedgerOffline(unittest.TestCase):
             contract.finish_environment(directory, "hosted-metal", dict(hosted, budget_seconds=5400))
         contract.finish_environment(directory, "hosted-metal", hosted)
 
+    def test_summary_alone_is_not_a_terminal_failure(self):
+        directory = self.admitted()
+        receipt = {"admission_sha256": contract.digest(self.admission), "status": "failed",
+                   "release_ready": False, "evidence_sha256": "d" * 64}
+        contract.save(directory / "local-metal.result.json", receipt)
+        with self.assertRaisesRegex(ValueError, "missing start"):
+            contract.admit(self.ledger, self.repair())
+
+    def test_failure_is_bound_to_the_claim_and_terminal_bytes(self):
+        directory = self.admitted()
+        output = contract.claim_environment(directory, "local-metal")
+        output.mkdir()
+        result = fabricated_result(self.admission, status="failed")
+        contract.save(output / "result.json", result)
+        contract.finish_environment(directory, "local-metal", result)
+        for file in (output / "result.json", directory / "local-metal.start.json"):
+            original = file.read_bytes()
+            file.write_bytes(contract.encoded(dict(contract.read(file), environment="hosted-metal")))
+            with self.assertRaisesRegex(ValueError, "previous result"):
+                contract.admit(self.ledger, self.repair())
+            file.write_bytes(original)
+
+    def test_version_change_does_not_make_an_implementation_repair(self):
+        directory = self.admitted()
+        output = contract.claim_environment(directory, "local-metal")
+        output.mkdir()
+        result = fabricated_result(self.admission, status="failed")
+        contract.save(output / "result.json", result)
+        contract.finish_environment(directory, "local-metal", result)
+        repair = self.repair()
+        repair["source"] = self.admission["source"]
+        for build in repair["builds"].values():
+            build["source_commit"] = self.admission["source"]["commit"]
+        repair["version"] = "0.4.35"
+        for wheel in repair["wheels"].values():
+            wheel["version"] = repair["version"]
+        with self.assertRaisesRegex(ValueError, "unchanged retry"):
+            contract.admit(self.ledger, repair)
+
     def test_failure_blocks_hosted_and_admits_only_one_changed_repair(self):
         directory = self.admitted()
-        contract.claim_environment(directory, "local-metal")
+        output = contract.claim_environment(directory, "local-metal")
         repair = self.repair()
         with self.assertRaisesRegex(ValueError, "unfinished"):
             contract.admit(self.ledger, repair)
-        contract.finish_environment(directory, "local-metal", fabricated_result(self.admission, status="failed"))
+        failed = fabricated_result(self.admission, status="failed")
+        contract.finish_environment(directory, "local-metal", failed)
+        with self.assertRaisesRegex(ValueError, "body is missing"):
+            contract.admit(self.ledger, repair)
+        output.mkdir()
+        contract.save(output / "result.json", failed)
         with self.assertRaisesRegex(ValueError, "completed matching local"):
             contract.claim_environment(directory, "hosted-metal")
-        for changed, message in ((dict(repair, prior_admission_sha256="0" * 64), "wrong predecessor"),
-                                 (dict(repair, source=self.admission["source"]), "unchanged retry")):
+        wrong = dict(repair, prior_admission_sha256="0" * 64)
+        with reviewed_repair(wrong), self.assertRaisesRegex(ValueError, "wrong predecessor"):
+            contract.admit(self.ledger, wrong)
+        for changed, message in ((wrong, "no reviewed repair"),
+                                 (dict(repair, source=dict(repair["source"], tree=self.admission["source"]["tree"])),
+                                  "unchanged retry")):
             with self.assertRaisesRegex(ValueError, message):
                 contract.admit(self.ledger, changed)
         second = contract.admit(self.ledger, repair)
@@ -214,8 +409,11 @@ class LedgerOffline(unittest.TestCase):
 
     def test_success_is_not_permission_for_another_candidate(self):
         directory = self.admitted()
-        contract.claim_environment(directory, "local-metal")
-        contract.finish_environment(directory, "local-metal", fabricated_result(self.admission))
+        output = contract.claim_environment(directory, "local-metal")
+        output.mkdir()
+        success = fabricated_result(self.admission)
+        contract.save(output / "result.json", success)
+        contract.finish_environment(directory, "local-metal", success)
         with self.assertRaisesRegex(ValueError, "terminal failure"):
             contract.admit(self.ledger, self.repair())
 

@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import byte_release_hosted as hosted
-from test_byte_release_contract import fabricated_admission
-from test_byte_release_handoff import accepted_ledger
+from test_byte_release_contract import fabricated_admission, fabricated_repair, reviewed_repair
+from test_byte_release_handoff import accepted_ledger, verified_body
 
 c = hosted.c
 HEAD = "f" * 40
@@ -23,53 +23,367 @@ def fake_run():
                 head_branch=hosted.branch(1), status="in_progress", conclusion=None)
 
 
+def saved_dispatch(admission):
+    inputs = dict(candidate="1", source_commit=admission["source"]["commit"], admission_sha256=c.digest(admission),
+                  input_plaintext_sha256="b" * 64, input_ciphertext_sha256="c" * 64, result_recipient=RECIPIENT)
+    return dict(schema=hosted.SCHEMA, admission_sha256=c.digest(admission), controller_commit=HEAD,
+                candidate=1, branch=hosted.branch(1), release_ready=False, inputs=inputs)
+
+
+def saved_binding(admission):
+    return dict(schema=hosted.SCHEMA, admission_sha256=c.digest(admission), controller_commit=HEAD,
+                run_attempt=1, run_id=123, dispatch_sha256=c.digest(saved_dispatch(admission)), release_ready=False)
+
+
 class HostedOffline(unittest.TestCase):
+    def test_internally_consistent_but_replaced_pair_cannot_reuse_bound_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger, _, admission = self.prepare(Path(temporary).resolve())
+            directory = ledger / "candidate-1"
+            altered = saved_dispatch(admission)
+            altered["inputs"]["result_recipient"] = "age1" + "r" * 58
+            c.reserve_dispatch(directory, altered)
+            c.save(directory / "hosted-metal.run.json", saved_binding(admission))
+            with patch.object(hosted, "unique_run", return_value=fake_run()) as observed:
+                with self.assertRaises(ValueError):
+                    hosted.bind_run(directory)
+                with self.assertRaises(ValueError):
+                    hosted.recover_result(directory, "unused", "1" * 64)
+                observed.assert_not_called()
+
+    def test_reserved_claim_and_owner_must_agree_before_observation(self):
+        for defect in ("unowned", "execute", "changed", "misbound"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
+                ledger, _, admission = self.prepare(Path(temporary))
+                directory = ledger / "candidate-1"
+                claim = saved_dispatch(admission)
+                if defect == "misbound":
+                    claim["inputs"]["admission_sha256"] = "0" * 64
+                if defect != "unowned":
+                    c.reserve_hosted_owner(directory, "execute" if defect == "execute" else "dispatch", claim)
+                if defect == "changed":
+                    claim["inputs"]["input_ciphertext_sha256"] = "3" * 64
+                c.save(directory / "hosted-metal.dispatch.json", claim)
+                c.save(directory / "hosted-metal.run.json", saved_binding(admission))
+                with patch.object(hosted, "unique_run", return_value=fake_run()) as observed:
+                    with self.assertRaises(ValueError):
+                        hosted.bind_run(directory)
+                    with self.assertRaises(ValueError):
+                        hosted.recover_result(directory, "unused", "1" * 64)
+                    observed.assert_not_called()
+
+    def test_old_client_cannot_bind_or_consume_a_different_transport(self):
+        for defect in ("dispatch", "binding"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
+                ledger, _, admission = self.prepare(Path(temporary))
+                directory = ledger / "candidate-1"
+                v2 = "spiraltorch.byte_release.hosted.v2"
+                base = dict(admission_sha256=c.digest(admission), controller_commit=HEAD, release_ready=False)
+                c.reserve_dispatch(directory,
+                                   dict(saved_dispatch(admission), schema=v2 if defect == "dispatch" else hosted.SCHEMA))
+                with patch.object(hosted, "unique_run", return_value=fake_run()) as observed:
+                    if defect == "dispatch":
+                        with self.assertRaisesRegex(ValueError, "dispatch belongs"):
+                            hosted.bind_run(directory)
+                        self.assertFalse((directory / "hosted-metal.run.json").exists())
+                    c.save(directory / "hosted-metal.run.json",
+                           dict(base, run_id=123, run_attempt=1, schema=v2 if defect == "binding" else hosted.SCHEMA))
+                    with self.assertRaisesRegex(ValueError, "another dispatch"):
+                        hosted.recover_result(directory, "unused", "f" * 64)
+                    observed.assert_not_called()
+                    self.assertFalse((directory / "hosted-metal").exists())
+
+    def test_preflight_rechecks_decision_and_output_before_claim(self):
+        for changed in ("decision", "hosted-metal", "hosted-metal.run.json"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
+                ledger, receipt, admission = self.prepare(Path(temporary))
+                directory = ledger / "candidate-1"
+                answers = iter([{"object": {"sha": HEAD}}, {"total_count": 0, "workflow_runs": []}, SECRET, None])
+
+                def remote(*_args):
+                    response = next(answers)
+                    if response is SECRET:
+                        if changed == "decision":
+                            (ledger / "decision.json").write_text("{}")
+                        else:
+                            (directory / changed).mkdir()
+                    return response
+
+                with patch.object(hosted.handoff, "verify_environment", return_value=admission), \
+                        patch.object(hosted, "controller_identity", return_value=(HEAD, {"sha256": "e" * 64})), \
+                        patch.object(hosted, "api", side_effect=remote) as api:
+                    with self.assertRaises(ValueError):
+                        hosted.dispatch(ledger, "unused", receipt, RECIPIENT, execute=True)
+                    self.assertEqual(api.call_count, 3)
+                    self.assertFalse((directory / "hosted-metal.dispatch.json").exists())
+
+    def test_preflight_rechecks_local_admission(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            ledger, _, admission = accepted_ledger(root)
+            directory = ledger / "candidate-1"
+            receipt = root / "packet.json"
+            c.save(receipt, dict(schema=hosted.handoff.SCHEMA, kind="input", admission_sha256=c.digest(admission),
+                                 archive_sha256="d" * 64, release_ready=False))
+            answers = iter([{"object": {"sha": HEAD}}, {"total_count": 0, "workflow_runs": []}, SECRET, None])
+
+            def remote(*_args):
+                response = next(answers)
+                if response is SECRET:
+                    (directory / "admission.json").unlink()
+                return response
+
+            with patch.object(hosted, "controller_identity", return_value=(HEAD, {"sha256": "e" * 64})), \
+                    patch.object(hosted, "api", side_effect=remote) as api:
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    hosted.dispatch(ledger, "unused", receipt, RECIPIENT, execute=True)
+                self.assertEqual(api.call_count, 3)
+                self.assertFalse((directory / "hosted-metal.dispatch.json").exists())
+
+    def test_preflight_rechecks_a_different_complete_admission(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            ledger, _, first = accepted_ledger(root)
+            other = root / "other"
+            other.mkdir()
+            second = fabricated_admission()
+            second["builds"]["linux"]["receipt_sha256"] = "2" * 64
+            replacement, _, second = accepted_ledger(other, second)
+            self.assertNotEqual(first, second)
+            receipt = root / "packet.json"
+            c.save(receipt, dict(schema=hosted.handoff.SCHEMA, kind="input", admission_sha256=c.digest(first),
+                                 archive_sha256="d" * 64, release_ready=False))
+            answers = iter([{"object": {"sha": HEAD}}, {"total_count": 0, "workflow_runs": []}, SECRET, None])
+
+            def remote(*_args):
+                response = next(answers)
+                if response is SECRET:
+                    ledger.rename(root / "prior")
+                    replacement.rename(ledger)
+                return response
+
+            with patch.object(hosted, "controller_identity", return_value=(HEAD, {"sha256": "e" * 64})), \
+                    patch.object(hosted, "api", side_effect=remote) as api:
+                with self.assertRaisesRegex(ValueError, "admission changed"):
+                    hosted.dispatch(ledger, "unused", receipt, RECIPIENT, execute=True)
+                self.assertEqual(api.call_count, 3)
+                self.assertFalse((ledger / "candidate-1/hosted-metal.dispatch.json").exists())
+                self.assertEqual(hosted.handoff.verify_environment(ledger / "candidate-1", "local-metal"), second)
+
+    def test_preflight_rechecks_exact_admission_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger, receipt, admission = self.prepare(Path(temporary))
+            different = dict(admission, rounds=3.0)
+            self.assertEqual(admission, different)
+            self.assertNotEqual(c.digest(admission), c.digest(different))
+            with patch.object(hosted.handoff, "verify_environment", side_effect=[admission, different]), \
+                    patch.object(hosted, "controller_identity", return_value=(HEAD, {"sha256": "e" * 64})), \
+                    patch.object(hosted, "api", side_effect=[{"object": {"sha": HEAD}},
+                                 {"total_count": 0, "workflow_runs": []}, SECRET, None]) as api:
+                with self.assertRaisesRegex(ValueError, "admission changed"):
+                    hosted.dispatch(ledger, "unused", receipt, RECIPIENT, execute=True)
+                self.assertEqual(api.call_count, 3)
+                self.assertFalse((ledger / "candidate-1/hosted-metal.dispatch.json").exists())
+
+    def test_unowned_output_stops_before_api(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger, receipt, admission = self.prepare(Path(temporary))
+            directory = ledger / "candidate-1"
+            (directory / "hosted-metal").mkdir()
+            with patch.object(hosted.handoff, "verify_environment", return_value=admission), \
+                    patch.object(hosted, "controller_identity", return_value=(HEAD, {"sha256": "e" * 64})), \
+                    patch.object(hosted, "api", side_effect=[{"object": {"sha": HEAD}},
+                                 {"total_count": 0, "workflow_runs": []}, SECRET, None]) as api:
+                with self.assertRaisesRegex(ValueError, "already reserved"):
+                    hosted.dispatch(ledger, "unused", receipt, RECIPIENT, execute=True)
+                api.assert_not_called()
+                self.assertFalse((directory / "hosted-metal.dispatch.json").exists())
+
+    def test_changed_decision_stops_before_dispatch_or_any_api(self):
+        for missing in (True, False):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temporary:
+                ledger, receipt, admission = self.prepare(Path(temporary))
+                decision = ledger / "decision.json"
+                decision.unlink()
+                if not missing:
+                    c.save(decision, {"decision": "spiraltorch.byte_release.2026-10-25.v1", "candidate_limit": 2})
+                with patch.object(hosted.handoff, "verify_environment", return_value=admission), \
+                        patch.object(hosted, "controller_identity", return_value=(HEAD, {"sha256": "e" * 64})), \
+                        patch.object(hosted, "api", side_effect=[{"object": {"sha": HEAD}},
+                                     {"total_count": 0, "workflow_runs": []}, SECRET, None]) as api:
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        hosted.dispatch(ledger, "unused", receipt, RECIPIENT, execute=True)
+                    api.assert_not_called()
+                self.assertFalse((ledger / "candidate-1/hosted-metal.dispatch.json").exists())
+
+    def test_binding_from_another_transport_blocks_observation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger, _, admission = self.prepare(Path(temporary).resolve())
+            directory = ledger / "candidate-1"
+            c.reserve_dispatch(directory, saved_dispatch(admission))
+            c.save(directory / "hosted-metal.run.json",
+                   dict(saved_binding(admission), schema="spiraltorch.byte_release.hosted.v2"))
+            with patch.object(hosted, "unique_run", return_value=fake_run()) as observed:
+                with self.assertRaises(ValueError):
+                    hosted.bind_run(directory)
+                observed.assert_not_called()
+
+    def test_new_release_uses_distinct_controller_refs(self):
+        for n in (1, 2):
+            self.assertEqual(hosted.branch(n), f"spiralreality/byte-release-candidate-{n}-v0-4-34")
+        for n in (True, 0, 3):
+            with self.assertRaises(ValueError):
+                hosted.branch(n)
+
     def test_verified_remote_return_is_bound_and_rechecked_before_import(self):
-        for conclusion in ("success", "failure"):
-            with self.subTest(conclusion=conclusion), tempfile.TemporaryDirectory() as temporary:
+        for conclusion, defect in (("success", None), ("success", "numeric"), ("failure", None), ("failure", "start"),
+                                   ("failure", "budget"), ("failure", "rounds"), ("failure", "timeout"),
+                                   ("failure", "during"), ("failure", "orphan"), ("failure", "null"),
+                                   ("failure", "order"), ("success", "origin"), ("failure", "code"),
+                                   ("failure", "seal"), ("success", "local_copy"), ("success", "inputs"),
+                                   ("failure", "worker-start"), ("failure", "worker-result")):
+            with self.subTest(conclusion=conclusion, defect=defect), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
                 ledger, _wheel, admission = accepted_ledger(root)
                 directory = ledger / "candidate-1"
-                c.save(directory / "hosted-metal.dispatch.json", dict(admission_sha256=c.digest(admission), controller_commit=HEAD))
-                c.save(directory / "hosted-metal.run.json", dict(admission_sha256=c.digest(admission), controller_commit=HEAD, run_id=123))
+                c.reserve_dispatch(directory, saved_dispatch(admission))
+                self.assertEqual(c.read(directory / "hosted-metal.owner.json")["operation"], "dispatch")
+                c.save(directory / "hosted-metal.run.json", saved_binding(admission))
                 bundle, evidence = root / "bundle", root / "evidence"
                 remote = bundle / "ledger/candidate-1"
                 remote.mkdir(parents=True)
                 evidence.mkdir()
                 c.save(evidence / "hosted-context.json", dict(schema=hosted.SCHEMA, admitted=True, run_id=123,
                        run_attempt=1, controller_commit=HEAD, source_commit=admission["source"]["commit"],
+                       inputs_sha256="b" * 64 if defect == "inputs" else c.digest(saved_dispatch(admission)["inputs"]),
                        admission_sha256=c.digest(admission), release_ready=False))
                 c.save(remote / "admission.json", admission)
-                shutil.copytree(directory / "local-metal", remote / "hosted-metal")
-                result = c.read(remote / "hosted-metal/result.json")
-                result["environment"] = "hosted-metal"
-                result["budget_seconds"] = admission["environment_budget_seconds"]["hosted-metal"]
-                (remote / "hosted-metal/result.json").write_bytes(c.encoded(result))
-                c.save(remote / "hosted-metal.start.json", dict(environment="hosted-metal", admission_sha256=c.digest(admission)))
+                output = remote / "hosted-metal"
+                claim = dict(environment="hosted-metal", admission_sha256=c.digest(admission), release_ready=False)
+                c.save(remote / "hosted-metal.start.json", claim)
+                if defect in (None, "origin", "inputs", "numeric"):
+                    result = verified_body(output, admission, claim)
+                    if defect == "numeric":
+                        # The retained bytes and digests agree, the resume values do not.
+                        location = output / "round-1"
+                        long = location / "test-09/long"
+                        wrong = long / "split-64/resumed-report.json"
+                        wrong.write_bytes(b'{"changed":true}')
+                        summary = c.read(long / "result.json")
+                        summary["files"]["split-64/resumed-report.json"] = {
+                            "bytes": wrong.stat().st_size, "sha256": hosted.handoff.artifacts.sha256(wrong)}
+                        (long / "result.json").write_bytes(c.encoded(summary))
+                        seal = c.read(location / "verified-files.json")
+                        for changed in (wrong, long / "result.json"):
+                            seal[changed.relative_to(location).as_posix()] = hosted.handoff.artifacts.sha256(changed)
+                        (location / "verified-files.json").write_bytes(c.encoded(seal))
+                        row = result["rounds"][0]
+                        row["evidence_sha256"] = c.digest(seal)
+                        (location / "result.json").write_bytes(c.encoded(row))
+                        (output / "result.json").write_bytes(c.encoded(result))
+                elif defect == "local_copy":
+                    shutil.copytree(directory / "local-metal", output)
+                    result = c.read(output / "result.json")
+                    result["environment"] = "hosted-metal"
+                    result["budget_seconds"] = admission["environment_budget_seconds"]["hosted-metal"]
+                    (output / "result.json").write_bytes(c.encoded(result))
+                    (output / "start.json").write_bytes(c.encoded(dict(result, status="incomplete", rounds=[])))
+                else:
+                    # Use the actual scheduler to retain a timeout before
+                    # the first command or during a declared round.
+                    during = ("during", "order", "code", "seal", "worker-start", "worker-result")
+                    remaining = c.schedule.remaining if defect in during else TimeoutError
+                    with patch.object(c.schedule, "remaining", side_effect=remaining), \
+                            patch.object(c.schedule, "owned_run", side_effect=TimeoutError), \
+                            self.assertRaises(TimeoutError):
+                        c.schedule.run_three_rounds(output, c.digest(admission), "hosted-metal",
+                            lambda *_: [sys.executable, "-I", "-B", "not-run"], self.fail,
+                            claim_sha256=c.digest(claim))
+                    result = c.read(output / "result.json")
+                    if defect == "start":
+                        shutil.copyfile(directory / "local-metal/start.json", output / "start.json")
+                    elif defect in ("worker-start", "worker-result"):
+                        shutil.copyfile(directory / f"local-metal/round-2/{defect}.json", output / f"round-1/{defect}.json")
+                    elif defect == "orphan":
+                        shutil.copytree(directory / "local-metal/round-1", output / "round-1")
+                    elif defect == "seal":
+                        shutil.copyfile(directory / "local-metal/round-2/verified-files.json",
+                                        output / "round-1/verified-files.json")
                 c.finish_environment(remote, "hosted-metal", result)
+                receipt_path = remote / "hosted-metal.result.json"
+                if defect == "origin":
+                    path = remote / "hosted-metal.start.json"
+                    altered = dict(c.read(path), origin="coordinator_observed_terminal_run", run_id=456)
+                    path.write_bytes(c.encoded(altered))
+                    receipt_path.write_bytes(c.encoded(dict(c.read(receipt_path), start_sha256=c.digest(altered))))
+                if defect in ("budget", "rounds", "null", "order", "code"):
+                    # Preserve a valid receipt for the conflicting native result.
+                    if defect == "budget":
+                        result["budget_seconds"] = admission["environment_budget_seconds"]["local-metal"]
+                    elif defect == "null":
+                        result["rounds"] = None
+                    elif defect == "order":
+                        result["rounds"][0]["round"] = 2
+                    elif defect == "code":
+                        result["rounds"][0]["returncode"] = 1
+                    else:
+                        result["planned_rounds"] = 2
+                    (remote / "hosted-metal/result.json").write_bytes(c.encoded(result))
+                    receipt_path.write_bytes(c.encoded(dict(c.read(receipt_path), evidence_sha256=c.digest(result))))
                 archive = root / "result.zip"
                 packet = hosted.pack_result(evidence, bundle, 1, archive, c.digest(admission))
                 with patch.object(hosted, "unique_run", return_value=dict(fake_run(), status="completed", conclusion=conclusion)):
                     imported = hosted.recover_result(directory, archive, packet["archive_sha256"])
-                    self.assertEqual(imported["status"], "verified_rounds" if conclusion == "success" else "failed")
+                    success = conclusion == "success" and not defect
+                    expected = "verified_rounds" if success else "failed"
+                    self.assertEqual(imported["status"], "timeout" if defect in ("timeout", "during") else expected)
                     with self.assertRaisesRegex(ValueError, "already exists"):
                         hosted.recover_result(directory, archive, packet["archive_sha256"])
                 self.assertTrue((directory / "hosted-return-123/hosted-context.json").is_file())
                 self.assertFalse(imported["release_ready"])
-                if conclusion == "success":
+                if success:
                     hosted.handoff.verify_environment(directory, "hosted-metal")
+                elif defect in ("timeout", "during"):
+                    self.assertEqual(c.read(directory / "hosted-metal/result.json"), result)
+                    self.assertEqual(c.read(directory / "hosted-metal.result.json")["evidence_sha256"], c.digest(result))
                 else:
                     derived = c.read(directory / "hosted-metal/result.json")
                     self.assertEqual(derived["origin"], "coordinator_observed_terminal_run")
                     self.assertEqual(derived["gpu_execution"], "not_inferred")
+                    self.assertEqual(derived["reason"], "missing_or_invalid_remote_acceptance" if defect
+                                     else "numerical_rounds_returned_but_hosted_job_did_not_succeed")
+                    if defect:
+                        raw = directory / "hosted-return-123/ledger/candidate-1/hosted-metal"
+                        self.assertEqual(c.read(raw / "start.json")["environment"],
+                                         "local-metal" if defect == "start" else "hosted-metal")
+                        self.assertEqual(c.encoded(c.read(raw / "result.json")), c.encoded(result))
+                    receipt = c.read(directory / "hosted-metal.result.json")
+                    self.assertEqual(receipt["start_sha256"], c.digest(c.read(directory / "hosted-metal.start.json")))
+
+                    second = fabricated_repair(admission)
+                    with reviewed_repair(second):
+                        _, wheel, second = accepted_ledger(root, second)
+                        packed = root / "repair.zip"
+                        handoff = hosted.handoff
+                        export = handoff.pack_input(ledger, wheel, packed)
+                        unpacked = root / "repair"
+                        handoff.unpack(packed, unpacked, export["archive_sha256"], "input", c.digest(second))
+                        with patch.object(c, "source_identity", return_value=second["source"]):
+                            result = hosted.verify_input(unpacked, 2, c.digest(second))
+                            self.assertEqual(result["admission_sha256"], c.digest(second))
+                            prior = unpacked / "ledger/candidate-1/hosted-metal/result.json"
+                            self.assertEqual(c.read(prior), derived)
+                            prior.write_bytes(c.encoded(dict(derived, run_id=456)))
+                            with self.assertRaisesRegex(ValueError, "previous result"):
+                                hosted.verify_input(unpacked, 2, c.digest(second))
 
     def test_live_and_incomplete_returns_never_become_a_success(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             ledger, _receipt, admission = self.prepare(root)
             directory = ledger / "candidate-1"
-            c.save(directory / "hosted-metal.dispatch.json", dict(admission_sha256=c.digest(admission), controller_commit=HEAD))
-            c.save(directory / "hosted-metal.run.json", dict(admission_sha256=c.digest(admission), controller_commit=HEAD, run_id=123))
+            c.reserve_dispatch(directory, saved_dispatch(admission))
+            c.save(directory / "hosted-metal.run.json", saved_binding(admission))
             evidence = root / "evidence"
             evidence.mkdir()
             c.save(evidence / "hosted-context.json", {"admitted": False, "synthetic": True})
@@ -179,7 +493,7 @@ class HostedOffline(unittest.TestCase):
             root = Path(temporary).resolve()
             ledger, _receipt, admission = self.prepare(root)
             directory = ledger / "candidate-1"
-            c.save(directory / "hosted-metal.dispatch.json", dict(candidate=1, admission_sha256=c.digest(admission), controller_commit=HEAD))
+            c.reserve_dispatch(directory, saved_dispatch(admission))
             with patch.object(hosted, "unique_run", return_value=fake_run()):
                 first = hosted.bind_run(directory)
                 self.assertEqual(first, hosted.bind_run(directory))
@@ -226,11 +540,15 @@ class HostedOffline(unittest.TestCase):
                        GITHUB_REPOSITORY=hosted.REPO, GITHUB_RUN_ATTEMPT="1",
                        GITHUB_REF="refs/heads/" + hosted.branch(1), GITHUB_RUN_ID="123",
                        ADMISSION_SHA256="b" * 64, INPUT_PLAINTEXT_SHA256="c" * 64,
-                       INPUT_CIPHERTEXT_SHA256="d" * 64, ImageOS="synthetic-os", ImageVersion="synthetic-image")
+                       INPUT_CIPHERTEXT_SHA256="d" * 64, RESULT_RECIPIENT=RECIPIENT, ImageOS="synthetic-os",
+                       ImageVersion="synthetic-image")
             with patch.object(hosted, "controller_identity", return_value=(HEAD, {"sha256": "d" * 64})) as controller, \
                     patch.object(hosted, "unique_run", return_value=fake_run()) as run:
                 record = hosted.admit_run(path, env)
                 self.assertTrue(record["admitted"])
+                self.assertEqual(record["inputs_sha256"], c.digest(dict(
+                    candidate="1", source_commit="a" * 40, admission_sha256="b" * 64,
+                    input_plaintext_sha256="c" * 64, input_ciphertext_sha256="d" * 64, result_recipient=RECIPIENT)))
                 self.assertEqual(c.read(path), record)
                 self.assertFalse(record["release_ready"])
                 controller.assert_called_once_with(hosted.ROOT, "a" * 40)
@@ -242,6 +560,22 @@ class HostedOffline(unittest.TestCase):
                     hosted.admit_run(rejected, env)
                 run.assert_not_called()
                 self.assertFalse(c.read(rejected)["admitted"])
+
+    def test_execution_verifier_rejects_consistently_pinned_extra_input(self):
+        for extra in ("wheel/extra.whl", "ledger/candidate-2/admission.json", "other/sidecar"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                ledger, wheel, admission = accepted_ledger(root)
+                archive, output = root / "input.zip", root / "decoded"
+
+                def inject(paths, destination, kind, digest, pins):
+                    return hosted.handoff.pack({**paths, extra: wheel}, destination, kind, digest, pins)
+
+                receipt = hosted.handoff._pack_input(ledger, wheel, archive, inject)
+                hosted.handoff.unpack(archive, output, receipt["archive_sha256"], "input", c.digest(admission))
+                with patch.object(c, "source_identity", return_value=admission["source"]), \
+                        self.assertRaisesRegex(ValueError, "roster|active slot"):
+                    hosted.verify_input(output, 1, c.digest(admission))
 
     def test_transported_input_must_match_the_execution_source_and_same_wheel(self):
         with tempfile.TemporaryDirectory() as temporary:

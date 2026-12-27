@@ -56,7 +56,7 @@ def runtime_valid(value, native):
             and type(adapter.get("name")) is str and bool(adapter["name"]))
 
 
-def audit_valid(record):
+def audit_valid(record, commands):
     return (type(record.get("foreign_import_attempts")) is list
             and type(record.get("blocked_setup_import_attempts")) is list
             and record["foreign_import_attempts"] == record["blocked_setup_import_attempts"]
@@ -64,7 +64,7 @@ def audit_valid(record):
                     for name in record["foreign_import_attempts"])
             and type(record.get("unexpected_child_spawns")) is int and record["unexpected_child_spawns"] == 0
             and type(record.get("setup_subprocesses")) is list
-            and all(type(command) is list and tuple(command) in replay.SETUP_COMMANDS
+            and all(type(command) is list and tuple(command) in commands
                     for command in record["setup_subprocesses"]))
 
 
@@ -164,8 +164,12 @@ def worker(output, wheel, admission_path, admission_sha256, round_index):
     if (start.get("admission_sha256") != admission_sha256 or type(round_index) is not int
             or not 0 <= round_index < 3 or start.get("round") != round_index + 1):
         raise ValueError("worker lacks the exact supervisor round claim")
-    contract.save(output / "worker-start.json", {"pid": os.getpid(), "admission_sha256": admission_sha256})
+    invocation = contract.digest(start)
+    interpreter = replay.interpreter_file_command()[2]
+    contract.save(output / "worker-start.json", {"pid": os.getpid(), "admission_sha256": admission_sha256,
+                                                  "invocation_sha256": invocation, "interpreter_file": interpreter})
     record = {"schema": "spiraltorch.byte_release.worker.v1", "admission_sha256": admission_sha256,
+              "invocation_sha256": invocation, "interpreter_file": interpreter,
               "round": round_index + 1, "outcome": "execution_error", "release_ready": False,
               "harness_sha256": artifacts.sha256(replay.__file__), "tests": [],
               "foreign_import_attempts": [], "unexpected_child_spawns": 0}
@@ -355,17 +359,31 @@ def verify_long(directory):
         long_resume.require_exact((directory / "full-checkpoint.json").read_bytes(), (directory / path).read_bytes(), path)
 
 
-def verify_round(directory, index, admission, package):
-    if contract.source_identity(ROOT) != admission["source"]:
-        raise ValueError("source changed during execution")
-    record = contract.read(directory / "worker-result.json")
+def verify_round_payload(directory, index, admission, package, *, archived=False):
+    """Check all retained numerical inputs, results and child records without writing."""
+    record = contract.verified_worker(directory, contract.digest(admission), index + 1)
+    interpreter = contract.read(directory / "worker-start.json").get("interpreter_file")
+    if (type(interpreter) is not str or not interpreter.startswith("/") or interpreter.startswith("//")
+            or not Path(interpreter).name or "\x00" in interpreter or os.path.normpath(interpreter) != interpreter
+            or record.get("interpreter_file") != interpreter):
+        raise ValueError("interpreter identity differs from worker start")
+    # Live acceptance always uses this host's allowlist. Only replay of a sealed
+    # round compares file -b to the original host's path, never executing it.
+    command = ("file", "-b", interpreter)
+    commands = replay.SETUP_COMMANDS
+    if archived:
+        commands = tuple(item for item in commands if item[0] != "file") + (command,)
+    elif command not in commands:
+        raise ValueError("interpreter differs from the live allowlist")
+    numeric = dict(record, outcome="tests_passed")
+    numeric.pop("returncode")
+    numeric.pop("seconds", None)
+    if contract.digest(contract.read(directory / "numeric-result.json")) != contract.digest(numeric):
+        raise ValueError("numerical result differs from the completed worker")
     native = {"filename": Path(admission["wheels"]["macos"]["native"]["path"]).name,
               "sha256": admission["wheels"]["macos"]["native"]["sha256"]}
-    if (record.get("schema") != "spiraltorch.byte_release.worker.v1" or record.get("outcome") != "completed"
-            or record.get("admission_sha256") != contract.digest(admission) or record.get("round") != index + 1
-            or record.get("returncode") != 0 or record.get("release_ready") is not False
-            or record.get("package") != package or record.get("native_library") != native
-            or record.get("harness_sha256") != artifacts.sha256(replay.__file__) or not audit_valid(record)
+    if (record.get("package") != package or record.get("native_library") != native
+            or record.get("harness_sha256") != artifacts.sha256(replay.__file__) or not audit_valid(record, commands)
             or len(record.get("tests", [])) != len(contract.TESTS)
             or not runtime_valid(contract.read(directory / "runtime.json"), native)):
         raise ValueError("round completion or runtime identity is incomplete")
@@ -401,7 +419,7 @@ def verify_round(directory, index, admission, package):
                 or child.get("harness_sha256") != artifacts.sha256(replay.__file__)
                 or child.get("outcome") != "no_foreign_ml_observed"
                 or child.get("source_sha256") != record["inference_source_sha256"]
-                or child.get("native_library") != native or not audit_valid(child)
+                or child.get("native_library") != native or not audit_valid(child, commands)
                 or qualified.get("admission_sha256") != contract.digest(admission)
                 or qualified.get("package") != package or not runtime_valid(qualified.get("runtime"), native)):
             raise ValueError("fresh inference identity/audit differs")
@@ -411,6 +429,12 @@ def verify_round(directory, index, admission, package):
             raise ValueError("unexpected inference stderr")
     if any(path.is_symlink() for path in directory.rglob("*")):
         raise ValueError("round evidence contains a symbolic link")
+
+
+def verify_round(directory, index, admission, package):
+    if contract.source_identity(ROOT) != admission["source"]:
+        raise ValueError("source changed during execution")
+    verify_round_payload(directory, index, admission, package)
     files = {path.relative_to(directory).as_posix(): artifacts.sha256(path)
              for path in sorted(directory.rglob("*")) if path.is_file()}
     contract.save(directory / "verified-files.json", files)
@@ -420,24 +444,42 @@ def verify_round(directory, index, admission, package):
 def supervise(ledger, admission_path, expected, wheel, environment):
     admission, package = preflight(admission_path, expected, wheel)
     directory = contract.admit(ledger, admission)
-    output = contract.claim_environment(directory, environment)
+    output, claim = contract.reserve_environment(directory, environment)
     admitted_path = directory / "admission.json"
 
     def command(index, location):
         return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker",
                 "--admission", str(admitted_path), "--admission-sha256", expected, "--wheel", str(wheel),
                 "--output", str(location), "--round", str(index)]
-    try:
-        return schedule.run_three_rounds(output, expected, environment, command,
-                                         lambda location, index: verify_round(location, index, admission, package))
-    finally:
+    # A claim alone does not mean this invocation created the output.
+    owned = None
+
+    def acquired():
+        nonlocal owned
+        owned = output.lstat()
+
+    def finish():
+        if output.is_symlink() or not os.path.samestat(owned, output.lstat()):
+            raise ValueError("environment output changed after reservation")
         if (output / "result.json").is_file():
-            contract.finish_environment(directory, environment, contract.read(output / "result.json"))
+            contract.finish_environment(directory, environment, contract.read(output / "result.json"), expected_claim=claim)
         else:
-            contract.finish_environment(directory, environment, {
+            # Retain this as a supervisor failure, not a native round.
+            failure = {
                 "schema": "spiraltorch.byte_release.environment_schedule.v1", "status": "failed",
                 "admission_sha256": expected, "environment": environment, "release_ready": False,
-            })
+                "origin": "supervisor_missing_schedule", "gpu_execution": "not_inferred",
+            }
+            contract.save(output / "result.json", failure)
+            contract.finish_environment(directory, environment, failure, expected_claim=claim)
+
+    try:
+        return schedule.run_three_rounds(output, expected, environment, command,
+                                         lambda location, index: verify_round(location, index, admission, package),
+                                         on_created=acquired, claim_sha256=claim)
+    finally:
+        if owned is not None:
+            finish()
 
 
 def main(argv=None):

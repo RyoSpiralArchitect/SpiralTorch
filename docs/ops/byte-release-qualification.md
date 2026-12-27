@@ -15,6 +15,24 @@ original decision or reinterpret old results. No candidate had been admitted
 before this amendment. Timings from that engineering wheel are planning
 evidence, not final-wheel qualification or a runtime guarantee.
 
+## Release decision for 0.4.34
+
+The completed 0.4.33 decision (`spiraltorch.byte_release.2026-10-25.v1`)
+is historical. Retain its ledger unchanged and use its tagged tools for
+historical inspection. The next decision, `spiraltorch.byte_release.0.4.34.v1`,
+admits exactly 0.4.34 in slot 1. Neither a source version nor a new ledger
+is permission to start execution. Check for an existing ledger and any
+previous dispatch first. The same shared workflow lock, two slots, fixed
+matrix, per-environment budgets and first-failure stops apply.
+
+Slot 2 is closed by default. Only after a retained terminal failure and
+independent review of an actual implementation repair may a reviewed source
+change pin `REVIEWED_REPAIR` to the explicitly authorized unused newer version,
+repair PR URL and first admission digest. Keep the decision, initial version
+and ledger fixed. A version-only edit is not an implementation repair. Verify
+the diff, approval, unused version and signed builds separately. Never move a
+tag or claim that a failed artifact passed.
+
 ## Two separate completion decisions
 
 Historical investigation is resolved only by an explanatory, same-condition
@@ -286,11 +304,15 @@ python3 -I -B tools/prepare_byte_release_qualification.py freeze \
 Retain the printed admission digest independently as `ADMISSION_SHA256`. Do not
 hand-edit the admission. Admission schema v2 freezes both environment budgets;
 the ambiguous old scalar-budget format is rejected, not silently upgraded.
-The canonical decision and candidate slots remain unchanged. Candidate 2 additionally requires `--candidate 2`, the
+Within this decision, candidate 2 additionally requires `--candidate 2`, the
 previous `--prior-admission`, and the reviewed implementation `--repair-review`
 PR URL. Admission requires a retained terminal failure of candidate 1; it rejects
 unchanged retries, unfinished environments and third candidates. Review URLs
-record provenance, not proof that review was approved.
+record provenance, not proof that review was approved. Preserve each start,
+terminal schedule and result receipt together. A missing schedule may yield
+an explicit supervisor failure, not a native execution claim. A start without
+terminal evidence remains incomplete. A repair handoff includes these records
+for slot 1; sender and recipient both check them before admission.
 
 Install the final macOS wheel into a fresh environment with `--no-compile`, no
 foreign ML packages, and a clean checkout of the frozen commit. `PYTHON` below
@@ -304,6 +326,11 @@ identity; it neither starts GPU tests nor consumes the environment claim:
   --admission "$ADMISSION" --admission-sha256 "$ADMISSION_SHA256" --wheel "$MACOS_WHEEL" \
   --ledger "$LEDGER" --environment local-metal --execute
 ```
+
+Origin dispatch and hosted execution compete for one permanent ownership
+marker on any given ledger. Only the pinned input copy reaches the
+remote runner, without the origin's transport markers. Do not remove any
+marker, even if a writer was interrupted before saving its full claim.
 
 One exclusive environment claim is written before launching any round. A failed
 or interrupted claim is not reusable, even if its output folder was renamed or
@@ -344,7 +371,8 @@ repository secret `ST_BYTE_RELEASE_CANDIDATE_1_INPUT_IDENTITY` (or `_2_` for the
 reviewed repair). Do not reuse PyPI or provider credentials for transport.
 
 Create the dedicated controller branch
-`spiralreality/byte-release-candidate-1-20261025` (or candidate 2) directly from
+`spiralreality/byte-release-candidate-1-v0-4-34` (or
+`spiralreality/byte-release-candidate-2-v0-4-34` for the reviewed repair) directly from
 the frozen source commit. Add exactly one commit containing exactly one file:
 `.github/byte-release-input.zip.age`. No code/workflow edits belong on this
 branch, and it must not merge into main. Push it only after reviewing the frozen

@@ -32,7 +32,8 @@ def remaining(started, budget_seconds):
     return available
 
 
-def run_three_rounds(output, admission_sha256, environment, command_factory, verify_round):
+def run_three_rounds(output, admission_sha256, environment, command_factory, verify_round, *,
+                     on_created=None, claim_sha256=None):
     """Sequential fresh processes, one decreasing budget, no continuation retry.
 
     `verify_round` must independently inspect the saved numerical/child/identity
@@ -47,6 +48,8 @@ def run_three_rounds(output, admission_sha256, environment, command_factory, ver
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     budget_seconds = ENVIRONMENT_BUDGET_SECONDS[environment]
     started = time.monotonic()
+    if on_created is not None:
+        on_created()
     record = {"schema": "spiraltorch.byte_release.environment_schedule.v1",
               "admission_sha256": admission_sha256, "environment": environment,
               "budget_seconds": budget_seconds, "planned_rounds": ROUNDS,
@@ -65,7 +68,9 @@ def run_three_rounds(output, admission_sha256, environment, command_factory, ver
             row = {"round": index + 1, "status": "started", "budget_remaining_seconds": available,
                    "command_sha256": hashlib.sha256(json.dumps(command).encode()).hexdigest()}
             record["rounds"].append(row)
-            save(directory / "start.json", dict(row, admission_sha256=admission_sha256))
+            save(directory / "start.json", dict(row, admission_sha256=admission_sha256,
+                                                environment=environment, claim_sha256=claim_sha256))
+            initial = (directory / "start.json").read_bytes()
             with (directory / "process.log").open("x", encoding="utf-8") as stream:
                 completed = owned_run(command, timeout=remaining(started, budget_seconds), stdout=stream)
             row["returncode"] = completed.returncode
@@ -73,6 +78,8 @@ def run_three_rounds(output, admission_sha256, environment, command_factory, ver
                 row["status"] = "process_failed"
                 raise RuntimeError("round failed; later rounds must not run")
             remaining(started, budget_seconds)
+            if (directory / "start.json").read_bytes() != initial:
+                raise ValueError("round claim changed while the worker was running")
             evidence = verify_round(directory, index)
             if type(evidence) is not str or not re.fullmatch("[0-9a-f]{64}", evidence):
                 raise ValueError("round lacks a verified evidence digest")
