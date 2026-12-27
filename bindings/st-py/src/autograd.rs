@@ -2,6 +2,8 @@ use crate::json::json_to_py;
 use crate::tensor::{parse_cross_entropy_config, parse_row_indices, tensor_err_to_py, PyTensor};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
+mod ledger;
+mod trace;
 use st_tensor::{
     AutogradBackwardReport, AutogradGraphSummary, AutogradPackedRhs, AutogradSgd, AutogradTensor,
     AUTOGRAD_CONTRACT_VERSION, AUTOGRAD_SEMANTIC_OWNER,
@@ -94,6 +96,11 @@ impl PyAutogradTensor {
         PyTensor::from_tensor(self.inner.value().clone())
     }
 
+    /// Return a detached copy of the entries as Python rows. Does not run backward.
+    fn tolist(&self) -> Vec<Vec<f32>> {
+        self.value().tolist()
+    }
+
     fn grad(&self) -> Option<PyTensor> {
         self.inner.grad().map(PyTensor::from_tensor)
     }
@@ -170,6 +177,42 @@ impl PyAutogradTensor {
     fn row_softmax(&self) -> PyResult<Self> {
         self.inner
             .row_softmax()
+            .map(Self::from_inner)
+            .map_err(tensor_err_to_py)
+    }
+
+    /// Step a probability leaf using its accumulated gradient. Returns a
+    /// fresh trainable leaf with no gradient. Never call on route logits.
+    #[pyo3(signature = (learning_rate, *, geometry="root"))]
+    fn choice_mirror_step(
+        &self,
+        py: Python<'_>,
+        learning_rate: &Bound<'_, PyAny>,
+        geometry: &str,
+    ) -> PyResult<Self> {
+        if learning_rate.is_instance_of::<pyo3::types::PyBool>() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "learning_rate must be numeric",
+            ));
+        }
+        let rate = learning_rate.extract::<f32>()?;
+        let chart = st_tensor::ChoiceMirrorGeometry::parse(geometry).map_err(tensor_err_to_py)?;
+        py.detach(|| self.inner.choice_mirror_step(rate, chart))
+            .map(Self::from_inner)
+            .map_err(tensor_err_to_py)
+    }
+
+    /// Row-wise 1.5-entmax; a gap of 2 or more selects a single winner.
+    fn row_entmax15(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.inner.row_entmax15())
+            .map(Self::from_inner)
+            .map_err(tensor_err_to_py)
+    }
+
+    /// Resolve three distinct slots into a transfer matrix. Both arguments
+    /// are nonnegative weights. Routes are 1 x 6, lexicographic permutations.
+    fn choice_relay(&self, routes: &Self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.inner.choice_relay(&routes.inner))
             .map(Self::from_inner)
             .map_err(tensor_err_to_py)
     }
@@ -312,6 +355,12 @@ impl PyAutogradTensor {
     }
 
     fn item(&self) -> PyResult<f32> {
+        let (rows, cols) = self.inner.shape();
+        if (rows, cols) != (1, 1) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "item() requires a scalar 1 x 1 tensor; received {rows} x {cols}; use tolist() to read all values"
+            )));
+        }
         self.inner.item_f32().map_err(tensor_err_to_py)
     }
 
@@ -412,13 +461,75 @@ impl PyAutogradSgd {
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.inner.step()).map_err(tensor_err_to_py)
     }
+
+    /// One atomic step; use the returned handles for the next forward pass.
+    fn step_and_parameters(&mut self, py: Python<'_>) -> PyResult<Vec<PyAutogradTensor>> {
+        let next = py
+            .detach(|| self.inner.step_and_parameters())
+            .map_err(tensor_err_to_py)?;
+        Ok(next.into_iter().map(PyAutogradTensor::from_inner).collect())
+    }
+}
+
+#[pyfunction]
+fn _choice_patch(
+    py: Python<'_>,
+    state: &PyAutogradTensor,
+    routes: &PyAutogradTensor,
+    request: &Bound<'_, PyAny>,
+) -> PyResult<PyAutogradTensor> {
+    let spec: st_tensor::ChoicePatchSpec = crate::runtime::orbit_request(request)?;
+    let plan = spec.build().map_err(tensor_err_to_py)?;
+    py.detach(|| state.inner.choice_patch(&routes.inner, &plan))
+        .map(PyAutogradTensor::from_inner)
+        .map_err(tensor_err_to_py)
+}
+
+#[pyfunction]
+fn _choice_weave(
+    py: Python<'_>,
+    weights: &PyAutogradTensor,
+    request: &Bound<'_, PyAny>,
+) -> PyResult<PyAutogradTensor> {
+    let spec: st_core::inference::choice_orbit::ChoiceWeaveSpec =
+        crate::runtime::orbit_request(request)?;
+    let plan = spec
+        .build()
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+    py.detach(|| plan.joint(&weights.inner))
+        .map(PyAutogradTensor::from_inner)
+        .map_err(tensor_err_to_py)
+}
+
+#[pyfunction]
+fn _choice_transport_loss(
+    logits: &PyAutogradTensor,
+    request: &Bound<'_, PyAny>,
+) -> PyResult<PyAutogradTensor> {
+    let plan: st_core::inference::choice_orbit::ChoiceTransportSpec =
+        crate::runtime::orbit_request(request)?;
+    let transport = plan
+        .build()
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+    transport
+        .autograd_loss(&logits.inner)
+        .map(PyAutogradTensor::from_inner)
+        .map_err(tensor_err_to_py)
 }
 
 pub(crate) fn register(_py: Python<'_>, module: &Bound<PyModule>) -> PyResult<()> {
+    module.add_class::<ledger::PyChoiceLedger>()?;
+    module.add_class::<trace::PyChoiceTrace>()?;
+    module.add_function(wrap_pyfunction!(_choice_transport_loss, module)?)?;
+    module.add_function(wrap_pyfunction!(_choice_patch, module)?)?;
+    module.add_function(wrap_pyfunction!(_choice_weave, module)?)?;
     module.add_class::<PyAutogradTensor>()?;
     module.add_class::<PyAutogradPackedRhs>()?;
     module.add_class::<PyAutogradSgd>()?;
     module.add("AUTOGRAD_CONTRACT_VERSION", AUTOGRAD_CONTRACT_VERSION)?;
+    // The mask travels in a plan object, so inspecting the function signature
+    // alone cannot tell an older extension from one enforcing write locks.
+    module.add("CHOICE_PATCH_WRITE_MASK_VERSION", 1u32)?;
     module.add("AUTOGRAD_SEMANTIC_OWNER", AUTOGRAD_SEMANTIC_OWNER)?;
     Ok(())
 }

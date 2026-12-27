@@ -14,6 +14,9 @@ use pyo3::PyAny;
 use st_nn::Module;
 use st_tensor::{mean_squared_error, LinearModel, Tensor, TensorError};
 
+/// Train one built-in linear model from nested input and target rows.
+/// Also exported as spiraltorch.LinearTrainer(input_dim, output_dim).
+/// For an external module and loss use spiraltorch.nn.ModuleTrainer instead.
 #[pyclass(module = "spiraltorch", name = "ModuleTrainer", unsendable)]
 pub(crate) struct PyModuleTrainer {
     model: LinearModel,
@@ -131,7 +134,9 @@ impl PyModuleTrainer {
             .map_err(|e: TensorError| PyValueError::new_err(e.to_string()))
     }
 
-    /// Convenience helper to run inference from nested Python lists.
+    /// Predict from nested input rows. Returns a Tensor, not a list.
+    /// For y = trainer.predict(inputs), y.shape() gives (rows, output_dim)
+    /// and y.tolist() returns nested Python values.
     pub fn predict(&self, inputs: Vec<Vec<f32>>) -> PyResult<PyTensor> {
         let tensor_inputs = lists_to_tensor(&inputs, self.input_dim, "inputs")?;
         let predictions = self
@@ -321,6 +326,7 @@ fn mean_squared_error_py(predictions: &PyTensor, targets: &PyTensor) -> PyResult
 pub(crate) fn register(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
     parent.add_class::<PyLinearModel>()?;
     parent.add_class::<PyModuleTrainer>()?;
+    parent.add("LinearTrainer", parent.getattr("ModuleTrainer")?)?;
     parent.add_function(wrap_pyfunction!(mean_squared_error_py, parent)?)?;
     let _ = py;
     Ok(())

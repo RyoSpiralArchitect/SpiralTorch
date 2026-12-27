@@ -211,6 +211,11 @@ fn py_to_json_inner(
                 budget.require_string_capacity(key.len()?)?;
             }
             let key_str = key.to_cow()?;
+            // Distinct Python str subclasses can compare unequal even
+            // though both would serialize to the same JSON object key.
+            if out.contains_key(key_str.as_ref()) {
+                return Err(PyValueError::new_err("duplicate key after JSON conversion"));
+            }
             if let Some(budget) = budget.as_deref_mut() {
                 budget.charge(
                     json_string_encoded_bytes(key_str.as_ref()).saturating_add(3),

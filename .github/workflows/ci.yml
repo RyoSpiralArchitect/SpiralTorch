@@ -1068,6 +1068,20 @@ jobs:
           python -I -m pytest --import-mode=importlib -q \
             bindings/st-py/tests/test_choice_orbit.py \
             bindings/st-py/tests/test_choice_orbit_training.py \
+            bindings/st-py/tests/test_choice_cell_limits.py \
+            bindings/st-py/tests/test_choice_decision.py \
+            bindings/st-py/tests/test_choice_event_bounds.py \
+            bindings/st-py/tests/test_choice_event_question.py \
+            bindings/st-py/tests/test_choice_ledger.py \
+            bindings/st-py/tests/test_choice_probe_plan.py \
+            bindings/st-py/tests/test_choice_relay.py \
+            bindings/st-py/tests/test_checkpoint_coordinates.py \
+            bindings/st-py/tests/test_choice_target_plan.py \
+            bindings/st-py/tests/test_choice_trace.py \
+            bindings/st-py/tests/test_example_check.py \
+            bindings/st-py/tests/test_optional_build_user.py \
+            bindings/st-py/tests/test_poincare_rows.py \
+            bindings/st-py/tests/test_zspace_text_batch.py \
             bindings/st-py/tests/test_api_llm_runtime.py \
             bindings/st-py/tests/test_geometry_autograd.py \
             bindings/st-py/tests/test_topos_capture.py \

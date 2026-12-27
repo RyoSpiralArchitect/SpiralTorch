@@ -221,6 +221,23 @@ def module_file(module: object) -> str | None:
 
 
 def runtime_import_probe(name: object) -> dict[str, object]:
+    """Try importing a module by name, not a class or a dotted attribute.
+
+    An import runs module initialization. Use trusted module names. A
+    successful import alone does not check the trainer's constructor:
+
+        import spiraltorch as st
+        if st.runtime_import_probe("spiraltorch.nn")["imported"]:
+            trainer = getattr(st.nn, "ModuleTrainer", None)
+            if callable(trainer):
+                help(trainer)  # supplied network, in NN builds
+        linear = getattr(st, "ModuleTrainer", None)
+        if callable(linear):
+            help(linear)  # built-in linear model
+
+    For a shareable diagnostic, report just the imported flag. The full
+    record can include a local filename or the original exception text.
+    """
     module_name_value = str(name).strip()
     try:
         module = importlib.import_module(module_name_value)

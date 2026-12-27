@@ -8,14 +8,34 @@ from typing import Any, Callable, ContextManager, Dict, Iterable, Iterator, List
 from types import ModuleType
 
 from .optim import Amegagrad, amegagrad
+from .zspace_text import (
+    ZSpaceTextBatch as ZSpaceTextBatch,
+    encode_zspace_batch as encode_zspace_batch,
+    inspect_zspace_texts as inspect_zspace_texts,
+)
 from . import byte_corpus_runs as byte_corpus_runs
 from .choice_orbit import (
     ApiLLMChoiceOrbit as ApiLLMChoiceOrbit,
     ChoiceOrbitView as ChoiceOrbitView,
+    ChoiceLedger as ChoiceLedger,
+    ChoiceTrace as ChoiceTrace,
     choice_orbit_orders as choice_orbit_orders,
     choice_orbit_penalty as choice_orbit_penalty,
     choice_orbit_prompts as choice_orbit_prompts,
     choice_orbit_views as choice_orbit_views,
+    choice_ledger as choice_ledger,
+    choice_patch as choice_patch,
+    choice_paths as choice_paths,
+    choice_trace as choice_trace,
+    choice_transport_loss as choice_transport_loss,
+    choice_transport_penalty as choice_transport_penalty,
+    choice_probe_plan as choice_probe_plan,
+    choice_target_plan as choice_target_plan,
+    choice_decision as choice_decision,
+    choice_event_bounds as choice_event_bounds,
+    choice_event_question as choice_event_question,
+    choice_weave as choice_weave,
+    choice_weave_plan as choice_weave_plan,
     zspace_choice_orbit as zspace_choice_orbit,
 )
 from .byte_corpus_runs import (
@@ -5624,6 +5644,8 @@ class Tensor:
     def sum_axis1(self) -> List[float]: ...
     def squared_l2_norm(self) -> float: ...
     def project_to_poincare(self, curvature: float) -> Tensor: ...
+    def clip_to_poincare(self, curvature: float) -> Tensor: ...
+    def poincare_distances(self, other: Tensor, curvature: float) -> list[float]: ...
     def hyperbolic_distance(self, other: Tensor, curvature: float) -> float: ...
     @staticmethod
     def cat_rows(tensors: Sequence[Tensor]) -> Tensor: ...
@@ -5647,6 +5669,7 @@ class AutogradTensor:
     def requires_grad(self) -> bool: ...
     def operation_name(self) -> str: ...
     def value(self) -> Tensor: ...
+    def tolist(self) -> list[list[float]]: ...
     def grad(self) -> Tensor | None: ...
     def detach(self) -> AutogradTensor: ...
     def zero_grad(self) -> None: ...
@@ -5656,6 +5679,9 @@ class AutogradTensor:
     def relu(self) -> AutogradTensor: ...
     def gelu(self) -> AutogradTensor: ...
     def row_softmax(self) -> AutogradTensor: ...
+    def row_entmax15(self) -> AutogradTensor: ...
+    def choice_mirror_step(self, learning_rate: float, *, geometry: Literal["root", "euclidean"] = "root") -> AutogradTensor: ...
+    def choice_relay(self, routes: AutogradTensor) -> AutogradTensor: ...
     def row_log_softmax(self) -> AutogradTensor: ...
     def gather_rows(self, indices: Sequence[int]) -> AutogradTensor: ...
     def scatter_add_rows(self, indices: Sequence[int], output_rows: int) -> AutogradTensor: ...
@@ -5693,6 +5719,7 @@ class AutogradSgd:
     def set_learning_rate(self, learning_rate: float) -> None: ...
     def zero_grad(self) -> None: ...
     def step(self) -> None: ...
+    def step_and_parameters(self) -> List[AutogradTensor]: ...
 
 class CpuSimdPackedRhs:
     cols: int
@@ -6121,6 +6148,8 @@ class LanguageWaveEncoder:
     def temperature(self) -> float: ...
     def encode_wave(self, text: str) -> ComplexTensor: ...
     def encode_z_space(self, text: str) -> Tensor: ...
+    def encode_lifted_wave(self, text: str) -> ComplexTensor: ...
+    def encode_lifted_z_space(self, text: str) -> Tensor: ...
 
 class GradientSummary:
     @staticmethod
@@ -6265,6 +6294,7 @@ class Hypergrad:
     def absorb_text(self, encoder: LanguageWaveEncoder, text: str) -> None: ...
     def accumulate_pair(self, prediction: Tensor, target: Tensor) -> None: ...
     def apply(self, weights: Tensor) -> None: ...
+    def apply_projected(self, weights: Tensor) -> None: ...
     def accumulate_barycenter_path(self, intermediates: Sequence[BarycenterIntermediate]) -> None: ...
     def topos(self) -> OpenCartesianTopos: ...
     def desire_control(
@@ -8904,6 +8934,12 @@ def topos_control_partial(
     **signal_options: Any,
 ) -> ZSpacePartialBundle: ...
 
+def find_examples(
+    query: str = ..., *, language: Literal["en", "ja"] | None = ...,
+) -> list[dict[str, Any]]: ...
+def suggest_example_terms(query: str) -> list[str]: ...
+def check_example(name: str, *, include_paths: bool = ...) -> dict[str, Any]: ...
+def example_source(name: str) -> str: ...
 def encode_zspace(
     text: str,
     *,
@@ -11005,13 +11041,13 @@ class _NnLinear:
 
     def inference_plan(self, input_shape: Sequence[int]) -> _NnInferencePlan: ...
     @overload
-    def __init__(self, name: str, input_dim: int, output_dim: int) -> None: ...
+    def __init__(self, name: str, input_dim: int, output_dim: int, /) -> None: ...
 
     @overload
-    def __init__(self, input_dim: int, output_dim: int, *, name: str = ...) -> None: ...
+    def __init__(self, input_dim: int, output_dim: int, /, *, name: str = ...) -> None: ...
 
     @overload
-    def __init__(self, input_dim: int, output_dim: int, name: str) -> None: ...
+    def __init__(self, input_dim: int, output_dim: int, name: str, /) -> None: ...
 
     @overload
     def forward(self, input: Tensor) -> Tensor: ...
@@ -13975,6 +14011,10 @@ class _NnModuleTrainer:
     ) -> Dict[str, Any]: ...
 
 
+LinearTrainer = ModuleTrainer
+NetworkTrainer = _NnModuleTrainer
+
+
 class _NnScaler:
     def forward_snapshot(self, input: WgpuTensor) -> WgpuTensorSnapshot: ...
 
@@ -14035,6 +14075,11 @@ class _NnScaler:
 
     def psi_components(self) -> Tensor | None: ...
 
+
+_StripedWeightLayout = dict[str, dict[str, int]]
+_LegacyWeightLayouts = (
+    dict[str, str] | dict[str, _StripedWeightLayout] | dict[str, str | _StripedWeightLayout]
+)
 
 class _NnModule(ModuleType):
     BYTE_CORPUS_STUDY_MAX_BYTES: int
@@ -14205,8 +14250,10 @@ class _NnModule(ModuleType):
         path: str,
     ) -> None: ...
     def load_json(
-        target: object | None,
+        module: object | None,
         path: str,
+        *,
+        legacy_layouts: _LegacyWeightLayouts | None = ...,
     ) -> List[Tuple[str, Tensor]] | None: ...
     def save(
         path: Any,
@@ -14215,6 +14262,8 @@ class _NnModule(ModuleType):
     def load(
         path: Any,
         target: object | None = ...,
+        *,
+        legacy_layouts: _LegacyWeightLayouts | None = ...,
     ) -> List[Tuple[str, Tensor]] | None: ...
     def sparse_classification_delta(
         before: Mapping[str, object] | object,
@@ -14225,8 +14274,10 @@ class _NnModule(ModuleType):
         path: str,
     ) -> None: ...
     def load_bincode(
-        target: object | None,
+        module: object | None,
         path: str,
+        *,
+        legacy_layouts: _LegacyWeightLayouts | None = ...,
     ) -> List[Tuple[str, Tensor]] | None: ...
     def eval_mode(module: object) -> ContextManager[None]: ...
     def compare_sparse_finetune_summaries(
@@ -16752,6 +16803,39 @@ __all__ = [
     "AUTOGRAD_CONTRACT_VERSION",
     "AUTOGRAD_SEMANTIC_OWNER",
     "ModuleTrainer",
+    "LinearTrainer",
+    "NetworkTrainer",
+    "tensor",
+    "label_tensor",
+    "find_examples",
+    "suggest_example_terms",
+    "check_example",
+    "example_source",
+    "ZSpaceTextBatch",
+    "encode_zspace_batch",
+    "inspect_zspace_texts",
+    "ApiLLMChoiceOrbit",
+    "ChoiceOrbitView",
+    "ChoiceLedger",
+    "ChoiceTrace",
+    "choice_orbit_orders",
+    "choice_orbit_penalty",
+    "choice_orbit_prompts",
+    "choice_orbit_views",
+    "choice_ledger",
+    "choice_patch",
+    "choice_paths",
+    "choice_trace",
+    "choice_transport_loss",
+    "choice_transport_penalty",
+    "choice_probe_plan",
+    "choice_target_plan",
+    "choice_decision",
+    "choice_event_bounds",
+    "choice_event_question",
+    "choice_weave",
+    "choice_weave_plan",
+    "zspace_choice_orbit",
     "SpiralSession",
     "describe_runtime_devices",
     "trace_wgpu_first_runtime",

@@ -1,3 +1,10 @@
+"""SpiralTorch: Rust-backed learning and inference.
+
+Start offline with find_examples("inventory") or find_examples("訂正").
+No hits? Try suggest_example_terms(query) or find_examples(language="ja").
+For each hit, pass hit["example"] to check_example to inspect the installed
+API. If hit["has_source"], example_source returns code without executing it.
+"""
 from __future__ import annotations
 
 import contextlib as _contextlib
@@ -24,6 +31,7 @@ from typing import (
     Dict as _Dict,
     Iterable as _Iterable,
     List as _List,
+    Literal as _Literal,
     Mapping as _Mapping,
     Optional as _Optional,
     Sequence as _Sequence,
@@ -105,6 +113,7 @@ from ._meta import (
     BUILD_ID,
     BUILD_MANIFEST,
     BUILD_MANIFEST_JSON,
+    _source_workspace,
 )
 from ._zspace_aliases import (
     PRIMARY_ZSPACE_METRIC_ALIASES,
@@ -302,11 +311,8 @@ def _resolve_rs_attr(candidate: str) -> _Any | None:
 
 
 def _workspace_root_for_dev() -> _pathlib.Path | None:
-    here = _pathlib.Path(__file__).resolve()
-    for parent in here.parents:
-        if (parent / "Cargo.toml").is_file() and (parent / "target").is_dir():
-            return parent
-    return None
+    root = _source_workspace(__file__)
+    return root if root is not None and (root / "target").is_dir() else None
 
 
 def _maybe_load_rs_from_target() -> _types.ModuleType | None:
@@ -530,6 +536,45 @@ try:
     __version__ = _pkg_version("spiraltorch")
 except PackageNotFoundError:
     __version__ = "0.0.0+local"
+
+
+def find_examples(
+    query: str = "", *, language: _Literal["en", "ja"] | None = None,
+) -> list[dict[str, _Any]]:
+    """Search by purpose, e.g. find_examples("regression") or find_examples("在庫").
+
+    Match English or Japanese words, including mixed queries like "履歴 VJP".
+    Set language="ja" or "en" to select the descriptions, not the matches.
+    Each hit has example, description and has_source. Use hit["example"] with
+    check_example to check the installed API and example_source to read a
+    snippet. Listing examples never runs them.
+    If no hits, try suggest_example_terms(query) or find_examples(language="ja").
+    """
+    from .example_check import find_examples as _find
+    return _find(query, language=language)
+
+
+def suggest_example_terms(query: str) -> list[str]:
+    """Return up to three catalogue words to try separately after an empty search.
+
+    No matches are silently added to find_examples. For example, try
+    find_examples(term) for each term in suggest_example_terms("宛先の訂正").
+    This only matches literal text in a local catalogue, not sentence meaning.
+    """
+    from .example_check import suggest_example_terms as _suggest
+    return _suggest(query)
+
+
+def check_example(name: str, *, include_paths: bool = False) -> dict[str, _Any]:
+    """Check a named example's imports and arguments without running it."""
+    from .example_check import check_example as _check
+    return _check(name, include_paths=include_paths)
+
+
+def example_source(name: str) -> str:
+    """Return a built-in CPU example as text without executing it."""
+    from .example_check import example_source as _source
+    return _source(name)
 
 
 def print_build_id(*, verbose: bool = False) -> None:
@@ -809,13 +854,29 @@ from .repetition_unlikelihood import (
 from .imaginary_time_schrodinger import zspace_imaginary_time_schrodinger
 from .temperature_control import zspace_temperature_control
 
+from .zspace_text import ZSpaceTextBatch, encode_zspace_batch, inspect_zspace_texts
 from .choice_orbit import (
     ApiLLMChoiceOrbit,
     ChoiceOrbitView,
+    ChoiceLedger,
+    ChoiceTrace,
     choice_orbit_orders,
     choice_orbit_penalty,
     choice_orbit_prompts,
     choice_orbit_views,
+    choice_ledger,
+    choice_patch,
+    choice_paths,
+    choice_trace,
+    choice_transport_loss,
+    choice_transport_penalty,
+    choice_probe_plan,
+    choice_target_plan,
+    choice_decision,
+    choice_event_bounds,
+    choice_event_question,
+    choice_weave,
+    choice_weave_plan,
     zspace_choice_orbit,
 )
 from .api_llm_runtime import (
@@ -1524,6 +1585,8 @@ _EXTRAS = [
     "topos_runtime_route",
     "topos_zspace_projection",
     "topos_control_partial","encode_zspace","z_metrics",
+    "encode_zspace_batch", "inspect_zspace_texts", "ZSpaceTextBatch",
+    "find_examples", "suggest_example_terms", "check_example", "example_source",
     "load_zspace_trace_events","write_zspace_trace_html",
     "load_trainer_trace_events","summarize_trainer_trace_events",
     "summarize_transformers_trainer_runtime_bridge","write_trainer_trace_html",
@@ -2039,6 +2102,10 @@ _EXTRAS = [
     "ApiLLMTrace","ApiLLMZSpaceRuntime",
     "ApiLLMChoiceOrbit", "ChoiceOrbitView", "choice_orbit_orders", "choice_orbit_prompts",
     "choice_orbit_views", "zspace_choice_orbit", "choice_orbit_penalty",
+    "choice_patch", "choice_paths", "ChoiceLedger", "choice_ledger", "ChoiceTrace", "choice_trace",
+    "choice_transport_loss", "choice_transport_penalty",
+    "choice_probe_plan", "choice_target_plan", "choice_decision", "choice_event_bounds",
+    "choice_event_question", "choice_weave", "choice_weave_plan",
     "api_llm_geometry_context_partials",
     "api_llm_zspace_inference_distortion_adapter",
     "api_llm_partial_from_response","api_llm_text_from_response",
@@ -2942,6 +3009,9 @@ class _ZSpaceNotation:
 
     __slots__ = ()
 
+    encode_many = staticmethod(encode_zspace_batch)
+    inspect_texts = staticmethod(inspect_zspace_texts)
+
     def __call__(self, text: str, **kwargs: _Any) -> _Any:
         return encode_zspace(text, **kwargs)
 
@@ -3149,7 +3219,6 @@ _FORWARDING_HINTS: dict[str, dict[str, tuple[str, ...]]] = {
         "Scaler": ("Scaler",),
         "NonLiner": ("NonLiner",),
         "Dropout": ("Dropout",),
-        "ModuleTrainer": ("ModuleTrainer",),
         "RoundtableConfig": ("RoundtableConfig",),
         "SoftLogicConfig": ("SoftLogicConfig",),
         "RoundtableSchedule": ("RoundtableSchedule",),
@@ -4790,6 +4859,19 @@ class _ForwardingModule(_types.ModuleType):
     def __getattr__(self, attr: str) -> _Any:
         if attr.startswith("_"):
             raise AttributeError(f"module '{self.__name__}' has no attribute '{attr}'")
+
+        if self._forward_key == "nn" and attr == "ModuleTrainer":
+            # The root trainer owns a linear model and is not a fallback
+            # for a missing network trainer, even in a CPU-only build.
+            trainer = _resolve_rs_attr("nn.ModuleTrainer")
+            if trainer is None:
+                raise AttributeError(
+                    "spiraltorch.nn.ModuleTrainer requires the native nn feature; "
+                    "use spiraltorch.LinearTrainer for the built-in linear model"
+                )
+            setattr(self, attr, trainer)
+            _register_module_export(self, attr)
+            return trainer
 
         # Prefer the backing Rust submodule when available; otherwise fall back
         # to already-exposed globals so top-level mirrors stay consistent.
@@ -6827,7 +6909,8 @@ def _install_nn_helpers() -> None:
         with open(manifest_path, "w", encoding="utf-8") as handle:
             _json.dump(manifest, handle, ensure_ascii=True, indent=2)
 
-    def load(path: _Any, target: _Any | None = None) -> _Any:
+    def load(path: _Any, target: _Any | None = None, *, legacy_layouts: _Any = None) -> _Any:
+        """Load weights. Supply verified per-name legacy_layouts only for untagged files."""
         path = _pathlib.Path(_os.fspath(path))
         fmt = _weights_format(path)
         if fmt == "manifest":
@@ -6841,24 +6924,16 @@ def _install_nn_helpers() -> None:
             fmt = weights.get("format") or _weights_format(weights_path)
             path = weights_path
 
-        if fmt == "json":
+        if fmt in ("json", "bincode"):
+            restore = load_json if fmt == "json" else load_bincode
+            options = {} if legacy_layouts is None else {"legacy_layouts": legacy_layouts}
             if target is None:
-                return load_json(None, str(path))
+                return restore(None, str(path), **options)
             if hasattr(target, "load_state_dict"):
-                state = load_json(None, str(path))
+                state = restore(None, str(path), **options)
                 target.load_state_dict(state)
                 return None
-            load_json(target, str(path))
-            return None
-
-        if fmt == "bincode":
-            if target is None:
-                return load_bincode(None, str(path))
-            if hasattr(target, "load_state_dict"):
-                state = load_bincode(None, str(path))
-                target.load_state_dict(state)
-                return None
-            load_bincode(target, str(path))
+            restore(target, str(path), **options)
             return None
 
         raise ValueError("unsupported weights format")
@@ -7629,8 +7704,6 @@ class SpiralSession:
 
         nn_module = globals().get("nn")
         trainer_type = getattr(nn_module, "ModuleTrainer", None)
-        if not callable(trainer_type):
-            trainer_type = globals().get("ModuleTrainer")
         if not callable(trainer_type):
             raise RuntimeError("SpiralSession.trainer() requires the native nn extension")
         trainer = trainer_type(
@@ -8910,6 +8983,7 @@ _CORE_EXPORTS = [
     "QatObserver","QuantizationReport","StructuredPruningReport","CompressionReport",
     "structured_prune","compress_weights",
     "ModuleTrainer","Identity","Scaler","NonLiner","ZConv","ZPooling","ZSpaceTrainer","ZSpaceCoherenceSequencer","ZSpaceTraceRecorder","PreDiscardTelemetry","PreDiscardPolicy",
+    "LinearTrainer", "NetworkTrainer",
     "CurvatureScheduler","CurvatureDecision","SpectralLearningRatePolicy",
     "CoherenceObservation","CoherenceSignature","CoherenceChannelReport","CoherenceDiagnostics","LinguisticContour","is_swap_invariant",
     "TemporalResonanceBuffer","SpiralTorchVision",
@@ -9651,7 +9725,7 @@ def __dir__() -> list[str]:
 
 
 _EXPORTED: set[str] = set()
-_EXPORTED.add("decode_paired_role_gradient")
+_EXPORTED.update(("decode_paired_role_gradient", "tensor", "label_tensor"))
 _EXPORTED.update(n for n in _EXTRAS if n in globals())
 _EXPORTED.update(n for n in _CORE_EXPORTS if n in globals())
 _EXPORTED.update(n for n in _COMPAT_ALIAS if n in globals())

@@ -303,6 +303,14 @@ impl ChoicePatch {
                 .all(|source| group.iter().all(|&j| source[j] == self.sources[0][j]))
     }
 
+    // Different permutations may still read exactly the same logit at
+    // each destination. Their common image need not be a constant vector.
+    fn same_image(&self, group: &[usize], x: &[f32]) -> bool {
+        self.sources[1..]
+            .iter()
+            .all(|src| group.iter().all(|&j| x[src[j]] == x[self.sources[0][j]]))
+    }
+
     /// Host implementation. State = (rows, IDs), routes = (rows, candidates)
     /// or (1, candidates) to share the same route distribution across rows.
     /// Both inputs and the output are logits, not probabilities.
@@ -349,7 +357,8 @@ impl ChoicePatch {
         }
         let seed = row_major(seed, "choice patch seed")?;
         use crate::choice_sum::Sum;
-        use boundary::{Comparison, Slot};
+        use boundary::{Comparison, PairTail, Slot};
+        let mut tail = PairTail::default();
         let mut state_grad = Vec::with_capacity(if need_state { state.len() } else { 0 });
         let mut dx = vec![Sum::default(); if need_state { n } else { 0 }];
         let mut route_grad = vec![Sum::default(); if need_routes { k } else { 0 }];
@@ -364,9 +373,13 @@ impl ChoicePatch {
                 check.finish()
             };
             if r != 1 {
+                tail = PairTail::default();
                 route_grad.iter_mut().for_each(Sum::clear);
             }
             if let Some(row) = row {
+                if need_routes {
+                    tail.observe(self, input, scores, grad);
+                }
                 let dr = &mut route_grad[..];
                 dx.iter_mut().for_each(Sum::clear);
                 row.pullback::<false>(self, input, scores, grad, &mut dx, dr);
@@ -392,12 +405,10 @@ impl ChoicePatch {
                 state_grad.extend(grad.iter().copied().map(f64::from));
             }
             if r != 1 {
-                rounded_routes.extend(
-                    route_grad
-                        .iter()
-                        .enumerate()
-                        .map(|(a, g)| f64::from(g.round_with(|m| resolve(Slot::Route(a), m)))),
-                );
+                let mut first_sign = None;
+                rounded_routes.extend(route_grad.iter().enumerate().map(|(a, g)| {
+                    f64::from(tail.round(a, g, &mut first_sign, |m| resolve(Slot::Route(a), m)))
+                }));
             }
             Ok(())
         })?;
@@ -413,15 +424,18 @@ impl ChoicePatch {
         let dr = need_routes
             .then(|| {
                 if r == 1 {
+                    let mut first_sign = None;
                     for (a, g) in route_grad.iter().enumerate() {
                         if certified {
                             rounded_routes.push(f64::from(g.rounded_f32()));
                             continue;
                         }
-                        let rounded = g.round_with(|m| {
+                        let rounded = tail.round(a, g, &mut first_sign, |m| {
                             let mut check = Comparison::new(Slot::Route(a), m)?;
-                            self.visit(state, routes, |pos, _, input, scores, row| {
-                                if row.is_some() {
+                            // The symbolic comparison needs logit values,
+                            // not a fresh forward pass for each tied route.
+                            self.visit_inputs(state, routes, |pos, _, input, scores, enabled| {
+                                if enabled {
                                     check
                                         .row(self, input, scores, &seed.data()[pos..pos + n])
                                         .ok_or_else(|| invalid("choice patch comparison budget"))?;
@@ -455,6 +469,23 @@ impl ChoicePatch {
         routes: &Tensor,
         mut accept: impl FnMut(usize, usize, &[f32], &[f32], Option<&Row>) -> PureResult<()>,
     ) -> PureResult<()> {
+        let mut scratch = None;
+        self.visit_inputs(state, routes, |pos, route, input, scores, enabled| {
+            if !enabled {
+                return accept(pos, route, input, scores, None);
+            }
+            let row = scratch.get_or_insert_with(|| Row::new(input.len(), scores.len()));
+            row.evaluate(self, input, scores)?;
+            accept(pos, route, input, scores, Some(row))
+        })
+    }
+
+    fn visit_inputs(
+        &self,
+        state: &Tensor,
+        routes: &Tensor,
+        mut accept: impl FnMut(usize, usize, &[f32], &[f32], bool) -> PureResult<()>,
+    ) -> PureResult<()> {
         let (rows, n) = state.shape();
         let (r, k) = routes.shape();
         if n != self.sources[0].len() || rows == 0 {
@@ -474,18 +505,13 @@ impl ChoicePatch {
         }
         let state = row_major(state, "choice patch state")?;
         let routes = row_major(routes, "choice patch routes")?;
-        let mut row = Row::new(n, k);
         for i in 0..rows {
             let pos = i * n;
             let route = if r == 1 { 0 } else { i * k };
             let input = &state.data()[pos..pos + n];
             let scores = &routes.data()[route..route + k];
-            if self.write_mask.as_ref().is_some_and(|mask| !mask[i]) {
-                accept(pos, route, input, scores, None)?;
-            } else {
-                row.evaluate(self, input, scores)?;
-                accept(pos, route, input, scores, Some(&row))?;
-            }
+            let enabled = self.write_mask.as_ref().is_none_or(|mask| mask[i]);
+            accept(pos, route, input, scores, enabled)?;
         }
         Ok(())
     }

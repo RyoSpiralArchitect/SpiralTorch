@@ -271,7 +271,7 @@ import spiraltorch as st
 x = st.Tensor(3, 4)  # 3 rows, 4 columns (zero-initialized)
 
 # From data
-x = st.tensor([[1, 2, 3], [4, 5, 6]], dtype='f32')
+x = st.tensor([[1., 2., 3.], [4., 5., 6.]])  # f32
 
 # Shape information
 rows, cols = x.shape()
@@ -323,13 +323,14 @@ import spiraltorch as st
 from spiraltorch.nn import Sequential, Linear, Relu
 
 model = Sequential()
-model.add(Linear("layer1", in_features=10, out_features=20))
+model.add(Linear("layer1", 10, 20))
 model.add(Relu())
-model.add(Linear("layer2", in_features=20, out_features=5))
+model.add(Linear("layer2", 20, 5))
 
 # Forward pass
 x = st.Tensor(32, 10)  # Batch of 32 samples, 10 features each
 output = model.forward(x)
+assert output.shape() == (32, 5)
 print(f"Output shape: {output.shape()}")
 ```
 
@@ -358,6 +359,25 @@ fn main() -> PureResult<()> {
 
 ## Training Basics
 
+### Pick a Python trainer
+
+The two historical `ModuleTrainer` names refer to **different** classes.
+In builds with the new aliases, the shorter guide is:
+
+| What you have | Constructor | Original name |
+|---|---|---|
+| Input and target rows for a single linear model | `st.LinearTrainer(input_dim=1, output_dim=1)` | `st.ModuleTrainer` |
+| A module, a loss and tensor batches | `st.NetworkTrainer(backend="cpu")` | `st.nn.ModuleTrainer` |
+
+The first owns its model. Pass lists of rows to `train_epoch(x, y)`
+and `predict(x)`. The second requires the NN build and takes the model
+at training time as shown below. The aliases leave old code unchanged.
+With the optional NN feature disabled, the `nn` namespace itself can
+still import but has no network trainer. A successful import alone
+does not check whether a particular class exists.
+Use `python -m spiraltorch.example_check linear-fit --show` for a complete
+linear fit, or the original names on older wheels.
+
 ### Python: Complete Training Loop
 
 ```python
@@ -375,14 +395,12 @@ train_data = [
     (st.Tensor(1, 4, [0.2, 0.1, -0.3, 0.5]), st.Tensor(1, 2, [1.0, 0.0])),
 ]
 
-# Create trainer
-from spiraltorch import ModuleTrainer
-
-trainer = ModuleTrainer(
-    device="cpu",
+# Create a CPU trainer; the two rates control distinct update paths.
+trainer = st.nn.ModuleTrainer(
+    backend="cpu",
     curvature=-1.0,  # Hyperbolic geometry
-    learning_rate=0.05,
-    regularization=0.01
+    hyper_learning_rate=0.03,
+    fallback_learning_rate=0.02,
 )
 trainer.prepare(model)
 
@@ -390,15 +408,79 @@ trainer.prepare(model)
 from spiraltorch.nn import MeanSquaredError
 loss_fn = MeanSquaredError()
 
-stats = trainer.train_epoch(
-    model, 
-    loss_fn, 
-    train_data, 
-    schedule=trainer.roundtable(rows=1, cols=2)
-)
-
+schedule = trainer.roundtable(1, 2)  # target rows and output columns per batch
+stats = trainer.train_epoch(model, loss_fn, train_data, schedule)
+assert stats.batches == 2
 print(f"Average loss: {stats.average_loss:.6f}")
 ```
+
+**Choose how the weights can move.** `trainer.prepare(model)` attaches
+Hypergrad tapes; it is not just allocation. At curvature -1 the default
+radial map sends each scalar weight to `tanh(w)` after a step. An interior
+weight may shrink even when the update is zero. A single such linear layer
+cannot fit a slope of 2. For ordinary regression use a **fresh** model
+without `prepare` (the `training-basics` example), or use the SGD loop
+below for a direct gradient step. Skipping another call to `prepare` on
+an already prepared model does not remove its tapes.
+
+The unprepared route still uses the Roundtable bands and spectral rate
+adjustments; `fallback_learning_rate` is not an extra multiplier on a
+prepared hyperbolic tape. For comparable before/after losses, evaluate
+`trainer.evaluate_epoch(model, loss_fn, train_data).average_loss` on the same
+data. Training statistics reflect the pre-update pass and band weighting.
+
+### Python: Class IDs rather than regression targets
+
+The two-column targets above are for mean squared error. For classification
+pass **raw scores** to the loss, not softmax probabilities. With
+`st.nn.ModuleTrainer` and `st.nn.CrossEntropyWithLogits()`, use a tensor
+of shape `(N, 1)` with integer-valued class IDs, e.g.
+`st.tensor([[1.], [0.]])`. With autograd pass a flat list of IDs:
+
+```python
+import spiraltorch as st
+
+scores = st.AutogradTensor(st.tensor([[0., 2.], [1., 1.]]))
+loss = scores.cross_entropy_with_logits([1, 0])
+print(loss.item())  # one scalar, about 0.410
+rows = scores.row_softmax().value().tolist()  # also .tolist() directly since 0.4.34
+winners = [row.index(max(row)) if row.count(max(row)) == 1 else None for row in rows]
+assert winners == [1, None]  # keep a tie explicit
+leaders = [[i for i, v in enumerate(row) if v == max(row)] for row in rows]
+assert leaders == [[1], [0, 1]]  # the second target ties; it is not a unique win
+loss.backward()
+assert scores.grad().shape() == (2, 2)
+```
+
+### Python: reuse the updated weights
+
+CPU autograd uses **new** leaves on each SGD step. On builds with
+`AutogradSgd.step_and_parameters` (target: 0.4.34), rebind the returned
+handles below. Check `hasattr(opt, "step_and_parameters")` if you are
+using a development build. On older builds call `opt.step()` then
+`weight, bias = opt.parameters()` **instead**, not in addition.
+
+```python
+import spiraltorch as st
+
+A = st.AutogradTensor
+x = A.constant(st.tensor([[-1.], [0.], [1.]]))
+y = A.constant(st.tensor([[-1.], [1.], [3.]]))  # y = 2x + 1
+weight, bias = [A.variable(st.tensor([[0.]])) for _ in range(2)]
+opt = st.AutogradSgd([weight, bias], learning_rate=.25)
+for _ in range(12):
+    loss = x.matmul(weight).add_row(bias).mean_squared_error(y)
+    loss.backward()
+    weight, bias = opt.step_and_parameters()
+test = A.constant(st.tensor([[-.5], [1.5]]))
+predictions = test.matmul(weight).add_row(bias).tolist()
+assert abs(predictions[0][0]) < .03 and abs(predictions[1][0] - 4.) < .03
+```
+
+Each successful step returns parameters with unset gradients. Earlier
+graphs remain valid, but using their handles predicts with old weights.
+Rust: `let next = opt.step_and_parameters()?;` WASM: `opt.stepAndParameters()`
+returns an array of owned handles. Free those handles when finished.
 
 ### Rust: Complete Training Loop
 
@@ -485,6 +567,10 @@ print("Learning rate:", tape.learning_rate())
 ```
 
 ### Z-Space Encoding
+
+Different text lengths produce different coordinate counts. For a common
+comparison width and explicit normalization, see
+[fixed-width text and collision checks](python/zspace-text.md).
 
 ```python
 import spiraltorch as st

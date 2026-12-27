@@ -4,6 +4,372 @@ use super::*;
 use crate::AutogradTensor;
 
 #[test]
+fn shared_tail_equivalent_sources_keep_the_same_boundary_budget() {
+    let a: Vec<usize> = (0..64).map(|i| (i + 1) % 64).collect();
+    let mut b = a.clone();
+    b.swap(0, 63);
+    let mut mappings = vec![a; 32];
+    mappings.extend(vec![b; 32]);
+    let plan = ChoicePatch::new(mappings, Root).unwrap();
+    let scores = tensor(1, &[0.; 64]);
+    let run = |rows, active| {
+        let mut x = vec![0.; rows * 64];
+        let mut g = vec![0.; rows * 64];
+        for i in 0..rows {
+            let at = i * 64;
+            if i == active {
+                x[at] = -1300.;
+            } else {
+                x[at + 1] = 1.;
+            }
+            g[at] = 1.;
+            g[at + 1] = -2f32.powi(-24);
+            g[at + 2] = -1. + 2f32.powi(-24);
+        }
+        let (_, route) = plan
+            .backward(&tensor(rows, &x), &scores, &tensor(rows, &g))
+            .unwrap();
+        route.data().to_vec()
+    };
+    let expected = run(1, 0);
+    assert_eq!(expected[..32], [1. / 32.; 32]);
+    assert_eq!(expected[32..], [-1. / 32.; 32]);
+    for position in [0, 64] {
+        assert_eq!(run(65, position), expected);
+    }
+}
+
+fn opposite_conditionals(rows: usize, gap: f32) {
+    let mut x = vec![0.; rows * 2];
+    let mut g = vec![0.; rows * 2];
+    for i in 0..rows {
+        x[i * 2] = 2f32.powi(-(i as i32));
+        g[i * 2] = if i + 1 == rows { 1. } else { -1. };
+    }
+    for swapped in [false, true] {
+        let mut maps = vec![vec![0, 1], vec![1, 0]];
+        let mut scores = [0., -gap];
+        if swapped {
+            maps.reverse();
+            scores.reverse();
+        }
+        let plan = ChoicePatch::new(maps, Probability).unwrap();
+        let (_, route) = plan
+            .backward(&tensor(rows, &x), &tensor(1, &scores), &tensor(rows, &g))
+            .unwrap();
+        // Contrasts are strictly decreasing. The final positive term
+        // is smaller than the absolute value of the first negative one.
+        let i = usize::from(swapped);
+        assert_eq!(route.data()[i].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(route.data()[1 - i].to_bits(), 0);
+    }
+}
+
+#[test]
+fn shared_tail_constant_ratios_do_not_change_rounding_strategy() {
+    let plan = ChoicePatch::new(vec![vec![0, 1], vec![1, 0]], Probability).unwrap();
+    let weights = [1., -2., 2., 2f32.powi(-24), 1., -1., 1., -1., 1., -1.];
+    for rows in [13, 10] {
+        let mut x = Vec::new();
+        let mut g = Vec::new();
+        for i in 0..rows {
+            x.extend([0., -(64. + 2f32.powi(i as i32 - 9))]);
+            g.extend(weights.get(i).map_or([1., 1.], |&w| [w, 0.]));
+        }
+        let (_, route) = plan
+            .backward(&tensor(rows, &x), &tensor(1, &[0., 0.]), &tensor(rows, &g))
+            .unwrap();
+        assert_eq!(route.data(), [0.5, -0.5]);
+    }
+}
+
+#[test]
+fn shared_tail_centering_subtracts_the_midpoint_once() {
+    let plan = ChoicePatch::new(
+        vec![vec![0, 1, 2], vec![2, 0, 1], vec![1, 2, 0]],
+        Probability,
+    )
+    .unwrap();
+    let l = 8192.;
+    let e = 2f32.powi(-25);
+    let mut x = vec![[0., l, l]; 2];
+    x.extend([[1. - l, l + 1., 1.], [0., -1., -1.]]);
+    for i in 1..=12 {
+        let a = 2f32.powi(i);
+        x.push([-l - a, -a, l]);
+    }
+    let mut weights = [1. / 32.; 16];
+    weights[..5].copy_from_slice(&[1.5, 3. * e, -2., 1., 5. / 32. - 3. * e]);
+    // Row 3 and the prior collapse to -1. Vary only the fourth
+    // row's deficit to round to either side of the same midpoint.
+    for (offset, expected) in [(1., 0.5), (7., 0.5 + 2. * e)] {
+        x[3] = [0., -offset, -offset];
+        for sign in [1., -1.] {
+            let seed = weights.map(|w| [sign * w, 0., 0.]);
+            let (_, route) = plan
+                .backward(
+                    &tensor(16, x.as_flattened()),
+                    &tensor(1, &[0., -l, -l]),
+                    &tensor(16, seed.as_flattened()),
+                )
+                .unwrap();
+            assert_eq!(route.data()[0], sign * expected);
+        }
+    }
+}
+
+#[test]
+fn shared_tail_large_mixed_batch_preserves_direction() {
+    opposite_conditionals(86, 6500.);
+}
+
+#[test]
+fn shared_tail_conditional_gap_crosses_the_prior_cutoff() {
+    opposite_conditionals(2, 600.);
+}
+
+#[test]
+fn shared_tail_mixed_zeros_do_not_require_a_product_of_denominators() {
+    opposite_conditionals(12, 6500.);
+}
+
+#[test]
+fn shared_uniform_rows_do_not_spend_the_active_midpoint_budget() {
+    let identity: Vec<usize> = (0..64).collect();
+    let mut swap = identity.clone();
+    swap.swap(0, 1);
+    let mut mappings = vec![identity; 32];
+    mappings.extend(vec![swap; 32]);
+    let plan = ChoicePatch::new(mappings, Root).unwrap();
+    let scores = tensor(1, &[0.; 64]);
+    let run = |rows: usize, active: usize| {
+        let mut x = vec![0.; rows * 64];
+        let mut seeds = vec![0.; rows * 64];
+        x[active * 64 + 1] = -1300.;
+        for seed in seeds.as_chunks_mut::<64>().0 {
+            seed[0] = 1.;
+            seed[1] = -2f32.powi(-24);
+        }
+        let (_, route) = plan
+            .backward_for(
+                &tensor(rows, &x),
+                &scores,
+                &tensor(rows, &seeds),
+                false,
+                true,
+            )
+            .unwrap();
+        route
+            .unwrap()
+            .data()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let expected = run(1, 0);
+    assert_eq!(expected[..32], [(1f32 / 32.).to_bits(); 32]);
+    assert_eq!(expected[32..], [(-1f32 / 32.).to_bits(); 32]);
+    for position in [0, 64] {
+        assert_eq!(run(65, position), expected);
+    }
+}
+
+#[test]
+fn common_nonconstant_image_keeps_the_weighted_state_jacobian() {
+    for geometry in [Root, Probability] {
+        let plan = ChoicePatch::new(vec![vec![1, 2, 0], vec![0, 2, 1]], geometry).unwrap();
+        let x = tensor(1, &[0., 1., 0.]);
+        let g = tensor(1, &[2., -3., 4.]);
+        for gap in [0., 1., -1.] {
+            let scores = tensor(1, &[gap, 0.]);
+            let p = 1. / (1. + (-f64::from(gap)).exp());
+            let expected = [(2. - 5. * p) as f32, 4., (5. * p - 3.) as f32];
+            let (dx, dr) = plan.backward(&x, &scores, &g).unwrap();
+            assert_eq!(dx.data(), expected);
+            assert_eq!(dr.data(), [0., 0.]);
+            let (only, _) = plan.backward_for(&x, &scores, &g, true, false).unwrap();
+            assert_eq!(only.unwrap().data(), expected);
+        }
+    }
+}
+
+#[test]
+fn uniform_state_cancellation_returns_positive_zero_even_without_a_tie() {
+    for geometry in [Root, Probability] {
+        let plan =
+            ChoicePatch::new(vec![vec![0, 1, 2], vec![1, 2, 0], vec![2, 0, 1]], geometry).unwrap();
+        for routes in [false, true] {
+            let (dx, _) = plan
+                .backward_for(
+                    &tensor(1, &[0.; 3]),
+                    &tensor(1, &[0.; 3]),
+                    &tensor(1, &[1., 2., -3.]),
+                    true,
+                    routes,
+                )
+                .unwrap();
+            assert!(
+                dx.unwrap().data().iter().all(|v| v.to_bits() == 0),
+                "{geometry:?} sibling={routes}"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_routes_keep_the_direction_of_underflow_before_and_after_the_fast_cutoff() {
+    for gap in [120., 610., 6500.] {
+        for geometry in [Root, Probability] {
+            let plan = ChoicePatch::new(vec![vec![0, 1], vec![1, 0]], geometry).unwrap();
+            let x = tensor(1, &[1., 0.]);
+            let seed = tensor(1, &[1., -1.]);
+            let scores = tensor(1, &[0., -gap]);
+            let (_, route) = plan.backward_for(&x, &scores, &seed, false, true).unwrap();
+            let bits = route
+                .unwrap()
+                .data()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>();
+            assert_eq!(bits, [0, (-0f32).to_bits()], "{gap} {geometry:?}");
+        }
+    }
+}
+
+#[test]
+fn two_routes_keep_shared_and_individual_tail_directions_separate() {
+    let neg = (-0f32).to_bits();
+    for geometry in [Root, Probability] {
+        let plan = ChoicePatch::new(vec![vec![0, 1], vec![1, 0]], geometry).unwrap();
+        let x = tensor(2, &[1., 0., 0., 1.]);
+        let scores = tensor(1, &[0., -610.]);
+        let seed = tensor(2, &[1., -1., 1., -1.]);
+        let run = |p: &ChoicePatch, route: &Tensor, g: &Tensor| {
+            p.backward_for(&x, route, g, true, true)
+                .unwrap()
+                .1
+                .unwrap()
+                .data()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&plan, &scores, &seed), [0, 0]);
+        assert_eq!(
+            run(&plan, &scores, &tensor(2, &[1., -1., 2., -2.])),
+            [neg, 0]
+        );
+        assert_eq!(
+            run(&plan, &scores, &tensor(2, &[1., -1., -2., 2.])),
+            [0, neg]
+        );
+        assert_eq!(
+            run(&plan, &tensor(2, &[0., -610., -610., 0.]), &seed),
+            [0, neg, neg, 0]
+        );
+        let masked = plan.with_write_mask(vec![true, false]);
+        assert_eq!(run(&masked, &scores, &seed), [0, neg]);
+    }
+}
+
+#[test]
+fn shared_tail_comparison_skips_a_row_that_would_reverse_the_sign() {
+    let scores = tensor(1, &[0., -6500.]);
+    let x = tensor(3, &[1., 0., 1., 0., 1., 0.]);
+    let seed = tensor(3, &[1., -1., 4., -4., -2., 2.]);
+    for geometry in [Root, Probability] {
+        let plan = ChoicePatch::new(vec![vec![0, 1], vec![1, 0]], geometry).unwrap();
+        let (_, before) = plan.backward(&x, &scores, &seed).unwrap();
+        let masked = plan.with_write_mask(vec![true, false, true]);
+        let (state, after) = masked.backward(&x, &scores, &seed).unwrap();
+        assert_eq!(state.data()[2..4], seed.data()[2..4]);
+        assert_eq!(before.data()[1].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(after.data()[0].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(before.data()[0].to_bits(), 0);
+        assert_eq!(after.data()[1].to_bits(), 0);
+    }
+}
+
+#[test]
+fn uniform_route_zero_is_bitwise_independent_of_requested_siblings() {
+    let x = tensor(1, &[0.; 3]);
+    let scores = tensor(1, &[0.; 3]);
+    let seed = tensor(1, &[1., 2., -3.]);
+    for geometry in [Root, Probability] {
+        let plan =
+            ChoicePatch::new(vec![vec![0, 1, 2], vec![1, 2, 0], vec![2, 0, 1]], geometry).unwrap();
+        let routes = |state| {
+            let (_, dr) = plan.backward_for(&x, &scores, &seed, state, true).unwrap();
+            dr.unwrap()
+                .data()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let single = routes(false);
+        let both = routes(true);
+        assert_eq!(single, both);
+        assert_eq!(both, [0; 3]);
+        let state = |routes| {
+            let (dx, _) = plan.backward_for(&x, &scores, &seed, true, routes).unwrap();
+            dx.unwrap()
+                .data()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(state(false), state(true));
+    }
+}
+
+#[test]
+fn uniform_component_does_not_erase_a_shared_route_gradient() {
+    for geometry in [Root, Probability] {
+        let plan = ChoicePatch::new(vec![vec![0, 1, 2], vec![1, 0, 2]], geometry).unwrap();
+        let routes = tensor(1, &[0.2, -0.3]);
+        let x = tensor(1, &[2., -1., 5.]);
+        let seed = tensor(1, &[1., 0., 0.]);
+        let (_, expected) = plan.backward(&x, &routes, &seed).unwrap();
+        assert_ne!(expected.data()[0], 0.);
+        for values in [[2., -1., 5., 3., 3., 7.], [3., 3., 7., 2., -1., 5.]] {
+            let input = tensor(2, &values);
+            let adjoint = tensor(2, &[1., 0., 0., 1., 0., 0.]);
+            let (dx, actual) = plan
+                .backward_for(&input, &routes, &adjoint, false, true)
+                .unwrap();
+            assert!(dx.is_none());
+            for (got, want) in actual.unwrap().data().iter().zip(expected.data()) {
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_components_preserve_both_siblings_and_the_active_route() {
+    let scores = tensor(1, &[0.2, -0.3]);
+    let seed = tensor(1, &[1., 0., 1., 0.]);
+    for geometry in [Root, Probability] {
+        let pair = ChoicePatch::new(vec![vec![0, 1], vec![1, 0]], geometry).unwrap();
+        let (_, expected) = pair
+            .backward(&tensor(1, &[2., -1.]), &scores, &tensor(1, &[1., 0.]))
+            .unwrap();
+        let plan = ChoicePatch::new(vec![vec![0, 1, 2, 3], vec![1, 0, 3, 2]], geometry).unwrap();
+        let bits = |t: &Tensor| t.data().iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for values in [[2., -1., 3., 3.], [3., 3., 2., -1.]] {
+            let x = tensor(1, &values);
+            let (dx, dr) = plan.backward(&x, &scores, &seed).unwrap();
+            let (state, _) = plan.backward_for(&x, &scores, &seed, true, false).unwrap();
+            let (_, route) = plan.backward_for(&x, &scores, &seed, false, true).unwrap();
+            assert_ne!(dr.data()[0], 0.);
+            assert_eq!(bits(&dx), bits(&state.unwrap()));
+            assert_eq!(bits(&dr), bits(&route.unwrap()));
+            assert_eq!(bits(&dr), bits(&expected));
+        }
+    }
+}
+
+#[test]
 fn layout_gate_geometry_selectors_are_strings() {
     let json = r#"{"candidates":[[0,1]],"geometry":{"root":null}}"#;
     assert!(serde_json::from_str::<ChoiceLedgerEvent>(json).is_err());

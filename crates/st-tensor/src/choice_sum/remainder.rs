@@ -8,6 +8,8 @@ use num_rational::BigRational;
 use num_traits::ToPrimitive;
 use std::cmp::Ordering;
 
+mod dyadic;
+
 fn zero() -> BigRational {
     BigRational::from_integer(0.into())
 }
@@ -100,7 +102,7 @@ impl Fraction {
             (Self::Compact { rest, divisor }, x) | (x, Self::Compact { rest, divisor }) => {
                 Self::ratio(rest, divisor).plus(x)
             }
-            (Self::Point(a), Self::Point(b)) => Self::wide(a + b),
+            (Self::Point(a), Self::Point(b)) => Self::wide(dyadic::plus(a, b)),
             (Self::Point(x), Self::Open(a, b)) | (Self::Open(a, b), Self::Point(x)) => {
                 Self::bounds(a + x, b + x)
             }
@@ -113,7 +115,7 @@ impl Fraction {
             (Self::Compact { rest, divisor }, x) | (x, Self::Compact { rest, divisor }) => {
                 Self::ratio(rest, divisor).product(x)
             }
-            (Self::Point(a), Self::Point(b)) => Self::wide(a * b),
+            (Self::Point(a), Self::Point(b)) => Self::wide(dyadic::product(a, b)),
             (Self::Point(x), Self::Open(a, b)) | (Self::Open(a, b), Self::Point(x)) => {
                 if x < &zero() {
                     Self::bounds(b * x, a * x)
@@ -210,8 +212,7 @@ impl Sum {
             e.max(1) - 1075 + m.trailing_zeros() as i32
         };
         if bottom(a) + bottom(b) < -1074 {
-            let q = |v| BigRational::from_float(v).expect("finite factors and underflow limbs");
-            self.keep(Fraction::Point(q(a) * q(b) - q(hi) - q(lo)));
+            self.keep(Fraction::Point(dyadic::tail(a, b, hi, lo)));
         }
     }
 
@@ -303,11 +304,7 @@ impl Sum {
     }
 
     fn head_value(&self) -> Option<BigRational> {
-        let mut v = zero();
-        for &x in &self.0 {
-            v += BigRational::from_float(x)?;
-        }
-        Some(v)
+        dyadic::head(&self.0)
     }
 
     fn enclosure(&self) -> Option<Fraction> {
@@ -446,6 +443,27 @@ impl Sum {
             }
             _ => f32::NAN,
         }
+    }
+}
+
+#[test]
+fn subnormal_products_retain_exact_bits_beyond_the_fused_residual() {
+    let q = |x| BigRational::from_float(x).unwrap();
+    let tiny = f64::from_bits(1);
+    for (a, b) in [
+        (tiny, tiny),
+        (tiny, -0.5),
+        (-tiny, 1.5),
+        (f64::MIN_POSITIVE, f64::from_bits(1.0f64.to_bits() + 1)),
+        (
+            f64::from_bits(2f64.powi(-519).to_bits() + 1),
+            f64::from_bits(2f64.powi(-452).to_bits() + 1),
+        ),
+    ] {
+        let mut sum = Sum::default();
+        sum.add_product(a, b);
+        let exact = q(a) * q(b);
+        assert_eq!(sum.enclosure().unwrap().ends(), (exact.clone(), exact));
     }
 }
 

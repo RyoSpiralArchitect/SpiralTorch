@@ -18,6 +18,20 @@ PACKAGE = ROOT / "bindings/st-py/spiraltorch"
 
 
 class PythonCompatibilityTests(unittest.TestCase):
+    def test_example_catalogue_runs_directly_without_site_or_native(self):
+        # Older installations are documented to use the standalone file.
+        # Exercise its lazy import boundary before building a wheel.
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-S", str(PACKAGE / "example_check.py"),
+             "--find", "threshold", "--language", "ja"],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hits = json.loads(result.stdout)
+        self.assertEqual([hit["example"] for hit in hits], ["choice-question"])
+        self.assertIn("在庫", hits[0]["description"])
+        self.assertTrue(hits[0]["has_source"])
+
     def test_callback_aliases_do_not_require_runtime_pep585_or_pep604(self):
         # Evaluate only the source aliases with pre-3.9 standard-library types.
         # This is a focused regression, not a Python 3.8 interpreter substitute.

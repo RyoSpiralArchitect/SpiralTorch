@@ -27,6 +27,22 @@ def test_branching_graph_accumulates_every_rust_owned_contribution() -> None:
     assert receipt["operation_count"] == 4
 
 
+def test_reading_prediction_rows_is_not_a_backward_operation() -> None:
+    x = st.AutogradTensor.variable(tensor([0.0, 2.0, 1.0, 1.0], rows=2))
+    out = x.scale(2.0)
+    with pytest.raises(ValueError, match=r"item\(\).*2 x 2.*tolist") as exc:
+        out.item()
+    assert "backward" not in str(exc.value)
+    values = out.tolist()
+    values[0][1] = -1.
+    assert out.tolist() == out.value().tolist() == [[0., 4.], [2., 2.]]
+    assert x.grad() is None
+    loss = out.sum()
+    assert loss.item() == 8.
+    loss.backward()
+    assert x.grad().tolist() == [[2., 2.], [2., 2.]]
+
+
 def test_non_scalar_backward_requires_an_explicit_vjp_seed() -> None:
     x = st.AutogradTensor.variable(tensor([2.0, 3.0]))
     y = x.scale(4.0)

@@ -237,8 +237,23 @@ impl Row {
                 continue;
             }
 
-            if RETAIN && group.iter().all(|&j| x[j] == x[group[0]]) {
-                // At a uniform state both geometries have the same
+            let same = plan.same_image(group, x);
+            if same && !dx.is_empty() && scores.iter().all(|s| *s == scores[0]) {
+                // Sum all exactly representable seeds before the common
+                // division. Summing separate thirds can leave a signed zero.
+                for src in &plan.sources {
+                    for &j in group {
+                        dx[src[j]].add(f64::from(grad[j]));
+                    }
+                }
+                let count = Sum::from(k as f64);
+                for &j in group {
+                    dx[j] = dx[j].quotient::<RETAIN>(&count);
+                }
+                continue;
+            }
+            if same && (RETAIN || dx.is_empty()) {
+                // At a common image both geometries have the same
                 // Jacobian: the mixture of permutations. Route derivatives
                 // are zero. Simplify common factors before bounding tails.
                 if !dx.is_empty() {
@@ -247,6 +262,10 @@ impl Row {
                 continue;
             }
 
+            // In the first state-only pass, Probability omits the route
+            // weights. Keep its ordinary state VJP; a common image
+            // contributes exactly zero to the (possibly shared) route VJP.
+            let dr = if same { &mut dr[..0] } else { &mut *dr };
             let mut total = Sum::default();
             if matches!(plan.geometry, ChoicePatchGeometry::Root) {
                 for &j in group {

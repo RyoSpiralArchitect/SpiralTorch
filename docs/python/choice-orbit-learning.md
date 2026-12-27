@@ -5,6 +5,9 @@ When local training labels are available, separate two questions: **Do views
 agree?** and **Does their pooled answer point to the target?** This host loss
 uses local logits only. It does not backpropagate through an API response.
 
+If the underlying answer can **change over time**, use
+[choice transport](choice-transport.md) instead of asking all views to agree.
+
 ## Two label frames
 
 Use a source build with the Python native extension and NN support.
