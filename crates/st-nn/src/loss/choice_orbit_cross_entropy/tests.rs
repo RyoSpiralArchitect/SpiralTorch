@@ -3,6 +3,39 @@
 use super::*;
 
 #[test]
+fn exact_halfway_from_three_ninths_rows_does_not_invent_a_ce_update() {
+    let plan = ChoiceOrbit::new(vec![(0..11).collect(); 8]).unwrap();
+    let mut objective = ChoiceOrbitCrossEntropy::with_plan(plan, 5.333333333333334, 0.).unwrap();
+    let mut z = vec![-2000.; 8 * 11];
+    z[..4].fill(0.);
+    z[11] = 0.;
+    z[22] = 0.;
+    for r in 3..6 {
+        z[11 * r + 1..11 * r + 10].fill(0.);
+    }
+    z[70] = 0.;
+    z[76] = 0.;
+    z[87] = 0.;
+    let x = Tensor::from_vec(8, 11, z).unwrap();
+    let y = Tensor::from_vec(8, 1, vec![1.; 8]).unwrap();
+    let g = objective.backward(&x, &y).unwrap();
+    assert_eq!(g.data()[0], 0.);
+}
+
+#[test]
+fn normally_represented_roots_may_also_cancel_the_ce_update() {
+    let plan = ChoiceOrbit::new(vec![(0..4).collect(); 2]).unwrap();
+    let u = f64::EPSILON;
+    let mut loss =
+        ChoiceOrbitCrossEntropy::with_plan(plan, 4. / 3. + 3. * u, 15. / 8. * 3f64.sqrt() * u)
+            .unwrap();
+    let x = Tensor::from_vec(2, 4, vec![0., 0., 0., 0., 0., -200., -200., -200.]).unwrap();
+    let y = Tensor::from_vec(2, 1, vec![1.; 2]).unwrap();
+    let g = loss.backward(&x, &y).unwrap();
+    assert_eq!(g.data()[0], -2f32.powi(-55));
+}
+
+#[test]
 fn a_nearly_cancelled_effective_weight_keeps_the_small_ce_direction() {
     let plan = ChoiceOrbit::new(vec![(0..6).collect(); 5]).unwrap();
     let mut objective = ChoiceOrbitCrossEntropy::with_plan(plan, 25., 54.).unwrap();

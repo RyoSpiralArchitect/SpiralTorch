@@ -114,9 +114,25 @@ impl ChoiceOrbitCrossEntropy {
                     .map(|r| r.iter().copied().map(f64::from).collect())
                     .collect();
                 if backward {
-                    let result = self.objective.evaluate(&logits, id).map_err(invalid)?;
-                    penalty += result.penalty;
+                    let mut result = self.objective.evaluate(&logits, id).map_err(invalid)?;
                     let dst = &mut output.data_mut()[i * block..(i + 1) * block];
+                    // Cancellation against CE is invisible to either objective
+                    // by itself. Re-project the complete orbit before writing
+                    // even one slot, keeping the host CE tensor unchanged.
+                    if dst
+                        .iter()
+                        .zip(result.logit_gradient.iter().flatten())
+                        .any(|(&g, &add)| {
+                            let term = add / batch;
+                            (f64::from(g) + term).abs() < term.abs() * 1e-6
+                        })
+                    {
+                        result = self
+                            .objective
+                            .evaluate_precise(&logits, id)
+                            .map_err(invalid)?;
+                    }
+                    penalty += result.penalty;
                     for (g, add) in dst
                         .iter_mut()
                         .zip(result.logit_gradient.into_iter().flatten())

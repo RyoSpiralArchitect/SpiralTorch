@@ -9,6 +9,10 @@ use num_bigint::{BigInt, Sign};
 // plus guard bits for up to 64 rows and range reduction. Storage does
 // not depend on the exponents in an input.
 const BITS: usize = 1344;
+// In a uniform row with m^2 live slots the normalized root is 1/m.
+// The width is at most 64. Carry the lcm of 1..=8 through all five
+// factors, so even a third or a sixth survives a final half-way tie.
+const DEN: u32 = 840;
 
 fn encode(x: f64) -> BigInt {
     let b = x.abs().to_bits();
@@ -22,7 +26,8 @@ fn encode(x: f64) -> BigInt {
     }
 }
 
-fn decode(n: BigInt, bits: usize) -> f64 {
+fn decode(numerator: BigInt, divisor: &BigInt, bits: usize) -> f64 {
+    let n = &numerator / divisor;
     let top = n.bits() as usize;
     if top + 1075 <= bits {
         return 0.;
@@ -34,7 +39,11 @@ fn decode(n: BigInt, bits: usize) -> f64 {
     let mut leading = (mag >> shift).to_u64_digits().first().copied().unwrap_or(0);
     if shift != 0 {
         let half = (shift - 1) as u64;
-        if mag.bit(half) && (leading & 1 != 0 || mag.trailing_zeros().is_some_and(|z| z < half)) {
+        if mag.bit(half)
+            && (leading & 1 != 0
+                || mag.trailing_zeros().is_some_and(|z| z < half)
+                || numerator % divisor != BigInt::default())
+        {
             leading += 1;
         }
     }
@@ -90,7 +99,7 @@ impl Columns {
                 let mut x: Vec<_> = z.iter().map(|&v| root_weight(v, peak, &unit)).collect();
                 let norm = x.iter().map(|w| w * w).sum::<BigInt>().sqrt();
                 for (w, total) in x.iter_mut().zip(&mut totals) {
-                    *w = (&*w << BITS) / &norm;
+                    *w = ((&*w * DEN) << BITS) / &norm;
                     *total += &*w;
                 }
                 x
@@ -110,17 +119,19 @@ impl Columns {
         // The negative cotangent, scaled by V^2. The label contributes
         // V^2 a/(2 |T|) (e_target - T T_target/|T|^2). Build both terms
         // on the same squared grid BEFORE projecting through each row.
-        let weight = encode(scale);
+        let weight = encode(scale) * DEN;
         let mut field: Vec<_> = self.totals.iter().map(|t| t * &weight).collect();
         if alignment != 0. {
             let squared = self.totals.iter().map(|v| v * v).sum::<BigInt>();
-            let impulse = ((encode(alignment) * count) << (2 * BITS - 1)) / squared.sqrt();
+            let impulse =
+                ((encode(alignment) * DEN.pow(3) * count) << (2 * BITS - 1)) / squared.sqrt();
             let radial = &impulse * &self.totals[target];
             for (dst, t) in field.iter_mut().zip(&self.totals) {
                 *dst -= t * &radial / &squared;
             }
             field[target] += impulse;
         }
+        let divisor = BigInt::from(DEN).pow(5) * count;
         self.rows
             .iter()
             .zip(orders)
@@ -135,7 +146,7 @@ impl Columns {
                     .iter()
                     .map(|&i| {
                         let residual = &x[i] * &dot - &field[i] * &norm;
-                        decode(&x[i] * residual / count, 5 * BITS)
+                        decode(&x[i] * residual, &divisor, 5 * BITS)
                     })
                     .collect()
             })

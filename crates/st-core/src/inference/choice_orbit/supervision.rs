@@ -91,6 +91,21 @@ impl ChoiceOrbitSupervision {
         self.compute(logits, target, true)
     }
 
+    /// Evaluate the same objective with a common high-precision projection.
+    /// Useful if another loss nearly cancels a component of this gradient.
+    /// The scalar penalty retains the ordinary evaluation order.
+    pub fn evaluate_precise(
+        &self,
+        logits: &[Vec<f64>],
+        target: usize,
+    ) -> Result<ChoiceOrbitPenalty, ChoiceOrbitError> {
+        let mut result = self.compute(logits, target, false)?;
+        result.logit_gradient =
+            self.plan
+                .joint_pullback(logits, self.consistency, target, self.alignment);
+        Ok(result)
+    }
+
     fn compute(
         &self,
         logits: &[Vec<f64>],

@@ -7,6 +7,18 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn wide_uniform_sixth_keeps_the_even_target_at_an_exact_midpoint() {
+    let plan = ChoiceOrbit::new(vec![(0..36).collect(); 2]).unwrap();
+    let a = 432. * (2f64.powi(48) + 1.);
+    let loss = ChoiceOrbitSupervision::new(plan, 0., a).unwrap();
+    let g = loss
+        .evaluate(&[vec![0.; 36], vec![0.; 36]], 0)
+        .unwrap()
+        .logit_gradient;
+    assert_eq!(g[0][0], -(35. * 2f64.powi(47) + 18.));
+}
+
+#[test]
 fn wide_uneven_grid_keeps_the_correct_rounding_direction() {
     let plan = ChoiceOrbit::new(vec![(0..25).collect(); 7]).unwrap();
     let a = 875. * 2f64.powi(43) + 599.;
