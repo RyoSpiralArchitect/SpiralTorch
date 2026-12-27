@@ -63,6 +63,27 @@ try {
     assert.deepEqual(Array.from(first.gradientValues()), [2]);
     assert.equal(last.hasGradient(), !missing);
   }
+  const u = variable([1]), v = variable([-1]);
+  const trainer = keep(new AutogradSgd(.25));
+  trainer.addParameter(u);
+  trainer.addParameter(v);
+  u.backwardWithGrad(Float32Array.of(1));
+  assert.throws(() => trainer.stepAndParameters(), /no gradient/);
+  assert.equal(keep(trainer.parameter(0)).id(), u.id());
+  assert.equal(keep(trainer.parameter(1)).id(), v.id());
+  v.backwardWithGrad(Float32Array.of(-2));
+  const updated = trainer.stepAndParameters().map(keep);
+  assert.equal(updated.length, 2);
+  const [nextU,nextV] = updated;
+  assert.deepEqual(values(nextU), [.75]);
+  assert.deepEqual(values(nextV), [-.5]);
+  assert.equal(nextU.id(), keep(trainer.parameter(0)).id());
+  assert.equal(nextV.id(), keep(trainer.parameter(1)).id());
+  assert.notEqual(nextU.id(), u.id());
+  assert.notEqual(nextV.id(), v.id());
+  assert.equal(nextU.hasGradient(), false);
+  assert.equal(nextV.hasGradient(), false);
+  assert.deepEqual(values(u), [1]);
   console.log(JSON.stringify({ wasmAutogradSgd: "passed" }));
 } finally {
   for (const value of owned.reverse()) value.free();

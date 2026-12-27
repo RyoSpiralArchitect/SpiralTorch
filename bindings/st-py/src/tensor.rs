@@ -1585,6 +1585,7 @@ impl PyTensor {
         self.inner.squared_l2_norm()
     }
 
+    /// Legacy radial tanh map on every row. Use clip_to_poincare for boundary repair.
     pub fn project_to_poincare(&self, curvature: f32, py: Python<'_>) -> PyResult<Self> {
         let tensor = py
             .detach(|| self.inner.project_to_poincare(curvature))
@@ -1592,6 +1593,28 @@ impl PyTensor {
         Ok(Self { inner: tensor })
     }
 
+    /// Return a CPU tensor with only boundary and exterior rows rescaled.
+    pub fn clip_to_poincare(&self, curvature: f32, py: Python<'_>) -> PyResult<Self> {
+        let inner = py
+            .detach(|| self.inner.clip_to_poincare(curvature))
+            .map_err(tensor_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Strict distances for corresponding rows, or from each row to one query.
+    /// Uses the f64 metric in Poincare attention. Never silently clips a row.
+    pub fn poincare_distances(
+        &self,
+        other: &PyTensor,
+        curvature: f32,
+        py: Python<'_>,
+    ) -> PyResult<Vec<f64>> {
+        py.detach(|| self.inner.poincare_distances(&other.inner, curvature))
+            .map_err(tensor_err_to_py)
+    }
+
+    /// Legacy single f32 estimate over flattened tensors. Distinct near points
+    /// may round to zero. Use poincare_distances for strict per-row distances.
     pub fn hyperbolic_distance(
         &self,
         other: &PyTensor,

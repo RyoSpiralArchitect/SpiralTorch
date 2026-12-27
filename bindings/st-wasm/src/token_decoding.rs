@@ -1,38 +1,11 @@
 //! Bounded typed-array transport; ranking, probability and repression belong to st-core.
-use crate::utils::{js_error, js_is_typed_array, js_u32};
+use crate::utils::{js_error, js_u32, typed_view as view};
 use js_sys::{Float32Array, Uint32Array};
 use st_core::inference::token_decoding::{
     greedy_token_id_f32, prepare_token_candidates_f32, sample_token_id_f32, TokenDecodingConfig,
     TokenSelection,
 };
 use wasm_bindgen::prelude::*;
-
-struct View {
-    buffer: JsValue,
-    offset: u32,
-    count: u32,
-}
-
-fn view(value: &JsValue, brand: &str, name: &str) -> Result<View, JsValue> {
-    if !js_is_typed_array(value, brand)? {
-        return Err(js_error(format!("{name} must be a {brand}")));
-    }
-    // Read internal slots, not shadowable properties. Fix the view length before copying,
-    // including for subarrays, other realms and growable backing buffers.
-    let float_proto = js_sys::Object::get_prototype_of(&Float32Array::new_with_length(0));
-    let typed_proto = js_sys::Object::get_prototype_of(float_proto.as_ref());
-    let slot = |key: &str| -> Result<JsValue, JsValue> {
-        let desc = js_sys::Object::get_own_property_descriptor(&typed_proto, &key.into());
-        js_sys::Reflect::get(&desc, &"get".into())?
-            .dyn_into::<js_sys::Function>()?
-            .call0(value)
-    };
-    Ok(View {
-        buffer: slot("buffer")?,
-        offset: js_u32(&slot("byteOffset")?, "byteOffset")?,
-        count: js_u32(&slot("length")?, name)?,
-    })
-}
 
 /// Score raw logits, without decoding, sampling, or loading a language model.
 #[wasm_bindgen(js_name = scoreTokenLogitsJsonF32)]

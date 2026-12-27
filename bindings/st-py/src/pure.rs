@@ -7,6 +7,9 @@ use pyo3::{wrap_pyfunction, Bound, PyRefMut};
 
 use crate::tensor::{tensor_err_to_py, PyTensor};
 
+use st_core::inference::zspace_text::{
+    ZSpaceTextSpec, TEXT_MAX_DEPTH, TEXT_MAX_NODES, TEXT_MAX_WIRE_BYTES,
+};
 use st_core::telemetry::noncollapse::NonCollapseSnapshot as RustNonCollapseSnapshot;
 use st_tensor::measure::{
     z_space_barycenter as z_space_barycenter_rs, BarycenterIntermediate, ZSpaceBarycenter,
@@ -915,6 +918,43 @@ impl PyZBoxSite {
     }
 }
 
+fn text_spec(value: &Bound<'_, PyAny>) -> PyResult<ZSpaceTextSpec> {
+    let json = crate::json::py_to_json_bounded(
+        value,
+        TEXT_MAX_WIRE_BYTES,
+        TEXT_MAX_NODES,
+        TEXT_MAX_DEPTH as usize,
+        "Z-space text",
+    )?;
+    if !json.is_object() {
+        return Err(PyValueError::new_err("Z-space text requires an object"));
+    }
+    serde_json::from_value(json)
+        .map_err(|e| PyValueError::new_err(format!("invalid Z-space text: {e}")))
+}
+
+#[pyfunction]
+fn _inspect_zspace_texts(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let spec = text_spec(request)?;
+    let report = py
+        .detach(|| spec.inspect())
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serialized_payload_to_py(py, "Z-space text inspection", report)
+}
+
+#[pyfunction]
+fn _encode_zspace_batch(
+    py: Python<'_>,
+    request: &Bound<'_, PyAny>,
+) -> PyResult<(PyTensor, Py<PyAny>)> {
+    let spec = text_spec(request)?;
+    let batch = py
+        .detach(|| spec.encode())
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let report = serialized_payload_to_py(py, "Z-space text encoding", batch.report)?;
+    Ok((PyTensor::from_tensor(batch.tensor), report))
+}
+
 #[pyclass(module = "spiraltorch", name = "LanguageWaveEncoder", from_py_object)]
 #[derive(Clone)]
 pub(crate) struct PyLanguageWaveEncoder {
@@ -944,6 +984,22 @@ impl PyLanguageWaveEncoder {
 
     pub fn encode_z_space(&self, text: &str) -> PyResult<PyTensor> {
         let tensor = self.inner.encode_z_space(text).map_err(tensor_err_to_py)?;
+        Ok(PyTensor::from_tensor(tensor))
+    }
+
+    pub fn encode_lifted_wave(&self, text: &str) -> PyResult<PyComplexTensor> {
+        let inner = self
+            .inner
+            .encode_lifted_wave(text)
+            .map_err(tensor_err_to_py)?;
+        Ok(PyComplexTensor { inner })
+    }
+
+    pub fn encode_lifted_z_space(&self, text: &str) -> PyResult<PyTensor> {
+        let tensor = self
+            .inner
+            .encode_lifted_z_space(text)
+            .map_err(tensor_err_to_py)?;
         Ok(PyTensor::from_tensor(tensor))
     }
 }
@@ -1705,6 +1761,14 @@ impl PyHypergrad {
             .map_err(tensor_err_to_py)
     }
 
+    /// Use CPU boundary repair instead of the final tanh map for this step.
+    /// Other controls (including momentum and topos saturation) still apply.
+    pub fn apply_projected(&mut self, mut weights: PyRefMut<'_, PyTensor>) -> PyResult<()> {
+        self.inner
+            .apply_projected(&mut weights.inner)
+            .map_err(tensor_err_to_py)
+    }
+
     pub fn accumulate_barycenter_path(
         &mut self,
         intermediates: Vec<PyBarycenterIntermediate>,
@@ -2100,6 +2164,9 @@ pub(crate) fn register(_py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyZBox>()?;
     m.add_class::<PyZBoxSite>()?;
     m.add_class::<PyLanguageWaveEncoder>()?;
+    m.add("ZSPACE_TEXT_LIFTED_VERSION", 1u32)?;
+    m.add_function(wrap_pyfunction!(_inspect_zspace_texts, m)?)?;
+    m.add_function(wrap_pyfunction!(_encode_zspace_batch, m)?)?;
     m.add_class::<PyGradientSummary>()?;
     m.add_class::<PyNonCollapseSnapshot>()?;
     m.add_class::<PyHypergradTelemetry>()?;

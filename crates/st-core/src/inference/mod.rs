@@ -11,3 +11,4 @@ pub mod temperature_control;
 pub mod token_decoding;
 pub mod zspace_coherence;
 pub mod zspace_posterior;
+pub mod zspace_text;

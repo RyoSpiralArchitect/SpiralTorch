@@ -3,17 +3,18 @@
 use super::{
     average, logit_root_product, sum, variance, ChoiceInput, ChoiceOrbit, ChoiceOrbitError,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-/// Local supervision only. Targets are never part of a choice inference request.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChoiceOrbitPenaltyRequest {
-    pub logits: Vec<Vec<f64>>,
-    pub orders: Option<Vec<Vec<usize>>>,
-    pub target: usize,
-    pub consistency: f64,
-    pub alignment: f64,
+super::wire::named_request! {
+    /// Local supervision only. Targets are never part of a choice inference request.
+    #[derive(Debug)]
+    pub struct ChoiceOrbitPenaltyRequest {
+        pub logits: Vec<Vec<f64>>,
+        pub orders: Option<Vec<Vec<usize>>>,
+        pub target: usize,
+        pub consistency: f64,
+        pub alignment: f64,
+    }
 }
 
 impl ChoiceOrbitPenaltyRequest {

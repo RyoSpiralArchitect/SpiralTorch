@@ -44,6 +44,10 @@ hip-real = ["hip", "st-backend-hip/hip-real"]
 
 [dependencies]
 libm = "=0.2.16"
+# Cold rounding path for remainders below normal f64 range.
+num-bigint = "0.4.8"
+num-rational = "0.4.2"
+num-traits = "0.2.19"
 # Deterministic sampling helpers for pure tensor stochastic initialisers.
 rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
 rand_distr = { version = "0.4", default-features = false, features = ["std"] }

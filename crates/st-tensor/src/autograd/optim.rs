@@ -82,6 +82,14 @@ impl AutogradSgd {
         }
     }
 
+    /// Step once and return the new leaf handles in registration order.
+    /// The caller can rebind them directly; no tensor buffer is copied
+    /// to produce the handles. Old graphs still describe the old values.
+    pub fn step_and_parameters(&mut self) -> PureResult<Vec<AutogradTensor>> {
+        self.step()?;
+        Ok(self.parameters.clone())
+    }
+
     /// Snapshots all gradients together and publishes only a complete update.
     ///
     /// Backward calls after the snapshot still belong to the old immutable

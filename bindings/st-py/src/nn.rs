@@ -1393,8 +1393,13 @@ impl PyLinear {
 #[cfg(feature = "nn")]
 #[pymethods]
 impl PyLinear {
+    /// Also accepts the legacy positional forms (name, input_dim, output_dim)
+    /// and (input_dim, output_dim, name).
     #[new]
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(
+        signature = (*args, **kwargs),
+        text_signature = "(input_dim, output_dim, /, name='linear')"
+    )]
     pub fn new(args: &Bound<'_, PyTuple>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let (name, input_dim, output_dim) =
             parse_named_matrix_ctor(args, kwargs, "Linear", "linear", "input_dim", "output_dim")?;
@@ -5163,6 +5168,9 @@ fn parameter_control_receipt_to_pydict(
 }
 
 #[cfg(feature = "nn")]
+/// Train a supplied module with a loss, tensor batches and a schedule.
+/// Also exported as spiraltorch.NetworkTrainer(backend="cpu", ...).
+/// For a built-in linear model use spiraltorch.LinearTrainer instead.
 #[pyclass(module = "spiraltorch.nn", name = "ModuleTrainer", unsendable)]
 pub(crate) struct PyNnModuleTrainer {
     inner: RustModuleTrainer,
@@ -5928,6 +5936,45 @@ fn state_dict_to_pylist(
 }
 
 #[cfg(feature = "nn")]
+fn legacy_weight_layouts(
+    input: Option<&Bound<'_, PyAny>>,
+) -> PyResult<std::collections::HashMap<String, st_tensor::CheckpointCoordinates>> {
+    let Some(input) = input else {
+        return Ok(std::collections::HashMap::new());
+    };
+    let value = crate::json::py_to_json_bounded(input, 1_048_576, 65536, 4, "legacy_layouts")?;
+    let named = value.as_object().ok_or_else(|| {
+        PyValueError::new_err("legacy_layouts must be a dict keyed by parameter name")
+    })?;
+    for spec in named.values() {
+        // Serde also accepts positional variants. Only expose named coordinates.
+        if !matches!(spec.as_str(), Some("row_major" | "column_major"))
+            && !spec.as_object().is_some_and(|o| {
+                o.len() == 1 && o.get("chimera").is_some_and(serde_json::Value::is_object)
+            })
+        {
+            return Err(PyValueError::new_err(
+                "expected row_major, column_major or a named chimera layout",
+            ));
+        }
+    }
+    serde_json::from_value(value)
+        .map_err(|e| PyValueError::new_err(format!("invalid legacy_layouts: {e}")))
+}
+
+#[cfg(feature = "nn")]
+fn restore_weights(
+    module: &Bound<'_, PyAny>,
+    state: std::collections::HashMap<String, Tensor>,
+) -> PyResult<Py<PyAny>> {
+    if module.is_none() {
+        return state_dict_to_pylist(module.py(), state);
+    }
+    with_module_mut(module, |inner| inner.load_state_dict(&state))?;
+    Ok(module.py().None())
+}
+
+#[cfg(feature = "nn")]
 #[pyfunction]
 #[pyo3(signature = (module, path))]
 fn save_json(module: &Bound<'_, PyAny>, path: &str) -> PyResult<()> {
@@ -5940,14 +5987,16 @@ fn save_json(module: &Bound<'_, PyAny>, path: &str) -> PyResult<()> {
 
 #[cfg(feature = "nn")]
 #[pyfunction]
-#[pyo3(signature = (module, path))]
-fn load_json(module: &Bound<'_, PyAny>, path: &str) -> PyResult<Py<PyAny>> {
-    if module.is_none() {
-        let state = nn_io::load_state_dict_json(path).map_err(tensor_err_to_py)?;
-        return state_dict_to_pylist(module.py(), state);
-    }
-    with_module_mut(module, |inner| nn_io::load_json(inner, path))?;
-    Ok(module.py().None())
+#[pyo3(signature = (module, path, *, legacy_layouts=None))]
+fn load_json(
+    module: &Bound<'_, PyAny>,
+    path: &str,
+    legacy_layouts: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let layouts = legacy_weight_layouts(legacy_layouts)?;
+    let state =
+        nn_io::load_state_dict_json_with_layouts(path, &layouts).map_err(tensor_err_to_py)?;
+    restore_weights(module, state)
 }
 
 #[cfg(feature = "nn")]
@@ -5963,14 +6012,16 @@ fn save_bincode(module: &Bound<'_, PyAny>, path: &str) -> PyResult<()> {
 
 #[cfg(feature = "nn")]
 #[pyfunction]
-#[pyo3(signature = (module, path))]
-fn load_bincode(module: &Bound<'_, PyAny>, path: &str) -> PyResult<Py<PyAny>> {
-    if module.is_none() {
-        let state = nn_io::load_state_dict_bincode(path).map_err(tensor_err_to_py)?;
-        return state_dict_to_pylist(module.py(), state);
-    }
-    with_module_mut(module, |inner| nn_io::load_bincode(inner, path))?;
-    Ok(module.py().None())
+#[pyo3(signature = (module, path, *, legacy_layouts=None))]
+fn load_bincode(
+    module: &Bound<'_, PyAny>,
+    path: &str,
+    legacy_layouts: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let layouts = legacy_weight_layouts(legacy_layouts)?;
+    let state =
+        nn_io::load_state_dict_bincode_with_layouts(path, &layouts).map_err(tensor_err_to_py)?;
+    restore_weights(module, state)
 }
 
 #[cfg(feature = "nn")]
@@ -11059,6 +11110,7 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
     module.add_class::<PyRoundtableSchedule>()?;
     module.add_class::<PyEpochStats>()?;
     module.add_class::<PyNnModuleTrainer>()?;
+    parent.add("NetworkTrainer", module.getattr("ModuleTrainer")?)?;
     module.add_class::<PyRoundtableGnnBridge>()?;
     module.add_class::<PyDesireTrainerBridge>()?;
     module.add_class::<PyDesireRoundtableBridge>()?;

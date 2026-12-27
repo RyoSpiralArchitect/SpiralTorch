@@ -4,6 +4,7 @@
 //! admissible curvature, learning-rate, and gradient-guard semantics.
 
 use serde::{Deserialize, Serialize};
+use st_tensor::CheckpointCoordinates;
 use st_tensor::{AmegaHypergrad, AmegaHypergradCheckpoint, AmegaRealgrad, AmegaRealgradCheckpoint};
 use thiserror::Error;
 
@@ -422,7 +423,7 @@ impl TrainerBackendCounters {
 }
 
 /// Stable execution identity that must match before state is restored.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TrainerExecutionTopology {
     pub backend: String,
@@ -433,7 +434,7 @@ pub struct TrainerExecutionTopology {
     pub accelerator_fallback: String,
     pub tensor_util_wgpu_min_values: usize,
     /// Canonical execution-plan identity, when training was plan-bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub runtime_execution_plan_output_sha256: Option<String>,
     pub training_device_enabled: bool,
     pub training_rank: usize,
@@ -441,10 +442,40 @@ pub struct TrainerExecutionTopology {
     pub external_state_required: Vec<String>,
 }
 
+impl Serialize for TrainerExecutionTopology {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // Keep the digested JSON order and omissions. A positional
+        // serializer must write None or it will shift the following rank.
+        let plan = !s.is_human_readable() || self.runtime_execution_plan_output_sha256.is_some();
+        let mut state = s.serialize_struct("TrainerExecutionTopology", 11 + usize::from(plan))?;
+        state.serialize_field("backend", &self.backend)?;
+        state.serialize_field("subgroup", &self.subgroup)?;
+        state.serialize_field("lane_width", &self.lane_width)?;
+        state.serialize_field("max_workgroup", &self.max_workgroup)?;
+        state.serialize_field("shared_mem_per_workgroup", &self.shared_mem_per_workgroup)?;
+        state.serialize_field("accelerator_fallback", &self.accelerator_fallback)?;
+        state.serialize_field(
+            "tensor_util_wgpu_min_values",
+            &self.tensor_util_wgpu_min_values,
+        )?;
+        if plan {
+            state.serialize_field(
+                "runtime_execution_plan_output_sha256",
+                &self.runtime_execution_plan_output_sha256,
+            )?;
+        }
+        state.serialize_field("training_device_enabled", &self.training_device_enabled)?;
+        state.serialize_field("training_rank", &self.training_rank)?;
+        state.serialize_field("training_world_size", &self.training_world_size)?;
+        state.serialize_field("external_state_required", &self.external_state_required)?;
+        state.end()
+    }
+}
+
 /// Per-parameter optimizer state. Parameter values remain in the module state
 /// dictionary and are guarded by a deterministic fingerprint.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TrainerParameterOptimizerState {
     pub name: String,
     pub rows: usize,
@@ -453,6 +484,97 @@ pub struct TrainerParameterOptimizerState {
     pub euclidean_gradient: Option<Vec<f32>>,
     pub hypergrad: Option<AmegaHypergradCheckpoint>,
     pub realgrad: Option<AmegaRealgradCheckpoint>,
+}
+
+// Keep the in-memory API canonical and preserve the original serialization
+// order, including for payloads covered by a runtime bundle digest.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParameterWire<Name, Buffer, Hyper, Real> {
+    name: Name,
+    rows: usize,
+    cols: usize,
+    value_fingerprint: Name,
+    euclidean_gradient: Option<Buffer>,
+    hypergrad: Option<Hyper>,
+    realgrad: Option<Real>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    euclidean_coordinates: Option<CheckpointCoordinates>,
+}
+
+impl Serialize for TrainerParameterOptimizerState {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mark = self
+            .euclidean_gradient
+            .as_deref()
+            .is_some_and(|g| CheckpointCoordinates::required(g, self.rows, self.cols));
+        if !s.is_human_readable() {
+            let rows = CheckpointCoordinates::binary_rows(self.rows, mark)
+                .map_err(serde::ser::Error::custom)?;
+            return (
+                &self.name,
+                rows,
+                self.cols,
+                &self.value_fingerprint,
+                &self.euclidean_gradient,
+                &self.hypergrad,
+                &self.realgrad,
+            )
+                .serialize(s);
+        }
+        ParameterWire {
+            name: &self.name,
+            rows: self.rows,
+            cols: self.cols,
+            value_fingerprint: &self.value_fingerprint,
+            euclidean_gradient: self.euclidean_gradient.as_deref(),
+            hypergrad: self.hypergrad.as_ref(),
+            realgrad: self.realgrad.as_ref(),
+            euclidean_coordinates: mark.then_some(CheckpointCoordinates::RowMajor),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrainerParameterOptimizerState {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let w: ParameterWire<String, Vec<f32>, AmegaHypergradCheckpoint, AmegaRealgradCheckpoint> =
+            if d.is_human_readable() {
+                ParameterWire::deserialize(d)?
+            } else {
+                let (name, count, cols, value_fingerprint, euclidean_gradient, hypergrad, realgrad) =
+                    Deserialize::deserialize(d)?;
+                let (rows, euclidean_coordinates) =
+                    CheckpointCoordinates::from_binary_rows(count).map_err(D::Error::custom)?;
+                ParameterWire {
+                    name,
+                    rows,
+                    cols,
+                    value_fingerprint,
+                    euclidean_gradient,
+                    hypergrad,
+                    realgrad,
+                    euclidean_coordinates,
+                }
+            };
+        let euclidean_gradient = w
+            .euclidean_gradient
+            .map(|g| {
+                CheckpointCoordinates::canonical(g, w.rows, w.cols, w.euclidean_coordinates)
+                    .map_err(D::Error::custom)
+            })
+            .transpose()?;
+        Ok(Self {
+            name: w.name,
+            rows: w.rows,
+            cols: w.cols,
+            value_fingerprint: w.value_fingerprint,
+            euclidean_gradient,
+            hypergrad: w.hypergrad,
+            realgrad: w.realgrad,
+        })
+    }
 }
 
 /// Mutable trainer state whose next update is fully Rust-owned.
@@ -1095,15 +1217,14 @@ impl TrainerParameterOptimizerState {
                     "must be non-zero and must not overflow",
                 )
             })?;
-        if self.value_fingerprint.len() != 16
-            || !self
-                .value_fingerprint
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
+        let digest = self
+            .value_fingerprint
+            .strip_prefix("row-v1:")
+            .unwrap_or(&self.value_fingerprint);
+        if digest.len() != 16 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(checkpoint_state_error(
                 &format!("parameters.{}.value_fingerprint", self.name),
-                "must be a 16-digit hexadecimal fingerprint",
+                "expected row-v1: followed by 16 hex digits or a legacy 16-digit weight fingerprint",
             ));
         }
         if self.euclidean_gradient.is_some()

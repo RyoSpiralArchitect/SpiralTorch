@@ -204,6 +204,8 @@ fn shader_abi_and_workgroup_storage_validate_without_an_adapter() {
     };
     assert_eq!(*span, 256);
     for (name, offset) in [
+        ("groups_x", std::mem::offset_of!(VjpParams, groups_x)),
+        ("row_base", std::mem::offset_of!(VjpParams, row_base)),
         ("query", std::mem::offset_of!(VjpParams, query)),
         ("upstream", std::mem::offset_of!(VjpParams, upstream)),
     ] {
@@ -280,13 +282,31 @@ fn complete_allocation_and_both_grids_are_preflighted() {
 }
 
 #[test]
-fn large_metal_vjps_split_only_at_ordered_phase_boundaries() {
+fn observed_metal_projection_never_issues_one_128_row_sweep() {
+    let shape = [1, 1, 128, 4];
+    let spec = AttentionSpec::new(&shape, &shape, &shape, 0.25, AttentionMask::None).unwrap();
+    let phases = command_phases(wgpu::Backend::Metal, spec);
+    let commands = phases.commands([[128, 1]; 3]).collect::<Vec<_>>();
+    assert_eq!(commands.len(), 24);
+    for stage in 0..3 {
+        for (i, c) in commands[stage * 8..][..8].iter().enumerate() {
+            assert_eq!(c.indices, [stage]);
+            assert_eq!(c.row_base, 16 * i as u32);
+            assert_eq!(c.grids[stage], [16, 1]);
+        }
+    }
+}
+
+#[test]
+fn metal_vjps_split_ordered_phases_and_preserve_every_sweep() {
     use wgpu::Backend::{BrowserWebGpu, Metal, Vulkan};
-    for (contexts, queries, keys, backend, chunks) in [
-        (1, 128, 128, Metal, 3),
-        (1, 127, 129, Metal, 1),
-        (2, 64, 128, Metal, 3),
-        (2, 128, 64, Metal, 3),
+    for (contexts, queries, keys, backend, stripes) in [
+        (1, 128, 128, Metal, 8),
+        (1, 127, 129, Metal, 8),
+        (2, 64, 128, Metal, 8),
+        (2, 128, 64, Metal, 8),
+        (1, 32, 64, Metal, 1),
+        (1, 32, 65, Metal, 2),
         (1, 0, 128, Metal, 1),
         (1, 128, 128, Vulkan, 1),
         (1, 128, 128, BrowserWebGpu, 1),
@@ -295,22 +315,63 @@ fn large_metal_vjps_split_only_at_ordered_phase_boundaries() {
         let kv = [1, contexts, keys, 4];
         let spec = AttentionSpec::new(&q, &kv, &kv, 0.25, AttentionMask::None).unwrap();
         let phases = command_phases(backend, spec);
-        let expected: &[&[usize]] = if chunks == 3 {
-            &[&[0], &[1], &[2]]
-        } else {
-            &[&[0, 1, 2]]
-        };
-        assert_eq!(phases, expected);
-        assert_eq!(phases.concat(), [0, 1, 2]);
+        let expected = if stripes == 1 { ONE_BUFFER } else { PER_PHASE };
+        assert_eq!(phases.stages, expected.stages);
+        assert_eq!(phases.stripes, stripes);
+        assert_eq!(phases.stages.concat(), [0, 1, 2]);
         let sweeps = phases
+            .stages
             .iter()
             .map(|ids| ids.iter().map(|&i| [2, 1, 1][i]).sum::<usize>())
             .collect::<Vec<_>>();
         assert_eq!(sweeps.iter().sum::<usize>(), 4);
         assert_eq!(
             sweeps.into_iter().max(),
-            Some(if chunks == 3 { 2 } else { 4 })
+            Some(if stripes == 1 { 4 } else { 2 })
         );
+    }
+}
+
+#[test]
+fn issuing_padded_and_asymmetric_grids_visits_absolute_rows_once_in_order() {
+    let limits = wgpu::Limits {
+        max_compute_workgroups_per_dimension: 17,
+        ..wgpu::Limits::default()
+    };
+    for (queries, keys) in [(0, 3), (33, 5), (15, 98), (127, 129), (9, 2), (289, 288)] {
+        let q = [1, 1, queries, 4];
+        let kv = [1, 1, keys, 4];
+        let spec = AttentionSpec::new(&q, &kv, &kv, 0.25, AttentionMask::None).unwrap();
+        let packed = PackedLayout::new(spec, true, true, &limits).unwrap();
+        let grids = [packed.query_grid, packed.query_grid, packed.key_grid];
+        let pitch = packed.groups_x();
+        let rows = [queries as u32, queries as u32, keys as u32];
+        for plan in [
+            ONE_BUFFER,
+            PER_PHASE,
+            STRIPED,
+            command_phases(wgpu::Backend::Metal, spec),
+        ] {
+            let mut visits = Vec::new();
+            for c in plan.commands(grids) {
+                for &stage in c.indices {
+                    let [x, y] = c.grids[stage];
+                    for j in 0..y {
+                        for i in 0..x {
+                            let row = c.row_base + j * pitch + i;
+                            if row < rows[stage] {
+                                visits.push((stage, row));
+                            }
+                        }
+                    }
+                }
+            }
+            let expected = rows
+                .into_iter()
+                .enumerate()
+                .flat_map(|(stage, n)| (0..n).map(move |row| (stage, row)));
+            assert!(visits.into_iter().eq(expected), "{queries} x {keys}");
+        }
     }
 }
 
@@ -321,33 +382,54 @@ fn vjp_phase_boundaries_preserve_bits_and_reject_missing_work() {
     let u = device.upload(&[1, 2, 3, 1], &data(6, -0.6)).unwrap();
     let z = device.upload(&[1, 2, 3], &[0.; 6]).unwrap();
     let pair = device.upload(&[1, 2, 3, 3], &[0.; 18]).unwrap();
-    let run = |groups: PhaseGroups, omit: Option<usize>| {
-        x.vjp_with_dispatch::<ResidentAttentionQkvGradients>(
-            &x,
-            &x,
-            &u,
-            0.25,
-            AttentionMask::None,
-            Some(&z),
-            Some(&pair),
-            |_, _| groups,
-            |index, pass, grid| {
-                if Some(index) != omit {
-                    coverage::issue(pass, grid);
-                }
-            },
-        )
-        .unwrap()
-        .qkv
-    };
+    let run =
+        |groups: PhaseGroups, omit: Option<usize>, repeat: Option<usize>, skip_query_row: bool| {
+            x.vjp_with_dispatch::<ResidentAttentionQkvGradients>(
+                &x,
+                &x,
+                &u,
+                0.25,
+                AttentionMask::None,
+                Some(&z),
+                Some(&pair),
+                |_, _| groups,
+                |index, pass, grid, start| {
+                    if Some(index) != omit && !(skip_query_row && index == 1 && start == 2) {
+                        coverage::issue(pass, grid);
+                    }
+                    if Some(index) == repeat && start == 2 {
+                        coverage::issue(pass, [1, 1]);
+                    }
+                },
+            )
+            .unwrap()
+        };
     let bits = |g: &ResidentTensor| read(g).into_iter().map(f32::to_bits).collect::<Vec<_>>();
-    let baseline = bits(&run(ONE_BUFFER, None));
-    assert!(baseline.iter().any(|&v| f32::from_bits(v) != 0.));
-    assert_eq!(bits(&run(PER_PHASE, None)), baseline);
-    for stage in 0..3 {
-        let (output, guard) = probe::one(|| run(PER_PHASE, Some(stage)));
-        guard_trace::check_omission(&output, &guard, stage);
+    let all = |groups| {
+        let out = run(groups, None, None, false);
+        [
+            bits(&out.qkv),
+            bits(&out.z_bias.unwrap()),
+            bits(&out.pair_bias.unwrap()),
+        ]
+    };
+    let baseline = all(ONE_BUFFER);
+    for field in &baseline {
+        assert!(field.iter().any(|&v| f32::from_bits(v) != 0.));
     }
+    assert_eq!(all(PER_PHASE), baseline);
+    assert_eq!(all(STRIPED), baseline);
+    for stage in 0..3 {
+        for groups in [PER_PHASE, STRIPED] {
+            let (output, guard) = probe::one(|| run(groups, Some(stage), None, false));
+            guard_trace::check_omission(&output.qkv, &guard, stage);
+        }
+        let (output, guard) = probe::one(|| run(STRIPED, None, Some(stage), false));
+        guard_trace::check_striped_rejection(&output.qkv, &guard, 1, 0);
+    }
+    // Drop just Q row 2. Later Q and all K/V rows must still complete.
+    let (output, guard) = probe::one(|| run(STRIPED, None, None, true));
+    guard_trace::check_striped_rejection(&output.qkv, &guard, 0, 1 << 2);
 }
 
 #[test]
@@ -459,7 +541,7 @@ fn projection_matches_separate_pullback_and_concatenation_bit_for_bit() {
     for (b, h, n, d) in [(2, 3, 5, 7), (1, 2, 3, 65), (1, 1, 128, 4)] {
         let narrow = (b, h, n, d) == (1, 1, 128, 4);
         let commands = if narrow && backend == wgpu::Backend::Metal {
-            3
+            24
         } else {
             1
         };
@@ -606,7 +688,7 @@ fn direct_qkv_and_both_biases_inherit_incomplete_pullback_stages() {
                 Some(&z),
                 Some(&p),
                 command_phases,
-                |index, pass, grid| {
+                |index, pass, grid, _| {
                     if index != omitted {
                         coverage::issue(pass, grid);
                     }
@@ -871,9 +953,10 @@ fn missing_statistics_query_or_key_rows_reject_the_entire_zero_pullback() {
                     Some(&z),
                     Some(&pair),
                     command_phases,
-                    |index, pass, [x, y]| {
-                        assert_eq!([x, y], [rows[index] as u32, 1]);
-                        let count = x - u32::from(index == omitted);
+                    |index, pass, [x, y], start| {
+                        assert_eq!(y, 1);
+                        let last = start + x == rows[index] as u32;
+                        let count = x - u32::from(index == omitted && last);
                         if count > 0 {
                             pass.dispatch_workgroups(count, y, 1);
                         }
@@ -916,12 +999,18 @@ fn replaying_a_row_cannot_mask_a_missing_row_in_any_pullback_pass() {
                 None,
                 None,
                 command_phases,
-                |index, pass, [x, y]| {
-                    assert_eq!([x, y], [[66, 1], [66, 1], [33, 1]][index]);
+                |index, pass, [x, y], start| {
+                    assert_eq!(y, 1);
                     if let Some((_, omit_tail)) = replay.filter(|&(stage, _)| stage == index) {
                         // A pure duplicate must fail even with every bit retired.
-                        pass.dispatch_workgroups(x - u32::from(omit_tail), y, 1);
-                        pass.dispatch_workgroups(1, 1, 1);
+                        let last = start + x == [66, 66, 33][index];
+                        let count = x - u32::from(omit_tail && last);
+                        if count > 0 {
+                            pass.dispatch_workgroups(count, y, 1);
+                        }
+                        if start == 0 {
+                            pass.dispatch_workgroups(1, 1, 1);
+                        }
                     } else {
                         pass.dispatch_workgroups(x, y, 1);
                     }

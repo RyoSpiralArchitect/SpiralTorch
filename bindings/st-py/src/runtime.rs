@@ -16,7 +16,8 @@ use st_core::backend::runtime_route::{
     RuntimeDeviceRoutePayload, RuntimeDeviceRouteProbeRequest, RuntimeDeviceRouteRequest,
 };
 use st_core::inference::choice_orbit::{
-    ChoiceOrbit, ChoiceOrbitPenaltyRequest, ChoiceOrbitRequest, ORBIT_MAX_BYTES, ORBIT_MAX_DEPTH,
+    ChoiceEventRequest, ChoiceOrbit, ChoiceOrbitPenaltyRequest, ChoiceOrbitRequest,
+    ChoicePathRequest, ChoiceTransportRequest, ChoiceWeaveSpec, ORBIT_MAX_BYTES, ORBIT_MAX_DEPTH,
     ORBIT_MAX_NODES,
 };
 use st_core::runtime::api_llm_route_policy::{
@@ -40,7 +41,9 @@ fn _choice_orbit_orders(size: usize, mirrored: bool) -> PyResult<Vec<Vec<usize>>
     Ok(plan.orders().to_vec())
 }
 
-fn orbit_request<T: serde::de::DeserializeOwned>(request: &Bound<'_, PyAny>) -> PyResult<T> {
+pub(crate) fn orbit_request<T: serde::de::DeserializeOwned>(
+    request: &Bound<'_, PyAny>,
+) -> PyResult<T> {
     let value = crate::json::py_to_json_bounded(
         request,
         ORBIT_MAX_BYTES,
@@ -51,6 +54,8 @@ fn orbit_request<T: serde::de::DeserializeOwned>(request: &Bound<'_, PyAny>) -> 
     if !value.is_object() {
         return Err(PyValueError::new_err("choice orbit requires an object"));
     }
+    st_core::inference::choice_orbit::check_choice_integers(&value)
+        .map_err(PyValueError::new_err)?;
     serde_json::from_value(value).map_err(|e| json_error("invalid choice orbit", e))
 }
 
@@ -68,6 +73,85 @@ fn _choice_orbit_penalty(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult
         .evaluate()
         .map_err(|e| json_error("invalid choice orbit penalty", e))?;
     payload_to_py(py, output, "choice orbit penalty encoding failed")
+}
+
+#[pyfunction]
+fn _choice_paths(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let output = orbit_request::<ChoicePathRequest>(request)?
+        .evaluate()
+        .map_err(|error| json_error("invalid choice paths", error))?;
+    payload_to_py(py, output, "choice paths encoding failed")
+}
+
+#[pyfunction]
+fn _choice_probe_plan(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let spec = orbit_request::<st_core::inference::choice_orbit::ChoiceProbeRequest>(request)?;
+    let plan = py
+        .detach(|| spec.evaluate())
+        .map_err(|error| json_error("invalid choice probes", error))?;
+    payload_to_py(py, plan, "choice probes encoding failed")
+}
+
+#[pyfunction]
+fn _choice_target_plan(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let spec = orbit_request::<st_core::inference::choice_orbit::ChoiceTargetRequest>(request)?;
+    let plan = py
+        .detach(|| spec.evaluate())
+        .map_err(|error| json_error("invalid target design", error))?;
+    payload_to_py(py, plan, "target design encoding failed")
+}
+
+#[pyfunction]
+fn _choice_decision(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let result = orbit_request::<st_core::inference::choice_orbit::ChoiceDecisionRequest>(request)?
+        .evaluate()
+        .map_err(|error| json_error("invalid choice decision", error))?;
+    payload_to_py(py, result, "choice decision encoding failed")
+}
+
+#[pyfunction]
+fn _choice_event_question(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let spec =
+        orbit_request::<st_core::inference::choice_orbit::ChoiceEventQuestionRequest>(request)?;
+    let report = py
+        .detach(|| spec.evaluate())
+        .map_err(|error| json_error("invalid event question", error))?;
+    payload_to_py(py, report, "choice event question encoding failed")
+}
+
+#[pyfunction]
+fn _choice_limited_event_bounds(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let spec =
+        orbit_request::<st_core::inference::choice_orbit::ChoiceLimitedEventRequest>(request)?;
+    let bounds = py
+        .detach(|| spec.evaluate())
+        .map_err(|error| json_error("invalid cell limits", error))?;
+    payload_to_py(py, bounds, "limited choice event encoding failed")
+}
+
+#[pyfunction]
+fn _choice_event_bounds(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let spec = orbit_request::<ChoiceEventRequest>(request)?;
+    let bounds = py
+        .detach(|| spec.evaluate())
+        .map_err(|error| json_error("invalid choice event", error))?;
+    payload_to_py(py, bounds, "choice event encoding failed")
+}
+
+#[pyfunction]
+fn _choice_weave_plan(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let output = orbit_request::<ChoiceWeaveSpec>(request)?
+        .build()
+        .map_err(|error| json_error("invalid choice weave", error))?;
+    payload_to_py(py, output, "choice weave encoding failed")
+}
+
+#[pyfunction]
+fn _choice_transport_penalty(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let output = orbit_request::<ChoiceTransportRequest>(request)?
+        .evaluate()
+        .map_err(|error| json_error("invalid choice transport", error))?;
+    payload_to_py(py, output, "choice transport encoding failed")
 }
 
 #[pyfunction]
@@ -94,7 +178,7 @@ where
     serde_json::from_value(request).map_err(|error| json_error(context, error))
 }
 
-fn payload_to_py<T>(py: Python<'_>, payload: T, context: &str) -> PyResult<Py<PyAny>>
+pub(crate) fn payload_to_py<T>(py: Python<'_>, payload: T, context: &str) -> PyResult<Py<PyAny>>
 where
     T: serde::Serialize,
 {
@@ -406,6 +490,15 @@ pub(crate) fn register(_py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()
     parent.add_function(wrap_pyfunction!(_choice_orbit_orders, parent)?)?;
     parent.add_function(wrap_pyfunction!(_zspace_choice_orbit, parent)?)?;
     parent.add_function(wrap_pyfunction!(_choice_orbit_penalty, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_transport_penalty, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_paths, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_probe_plan, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_target_plan, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_decision, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_event_bounds, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_event_question, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_limited_event_bounds, parent)?)?;
+    parent.add_function(wrap_pyfunction!(_choice_weave_plan, parent)?)?;
     parent.add_function(wrap_pyfunction!(_api_llm_route_policy_evaluate, parent)?)?;
     parent.add_function(wrap_pyfunction!(_runtime_device_route_evaluate, parent)?)?;
     parent.add_function(wrap_pyfunction!(

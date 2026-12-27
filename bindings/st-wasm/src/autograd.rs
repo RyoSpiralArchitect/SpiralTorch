@@ -115,6 +115,115 @@ pub struct AutogradTensor {
     transport: AutogradTransport,
 }
 
+#[cfg(target_arch = "wasm32")]
+impl AutogradTensor {
+    pub(crate) fn trace_weighted(
+        &self,
+        table: &st_core::inference::choice_orbit::ChoiceTraceOutcomes,
+    ) -> Result<Vec<st_core::inference::choice_orbit::ChoiceWeightedOutcome>, JsValue> {
+        table
+            .weighted(&self.transport.inner)
+            .map_err(|e| js_sys::Error::new(&e.to_string()).into())
+    }
+
+    pub(crate) fn trace_readout(
+        &self,
+        table: &st_core::inference::choice_orbit::ChoiceTraceOutcomes,
+    ) -> Result<Self, JsValue> {
+        table
+            .readout(&self.transport.inner)
+            .map(AutogradTransport::from_inner)
+            .map(|transport| Self { transport })
+            .map_err(|e| js_sys::Error::new(&e.to_string()).into())
+    }
+}
+
+/// A persistent chain of row-guarded patches. All returned handles are owned.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub struct ChoiceLedger {
+    ledger: st_tensor::ChoiceLedger,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl ChoiceLedger {
+    #[wasm_bindgen(constructor)]
+    pub fn new(state: &AutogradTensor, spec: &JsValue) -> Result<ChoiceLedger, JsValue> {
+        let config = crate::choice_orbit::ledger_spec(spec)?;
+        st_tensor::ChoiceLedger::new(&state.transport.inner, config.write_mask)
+            .map(|ledger| Self { ledger })
+            .map_err(js_error)
+    }
+
+    pub fn advance(
+        &self,
+        routes: &AutogradTensor,
+        spec: &JsValue,
+    ) -> Result<ChoiceLedger, JsValue> {
+        let event = crate::choice_orbit::trace_request(spec)?;
+        self.ledger
+            .advance_event(&routes.transport.inner, event)
+            .map(|ledger| Self { ledger })
+            .map_err(js_error)
+    }
+
+    pub fn state(&self) -> AutogradTensor {
+        AutogradTensor {
+            transport: AutogradTransport::from_inner(self.ledger.state().clone()),
+        }
+    }
+
+    #[wasm_bindgen(js_name=writeMask)]
+    pub fn write_mask(&self) -> Result<JsValue, JsValue> {
+        to_json_compatible_js(&serde_json::json!(self.ledger.write_mask()))
+    }
+
+    #[wasm_bindgen(js_name=routeHistory)]
+    pub fn route_history(&self) -> Result<JsValue, JsValue> {
+        to_json_compatible_js(&serde_json::json!(self.ledger.route_history()))
+    }
+
+    pub fn detach(&self) -> Result<ChoiceLedger, JsValue> {
+        self.ledger
+            .detach()
+            .map(|ledger| Self { ledger })
+            .map_err(js_error)
+    }
+
+    pub fn restrict(&self, spec: &JsValue) -> Result<ChoiceLedger, JsValue> {
+        let config = crate::choice_orbit::ledger_spec(spec)?;
+        self.ledger
+            .restrict(config.write_mask)
+            .map(|ledger| Self { ledger })
+            .map_err(js_error)
+    }
+
+    pub fn snapshot(&self, axes: &JsValue) -> Result<JsValue, JsValue> {
+        let data = self
+            .ledger
+            .snapshot(crate::choice_orbit::trace_request(axes)?)
+            .map_err(js_error)?;
+        crate::utils::json_to_js_value(&serde_json::to_string(&data).map_err(js_error)?)
+    }
+
+    #[wasm_bindgen(js_name=fromSnapshot)]
+    pub fn from_snapshot(
+        data: &JsValue,
+        axes: &JsValue,
+        spec: &JsValue,
+    ) -> Result<ChoiceLedger, JsValue> {
+        let config = crate::choice_orbit::ledger_spec(spec)?;
+        st_tensor::ChoiceLedger::from_snapshot(
+            crate::choice_orbit::trace_request(data)?,
+            &crate::choice_orbit::trace_request(axes)?,
+            &config.write_mask,
+        )
+        .map(|ledger| Self { ledger })
+        .map_err(js_error)
+    }
+}
+
 /// Frozen RHS whose source graph and packed storage are both owned by Rust.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -307,6 +416,48 @@ impl AutogradTensor {
             .map_err(js_error)
     }
 
+    /// Step a trainable probability leaf and return a fresh one.
+    #[wasm_bindgen(js_name = choiceMirrorStep)]
+    pub fn choice_mirror_step(
+        &self,
+        learning_rate: &JsValue,
+        geometry: Option<String>,
+    ) -> Result<AutogradTensor, JsValue> {
+        let rate = learning_rate
+            .as_f64()
+            .ok_or_else(|| js_error("learning rate must be a number"))? as f32;
+        let chart = st_tensor::ChoiceMirrorGeometry::parse(geometry.as_deref().unwrap_or("root"))
+            .map_err(js_error)?;
+        self.transport
+            .inner
+            .choice_mirror_step(rate, chart)
+            .map(AutogradTransport::from_inner)
+            .map(|transport| Self { transport })
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = rowEntmax15)]
+    pub fn row_entmax15(&self) -> Result<AutogradTensor, JsValue> {
+        self.transport
+            .inner
+            .row_entmax15()
+            .map(AutogradTransport::from_inner)
+            .map(|transport| Self { transport })
+            .map_err(js_error)
+    }
+
+    /// Three rows of key weights; one row of six route weights in
+    /// lexicographic order. Returns an address-to-address transfer matrix.
+    #[wasm_bindgen(js_name = choiceRelay)]
+    pub fn choice_relay(&self, routes: &AutogradTensor) -> Result<AutogradTensor, JsValue> {
+        self.transport
+            .inner
+            .choice_relay(&routes.transport.inner)
+            .map(AutogradTransport::from_inner)
+            .map(|transport| Self { transport })
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = rowLogSoftmax)]
     pub fn row_log_softmax(&self) -> Result<AutogradTensor, JsValue> {
         self.transport
@@ -371,6 +522,42 @@ impl AutogradTensor {
         self.transport
             .inner
             .crossed_role_loss(ids)
+            .map(AutogradTransport::from_inner)
+            .map(|transport| Self { transport })
+            .map_err(js_error)
+    }
+
+    /// Simultaneous candidate edits. Routes contain per-row or shared logits.
+    #[wasm_bindgen(js_name = choicePatch)]
+    pub fn choice_patch(
+        &self,
+        routes: &AutogradTensor,
+        plan: &JsValue,
+    ) -> Result<AutogradTensor, JsValue> {
+        let plan = crate::choice_orbit::patch_plan(plan)?;
+        self.transport
+            .inner
+            .choice_patch(&routes.transport.inner, &plan)
+            .map(AutogradTransport::from_inner)
+            .map(|transport| Self { transport })
+            .map_err(js_error)
+    }
+
+    /// Mixture of joint laws with fixed marginals. Call on probability rows.
+    #[wasm_bindgen(js_name = choiceWeave)]
+    pub fn choice_weave(&self, plan: &JsValue) -> Result<AutogradTensor, JsValue> {
+        crate::choice_orbit::weave_plan(plan)?
+            .joint(&self.transport.inner)
+            .map(AutogradTransport::from_inner)
+            .map(|transport| Self { transport })
+            .map_err(js_error)
+    }
+
+    /// One local trajectory. The plan carries only transitions and both weights.
+    #[wasm_bindgen(js_name = choiceTransportLoss)]
+    pub fn choice_transport_loss(&self, plan: &JsValue) -> Result<AutogradTensor, JsValue> {
+        crate::choice_orbit::transport_plan(plan)?
+            .autograd_loss(&self.transport.inner)
             .map(AutogradTransport::from_inner)
             .map(|transport| Self { transport })
             .map_err(js_error)
@@ -579,6 +766,17 @@ impl AutogradSgd {
 
     pub fn step(&mut self) -> Result<(), JsValue> {
         self.inner.step().map_err(js_error)
+    }
+
+    /// Step once and return fresh parameter handles in registration order.
+    #[wasm_bindgen(js_name = stepAndParameters)]
+    pub fn step_and_parameters(&mut self) -> Result<Vec<AutogradTensor>, JsValue> {
+        let next = self.inner.step_and_parameters().map_err(js_error)?;
+        Ok(next
+            .into_iter()
+            .map(AutogradTransport::from_inner)
+            .map(|transport| AutogradTensor { transport })
+            .collect())
     }
 }
 

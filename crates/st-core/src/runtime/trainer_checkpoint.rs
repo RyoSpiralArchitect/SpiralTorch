@@ -382,6 +382,23 @@ mod tests {
     }
 
     #[test]
+    fn layout_gate_legacy_vector_bundle_retains_integrity() {
+        let raw = r#"{"name":"v","rows":1,"cols":2,"value_fingerprint":"0123456789abcdef","euclidean_gradient":[0.0,1.0],"hypergrad":null,"realgrad":null}"#;
+        let mut o = optimizer(vec![]);
+        o.parameters.push(serde_json::from_str(raw).unwrap());
+        assert_eq!(serde_json::to_string(&o.parameters[0]).unwrap(), raw);
+        let b = build_trainer_runtime_checkpoint_bundle(o, external(vec![])).unwrap();
+        let mut decoded: TrainerRuntimeCheckpointBundle =
+            serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert!(evaluate_trainer_runtime_checkpoint_bundle(&decoded).is_ok());
+        decoded.optimizer.parameters[0]
+            .euclidean_gradient
+            .as_mut()
+            .unwrap()[0] = 2.;
+        assert!(evaluate_trainer_runtime_checkpoint_bundle(&decoded).is_err());
+    }
+
+    #[test]
     fn bundle_binds_complete_child_payloads() {
         let bundle =
             build_trainer_runtime_checkpoint_bundle(optimizer(Vec::new()), external(Vec::new()))

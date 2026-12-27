@@ -2650,7 +2650,13 @@ declare module "spiraltorch-wasm" {
         relu(): AutogradTensor;
         gelu(): AutogradTensor;
         rowSoftmax(): AutogradTensor;
+        rowEntmax15(): AutogradTensor;
         rowLogSoftmax(): AutogradTensor;
+        choiceMirrorStep(learningRate: number, geometry?: "root" | "euclidean" | null): AutogradTensor;
+        choicePatch(routes: AutogradTensor, plan: ChoicePatchSpec): AutogradTensor;
+        choiceRelay(routes: AutogradTensor): AutogradTensor;
+        choiceTransportLoss(plan: ChoiceTransportSpec): AutogradTensor;
+        choiceWeave(plan: ChoiceWeaveSpec): AutogradTensor;
         crossedRoleContrast(firstId: number, secondId: number): CrossedRoleContrast;
         crossedRoleLoss(firstId: number, secondId: number): AutogradTensor;
         crossEntropyWithLogits(labels: Int32Array, reduction?: string | null, ignore_index?: number | null, label_smoothing?: number | null): AutogradTensor;
@@ -2675,6 +2681,188 @@ declare module "spiraltorch-wasm" {
         vectorJacobianProduct(input: AutogradTensor, values: Float32Array): Float32Array;
         graphSummary(): AutogradGraphSummary;
     }
+
+    export class AutogradSgd {
+        free(): void;
+        constructor(learningRate: number);
+        addParameter(parameter: AutogradTensor): number;
+        learningRate(): number;
+        parameterCount(): number;
+        parameter(index: number): AutogradTensor;
+        setLearningRate(learningRate: number): void;
+        stepAndParameters(): AutogradTensor[];
+        step(): void;
+        zeroGrad(): void;
+    }
+
+    export type ChoiceGeometry = "probability" | "root";
+    export type ChoicePatchSpec = {
+        candidates: number[][];
+        geometry: ChoiceGeometry;
+        write_mask?: boolean[];
+    };
+    export type ChoiceLedgerEvent = Omit<ChoicePatchSpec, "write_mask"> & {
+        event_mask?: boolean[];
+        write_mask?: never;
+    };
+    export type ChoiceLedgerSpec = { write_mask: boolean[] };
+    export type ChoiceLedgerAxes = { row_ids: string[]; column_ids: string[] };
+    export type ChoiceLedgerSnapshot = ChoiceLedgerSpec & {
+        contract_version: string;
+        axes: ChoiceLedgerAxes;
+        logit_bits: number[];
+    };
+    export class ChoiceLedger {
+        free(): void;
+        constructor(state: AutogradTensor, spec: ChoiceLedgerSpec);
+        advance(routes: AutogradTensor, spec: ChoiceLedgerEvent): ChoiceLedger;
+        detach(): ChoiceLedger;
+        restrict(spec: ChoiceLedgerSpec): ChoiceLedger;
+        routeHistory(): boolean[];
+        writeMask(): boolean[];
+        state(): AutogradTensor;
+        snapshot(axes: ChoiceLedgerAxes): ChoiceLedgerSnapshot;
+        static fromSnapshot(data: ChoiceLedgerSnapshot, axes: ChoiceLedgerAxes, spec: ChoiceLedgerSpec): ChoiceLedger;
+    }
+
+    export type ChoiceTraceSpec = { starts: number[]; width: number; paths: number; watch?: number | null };
+    export type ChoiceTraceEdit = { holders?: number[] | null } & (
+        | { shared: number[]; maps?: null }
+        | { maps: number[][]; shared?: null }
+    );
+    export type ChoiceTraceQuery = { ids: number[]; include_hits?: boolean };
+    export type ChoiceTraceFrame = {
+        starts: number[]; width: number; watch: number | null; step: number;
+        positions: number[][]; first_hits: (number | null)[][] | null;
+    };
+    export type ChoiceTraceOutcome = { positions: number[]; first_hits: (number | null)[] | null };
+    export class ChoiceTrace {
+        free(): void;
+        constructor(spec: ChoiceTraceSpec);
+        advance(edit: ChoiceTraceEdit): ChoiceTrace;
+        frame(): ChoiceTraceFrame;
+        gatherOrders(): number[][];
+        outcomes(query: ChoiceTraceQuery): { outcomes: ChoiceTraceOutcome[]; path_to_outcome: number[] };
+        weighted(laws: AutogradTensor, query: ChoiceTraceQuery): {
+            outcome: ChoiceTraceOutcome; paths: number[]; probabilities: number[];
+        }[];
+        readout(laws: AutogradTensor, query: ChoiceTraceQuery): AutogradTensor;
+    }
+
+    type ChoiceTransportWeights = { transitions: number[][]; move_weight: number; keep_weight: number };
+    export type ChoiceTransportSpec = ChoiceTransportWeights & { logits?: never };
+    export type ChoiceTransportRequest = ChoiceTransportWeights & { logits: number[][] };
+    type ChoiceReport = { contract_version: string; semantic_owner: string };
+    export type ChoiceTransportPenalty = ChoiceReport & {
+        orders: number[][];
+        penalty: number;
+        edges: { moved_ids: number; moved_dispersion: number; fixed_dispersion: number }[];
+        logit_gradient: number[][];
+    };
+    export type ChoicePathRequest = { paths: number[][][] };
+    export type ChoicePathReport = ChoiceReport & {
+        frames: { candidates: number[][]; unanimous: (number | null)[] }[];
+    };
+    export type ChoiceProbeRequest = {
+        likelihoods: number[][]; budget: number; geometry?: ChoiceGeometry; ridge?: number;
+    };
+    export type ChoiceTargetRequest = ChoiceProbeRequest & { targets: number[][] };
+    type ChoiceDesign = ChoiceReport & {
+        geometry: ChoiceGeometry; ridge: number; budget: number; hypotheses: number;
+        selected: number[]; inert: number[]; near_best: { id: number; gain: number }[][];
+    };
+    export type ChoiceProbePlan = ChoiceDesign & { log_gains: number[] };
+    export type ChoiceTargetPlan = ChoiceDesign & {
+        target_count: number; risk_before: number; risk_after: number; risk_gains: number[];
+    };
+    export type ChoiceDecisionRequest = {
+        checks: number[][]; outcome: number[]; selected: number[]; answers: (number | null)[];
+        mistake_cost?: number | null; hold_cost?: number | null;
+    };
+    export type ChoiceDecision = {
+        contract_version: string; decision: 0 | 1 | null;
+        reason: "no_observations" | "missing" | "contradiction" | "consensus" | "ambiguous" | "cost" | "tie" | "review";
+        matching: number[]; missing: number[]; counts: [number, number];
+        costs: { zero: number; one: number; hold: number } | null;
+    };
+    type ChoiceMargins = { left: number[]; right: number[] };
+    export type ChoiceWeaveSpec = ChoiceMargins & { orders?: number[][] | null };
+    export type ChoiceWeave = ChoiceReport & ChoiceMargins & { orders: number[][]; basis: number[][] };
+    type ChoiceEventFields = ChoiceMargins & { event: boolean[][] };
+    export type ChoiceEventRequest = ChoiceEventFields & { limits?: never };
+    export type ChoiceCellLimit = { row: number; column: number; lower?: number; upper?: number };
+    export type ChoiceLimitedEventRequest = ChoiceEventFields & { limits: ChoiceCellLimit[] };
+    export type ChoiceEventWitness = { count: number; table: number[][]; cover_left: number[]; cover_right: number[] };
+    export type ChoiceEventBounds = ChoiceReport & {
+        total: number; minimum: ChoiceEventWitness; maximum: ChoiceEventWitness;
+    };
+    export type ChoiceLimitedEventWitness = {
+        count: number; table: number[][]; left_potential: number[]; right_potential: number[];
+    };
+    export type ChoiceLimitObstruction = { required: number; available: number } & (
+        { reason: "lower"; axis: string; index: number } |
+        { reason: "cut"; rows: number[]; columns: number[] }
+    );
+    export type ChoiceLimitedEventBounds = ChoiceReport & {
+        total: number; feasible: boolean; obstruction: ChoiceLimitObstruction | null;
+        minimum: ChoiceLimitedEventWitness | null; maximum: ChoiceLimitedEventWitness | null;
+    };
+    export type ChoiceEventQuestionRequest = ChoiceEventFields & {
+        limits?: ChoiceCellLimit[]; threshold: number;
+        questions: { row: number; column: number; at_least: number }[];
+    };
+    export type ChoiceEventRange = { minimum: number; maximum: number; decision: boolean | null };
+    export type ChoiceEventQuestion = ChoiceReport & {
+        threshold: number; before: ChoiceEventRange | null;
+        branches: { no: ChoiceEventRange | null; yes: ChoiceEventRange | null }[];
+        resolving: number[]; selected: number | null;
+        reason: "infeasible" | "already_decided" | "ask" | "no_resolving_question";
+    };
+
+    export class Hypergrad {
+        free(): void;
+        constructor(curvature: number, learningRate: number, rows: number, cols: number);
+        accumulateWave(values: Float32Array): void;
+        applyProjected(values: Float32Array): Float32Array;
+        gradient(): Float32Array;
+        reset(): void;
+    }
+    export function clipPoincareRows(data: Float32Array, width: number, curvature: number): Float32Array;
+    export function poincareDistances(data: Float32Array, other: Float32Array, width: number, curvature: number): Float64Array;
+
+    export type ZSpaceTextSpec = {
+        texts: string[]; width: number; encoding?: "bucket" | "lifted";
+        normalization?: "none" | "nfc" | "nfkc"; curvature?: number; temperature?: number;
+    };
+    export type ZSpaceTextReport = ChoiceReport & Required<Omit<ZSpaceTextSpec, "texts">> & {
+        unicode_version: [number, number, number]; normalized: string[];
+        original_widths: number[]; widths: number[]; overflow: { index: number; suffix: string }[];
+        prefix_collisions: number[][]; normalized_collisions: number[][]; symbol_collisions: number[][];
+        coordinate_collisions: number[][] | null;
+    };
+    export type EncodedTextRows = { report: ZSpaceTextReport; rows: number[][] };
+    export function choiceDecisionObject(request: ChoiceDecisionRequest): ChoiceDecision;
+    export function choiceDecisionJson(requestJson: string): string;
+    export function choicePathsObject(request: ChoicePathRequest): ChoicePathReport;
+    export function choicePathsJson(requestJson: string): string;
+    export function choiceEventBoundsObject(request: ChoiceEventRequest): ChoiceEventBounds;
+    export function choiceEventBoundsJson(requestJson: string): string;
+    export function choiceEventQuestionObject(request: ChoiceEventQuestionRequest): ChoiceEventQuestion;
+    export function choiceEventQuestionJson(requestJson: string): string;
+    export function choiceLimitedEventBoundsObject(request: ChoiceLimitedEventRequest): ChoiceLimitedEventBounds;
+    export function choiceLimitedEventBoundsJson(requestJson: string): string;
+    export function choiceProbePlanObject(request: ChoiceProbeRequest): ChoiceProbePlan;
+    export function choiceProbePlanJson(requestJson: string): string;
+    export function choiceTargetPlanObject(request: ChoiceTargetRequest): ChoiceTargetPlan;
+    export function choiceTargetPlanJson(requestJson: string): string;
+    export function choiceTransportPenaltyObject(request: ChoiceTransportRequest): ChoiceTransportPenalty;
+    export function choiceTransportPenaltyJson(requestJson: string): string;
+    export function choiceWeavePlanObject(request: ChoiceWeaveSpec): ChoiceWeave;
+    export function choiceWeavePlanJson(requestJson: string): string;
+    export function inspectZSpaceTextsObject(request: ZSpaceTextSpec): ZSpaceTextReport;
+    export function inspectZSpaceTextsJson(requestJson: string): string;
+    export function encodeZSpaceBatchObject(request: ZSpaceTextSpec): EncodedTextRows;
+    export function encodeZSpaceBatchJson(requestJson: string): string;
 
     /** Bounds for the Rust-owned trailing periodic-suffix kernel. */
     export type ZSpacePeriodicityConfig = {

@@ -443,6 +443,7 @@ fn init_spiraltorch_module(py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> 
         "export",
         "LinearModel",
         "ModuleTrainer",
+        "LinearTrainer",
         "mean_squared_error",
         "ImageTensor",
         "TransformPipeline",
@@ -536,6 +537,7 @@ fn init_spiraltorch_module(py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> 
 
     #[cfg(feature = "nn")]
     exports.extend_from_slice(&[
+        "NetworkTrainer",
         "SafeTensorArchive",
         "CausalTargetAlignment",
         "NativeCausalLm",

@@ -9,10 +9,15 @@ pub mod fractional;
 
 pub mod autograd;
 pub mod backend;
+mod choice_mirror;
+mod choice_patch;
+mod choice_relay;
+mod choice_sum;
 pub mod classification;
 pub mod compaction;
 pub mod dlpack;
 mod ensemble;
+mod entmax;
 pub mod execution;
 pub mod execution_capability;
 mod hardmax;
@@ -30,6 +35,12 @@ pub use autograd::{
     AUTOGRAD_CONTRACT_VERSION, AUTOGRAD_SEMANTIC_OWNER,
 };
 pub use backend::faer_dense;
+pub use choice_mirror::ChoiceMirrorGeometry;
+pub use choice_patch::{
+    ChoiceLedger, ChoiceLedgerAxes, ChoiceLedgerEvent, ChoiceLedgerSnapshot, ChoiceLedgerSpec,
+    ChoicePatch, ChoicePatchGeometry, ChoicePatchSpec,
+};
+pub use choice_relay::CHOICE_RELAY_ORDERS;
 pub use classification::{
     class_indices_from_tensor, ClassScoreGroup, CrossEntropyConfig, LossReduction,
     UnlikelihoodPosition,

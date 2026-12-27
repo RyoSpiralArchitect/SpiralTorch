@@ -6913,6 +6913,11 @@ pub fn hypergrad_accumulate_wave(
                 .into(),
         );
     }
+    // The host can recover these conformal ratios in f64. The f32 shader
+    // would silently emit zero instead. Respect the caller's fallback policy.
+    if wave.iter().any(|&v| !(curvature * v * v).is_finite()) {
+        return Err("hypergrad_accumulate_wave needs wider conformal arithmetic".into());
+    }
     let ctx = dense_context()?;
     let workgroups = volume_u32.div_ceil(TENSOR_UTIL_WORKGROUP);
     tensor_util_internal(

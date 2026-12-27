@@ -675,13 +675,18 @@ impl ZSpaceBatchNorm1d {
 
     /// Updates the projector gain in-place without rebuilding the layer.
     pub fn set_projector_gain(&self, gain: f32) -> PureResult<()> {
+        Self::validate_projector_gain(gain)?;
+        self.projector_gain.set(gain);
+        Ok(())
+    }
+
+    fn validate_projector_gain(gain: f32) -> PureResult<()> {
         if !(0.0..=1.0).contains(&gain) || !gain.is_finite() {
             return Err(TensorError::NonFiniteValue {
                 label: "zspace_batchnorm_projector_gain",
                 value: gain,
             });
         }
-        self.projector_gain.set(gain);
         Ok(())
     }
 
@@ -1076,15 +1081,33 @@ impl BatchNorm1d {
     }
 }
 
+fn batch_norm_state<'a>(
+    state: &'a HashMap<String, Tensor>,
+    base: &str,
+    suffix: &str,
+    expected: (usize, usize),
+) -> PureResult<Option<&'a Tensor>> {
+    let value = state.get(&format!("{base}::{suffix}"));
+    if let Some(tensor) = value {
+        if tensor.shape() != expected {
+            return Err(TensorError::ShapeMismatch {
+                left: tensor.shape(),
+                right: expected,
+            });
+        }
+    }
+    Ok(value)
+}
+
 impl Module for BatchNorm1d {
     fn forward(&self, input: &Tensor) -> PureResult<Tensor> {
         self.guard_input(input)?;
         let (batch, features) = input.shape();
         validate_finite_tensor("batchnorm_input", input)?;
-        let gamma = self.gamma.value().data();
-        let beta = self.beta.value().data();
-        validate_finite_slice("batchnorm_gamma", gamma)?;
-        validate_finite_slice("batchnorm_beta", beta)?;
+        let gamma = self.gamma.logical_row()?;
+        let beta = self.beta.logical_row()?;
+        validate_finite_slice("batchnorm_gamma", &gamma)?;
+        validate_finite_slice("batchnorm_beta", &beta)?;
         if batch == 0 {
             *self.last_mean.borrow_mut() = Some(vec![0.0; features]);
             *self.last_inv_std.borrow_mut() = Some(vec![0.0; features]);
@@ -1203,8 +1226,8 @@ impl Module for BatchNorm1d {
             })?;
         validate_finite_slice("batchnorm_cached_invstd", &inv_std)?;
 
-        let gamma = self.gamma.value().data();
-        validate_finite_slice("batchnorm_gamma", gamma)?;
+        let gamma = self.gamma.logical_row()?;
+        validate_finite_slice("batchnorm_gamma", &gamma)?;
         let input_gradient_backend =
             current_tensor_util_backend_for_values(batch.saturating_mul(features));
         let normed_bias = mean
@@ -1223,7 +1246,7 @@ impl Module for BatchNorm1d {
         validate_finite_tensor("batchnorm_backward_normed", &normed)?;
         let grad_normed = backend_grad_normed(
             grad_output,
-            gamma,
+            &gamma,
             None,
             input_gradient_backend,
             "batchnorm_backward_grad_normed",
@@ -1297,14 +1320,37 @@ impl Module for BatchNorm1d {
         Ok(state)
     }
 
+    fn validate_state_dict(&self, state: &HashMap<String, Tensor>) -> PureResult<()> {
+        crate::module::validate_state_parameters(self, state)?;
+        let base = self
+            .gamma
+            .name()
+            .strip_suffix("::gamma")
+            .unwrap_or(self.gamma.name());
+        batch_norm_state(
+            state,
+            base,
+            "running_mean",
+            self.running_mean.borrow().shape(),
+        )?;
+        batch_norm_state(
+            state,
+            base,
+            "running_var",
+            self.running_var.borrow().shape(),
+        )?;
+        Ok(())
+    }
+
     fn load_state_dict(&mut self, state: &HashMap<String, Tensor>) -> PureResult<()> {
+        self.validate_state_dict(state)?;
         self.visit_parameters_mut(&mut |param| {
             let Some(value) = state.get(param.name()) else {
                 return Err(TensorError::MissingParameter {
                     name: param.name().to_string(),
                 });
             };
-            param.load_value(value)
+            param.restore_state_value(value)
         })?;
 
         let base = self
@@ -1313,24 +1359,10 @@ impl Module for BatchNorm1d {
             .strip_suffix("::gamma")
             .unwrap_or(self.gamma.name());
         if let Some(value) = state.get(&format!("{base}::running_mean")) {
-            let expected = { self.running_mean.borrow().shape() };
-            if value.shape() != expected {
-                return Err(TensorError::ShapeMismatch {
-                    left: value.shape(),
-                    right: expected,
-                });
-            }
-            *self.running_mean.borrow_mut() = value.clone();
+            *self.running_mean.borrow_mut() = value.to_layout(st_tensor::Layout::RowMajor)?;
         }
         if let Some(value) = state.get(&format!("{base}::running_var")) {
-            let expected = { self.running_var.borrow().shape() };
-            if value.shape() != expected {
-                return Err(TensorError::ShapeMismatch {
-                    left: value.shape(),
-                    right: expected,
-                });
-            }
-            *self.running_var.borrow_mut() = value.clone();
+            *self.running_var.borrow_mut() = value.to_layout(st_tensor::Layout::RowMajor)?;
         }
         Ok(())
     }
@@ -1346,10 +1378,10 @@ impl Module for ZSpaceBatchNorm1d {
         self.guard_input(input)?;
         let (batch, features) = input.shape();
         validate_finite_tensor("zspace_batchnorm_input", input)?;
-        let gamma = self.gamma.value().data();
-        let beta = self.beta.value().data();
-        validate_finite_slice("zspace_batchnorm_gamma", gamma)?;
-        validate_finite_slice("zspace_batchnorm_beta", beta)?;
+        let gamma = self.gamma.logical_row()?;
+        let beta = self.beta.logical_row()?;
+        validate_finite_slice("zspace_batchnorm_gamma", &gamma)?;
+        validate_finite_slice("zspace_batchnorm_beta", &beta)?;
         if batch == 0 {
             let tensor = Tensor::zeros(batch, features)?;
             self.last_batch.set(Some(batch));
@@ -1556,14 +1588,14 @@ impl Module for ZSpaceBatchNorm1d {
         }
         validate_finite_slice("zspace_batchnorm_cached_jacobian", &jacobian)?;
 
-        let gamma = self.gamma.value().data();
-        validate_finite_slice("zspace_batchnorm_gamma", gamma)?;
+        let gamma = self.gamma.logical_row()?;
+        validate_finite_slice("zspace_batchnorm_gamma", &gamma)?;
         let input_gradient_backend =
             current_tensor_util_backend_for_values(batch.saturating_mul(features));
         let normed = Tensor::from_vec(batch, features, normed)?;
         let grad_normed = backend_grad_normed(
             grad_output,
-            gamma,
+            &gamma,
             Some(&jacobian),
             input_gradient_backend,
             "zspace_batchnorm_backward_grad_norm",
@@ -1643,14 +1675,40 @@ impl Module for ZSpaceBatchNorm1d {
         Ok(state)
     }
 
+    fn validate_state_dict(&self, state: &HashMap<String, Tensor>) -> PureResult<()> {
+        crate::module::validate_state_parameters(self, state)?;
+        let base = self
+            .gamma
+            .name()
+            .strip_suffix("::gamma")
+            .unwrap_or(self.gamma.name());
+        batch_norm_state(
+            state,
+            base,
+            "running_mean",
+            self.running_mean.borrow().shape(),
+        )?;
+        batch_norm_state(
+            state,
+            base,
+            "running_var",
+            self.running_var.borrow().shape(),
+        )?;
+        if let Some(value) = batch_norm_state(state, base, "projector_gain", (1, 1))? {
+            Self::validate_projector_gain(value.data()[0])?;
+        }
+        Ok(())
+    }
+
     fn load_state_dict(&mut self, state: &HashMap<String, Tensor>) -> PureResult<()> {
+        self.validate_state_dict(state)?;
         self.visit_parameters_mut(&mut |param| {
             let Some(value) = state.get(param.name()) else {
                 return Err(TensorError::MissingParameter {
                     name: param.name().to_string(),
                 });
             };
-            param.load_value(value)
+            param.restore_state_value(value)
         })?;
 
         let base = self
@@ -1659,34 +1717,13 @@ impl Module for ZSpaceBatchNorm1d {
             .strip_suffix("::gamma")
             .unwrap_or(self.gamma.name());
         if let Some(value) = state.get(&format!("{base}::running_mean")) {
-            let expected = { self.running_mean.borrow().shape() };
-            if value.shape() != expected {
-                return Err(TensorError::ShapeMismatch {
-                    left: value.shape(),
-                    right: expected,
-                });
-            }
-            *self.running_mean.borrow_mut() = value.clone();
+            *self.running_mean.borrow_mut() = value.to_layout(st_tensor::Layout::RowMajor)?;
         }
         if let Some(value) = state.get(&format!("{base}::running_var")) {
-            let expected = { self.running_var.borrow().shape() };
-            if value.shape() != expected {
-                return Err(TensorError::ShapeMismatch {
-                    left: value.shape(),
-                    right: expected,
-                });
-            }
-            *self.running_var.borrow_mut() = value.clone();
+            *self.running_var.borrow_mut() = value.to_layout(st_tensor::Layout::RowMajor)?;
         }
         if let Some(value) = state.get(&format!("{base}::projector_gain")) {
-            if value.shape() != (1, 1) {
-                return Err(TensorError::ShapeMismatch {
-                    left: value.shape(),
-                    right: (1, 1),
-                });
-            }
-            let gain = value.data().first().copied().unwrap_or(1.0);
-            self.set_projector_gain(gain)?;
+            self.set_projector_gain(value.data()[0])?;
         }
         Ok(())
     }
@@ -1702,10 +1739,10 @@ impl Module for ZSpaceLayerNorm {
         self.guard_input(input)?;
         let (rows, features) = input.shape();
         validate_finite_tensor("zspace_layernorm_input", input)?;
-        let gamma = self.gamma.value().data();
-        let beta = self.beta.value().data();
-        validate_finite_slice("zspace_layernorm_gamma", gamma)?;
-        validate_finite_slice("zspace_layernorm_beta", beta)?;
+        let gamma = self.gamma.logical_row()?;
+        let beta = self.beta.logical_row()?;
+        validate_finite_slice("zspace_layernorm_gamma", &gamma)?;
+        validate_finite_slice("zspace_layernorm_beta", &beta)?;
         let epsilon = self.effective_epsilon();
         validate_finite_value("zspace_layernorm_epsilon", epsilon)?;
         if rows == 0 {
@@ -1897,14 +1934,14 @@ impl Module for ZSpaceLayerNorm {
         }
         validate_finite_slice("zspace_layernorm_cached_jacobian", &jacobian)?;
 
-        let gamma = self.gamma.value().data();
-        validate_finite_slice("zspace_layernorm_gamma", gamma)?;
+        let gamma = self.gamma.logical_row()?;
+        validate_finite_slice("zspace_layernorm_gamma", &gamma)?;
         let input_gradient_backend =
             current_tensor_util_backend_for_values(rows.saturating_mul(features));
         let normed = Tensor::from_vec(rows, features, normed)?;
         let grad_normed = backend_grad_normed(
             grad_output,
-            gamma,
+            &gamma,
             Some(&jacobian),
             input_gradient_backend,
             "zspace_layernorm_backward_grad_norm",
@@ -2021,8 +2058,8 @@ impl Module for LayerNorm {
             return Tensor::zeros(rows, cols);
         }
         input.layer_norm_affine_with_backend(
-            self.gamma.value(),
-            self.beta.value(),
+            self.gamma.row_major_value()?.as_ref(),
+            self.beta.row_major_value()?.as_ref(),
             self.effective_epsilon(),
             current_layer_norm_backend(),
         )
@@ -2062,7 +2099,7 @@ impl Module for LayerNorm {
             current_tensor_util_backend_for_values(rows.saturating_mul(cols));
         let (output, grad_gamma_tensor, grad_beta_tensor) = input
             .layer_norm_affine_backward_with_backend(
-                self.gamma.value(),
+                self.gamma.row_major_value()?.as_ref(),
                 grad_output,
                 epsilon,
                 gradient_scale,

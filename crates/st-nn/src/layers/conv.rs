@@ -507,10 +507,10 @@ impl Conv1d {
         out_width: usize,
     ) -> PureResult<Tensor> {
         let patches = self.im2col(input, batch, width, out_width)?;
-        let pack_t = self.weight.ensure_matmul_transpose_pack()?;
+        let pack_t = self.weight.ensure_logical_matmul_transpose_pack()?;
         let matrix = patches.matmul_prepacked_bias_with_backend(
             &pack_t,
-            self.bias.value().data(),
+            &self.bias.logical_row()?,
             current_prepacked_matmul_backend(),
         )?;
         self.output_matrix_to_feature_tensor(matrix.data(), batch, out_width)
@@ -545,7 +545,7 @@ impl Conv1d {
         let mut grad_weight = Tensor::zeros(self.out_channels, span)?;
         let mut grad_bias = vec![0.0f32; self.out_channels];
         let mut grad_input = Tensor::zeros(batch, cols)?;
-        let weight = self.weight.value();
+        let weight = self.weight.row_major_value()?;
         let weight_data = weight.data();
         let grad_out_cols = grad_output.shape().1;
         let grad_input_cols = grad_input.shape().1;

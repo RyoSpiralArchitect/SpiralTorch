@@ -8,14 +8,17 @@
 //! should expose this contract rather than rebuilding graph semantics.
 
 use crate::{
-    CrossEntropyConfig, Layout, PackedB, PureResult, Tensor, TensorError, TensorUtilBackend, Tile,
+    ChoicePatch, CrossEntropyConfig, Layout, PackedB, PureResult, Tensor, TensorError,
+    TensorUtilBackend, Tile,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod mixture;
 mod optim;
+mod relay;
 pub use optim::AutogradSgd;
 
 /// Versioned semantic contract shared by native and binding surfaces.
@@ -192,6 +195,26 @@ enum AutogradOperation {
         input: AutogradTensor,
         tokens: [usize; 2],
     },
+    ScalarObjective {
+        input: AutogradTensor,
+        derivative: Tensor,
+    },
+    ChoicePatch {
+        state: AutogradTensor,
+        routes: AutogradTensor,
+        plan: Arc<ChoicePatch>,
+    },
+    RowEntmax15 {
+        input: AutogradTensor,
+    },
+    ChoiceRelay {
+        keys: AutogradTensor,
+        routes: AutogradTensor,
+    },
+    ChoiceCountMixture {
+        input: AutogradTensor,
+        basis: Arc<mixture::Counts>,
+    },
     Sum {
         input: AutogradTensor,
     },
@@ -236,9 +259,14 @@ impl AutogradOperation {
             Self::Gelu { .. } => "gelu",
             Self::LayerNormAffine { .. } => "layer_norm_affine",
             Self::RowSoftmax { .. } => "row_softmax",
+            Self::RowEntmax15 { .. } => "row_entmax15",
+            Self::ChoiceRelay { .. } => "choice_relay",
+            Self::ChoiceCountMixture { .. } => "choice_count_mixture",
             Self::RowLogSoftmax { .. } => "row_log_softmax",
             Self::CrossEntropyWithLogits { .. } => "cross_entropy_with_logits",
             Self::CrossedRoleLoss { .. } => "crossed_role_loss",
+            Self::ScalarObjective { .. } => "scalar_objective",
+            Self::ChoicePatch { .. } => "choice_patch",
             Self::Sum { .. } => "sum",
             Self::Mean { .. } => "mean",
         }
@@ -252,6 +280,8 @@ impl AutogradOperation {
             | Self::Hadamard { lhs, rhs }
             | Self::Matmul { lhs, rhs } => vec![lhs.clone(), rhs.clone()],
             Self::AddRow { input, bias } => vec![input.clone(), bias.clone()],
+            Self::ChoicePatch { state, routes, .. } => vec![state.clone(), routes.clone()],
+            Self::ChoiceRelay { keys, routes } => vec![keys.clone(), routes.clone()],
             Self::LayerNormAffine {
                 input, gamma, beta, ..
             } => vec![input.clone(), gamma.clone(), beta.clone()],
@@ -262,15 +292,23 @@ impl AutogradOperation {
             | Self::Relu { input }
             | Self::Gelu { input }
             | Self::RowSoftmax { input, .. }
+            | Self::RowEntmax15 { input }
+            | Self::ChoiceCountMixture { input, .. }
             | Self::RowLogSoftmax { input }
             | Self::CrossEntropyWithLogits { input, .. }
             | Self::CrossedRoleLoss { input, .. }
+            | Self::ScalarObjective { input, .. }
             | Self::Sum { input }
             | Self::Mean { input } => vec![input.clone()],
         }
     }
 
-    fn backward(&self, upstream: &Tensor) -> PureResult<Vec<(AutogradTensor, Tensor)>> {
+    fn backward(
+        &self,
+        upstream: &Tensor,
+        relay: &mut relay::RelayEdges,
+        needed: &dyn Fn(&AutogradTensor) -> bool,
+    ) -> PureResult<Vec<(AutogradTensor, Tensor)>> {
         match self {
             Self::Leaf => Ok(Vec::new()),
             Self::Add { lhs, rhs } => Ok(vec![
@@ -279,7 +317,7 @@ impl AutogradOperation {
             ]),
             Self::AddRow { input, bias } => {
                 let mut gradients = vec![(input.clone(), upstream.clone())];
-                if bias.requires_grad() {
+                if needed(bias) {
                     gradients.push((
                         bias.clone(),
                         Tensor::from_vec(1, bias.shape().1, upstream.try_sum_axis0()?)?,
@@ -287,21 +325,35 @@ impl AutogradOperation {
                 }
                 Ok(gradients)
             }
-            Self::Sub { lhs, rhs } => Ok(vec![
-                (lhs.clone(), upstream.clone()),
-                (rhs.clone(), upstream.scale(-1.0)?),
-            ]),
-            Self::Hadamard { lhs, rhs } => Ok(vec![
-                (lhs.clone(), upstream.hadamard(rhs.value())?),
-                (rhs.clone(), upstream.hadamard(lhs.value())?),
-            ]),
+            Self::Sub { lhs, rhs } => {
+                let mut grads = Vec::with_capacity(2);
+                if needed(lhs) {
+                    grads.push((lhs.clone(), upstream.clone()));
+                }
+                if needed(rhs) {
+                    grads.push((rhs.clone(), upstream.scale(-1.0)?));
+                }
+                Ok(grads)
+            }
+            Self::Hadamard { lhs, rhs } => {
+                let mut grads = Vec::with_capacity(2);
+                if needed(lhs) {
+                    grads.push((lhs.clone(), upstream.hadamard(rhs.value())?));
+                }
+                if needed(rhs) {
+                    grads.push((rhs.clone(), upstream.hadamard(lhs.value())?));
+                }
+                Ok(grads)
+            }
             Self::Matmul { lhs, rhs } => {
-                let rhs_t = rhs.value().transpose();
-                let lhs_t = lhs.value().transpose();
-                Ok(vec![
-                    (lhs.clone(), upstream.matmul(&rhs_t)?),
-                    (rhs.clone(), lhs_t.matmul(upstream)?),
-                ])
+                let mut grads = Vec::with_capacity(2);
+                if needed(lhs) {
+                    grads.push((lhs.clone(), upstream.matmul(&rhs.value().transpose())?));
+                }
+                if needed(rhs) {
+                    grads.push((rhs.clone(), lhs.value().transpose().matmul(upstream)?));
+                }
+                Ok(grads)
             }
             Self::Scale { input, factor } => Ok(vec![(input.clone(), upstream.scale(*factor)?)]),
             Self::Transpose { input } => Ok(vec![(input.clone(), upstream.transpose())]),
@@ -342,7 +394,7 @@ impl AutogradOperation {
                     *epsilon,
                     1.0,
                     TensorUtilBackend::Cpu,
-                    parents.map(|parent| parent.requires_grad()),
+                    parents.map(needed),
                 )?;
                 Ok(parents
                     .into_iter()
@@ -358,25 +410,31 @@ impl AutogradOperation {
             } => {
                 let (rows, cols) = input.shape();
                 let mut gradient = Vec::with_capacity(input.value().len());
+                let upstream = upstream.to_layout(crate::Layout::RowMajor)?;
                 if cols > 0 {
                     for (probabilities, seed) in probabilities
                         .data()
                         .chunks_exact(cols)
                         .zip(upstream.data().chunks_exact(cols))
                     {
-                        // Center the seed so a constant cotangent is exactly zero,
-                        // then use f64 to avoid overflow in the coupled row reduction.
-                        let origin = f64::from(seed[0]);
-                        let dot: f64 = probabilities
-                            .iter()
-                            .zip(seed)
-                            .map(|(&p, &g)| f64::from(p) * (f64::from(g) - origin))
-                            .sum();
-                        gradient.extend(
-                            probabilities.iter().zip(seed).map(|(&p, &g)| {
-                                (f64::from(p) * (f64::from(g) - origin - dot)) as f32
-                            }),
-                        );
+                        // The stored f32 probabilities need not sum to exactly
+                        // one. Form mass*g_i - dot before rounding: a tiny
+                        // probability can carry a very large cotangent.
+                        use crate::choice_sum::Sum;
+                        let mut mass = Sum::default();
+                        let mut dot = Sum::default();
+                        for (&p, &g) in probabilities.iter().zip(seed) {
+                            mass.add(f64::from(p));
+                            dot.add(f64::from(p) * f64::from(g));
+                        }
+                        let denom = mass.total().powi(2);
+                        let mut residual = Sum::default();
+                        for (&p, &g) in probabilities.iter().zip(seed) {
+                            residual.clear();
+                            residual.add_scaled(&mass, f64::from(g));
+                            residual.add_scaled(&dot, -1.);
+                            gradient.push((f64::from(p) * residual.total() / denom) as f32);
+                        }
                     }
                 }
                 Ok(vec![(
@@ -384,6 +442,15 @@ impl AutogradOperation {
                     Tensor::from_vec(rows, cols, gradient)?,
                 )])
             }
+            Self::RowEntmax15 { input } => Ok(vec![(
+                input.clone(),
+                input.value().row_entmax15_backward(upstream)?,
+            )]),
+            Self::ChoiceRelay { keys, routes } => relay.backward(keys, routes, upstream, needed),
+            Self::ChoiceCountMixture { input, basis } => Ok(vec![(
+                input.clone(),
+                basis.backward(input.value(), upstream)?,
+            )]),
             Self::RowLogSoftmax { input } => Ok(vec![(
                 input.clone(),
                 input.value().row_log_softmax_backward(upstream)?,
@@ -404,6 +471,31 @@ impl AutogradOperation {
                     .value()
                     .crossed_role_loss_backward(*tokens, upstream)?,
             )]),
+            Self::ScalarObjective { input, derivative } => {
+                let seed = scalar_value(upstream, "autograd_objective_seed")?;
+                Ok(vec![(input.clone(), derivative.scale(seed)?)])
+            }
+            Self::ChoicePatch {
+                state,
+                routes,
+                plan,
+            } => {
+                let (dx, dr) = plan.backward_for(
+                    state.value(),
+                    routes.value(),
+                    upstream,
+                    needed(state),
+                    needed(routes),
+                )?;
+                let mut parents = Vec::with_capacity(2);
+                if let Some(dx) = dx {
+                    parents.push((state.clone(), dx));
+                }
+                if let Some(dr) = dr {
+                    parents.push((routes.clone(), dr));
+                }
+                Ok(parents)
+            }
             Self::Sum { input } => {
                 let seed = scalar_value(upstream, "autograd_sum_seed")?;
                 let gradient = Tensor::from_vec(
@@ -516,6 +608,26 @@ impl AutogradTensor {
     pub fn grad(&self) -> Option<Tensor> {
         let _serial = backward_lock();
         self.gradient_locked()
+    }
+
+    /// One projected update of a probability leaf using its accumulated
+    /// gradient. The result is a fresh trainable leaf, not another tape
+    /// operation. This leaf and any old graphs remain unchanged.
+    pub fn choice_mirror_step(
+        &self,
+        rate: f32,
+        geometry: crate::ChoiceMirrorGeometry,
+    ) -> PureResult<Self> {
+        if !self.requires_grad() || !matches!(self.node.operation, AutogradOperation::Leaf) {
+            return Err(TensorError::InvalidValue {
+                label: "choice mirror step needs a trainable probability leaf",
+            });
+        }
+        let gradient = self.grad().ok_or(TensorError::InvalidValue {
+            label: "choice mirror leaf has no gradient",
+        })?;
+        let next = self.value().choice_mirror_step(&gradient, rate, geometry)?;
+        Self::variable(next)
     }
 
     /// Clears only this node's accumulated gradient.
@@ -639,12 +751,80 @@ impl AutogradTensor {
         )
     }
 
+    /// Row-wise 1.5-entmax with compact support and a coupled pullback.
+    pub fn row_entmax15(&self) -> PureResult<Self> {
+        Self::from_operation(
+            self.value().row_entmax15()?,
+            AutogradOperation::RowEntmax15 {
+                input: self.clone(),
+            },
+        )
+    }
+
+    /// Resolve three distinct slots and return a differentiable transfer
+    /// matrix. Both keys and routes take weights rather than logits.
+    pub fn choice_relay(&self, routes: &Self) -> PureResult<Self> {
+        Self::from_operation(
+            self.value().choice_relay(routes.value())?,
+            AutogradOperation::ChoiceRelay {
+                keys: self.clone(),
+                routes: routes.clone(),
+            },
+        )
+    }
+
     /// Stable row log-probabilities with the coupled VJP owned by st-tensor.
     pub fn row_log_softmax(&self) -> PureResult<Self> {
         Self::from_operation(
             self.value().row_log_softmax()?,
             AutogradOperation::RowLogSoftmax {
                 input: self.clone(),
+            },
+        )
+    }
+
+    /// Mix candidate edits in independent probability components. Candidate
+    /// scores may be per row or shared; gradients flow to both inputs.
+    pub fn choice_patch(&self, routes: &Self, plan: &ChoicePatch) -> PureResult<Self> {
+        let value = plan.apply(self.value(), routes.value())?;
+        Self::from_operation(
+            value,
+            AutogradOperation::ChoicePatch {
+                state: self.clone(),
+                routes: routes.clone(),
+                plan: Arc::new(plan.clone()),
+            },
+        )
+    }
+
+    /// Attach a first-order scalar objective implemented by a downstream crate.
+    ///
+    /// The evaluator runs once on this immutable value. It must return the
+    /// scalar and its full derivative with respect to the input, without a
+    /// backward seed. Only the derivative snapshot is retained, never the
+    /// evaluator or its captures. Other differentiable inputs are not tracked.
+    pub fn scalar_objective(
+        &self,
+        evaluate: impl FnOnce(&Tensor) -> PureResult<(f32, Tensor)>,
+    ) -> PureResult<Self> {
+        let (loss, derivative) = evaluate(self.value())?;
+        if derivative.shape() != self.shape() {
+            return Err(TensorError::ShapeMismatch {
+                left: derivative.shape(),
+                right: self.shape(),
+            });
+        }
+        let derivative = if derivative.layout() == Layout::RowMajor {
+            derivative.into_snapshot()
+        } else {
+            derivative.to_layout(Layout::RowMajor)?
+        };
+        validate_finite_tensor("autograd_objective_derivative", &derivative)?;
+        Self::from_operation(
+            Tensor::from_vec(1, 1, vec![loss])?,
+            AutogradOperation::ScalarObjective {
+                input: self.clone(),
+                derivative,
             },
         )
     }
@@ -815,6 +995,11 @@ impl AutogradTensor {
     }
 
     pub fn item_f32(&self) -> PureResult<f32> {
+        if self.shape() != (1, 1) {
+            return Err(TensorError::InvalidValue {
+                label: "item() requires a scalar 1 x 1 tensor; read the tensor values instead",
+            });
+        }
         scalar_value(self.value(), "autograd_item")
     }
 
@@ -828,7 +1013,7 @@ impl AutogradTensor {
             let _deferred_observers = crate::observability::defer_tensor_observers();
             let _serial = backward_lock();
             let topology = self.topological_order();
-            let mut gradients = self.local_gradients(&topology, &seed)?;
+            let mut gradients = self.local_gradients(&topology, &seed, Some(input.id()))?;
             match gradients.remove(&input.id()) {
                 Some(gradient) => gradient,
                 None => Tensor::zeros(input.shape().0, input.shape().1)?,
@@ -877,7 +1062,7 @@ impl AutogradTensor {
 
     fn backward_locked(&self, seed: &Tensor) -> PureResult<AutogradBackwardReport> {
         let topology = self.topological_order();
-        let local_gradients = self.local_gradients(&topology, seed)?;
+        let local_gradients = self.local_gradients(&topology, seed, None)?;
 
         // Build every next value before mutating any node, preserving failure atomicity.
         let mut prepared = Vec::new();
@@ -918,31 +1103,60 @@ impl AutogradTensor {
         &self,
         topology: &[AutogradTensor],
         seed: &Tensor,
+        target: Option<u64>,
     ) -> PureResult<HashMap<u64, Tensor>> {
+        // A single-input VJP only needs paths from that input to the
+        // output. A sibling derivative can be out of range even when the
+        // requested derivative is small. Full backward still checks both.
+        let paths = target.map(|input| {
+            let mut paths = HashSet::from([input]);
+            for node in topology {
+                if node
+                    .node
+                    .operation
+                    .parents()
+                    .iter()
+                    .any(|p| paths.contains(&p.id()))
+                {
+                    paths.insert(node.id());
+                }
+            }
+            paths
+        });
+        let needed = |node: &AutogradTensor| {
+            node.requires_grad() && paths.as_ref().is_none_or(|p| p.contains(&node.id()))
+        };
         let mut local_gradients = HashMap::<u64, Tensor>::new();
-        local_gradients.insert(self.id(), seed.clone());
+        if target == Some(self.id()) {
+            local_gradients.insert(self.id(), seed.clone());
+            return Ok(local_gradients);
+        }
+        if !needed(self) {
+            return Ok(local_gradients);
+        }
+        let mut relay = relay::RelayEdges::new(topology);
+        if !relay.accumulate(self, seed)? {
+            local_gradients.insert(self.id(), seed.clone());
+        }
 
         for node in topology.iter().rev() {
-            let Some(upstream) = local_gradients.get(&node.id()).cloned() else {
+            if !needed(node) {
                 continue;
-            };
-            for (parent, gradient) in node.node.operation.backward(&upstream)? {
-                if !parent.requires_grad() {
-                    continue;
-                }
-                if gradient.shape() != parent.shape() {
-                    return Err(TensorError::ShapeMismatch {
-                        left: gradient.shape(),
-                        right: parent.shape(),
-                    });
-                }
-                validate_finite_tensor("autograd_backward_gradient", &gradient)?;
-                if let Some(existing) = local_gradients.get(&parent.id()) {
-                    let accumulated = existing.add(&gradient)?;
-                    validate_finite_tensor("autograd_backward_accumulation", &accumulated)?;
-                    local_gradients.insert(parent.id(), accumulated);
-                } else {
-                    local_gradients.insert(parent.id(), gradient);
+            }
+            if relay.visit(node, target, &needed, &mut local_gradients)? {
+                continue;
+            }
+            if target != Some(node.id()) {
+                if let Some(upstream) = local_gradients.get(&node.id()).cloned() {
+                    for (parent, gradient) in node
+                        .node
+                        .operation
+                        .backward(&upstream, &mut relay, &needed)?
+                    {
+                        if needed(&parent) && !relay.accumulate(&parent, &gradient)? {
+                            accumulate_gradient(&mut local_gradients, &parent, gradient)?;
+                        }
+                    }
                 }
             }
         }
@@ -1013,6 +1227,29 @@ impl AutogradTensor {
     }
 }
 
+fn accumulate_gradient(
+    gradients: &mut HashMap<u64, Tensor>,
+    node: &AutogradTensor,
+    gradient: Tensor,
+) -> PureResult<()> {
+    if gradient.shape() != node.shape() {
+        return Err(TensorError::ShapeMismatch {
+            left: gradient.shape(),
+            right: node.shape(),
+        });
+    }
+    validate_finite_tensor("autograd_backward_gradient", &gradient)?;
+    let gradient = if let Some(existing) = gradients.get(&node.id()) {
+        let accumulated = existing.add(&gradient)?;
+        validate_finite_tensor("autograd_backward_accumulation", &accumulated)?;
+        accumulated
+    } else {
+        gradient
+    };
+    gradients.insert(node.id(), gradient);
+    Ok(())
+}
+
 fn backward_lock() -> MutexGuard<'static, ()> {
     BACKWARD_SERIALIZER
         .lock()
@@ -1076,6 +1313,49 @@ mod tests {
                 "gradient mismatch at {index}: actual={actual}, expected={expected}"
             );
         }
+    }
+
+    #[test]
+    fn scalar_objective_captures_row_major_derivative_once_and_obeys_upstream() {
+        let x = AutogradTensor::variable(tensor(2, 2, vec![1., 2., 3., 4.])).unwrap();
+        let mut calls = 0;
+        let loss = x
+            .scalar_objective(|value| {
+                calls += 1;
+                Ok((15., value.to_layout(Layout::ColMajor)?))
+            })
+            .unwrap();
+        assert_eq!(loss.operation_name(), "scalar_objective");
+        assert_eq!(loss.value().data(), &[15.]);
+        let both = loss.add(&x.sum().unwrap()).unwrap();
+        both.backward_with_grad(&tensor(1, 1, vec![-2.])).unwrap();
+        loss.backward().unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(x.grad().unwrap().data(), &[-3., -4., -5., -6.]);
+        let constant = AutogradTensor::constant(x.value().clone()).unwrap();
+        let objective = constant.scalar_objective(|v| Ok((10., v.clone()))).unwrap();
+        assert!(!objective.requires_grad());
+        assert_eq!(objective.operation_name(), "leaf");
+    }
+
+    #[test]
+    fn scalar_objective_rejects_bad_derivatives_and_never_partially_commits() {
+        let x = AutogradTensor::variable(tensor(1, 2, vec![2., 3.])).unwrap();
+        assert!(matches!(
+            x.scalar_objective(|v| Ok((0., v.transpose()))),
+            Err(TensorError::ShapeMismatch { .. })
+        ));
+        assert!(x.scalar_objective(|v| Ok((f32::NAN, v.clone()))).is_err());
+        assert!(x
+            .scalar_objective(|_| Ok((0., tensor(1, 2, vec![f32::INFINITY, 0.]))))
+            .is_err());
+        x.sum().unwrap().backward().unwrap();
+        let loss = x
+            .scalar_objective(|_| Ok((0., tensor(1, 2, vec![0., f32::MAX]))))
+            .unwrap();
+        assert!(loss.backward_with_grad(&tensor(1, 1, vec![2.])).is_err());
+        assert!(loss.grad().is_none());
+        assert_eq!(x.grad().unwrap().data(), &[1., 1.]);
     }
 
     #[test]
@@ -1177,6 +1457,17 @@ mod tests {
         output.backward().unwrap();
         assert_eq!(weight.grad().unwrap().data(), &[2.0]);
         assert_eq!(updated.grad().unwrap().data(), &[2.0]);
+    }
+
+    #[test]
+    fn constant_matmul_factor_never_receives_an_overflowing_unused_gradient() {
+        let x = AutogradTensor::variable(tensor(2, 1, vec![1., 1.])).unwrap();
+        let rhs = AutogradTensor::constant(tensor(1, 1, vec![0.25])).unwrap();
+        let seed = tensor(2, 1, vec![3e38; 2]);
+        let y = x.matmul(&rhs).unwrap();
+        y.backward_with_grad(&seed).unwrap();
+        assert_eq!(x.grad().unwrap().data(), &[7.5e37; 2]);
+        assert!(rhs.grad().is_none());
     }
 
     #[test]

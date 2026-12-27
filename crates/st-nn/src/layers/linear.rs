@@ -182,11 +182,11 @@ impl Module for Linear {
         }
         validate_finite_tensor("linear_input", input)?;
         self.validate_parameters()?;
-        let pack = self.weight.ensure_matmul_pack()?;
+        let pack = self.weight.ensure_logical_matmul_pack()?;
         let out = relabel_non_finite(
             input.matmul_prepacked_bias_with_backend(
                 &pack,
-                self.bias.value().data(),
+                &self.bias.logical_row()?,
                 current_prepacked_matmul_backend(),
             ),
             "linear_output",
@@ -244,7 +244,7 @@ impl Module for Linear {
         let grad_b = Tensor::from_vec(1, summed.len(), summed)?;
         validate_finite_tensor("linear_bias_grad", &grad_b)?;
 
-        let pack_t = self.weight.ensure_matmul_transpose_pack()?;
+        let pack_t = self.weight.ensure_logical_matmul_transpose_pack()?;
         let grad_input = relabel_non_finite(
             grad_output.matmul_prepacked_with_backend(&pack_t, current_prepacked_matmul_backend()),
             "linear_input_grad",

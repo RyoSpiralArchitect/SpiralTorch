@@ -285,8 +285,9 @@ impl LoraLinear {
         }
         validate_finite_tensor("lora_base_weight", weight)?;
         validate_finite_tensor("lora_base_bias", bias)?;
-        self.base_weight.load_value(weight)?;
-        self.base_bias = bias.clone();
+        let bias = bias.to_layout(st_tensor::Layout::RowMajor)?;
+        self.base_weight.restore_state_value(weight)?;
+        self.base_bias = bias;
         Ok(())
     }
 

@@ -108,6 +108,7 @@ impl Scaler {
             });
         }
         validate_finite_tensor("scaler_gain", &gain)?;
+        let gain = gain.to_layout(st_tensor::Layout::RowMajor)?;
         let baseline = gain.clone();
         Ok(Self {
             gain: Parameter::new(format!("{name}::gain"), gain),
@@ -137,8 +138,9 @@ impl Scaler {
         self.gain.validate_finite("scaler_gain")?;
         validate_finite_tensor("scaler_baseline", &self.baseline)?;
 
-        let drift = gain
-            .data()
+        let drift = self
+            .gain
+            .logical_row()?
             .iter()
             .zip(self.baseline.data().iter())
             .map(|(gain, reference)| {
@@ -298,7 +300,7 @@ impl Module for Scaler {
         validate_finite_tensor("scaler_input", input)?;
         self.gain.validate_finite("scaler_gain")?;
         let broadcast_backend = current_tensor_util_backend_for_values(rows.saturating_mul(cols));
-        let output = input.mul_row_with_backend(gain.data(), broadcast_backend)?;
+        let output = input.mul_row_with_backend(&self.gain.logical_row()?, broadcast_backend)?;
         emit_scaler_meta(
             "scaler_forward",
             rows,
@@ -329,7 +331,7 @@ impl Module for Scaler {
         validate_finite_tensor("scaler_backward_input", input)?;
         validate_finite_tensor("scaler_backward_grad_output", grad_output)?;
         self.gain.validate_finite("scaler_gain")?;
-        let gain_values = self.gain.value().data().to_vec();
+        let gain_values = self.gain.logical_row()?;
         if rows == 0 {
             let output = Tensor::zeros(rows, cols)?;
             emit_scaler_meta("scaler_backward", rows, cols, true, None, None, None);
@@ -382,15 +384,20 @@ impl Module for Scaler {
         Some(mean)
     }
 
+    fn validate_state_dict(&self, state: &HashMap<String, Tensor>) -> PureResult<()> {
+        crate::module::validate_state_parameters(self, state)?;
+        validate_finite_tensor("scaler_gain", &state[self.gain.name()])
+    }
+
     fn load_state_dict(&mut self, state: &HashMap<String, Tensor>) -> PureResult<()> {
+        self.validate_state_dict(state)?;
         self.visit_parameters_mut(&mut |param| {
             let Some(value) = state.get(param.name()) else {
                 return Err(TensorError::MissingParameter {
                     name: param.name().to_string(),
                 });
             };
-            validate_finite_tensor("scaler_gain", value)?;
-            param.load_value(value)
+            param.restore_state_value(value)
         })?;
         self.baseline = self.gain.value().clone();
         Ok(())

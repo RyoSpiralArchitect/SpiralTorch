@@ -22,6 +22,268 @@ def flat(value):
     return [x for row in value.tolist() for x in row]
 
 
+def test_choice_weave_learns_dependence_not_single_event_frequencies():
+    assert {"choice_weave", "choice_weave_plan"}.issubset(st.__all__)
+    counts = [1, 1]
+    plan = st.choice_weave_plan(counts, tuple(counts))
+    assert plan["contract_version"] == "spiraltorch.choice_weave.v1"
+    assert plan["basis"] == [[.5, 0, 0, .5], [0, .5, .5, 0]]
+    a, b = [1, 2, 0], [2, 0, 1]
+    possible = st.choice_paths([[x, y] for x in (a, b) for y in (a, b)])
+    terminal = possible["frames"][-1]["candidates"]
+    table = st.AutogradTensor.constant(tensor([[int(i == p[0]) for i in range(3)] for p in terminal]))
+    logits = st.AutogradTensor.variable(tensor([[0, 0], [-1, 1]]))
+    joint = st.choice_weave(logits.row_entmax15(), counts, counts)
+    assert joint.value().tolist() == [[.25, .25, .25, .25], [0, .5, .5, 0]]
+    y = joint.matmul(table)
+    assert y.value().tolist() == [[.5, .25, .25], [1, 0, 0]]
+    y.backward(tensor([[1, 0, 0], [1, 0, 0]]))
+    h = 2 ** -.5 / 2
+    assert flat(logits.grad()) == pytest.approx([-h, h, 0, 0])
+
+
+def test_choice_weave_validates_orders_probabilities_and_counts():
+    w = st.AutogradTensor.constant(tensor([[.2, .5, .3]]))
+    result = st.choice_weave(w, [1, 0, 3], [3, 5, 1])
+    v = flat(result.value())
+    assert [sum(v[i:i + 3]) for i in range(0, 9, 3)] == pytest.approx([.25, 0, .75])
+    assert [sum(v[i::3]) for i in range(3)] == pytest.approx([3/9, 5/9, 1/9])
+    orders = [[2, 0, 1], [1, 2, 0]]
+    assert st.choice_weave_plan([1, 1], [1, 1, 1], orders=orders)["orders"] == orders
+    for bad in ([1], [0, 0], [-1, 2], [1.5, 0], [True, 1], [2**32, 1]):
+        with pytest.raises(ValueError):
+            st.choice_weave_plan(bad, [1, 1])
+    with pytest.raises(ValueError):
+        st.choice_weave(w, [1, 1], [1, 1])
+    with pytest.raises(ValueError):
+        st.choice_weave(st.AutogradTensor.constant(tensor([[1, 1]])), [1, 1], [1, 1])
+    with pytest.raises(ValueError):
+        st.choice_weave_plan([1, 1], [1, 1], orders=[[0, 0], [1, 0]])
+
+
+def test_choice_weave_marginal_pullback_cancels_for_nonuniform_counts():
+    z = st.AutogradTensor.variable(tensor([[0] + [-17] * 31]))
+    joint = st.choice_weave(z.row_softmax(), [1, 2], [1] * 32)
+    joint.backward(tensor([[3e38] * 32 + [0] * 32]))
+    assert flat(z.grad()) == [0] * 32
+
+
+def test_choice_paths_preserve_edit_correlations_and_do_not_commit_on_majority():
+    assert "choice_paths" in st.__all__
+    identity, a, b = [0, 1, 2, 3], [1, 2, 0, 3], [2, 0, 1, 3]
+    paths = [[a, b], [b, a]]
+    linked = st.choice_paths(paths)
+    assert linked["contract_version"] == "spiraltorch.choice_paths.v1"
+    first, mid, last = linked["frames"]
+    assert first["candidates"] == [identity, identity]
+    assert mid["unanimous"] == [None, None, None, 3]
+    assert last["unanimous"] == identity
+    dissent = st.choice_paths(paths + [[a, a]])["frames"][-1]
+    assert dissent["candidates"] == [identity, identity, b]
+    assert dissent["unanimous"] == [None, None, None, 3]
+    initial = st.AutogradTensor.constant(tensor([[4, 1, 0, -1]]))
+    routes = st.AutogradTensor.constant(tensor([[0, 0]]))
+    reset = st.choice_patch(initial, routes, last["candidates"])
+    assert flat(reset.value()) == flat(initial.value())
+    # Re-averaging step marginals irreversibly loses the common cause.
+    blurred = st.choice_patch(st.choice_patch(initial, routes, [a, b]), routes, [b, a])
+    assert flat(blurred.value()) != flat(initial.value())
+
+
+@pytest.mark.parametrize("geometry", ["root", "probability"])
+def test_choice_paths_can_exclude_the_most_likely_local_readout(geometry):
+    a, b = [1, 2, 0, 3], [2, 0, 1, 3]
+    initial = st.AutogradTensor.constant(tensor([[6, 0, 0, 0]]))
+    routes = st.AutogradTensor.constant(tensor([[0, 0]]))
+
+    def apply(state, candidates):
+        return st.choice_patch(state, routes, candidates, geometry=geometry)
+
+    lost = flat(apply(apply(initial, [a, b]), [a, b]).value())
+    assert lost[0] > max(lost[1:])
+    repeated = st.choice_paths([[a, a], [b, b]])["frames"][-1]
+    assert repeated["unanimous"] == [None, None, None, 3]
+    assert {p[0] for p in repeated["candidates"]} == {1, 2}
+    kept = flat(apply(initial, repeated["candidates"]).value())
+    assert kept[0] < min(kept[1:3])
+    assert kept[3] == lost[3] == 0
+
+
+def test_choice_path_envelope_and_incomplete_steps():
+    assert len(st.choice_paths([[[0, 1]] * 63] * 32)["frames"]) == 64
+    assert st.choice_paths(([(1, 0)],)) == st.choice_paths([[[1, 0]]])
+    with pytest.raises(ValueError, match="JSON-like"):
+        st.choice_paths([[range(2)]])
+    for bad in ([], [[]], [[[1, 1]]], [[[0, 1]], []], [[[0, 1]] * 63] * 33):
+        with pytest.raises(ValueError):
+            st.choice_paths(bad)
+
+
+@pytest.mark.parametrize("geometry", ["root", "probability"])
+def test_choice_patch_preserves_disconnected_mass_and_both_graph_paths(geometry):
+    from math import exp
+
+    assert "choice_patch" in st.__all__
+    candidates = [[0, 1, 2, 3, 4, 5], [1, 2, 0, 4, 3, 5]]
+    rows = [[0, 3, 1, 0, -1, 1.25], [2, 1, -2, 2, 0, 0.25]]
+    state = st.AutogradTensor.variable(tensor(rows))
+    routes = st.AutogradTensor.variable(tensor([[0, 0]]))
+    out = st.choice_patch(state, routes, candidates, geometry=geometry)
+    assert out.operation_name() == "choice_patch"
+    for old, new in zip(rows, out.value().tolist()):
+        assert old[5] == new[5]
+        for g in ([0, 1, 2], [3, 4]):
+            assert sum(exp(old[i]) for i in g) == pytest.approx(sum(exp(new[i]) for i in g))
+        power = 0.5 if geometry == "root" else 1.0
+        # Forward cycle: the source of 0 under candidate 1 is 2, not 1.
+        joint = [(exp(power * old[j]) + exp(power * old[j-1 if j else 2])) ** (1 / power)
+                 for j in range(3)]
+        assert exp(new[0] - new[1]) == pytest.approx(joint[0] / joint[1])
+    candidates[1][0] = 2
+    result = out.cross_entropy_with_logits([2, 1]).backward()
+    assert result["leaf_gradient_count"] == 2
+    a, b = flat(routes.grad())
+    assert a == pytest.approx(-b) and a > 0
+    assert any(flat(state.grad()))
+
+
+@pytest.mark.parametrize("geometry", ["root", "probability"])
+def test_choice_patch_permissions_are_not_soft_preferences(geometry):
+    rows = [[4., 0., 0.], [4., 0., 3.875]]
+    state = st.AutogradTensor.variable(tensor(rows))
+    routes = st.AutogradTensor.variable(tensor([[0, 1], [1, 0]]))
+    plan = [[0, 1, 2], [1, 0, 2]]
+    # Merely preferring the identity on the second row lets slot 2 win.
+    soft = st.choice_patch(state, routes, plan, geometry=geometry).value().tolist()
+    assert soft[1][2] > max(soft[1][:2])
+    mask = [True, False]
+    out = st.choice_patch(state, routes, plan, geometry=geometry, write_mask=mask)
+    mask.reverse()
+    assert out.value().tolist() == [soft[0], rows[1]]
+    out.backward(tensor([[1., 0., -1.], [2., 4., -3.]]))
+    assert state.grad().tolist()[1] == [2., 4., -3.]
+    assert routes.grad().tolist()[1] == [0., 0.]
+    assert any(routes.grad().tolist()[0])
+    for bad in ([], [True], [False] * 3, [0, 1], [None, False]):
+        with pytest.raises((TypeError, ValueError, RuntimeError)):
+            st.choice_patch(state, routes, plan, write_mask=bad)
+
+
+def test_choice_patch_rejects_masks_disguised_as_permutations_and_bad_geometry():
+    z = st.AutogradTensor.variable(tensor([[0., 1.]]))
+    for bad in ([], [[0, 1]], [[0, 1], [1, 1]], [[0, 1], [0, False]]):
+        with pytest.raises(ValueError):
+            st.choice_patch(z, z, bad)
+    with pytest.raises(ValueError):
+        st.choice_patch(z, z, [[0, 1], [1, 0]], geometry="bad")
+
+
+def test_transport_graph_adds_to_ce_with_a_shared_branch_and_a_frozen_plan():
+    assert "choice_transport_loss" in st.__all__
+    steps = [[1, 2, 0, 3], [0, 1, 2, 3]]
+    inputs = tensor([[3, 0, 1, 2], [1, 0, 0, 3], [0, 2, 1, 1]])
+    settings = dict(move_weight=2, keep_weight=0.25)
+    weights = st.AutogradTensor.variable(inputs)
+    z = weights.scale(0.5)
+    extra = st.choice_transport_loss(z, steps, **settings)
+    report = st.choice_transport_penalty(z.value().tolist(), steps, **settings)
+    assert flat(extra.value()) == pytest.approx([report["penalty"]])
+    steps[0][0] = 3  # Mutating a Python container cannot change an existing graph.
+    labels = [-100, 1, 1]
+    loss = z.cross_entropy_with_logits(labels).add(extra)
+    assert loss.backward(tensor([[-2]]))["trainable_leaf_count"] == 1
+    ce = z.value().cross_entropy_with_logits_backward(labels, tensor([[1]]))
+    expected = [-a - b for a, b in zip(flat(ce), flat(tensor(report["logit_gradient"])))]
+    assert flat(weights.grad()) == pytest.approx(expected, abs=1e-7)
+    with pytest.raises(ValueError):
+        st.choice_transport_loss(z, steps)
+
+
+def test_transport_graph_requires_a_chain_and_an_actual_graph_node():
+    x = tensor([[1, 0], [0, 1]])
+    z = st.AutogradTensor.constant(x)
+    assert not st.choice_transport_loss(z, ((1, 0),)).requires_grad()
+    with pytest.raises(TypeError):
+        st.choice_transport_loss(x, [[1, 0]])
+    with pytest.raises(RuntimeError):
+        st.choice_transport_loss(z, [[1, 0], [0, 1]])
+    for bad in (-1, float("nan"), True):
+        with pytest.raises(ValueError):
+            st.choice_transport_loss(z, [[1, 0]], keep_weight=bad)
+
+
+def test_transport_does_not_lose_tiny_differences_in_a_high_weight_peak():
+    from math import exp
+
+    z = [[0, -40, -40], [0, -80, -80]]
+    steps = [[0, 2, 1]]
+    weights = dict(move_weight=0, keep_weight=1e36)
+    graph = st.AutogradTensor.variable(tensor(z))
+    expected = 0.25e36 * exp(-80)
+    assert st.choice_transport_penalty(z, steps, **weights)["penalty"] == pytest.approx(expected)
+    loss = st.choice_transport_loss(graph, steps, **weights)
+    assert loss.item() == pytest.approx(expected)
+    loss.backward()
+    assert graph.grad().tolist()[0] == pytest.approx([-2 * expected, expected, expected])
+
+
+def test_transport_does_not_merge_two_distinct_integer_logits():
+    for sign in (-1, 1):
+        x = sign * 2**53
+        with pytest.raises(ValueError, match="exactly"):
+            st.choice_transport_penalty([[x + sign, x], [0, 0]], [[0, 1]])
+        assert st.choice_transport_penalty([[x + 2 * sign, x], [0, 0]], [[0, 1]])["penalty"] > 0
+
+
+def test_transport_maps_local_ids_into_the_initial_frame_not_the_reverse():
+    assert "choice_transport_penalty" in st.__all__
+    steps = ((1, 2, 0, 3), (0, 2, 3, 1))
+    rows = [[3, 1, 0, 2], [0, 3, 1, 2], [0, 2, 3, 1]]
+    out = st.choice_transport_penalty(rows, steps)
+    assert out["contract_version"] == "spiraltorch.choice_transport.v1"
+    assert out["orders"] == [[0, 1, 2, 3], [2, 0, 1, 3], [2, 3, 0, 1]]
+    assert out["penalty"] == 0
+    assert out["logit_gradient"] == [[0.] * 4] * 3
+    assert [edge["moved_ids"] for edge in out["edges"]] == [3, 3]
+    stale = st.choice_transport_penalty([rows[0], rows[0]], steps[:1])
+    assert stale["penalty"] > 0
+    assert stale["edges"][0]["fixed_dispersion"] == 0
+
+
+def test_transport_is_an_edge_mean_and_its_gradient_updates_local_slots():
+    steps = [[1, 2, 0, 3], [0, 1, 2, 3]]
+    rows = [[2., -0.5, 0., 1.], [1., -0.25, 1., 0.], [0., 1., 2., 1.]]
+    options = dict(move_weight=2., keep_weight=0.25)
+    result = st.choice_transport_penalty(rows, steps, **options)
+    assert result["penalty"] == pytest.approx(sum(
+        2 * e["moved_dispersion"] + 0.25 * e["fixed_dispersion"] for e in result["edges"]
+    ) / 2)
+    for t, row in enumerate(result["logit_gradient"]):
+        assert sum(row) == pytest.approx(0, abs=1e-14)
+        for j, g in enumerate(row):
+            def at(epsilon):
+                perturbed = [list(v) for v in rows]
+                perturbed[t][j] += epsilon
+                return st.choice_transport_penalty(perturbed, steps, **options)["penalty"]
+            assert g == pytest.approx((at(1e-5) - at(-1e-5)) / 2e-5, abs=1e-10)
+
+
+def test_transport_validates_even_zero_weight_edges_and_bounded_input():
+    rows = [[0., 1., 2.]] * 2
+    for steps in ([], [[0, 1, 1]], [[0, 2]], [[0, 1, 3]], [[0, True, 2]], [[0, 1, 2]] * 2):
+        with pytest.raises((TypeError, ValueError)):
+            st.choice_transport_penalty(rows, steps, move_weight=0., keep_weight=0.)
+    for bad in (-1, float("inf"), float("nan"), True, 1e40):
+        with pytest.raises((TypeError, ValueError)):
+            st.choice_transport_penalty(rows, [[0, 1, 2]], keep_weight=bad)
+    orders = [list(range(64))] * 63
+    largest = st.choice_transport_penalty([[0.] * 64] * 64, orders)
+    assert largest["penalty"] == 0
+    assert len(largest["edges"]) == 63
+    with pytest.raises((TypeError, ValueError)):
+        st.choice_transport_penalty([[1., 2.]] * 65, [[1, 0]] * 64)
+
+
 def test_weighted_gradient_survives_underflow_of_target_root():
     result = st.choice_orbit_penalty([[1500, 0], [1500, 0]], 0, consistency=0, alignment=1e30)
     expected = 3.361735833384173e-297

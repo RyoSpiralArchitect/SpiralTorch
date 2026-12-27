@@ -26,7 +26,7 @@ fn encode(x: f64) -> BigInt {
     }
 }
 
-fn decode(numerator: BigInt, divisor: &BigInt, bits: usize) -> f64 {
+pub(in super::super) fn decode(numerator: BigInt, divisor: &BigInt, bits: usize) -> f64 {
     let n = &numerator / divisor;
     let top = n.bits() as usize;
     if top + 1075 <= bits {
@@ -106,6 +106,72 @@ impl Columns {
             })
             .collect();
         Self { rows, totals }
+    }
+
+    // Both neighbors contribute to a frame. Accumulate their weighted
+    // root deltas by *canonical* ID before removing the radial part. Two
+    // first-order edge terms can cancel down to a second-order gradient.
+    pub(super) fn project_path(
+        &self,
+        orders: &[Vec<usize>],
+        move_weight: f64,
+        keep_weight: f64,
+    ) -> super::PathProjection {
+        use super::super::transport::ChoiceTransportEdge;
+        let moved = encode(move_weight) * DEN;
+        let kept = encode(keep_weight) * DEN;
+        let divisor = BigInt::from(DEN).pow(5) * (4 * (orders.len() - 1));
+        let mut fields = vec![vec![BigInt::default(); orders[0].len()]; orders.len()];
+        let edge_scale = BigInt::from(DEN).pow(2) * 4;
+        let mut weighted = BigInt::default();
+        let mut edges = Vec::with_capacity(orders.len() - 1);
+        for (t, pair) in orders.windows(2).enumerate() {
+            let mut fixed = BigInt::default();
+            let mut motion = BigInt::default();
+            let mut moved_ids = 0;
+            for (&i, &j) in pair[0].iter().zip(&pair[1]) {
+                let weight = if i == j { &kept } else { &moved };
+                let delta = &self.rows[t][i] - &self.rows[t + 1][i];
+                let term = weight * &delta;
+                if i == j {
+                    fixed += &delta * &delta;
+                } else {
+                    moved_ids += 1;
+                    motion += &delta * &delta;
+                }
+                fields[t][i] += &term;
+                fields[t + 1][i] -= term;
+            }
+            weighted += &kept * &fixed + &moved * &motion;
+            edges.push(ChoiceTransportEdge {
+                moved_ids,
+                fixed_dispersion: decode(fixed, &edge_scale, 2 * BITS),
+                moved_dispersion: decode(motion, &edge_scale, 2 * BITS),
+            });
+        }
+        let penalty = decode(weighted, &(edge_scale * DEN * edges.len()), 3 * BITS);
+        let gradient = self
+            .rows
+            .iter()
+            .zip(fields)
+            .zip(orders)
+            .map(|((x, h), order)| {
+                let dot = x.iter().zip(&h).map(|(a, b)| a * b).sum::<BigInt>();
+                let norm = x.iter().map(|a| a * a).sum::<BigInt>();
+                order
+                    .iter()
+                    .map(|&i| {
+                        let residual = &h[i] * &norm - &x[i] * &dot;
+                        decode(&x[i] * residual, &divisor, 5 * BITS)
+                    })
+                    .collect()
+            })
+            .collect();
+        super::PathProjection {
+            penalty,
+            edges,
+            gradient,
+        }
     }
 
     pub(super) fn project(

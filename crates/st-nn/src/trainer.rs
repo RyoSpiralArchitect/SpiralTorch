@@ -6761,7 +6761,7 @@ impl ModuleTrainer {
     ) -> Result<TrainerOptimizerCheckpoint, TrainerCheckpointError> {
         let mut parameters = Vec::new();
         module.visit_parameters(&mut |parameter| {
-            parameters.push(parameter.optimizer_checkpoint_state());
+            parameters.push(parameter.try_optimizer_checkpoint_state()?);
             Ok(())
         })?;
         let epoch =
@@ -10516,6 +10516,58 @@ mod tests {
             module.accumulate();
             trainer.step(module).unwrap();
         }
+    }
+
+    #[test]
+    fn regression_spectral_step_matches_after_column_major_resume() {
+        let make_trainer = || ModuleTrainer::new(DeviceCaps::cpu(), -1.0, 0.05, 0.01);
+        let make_module = || SpectralGradientModule {
+            param: Parameter::new("spectral", Tensor::zeros(2, 3).unwrap()),
+            grad: Vec::new(),
+        };
+        let mut trainer = make_trainer();
+        let mut original = make_module();
+        let gradient = Tensor::from_vec(2, 3, vec![1., 1., 1., -1., -1., -1.])
+            .unwrap()
+            .to_layout(st_tensor::Layout::ColMajor)
+            .unwrap();
+        original.param.accumulate_euclidean(&gradient).unwrap();
+        let checkpoint = trainer.optimizer_checkpoint(&original).unwrap();
+        let mut resumed = make_module();
+        let mut restored = make_trainer();
+        restored
+            .restore_optimizer_checkpoint(&mut resumed, &checkpoint)
+            .unwrap();
+
+        let mut synced = make_module();
+        let mut peer = make_trainer();
+        let row_gradient = gradient.to_layout(st_tensor::Layout::RowMajor).unwrap();
+        synced.param.accumulate_euclidean(&gradient).unwrap();
+        synced
+            .param
+            .synchronize_accumulators_with(|values| {
+                for (dst, peer_value) in values.iter_mut().zip(row_gradient.data()) {
+                    *dst = 0.5 * (*dst + peer_value);
+                }
+                Ok(())
+            })
+            .unwrap();
+        peer.step(&mut synced).unwrap();
+        trainer.step(&mut original).unwrap();
+        restored.step(&mut resumed).unwrap();
+        assert_ne!(original.weights().data()[0], 0.);
+        // Five adjacent pairs in logical order: four equal, one opposite.
+        assert!((trainer.spectral_adapter.state().avg_spin - 0.12).abs() < 1e-6);
+        assert_eq!(original.weights().data(), synced.weights().data());
+        assert_eq!(
+            trainer.spectral_adapter.state(),
+            peer.spectral_adapter.state()
+        );
+        assert_eq!(original.weights().data(), resumed.weights().data());
+        assert_eq!(
+            trainer.spectral_adapter.state(),
+            restored.spectral_adapter.state()
+        );
     }
 
     #[test]

@@ -16,7 +16,20 @@ from types import MappingProxyType as _MappingProxyType
 from typing import Any as _Any
 
 _BUILD_PREFIX = "RyoST"
-_PROJECT_ROOT = _Path(__file__).resolve().parents[1]
+
+
+def _source_workspace(file: str) -> _Path | None:
+    """Only source imports may borrow Cargo artifacts or Git metadata."""
+    path = _Path(file).resolve()
+    if path.parts[-4:-1] != ("bindings", "st-py", "spiraltorch"):
+        return None
+    workspace = path.parents[3]
+    if not (workspace / "Cargo.toml").is_file() or not (path.parents[1] / "Cargo.toml").is_file():
+        return None
+    return workspace
+
+
+_PROJECT_ROOT = _source_workspace(__file__)
 
 
 def _utc_timestamp() -> str:
@@ -32,6 +45,8 @@ def _build_user() -> str | None:
 
 
 def _git_capture(*args: str) -> str | None:
+    if _PROJECT_ROOT is None or not (_PROJECT_ROOT / ".git").exists():
+        return None
     try:
         result = _subprocess.run(
             ("git", *args),

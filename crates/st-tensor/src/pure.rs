@@ -15,8 +15,11 @@
 pub mod differential;
 pub mod fractal;
 pub mod measure;
+mod poincare;
 pub mod python;
 mod readout_panels;
+mod realgrad_checkpoint;
+pub use realgrad_checkpoint::Coordinates as CheckpointCoordinates;
 pub mod topos;
 pub mod wasm_canvas;
 mod wide_matmul;
@@ -449,12 +452,10 @@ impl FusedMatmulExecution {
     }
 }
 
-#[cfg(any(feature = "wgpu_dense", feature = "hip", test))]
 fn strict_gpu_path() -> bool {
     crate::execution::current_accelerator_fallback().is_strict()
 }
 
-#[cfg(any(feature = "wgpu_dense", feature = "hip"))]
 fn strict_gpu_fallback_error(
     backend: &'static str,
     op: &'static str,
@@ -1846,6 +1847,12 @@ impl Tensor {
     /// Returns a mutable view of the underlying buffer.
     pub fn data_mut(&mut self) -> &mut [f32] {
         self.layout = Layout::RowMajor;
+        self.storage_mut()
+    }
+
+    /// Mutate physical storage without relabeling column-major coordinates.
+    /// Use for pointwise operations that are independent of element order.
+    pub fn storage_mut(&mut self) -> &mut [f32] {
         Arc::make_mut(&mut self.data).make_mut_slice()
     }
 
@@ -5298,6 +5305,11 @@ impl Tensor {
                 right: other.shape(),
             });
         }
+        if self.layout != Layout::RowMajor || other.layout != Layout::RowMajor {
+            return self
+                .to_layout(Layout::RowMajor)?
+                .add_with_backend(&other.to_layout(Layout::RowMajor)?, _backend);
+        }
         #[cfg(feature = "wgpu_dense")]
         let mut wgpu_failure: Option<String> = None;
 
@@ -5410,6 +5422,11 @@ impl Tensor {
                 left: self.shape(),
                 right: other.shape(),
             });
+        }
+        if self.layout != Layout::RowMajor || other.layout != Layout::RowMajor {
+            return self
+                .to_layout(Layout::RowMajor)?
+                .sub_with_backend(&other.to_layout(Layout::RowMajor)?, _backend);
         }
         #[cfg(feature = "wgpu_dense")]
         let mut wgpu_failure: Option<String> = None;
@@ -5646,7 +5663,12 @@ impl Tensor {
                         for &output in &buffer {
                             Self::validate_finite_tensor_util_value("scale_output", output)?;
                         }
-                        let output = Tensor::from_vec(self.rows, self.cols, buffer)?;
+                        let output = Tensor::from_aligned(
+                            self.rows,
+                            self.cols,
+                            aligned_from_vec(buffer),
+                            self.layout,
+                        )?;
                         crate::emit_tensor_op(
                             "scale",
                             &[self.rows, self.cols],
@@ -5690,7 +5712,7 @@ impl Tensor {
         for &a in self.data.iter() {
             data.push(Self::checked_scale_output(a, value)?);
         }
-        let output = Tensor::from_aligned(self.rows, self.cols, data, Layout::RowMajor)?;
+        let output = Tensor::from_aligned(self.rows, self.cols, data, self.layout)?;
         let is_empty = self.rows == 0 || self.cols == 0;
         let runtime_fallback = matches!(_backend, TensorUtilBackend::GpuWgpu) && !is_empty;
         let completion = if is_empty {
@@ -5740,6 +5762,11 @@ impl Tensor {
                 left: self.shape(),
                 right: other.shape(),
             });
+        }
+        if self.layout != Layout::RowMajor || other.layout != Layout::RowMajor {
+            return self
+                .to_layout(Layout::RowMajor)?
+                .hadamard_with_backend(&other.to_layout(Layout::RowMajor)?, _backend);
         }
         #[cfg(feature = "wgpu_dense")]
         let mut wgpu_failure: Option<String> = None;
@@ -6087,17 +6114,25 @@ impl Tensor {
                 right: other.shape(),
             });
         }
+        let other = other.to_layout(self.layout())?;
         Self::validate_add_scaled_outputs(self.data(), other.data(), scale)?;
+        #[cfg(not(feature = "wgpu_dense"))]
+        if matches!(_backend, TensorUtilBackend::GpuWgpu)
+            && !self.data().is_empty()
+            && strict_gpu_path()
+        {
+            return Err(strict_gpu_fallback_error(
+                "wgpu",
+                "add_scaled",
+                "WGPU backend not available in this build".into(),
+            ));
+        }
         #[cfg(feature = "wgpu_dense")]
         let mut wgpu_failure: Option<String> = None;
 
         #[cfg(feature = "wgpu_dense")]
         {
-            if matches!(_backend, TensorUtilBackend::GpuWgpu)
-                && self.rows > 0
-                && self.cols > 0
-                && wgpu_dense::is_available()
-            {
+            if matches!(_backend, TensorUtilBackend::GpuWgpu) && self.rows > 0 && self.cols > 0 {
                 let input_layout = self.layout;
                 match wgpu_dense::add_scaled(self.data(), other.data(), self.rows, self.cols, scale)
                 {
@@ -6106,7 +6141,7 @@ impl Tensor {
                             Self::validate_finite_tensor_util_value("add_scaled_output", output)?;
                         }
                         self.data = Arc::new(TensorBuffer::from_aligned(aligned_from_vec(buffer)));
-                        self.layout = Layout::RowMajor;
+                        // The elementwise kernel preserves the aligned storage order.
                         crate::emit_tensor_op(
                             "add_scaled",
                             &[self.rows, self.cols, other.rows, other.cols],
@@ -7646,7 +7681,8 @@ impl Tensor {
         }))
     }
 
-    /// Projects a flattened tensor onto the Poincaré ball.
+    /// Apply the legacy radial tanh map to each row. This is not an
+    /// idempotent clip. For strict chart coordinates see [Self::clip_to_poincare].
     pub fn project_to_poincare(&self, curvature: f32) -> PureResult<Tensor> {
         self.project_to_poincare_with_backend(curvature, TensorUtilBackend::Auto)
     }
@@ -7661,16 +7697,28 @@ impl Tensor {
             return Err(TensorError::NonHyperbolicCurvature { curvature });
         }
         let scale = (-curvature).sqrt();
+        if self.layout() != Layout::RowMajor {
+            return self
+                .to_layout(Layout::RowMajor)?
+                .project_to_poincare_with_backend(curvature, _backend);
+        }
+        #[cfg(not(feature = "wgpu_dense"))]
+        if matches!(_backend, TensorUtilBackend::GpuWgpu)
+            && !self.data().is_empty()
+            && strict_gpu_path()
+        {
+            return Err(strict_gpu_fallback_error(
+                "wgpu",
+                "project_to_poincare",
+                "WGPU backend not available in this build".into(),
+            ));
+        }
         #[cfg(feature = "wgpu_dense")]
         let mut wgpu_failure: Option<String> = None;
 
         #[cfg(feature = "wgpu_dense")]
         {
-            if matches!(_backend, TensorUtilBackend::GpuWgpu)
-                && self.rows > 0
-                && self.cols > 0
-                && wgpu_dense::is_available()
-            {
+            if matches!(_backend, TensorUtilBackend::GpuWgpu) && self.rows > 0 && self.cols > 0 {
                 match wgpu_dense::project_to_poincare(self.data(), self.rows, self.cols, curvature)
                 {
                     Ok(buffer) => {
@@ -7939,7 +7987,8 @@ impl Tensor {
         Ok(output)
     }
 
-    /// Estimates the hyperbolic distance between two flattened tensors treated as points.
+    /// Legacy estimate between flattened tensors. For the strict per-row
+    /// metric used in attention see [Self::poincare_distances].
     pub fn hyperbolic_distance(&self, other: &Tensor, curvature: f32) -> PureResult<f32> {
         if self.shape() != other.shape() {
             return Err(TensorError::ShapeMismatch {
@@ -8402,10 +8451,13 @@ impl ComplexTensor {
     }
 }
 
-fn discrete_fourier_transform(signal: &[f32]) -> Vec<Complex32> {
+fn discrete_fourier_transform<T: Copy>(signal: &[T]) -> PureResult<Vec<Complex32>>
+where
+    Complex32: core::ops::Mul<T, Output = Complex32>,
+{
     let n = signal.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let factor = -2.0 * PI / n as f32;
     let mut out = Vec::with_capacity(n);
@@ -8416,9 +8468,19 @@ fn discrete_fourier_transform(signal: &[f32]) -> Vec<Complex32> {
             let basis = Complex32::new(angle.cos(), angle.sin());
             accum += basis * value;
         }
+        // A non-finite DC term can otherwise look like a finite unit vector
+        // after tanh and atan2. Reject it before returning even the raw wave.
+        for value in [accum.re, accum.im] {
+            if !value.is_finite() {
+                return Err(TensorError::NonFiniteValue {
+                    label: "language_wave_spectrum",
+                    value,
+                });
+            }
+        }
         out.push(accum);
     }
-    out
+    Ok(out)
 }
 
 /// Encodes language streams into complex Z-space waves without tokenization.
@@ -8430,10 +8492,10 @@ pub struct LanguageWaveEncoder {
 
 impl LanguageWaveEncoder {
     pub fn new(curvature: f32, temperature: f32) -> PureResult<Self> {
-        if curvature >= 0.0 {
+        if !curvature.is_finite() || curvature >= 0.0 {
             return Err(TensorError::NonHyperbolicCurvature { curvature });
         }
-        if temperature <= 0.0 {
+        if !temperature.is_finite() || temperature <= 0.0 {
             return Err(TensorError::NonPositiveTemperature { temperature });
         }
         Ok(Self {
@@ -8466,20 +8528,59 @@ impl LanguageWaveEncoder {
             let envelope = ((idx as f32 + 1.0) / denom).sin().abs();
             signal.push((bucket + envelope) * self.temperature);
         }
-        let spectrum = discrete_fourier_transform(&signal);
+        let spectrum = discrete_fourier_transform(&signal)?;
         ComplexTensor::from_vec(1, spectrum.len(), spectrum)
+    }
+
+    /// Keep the original low ten bits and positional envelope in the
+    /// real channel. Put the remaining Unicode quotient in quadrature.
+    /// Signal symbols are distinct before floating-point scaling; this
+    /// does not make the finite-precision projected representation unique.
+    pub fn encode_lifted_wave(&self, text: &str) -> PureResult<ComplexTensor> {
+        if text.chars().all(|c| u32::from(c) < 1024) {
+            return self.encode_wave(text);
+        }
+        let n = text.chars().count();
+        let signal: Vec<_> = text
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                let code = u32::from(c);
+                let low = (code % 1024) as f32 / 1024.;
+                // 0x110000 scalar slots divided into 1088 groups of 1024.
+                let high = (code / 1024) as f32 / 1088.;
+                let envelope = ((i as f32 + 1.) / n as f32).sin().abs();
+                Complex32::new((low + envelope) * self.temperature, high * self.temperature)
+            })
+            .collect();
+        ComplexTensor::from_vec(1, n, discrete_fourier_transform(&signal)?)
     }
 
     /// Projects the encoded wave into a hyperbolic chart for transformer-friendly inference.
     pub fn encode_z_space(&self, text: &str) -> PureResult<Tensor> {
-        let wave = self.encode_wave(text)?;
+        self.project_wave(&self.encode_wave(text)?)
+    }
+
+    pub fn encode_lifted_z_space(&self, text: &str) -> PureResult<Tensor> {
+        self.project_wave(&self.encode_lifted_wave(text)?)
+    }
+
+    fn project_wave(&self, wave: &ComplexTensor) -> PureResult<Tensor> {
         if wave.data().is_empty() {
             return Err(TensorError::EmptyInput("wave"));
         }
         let mut coords = Vec::with_capacity(wave.data().len() * 2);
         let curvature_scale = (-self.curvature).sqrt();
         for complex in wave.data() {
-            let radius = (complex.modulus() * curvature_scale).tanh();
+            let norm = complex.modulus();
+            // Preserve ordinary f32 results. Recover when a square overflows
+            // or is subnormal even though the components themselves are finite.
+            let radius = if norm.is_finite() && norm >= f32::MIN_POSITIVE.sqrt() {
+                (norm * curvature_scale).tanh()
+            } else {
+                let wide = f64::from(complex.re).hypot(f64::from(complex.im));
+                (wide * f64::from(curvature_scale)).tanh() as f32
+            };
             let angle = complex.argument();
             coords.push(radius * angle.cos());
             coords.push(radius * angle.sin());
@@ -8597,8 +8698,8 @@ pub struct AmegaHypergrad {
 
 /// Serializable state required to continue an [`AmegaHypergrad`] update
 /// without resetting its accumulator or Topos momentum.
-#[derive(Clone, Debug, serde::Deserialize, PartialEq, serde::Serialize)]
-#[serde(deny_unknown_fields)]
+/// As for realgrad, legacy matrix buffers require known coordinates.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AmegaHypergradCheckpoint {
     pub curvature: f32,
     pub learning_rate: f32,
@@ -8615,7 +8716,14 @@ struct PreparedAmegaUpdate {
     next_momentum: Option<Vec<f32>>,
 }
 
+#[derive(Clone, Copy)]
+enum HypergradProjection {
+    Radial(TensorUtilBackend),
+    OpenBall,
+}
+
 struct PreparedHypergradUpdate {
+    projection: HypergradProjection,
     update: PreparedAmegaUpdate,
     optimizer_gradient: GradientSummary,
     momentum_before: GradientSummary,
@@ -9984,8 +10092,12 @@ pub struct AmegaRealgrad {
 }
 
 /// Serializable state required to continue an [`AmegaRealgrad`] update.
-#[derive(Clone, Debug, serde::Deserialize, PartialEq, serde::Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// In-memory buffers are logical row-major. New JSON payloads carry
+/// `"coordinates": "row_major"` when storage order matters. If an old matrix is ambiguous, specify
+/// `row_major` or `column_major` only after verifying the original storage
+/// of both buffers. Mixed or unknown layouts cannot be inferred.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AmegaRealgradCheckpoint {
     pub learning_rate: f32,
     pub rows: usize,
@@ -10659,10 +10771,10 @@ impl AmegaHypergrad {
     /// The accumulated gradient buffer is cleared to avoid mixing incompatible
     /// geometries across updates.
     pub fn retune(&mut self, curvature: f32, learning_rate: f32) -> PureResult<()> {
-        if curvature >= 0.0 {
+        if !curvature.is_finite() || curvature >= 0.0 {
             return Err(TensorError::NonHyperbolicCurvature { curvature });
         }
-        if learning_rate <= 0.0 {
+        if !learning_rate.is_finite() || learning_rate <= 0.0 {
             return Err(TensorError::NonPositiveLearningRate {
                 rate: learning_rate,
             });
@@ -10714,7 +10826,7 @@ impl AmegaHypergrad {
 
     fn updated_weights_tensor(&self, weights: &Tensor, gradient: &[f32]) -> PureResult<Tensor> {
         let tolerance = self.topos.tolerance();
-        let mut updated = weights.clone();
+        let mut updated = weights.to_layout(Layout::RowMajor)?;
         for (value, grad) in updated.data_mut().iter_mut().zip(gradient.iter()) {
             let original = *value;
             let denom = 1.0 - self.curvature * original * original;
@@ -10725,7 +10837,13 @@ impl AmegaHypergrad {
                     value: step,
                 });
             }
-            let delta = step * *grad;
+            let delta = if !denom.is_finite() || step == 0. {
+                let wide = 1. - f64::from(self.curvature) * f64::from(original).powi(2);
+                (f64::from(self.learning_rate) * f64::from(*grad) / wide.max(f64::from(tolerance)))
+                    as f32
+            } else {
+                step * *grad
+            };
             if !delta.is_finite() {
                 return Err(TensorError::NonFiniteValue {
                     label: "hypergrad_delta",
@@ -10772,21 +10890,32 @@ impl AmegaHypergrad {
         self.assert_tensor_shape(tensor)?;
         self.topos.guard_tensor("hypergrad_wave", tensor)?;
         let tolerance = self.topos.tolerance();
-        let values = tensor.data();
+        // The tape has one canonical row-major gradient, regardless of the
+        // physical layout of each contributing activation.
+        let ordered = tensor.to_layout(Layout::RowMajor)?;
+        let values = ordered.data();
         let repaired_gradient_values = self
             .gradient
             .iter()
             .filter(|value| !value.is_finite())
             .count();
+        #[cfg(not(feature = "wgpu_dense"))]
+        if matches!(backend, TensorUtilBackend::GpuWgpu) && !values.is_empty() && strict_gpu_path()
+        {
+            return Err(strict_gpu_fallback_error(
+                "wgpu",
+                "hypergrad_accumulate_wave",
+                "WGPU backend not available in this build".into(),
+            ));
+        }
         #[cfg(feature = "wgpu_dense")]
         let mut wgpu_failure: Option<String> = None;
 
         #[cfg(feature = "wgpu_dense")]
         {
-            if matches!(backend, TensorUtilBackend::GpuWgpu)
-                && !values.is_empty()
-                && wgpu_dense::is_available()
-            {
+            // Let the dispatch return its initialization error: skipping
+            // unavailable adapters here would bypass the strict policy.
+            if matches!(backend, TensorUtilBackend::GpuWgpu) && !values.is_empty() {
                 let repaired_gradient = (repaired_gradient_values > 0).then(|| {
                     self.gradient
                         .iter()
@@ -10881,7 +11010,14 @@ impl AmegaHypergrad {
         let mut next_gradient = self.gradient.clone();
         for (idx, &value) in values.iter().enumerate() {
             let denom = 1.0 - self.curvature * value * value;
-            let update = value / denom.abs().max(tolerance);
+            let update = if denom.is_finite() {
+                value / denom.abs().max(tolerance)
+            } else {
+                // A finite input can overflow its square but still yield
+                // a representable derivative, e.g. x=2^64 at curvature -1.
+                let x = f64::from(value);
+                (x / (1. - f64::from(self.curvature) * x * x).max(f64::from(tolerance))) as f32
+            };
             let old = if self.gradient[idx].is_finite() {
                 self.gradient[idx]
             } else {
@@ -10975,8 +11111,10 @@ impl AmegaHypergrad {
         self.topos
             .guard_tensor("hypergrad_prediction", prediction)?;
         self.topos.guard_tensor("hypergrad_target", target)?;
-        let prediction_data = prediction.data();
-        let target_data = target.data();
+        let ordered_prediction = prediction.to_layout(Layout::RowMajor)?;
+        let ordered_target = target.to_layout(Layout::RowMajor)?;
+        let prediction_data = ordered_prediction.data();
+        let target_data = ordered_target.data();
         let mut next_gradient = self.gradient.clone();
         for idx in 0..self.gradient.len() {
             let delta = prediction_data[idx] - target_data[idx];
@@ -11031,15 +11169,16 @@ impl AmegaHypergrad {
         Ok(())
     }
 
-    /// Applies the accumulated gradient to the provided tensor and reprojects it
-    /// into the Poincaré ball. The gradient buffer is cleared afterwards so the
-    /// tape can keep streaming samples without triggering a traceback.
+    /// Applies the accumulated gradient with the legacy radial transform.
+    /// This does not guarantee open-ball membership at every curvature.
+    /// Use [`Self::apply_projected`] for strict clipping. A successful step
+    /// clears the gradient buffer.
     pub fn apply(&mut self, weights: &mut Tensor) -> PureResult<()> {
         self.apply_with_backend(weights, TensorUtilBackend::Auto)
     }
 
     /// Applies the accumulated gradient using an explicit tensor utility backend
-    /// for the final Poincaré projection.
+    /// for the final legacy radial transform.
     pub fn apply_with_backend(
         &mut self,
         weights: &mut Tensor,
@@ -11055,6 +11194,37 @@ impl AmegaHypergrad {
         &self,
         weights: &Tensor,
         backend: TensorUtilBackend,
+    ) -> PureResult<PreparedHypergradUpdate> {
+        self.prepare_hypergrad(weights, HypergradProjection::Radial(backend))
+    }
+
+    /// CPU-only alternative for row-major weights already in chart coordinates.
+    /// Keep the usual gradient, momentum and topos stages. Replace only the
+    /// final radial map with an interior-preserving open-ball repair.
+    /// The choice is per call, not stored in a checkpoint or inherited by
+    /// Amegagrad or ModuleTrainer. Failure commits neither tape nor weights.
+    pub fn apply_projected(&mut self, weights: &mut Tensor) -> PureResult<()> {
+        if self.curvature.to_bits() != self.topos.curvature().to_bits() {
+            return Err(TensorError::CurvatureMismatch {
+                expected: self.curvature,
+                got: self.topos.curvature(),
+            });
+        }
+        if weights.layout() != Layout::RowMajor {
+            return Err(TensorError::UnsupportedLayout {
+                label: "projected Hypergrad needs row-major weights",
+            });
+        }
+        let prepared = self.prepare_hypergrad(weights, HypergradProjection::OpenBall)?;
+        self.emit_prepared_update(weights, TensorUtilBackend::Cpu, &prepared);
+        self.commit_prepared_update(prepared.update, weights);
+        Ok(())
+    }
+
+    fn prepare_hypergrad(
+        &self,
+        weights: &Tensor,
+        projection: HypergradProjection,
     ) -> PureResult<PreparedHypergradUpdate> {
         self.assert_tensor_shape(weights)?;
         self.topos.guard_tensor("hypergrad_weights", weights)?;
@@ -11095,12 +11265,17 @@ impl AmegaHypergrad {
             .map(ToposOptimizerGradientStep::clipped_values)
             .unwrap_or(0);
         let optimizer_gradient = GradientSummary::from_slice(applied_gradient);
-        let projected =
-            updated_weights.project_to_poincare_with_backend(self.curvature, backend)?;
+        let projected = match projection {
+            HypergradProjection::Radial(backend) => {
+                updated_weights.project_to_poincare_with_backend(self.curvature, backend)?
+            }
+            HypergradProjection::OpenBall => updated_weights.clip_to_poincare(self.curvature)?,
+        };
         self.topos
             .guard_tensor("hypergrad_weights_post_projection", &projected)?;
         let next_momentum = gradient_step.map(ToposOptimizerGradientStep::into_next_momentum);
         Ok(PreparedHypergradUpdate {
+            projection,
             update: PreparedAmegaUpdate {
                 weights: projected,
                 next_momentum,
@@ -11144,6 +11319,13 @@ impl AmegaHypergrad {
                 data.insert(
                     "projection_requested_backend".to_string(),
                     serde_json::json!(backend.label()),
+                );
+                data.insert(
+                    "projection_rule".to_string(),
+                    serde_json::json!(match prepared.projection {
+                        HypergradProjection::Radial(_) => "legacy_radial_tanh",
+                        HypergradProjection::OpenBall => "clip_open_ball",
+                    }),
                 );
                 data.insert(
                     "topos_gradient_bias_rule".to_string(),
@@ -11442,7 +11624,8 @@ impl AmegaRealgrad {
     /// Accumulate an Euclidean tensor into the tape.
     pub fn accumulate_wave(&mut self, tensor: &Tensor) -> PureResult<()> {
         self.assert_tensor_shape(tensor)?;
-        for (grad, value) in self.gradient.iter_mut().zip(tensor.data().iter()) {
+        let ordered = tensor.to_layout(Layout::RowMajor)?;
+        for (grad, value) in self.gradient.iter_mut().zip(ordered.data()) {
             *grad += *value;
         }
         crate::emit_tensor_op(
@@ -11498,11 +11681,13 @@ impl AmegaRealgrad {
                 right: target.shape(),
             });
         }
+        let ordered_prediction = prediction.to_layout(Layout::RowMajor)?;
+        let ordered_target = target.to_layout(Layout::RowMajor)?;
         for ((grad, pred), tgt) in self
             .gradient
             .iter_mut()
-            .zip(prediction.data().iter())
-            .zip(target.data().iter())
+            .zip(ordered_prediction.data())
+            .zip(ordered_target.data())
         {
             *grad += pred - tgt;
         }
@@ -11586,9 +11771,9 @@ impl AmegaRealgrad {
             .as_ref()
             .map(ToposOptimizerGradientStep::applied_gradient)
             .unwrap_or(&self.gradient);
-        self.validate_update(weights, applied_gradient)?;
+        let mut updated_weights = weights.to_layout(Layout::RowMajor)?;
+        self.validate_update(&updated_weights, applied_gradient)?;
         let gradient = Tensor::from_vec(self.rows, self.cols, applied_gradient.to_vec())?;
-        let mut updated_weights = weights.clone();
         updated_weights.add_scaled_with_backend(&gradient, -self.learning_rate, backend)?;
         let next_momentum = gradient_step.map(ToposOptimizerGradientStep::into_next_momentum);
         Ok(PreparedAmegaUpdate {
@@ -11679,11 +11864,20 @@ pub fn apply_amegagrad_step(
     real: &mut AmegaRealgrad,
     weights: &mut Tensor,
 ) -> PureResult<()> {
-    let hyper_update = hyper.prepare_apply_with_backend(weights, TensorUtilBackend::Auto)?;
-    let real_update =
-        real.prepare_apply_with_backend(&hyper_update.update.weights, TensorUtilBackend::Auto)?;
+    apply_amegagrad_step_with_backend(hyper, real, weights, TensorUtilBackend::Auto)
+}
 
-    hyper.emit_prepared_update(weights, TensorUtilBackend::Auto, &hyper_update);
+/// Same atomic step with the caller's tensor utility policy for both tapes.
+pub fn apply_amegagrad_step_with_backend(
+    hyper: &mut AmegaHypergrad,
+    real: &mut AmegaRealgrad,
+    weights: &mut Tensor,
+    backend: TensorUtilBackend,
+) -> PureResult<()> {
+    let hyper_update = hyper.prepare_apply_with_backend(weights, backend)?;
+    let real_update = real.prepare_apply_with_backend(&hyper_update.update.weights, backend)?;
+
+    hyper.emit_prepared_update(weights, backend, &hyper_update);
     hyper.commit_prepared_update(hyper_update.update, weights);
     real.commit_prepared_update(real_update, weights);
     Ok(())
@@ -12083,7 +12277,9 @@ fn cpu_row_softmax_hardmax(data: &[f32], rows: usize, cols: usize) -> (Vec<f32>,
             0.0
         };
 
-        let mut denom = 0.0f32;
+        // A long tail of individually sub-ulp terms still changes the
+        // denominator. Retain it regardless of whether the peak comes first.
+        let mut denom = 0.0f64;
         for (index, &value) in row_slice.iter().enumerate() {
             let weight = if !found || value.is_nan() {
                 0.0
@@ -12091,14 +12287,14 @@ fn cpu_row_softmax_hardmax(data: &[f32], rows: usize, cols: usize) -> (Vec<f32>,
                 (value - base).exp()
             };
             softmax[offset + index] = weight;
-            denom += weight;
+            denom += f64::from(weight);
         }
 
         if found {
-            if denom.is_finite() && denom > f32::EPSILON {
+            if denom.is_finite() && denom > f64::from(f32::EPSILON) {
                 let inv = denom.recip();
                 for value in &mut softmax[offset..offset + cols] {
-                    *value *= inv;
+                    *value = (f64::from(*value) * inv) as f32;
                 }
             } else {
                 for value in &mut softmax[offset..offset + cols] {
@@ -16436,6 +16632,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn regression_realgrad_checkpoint_does_not_guess_matrix_orientation() {
+        let mut tape = unwrap_ok(AmegaRealgrad::new(1., 2, 2));
+        tape.gradient_mut()[2] = 1.;
+        let mut old = serde_json::to_value(tape.checkpoint()).unwrap();
+        old.as_object_mut().unwrap().remove("coordinates");
+        let restored = serde_json::from_value::<AmegaRealgradCheckpoint>(old)
+            .ok()
+            .and_then(|state| AmegaRealgrad::from_checkpoint(state).ok());
+        assert!(
+            restored.is_none(),
+            "legacy pending buffers must specify their coordinates"
+        );
+    }
+
+    #[cfg(not(feature = "wgpu_dense"))]
+    #[test]
+    fn regression_forbid_missing_gpu_retains_both_tapes_and_weights() {
+        let _fallback = crate::execution::push_accelerator_fallback(
+            crate::execution::AcceleratorFallback::Forbid,
+        );
+        let mut real = unwrap_ok(AmegaRealgrad::new(0.1, 1, 2));
+        let mut hyper = unwrap_ok(AmegaHypergrad::new(-1., 0.1, 1, 2));
+        hyper.gradient_mut().copy_from_slice(&[0.1, -0.2]);
+        real.gradient_mut().copy_from_slice(&[0.2, 0.3]);
+        let mut w = unwrap_ok(Tensor::from_vec(1, 2, vec![0., 0.]));
+        let before = (hyper.checkpoint(), real.checkpoint());
+        let gpu = TensorUtilBackend::GpuWgpu;
+        assert!(apply_amegagrad_step_with_backend(&mut hyper, &mut real, &mut w, gpu).is_err());
+        assert!(real.apply_with_backend(&mut w, gpu).is_err());
+        assert!(w.project_to_poincare_with_backend(-1., gpu).is_err());
+        assert_eq!(before, (hyper.checkpoint(), real.checkpoint()));
+        assert_eq!(w.data(), &[0., 0.]);
+    }
+
+    #[test]
+    fn regression_hypergrad_forbid_does_not_commit_unavailable_wgpu() {
+        let _fallback = crate::execution::push_accelerator_fallback(
+            crate::execution::AcceleratorFallback::Forbid,
+        );
+        let mut tape = unwrap_ok(AmegaHypergrad::new(-1., 0.05, 1, 2));
+        // Even in a WGPU build the wider arithmetic is rejected before
+        // device initialization. This test never needs a GPU.
+        let input = unwrap_ok(Tensor::from_vec(1, 2, vec![0.25, 2f32.powi(64)]));
+        let before = tape.checkpoint();
+        let result = tape.accumulate_wave_with_backend(&input, TensorUtilBackend::GpuWgpu);
+        assert!(matches!(
+            result,
+            Err(TensorError::BackendFailure {
+                backend: "wgpu",
+                ..
+            })
+        ));
+        assert_eq!(tape.checkpoint(), before);
+    }
+
+    #[test]
+    fn regression_realgrad_pair_and_weight_layout_are_independent() {
+        let x = unwrap_ok(Tensor::from_vec(2, 2, vec![0., 1., 0., 0.]));
+        let y = unwrap_ok(Tensor::from_vec(2, 2, vec![0., 0., 2., 0.]));
+        let mut tape = unwrap_ok(AmegaRealgrad::new(0.25, 2, 2));
+        for (p, t) in [
+            (&x, &y),
+            (&unwrap_ok(x.to_layout(Layout::ColMajor)), &y),
+            (&x, &unwrap_ok(y.to_layout(Layout::ColMajor))),
+        ] {
+            unwrap_ok(tape.accumulate_pair(p, t));
+            assert_eq!(tape.gradient(), &[0., 1., -2., 0.]);
+            let mut weights = unwrap_ok(x.to_layout(Layout::ColMajor));
+            unwrap_ok(tape.apply(&mut weights));
+            assert_eq!(
+                unwrap_ok(weights.to_layout(Layout::RowMajor)).data(),
+                &[0., 0.75, 0.5, 0.]
+            );
+        }
+    }
+
     #[cfg(not(feature = "wgpu_dense"))]
     #[test]
     fn explicit_wgpu_scale_without_dense_feature_emits_typed_cpu_fallback() {
@@ -16991,6 +17264,52 @@ mod tests {
         let z = unwrap_ok(encoder.encode_z_space("spiral"));
         assert_eq!(z.shape().0, 1);
         assert_eq!(z.shape().1, 12);
+    }
+
+    #[test]
+    fn language_wave_rejects_nonfinite_spectra_and_handles_extreme_norms() {
+        let hot = unwrap_ok(LanguageWaveEncoder::new(-1., 2e38));
+        for wave in [
+            hot.encode_wave("\u{661f}\u{661f}"),
+            hot.encode_lifted_wave("\u{821f}\u{821f}"),
+        ] {
+            assert!(matches!(
+                wave,
+                Err(TensorError::NonFiniteValue {
+                    label: "language_wave_spectrum",
+                    ..
+                })
+            ));
+        }
+        assert!(hot.encode_lifted_z_space("\u{661f}\u{661f}").is_err());
+        let tiny = unwrap_ok(LanguageWaveEncoder::new(-1., 1e-26));
+        let row = unwrap_ok(tiny.encode_lifted_z_space("\u{821f}"));
+        assert!(row.data().iter().all(|v| v.is_finite() && *v > 0.));
+        let huge = unwrap_ok(LanguageWaveEncoder::new(-1e-38, 1e20));
+        let row = unwrap_ok(huge.encode_lifted_z_space("\u{661f}"));
+        assert!(row.data().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn language_wave_lifts_high_bits_and_reuses_the_low_only_path() {
+        let encoder = unwrap_ok(LanguageWaveEncoder::new(-1., 0.5));
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(LanguageWaveEncoder::new(value, 0.5).is_err());
+            assert!(LanguageWaveEncoder::new(-1., value).is_err());
+        }
+        assert!(encoder.encode_lifted_wave("").is_err());
+        let old = unwrap_ok(encoder.encode_wave("A\0\u{3ff}"));
+        let low = unwrap_ok(encoder.encode_lifted_wave("A\0\u{3ff}"));
+        for (x, y) in old.data().iter().zip(low.data()) {
+            assert_eq!(x.re.to_bits(), y.re.to_bits());
+            assert_eq!(x.im.to_bits(), y.im.to_bits());
+        }
+        let base = unwrap_ok(encoder.encode_wave("\0"));
+        let high = unwrap_ok(encoder.encode_lifted_wave("\u{400}"));
+        assert_eq!(base.data()[0].re, high.data()[0].re);
+        assert_eq!(high.data()[0].im, 0.5 / 1088.);
+        let last = unwrap_ok(encoder.encode_lifted_wave("\u{10ffff}"));
+        assert_eq!(last.data()[0].im, 0.5 * 1087. / 1088.);
     }
 
     #[test]

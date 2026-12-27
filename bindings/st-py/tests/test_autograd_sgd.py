@@ -14,6 +14,24 @@ def seed(parameter, values):
     parameter.backward(st.Tensor(1, len(values), values))
 
 
+def test_rebinding_the_updated_handles_not_the_old_graph():
+    x, y = variable([1.]), variable([-1.])
+    optimizer = st.AutogradSgd([x, y], 0.25)
+    seed(x, [1.])
+    with pytest.raises(RuntimeError):
+        optimizer.step_and_parameters()
+    assert optimizer.parameter(0).id() == x.id()
+    seed(y, [-2.])
+    a, b = optimizer.step_and_parameters()
+    assert [a.id(), b.id()] == [v.id() for v in optimizer.parameters()]
+    assert [a.item(), b.item()] == [0.75, -0.5]
+    assert [x.item(), y.item()] == [1., -1.]
+    assert a.grad() is b.grad() is None
+    a.add(b).backward()
+    a, b = optimizer.step_and_parameters()
+    assert [a.item(), b.item()] == [0.5, -0.75]
+
+
 def test_optimizer_is_native_and_replaces_all_leaves():
     native = importlib.import_module("spiraltorch.spiraltorch")
     assert st.AutogradSgd is native.AutogradSgd
