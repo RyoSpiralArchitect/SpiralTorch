@@ -29,6 +29,18 @@ pub trait LocalLearningRateAdapter {
     /// Computes a multiplicative factor applied to the current accumulator buffers.
     fn scale_factor(&mut self, parameter: &str, features: &SpectralFeatureSample) -> f32;
 
+    /// Run one parameter update. Stateful adapters can defer committing
+    /// their proposal until the update succeeds. Stateless adapters need
+    /// only implement `scale_factor`.
+    fn try_step(
+        &mut self,
+        parameter: &str,
+        features: &SpectralFeatureSample,
+        apply: &mut dyn FnMut(f32) -> PureResult<()>,
+    ) -> PureResult<()> {
+        apply(self.scale_factor(parameter, features))
+    }
+
     /// Notifies the adapter that the global learning rate has been scaled.
     fn on_global_scale(&mut self, _factor: f32) {}
 }
@@ -298,12 +310,13 @@ pub(crate) fn emit_parameter_control_receipt(
     });
 }
 
-impl LocalLearningRateAdapter for SpectralLrAdapter {
-    fn sheet_hint(&self) -> usize {
-        self.sheet_hint
-    }
-
-    fn scale_factor(&mut self, _parameter: &str, features: &SpectralFeatureSample) -> f32 {
+impl SpectralLrAdapter {
+    fn try_scale(
+        &mut self,
+        _parameter: &str,
+        features: &SpectralFeatureSample,
+        apply: impl FnOnce(f32) -> PureResult<()>,
+    ) -> PureResult<f32> {
         let features_finite = features.curvature.is_finite()
             && features.spin.is_finite()
             && features.energy.is_finite()
@@ -361,13 +374,16 @@ impl LocalLearningRateAdapter for SpectralLrAdapter {
             && raw_scale.is_finite()
             && raw_scale > 0.0;
         let clamped = if state_committed {
-            self.avg_curvature = candidate_avg_curvature;
-            self.avg_spin = candidate_avg_spin;
-            self.avg_energy = candidate_avg_energy;
             raw_scale.clamp(self.min_scale, self.max_scale)
         } else {
             1.0
         };
+        apply(clamped)?;
+        if state_committed {
+            self.avg_curvature = candidate_avg_curvature;
+            self.avg_spin = candidate_avg_spin;
+            self.avg_energy = candidate_avg_energy;
+        }
         emit_tensor_op("spectral_lr_scale", &[1, 5], &[1, 1]);
         emit_tensor_op_meta("spectral_lr_scale", || {
             serde_json::json!({
@@ -401,7 +417,27 @@ impl LocalLearningRateAdapter for SpectralLrAdapter {
                 "max_scale": finite_meta_f32(self.max_scale),
             })
         });
-        clamped
+        Ok(clamped)
+    }
+}
+
+impl LocalLearningRateAdapter for SpectralLrAdapter {
+    fn sheet_hint(&self) -> usize {
+        self.sheet_hint
+    }
+
+    fn scale_factor(&mut self, parameter: &str, features: &SpectralFeatureSample) -> f32 {
+        self.try_scale(parameter, features, |_| Ok(()))
+            .expect("no-op update cannot fail")
+    }
+
+    fn try_step(
+        &mut self,
+        parameter: &str,
+        features: &SpectralFeatureSample,
+        apply: &mut dyn FnMut(f32) -> PureResult<()>,
+    ) -> PureResult<()> {
+        self.try_scale(parameter, features, apply).map(|_| ())
     }
 
     fn on_global_scale(&mut self, factor: f32) {

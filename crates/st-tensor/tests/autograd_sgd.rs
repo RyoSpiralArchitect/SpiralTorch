@@ -11,6 +11,27 @@ fn seed(parameter: &AutogradTensor, values: &[f32]) {
 }
 
 #[test]
+fn returned_parameters_are_live_handles_after_exactly_one_step() {
+    let x = variable(&[1.]);
+    let y = variable(&[-1.]);
+    let mut opt = AutogradSgd::new(vec![x.clone(), y.clone()], 0.25).unwrap();
+    seed(&x, &[1.]);
+    assert!(opt.step_and_parameters().is_err());
+    assert_eq!(opt.parameter(0).unwrap().id(), x.id());
+    seed(&y, &[-2.]);
+    let next = opt.step_and_parameters().unwrap();
+    assert_eq!(next.len(), 2);
+    for (i, p) in next.iter().enumerate() {
+        assert_eq!(p.id(), opt.parameter(i).unwrap().id());
+        assert!(p.grad().is_none());
+    }
+    assert_eq!(next[0].value().data(), &[0.75]);
+    assert_eq!(next[1].value().data(), &[-0.5]);
+    assert_eq!(x.value().data(), &[1.]);
+    assert_eq!(y.value().data(), &[-1.]);
+}
+
+#[test]
 fn updates_all_leaves_without_changing_old_graphs_or_gradients() {
     let x = variable(&[1.0, -2.0]);
     let bias = variable(&[0.0]);

@@ -7,7 +7,9 @@ use crate::pair_bias::softplus_gain as gain;
 use thiserror::Error;
 
 mod encoder;
+mod interior;
 pub use encoder::{BallEncoderSpec, BallEncoderVjp};
+pub use interior::clip_chart_rows;
 mod metric_pair;
 mod odd;
 pub use metric_pair::{metric_pair_vjp, poincare_vjp, MetricPairVjp};

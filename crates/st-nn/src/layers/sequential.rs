@@ -370,7 +370,15 @@ impl Module for Sequential {
         Ok(state)
     }
 
+    fn validate_state_dict(&self, state: &HashMap<String, Tensor>) -> PureResult<()> {
+        for layer in &self.layers {
+            layer.validate_state_dict(state)?;
+        }
+        Ok(())
+    }
+
     fn load_state_dict(&mut self, state: &HashMap<String, Tensor>) -> PureResult<()> {
+        self.validate_state_dict(state)?;
         self.last_forward.get_mut().take();
         for layer in &mut self.layers {
             layer.load_state_dict(state)?;

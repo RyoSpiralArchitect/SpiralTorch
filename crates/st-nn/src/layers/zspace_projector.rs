@@ -12,8 +12,8 @@ use st_frac::zspace::{
 };
 use st_frac::FracBackend;
 use st_tensor::{
-    emit_tensor_op, emit_tensor_op_meta, LanguageWaveEncoder, OpenCartesianTopos, RewriteMonad,
-    TensorBiome,
+    emit_tensor_op, emit_tensor_op_meta, LanguageWaveEncoder, Layout, OpenCartesianTopos,
+    RewriteMonad, TensorBiome,
 };
 use thiserror::Error;
 
@@ -261,6 +261,7 @@ impl Module for ZSpaceProjector {
             );
             return Ok(input.clone());
         }
+        let input = &input.to_layout(Layout::RowMajor)?;
         let mut rewritten = input.clone();
         let monad = RewriteMonad::new(&self.topos);
         monad.rewrite_tensor("zspace_projector_forward_rewrite", &mut rewritten)?;
@@ -318,6 +319,8 @@ impl Module for ZSpaceProjector {
             return Ok(grad_output.clone());
         }
         let monad = RewriteMonad::new(&self.topos);
+        let input = &input.to_layout(Layout::RowMajor)?;
+        let grad_output = &grad_output.to_layout(Layout::RowMajor)?;
         let mut preprojected = input.clone();
         monad.rewrite_tensor("zspace_projector_backward_rewrite", &mut preprojected)?;
         let grad_saturated =
@@ -426,6 +429,62 @@ mod tests {
 
     fn observer_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::test_global_state_lock()
+    }
+
+    #[test]
+    fn layout_gate_projector_blends_same_coordinates_in_both_directions() {
+        use st_tensor::Layout::{ColMajor, RowMajor};
+        let x = Tensor::from_vec(2, 2, vec![0., 0.25, 0., 0.]).unwrap();
+        let g = Tensor::from_vec(2, 2, vec![1., -0.75, 0.5, -1.]).unwrap();
+        for strength in [0.5, 1.] {
+            let topos = demo_topos();
+            let encoder = LanguageWaveEncoder::new(topos.curvature(), 0.5).unwrap();
+            let mut projector =
+                ZSpaceProjector::new_with_strength(topos, encoder, strength).unwrap();
+            let y = projector.forward(&x).unwrap();
+            let dx = projector.backward(&x, &g).unwrap();
+            for a in [ColMajor, RowMajor] {
+                let z = x.to_layout(a).unwrap();
+                for b in [RowMajor, ColMajor] {
+                    let dy = g.to_layout(b).unwrap();
+                    let pulled = projector
+                        .backward(&z, &dy)
+                        .unwrap()
+                        .to_layout(RowMajor)
+                        .unwrap();
+                    assert_eq!(pulled.data(), dx.data());
+                }
+                assert_eq!(
+                    projector
+                        .forward(&z)
+                        .unwrap()
+                        .to_layout(RowMajor)
+                        .unwrap()
+                        .data(),
+                    y.data()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layout_gate_projector_does_not_move_a_zero_to_another_row() {
+        let topos = demo_topos();
+        let encoder = LanguageWaveEncoder::new(topos.curvature(), 0.5).unwrap();
+        let projector = ZSpaceProjector::new_with_strength(topos, encoder, 0.5).unwrap();
+        let x = Tensor::from_vec(2, 2, vec![0., 0.25, 0., 0.])
+            .unwrap()
+            .to_layout(st_tensor::Layout::ColMajor)
+            .unwrap();
+        assert_eq!(
+            projector
+                .forward(&x)
+                .unwrap()
+                .to_layout(st_tensor::Layout::RowMajor)
+                .unwrap()
+                .data()[2],
+            0.
+        );
     }
 
     #[test]

@@ -53,6 +53,7 @@ fn linear_layouts_refresh_forward_and_transposed_gradient_packs() {
                         parameter.zero_gradient();
                         if parameter.name().ends_with("::weight") {
                             parameter.load_value(&weights)?;
+                            assert_eq!(parameter.value().layout(), layout);
                         }
                         Ok(())
                     })
