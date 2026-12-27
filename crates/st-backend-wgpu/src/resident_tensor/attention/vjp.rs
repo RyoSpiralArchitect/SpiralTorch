@@ -35,8 +35,8 @@ struct VjpParams {
     flags: u32,
     query_offset: u32,
     heads: u32,
-    query_groups_x: u32,
-    key_groups_x: u32,
+    groups_x: u32,
+    row_base: u32,
     stats_offset: u32,
     query_offset_out: u32,
     key_offset_out: u32,
@@ -54,20 +54,73 @@ struct VjpParams {
 const VJP_WORKGROUP_BYTES: u32 = 2560;
 const PROJECTION_ORDER: u32 = 1 << 4;
 
-type PhaseGroups = &'static [&'static [usize]];
-const ONE_BUFFER: PhaseGroups = &[&[0, 1, 2]];
-const PER_PHASE: PhaseGroups = &[&[0], &[1], &[2]];
+#[derive(Clone, Copy)]
+struct PhaseGroups {
+    stages: &'static [&'static [usize]],
+    stripes: u32,
+}
 
-// Each pair is visited twice for statistics, once for Q and once for K/V.
-// On large Metal grids keep these phases in ordered command buffers so the
-// longest buffer covers two sweeps instead of four. No intervening host wait.
+const ONE_BUFFER: PhaseGroups = PhaseGroups {
+    stages: &[&[0, 1, 2]],
+    stripes: 1,
+};
+const PER_PHASE: PhaseGroups = PhaseGroups {
+    stages: &[&[0], &[1], &[2]],
+    stripes: 1,
+};
+const STRIPED: PhaseGroups = PhaseGroups {
+    stripes: 8,
+    ..PER_PHASE
+};
+
+struct Command {
+    indices: &'static [usize],
+    row_base: u32,
+    grids: [[u32; 2]; 3],
+}
+
+impl PhaseGroups {
+    fn commands(self, grids: [[u32; 2]; 3]) -> impl Iterator<Item = Command> {
+        self.stages.iter().flat_map(move |&indices| {
+            let stage = indices[0];
+            let [x, y] = grids[stage];
+            // For a padded 2-D rectangle, cut only between scan lines. The
+            // sole partial line stays at the end of the last command.
+            let units = if y == 1 { x } else { y };
+            let step = units.div_ceil(self.stripes);
+            (0..units).step_by(step as usize).map(move |start| {
+                let mut grids = grids;
+                let count = step.min(units - start);
+                let row_base = if y == 1 {
+                    grids[stage] = [count, 1];
+                    start
+                } else {
+                    grids[stage] = [x, count];
+                    start * x
+                };
+                Command {
+                    indices,
+                    row_base,
+                    grids,
+                }
+            })
+        })
+    }
+}
+
+// One command per phase still left a partially executed query grid on
+// virtual Metal. Bound the number of ordered buffers and split independent
+// rows only. The reductions within a row and the single queue submit stay intact.
 fn command_phases(backend: wgpu::Backend, spec: AttentionSpec) -> PhaseGroups {
     let pairs = spec
         .contexts()
         .saturating_mul(spec.queries())
         .saturating_mul(spec.keys());
-    if backend == wgpu::Backend::Metal && pairs >= 16 * 1024 {
-        PER_PHASE
+    if backend == wgpu::Backend::Metal && pairs > 2048 {
+        PhaseGroups {
+            stripes: pairs.div_ceil(2048).min(STRIPED.stripes as usize) as u32,
+            ..PER_PHASE
+        }
     } else {
         ONE_BUFFER
     }
@@ -274,6 +327,12 @@ impl VjpOutput for ResidentAttentionQkvGradients {
 }
 
 impl PackedLayout {
+    // Both grids use the device limit as their pitch whenever y > 1.
+    // In a one-line grid the pitch is immaterial.
+    fn groups_x(&self) -> u32 {
+        self.query_grid[0].max(self.key_grid[0])
+    }
+
     fn view(
         &self,
         output: &ResidentTensor,
@@ -347,8 +406,9 @@ impl ResidentTensor {
     /// Gradients have the logical input shapes; reducing a broadcast back to its
     /// source remains explicit. Causal future pairs have zero gradient.
     ///
-    /// This recomputes normalization in three GPU passes and submits once, with
-    /// no host readback, CPU fallback, float atomics or retained probability
+    /// Three logical GPU phases share one queue submission. Metal can encode
+    /// independent row ranges separately. There is no host readback, CPU
+    /// fallback, float atomics or retained probability
     /// matrix. Extended-exponent accumulation avoids avoidable f32 intermediate
     /// overflow; it is not IEEE f64 or a claim of bitwise oracle equivalence.
     /// Returned immutable views survive subsequent forwards/pullbacks. A failed
@@ -374,7 +434,7 @@ impl ResidentTensor {
             z_bias,
             pair_bias,
             command_phases,
-            |_, pass, grid| coverage::issue(pass, grid),
+            |_, pass, grid, _| coverage::issue(pass, grid),
         )
     }
 
@@ -406,7 +466,7 @@ impl ResidentTensor {
             z_bias,
             pair_bias,
             command_phases,
-            |_, pass, grid| coverage::issue(pass, grid),
+            |_, pass, grid, _| coverage::issue(pass, grid),
         )
     }
 
@@ -421,7 +481,7 @@ impl ResidentTensor {
         z_bias: Option<&Self>,
         pair_bias: Option<&Self>,
         schedule: impl FnOnce(wgpu::Backend, AttentionSpec) -> PhaseGroups,
-        mut dispatch: impl FnMut(usize, &mut wgpu::ComputePass<'_>, [u32; 2]),
+        mut dispatch: impl FnMut(usize, &mut wgpu::ComputePass<'_>, [u32; 2], u32),
     ) -> Result<G, TensorError> {
         let spec = AttentionSpec::new(
             self.layout.shape(),
@@ -484,39 +544,34 @@ impl ResidentTensor {
             AttentionMask::None => (0, 0),
             AttentionMask::Causal { query_offset } => (4, query_offset as u32),
         };
-        let params = runtime::upload_slice(
-            gpu,
-            "attention.vjp.params",
-            &[VjpParams {
-                contexts: spec.contexts() as u32,
-                queries: spec.queries() as u32,
-                keys: spec.keys() as u32,
-                head_dim: spec.head_dim() as u32,
-                scale,
-                flags: u32::from(z_bias.is_some())
-                    | (u32::from(pair_bias.is_some()) << 1)
-                    | causal
-                    | (u32::from(key_tile(spec) == 8) << 3)
-                    | writes.flags,
-                query_offset,
-                heads: spec.query_shape()[1] as u32,
-                query_groups_x: packed.query_grid[0],
-                key_groups_x: packed.key_grid[0],
-                stats_offset: writes.stats as u32,
-                query_offset_out: writes.qkv[0] as u32,
-                key_offset_out: writes.qkv[1] as u32,
-                value_offset_out: writes.qkv[2] as u32,
-                z_offset_out: packed.offsets[3] as u32,
-                pair_offset_out: packed.offsets[4] as u32,
-                query: views[0],
-                key: views[1],
-                value: views[2],
-                z_bias: views[3],
-                pair_bias: views[4],
-                upstream: views[5],
-            }],
-            wgpu::BufferUsages::UNIFORM,
-        )?;
+        let params = VjpParams {
+            contexts: spec.contexts() as u32,
+            queries: spec.queries() as u32,
+            keys: spec.keys() as u32,
+            head_dim: spec.head_dim() as u32,
+            scale,
+            flags: u32::from(z_bias.is_some())
+                | (u32::from(pair_bias.is_some()) << 1)
+                | causal
+                | (u32::from(key_tile(spec) == 8) << 3)
+                | writes.flags,
+            query_offset,
+            heads: spec.query_shape()[1] as u32,
+            groups_x: packed.groups_x(),
+            row_base: 0,
+            stats_offset: writes.stats as u32,
+            query_offset_out: writes.qkv[0] as u32,
+            key_offset_out: writes.qkv[1] as u32,
+            value_offset_out: writes.qkv[2] as u32,
+            z_offset_out: packed.offsets[3] as u32,
+            pair_offset_out: packed.offsets[4] as u32,
+            query: views[0],
+            key: views[1],
+            value: views[2],
+            z_bias: views[3],
+            pair_bias: views[4],
+            upstream: views[5],
+        };
         let kernels = self
             .device
             .0
@@ -529,37 +584,46 @@ impl ResidentTensor {
             1,
             wgpu::BufferUsages::STORAGE,
         )?;
-        let buffers = [
-            self.values(),
-            keys.values(),
-            values.values(),
-            z_bias.map_or(&dummy, Self::values),
-            pair_bias.map_or(&dummy, Self::values),
-            upstream.values(),
-            output.values(),
-            &coverage.flags,
-            &params,
-        ];
-        let binding = gpu.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("attention.vjp"),
-            layout: &kernels.layout,
-            entries: &buffers
-                .into_iter()
-                .enumerate()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect::<Vec<_>>(),
-        });
         let phases = schedule(self.device.runtime().adapter_info().backend, spec);
-        let mut prefix = Vec::with_capacity(phases.len() - 1);
-        for (chunk, indices) in phases.iter().enumerate() {
+        let mut prefix = Vec::new();
+        for (chunk, command) in phases.commands(grids).enumerate() {
             if chunk != 0 {
                 prefix.push(encoder.finish());
                 encoder = gpu.create_command_encoder(&Default::default());
             }
-            for &index in *indices {
+            let uniform = runtime::upload_slice(
+                gpu,
+                "attention.vjp.params",
+                &[VjpParams {
+                    row_base: command.row_base,
+                    ..params
+                }],
+                wgpu::BufferUsages::UNIFORM,
+            )?;
+            let buffers = [
+                self.values(),
+                keys.values(),
+                values.values(),
+                z_bias.map_or(&dummy, Self::values),
+                pair_bias.map_or(&dummy, Self::values),
+                upstream.values(),
+                output.values(),
+                &coverage.flags,
+                &uniform,
+            ];
+            let binding = gpu.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("attention.vjp"),
+                layout: &kernels.layout,
+                entries: &buffers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                        binding: binding as u32,
+                        resource: buffer.as_entire_binding(),
+                    })
+                    .collect::<Vec<_>>(),
+            });
+            for &index in command.indices {
                 if rows[index] == 0 {
                     continue;
                 }
@@ -569,7 +633,7 @@ impl ResidentTensor {
                 });
                 pass.set_pipeline(&kernels.pipelines[index]);
                 pass.set_bind_group(0, &binding, &[]);
-                dispatch(index, &mut pass, grids[index]);
+                dispatch(index, &mut pass, command.grids[index], command.row_base);
             }
         }
         coverage.finish(&self.device, &mut encoder);

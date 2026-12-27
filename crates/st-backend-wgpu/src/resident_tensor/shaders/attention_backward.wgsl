@@ -18,8 +18,8 @@ struct VjpParams {
     flags: u32,
     query_offset: u32,
     heads: u32,
-    query_groups_x: u32,
-    key_groups_x: u32,
+    groups_x: u32,
+    row_base: u32,
     stats_offset: u32,
     query_offset_out: u32,
     key_offset_out: u32,
@@ -157,7 +157,7 @@ fn compute_pair(context: u32, query: u32, key: u32, lane: u32, with_dp: bool, re
 ATTENTION_COVERAGE
 @compute @workgroup_size(VJP_LANES)
 fn statistics(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let row = group.y * params.query_groups_x + group.x;
+    let row = params.row_base + group.y * params.groups_x + group.x;
     if (row >= params.contexts * params.queries) { return; }
     let context = row / params.queries;
     let query = row % params.queries;
@@ -222,7 +222,7 @@ fn gradient_base(row: u32, context: u32, position: u32) -> u32 {
 
 @compute @workgroup_size(VJP_LANES)
 fn query_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let row = group.y * params.query_groups_x + group.x;
+    let row = params.row_base + group.y * params.groups_x + group.x;
     if (row >= params.contexts * params.queries) { return; }
     let context = row / params.queries;
     let query = row % params.queries;
@@ -255,7 +255,7 @@ fn query_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoca
 
 @compute @workgroup_size(VJP_LANES)
 fn key_value_pullback(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let row = group.y * params.key_groups_x + group.x;
+    let row = params.row_base + group.y * params.groups_x + group.x;
     if (row >= params.contexts * params.keys) { return; }
     let context = row / params.keys;
     let key = row % params.keys;

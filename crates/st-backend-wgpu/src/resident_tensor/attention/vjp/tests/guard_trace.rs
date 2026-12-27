@@ -127,6 +127,32 @@ pub(super) fn observe(
 }
 
 #[test]
+fn partial_query_progress_rejects_without_a_numeric_flag() {
+    let mut words = [0u32; 18];
+    words[0] = INVALID_TENSOR_FLAG;
+    words[6..10].copy_from_slice(&[0x72727070, 0xe1c7c050, 0x1ffe1fdf, u32::MAX]);
+    words[10..14].fill(u32::MAX);
+    assert_eq!(
+        words[6..10].iter().map(|x| x.count_zeros()).sum::<u32>(),
+        45
+    );
+    let raw = words
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let detail = snapshot_detail(&raw, 128, false, false).unwrap();
+    assert!(detail.contains("status=rejected sticky=0x0 invalid_bit=false duplicate_bit=false"));
+    assert!(detail.contains(
+        "pending_stats=[0, 0, 0, 0] pending_query=[72727070, e1c7c050, 1ffe1fdf, ffffffff]"
+    ));
+    assert!(detail.contains("pending_key_value=[ffffffff, ffffffff, ffffffff, ffffffff]"));
+    assert!(matches!(
+        TensorReadback::decode(&raw, 0, 18),
+        Err(TensorError::NonFinite)
+    ));
+}
+
+#[test]
 fn first_snapshot_distinguishes_unpublished_rejected_and_unknown() {
     let mut raw = vec![0; 4 * (1 + word_count(128, false, false))];
     for (guard, status) in [
@@ -181,6 +207,33 @@ fn omission_needs_both_rejection_and_the_exact_pending_stage() {
             raw[offset] ^= 1;
         }
     }
+}
+
+// A single interior fault must survive all later stripes. Check both the
+// published rejection and its exact cause, including unaffected stages.
+pub(super) fn check_striped_rejection(
+    output: &ResidentTensor,
+    flags: &wgpu::Buffer,
+    sticky: u32,
+    pending_queries: u32,
+) {
+    let mut observed = false;
+    let result = capture(output, flags, 6, true, true, |raw| {
+        let mut expected = [0u32; 11];
+        expected[0] = INVALID_TENSOR_FLAG;
+        expected[1] = sticky;
+        expected[3] = pending_queries;
+        assert!(
+            raw.iter()
+                .copied()
+                .eq(expected.into_iter().flat_map(u32::to_le_bytes)),
+            "{:?}",
+            snapshot_detail(raw, 6, true, true)
+        );
+        observed = true;
+    });
+    assert!(matches!(result, Err(TensorError::NonFinite)));
+    assert!(observed);
 }
 
 // The existing negative control omits one whole stage over six logical rows.
