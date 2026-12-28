@@ -5,6 +5,7 @@ import ast
 from collections import Counter
 import importlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -79,7 +80,7 @@ def child_start(directory, admission_sha256, pid):
             or worker.get("admission_sha256") != admission_sha256
             or not contract.is_hash(worker.get("invocation_sha256"))):
         raise ValueError("invalid inference child or parent identity")
-    return {"pid": pid, "admission_sha256": admission_sha256, "directory": directory.name,
+    return {"pid": pid, "parent_pid": worker["pid"], "admission_sha256": admission_sha256, "directory": directory.name,
             "invocation_sha256": worker["invocation_sha256"],
             "input_sha256": artifacts.sha256(directory / "input.json")}
 
@@ -104,7 +105,11 @@ def child_worker(output, wheel, source, admission_path, admission_sha256, input_
         start = child_start(output, admission_sha256, record["pid"])
         contract.save(output / "child-start.json", start)
         record["start_sha256"] = contract.digest(start)
-        if start["input_sha256"] != input_sha256:
+        if start["parent_pid"] != os.getppid():
+            raise ValueError("unexpected inference parent PID")
+        incoming = sys.stdin.read(evidence.MAX_FILE + 1)
+        if (start["input_sha256"] != input_sha256 or len(incoming) > evidence.MAX_FILE
+                or replay.hashlib.sha256(incoming.encode("utf-8")).hexdigest() != input_sha256):
             raise ValueError("retained inference input differs from parent stdin")
         replay.install_import_guards(record["foreign_import_attempts"])
         sys.addaudithook(setup.audit)
@@ -123,7 +128,13 @@ def child_worker(output, wheel, source, admission_path, admission_sha256, input_
                 raise RuntimeError("undeclared nested qualification process")
         sys.addaudithook(reject_spawn)
         namespace = {"__name__": "__main__"}
-        exec(compile(source, "<qualified-fresh-inference>", "exec"), namespace)
+        # Feed the exact checked text to the original json.load(sys.stdin).
+        original_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO(incoming)
+            exec(compile(source, "<qualified-fresh-inference>", "exec"), namespace)
+        finally:
+            sys.stdin = original_stdin
         after = artifacts.installed_identity(admission["wheels"]["macos"])
         runtime = runtime_identity(st)
         replay.require_native_runtime(record["foreign_import_attempts"], setup_count)
@@ -144,6 +155,7 @@ def child_worker(output, wheel, source, admission_path, admission_sha256, input_
 class QualifiedChildren(replay.GuardedChildren):
     def __init__(self, output, wheel, source, native, record, admission_path, admission_sha256, package):
         super().__init__(output, wheel, source, native, record)
+        record["inference_outputs"] = []
         self.admission_path, self.admission_sha256, self.package = admission_path, admission_sha256, package
 
     def before_child(self, directory, input_text):
@@ -174,7 +186,8 @@ class QualifiedChildren(replay.GuardedChildren):
         directory = self.output / self.record["child_runs"][-1]["directory"]
         # Failed streams are retained by the base guard. Successful streams are
         # retained here before the original test compares its inference output.
-        evidence.raw_save(directory / "stdout.log", result.stdout)
+        receipt = evidence.raw_save(directory / "stdout.log", result.stdout)
+        self.record["inference_outputs"].append(receipt)
         evidence.raw_save(directory / "stderr.log", result.stderr)
         return result
 
@@ -434,7 +447,8 @@ def verify_round_payload(directory, index, admission, package, *, archived=False
         events = verify_retained(location / "retained", required)
         verify_short(position, events)
     verify_long(directory / "test-09/long")
-    if len(record.get("child_runs", [])) != 4:
+    if (len(record.get("child_runs", [])) != 4 or type(record.get("inference_outputs")) is not list
+            or len(record["inference_outputs"]) != 4):
         raise ValueError("four fresh inference audits are required")
     tree = ast.parse((ROOT / contract.STUDY).read_text())
     source = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
@@ -462,7 +476,11 @@ def verify_round_payload(directory, index, admission, package, *, archived=False
                 or not runtime_valid(qualified.get("runtime"), native)):
             raise ValueError("fresh inference identity/audit differs")
         contract.read(child_dir / "input.json")
-        contract.read(child_dir / "stdout.log")
+        stdout = child_dir / "stdout.log"
+        receipt = {"sha256": artifacts.sha256(stdout), "bytes": stdout.stat().st_size}
+        if contract.encoded(record["inference_outputs"][index]) != contract.encoded(receipt):
+            raise ValueError("inference stdout differs from the parent's observed output")
+        contract.read(stdout)
         if (child_dir / "stderr.log").stat().st_size != 0:
             raise ValueError("unexpected inference stderr")
     if any(path.is_symlink() for path in directory.rglob("*")):

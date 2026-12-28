@@ -2,6 +2,7 @@
 import ast
 from contextlib import ExitStack
 import copy
+from io import StringIO
 from pathlib import Path
 import sys
 import tempfile
@@ -63,16 +64,20 @@ def fake_children(directory, record, admission, package):
                      qualification=dict(admission_sha256=c.digest(admission), package=package,
                                         runtime=runtime(record["native_library"])), **audit)
         c.save(location / "input.json", {"synthetic": True})
-        pid = c.read(directory / "worker-start.json")["pid"] + index + 1
-        start = dict(pid=pid, admission_sha256=c.digest(admission), directory=location.name,
+        parent_pid = c.read(directory / "worker-start.json")["pid"]
+        pid = parent_pid + index + 1
+        start = dict(pid=pid, parent_pid=parent_pid, admission_sha256=c.digest(admission), directory=location.name,
                      invocation_sha256=record["invocation_sha256"],
                      input_sha256=runner.artifacts.sha256(location / "input.json"))
         row["input_sha256"] = start["input_sha256"]
         child.update(pid=pid, start_sha256=c.digest(start))
         for name, value in (("parent-result.json", row), ("child-result.json", child),
-                            ("child-start.json", start), ("stdout.log", {"synthetic": True})):
+                            ("child-start.json", start), ("stdout.log", {"synthetic": True, "child": index})):
             c.save(location / name, value)
         (location / "stderr.log").write_bytes(b"")
+        stdout = location / "stdout.log"
+        record.setdefault("inference_outputs", []).append(
+            dict(bytes=stdout.stat().st_size, sha256=runner.artifacts.sha256(stdout)))
         record["child_runs"].append(row)
 
 
@@ -301,6 +306,27 @@ class EvidenceOffline(unittest.TestCase):
                     with self.assertRaises((ValueError, FileNotFoundError)):
                         runner.verify_round_payload(root, 0, admission, package, archived=True)
 
+    def test_swapped_stdout_and_changed_parent_pid_cannot_be_sealed(self):
+        admission = fabricated_admission()
+        package = c.expected_installed_identity(admission["wheels"]["macos"])
+        for defect in ("stdout", "parent_pid"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "round"
+                fake_round(root, admission, package)
+                runner.verify_round_payload(root, 0, admission, package)
+                if defect == "stdout":
+                    a, b = [root / f"children/{n:04d}/stdout.log" for n in (0, 1)]
+                    first, second = a.read_bytes(), b.read_bytes()
+                    self.assertNotEqual(first, second)
+                    a.write_bytes(second)
+                    b.write_bytes(first)
+                else:
+                    start = root / "worker-start.json"
+                    start.write_bytes(c.encoded(dict(c.read(start), pid=42)))
+                for archived in (False, True):
+                    with self.subTest(archived=archived), self.assertRaises(ValueError):
+                        runner.verify_round_payload(root, 0, admission, package, archived=archived)
+
     def test_parent_input_cannot_be_replaced_before_the_child_starts(self):
         admission = fabricated_admission()
         package = c.expected_installed_identity(admission["wheels"]["macos"])
@@ -497,12 +523,13 @@ class WorkerOffline(unittest.TestCase):
                 self.assertFalse((directory / "local-metal.result.json").exists())
 
     def test_fresh_child_checks_package_and_keeps_postlude_failures(self):
-        for defect in ("none", "package", "input"):
+        for defect in ("none", "package", "input", "stdin", "ppid"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
                 parent = Path(temporary)
                 root = parent / "children/0000"
                 admission, package = fabricated_admission(), {"synthetic": True}
-                c.save(parent / "worker-start.json", dict(pid=runner.os.getpid() + 1,
+                ppid = runner.os.getppid() if defect != "ppid" else runner.os.getpid() + 1
+                c.save(parent / "worker-start.json", dict(pid=ppid,
                        admission_sha256=c.digest(admission), invocation_sha256="b" * 64))
                 native = {"filename": "spiraltorch.abi3.so", "sha256": "d" * 64}
                 record = {}
@@ -517,6 +544,8 @@ class WorkerOffline(unittest.TestCase):
                 bootstrap = guard.child_bootstrap(root)
                 module = SimpleNamespace(run_path=lambda _: {"child_worker": runner.child_worker})
                 stack.enter_context(patch.dict(sys.modules, {"runpy": module}))
+                incoming = '{"synthetic":true}' + (" " if defect == "stdin" else "")
+                stack.enter_context(patch.object(sys, "stdin", StringIO(incoming)))
                 stack.enter_context(patch.object(runner, "preflight", return_value=(admission, package)))
                 stack.enter_context(patch.object(runner.replay, "install_import_guards"))
                 stack.enter_context(patch.object(runner.replay, "require_native_runtime"))
@@ -527,7 +556,7 @@ class WorkerOffline(unittest.TestCase):
                 stack.enter_context(patch.object(runner.artifacts, "installed_identity",
                                                  return_value={} if defect == "package" else package))
                 if defect != "none":
-                    message = "postlude differs" if defect == "package" else "parent stdin"
+                    message = {"package": "postlude differs", "ppid": "parent PID"}.get(defect, "parent stdin")
                     with self.assertRaisesRegex(ValueError, message):
                         exec(bootstrap, {})
                 else:
@@ -538,6 +567,23 @@ class WorkerOffline(unittest.TestCase):
                 self.assertEqual(result["outcome"], "no_foreign_ml_observed" if defect == "none" else "execution_error")
                 self.assertFalse(result["release_ready"])
                 self.assertEqual(result["source_sha256"], runner.replay.hashlib.sha256(b"pass").hexdigest())
+
+    def test_successful_output_receipts_follow_the_actual_parent_streams(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = {}
+            children = runner.QualifiedChildren(root, "unused", "pass", {}, record, "unused", "a" * 64, {})
+            for index, stdout in enumerate(('{"artifact_id": null}\n', '{"artifact_id": "test"}\n')):
+                directory = root / "children" / f"{index:04d}"
+                directory.mkdir()
+                record["child_runs"].append({"directory": f"children/{index:04d}"})
+                result = SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+                with patch.object(runner.replay.GuardedChildren, "run", return_value=result):
+                    self.assertIs(children.run([]), result)
+                expected = result.stdout.encode("utf-8")
+                self.assertEqual((directory / "stdout.log").read_bytes(), expected)
+                self.assertEqual(record["inference_outputs"][index],
+                                 dict(sha256=runner.replay.hashlib.sha256(expected).hexdigest(), bytes=len(expected)))
 
     def test_failed_child_streams_are_not_overwritten(self):
         with tempfile.TemporaryDirectory() as temporary:
