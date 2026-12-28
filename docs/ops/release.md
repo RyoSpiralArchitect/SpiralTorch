@@ -350,10 +350,14 @@ match to the already published wheels can also pass without uploading.
 For a new release, require an absent version in a consistent PyPI project
 listing **and** a direct HTTP 404 from its version-specific JSON endpoint.
 Stop on disagreement, an ambiguous response, or `existing_verified=true`.
+Set `REVIEWED_MAIN_SHA` to the full 40-character commit you have reviewed.
+Use that same value for both the dry-run and publication; do not substitute
+a fresh branch lookup if main moves while approval is pending.
 
 ```bash
 python scripts/run_pypi_publish_from_release.py \
   --version "$VERSION" \
+  --expected-main-sha "${REVIEWED_MAIN_SHA:?set the reviewed commit}" \
   --publish-method dry-run \
   --watch
 ```
@@ -416,6 +420,7 @@ is still unused. Never retry a failed upload from this section.
 ```bash
 python scripts/run_pypi_publish_from_release.py \
   --version "$VERSION" \
+  --expected-main-sha "${REVIEWED_MAIN_SHA:?set the reviewed commit}" \
   --publish-method token \
   --no-skip-existing \
   --watch
@@ -476,8 +481,10 @@ Keep the failed run as evidence and use the verification-only workflow above.
 
 Select this alternative **before** any upload, not after a failed workflow.
 The local uploader checks a private copy against the original digests after
-the prompt and uses the same pins for post-upload verification. It does not
-share the GitHub Actions lock. Never start multiple uploaders.
+the prompt and uses those same pins for the PyPI JSON comparison and a
+hash-required, wheel-only test install from the public index. Unlike the
+Actions verifier, it does not independently check the full Simple API file
+list. It does not share the GitHub Actions lock. Never start multiple uploaders.
 Apply the same qualification, signature, dry-run and review requirements.
 Download the release payload into a fresh empty directory and require exactly
 three distinct top-level wheels matching the signed manifest. Stop if any
