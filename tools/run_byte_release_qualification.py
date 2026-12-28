@@ -388,11 +388,15 @@ def verify_long(directory):
     expected.update(f"split-{cursor}/{name}.json" for cursor in (1, 64)
                     for name in ("first-report", "first-checkpoint", "resumed-report", "resumed-checkpoint"))
     if (result.get("schema") != long_resume.PROFILE or result.get("status") != "passed"
-            or result.get("stage") != "complete" or result.get("updates") != 128
+            or result.get("stage") != "complete" or type(result.get("updates")) is not int
+            or result["updates"] != long_resume.UPDATES
             or result.get("request_sha256") != long_resume.REQUEST_SHA256
-            or result.get("splits") != [1, 64] or result.get("release_ready") is not False
+            or contract.encoded(result.get("splits")) != contract.encoded(list(long_resume.SPLITS))
+            or result.get("release_ready") is not False
             or type(result.get("files")) is not dict or set(result["files"]) != expected):
         raise ValueError("long study is incomplete")
+    if {p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()} != expected | {"result.json"}:
+        raise ValueError("unexpected long study file inventory")
     for name, entry in result["files"].items():
         path = directory / name
         if (type(entry.get("bytes")) is not int or not 0 <= entry["bytes"] <= evidence.MAX_FILE
@@ -401,7 +405,13 @@ def verify_long(directory):
             raise ValueError("long study evidence changed")
     raw = (directory / "request.json").read_bytes()
     ordinary = (directory / "ordinary-report.json").read_bytes()
-    long_resume.validate_completed_report(ordinary, raw)
+    completed = long_resume.validate_completed_report(ordinary, raw)
+    request = long_resume.protocol.decode_json(raw)
+    for cursor in (*long_resume.SPLITS, long_resume.UPDATES):
+        stem = "full" if cursor == long_resume.UPDATES else f"split-{cursor}/first"
+        long_resume.validate_boundary((directory / f"{stem}-report.json").read_bytes(),
+                                      (directory / f"{stem}-checkpoint.json").read_bytes(),
+                                      cursor, request, completed)
     for path in ("full-report.json", "split-1/resumed-report.json", "split-64/resumed-report.json"):
         long_resume.require_exact(ordinary, (directory / path).read_bytes(), path)
     for path in ("split-1/resumed-checkpoint.json", "split-64/resumed-checkpoint.json"):
@@ -447,7 +457,9 @@ def verify_round_payload(directory, index, admission, package, *, archived=False
         events = verify_retained(location / "retained", required)
         verify_short(position, events)
     verify_long(directory / "test-09/long")
-    if (len(record.get("child_runs", [])) != 4 or type(record.get("inference_outputs")) is not list
+    if ({p.name for p in (directory / "children").iterdir()} != {f"{i:04d}" for i in range(4)}
+            or type(record.get("child_runs")) is not list or len(record["child_runs"]) != 4
+            or type(record.get("inference_outputs")) is not list
             or len(record["inference_outputs"]) != 4):
         raise ValueError("four fresh inference audits are required")
     tree = ast.parse((ROOT / contract.STUDY).read_text())
@@ -461,6 +473,9 @@ def verify_round_payload(directory, index, admission, package, *, archived=False
                 or row.get("child_outcome") != "no_foreign_ml_observed"):
             raise ValueError("child coverage differs")
         child_dir = directory / row["directory"]
+        if {p.name for p in child_dir.iterdir()} != {"child-start.json", "child-result.json", "parent-result.json",
+                                                     "input.json", "stdout.log", "stderr.log"}:
+            raise ValueError("fresh inference file inventory differs")
         child = contract.read(child_dir / "child-result.json")
         qualified = child.get("qualification", {})
         if (contract.encoded(contract.read(child_dir / "parent-result.json")) != contract.encoded(row)

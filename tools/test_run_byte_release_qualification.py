@@ -309,7 +309,7 @@ class EvidenceOffline(unittest.TestCase):
     def test_swapped_stdout_and_changed_parent_pid_cannot_be_sealed(self):
         admission = fabricated_admission()
         package = c.expected_installed_identity(admission["wheels"]["macos"])
-        for defect in ("stdout", "parent_pid"):
+        for defect in ("stdout", "parent_pid", "directory", "extra"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary) / "round"
                 fake_round(root, admission, package)
@@ -320,6 +320,10 @@ class EvidenceOffline(unittest.TestCase):
                     self.assertNotEqual(first, second)
                     a.write_bytes(second)
                     b.write_bytes(first)
+                elif defect == "directory":
+                    (root / "children/0004").mkdir()
+                elif defect == "extra":
+                    (root / "children/0000/foreign.json").write_bytes(b"{}")
                 else:
                     start = root / "worker-start.json"
                     start.write_bytes(c.encoded(dict(c.read(start), pid=42)))
@@ -374,6 +378,26 @@ class EvidenceOffline(unittest.TestCase):
                 with self.assertRaises((ValueError, AssertionError, FileNotFoundError)):
                     runner.verify_retained(root, {"query_losses": 1})
 
+    def test_long_rejects_mislabelled_boundaries_even_if_file_table_was_rebuilt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "long"
+            runner.long_resume.exercise(FakeStudy().client(), root)
+            original = c.read(root / "result.json")
+            for name in ("first-checkpoint.json", "first-report.json"):
+                key = "split-64/" + name
+                saved = (root / key).read_bytes()
+                for defect in ("split", "request"):
+                    modified = (root / "split-1" / name).read_bytes() if defect == "split" else c.encoded(
+                        dict(c.read(root / key), request_sha256="b" * 64))
+                    (root / key).write_bytes(modified)
+                    record = copy.deepcopy(original)
+                    record["files"][key] = dict(bytes=len(modified), sha256=runner.artifacts.sha256(root / key))
+                    (root / "result.json").write_bytes(c.encoded(record))
+                    with self.subTest(name=name, defect=defect), self.assertRaises(ValueError):
+                        runner.verify_long(root)
+                    (root / key).write_bytes(saved)
+                (root / "result.json").write_bytes(c.encoded(original))
+
     def test_long_verifier_requires_all_boundaries_and_original_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "long"
@@ -381,6 +405,7 @@ class EvidenceOffline(unittest.TestCase):
             runner.verify_long(root)
             original = c.read(root / "result.json")
             for mutate in (lambda r: r["files"].pop("split-1/first-checkpoint.json"),
+                           lambda r: r.update(updates=128.0), lambda r: r.update(splits=[True, 64]),
                            lambda r: r.update(updates=127), lambda r: r.update(splits=[64, 1]),
                            lambda r: r.update(request_sha256="0" * 64)):
                 bad = copy.deepcopy(original)

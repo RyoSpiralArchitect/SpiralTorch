@@ -33,13 +33,23 @@ def fabricated_report():
                 gradient_clip=long.clipping.recipe(request), cases=cases)
 
 
+def fake_cases(cursor):
+    history = [dict(revision=i, ce=5.0 - i / 128) for i in range(1, cursor + 1)]
+    validation = [dict(revision=i, batch_losses=[4.0]) for i in (0, 64, 128) if i <= cursor]
+    return [dict(name=name, training=history, validation=validation,
+                 model_json=json.dumps(dict(fake_only=True, attempted_revision=str(cursor))))
+            for name in long.CASE_NAMES]
+
+
 class FakeCheckpoint:
     def __init__(self, cursor, changed=False):
         self.completed_updates = cursor
         self.changed = changed
 
     def to_json(self):
-        return json.dumps({"fake_only": True, "cursor": self.completed_updates, "changed": self.changed})
+        return json.dumps(dict(schema="spiraltorch.byte_corpus.checkpoint.v10", request_sha256=long.REQUEST_SHA256,
+                               completed_updates=self.completed_updates, cases=fake_cases(self.completed_updates),
+                               fake_only=True, changed=self.changed))
 
 
 class FakeStudy:
@@ -61,14 +71,16 @@ class FakeStudy:
         if self.defect == "execution_error" and resume is not None:
             raise RuntimeError("synthetic execution failure")
         cursor = 128 if cursor is None else cursor
-        report = self.report if cursor == 128 else json.dumps({"fake_partial": cursor})
+        report = self.report if cursor == 128 else json.dumps(dict(
+            schema="spiraltorch.byte_corpus.partial.v10", request_sha256=self.request_sha256,
+            cases=fake_cases(cursor), fake_only=True))
         if self.defect == "report" and resume is not None:
             report += " "
         return SimpleNamespace(report_json=report,
                                checkpoint=FakeCheckpoint(cursor, self.defect == "checkpoint" and resume is not None))
 
     def checkpoint_from_json(self, raw):
-        cursor = json.loads(raw)["cursor"]
+        cursor = json.loads(raw)["completed_updates"]
         self.calls.append(("load", cursor))
         return FakeCheckpoint(cursor)
 
@@ -192,6 +204,53 @@ class LongResumeOffline(unittest.TestCase):
                 self.assertEqual(len(raw), record["bytes"])
             with self.assertRaises(FileExistsError):
                 long.exercise(study.client(), output)
+
+    def test_boundary_checks_each_embedded_clock_and_history(self):
+        study = FakeStudy()
+        segment = study.advance_wgpu(1)
+        request = long.protocol.decode_json(long.request_bytes())
+        completed = long.protocol.decode_json(study.report)
+        for defect in ("cursor", "case", "clock", "training", "validation", "prefix"):
+            checkpoint = json.loads(segment.checkpoint.to_json())
+            report = json.loads(segment.report_json)
+            saved = checkpoint["cases"][1]
+            if defect == "cursor":
+                checkpoint["completed_updates"] = True
+            elif defect == "case":
+                saved["name"] = "plain"
+            elif defect == "clock":
+                saved["model_json"] = '{"attempted_revision":"64"}'
+            elif defect == "training":
+                saved["training"][0]["ce"] += .25
+            elif defect == "validation":
+                saved["validation"][0]["batch_losses"][0] += .25
+            else:
+                report["cases"][0]["training"][0]["revision"] = True
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                long.validate_boundary(json.dumps(report), json.dumps(checkpoint), 1, request, completed)
+
+    def test_replacing_checkpoint_before_or_after_restore_cannot_pass(self):
+        for timing in ("after", "before"):
+            with self.subTest(timing=timing), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / "long"
+                study = FakeStudy()
+                original = long._save
+
+                def replace(path, value):
+                    raw = original(path, value)
+                    trigger = "first-checkpoint.json" if timing == "before" else "resumed-report.json"
+                    if path == output / "split-64" / trigger:
+                        first = (output / "split-1/first-checkpoint.json").read_bytes()
+                        (output / "split-64/first-checkpoint.json").write_bytes(first)
+                    return raw
+
+                with patch.object(long, "_save", side_effect=replace), self.assertRaises((ValueError, AssertionError)):
+                    long.exercise(study.client(), output)
+                self.assertEqual(("advance", None, 64) in study.calls, timing == "after")
+                result = json.loads((output / "result.json").read_bytes())
+                self.assertEqual(result["status"], "failed")
+                self.assertNotEqual(result["files"]["split-64/first-checkpoint.json"]["sha256"],
+                                    result["files"]["split-1/first-checkpoint.json"]["sha256"])
 
     def test_first_failure_retained_and_no_second_split_or_retry(self):
         for defect in ("report", "checkpoint", "execution_error", "empty_report"):
