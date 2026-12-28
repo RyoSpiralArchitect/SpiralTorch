@@ -260,7 +260,8 @@ def _verify_recovery_sources(admission):
     # admitted file. Receiver drift is not evidence against a GPU candidate.
     pinned = admission["source"]["files"]
     required = {c.STUDY, "tools/run_byte_study_replay.py", "tools/run_byte_release_qualification.py",
-                "tools/byte_release_long_resume.py", "tools/verify_byte_corpus_resume.py"}
+                "tools/byte_release_long_resume.py", "tools/verify_byte_corpus_resume.py",
+                "tools/byte_release_evidence.py"}
     if not required.issubset(pinned):
         raise ValueError("unbound verifier source")
     for name, digest in pinned.items():
@@ -268,13 +269,18 @@ def _verify_recovery_sources(admission):
         if (not c.relative_file(name) or path.resolve() != path
                 or not path.is_file() or c.artifacts.sha256(path) != digest):
             raise ValueError("verifier source differs from the admission: " + name)
-        if path.parent == ROOT / "tools" and path.suffix == ".py" and (name in required or path.stem in sys.modules):
+        if path.parent == ROOT / "tools" and path.suffix == ".py" and path.name != "__init__.py":
             # Check both what an import would select and what is already loaded.
             spec = importlib.machinery.PathFinder.find_spec(path.stem)
             loaded = sys.modules.get(path.stem)
             if (not spec or spec.origin != str(path)
                     or (loaded is not None and getattr(loaded, "__file__", None) != str(path))):
                 raise ValueError("verifier import differs from the admission: " + name)
+    # Resolve delayed dependencies outside the remote-evidence error handler.
+    # An exception during local module initialization is not a GPU outcome.
+    import run_byte_release_qualification as runner
+    if runner.ROOT != ROOT or not callable(runner.verify_round_payload):
+        raise ValueError("unexpected recovery verifier")
 
 
 def _inspect_return(raw, admission, run, verify_context):

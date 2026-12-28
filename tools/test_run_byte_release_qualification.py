@@ -467,6 +467,27 @@ class WorkerOffline(unittest.TestCase):
             self.assertFalse((output / "round-1/verified-files.json").exists())
             self.assertFalse((output / "round-2").exists())
 
+    def test_changed_claim_immediately_after_write_never_starts_a_worker(self):
+        admission = fabricated_admission()
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = Path(temporary) / "ledger"
+            c.initialize_ledger(ledger)
+            original = runner.schedule.save
+
+            def swap(path, value):
+                raw = original(path, value)
+                if path.name == "start.json" and path.parent.name == "round-1":
+                    path.write_bytes(c.encoded(dict(value, environment="hosted-metal")))
+                return raw
+
+            with patch.object(runner, "preflight", return_value=(admission, {})), \
+                    patch.object(runner.schedule, "save", side_effect=swap), \
+                    patch.object(runner.schedule, "owned_run", return_value=SimpleNamespace(returncode=1)) as spawn, \
+                    self.assertRaisesRegex(ValueError, "claim changed"):
+                runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
+            spawn.assert_not_called()
+            self.assertFalse((ledger / "candidate-1/local-metal/round-2").exists())
+
     def test_replaced_invocation_stops_before_verification_or_the_next_worker(self):
         admission = fabricated_admission()
         with tempfile.TemporaryDirectory() as temporary:

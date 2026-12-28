@@ -22,7 +22,7 @@ def fabricated_admission():
     root = Path(__file__).resolve().parents[1]
     value["source"]["files"] = {name: contract.artifacts.sha256(root / name) for name in (
         "Cargo.lock", contract.STUDY, "tools/run_byte_study_replay.py", "tools/run_byte_release_qualification.py",
-        "tools/byte_release_long_resume.py", "tools/verify_byte_corpus_resume.py")}
+        "tools/byte_release_long_resume.py", "tools/verify_byte_corpus_resume.py", "tools/byte_release_evidence.py")}
     for index, platform in enumerate(("linux", "macos", "windows")):
         path = "spiraltorch/spiraltorch.pyd" if platform == "windows" else "spiraltorch/spiraltorch.abi3.so"
         value["wheels"][platform] = dict(platform=platform, version=value["version"], sha256=str(index) * 64,

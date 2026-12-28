@@ -57,13 +57,15 @@ class HostedOffline(unittest.TestCase):
 
     def test_shadow_package_does_not_replace_the_pinned_recovery_verifier(self):
         admission = fabricated_admission()
-        with tempfile.TemporaryDirectory() as temporary:
-            tools = Path(temporary).resolve()
-            package = tools / "run_byte_release_qualification"
-            package.mkdir()
-            (package / "__init__.py").write_bytes(b"")
-            with patch.object(sys, "path", [str(tools), *sys.path]), self.assertRaisesRegex(ValueError, "verifier"):
-                hosted._verify_recovery_sources(admission)
+        for module in ("run_byte_release_qualification", "byte_release_evidence"):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as temporary, patch.dict(sys.modules):
+                tools = Path(temporary).resolve()
+                package = tools / module
+                package.mkdir()
+                (package / "__init__.py").write_bytes(b"raise KeyError('shadow')\n")
+                sys.modules.pop(module, None)
+                with patch.object(sys, "path", [str(tools), *sys.path]), self.assertRaisesRegex(ValueError, "verifier"):
+                    hosted._verify_recovery_sources(admission)
         hosted._verify_recovery_sources(admission)
 
     def test_local_drift_after_unpack_leaves_original_available_for_inspection(self):
