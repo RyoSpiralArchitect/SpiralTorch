@@ -446,7 +446,8 @@ def publish_from_release_command(
             "--no-skip-existing",
             "--watch",
         ]
-    )
+    ) + (' --expected-main-sha "${REVIEWED_MAIN_SHA:?set the reviewed commit}"'
+         ' --expected-wheel-set "${REVIEWED_WHEEL_SET:?set the verified wheel set}"')
 
 
 def trusted_publisher_claims(

@@ -8,6 +8,10 @@ on:
         description: "Exact main commit checked by the release runner"
         required: false
         default: ""
+      expected_wheel_set:
+        description: "SHA-256 of the approved wheel name/digest set; required for upload"
+        required: false
+        default: ""
       release_tag:
         description: "GitHub Release tag whose signed wheels should be published"
         required: true
@@ -49,6 +53,7 @@ jobs:
       EXPECTED_WHEELS: ${{ inputs.expected_wheels }}
       PUBLISH_METHOD: ${{ inputs.publish_method }}
       EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+      EXPECTED_WHEEL_SET: ${{ inputs.expected_wheel_set }}
     steps:
       - name: Validate PyPI publish method
         run: |
@@ -56,6 +61,10 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "${EXPECTED_MAIN_SHA:-$GITHUB_SHA}" = "$GITHUB_SHA"
+          if [[ "$PUBLISH_METHOD" != dry-run ]]; then
+            test "$EXPECTED_MAIN_SHA" = "$GITHUB_SHA"
+            [[ "$EXPECTED_WHEEL_SET" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          fi
           test "$EXPECTED_WHEELS" = 3
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           case "$PUBLISH_METHOD" in
@@ -106,6 +115,11 @@ jobs:
             echo "Expected $EXPECTED_WHEELS wheel(s), found $wheel_count" >&2
             exit 1
           fi
+          if [[ -n "$EXPECTED_WHEEL_SET" ]]; then
+            export LC_ALL=C
+            actual="$(sha256sum -- *.whl | sha256sum | cut -d ' ' -f1)"
+            test "$actual" = "$EXPECTED_WHEEL_SET"
+          fi
           sha256sum --check wheels.sha256
 
       - name: Validate wheel metadata
@@ -147,6 +161,9 @@ jobs:
             guard=(--dry-run)
           else
             guard+=(--dry-run --github-output "$GITHUB_OUTPUT")
+          fi
+          if [[ -n "$EXPECTED_WHEEL_SET" ]]; then
+            guard+=(--expected-wheel-set "$EXPECTED_WHEEL_SET")
           fi
           python scripts/publish_pypi_wheels.py "${guard[@]}" \
             --dist release-dist \

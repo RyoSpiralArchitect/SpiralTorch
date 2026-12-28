@@ -61,6 +61,8 @@ class ReleaseStatusTests(unittest.TestCase):
                 if key.endswith("_workflow"):
                     self.assertIn("scripts/run_pypi_publish_from_release.py", command)
                     self.assertIn("--watch", command)
+                    self.assertIn('--expected-main-sha "${REVIEWED_MAIN_SHA:', command)
+                    self.assertIn('--expected-wheel-set "${REVIEWED_WHEEL_SET:', command)
 
     def test_partial_index_presence_is_not_the_same_as_a_complete_release(self) -> None:
         version = "0.4.34"

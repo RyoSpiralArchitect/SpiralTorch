@@ -40,7 +40,8 @@ def parse_args() -> argparse.Namespace:
         help="GitHub repository slug. Default: $GITHUB_REPOSITORY or RyoSpiralArchitect/SpiralTorch.",
     )
     parser.add_argument("--ref", default="main", help="Git ref used to run the workflow. Default: main.")
-    parser.add_argument("--expected-main-sha", help="Require this reviewed main commit before dispatch.")
+    parser.add_argument("--expected-main-sha", help="Reviewed main commit. Required for upload.")
+    parser.add_argument("--expected-wheel-set", help="Digest of the independently verified wheels. Required for upload.")
     parser.add_argument("--expected-wheels", type=int, default=3, help="Expected wheel count. Default: 3.")
     parser.add_argument(
         "--publish-method",
@@ -148,11 +149,16 @@ def workflow_run_command(
     publish_method: str,
     skip_existing: bool,
     main_sha: str,
+    expected_wheel_set: str | None = None,
 ) -> list[str]:
     if ref != "main":
         raise PublishRunError("Only the reviewed main workflow may publish release wheels")
     if not re.fullmatch(r"[a-f0-9]{40}", main_sha):
         raise PublishRunError("Invalid reviewed main revision")
+    if (expected_wheel_set is not None or publish_method != "dry-run") and not re.fullmatch(
+        r"[a-f0-9]{64}", expected_wheel_set or ""
+    ):
+        raise PublishRunError("Require the independently reviewed wheel set digest before dispatch")
     return [
         "gh",
         "api",
@@ -165,6 +171,8 @@ def workflow_run_command(
         f"ref={ref}",
         "-f",
         f"inputs[expected_main_sha]={main_sha}",
+        "-f",
+        f"inputs[expected_wheel_set]={expected_wheel_set or ''}",
         "-f",
         f"inputs[release_tag]={tag}",
         "-f",
@@ -295,10 +303,11 @@ def main() -> int:
     ensure_publish_ready(status, publish_method=args.publish_method, allow_published=args.allow_published)
 
     main_sha = main_revision(args.repo)
-    if args.expected_main_sha is not None and args.expected_main_sha != main_sha:
+    if (args.expected_main_sha is not None or args.publish_method != "dry-run") and args.expected_main_sha != main_sha:
         raise PublishRunError("The reviewed main commit differs; stop before dispatch.")
     command = workflow_run_command(
         main_sha=main_sha,
+        expected_wheel_set=args.expected_wheel_set,
         repo=args.repo,
         ref=args.ref,
         tag=status["release_tag"],

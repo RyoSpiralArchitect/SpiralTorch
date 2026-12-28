@@ -494,7 +494,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         step = workflow.split("      - name: Validate PyPI publish method\n", 1)[1].split("\n      - ", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         env = dict(os.environ, GITHUB_REF="refs/heads/main", GITHUB_SHA="a" * 40, GITHUB_RUN_ATTEMPT="1",
-                   EXPECTED_MAIN_SHA="a" * 40, RELEASE_TAG="v0.4.34", EXPECTED_WHEELS="3",
+                   EXPECTED_MAIN_SHA="a" * 40, EXPECTED_WHEEL_SET="b" * 64, RELEASE_TAG="v0.4.34", EXPECTED_WHEELS="3",
                    PUBLISH_METHOD="dry-run", GITHUB_REPOSITORY="test/repo")
         for extra in ({}, {"PUBLISH_METHOD": "token"}, {"PUBLISH_METHOD": "trusted"},
                       {"EXPECTED_MAIN_SHA": "b" * 40}, {"GITHUB_REF": "refs/tags/main"},
@@ -567,6 +567,22 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 result = subprocess.run(["jq", "-se", "--arg", "v", "0.4.34", scripts[0]],
                                         input=json.dumps(payload), text=True, capture_output=True)
                 self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+    def test_existing_release_upload_requires_operator_pins_before_checkout(self) -> None:
+        workflow = (ROOT / ".github/workflows/publish_pypi_from_release.yml").read_text()
+        start = workflow.index("      - name: Validate PyPI publish method")
+        check = textwrap.dedent(workflow[start:].split("        run: |\n", 1)[1].split("\n      - uses:", 1)[0])
+        self.assertIn("EXPECTED_WHEEL_SET: ${{ inputs.expected_wheel_set }}", workflow)
+        self.assertIn('test "$actual" = "$EXPECTED_WHEEL_SET"', workflow)
+        self.assertIn('guard+=(--expected-wheel-set "$EXPECTED_WHEEL_SET")', workflow)
+        for method in ("token", "trusted", "dry-run"):
+            for sha, wheels, real in (("a" * 40, "b" * 64, True), ("a" * 40, "", False), ("", "b" * 64, False)):
+                env = dict(GITHUB_REF="refs/heads/main", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="a" * 40,
+                           EXPECTED_MAIN_SHA=sha, EXPECTED_WHEEL_SET=wheels, EXPECTED_WHEELS="3",
+                           RELEASE_TAG="v0.4.34", GITHUB_REPOSITORY="test/repo", PUBLISH_METHOD=method)
+                with self.subTest(method=method, sha=sha, wheels=wheels):
+                    result = subprocess.run(["bash", "-c", check], env=env, text=True, capture_output=True)
+                    self.assertEqual(result.returncode == 0, real or method == "dry-run", result.stderr)
 
     def test_partial_index_guard_precedes_both_real_uploads(self) -> None:
         workflow = (ROOT / ".github/workflows/publish_pypi_from_release.yml").read_text()

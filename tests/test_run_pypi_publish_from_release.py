@@ -92,6 +92,7 @@ class RunPyPIPublishFromReleaseTests(unittest.TestCase):
     def test_workflow_run_command_uses_explicit_release_inputs(self) -> None:
         command = run_pypi_publish_from_release.workflow_run_command(
             main_sha="a" * 40,
+            expected_wheel_set="b" * 64,
             repo="RyoSpiralArchitect/SpiralTorch",
             ref="main",
             tag="v0.4.11",
@@ -114,6 +115,7 @@ class RunPyPIPublishFromReleaseTests(unittest.TestCase):
         )
         self.assertIn("ref=main", command)
         self.assertIn("inputs[expected_main_sha]=" + "a" * 40, command)
+        self.assertIn("inputs[expected_wheel_set]=" + "b" * 64, command)
         self.assertIn("inputs[release_tag]=v0.4.11", command)
         self.assertIn("inputs[expected_wheels]=3", command)
         self.assertIn("inputs[publish_method]=token", command)
@@ -121,7 +123,8 @@ class RunPyPIPublishFromReleaseTests(unittest.TestCase):
 
     def test_no_watch_still_checks_the_exact_main_commit_and_accepted_run(self) -> None:
         runner = run_pypi_publish_from_release
-        argv = ["publish", "--repo", "test/repo", "--run-list-delay", "0", "--publish-method", "token"]
+        argv = ["publish", "--repo", "test/repo", "--run-list-delay", "0", "--publish-method", "token",
+                "--expected-main-sha", "a" * 40, "--expected-wheel-set", "b" * 64]
         receipt = dict(workflow_run_id=123, run_url="https://api.github.com/repos/test/repo/actions/runs/123",
                        html_url="https://github.com/test/repo/actions/runs/123")
         sha = "a" * 40
@@ -168,6 +171,24 @@ class RunPyPIPublishFromReleaseTests(unittest.TestCase):
                     runner.main()
                 invoke.assert_not_called()
 
+    def test_real_dispatch_requires_independent_pins(self) -> None:
+        runner = run_pypi_publish_from_release
+        for method in ("token", "trusted"):
+            for sha, wheel_set in ((None, None), ("a" * 40, None), (None, "b" * 64), ("a" * 40, "invalid")):
+                args = mock.Mock(repo="test/repo", ref="main", watch=False, run_list_delay=0,
+                                 publish_method=method, expected_wheels=3, skip_existing=False,
+                                 allow_published=False, print_only=False, expected_main_sha=sha,
+                                 expected_wheel_set=wheel_set)
+                with self.subTest(method=method, sha=sha, wheel_set=wheel_set), \
+                        mock.patch.object(runner, "parse_args", return_value=args), \
+                        mock.patch.object(runner.release_status, "print_text"), \
+                        mock.patch.object(runner.release_status, "build_status", return_value=ready_status(secret_present=True)), \
+                        mock.patch.object(runner, "main_revision", return_value="a" * 40), \
+                        mock.patch.object(runner, "run") as invoke:
+                    with self.assertRaises(runner.PublishRunError):
+                        runner.main()
+                    invoke.assert_not_called()
+
     def test_receipt_allows_only_repo_casing_to_change(self) -> None:
         runner = run_pypi_publish_from_release
         url = "https://github.com/Test/Repo/actions/runs/123"
@@ -189,7 +210,7 @@ class RunPyPIPublishFromReleaseTests(unittest.TestCase):
         runner = run_pypi_publish_from_release
         args = mock.Mock(repo="test/repo", ref="main", watch=True, run_list_delay=0, watch_interval=1,
                          publish_method="token", expected_wheels=3, skip_existing=False,
-                         allow_published=False, print_only=False, expected_main_sha=None)
+                         allow_published=False, print_only=False, expected_main_sha="a" * 40, expected_wheel_set="b" * 64)
         old = '[{"databaseId": 123, "url": "https://github.com/test/repo/actions/runs/123"}]'
         submitted = runner.subprocess.CompletedProcess([], 0, stdout="", stderr="")
         stale = runner.subprocess.CompletedProcess([], 0, stdout=old, stderr="")

@@ -74,6 +74,7 @@ def log(message: str) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, required=True, help="Directory containing wheel artifacts.")
+    parser.add_argument("--expected-wheel-set", help="Digest computed independently from the approved release wheels.")
     parser.add_argument(
         "--expected-version",
         help="Require every discovered wheel to use this exact package version.",
@@ -507,7 +508,9 @@ def smoke_pypi_install(python: str, version: str, pinned: dict[str, str]) -> Non
         work = Path(directory)
         spec, target = work / "requirements.txt", work / "site"
         spec.write_text(requirement + "\n", encoding="ascii")
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PIP_", "PYTHON", "TWINE_"))}
+        # A custom upload credential can have an arbitrary environment name.
+        allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL"}
+        env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
         env["PIP_CONFIG_FILE"] = os.devnull
         python = os.path.abspath(shutil.which(python) or python)
         run([python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
@@ -533,6 +536,8 @@ def main() -> int:
         log(f"wheel={wheel}")
 
     pinned = wheel_digests(wheels)
+    if args.expected_wheel_set is not None and args.expected_wheel_set != wheel_set_sha256(pinned):
+        raise PublishError("The reviewed wheel set differs from these files")
     twine_check(args.python, wheels)
     validate_wheel_metadata(wheels, version)
     if args.github_release_tag:

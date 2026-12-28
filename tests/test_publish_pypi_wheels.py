@@ -61,6 +61,8 @@ class PublishPyPIWheelsTests(unittest.TestCase):
             self.assertIn("-I", args)
             self.assertNotIn("PIP_EXTRA_INDEX_URL", env)
             self.assertNotIn("PYTHONPATH", env)
+            self.assertNotIn("PYPI_API_TOKEN", env)
+            self.assertNotIn("CUSTOM_TOKEN", env)
             if "install" in args:
                 self.assertEqual(env["PIP_CONFIG_FILE"], publisher.os.devnull)
                 self.assertIn("--isolated", args)
@@ -74,7 +76,8 @@ class PublishPyPIWheelsTests(unittest.TestCase):
                 self.assertIn("-S", args)
                 self.assertIn("sys.path.insert", args[-1])
 
-        with mock.patch.dict(publisher.os.environ, PIP_EXTRA_INDEX_URL="https://invalid.invalid", PYTHONPATH="/other"), \
+        with mock.patch.dict(publisher.os.environ, PIP_EXTRA_INDEX_URL="https://invalid.invalid", PYTHONPATH="/other",
+                             PYPI_API_TOKEN="synthetic", CUSTOM_TOKEN="synthetic"), \
                 mock.patch.object(publisher, "run", side_effect=capture):
             publisher.smoke_pypi_install("python", "0.4.34", pinned)
             self.assertEqual(len(commands), 2)
@@ -290,6 +293,28 @@ class PublishPyPIWheelsTests(unittest.TestCase):
         for unsafe in ("dir/a.whl", "a\nname.whl", "\\unsafe.whl", "wrong-version", ".hidden.whl"):
             with self.subTest(unsafe=unsafe), self.assertRaises(p.PublishError):
                 p.wheel_set_sha256({unsafe: "a" * 64, **files})
+
+    def test_matching_foreign_manifest_cannot_replace_the_reviewed_set(self) -> None:
+        p = publish_pypi_wheels
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for letter in "xyz":
+                (root / f"spiraltorch-0.4.34-py3-none-{letter}.whl").write_bytes(letter.encode())
+            approved = p.wheel_set_sha256(p.wheel_digests(p.discover_wheels(root)))
+            (root / "spiraltorch-0.4.34-py3-none-z.whl").write_bytes(b"substituted")
+            replacement = p.wheel_digests(p.discover_wheels(root))
+            argv = ["publish", "--dist", temporary, "--token-source", "none", "--github-release-tag", "v0.4.34",
+                    "--dry-run", "--require-unused", "--github-output", str(root / "outputs"),
+                    "--expected-wheel-set", approved]
+            with mock.patch("sys.argv", argv), mock.patch.object(p, "twine_check") as check, \
+                    mock.patch.object(p, "verify_github_release_wheel_checksums", return_value=replacement), \
+                    mock.patch.object(p, "read_token") as token, mock.patch.object(p, "twine_upload") as upload:
+                with self.assertRaisesRegex(p.PublishError, "reviewed wheel"):
+                    p.main()
+                self.assertFalse((root / "outputs").exists())
+                check.assert_not_called()
+                token.assert_not_called()
+                upload.assert_not_called()
 
     def test_handoff_requires_verified_unused_wheels_without_any_upload_authority(self) -> None:
         p = publish_pypi_wheels
