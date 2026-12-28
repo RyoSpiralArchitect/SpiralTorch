@@ -12,20 +12,26 @@ making NumPy, PyTorch, Transformers, or provider SDKs mandatory dependencies.
 python -m pip install -U spiraltorch
 ```
 
-Source package version: **Version 0.4.33**. Wheels target CPython 3.8+, Linux x86_64,
+Source package version: **Version 0.4.34**. Wheels target CPython 3.8+, Linux x86_64,
 Windows x86_64, and macOS 14+ universal2. The default wheel includes WGPU with
 CPU fallback; a compatible GPU and the appropriate execution route are still
 required for GPU use.
-Source metadata does not confirm publication; check the
-[PyPI release history](https://pypi.org/project/spiraltorch/#history) for available
-versions before using APIs introduced after your installed version.
 
-Source version metadata does not prove publication; check the
-[PyPI release history](https://pypi.org/project/spiraltorch/#history) for available
-wheels. This source tree can be ahead of PyPI. The documentation links below follow
-main and identify source-only paths where applicable. Check the
-[package changelog](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/CHANGELOG.md)
-and your installed version before using a new API.
+These docs follow main, which can be ahead of published wheels. Compare your
+installed version with the [PyPI release history](https://pypi.org/project/spiraltorch/#history)
+and [package changelog](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/CHANGELOG.md).
+
+In 0.4.34, `python -m spiraltorch.example_check --find regression`
+searches by task. `--find "お届け先の訂正"` が0件なら `--suggest "お届け先の訂正"` で短い語を探せます。
+Use `--all` to check prerequisites or `training-basics --show` and `sgd --show`
+to read CPU training loops. None of these commands runs a model.
+[Use the checker with older wheels](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/example-check.md)
+or start with [selective writes](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/choice-patch.md)
+and [fixed-width text](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/zspace-text.md).
+
+Upgrading from an older build? Keep the original checkpoints. If a weight file
+has no storage tags, [check its layout before migrating](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/choice-patch.md#resuming-across-storage-layouts).
+Exporting the weights is not the same as resuming optimizer history.
 
 ## First Model
 
@@ -84,39 +90,37 @@ or [direct Rust use](https://github.com/RyoSpiralArchitect/SpiralTorch#native-au
 
 ## Native Language Models
 
-The 0.4.33 source exposes `NativeCausalLm`, `NativeCausalLmTrainer` and
+Version 0.4.33 introduced `NativeCausalLm`, `NativeCausalLmTrainer` and
 `NativeCausalLmGenerator` for supported GPT-2 CPU execution, geometry-only
 learning, corpus evaluation and generation without Torch or NumPy. Base weights
 remain frozen. The importer is not an arbitrary HF architecture loader or PEFT
 executor, and this CPU path is separate from resident WGPU byte-LM training.
-For a development build with prefix transport on the final MLP, see the
-[position-to-token margin probe](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/examples/native_prefix_margin_signal.md).
-It reads the actual gate input and vocabulary gradient without updating either.
-To learn how quickly past features fade, see the development build's
-[damped prefix transport example](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-wasm/tests/native_causal_lm.md#learnable-damped-prefix-transport).
-Python and WASM use the same Rust operation. Set `"learnable_retention": false`
-to hold only the decay rate fixed while the channel gate and bias keep learning.
-The source build also supports a [query-conditioned history read](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/keyed-prefix-transport.md)
-with the same trainable weights and a larger, bounded streaming cache.
+The [margin probe](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/examples/native_prefix_margin_signal.md)
+reads the gate input and vocabulary gradient without updating either.
+[Damped transport](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-wasm/tests/native_causal_lm.md#learnable-damped-prefix-transport)
+learns how quickly past features fade. A [query-conditioned history read](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/keyed-prefix-transport.md)
+uses the same trainable weights with a larger, bounded streaming cache.
 The [GPT-2 comparison](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/benchmarks/damped-prefix-retention/RESULTS.md)
 shows what changed in the loss and what did not change in the answers.
 Use `model.score_token_menu(prompt_ids, sorted_ids, gold_index=i)` to
 measure whether the model favors the right candidate or just the set
 as a whole, without copying the full vocabulary. See the
 [fixed-distance learning example](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/benchmarks/damped-prefix-retention/objective/README.md).
-In a development build, compare two gradients at the same weights with
+Compare two gradients at the same weights with
 `model.geometry_unit_pair_alignment(left, right)`, or apply just their
-uncancelled motion with `model.step_geometry_unit_pair(left, right, member_l2)`.
+uncancelled motion with
+`updated, report = model.step_geometry_unit_pair(left, right, member_l2=member_l2)`.
+Continue from `updated`; this call leaves `model` unchanged.
 The [paired-gradient example](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/benchmarks/damped-prefix-retention/objective/cue-directions/README.md)
 shows both calls and what their measurements mean.
-For a fixed choice such as two verb forms, the development API can update
+For a fixed choice such as two verb forms, you can update
 geometry while protecting their combined probability. See [declared-set training](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/examples/declared_set_geometry.md).
-For the source-only native decoder, see how to [freeze one LoRA and train
+For the native decoder, see how to [freeze one LoRA and train
 geometry at another layer](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-wasm/tests/native_causal_lm.md#keep-lora-fixed-across-geometry-placements).
 See the [native/HF execution boundary](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/docs/python/native-hf-boundary.md)
 for supported configurations, native learning/generation recipes and remaining
-foreign-model dependencies. These newer APIs are not in the immutable 0.4.32
-wheels; check the installed version and publication history above.
+foreign-model dependencies. Not all of these examples work
+with 0.4.33; check the installed build before starting a training run.
 
 Supported affine, WaveGate, elliptic, Topos and fractional geometry recipes can
 also execute and learn directly through `NativeGeometryRuntime`, without Torch,
