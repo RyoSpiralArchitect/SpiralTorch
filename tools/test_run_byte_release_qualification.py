@@ -62,8 +62,14 @@ def fake_children(directory, record, admission, package):
                      release_ready=False, native_library=record["native_library"],
                      qualification=dict(admission_sha256=c.digest(admission), package=package,
                                         runtime=runtime(record["native_library"])), **audit)
+        c.save(location / "input.json", {"synthetic": True})
+        pid = c.read(directory / "worker-start.json")["pid"] + index + 1
+        start = dict(pid=pid, admission_sha256=c.digest(admission), directory=location.name,
+                     invocation_sha256=record["invocation_sha256"],
+                     input_sha256=runner.artifacts.sha256(location / "input.json"))
+        child.update(pid=pid, start_sha256=c.digest(start))
         for name, value in (("parent-result.json", row), ("child-result.json", child),
-                            ("input.json", {"synthetic": True}), ("stdout.log", {"synthetic": True})):
+                            ("child-start.json", start), ("stdout.log", {"synthetic": True})):
             c.save(location / name, value)
         (location / "stderr.log").write_bytes(b"")
         record["child_runs"].append(row)
@@ -261,6 +267,39 @@ class EvidenceOffline(unittest.TestCase):
                 with self.subTest(child_key=key), self.assertRaises(ValueError):
                     runner.verify_round(root, 0, admission, package)
 
+    def test_fresh_inference_requires_its_own_start_and_typed_receipt(self):
+        admission = fabricated_admission()
+        package = c.expected_installed_identity(admission["wheels"]["macos"])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "round"
+            fake_round(root, admission, package)
+            location = root / "children/0001"
+            claim = c.read(location / "child-start.json")
+            child = c.read(location / "child-result.json")
+            runner.verify_round_payload(root, 0, admission, package)
+            for defect in ("missing", "pid", "boolean", "worker_pid", "admission", "invocation",
+                           "directory", "input", "receipt", "digest"):
+                with self.subTest(defect=defect):
+                    start, result = claim.copy(), copy.deepcopy(child)
+                    if defect == "pid":
+                        start["pid"] += 1
+                    elif defect in ("boolean", "worker_pid"):
+                        result["pid"] = start["pid"] = True if defect == "boolean" else 1
+                    elif defect in ("admission", "invocation", "input"):
+                        start[defect + "_sha256"] = "0" * 64
+                    elif defect == "directory":
+                        start["directory"] = "0002"
+                    elif defect == "receipt":
+                        result["qualification"]["package"]["python_bytecode_absent"] = 1
+                    result["start_sha256"] = "0" * 64 if defect == "digest" else c.digest(start)
+                    (location / "child-result.json").write_bytes(c.encoded(result))
+                    if defect == "missing":
+                        (location / "child-start.json").unlink()
+                    else:
+                        (location / "child-start.json").write_bytes(c.encoded(start))
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        runner.verify_round_payload(root, 0, admission, package, archived=True)
+
     def test_retention_is_complete_exact_and_not_just_a_success_flag(self):
         for defect in ("changed", "missing", "duplicate", "extra", "pair", "incomplete", "coverage"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
@@ -440,8 +479,13 @@ class WorkerOffline(unittest.TestCase):
     def test_fresh_child_checks_package_and_keeps_postlude_failures(self):
         for changed in (False, True):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
-                root = Path(temporary)
+                parent = Path(temporary)
+                root = parent / "children/0000"
+                root.mkdir(parents=True)
                 admission, package = fabricated_admission(), {"synthetic": True}
+                c.save(parent / "worker-start.json", dict(pid=runner.os.getpid() + 1,
+                       admission_sha256=c.digest(admission), invocation_sha256="b" * 64))
+                c.save(root / "input.json", {"synthetic": True})
                 native = {"filename": "spiraltorch.abi3.so", "sha256": "d" * 64}
                 stack.enter_context(patch.object(runner, "preflight", return_value=(admission, package)))
                 stack.enter_context(patch.object(runner.replay, "install_import_guards"))
@@ -457,6 +501,7 @@ class WorkerOffline(unittest.TestCase):
                 else:
                     runner.child_worker(root, "unused", "pass", "unused", c.digest(admission))
                 result = c.read(root / "child-result.json")
+                self.assertTrue(runner.child_start_valid(root, c.digest(admission), result))
                 self.assertEqual(result["outcome"], "execution_error" if changed else "no_foreign_ml_observed")
                 self.assertFalse(result["release_ready"])
                 self.assertEqual(result["source_sha256"], runner.replay.hashlib.sha256(b"pass").hexdigest())

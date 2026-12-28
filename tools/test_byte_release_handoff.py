@@ -99,7 +99,8 @@ class HandoffOffline(unittest.TestCase):
 
     def test_self_consistent_reseal_cannot_omit_or_replace_numerical_evidence(self):
         for defect in ("summary_only", "runtime.json", "numeric-result.json", "test-04/result.json",
-                       "children/0001/child-result.json", "numeric_mismatch", "test-09/long/result.json"):
+                       "children/0001/child-result.json", "children/0002/child-start.json",
+                       "numeric_mismatch", "test-09/long/result.json"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
                 ledger, _, _ = accepted_ledger(root)

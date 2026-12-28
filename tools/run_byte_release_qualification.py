@@ -71,6 +71,25 @@ def audit_valid(record, commands):
                     for command in record["setup_subprocesses"]))
 
 
+def child_start(directory, admission_sha256, pid):
+    """Bind the child to its parent invocation and input without absolute host paths."""
+    worker = contract.read(directory.parent.parent / "worker-start.json")
+    if (type(pid) is not int or pid <= 0 or type(worker.get("pid")) is not int
+            or worker["pid"] <= 0 or pid == worker["pid"]
+            or worker.get("admission_sha256") != admission_sha256
+            or not contract.is_hash(worker.get("invocation_sha256"))):
+        raise ValueError("invalid inference child or parent identity")
+    return {"pid": pid, "admission_sha256": admission_sha256, "directory": directory.name,
+            "invocation_sha256": worker["invocation_sha256"],
+            "input_sha256": artifacts.sha256(directory / "input.json")}
+
+
+def child_start_valid(directory, admission_sha256, child):
+    expected = child_start(directory, admission_sha256, child.get("pid"))
+    return (contract.encoded(contract.read(directory / "child-start.json")) == contract.encoded(expected)
+            and child.get("start_sha256") == contract.digest(expected))
+
+
 def child_worker(output, wheel, source, admission_path, admission_sha256):
     output = Path(output)
     record = {"schema": "spiraltorch.hosted_byte_replay.child.v1", "release_ready": False,
@@ -81,7 +100,9 @@ def child_worker(output, wheel, source, admission_path, admission_sha256):
     setup = replay.SetupSubprocesses(record)
     try:
         admission, package = preflight(admission_path, admission_sha256, wheel)
-        contract.save(output / "child-start.json", {"admission_sha256": admission_sha256, "pid": os.getpid()})
+        start = child_start(output, admission_sha256, record["pid"])
+        contract.save(output / "child-start.json", start)
+        record["start_sha256"] = contract.digest(start)
         replay.install_import_guards(record["foreign_import_attempts"])
         sys.addaudithook(setup.audit)
         st = importlib.import_module("spiraltorch")
@@ -103,7 +124,8 @@ def child_worker(output, wheel, source, admission_path, admission_sha256):
         after = artifacts.installed_identity(admission["wheels"]["macos"])
         runtime = runtime_identity(st)
         replay.require_native_runtime(record["foreign_import_attempts"], setup_count)
-        if package != after or record["unexpected_child_spawns"] or not runtime_valid(runtime, record["native_library"]):
+        if (contract.encoded(package) != contract.encoded(after) or record["unexpected_child_spawns"]
+                or not runtime_valid(runtime, record["native_library"])):
             raise ValueError("child identity or runtime postlude differs")
         record.update(outcome="no_foreign_ml_observed", qualification={
             "admission_sha256": admission_sha256, "package": after, "runtime": runtime,
@@ -131,8 +153,10 @@ class QualifiedChildren(replay.GuardedChildren):
 
     def additional_child_valid(self, child):
         qualified = child.get("qualification", {})
-        return (qualified.get("admission_sha256") == self.admission_sha256
-                and qualified.get("package") == self.package
+        directory = self.output / self.record["child_runs"][-1]["directory"]
+        return (child_start_valid(directory, self.admission_sha256, child)
+                and qualified.get("admission_sha256") == self.admission_sha256
+                and contract.encoded(qualified.get("package")) == contract.encoded(self.package)
                 and runtime_valid(qualified.get("runtime"), self.native))
 
     def run(self, command, **kwargs):
@@ -236,7 +260,8 @@ def worker(output, wheel, admission_path, admission_sha256, round_index):
             if code == 0:
                 if artifacts.sha256(wheel) != admission["wheels"]["macos"]["sha256"]:
                     raise ValueError("wheel changed during the round")
-                if artifacts.installed_identity(admission["wheels"]["macos"]) != record["package"]:
+                after = artifacts.installed_identity(admission["wheels"]["macos"])
+                if contract.encoded(after) != contract.encoded(record["package"]):
                     raise ValueError("installed package changed during the round")
                 replay.require_native_runtime(record["foreign_import_attempts"], setup_count)
                 if record["unexpected_child_spawns"] or not native_complete:
@@ -385,18 +410,18 @@ def verify_round_payload(directory, index, admission, package, *, archived=False
         raise ValueError("numerical result differs from the completed worker")
     native = {"filename": Path(admission["wheels"]["macos"]["native"]["path"]).name,
               "sha256": admission["wheels"]["macos"]["native"]["sha256"]}
-    if (record.get("package") != package or record.get("native_library") != native
+    if (contract.encoded(record.get("package")) != contract.encoded(package) or record.get("native_library") != native
             or record.get("harness_sha256") != artifacts.sha256(replay.__file__) or not audit_valid(record, commands)
             or len(record.get("tests", [])) != len(contract.TESTS)
             or not runtime_valid(contract.read(directory / "runtime.json"), native)):
         raise ValueError("round completion or runtime identity is incomplete")
     for position, (row, expected, required) in enumerate(zip(record["tests"], contract.TESTS, contract.CAPTURES)):
         if (row.get("test") != list(expected) or row.get("directory") != f"test-{position:02d}"
-                or row.get("valid") is not True or row.get("tests_run") != 1
+                or row.get("valid") is not True or type(row.get("tests_run")) is not int or row["tests_run"] != 1
                 or any(row.get(key) for key in ("skipped", "failures", "errors", "expected_failures", "unexpected_successes"))):
             raise ValueError("test matrix coverage differs")
         location = directory / row["directory"]
-        if contract.read(location / "result.json") != row:
+        if contract.encoded(contract.read(location / "result.json")) != contract.encoded(row):
             raise ValueError("test result changed")
         events = verify_retained(location / "retained", required)
         verify_short(position, events)
@@ -410,13 +435,14 @@ def verify_round_payload(directory, index, admission, package, *, archived=False
         raise ValueError("fresh inference source differs from the frozen test")
     for index, row in enumerate(record["child_runs"]):
         if (row.get("directory") != f"children/{index:04d}" or row.get("valid") is not True
-                or row.get("spawn_observed") is not True or row.get("returncode") != 0
+                or row.get("spawn_observed") is not True or type(row.get("returncode")) is not int or row["returncode"] != 0
                 or row.get("child_outcome") != "no_foreign_ml_observed"):
             raise ValueError("child coverage differs")
         child_dir = directory / row["directory"]
         child = contract.read(child_dir / "child-result.json")
         qualified = child.get("qualification", {})
-        if (contract.read(child_dir / "parent-result.json") != row
+        if (contract.encoded(contract.read(child_dir / "parent-result.json")) != contract.encoded(row)
+                or not child_start_valid(child_dir, contract.digest(admission), child)
                 or child.get("schema") != "spiraltorch.hosted_byte_replay.child.v1"
                 or child.get("release_ready") is not False
                 or child.get("harness_sha256") != artifacts.sha256(replay.__file__)
@@ -424,7 +450,8 @@ def verify_round_payload(directory, index, admission, package, *, archived=False
                 or child.get("source_sha256") != record["inference_source_sha256"]
                 or child.get("native_library") != native or not audit_valid(child, commands)
                 or qualified.get("admission_sha256") != contract.digest(admission)
-                or qualified.get("package") != package or not runtime_valid(qualified.get("runtime"), native)):
+                or contract.encoded(qualified.get("package")) != contract.encoded(package)
+                or not runtime_valid(qualified.get("runtime"), native)):
             raise ValueError("fresh inference identity/audit differs")
         contract.read(child_dir / "input.json")
         contract.read(child_dir / "stdout.log")
