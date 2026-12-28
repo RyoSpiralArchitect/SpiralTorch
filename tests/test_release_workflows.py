@@ -553,6 +553,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
             workflow = (ROOT / ".github/workflows" / filename).read_text()
             step = workflow.split("      - &restore_pypi\n")[1].split("\n      - ", 1)[0]
             self.assertIn('[[ "$status" == 404 ]] || exit 1', step)
+            before_download = textwrap.dedent(step.split("        run: |\n", 1)[1].split("          gh release view", 1)[0])
+            command = 'gh() { echo "$GITHUB_SHA"; return 26; }\n' + before_download
+            result = subprocess.run(["bash", "-c", command], env=dict(GITHUB_SHA="a" * 40, GITHUB_REPOSITORY="test/repo"),
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 26, result.stderr)
             scripts.append(step.split("""jq -se --arg v "$version" '""", 1)[1].split("'", 1)[0])
         self.assertEqual(*scripts)
         for payload, expected in (
