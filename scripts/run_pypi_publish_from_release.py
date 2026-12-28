@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -145,9 +146,12 @@ def workflow_run_command(
     expected_wheels: int,
     publish_method: str,
     skip_existing: bool,
+    main_sha: str,
 ) -> list[str]:
     if ref != "main":
         raise PublishRunError("Only the reviewed main workflow may publish release wheels")
+    if not re.fullmatch(r"[a-f0-9]{40}", main_sha):
+        raise PublishRunError("Invalid reviewed main revision")
     return [
         "gh",
         "api",
@@ -158,6 +162,8 @@ def workflow_run_command(
         f"repos/{repo}/actions/workflows/{WORKFLOW}/dispatches",
         "-f",
         f"ref={ref}",
+        "-f",
+        f"inputs[expected_main_sha]={main_sha}",
         "-f",
         f"inputs[release_tag]={tag}",
         "-f",
@@ -194,10 +200,21 @@ def dispatched_run_id(repo: str, response: str) -> tuple[int, str]:
     return run_id, url
 
 
-def check_run_identity(repo: str, run_id: int, tag: str, method: str, *, finished: bool) -> None:
+def main_revision(repo: str) -> str:
+    proc = run(["gh", "api", f"repos/{repo}/git/ref/heads/main"], capture=True)
+    data = json.loads(proc.stdout)
+    target = data.get("object") if isinstance(data, dict) else None
+    if (not isinstance(target, dict) or data.get("ref") != "refs/heads/main" or target.get("type") != "commit"
+            or not isinstance(target.get("sha"), str) or not re.fullmatch(r"[a-f0-9]{40}", target["sha"])):
+        raise PublishRunError("Cannot establish the exact main commit")
+    return target["sha"]
+
+
+def check_run_identity(repo: str, run_id: int, tag: str, method: str, *, main_sha: str, finished: bool) -> None:
     proc = run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}"], capture=True)
     data = json.loads(proc.stdout)
     expected = dict(id=run_id, run_attempt=1, head_branch="main", event="workflow_dispatch",
+                    head_sha=main_sha, html_url=f"https://github.com/{repo}/actions/runs/{run_id}",
                     path=f".github/workflows/{WORKFLOW}", display_title=f"PyPI {tag} ({method})")
     if finished:
         expected.update(status="completed", conclusion="success")
@@ -266,7 +283,9 @@ def main() -> int:
     release_status.print_text(status)
     ensure_publish_ready(status, publish_method=args.publish_method, allow_published=args.allow_published)
 
+    main_sha = main_revision(args.repo)
     command = workflow_run_command(
+        main_sha=main_sha,
         repo=args.repo,
         ref=args.ref,
         tag=status["release_tag"],
@@ -282,11 +301,11 @@ def main() -> int:
     submitted = run(command, capture=True)
     run_id, url = dispatched_run_id(args.repo, submitted.stdout)
     print(f"workflow_run id={run_id} url={url}", flush=True)
+    time.sleep(args.run_list_delay)
+    check_run_identity(args.repo, run_id, status["release_tag"], args.publish_method, main_sha=main_sha, finished=False)
     if args.watch:
-        time.sleep(args.run_list_delay)
-        check_run_identity(args.repo, run_id, status["release_tag"], args.publish_method, finished=False)
         watch_run(args.repo, run_id, interval=args.watch_interval)
-        check_run_identity(args.repo, run_id, status["release_tag"], args.publish_method, finished=True)
+        check_run_identity(args.repo, run_id, status["release_tag"], args.publish_method, main_sha=main_sha, finished=True)
     return 0
 
 

@@ -183,6 +183,7 @@ class PublishPyPIWheelsTests(unittest.TestCase):
             with self.subTest(response=response), mock.patch("sys.argv", [
                 "publish", "--dist", ".", "--require-unused", "--dry-run", "--token-source", "none",
             ]), mock.patch.object(publisher, "discover_wheels", return_value=wheels), \
+                    mock.patch.object(publisher, "file_sha256", return_value="a" * 64), \
                     mock.patch.object(publisher, "twine_check"), mock.patch.object(publisher, "validate_wheel_metadata"), \
                     mock.patch.object(publisher, "urlopen",
                                       side_effect=[_Response(json.dumps(payload).encode()), response]), \
@@ -236,6 +237,7 @@ class PublishPyPIWheelsTests(unittest.TestCase):
             argv = ["publish", "--dist", ".", "--token-source", "prompt", *flags]
             with self.subTest(flags=flags), mock.patch("sys.argv", argv), \
                     mock.patch.object(publisher, "discover_wheels", return_value=wheels), \
+                    mock.patch.object(publisher, "file_sha256", return_value="a" * 64), \
                     mock.patch.object(publisher, "twine_check"), mock.patch.object(publisher, "validate_wheel_metadata"), \
                     mock.patch.object(publisher, "pypi_release_file_count", side_effect=counts), \
                     mock.patch.object(publisher, "verify_pypi_wheel_checksums"), \
@@ -247,6 +249,88 @@ class PublishPyPIWheelsTests(unittest.TestCase):
                     publisher.main()
                 self.assertEqual(token.call_count, 0 if flags else 1)
                 upload.assert_not_called()
+
+    def test_publish_job_pin_matches_sorted_sha256sum_bytes(self) -> None:
+        p = publish_pypi_wheels
+        files = {f"spiraltorch-0.4.34-{letter}.whl": letter * 64 for letter in "cba"}
+        table = "".join(f"{letter * 64}  spiraltorch-0.4.34-{letter}.whl\n" for letter in "abc")
+        self.assertEqual(p.wheel_set_sha256(files), p.hashlib.sha256(table.encode()).hexdigest())
+        for unsafe in ("dir/a.whl", "a\nname.whl", "\\unsafe.whl", "wrong-version", ".hidden.whl"):
+            with self.subTest(unsafe=unsafe), self.assertRaises(p.PublishError):
+                p.wheel_set_sha256({unsafe: "a" * 64, **files})
+
+    def test_handoff_requires_verified_unused_wheels_without_any_upload_authority(self) -> None:
+        p = publish_pypi_wheels
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "outputs"
+            for platform in "xyz":
+                (root / f"spiraltorch-0.4.34-py3-none-{platform}.whl").write_bytes(platform.encode())
+            pinned = p.wheel_digests(p.discover_wheels(root))
+            manifest = "".join(f"{digest}  {name}\n" for name, digest in pinned.items())
+            for count, token, changed in ((1, "none", False), (0, "prompt", False), (0, "none", True), (0, "none", False)):
+                argv = ["publish", "--dist", temporary, "--token-source", token, "--github-release-tag", "v0.4.34",
+                        "--dry-run", "--require-unused", "--github-output", str(output)]
+                with self.subTest(count=count, token=token, changed=changed), mock.patch("sys.argv", argv), \
+                        mock.patch.object(p, "log"), mock.patch.object(p, "twine_check"), \
+                        mock.patch.object(p, "validate_wheel_metadata"), \
+                        mock.patch.object(p, "download_text", return_value=manifest if not changed else manifest[66:]), \
+                        mock.patch.object(p, "pypi_release_file_count", return_value=count), \
+                        mock.patch.object(p, "read_token", return_value=p.read_token("none", "TEST_ONLY")) as read, \
+                        mock.patch.object(p, "twine_upload") as upload:
+                    if count or token != "none" or changed:
+                        with self.assertRaises(p.PublishError):
+                            p.main()
+                        self.assertFalse(output.exists())
+                        read.assert_not_called()
+                    else:
+                        self.assertEqual(p.main(), 0)
+                        self.assertEqual(output.read_text(), f"wheel_set={p.wheel_set_sha256(pinned)}\n")
+                    upload.assert_not_called()
+
+    def test_authenticated_upload_uses_only_the_pinned_release(self) -> None:
+        p = publish_pypi_wheels
+        for change in ("prompt", "dist_after_check", "wrong_index", "none"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                wheels = [root / f"spiraltorch-0.4.34-py3-none-{platform}.whl" for platform in "xyz"]
+                for path in wheels:
+                    path.write_bytes(path.name.encode())
+                original = {w.name: p.file_sha256(w) for w in wheels}
+                manifest = "".join(f"{digest}  {name}\n" for name, digest in original.items())
+                remote = dict(original)
+                sent = []
+
+                def prompt(*_):
+                    if change == "prompt":
+                        wheels[0].write_bytes(b"replaced")
+                    return "fake", {}
+
+                def send(args, staged, token):
+                    sent.extend(staged)
+                    if change in ("dist_after_check", "wrong_index"):
+                        wheels[0].write_bytes(b"replaced")
+                    if change == "wrong_index":
+                        remote[wheels[0].name] = p.file_sha256(wheels[0])
+                    self.assertEqual({w.name: p.file_sha256(w) for w in staged}, original)
+
+                argv = ["publish", "--dist", temporary, "--token-source", "prompt",
+                        "--github-release-tag", "v0.4.34", "--no-smoke"]
+                with mock.patch("sys.argv", argv), mock.patch.object(p, "log"), \
+                        mock.patch.object(p, "twine_check"), mock.patch.object(p, "validate_wheel_metadata"), \
+                        mock.patch.object(p, "download_text", return_value=manifest), \
+                        mock.patch.object(p, "pypi_release_file_count", side_effect=[0, 0, 3]), \
+                        mock.patch.object(p, "read_token", side_effect=prompt), \
+                        mock.patch.object(p, "require_upload_token"), mock.patch.object(p, "twine_upload", side_effect=send), \
+                        mock.patch.object(p, "wait_for_pypi_files", return_value=3), \
+                        mock.patch.object(p, "pypi_release_wheel_digests", return_value=remote):
+                    if change in ("prompt", "wrong_index"):
+                        with self.assertRaises(p.PublishError):
+                            p.main()
+                    else:
+                        self.assertEqual(p.main(), 0)
+                    self.assertEqual(len(sent), 0 if change == "prompt" else 3)
+                    self.assertTrue(all(not w.exists() and w.parent != root for w in sent))
 
     def test_existing_version_is_verified_or_refused_before_any_token_or_upload(self) -> None:
         wheels = [Path(f"spiraltorch-0.4.34-py3-none-{platform}.whl") for platform in ("x", "y", "z")]
@@ -262,13 +346,14 @@ class PublishPyPIWheelsTests(unittest.TestCase):
             argv = ["publish", "--dist", ".", "--token-source", "none", *flags]
             with self.subTest(count=count, flags=flags), mock.patch("sys.argv", argv), \
                     mock.patch.object(publisher, "discover_wheels", return_value=wheels), \
+                    mock.patch.object(publisher, "file_sha256", return_value="a" * 64), \
                     mock.patch.object(publisher, "twine_check"), mock.patch.object(publisher, "validate_wheel_metadata"), \
                     mock.patch.object(publisher, "pypi_release_file_count", return_value=count), \
                     mock.patch.object(publisher, "verify_pypi_wheel_checksums") as verify, \
                     mock.patch.object(publisher, "read_token") as token, mock.patch.object(publisher, "twine_upload") as upload:
                 if verify_only:
                     self.assertEqual(publisher.main(), 0)
-                    verify.assert_called_once_with(wheels, "0.4.34")
+                    verify.assert_called_once_with({w.name: "a" * 64 for w in wheels}, "0.4.34")
                 else:
                     with self.assertRaises(publisher.PublishError):
                         publisher.main()

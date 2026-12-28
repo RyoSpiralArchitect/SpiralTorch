@@ -4,6 +4,10 @@ run-name: PyPI ${{ inputs.release_tag }} (${{ inputs.publish_method }})
 on:
   workflow_dispatch:
     inputs:
+      expected_main_sha:
+        description: "Exact main commit checked by the release runner"
+        required: false
+        default: ""
       release_tag:
         description: "GitHub Release tag whose signed wheels should be published"
         required: true
@@ -27,7 +31,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: publish-pypi-${{ inputs.release_tag }}
@@ -35,19 +38,26 @@ concurrency:
 
 jobs:
   publish:
-    name: Publish release wheels to PyPI
+    name: Validate release wheels for PyPI
     runs-on: ubuntu-22.04
-    environment:
-      name: pypi
-      url: https://pypi.org/p/spiraltorch
+    permissions:
+      contents: read
+    outputs:
+      wheel_set: ${{ steps.guard.outputs.wheel_set }}
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
       EXPECTED_WHEELS: ${{ inputs.expected_wheels }}
       PUBLISH_METHOD: ${{ inputs.publish_method }}
+      EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
     steps:
       - name: Validate PyPI publish method
         run: |
           set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "${EXPECTED_MAIN_SHA:-$GITHUB_SHA}" = "$GITHUB_SHA"
+          test "$EXPECTED_WHEELS" = 3
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           case "$PUBLISH_METHOD" in
             token)
               echo "publish_method=token selected."
@@ -115,8 +125,6 @@ jobs:
               raise SystemExit("release-dist does not contain any wheels")
           validate_wheel_metadata(wheels, expected)
           PY
-          mkdir -p pypi-dist
-          cp release-dist/*.whl pypi-dist/
 
       - name: Report release state in dry-run mode
         if: inputs.publish_method == 'dry-run'
@@ -131,11 +139,14 @@ jobs:
             --no-clipboard
 
       - name: Check release payload and unused PyPI version before either upload
+        id: guard
         run: |
           set -euo pipefail
           guard=(--require-unused)
           if [[ "$PUBLISH_METHOD" == 'dry-run' ]]; then
-            guard=()
+            guard=(--dry-run)
+          else
+            guard+=(--dry-run --github-output "$GITHUB_OUTPUT")
           fi
           python scripts/publish_pypi_wheels.py "${guard[@]}" \
             --dist release-dist \
@@ -143,15 +154,51 @@ jobs:
             --github-release-tag "$RELEASE_TAG" \
             --github-release-repo "$GITHUB_REPOSITORY" \
             --token-source none \
-            --dry-run \
             --no-smoke
 
       - name: Confirm no upload
         if: inputs.publish_method == 'dry-run'
         run: echo "Dry-run completed without uploading to PyPI."
 
+  pypi_token:
+    name: Upload PyPI wheels (token)
+    needs: publish
+    if: inputs.publish_method == 'token' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-22.04
+    environment: pypi
+    permissions:
+      contents: read
+    steps:
+      - &restore_pypi
+        name: Recheck exact public wheels and unused version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          WHEEL_SET: ${{ needs.publish.outputs.wheel_set }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName |
+            jq -e --arg tag "$RELEASE_TAG" '.isDraft == false and .isPrerelease == false and .tagName == $tag'
+          mkdir pypi-dist
+          cd pypi-dist
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.whl'
+          shopt -s dotglob nullglob
+          wheels=(*)
+          test "${#wheels[@]}" -eq 3
+          for wheel in "${wheels[@]}"; do
+            [[ -f "$wheel" && ! -L "$wheel" && "$wheel" == spiraltorch-*.whl ]] || exit 1
+          done
+          actual="$(sha256sum -- "${wheels[@]}" | sha256sum | cut -d ' ' -f1)"
+          test "$actual" = "$WHEEL_SET"
+          version="${RELEASE_TAG#v}"
+          curl -qfsS https://pypi.org/pypi/spiraltorch/json |
+            jq -e --arg v "$version" '.info.name == "spiraltorch" and (.releases | type == "object" and (has($v) | not))'
+          status="$(curl -qsS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/spiraltorch/$version/json")"
+          [[ "$status" == 404 ]] || exit 1
+
       - name: Check PyPI token presence after release preflight
-        if: inputs.publish_method == 'token'
         env:
           HAS_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}
         run: |
@@ -162,15 +209,24 @@ jobs:
           fi
 
       - name: Publish to PyPI (token)
-        if: inputs.publish_method == 'token'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi-dist
           password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: false
 
+  pypi_trusted:
+    name: Upload PyPI wheels (trusted)
+    needs: publish
+    if: inputs.publish_method == 'trusted' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-22.04
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *restore_pypi
       - name: Publish to PyPI (trusted publishing)
-        if: inputs.publish_method == 'trusted'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi-dist
@@ -178,8 +234,11 @@ jobs:
 
   verify:
     name: Verify published PyPI wheels
-    needs: publish
-    if: inputs.publish_method != 'dry-run'
+    needs: [publish, pypi_token, pypi_trusted]
+    if: inputs.publish_method != 'dry-run' &&
+        !cancelled() && needs.publish.result == 'success' &&
+        ((inputs.publish_method == 'token' && needs.pypi_token.result == 'success' && needs.pypi_trusted.result == 'skipped') ||
+         (inputs.publish_method == 'trusted' && needs.pypi_trusted.result == 'success' && needs.pypi_token.result == 'skipped'))
     permissions:
       contents: read
     uses: ./.github/workflows/verify_pypi_release.yml

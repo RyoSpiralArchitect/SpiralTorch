@@ -21,6 +21,47 @@ SPEC.loader.exec_module(release_status)
 
 
 class ReleaseStatusTests(unittest.TestCase):
+    def test_published_requires_only_the_complete_non_yanked_release(self) -> None:
+        version = "0.4.34"
+        wheels = [dict(filename=f"spiraltorch-{version}-{platform}.whl", digests={"sha256": "a" * 64})
+                  for platform in "xyz"]
+        extra = dict(filename=f"spiraltorch-{version}.tar.gz")
+        for records, urls, expected in (
+            (wheels, wheels, True),
+            (wheels + [extra], wheels, False),
+            ([dict(wheels[0], yanked=True), *wheels[1:]], wheels, False),
+            (wheels, [dict(wheels[0], digests={"sha256": "b" * 64}), *wheels[1:]], False),
+            (wheels, [dict(wheels[0], filename="other.whl"), *wheels[1:]], False),
+            (wheels + [dict(wheels[0], filename="other.whl")], wheels, False),
+        ):
+            payload = dict(info=dict(name="spiraltorch", version=version), urls=urls, releases={version: records})
+            with self.subTest(records=records, urls=urls), mock.patch.object(
+                release_status, "download_json", return_value=payload
+            ):
+                status = release_status.pypi_status("spiraltorch", version, 3)
+                self.assertEqual(status["published"], expected)
+                self.assertTrue(status["version_present"])
+
+    def test_commands_and_environment_secret_follow_the_requested_repository(self) -> None:
+        r = release_status
+        args = argparse.Namespace(root=ROOT, version="0.4.34", release_tag="v0.4.34", dist=None,
+                                  package="spiraltorch", expected_wheels=3, repo="test/repo",
+                                  token_env="TEST_ONLY", no_clipboard=True, github_secret_environment="pypi")
+        with mock.patch.object(r, "local_versions", return_value=dict(consistent=True, pyproject=args.version)), \
+                mock.patch.object(r, "github_release_status", return_value={"ready": True}), \
+                mock.patch.object(r, "pypi_status", return_value={"version_present": False}), \
+                mock.patch.object(r.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="TEST_ONLY")) as gh:
+            status = r.build_status(args)
+        command = gh.call_args.args[0]
+        self.assertIn("--repo", command)
+        self.assertEqual(command[command.index("--repo") + 1], args.repo)
+        for key, command in status["commands"].items():
+            with self.subTest(key=key):
+                self.assertIn("--repo test/repo", command)
+                if key.endswith("_workflow"):
+                    self.assertIn("scripts/run_pypi_publish_from_release.py", command)
+                    self.assertIn("--watch", command)
+
     def test_partial_index_presence_is_not_the_same_as_a_complete_release(self) -> None:
         version = "0.4.34"
         for files in ([], [{"filename": "one.whl"}], [{"filename": "source.tar.gz"}]):
@@ -270,11 +311,11 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertIn("PyPI Trusted Publishing", status["next_action"])
         self.assertEqual(
             status["commands"]["token_secret_setup"],
-            "python scripts/configure_pypi_token_secret.py --token-source prompt",
+            "python scripts/configure_pypi_token_secret.py --token-source prompt --repo RyoSpiralArchitect/SpiralTorch",
         )
         self.assertIn("--token-source stdin", status["commands"]["token_secret_setup_stdin"])
         self.assertIn("stty -echo", status["commands"]["token_secret_setup_stdin"])
-        self.assertIn("publish_method=token", status["commands"]["publish_token_workflow"])
+        self.assertIn("--publish-method token", status["commands"]["publish_token_workflow"])
         self.assertEqual(
             status["trusted_publisher"]["sub"],
             "repo:RyoSpiralArchitect/SpiralTorch:environment:pypi",
@@ -324,9 +365,9 @@ class ReleaseStatusTests(unittest.TestCase):
                             status = release_status.build_status(args)
 
         self.assertEqual(status["next_action"], status["commands"]["dry_run_workflow"])
-        self.assertIn("publish_method=dry-run", status["next_action"])
-        self.assertIn("skip_existing=false", status["next_action"])
-        self.assertIn("publish_method=token", status["commands"]["publish_token_workflow"])
+        self.assertIn("--publish-method dry-run", status["next_action"])
+        self.assertIn("--no-skip-existing", status["next_action"])
+        self.assertIn("--publish-method token", status["commands"]["publish_token_workflow"])
 
     def test_build_status_points_to_local_wheel_payloads_when_dist_is_bad(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

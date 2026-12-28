@@ -32,6 +32,22 @@ def local_wheels(dist: Path, package: str) -> list[Path]:
     return wheels
 
 
+def exact_wheel_digests(entries: object) -> dict[str, str]:
+    if not isinstance(entries, list):
+        raise ValueError("Invalid PyPI release entries")
+    wheels: dict[str, str] = {}
+    for entry in entries:
+        filename = entry.get("filename") if isinstance(entry, dict) else None
+        if (not isinstance(filename, str) or not filename.endswith(".whl") or filename in wheels
+                or entry.get("yanked", False) is not False or not isinstance(entry.get("digests"), dict)):
+            raise ValueError("Unexpected, duplicate or yanked PyPI release file")
+        digest = entry["digests"].get("sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or set(digest.lower()) - set("0123456789abcdef"):
+            raise ValueError("Missing or invalid PyPI file digest")
+        wheels[filename] = digest.lower()
+    return wheels
+
+
 def _names(files: Any) -> list[str]:
     if not isinstance(files, list) or not all(
         isinstance(entry, dict) and isinstance(entry.get("filename"), str) and entry["filename"]

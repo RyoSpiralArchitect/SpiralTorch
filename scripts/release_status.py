@@ -19,7 +19,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from pypi_release_index import confirm_version_absent, local_wheels, version_files
+from pypi_release_index import confirm_version_absent, exact_wheel_digests, local_wheels, version_files
 
 PACKAGE = "spiraltorch"
 DEFAULT_REPO = os.environ.get("GITHUB_REPOSITORY", "RyoSpiralArchitect/SpiralTorch")
@@ -173,13 +173,23 @@ def pypi_status(package: str, version: str, expected_wheels: int) -> dict[str, A
         raise StatusError(str(exc)) from exc
     filenames = found or []
     wheels = [name for name in filenames if name.endswith(".whl")]
+    published = False
+    if found and len(filenames) == expected_wheels and all(
+        name.startswith(f"{package}-{version}-") for name in filenames
+    ):
+        try:
+            index = exact_wheel_digests(payload["releases"][version])
+            published = info.get("version") != version or exact_wheel_digests(payload.get("urls")) == index
+        except ValueError:
+            # A malformed or yanked release still occupies the version.
+            published = False
     return {
         "latest": info.get("version") if isinstance(info.get("version"), str) else None,
         "file_count": len(filenames),
         "version_present": found is not None,
         "wheel_count": len(wheels),
         "wheel_names": wheels,
-        "published": len(wheels) >= expected_wheels,
+        "published": published,
     }
 
 
@@ -342,8 +352,8 @@ def clipboard_token_status() -> dict[str, Any]:
     return metadata
 
 
-def github_secret_status(secret_name: str, *, environment: str) -> dict[str, Any]:
-    command = ["gh", "secret", "list", "--env", environment, "--app", "actions"]
+def github_secret_status(secret_name: str, *, repo: str, environment: str) -> dict[str, Any]:
+    command = ["gh", "secret", "list", "--repo", repo, "--env", environment, "--app", "actions"]
     try:
         proc = subprocess.run(command, check=False, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -372,12 +382,14 @@ def shell_join(command: list[str]) -> str:
     return " ".join(shlex.quote(part) for part in command)
 
 
-def token_secret_setup_command(*, secret_name: str, environment: str) -> str:
+def token_secret_setup_command(*, repo: str, secret_name: str, environment: str) -> str:
     command = [
         "python",
         "scripts/configure_pypi_token_secret.py",
         "--token-source",
         "prompt",
+        "--repo",
+        repo,
     ]
     if secret_name != DEFAULT_TOKEN_SECRET:
         command.extend(["--secret-name", secret_name])
@@ -386,12 +398,14 @@ def token_secret_setup_command(*, secret_name: str, environment: str) -> str:
     return shell_join(command)
 
 
-def token_secret_setup_stdin_command(*, secret_name: str, environment: str) -> str:
+def token_secret_setup_stdin_command(*, repo: str, secret_name: str, environment: str) -> str:
     command = [
         "python",
         "scripts/configure_pypi_token_secret.py",
         "--token-source",
         "stdin",
+        "--repo",
+        repo,
     ]
     if secret_name != DEFAULT_TOKEN_SECRET:
         command.extend(["--secret-name", secret_name])
@@ -410,23 +424,27 @@ def token_secret_setup_stdin_command(*, secret_name: str, environment: str) -> s
     )
 
 
-def publish_from_release_command(*, tag: str, expected_wheels: int, publish_method: str) -> str:
+def publish_from_release_command(
+    *, repo: str, version: str, tag: str, expected_wheels: int, publish_method: str
+) -> str:
     return shell_join(
         [
-            "gh",
-            "workflow",
-            "run",
-            "publish_pypi_from_release.yml",
+            "python",
+            "scripts/run_pypi_publish_from_release.py",
+            "--repo",
+            repo,
             "--ref",
             "main",
-            "-f",
-            f"release_tag={tag}",
-            "-f",
-            f"expected_wheels={expected_wheels}",
-            "-f",
-            f"publish_method={publish_method}",
-            "-f",
-            "skip_existing=false",
+            "--version",
+            version,
+            "--release-tag",
+            tag,
+            "--expected-wheels",
+            str(expected_wheels),
+            "--publish-method",
+            publish_method,
+            "--no-skip-existing",
+            "--watch",
         ]
     )
 
@@ -462,7 +480,9 @@ def build_status(args: argparse.Namespace) -> dict[str, Any]:
     pypi = pypi_status(args.package, version, args.expected_wheels)
     tokens: dict[str, Any] = {
         "env": env_token_status(args.token_env),
-        "github_environment_secret": github_secret_status(args.token_env, environment=args.github_secret_environment),
+        "github_environment_secret": github_secret_status(
+            args.token_env, repo=args.repo, environment=args.github_secret_environment
+        ),
         "prompt_available": True,
     }
     if not args.no_clipboard:
@@ -481,22 +501,28 @@ def build_status(args: argparse.Namespace) -> dict[str, Any]:
     token_ready = bool(tokens["env"].get("upload_ready")) or bool(tokens.get("clipboard", {}).get("upload_ready"))
     github_secret_ready = bool(tokens["github_environment_secret"].get("present"))
     token_secret_command = token_secret_setup_command(
+        repo=args.repo,
         secret_name=args.token_env,
         environment=args.github_secret_environment,
     )
     token_secret_stdin_command = token_secret_setup_stdin_command(
+        repo=args.repo,
         secret_name=args.token_env,
         environment=args.github_secret_environment,
     )
     dry_run_command = publish_from_release_command(
-        tag=tag, expected_wheels=args.expected_wheels, publish_method="dry-run",
+        repo=args.repo, version=version, tag=tag, expected_wheels=args.expected_wheels, publish_method="dry-run",
     )
     token_publish_command = publish_from_release_command(
+        repo=args.repo,
+        version=version,
         tag=tag,
         expected_wheels=args.expected_wheels,
         publish_method="token",
     )
     trusted_publish_command = publish_from_release_command(
+        repo=args.repo,
+        version=version,
         tag=tag,
         expected_wheels=args.expected_wheels,
         publish_method="trusted",
