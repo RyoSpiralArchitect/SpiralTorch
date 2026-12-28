@@ -36,6 +36,25 @@ def saved_binding(admission):
 
 
 class HostedOffline(unittest.TestCase):
+    def test_verifier_source_drift_stops_before_first_unpack_not_as_candidate_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            ledger, _, admission = self.prepare(root)
+            directory = ledger / "candidate-1"
+            c.reserve_dispatch(directory, saved_dispatch(admission))
+            c.save(directory / "hosted-metal.run.json", saved_binding(admission))
+            verifier = root / "changed-source"
+            verifier.mkdir()
+            with patch.object(hosted, "ROOT", verifier), \
+                    patch.object(hosted.handoff, "unpack", side_effect=AssertionError("consumed archive")) as unpack, \
+                    patch.object(hosted, "unique_run", return_value=dict(fake_run(), status="completed", conclusion="success")):
+                with self.assertRaisesRegex(ValueError, "verifier source"):
+                    hosted.recover_result(directory, "unused", "1" * 64)
+                unpack.assert_not_called()
+            for name in ("hosted-return-123", "hosted-metal", "hosted-metal.start.json",
+                         "hosted-metal.result.json", "hosted-metal.import.json"):
+                self.assertFalse((directory / name).exists())
+
     def test_internally_consistent_but_replaced_pair_cannot_reuse_bound_run(self):
         with tempfile.TemporaryDirectory() as temporary:
             ledger, _, admission = self.prepare(Path(temporary).resolve())

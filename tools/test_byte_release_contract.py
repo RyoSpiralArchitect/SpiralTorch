@@ -18,8 +18,11 @@ def fabricated_admission():
                  tests=[list(row) for row in contract.TESTS], rounds=3,
                  environment_budget_seconds={"local-metal": 5400, "hosted-metal": 14400},
                  long_request_sha256=contract.long_resume.REQUEST_SHA256, release_ready=False,
-                 version="0.4.34", source={"commit": "a" * 40, "tree": "b" * 40,
-                                          "files": {"Cargo.lock": "c" * 64}}, wheels={}, builds={})
+                 version="0.4.34", source={"commit": "a" * 40, "tree": "b" * 40}, wheels={}, builds={})
+    root = Path(__file__).resolve().parents[1]
+    value["source"]["files"] = {name: contract.artifacts.sha256(root / name) for name in (
+        "Cargo.lock", contract.STUDY, "tools/run_byte_study_replay.py", "tools/run_byte_release_qualification.py",
+        "tools/byte_release_long_resume.py", "tools/verify_byte_corpus_resume.py")}
     for index, platform in enumerate(("linux", "macos", "windows")):
         path = "spiraltorch/spiraltorch.pyd" if platform == "windows" else "spiraltorch/spiraltorch.abi3.so"
         value["wheels"][platform] = dict(platform=platform, version=value["version"], sha256=str(index) * 64,

@@ -15,6 +15,7 @@ import time
 import byte_corpus_study as protocol
 import byte_corpus_optimizer as optimizer
 import byte_corpus_gradient_clip as clipping
+import verify_byte_corpus_resume as resume
 from test_byte_corpus_gradient_clip import bind, learning_design
 from test_byte_corpus_optimizer import wrap
 
@@ -138,28 +139,12 @@ def validate_boundary(report_raw, checkpoint_raw, cursor, request, completed):
             raise ValueError("long study boundary identity differs")
     if type(checkpoint.get("completed_updates")) is not int or checkpoint["completed_updates"] != cursor:
         raise ValueError("retained checkpoint cursor differs")
-    for full, prefix, saved in zip(completed["cases"], report["cases"], checkpoint["cases"]):
-        for case in (prefix, saved):
-            if (type(case) is not dict or case.get("name") != full["name"]
-                    or type(case.get("training")) is not list or len(case["training"]) != cursor):
-                raise ValueError("long study boundary case or history differs")
-            for entry, point in zip(case["training"], full["training"]):
-                if (type(entry) is not dict or type(entry.get("revision")) is not int
-                        or entry["revision"] != point["revision"]
-                        or protocol.loss_bits(entry.get("ce")) != protocol.loss_bits(point["ce"])):
-                    raise ValueError("long study boundary training differs")
-            evaluations = [point for point in full["validation"] if point["revision"] <= cursor]
-            if type(case.get("validation")) is not list or len(case["validation"]) != len(evaluations):
-                raise ValueError("long study boundary validation coverage differs")
-            for entry, point in zip(case["validation"], evaluations):
-                if (type(entry) is not dict or type(entry.get("revision")) is not int
-                        or entry["revision"] != point["revision"] or type(entry.get("batch_losses")) is not list
-                        or list(map(protocol.loss_bits, entry["batch_losses"])) !=
-                        list(map(protocol.loss_bits, point["batch_losses"]))):
-                    raise ValueError("long study boundary validation differs")
-        model = protocol.decode_json(_raw(saved.get("model_json")))
-        if type(model) is not dict or model.get("attempted_revision") != str(cursor):
-            raise ValueError("retained model revision differs")
+    # At pause time only the uninterrupted baseline is available. Use it as
+    # the reference here; the actual resumed bytes are compared separately.
+    try:
+        resume.verify(request, REQUEST_SHA256, completed, report, completed, checkpoint)
+    except (AttributeError, IndexError, KeyError, TypeError) as error:
+        raise ValueError("incomplete long study boundary") from error
 
 
 def exercise(st, output):
@@ -191,7 +176,8 @@ def exercise(st, output):
         result["request_sha256"] = protocol.digest(raw)
         result["stage"] = "ordinary_full"
         ordinary = retain(output / "ordinary-report.json", study.run_wgpu())
-        validate_completed_report(ordinary, raw)
+        completed = validate_completed_report(ordinary, raw)
+        request = protocol.decode_json(raw)
         result["stage"] = "full_segment"
         full = study.advance_wgpu()
         full_report = retain(output / "full-report.json", full.report_json)
@@ -199,16 +185,18 @@ def exercise(st, output):
         require_exact(ordinary, full_report, "run_wgpu versus complete advance_wgpu")
         if full.checkpoint.completed_updates != UPDATES:
             raise ValueError("complete checkpoint cursor differs")
+        validate_boundary(full_report, full_checkpoint, UPDATES, request, completed)
         for cursor in SPLITS:
             result["stage"] = f"split_{cursor}"
             directory = output / f"split-{cursor}"
             directory.mkdir()
             first = study.advance_wgpu(cursor)
-            retain(directory / "first-report.json", first.report_json)
+            first_report = retain(directory / "first-report.json", first.report_json)
             path = directory / "first-checkpoint.json"
             saved = retain(path, first.checkpoint.to_json())
             on_disk = path.read_bytes()
             require_exact(saved, on_disk, "checkpoint reread")
+            validate_boundary(first_report, on_disk, cursor, request, completed)
             loaded = study.checkpoint_from_json(on_disk)
             if first.checkpoint.completed_updates != cursor or loaded.completed_updates != cursor:
                 raise ValueError("partial checkpoint cursor differs")

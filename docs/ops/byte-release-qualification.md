@@ -171,6 +171,9 @@ Each round includes, without numerical diagnostic capture:
   updates 1 and 64. This complements, not replaces, the short contextual-query
   tests. It checks ordinary `run_wgpu`, complete `advance_wgpu`, resumed reports
   and checkpoints, finite histories, active learning and frozen optimizer clocks.
+  At each pause, before resuming, match the saved parameter and AdamW moment
+  bits and update clocks against the partial report. Repeat these checks on the
+  full checkpoint and during verification of the retained evidence.
 
 The long request is 143,920 bytes with SHA-256
 `6c8feea42a494c855fd659a86b2f3b132b3d877277f3912b66af1be215f440f2`.
@@ -418,6 +421,9 @@ python3 -I -S -B tools/byte_release_hosted.py recover-result \
 
 Recovery checks the bound first run is terminal, retains the raw return intact,
 and rechecks the acceptance chain before writing a successful canonical receipt.
+The receiving checkout must contain the admitted verifier files with their
+original bytes. Additional transport files are allowed. A source mismatch stops
+recovery before unpacking and is not recorded as a candidate failure.
 A failed GitHub job cannot promote otherwise-green numerical output. Malformed
 or incomplete returns produce an explicitly coordinator-derived failure record;
 they do not claim whether GPU execution occurred. Existing outcomes are never

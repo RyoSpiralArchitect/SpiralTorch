@@ -253,9 +253,25 @@ def recover_result(directory, archive, expected_sha256):
     return result
 
 
+def _verify_recovery_sources(admission):
+    # A transport-only child commit may add tools but must not replace any
+    # admitted file. Receiver drift is not evidence against a GPU candidate.
+    pinned = admission["source"]["files"]
+    required = {c.STUDY, "tools/run_byte_study_replay.py", "tools/run_byte_release_qualification.py",
+                "tools/byte_release_long_resume.py", "tools/verify_byte_corpus_resume.py"}
+    if not required.issubset(pinned):
+        raise ValueError("unbound verifier source")
+    for name, digest in pinned.items():
+        path = ROOT / name
+        if (not c.relative_file(name) or path.resolve() != path
+                or not path.is_file() or c.artifacts.sha256(path) != digest):
+            raise ValueError("verifier source differs from the admission: " + name)
+
+
 def _recover_bound_result(directory, admission, run, archive, expected_sha256, verify_context):
     """Preserve the first return, with one evidence policy for all transport versions."""
     handoff.require_vacant_hosted_output(directory, recovering=True)
+    _verify_recovery_sources(admission)
     raw = directory / f"hosted-return-{run['id']}"
     handoff.unpack(archive, raw, expected_sha256, "result", c.digest(admission))
     remote = raw / "ledger" / f"candidate-{admission['candidate']}"
@@ -284,6 +300,7 @@ def _recover_bound_result(directory, admission, run, archive, expected_sha256, v
         # The decrypted raw return stays untouched, even if its records are
         # malformed. A derived failure is explicitly not a native worker result.
         outcome = None
+    _verify_recovery_sources(admission)
     destination = directory / "hosted-metal"
     destination.mkdir(mode=0o700)
     if outcome is not None:
