@@ -523,7 +523,11 @@ def supervise(ledger, admission_path, expected, wheel, environment):
                 "--admission", str(admitted_path), "--admission-sha256", expected, "--wheel", str(wheel),
                 "--output", str(location), "--round", str(index)]
     # A claim alone does not mean this invocation created the output.
-    owned = None
+    owned = written = None
+
+    def saved(result):
+        nonlocal written
+        written = contract.digest(result)
 
     def acquired():
         nonlocal owned
@@ -532,10 +536,16 @@ def supervise(ledger, admission_path, expected, wheel, environment):
     def finish():
         if output.is_symlink() or not os.path.samestat(owned, output.lstat()):
             raise ValueError("environment output changed after reservation")
-        if (output / "result.json").is_file():
-            contract.finish_environment(directory, environment, contract.read(output / "result.json"), expected_claim=claim)
+        path = output / "result.json"
+        if written is not None:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("schedule file changed after write")
+            result = contract.read(path)
+            if contract.digest(result) != written:
+                raise ValueError("schedule contents changed after write")
+            contract.finish_environment(directory, environment, result, expected_claim=claim)
         else:
-            # Retain this as a supervisor failure, not a native round.
+            # Exclusive create only. Never adopt a result found after a failed write.
             failure = {
                 "schema": "spiraltorch.byte_release.environment_schedule.v1", "status": "failed",
                 "admission_sha256": expected, "environment": environment, "release_ready": False,
@@ -547,7 +557,7 @@ def supervise(ledger, admission_path, expected, wheel, environment):
     try:
         return schedule.run_three_rounds(output, expected, environment, command,
                                          lambda location, index: verify_round(location, index, admission, package),
-                                         on_created=acquired, claim_sha256=claim)
+                                         on_created=acquired, on_saved=saved, claim_sha256=claim)
     finally:
         if owned is not None:
             finish()

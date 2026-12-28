@@ -33,7 +33,7 @@ def remaining(started, budget_seconds):
 
 
 def run_three_rounds(output, admission_sha256, environment, command_factory, verify_round, *,
-                     on_created=None, claim_sha256=None):
+                     on_created=None, on_saved=None, claim_sha256=None):
     """Sequential fresh processes, one decreasing budget, no continuation retry.
 
     `verify_round` must independently inspect the saved numerical/child/identity
@@ -104,3 +104,5 @@ def run_three_rounds(output, admission_sha256, environment, command_factory, ver
         if record["rounds"] and record["rounds"][-1]["status"] == "started":
             record["rounds"][-1]["status"] = record["status"]
         save(output / "result.json", record)
+        if on_saved is not None:
+            on_saved(record)

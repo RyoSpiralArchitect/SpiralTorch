@@ -257,13 +257,23 @@ class EvidenceOffline(unittest.TestCase):
                          lambda r: r.update(inference_source_sha256="0" * 64),
                          lambda r: r.update(harness_sha256="0" * 64),
                          lambda r: r["tests"][0].update(skipped=["not executed"]))
+            numeric_path = root / "numeric-result.json"
+            original = numeric_path.read_bytes()
             for index, mutate in enumerate(mutations):
                 changed = copy.deepcopy(record)
                 mutate(changed)
                 (root / "worker-result.json").write_bytes(c.encoded(changed))
-                with self.subTest(index=index), self.assertRaises(ValueError):
+                # Exercise the individual checks beyond the duplicate report comparison.
+                numeric = dict(changed, outcome="tests_passed")
+                numeric.pop("returncode")
+                numeric_path.write_bytes(c.encoded(numeric))
+                with self.subTest(index=index), self.assertRaises(ValueError) as rejected:
                     runner.verify_round(root, 0, admission, package)
+                self.assertNotIn("numerical result differs", str(rejected.exception))
             (root / "worker-result.json").write_bytes(c.encoded(record))
+            with self.assertRaisesRegex(ValueError, "numerical result differs"):
+                runner.verify_round(root, 0, admission, package)
+            numeric_path.write_bytes(original)
             child_path = root / "children/0000/child-result.json"
             child = c.read(child_path)
             for key in ("schema", "release_ready", "harness_sha256", "setup_subprocesses", "qualification"):
@@ -500,6 +510,55 @@ class WorkerOffline(unittest.TestCase):
             self.assertFalse((candidate / "local-metal.result.json").exists())
             self.assertFalse((candidate / "local-metal/result.json").exists())
 
+    def test_foreign_result_in_owned_directory_is_not_certified(self):
+        admission = fabricated_admission()
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = Path(temporary) / "ledger"
+            c.initialize_ledger(ledger)
+            directory = ledger / "candidate-1"
+            output = directory / "local-metal"
+            foreign = dict(copied=True, schema="spiraltorch.byte_release.environment_schedule.v1", status="failed",
+                           admission_sha256=c.digest(admission), environment="local-metal", release_ready=False,
+                           budget_seconds=5400, planned_rounds=3, rounds=[])
+
+            def interfere(command, **_):
+                c.save(output / "result.json", foreign)
+                return runner.schedule.subprocess.CompletedProcess(command, 1)
+
+            with patch.object(runner, "preflight", return_value=(admission, {})), \
+                    patch.object(runner.schedule, "owned_run", side_effect=interfere) as spawn, \
+                    self.assertRaises(FileExistsError):
+                runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
+            self.assertEqual(spawn.call_count, 1)
+            self.assertEqual(c.read(output / "result.json"), foreign)
+            self.assertTrue((directory / "local-metal.start.json").is_file())
+            self.assertFalse((directory / "local-metal.result.json").exists())
+
+    def test_replaced_schedule_after_exclusive_save_is_not_certified(self):
+        admission = fabricated_admission()
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = Path(temporary) / "ledger"
+            c.initialize_ledger(ledger)
+            directory = ledger / "candidate-1"
+
+            def after_save(output, digest, environment, *_args, on_created, on_saved, claim_sha256):
+                output.mkdir()
+                on_created()
+                result = dict(schema="spiraltorch.byte_release.environment_schedule.v1", status="failed",
+                              admission_sha256=digest, environment=environment, release_ready=False,
+                              budget_seconds=5400, planned_rounds=3, rounds=[])
+                path = output / "result.json"
+                c.save(path, result)
+                on_saved(result)
+                path.write_bytes(c.encoded(dict(result, status="timeout")))
+                return result
+
+            with patch.object(runner, "preflight", return_value=(admission, {})), \
+                    patch.object(runner.schedule, "run_three_rounds", side_effect=after_save), \
+                    self.assertRaisesRegex(ValueError, "changed after write"):
+                runner.supervise(ledger, "unused", c.digest(admission), "unused", "local-metal")
+            self.assertFalse((directory / "local-metal.result.json").exists())
+
     def test_changed_claim_is_not_certified(self):
         admission = fabricated_admission()
         with tempfile.TemporaryDirectory() as temporary:
@@ -507,7 +566,7 @@ class WorkerOffline(unittest.TestCase):
             c.initialize_ledger(ledger)
             directory = ledger / "candidate-1"
 
-            def replace_claim(output, digest, environment, *_args, on_created, claim_sha256):
+            def replace_claim(output, digest, environment, *_args, on_created, on_saved, claim_sha256):
                 output.mkdir()
                 on_created()
                 claim = directory / "local-metal.start.json"
@@ -515,6 +574,7 @@ class WorkerOffline(unittest.TestCase):
                 result = dict(schema="spiraltorch.byte_release.environment_schedule.v1", status="failed",
                               admission_sha256=digest, environment=environment, release_ready=False)
                 c.save(output / "result.json", result)
+                on_saved(result)
                 return result
 
             with patch.object(runner, "preflight", return_value=(admission, {})), \
@@ -726,7 +786,7 @@ class WorkerOffline(unittest.TestCase):
 
     def test_supervisor_claim_and_failure_are_retained_without_retry(self):
         admission = fabricated_admission()
-        def fail_after_reservation(output, *args, on_created, claim_sha256):
+        def fail_after_reservation(output, *args, on_created, on_saved, claim_sha256):
             output.mkdir()
             on_created()
             raise RuntimeError("synthetic failure")

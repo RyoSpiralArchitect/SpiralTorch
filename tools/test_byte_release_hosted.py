@@ -55,6 +55,42 @@ class HostedOffline(unittest.TestCase):
                          "hosted-metal.result.json", "hosted-metal.import.json"):
                 self.assertFalse((directory / name).exists())
 
+    def test_shadow_package_does_not_replace_the_pinned_recovery_verifier(self):
+        admission = fabricated_admission()
+        with tempfile.TemporaryDirectory() as temporary:
+            tools = Path(temporary).resolve()
+            package = tools / "run_byte_release_qualification"
+            package.mkdir()
+            (package / "__init__.py").write_bytes(b"")
+            with patch.object(sys, "path", [str(tools), *sys.path]), self.assertRaisesRegex(ValueError, "verifier"):
+                hosted._verify_recovery_sources(admission)
+        hosted._verify_recovery_sources(admission)
+
+    def test_local_drift_after_unpack_leaves_original_available_for_inspection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            ledger, _, admission = self.prepare(root)
+            directory = ledger / "candidate-1"
+            c.reserve_dispatch(directory, saved_dispatch(admission))
+            c.save(directory / "hosted-metal.run.json", saved_binding(admission))
+            evidence = root / "evidence"
+            evidence.mkdir()
+            c.save(evidence / "hosted-context.json", {"admitted": False})
+            archive = root / "original.zip"
+            packet = hosted.pack_result(evidence, root / "missing", 1, archive, c.digest(admission))
+            run = dict(fake_run(), status="completed", conclusion="cancelled")
+            with patch.object(hosted, "unique_run", return_value=run):
+                with patch.object(hosted, "_verify_recovery_sources", side_effect=[None, ValueError("drift")]), \
+                        self.assertRaisesRegex(ValueError, "drift"):
+                    hosted.recover_result(directory, archive, packet["archive_sha256"])
+                self.assertEqual(c.artifacts.sha256(archive), packet["archive_sha256"])
+                self.assertFalse((directory / "hosted-return-123").exists())
+                hosted.handoff.require_vacant_hosted_output(directory, recovering=True)
+                # Same original archive, no new run, no candidate failure until import.
+                self.assertEqual(hosted.recover_result(directory, archive, packet["archive_sha256"])["status"], "failed")
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    hosted.recover_result(directory, archive, packet["archive_sha256"])
+
     def test_internally_consistent_but_replaced_pair_cannot_reuse_bound_run(self):
         with tempfile.TemporaryDirectory() as temporary:
             ledger, _, admission = self.prepare(Path(temporary).resolve())

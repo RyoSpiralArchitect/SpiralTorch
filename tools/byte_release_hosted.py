@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Single-owner hosted handoff. Dispatch is explicit; there is no retry path."""
 import argparse
+import importlib.machinery
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -266,14 +268,17 @@ def _verify_recovery_sources(admission):
         if (not c.relative_file(name) or path.resolve() != path
                 or not path.is_file() or c.artifacts.sha256(path) != digest):
             raise ValueError("verifier source differs from the admission: " + name)
+        if path.parent == ROOT / "tools" and path.suffix == ".py" and (name in required or path.stem in sys.modules):
+            # Check both what an import would select and what is already loaded.
+            spec = importlib.machinery.PathFinder.find_spec(path.stem)
+            loaded = sys.modules.get(path.stem)
+            if (not spec or spec.origin != str(path)
+                    or (loaded is not None and getattr(loaded, "__file__", None) != str(path))):
+                raise ValueError("verifier import differs from the admission: " + name)
 
 
-def _recover_bound_result(directory, admission, run, archive, expected_sha256, verify_context):
-    """Preserve the first return, with one evidence policy for all transport versions."""
-    handoff.require_vacant_hosted_output(directory, recovering=True)
-    _verify_recovery_sources(admission)
-    raw = directory / f"hosted-return-{run['id']}"
-    handoff.unpack(archive, raw, expected_sha256, "result", c.digest(admission))
+def _inspect_return(raw, admission, run, verify_context):
+    start = receipt = None
     remote = raw / "ledger" / f"candidate-{admission['candidate']}"
     outcome, reason = None, "missing_or_invalid_remote_acceptance"
     try:
@@ -300,7 +305,26 @@ def _recover_bound_result(directory, admission, run, archive, expected_sha256, v
         # The decrypted raw return stays untouched, even if its records are
         # malformed. A derived failure is explicitly not a native worker result.
         outcome = None
+    return outcome, reason, start, receipt
+
+
+def _recover_bound_result(directory, admission, run, archive, expected_sha256, verify_context):
+    """Preserve the first return, with one evidence policy for all transport versions."""
+    handoff.require_vacant_hosted_output(directory, recovering=True)
     _verify_recovery_sources(admission)
+    raw = directory / f"hosted-return-{run['id']}"
+    # A local verifier error must not consume the sole import location. Keep
+    # the original ZIP outside the ledger; only move verified extraction bytes.
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        staging = Path(scratch) / "returned"
+        handoff.unpack(archive, staging, expected_sha256, "result", c.digest(admission))
+        outcome, reason, start, receipt = _inspect_return(staging, admission, run, verify_context)
+        _verify_recovery_sources(admission)
+        handoff.require_vacant_hosted_output(directory, recovering=True)
+        raw.mkdir(mode=0o700, exist_ok=False)
+        for entry in staging.iterdir():
+            entry.rename(raw / entry.name)
+    remote = raw / "ledger" / f"candidate-{admission['candidate']}"
     destination = directory / "hosted-metal"
     destination.mkdir(mode=0o700)
     if outcome is not None:

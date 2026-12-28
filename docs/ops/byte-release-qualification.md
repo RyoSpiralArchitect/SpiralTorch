@@ -422,8 +422,11 @@ python3 -I -S -B tools/byte_release_hosted.py recover-result \
 Recovery checks the bound first run is terminal, retains the raw return intact,
 and rechecks the acceptance chain before writing a successful canonical receipt.
 The receiving checkout must contain the admitted verifier files with their
-original bytes. Additional transport files are allowed. A source mismatch stops
-recovery before unpacking and is not recorded as a candidate failure.
+original bytes, without shadowing imports. Additional transport files are
+allowed. Check the source before unpacking and again before retaining the
+extraction. If the receiver differs, stop without recording a candidate failure.
+Preserve the original ZIP and digest outside the ledger; reviewing that exact
+return is not authority for another dispatch.
 A failed GitHub job cannot promote otherwise-green numerical output. Malformed
 or incomplete returns produce an explicitly coordinator-derived failure record;
 they do not claim whether GPU execution occurred. Existing outcomes are never
