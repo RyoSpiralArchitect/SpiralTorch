@@ -21,9 +21,10 @@ def fabricated_admission():
                  version="0.4.34", source={"commit": "a" * 40, "tree": "b" * 40,
                                           "files": {"Cargo.lock": "c" * 64}}, wheels={}, builds={})
     for index, platform in enumerate(("linux", "macos", "windows")):
+        path = "spiraltorch/spiraltorch.pyd" if platform == "windows" else "spiraltorch/spiraltorch.abi3.so"
         value["wheels"][platform] = dict(platform=platform, version=value["version"], sha256=str(index) * 64,
-                                         native={"path": "spiraltorch/spiraltorch.abi3.so", "sha256": "d" * 64},
-                                         files={"spiraltorch/spiraltorch.abi3.so": {"sha256": "d" * 64, "bytes": 1}})
+                                         native={"path": path, "sha256": "d" * 64, "bytes": 1},
+                                         files={path: {"sha256": "d" * 64, "bytes": 1}})
         value["builds"][platform] = dict(source_commit=value["source"]["commit"],
                                          wheel_sha256=value["wheels"][platform]["sha256"],
                                          receipt_sha256="e" * 64, toolchain="synthetic test only", features=["wgpu"])
@@ -57,6 +58,30 @@ def fabricated_result(admission, environment="local-metal", status="verified_rou
 
 
 class AdmissionOffline(unittest.TestCase):
+    def test_native_must_match_the_frozen_file_inventory(self):
+        for defect in ("missing", "hash", "size", "boolean", "duplicate", "platform", "elsewhere"):
+            with self.subTest(defect=defect):
+                admission = fabricated_admission()
+                wheel = admission["wheels"]["macos"]
+                native, files = wheel["native"], wheel["files"]
+                entry = files[native["path"]]
+                if defect == "missing":
+                    files.clear()
+                elif defect == "hash":
+                    entry["sha256"] = "e" * 64
+                elif defect == "size":
+                    entry["bytes"] += 1
+                elif defect == "boolean":
+                    native["bytes"] = True
+                elif defect == "duplicate":
+                    files["spiraltorch/spiraltorch.other.so"] = entry
+                else:
+                    path = "spiraltorch/spiraltorch.pyd" if defect == "platform" else "unpacked/spiraltorch.so"
+                    files[path] = files.pop(native["path"])
+                    native["path"] = path
+                with self.assertRaises(ValueError):
+                    contract.validate_admission(admission)
+
     def test_a_fractional_rounds_type_changes_the_decision_identity(self):
         with self.assertRaises(ValueError):
             contract.validate_admission(dict(fabricated_admission(), rounds=3.0))

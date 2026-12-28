@@ -118,9 +118,14 @@ class PreflightOffline(unittest.TestCase):
             source = stack.enter_context(patch.object(c, "source_identity", return_value=admission["source"]))
             wheel = stack.enter_context(patch.object(runner.artifacts, "wheel_inventory", return_value=admission["wheels"]["macos"]))
             foreign = stack.enter_context(patch.object(runner.replay, "require_foreign_free_environment"))
-            package = stack.enter_context(patch.object(runner.artifacts, "installed_identity", return_value={"synthetic": True}))
+            receipt = c.expected_installed_identity(admission["wheels"]["macos"])
+            package = stack.enter_context(patch.object(runner.artifacts, "installed_identity", return_value=receipt))
             stack.enter_context(patch.dict(runner.os.environ, {}, clear=True))
-            self.assertEqual(runner.preflight(path, c.digest(admission), "unused"), (admission, {"synthetic": True}))
+            self.assertEqual(runner.preflight(path, c.digest(admission), "unused"), (admission, receipt))
+            package.return_value = dict(receipt, package_files=receipt["package_files"] + 1)
+            with self.assertRaisesRegex(ValueError, "installed package"):
+                runner.preflight(path, c.digest(admission), "unused")
+            package.return_value = receipt
             with self.assertRaisesRegex(ValueError, "digest"):
                 runner.preflight(path, "0" * 64, "unused")
             source.return_value = {}
@@ -472,7 +477,7 @@ class WorkerOffline(unittest.TestCase):
 
     def test_complete_worker_and_three_round_supervisor_with_synthetic_native(self):
         admission = fabricated_admission()
-        package = runner.artifacts.expected_installed_identity(admission["wheels"]["macos"])
+        package = c.expected_installed_identity(admission["wheels"]["macos"])
         native = {"filename": "spiraltorch.abi3.so", "sha256": "d" * 64}
         executed, modules = [], {}
         def method(index):

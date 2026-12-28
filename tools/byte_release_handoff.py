@@ -128,7 +128,7 @@ def verify_sealed_round(location, admission, row, completed):
         raise ValueError("accepted round has missing or extra files")
     # A self-consistent manifest does not prove that the matrix was retained.
     import run_byte_release_qualification as runner
-    package = artifacts.expected_installed_identity(admission["wheels"]["macos"])
+    package = contract.expected_installed_identity(admission["wheels"]["macos"])
     try:
         runner.verify_round_payload(location, row["round"] - 1, admission, package, archived=True)
     except AssertionError as error:

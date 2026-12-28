@@ -37,7 +37,7 @@ def accepted_ledger(root, admission=None):
 
 def verified_body(environment, admission, claim):
     environment.mkdir()
-    package = handoff.artifacts.expected_installed_identity(admission["wheels"]["macos"])
+    package = c.expected_installed_identity(admission["wheels"]["macos"])
     schedule = fabricated_result(admission, environment.name)
     c.save(environment / "start.json", dict(schedule, status="incomplete", rounds=[]))
     for index in range(3):
@@ -73,7 +73,7 @@ class HandoffOffline(unittest.TestCase):
                 handoff.unpack(packet, target, receipt["archive_sha256"], "input", c.digest(admission))
                 self.assertEqual(handoff.verify_environment(target / "ledger/candidate-1", "local-metal"), admission)
                 location = directory / "local-metal/round-1"
-                package = handoff.artifacts.expected_installed_identity(admission["wheels"]["macos"])
+                package = c.expected_installed_identity(admission["wheels"]["macos"])
                 with self.assertRaisesRegex(ValueError, "live allowlist"):
                     runner.verify_round_payload(location, 0, admission, package)
 
@@ -83,7 +83,7 @@ class HandoffOffline(unittest.TestCase):
                 root = Path(temporary).resolve()
                 ledger, _, admission = accepted_ledger(root)
                 location = ledger / "candidate-1/local-metal/round-1"
-                package = handoff.artifacts.expected_installed_identity(admission["wheels"]["macos"])
+                package = c.expected_installed_identity(admission["wheels"]["macos"])
                 commands = runner.replay.SETUP_COMMANDS[:-1] + (("file", "-b", "/other/host/bin/python3"),)
                 if defect == "claim":
                     path = location / "worker-start.json"

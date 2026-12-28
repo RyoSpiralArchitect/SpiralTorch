@@ -10,6 +10,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import byte_release_artifacts as artifacts
+import byte_release_contract as contract
 
 
 def files(target="macosx_14_0_universal2", version="0.4.33"):
@@ -40,6 +41,19 @@ def install(root, contents):
 
 
 class ArtifactIdentity(unittest.TestCase):
+    def test_expected_receipt_agrees_with_independent_file_verification(self):
+        for target in ("macosx_14_0_universal2", "manylinux2014_x86_64", "win_amd64"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "site"
+                contents = files(target)
+                contents.update({"spiral/__init__.py": b"", "examples/demo.py": b""})
+                inventory = artifacts.wheel_inventory(wheel(temporary, contents, target))
+                install(root, contents)
+                actual = artifacts.verify_installed_files(
+                    inventory, root, root / "spiraltorch/__init__.py", inventory["version"])
+                self.assertEqual(contract.expected_installed_identity(inventory), actual)
+                self.assertEqual(actual["package_files"], 5)
+
     def test_shipped_spiral_and_examples_are_checked_not_excluded(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "site"

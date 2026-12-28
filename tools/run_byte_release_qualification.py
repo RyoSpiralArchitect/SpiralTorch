@@ -37,10 +37,13 @@ def preflight(path, expected, wheel):
         raise ValueError("the admitted runtime environments are macOS Metal")
     if contract.source_identity(ROOT) != admission["source"]:
         raise ValueError("source tree or qualification tooling changed")
-    if artifacts.wheel_inventory(wheel) != admission["wheels"]["macos"]:
+    inventory = admission["wheels"]["macos"]
+    if artifacts.wheel_inventory(wheel) != inventory:
         raise ValueError("selected wheel differs from the frozen macOS artifact")
     replay.require_foreign_free_environment()
-    package = artifacts.installed_identity(admission["wheels"]["macos"])
+    package = artifacts.installed_identity(inventory)
+    if contract.encoded(package) != contract.encoded(contract.expected_installed_identity(inventory)):
+        raise ValueError("installed package receipt differs from the admitted wheel")
     for kind in replay.DIAGNOSTICS:
         if os.environ.get("SPIRALTORCH_" + kind + "_STUDY_DIAGNOSTICS"):
             raise ValueError("normal-path qualification must not enable numerical diagnostics")

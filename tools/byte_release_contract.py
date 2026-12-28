@@ -131,6 +131,34 @@ def source_identity(root):
             "files": {name: artifacts.sha256(Path(root) / name) for name in sorted(selected)}}
 
 
+def expected_installed_identity(wheel):
+    """Derive the expected receipt without trusting a worker or loading native code.
+
+    The historical GPT-2 receipts pin byte_release_artifacts.py byte-for-byte.
+    Keep this independent check here and compare it with the installed-file check.
+    """
+    files, native = wheel.get("files"), wheel.get("native")
+    if (type(files) is not dict or any(not relative_file(name) for name in files)
+            or type(native) is not dict or not relative_file(native.get("path"))):
+        raise ValueError("admitted wheel lacks the native package inventory")
+    path = native["path"]
+    entry = files.get(path)
+    extensions = [name for name in files if name.rsplit("/", 1)[-1].startswith("spiraltorch.")
+                  and name.endswith((".so", ".pyd"))]
+    suffix = ".pyd" if wheel.get("platform") == "windows" else ".so"
+    if (extensions != [path] or path.rsplit("/", 1)[0] != "spiraltorch" or not path.endswith(suffix)
+            or type(entry) is not dict or not is_hash(native.get("sha256"))
+            or entry.get("sha256") != native["sha256"]
+            or type(native.get("bytes")) is not int or type(entry.get("bytes")) is not int
+            or not 0 < native["bytes"] == entry["bytes"] <= artifacts.MAX_MEMBER):
+        raise ValueError("native extension differs from the admitted file inventory")
+    roots = tuple(p + "/" for p in artifacts.PACKAGE_ROOTS)
+    return {"version": wheel["version"], "wheel_sha256": wheel["sha256"],
+            "package_files": sum(name.startswith(roots) for name in files),
+            "native_sha256": native["sha256"], "all_original_files_match": True,
+            "python_bytecode_absent": True}
+
+
 def validate_admission(value):
     if (type(value) is not dict or value.get("schema") != SCHEMA or value.get("decision") != DECISION
             or type(value.get("candidate")) is not int or value["candidate"] not in (1, 2)
@@ -159,9 +187,9 @@ def validate_admission(value):
         raise ValueError("a repair requires a newer, unused version")
     for platform, wheel in wheels.items():
         if (type(wheel) is not dict or wheel.get("platform") != platform or wheel.get("version") != version
-                or not is_hash(wheel.get("sha256")) or type(wheel.get("native")) is not dict
-                or not relative_file(wheel["native"].get("path")) or not is_hash(wheel["native"].get("sha256"))):
+                or not is_hash(wheel.get("sha256"))):
             raise ValueError("candidate wheel identities differ")
+        expected_installed_identity(wheel)
     builds = value.get("builds", {})
     if type(builds) is not dict or set(builds) != set(wheels):
         raise ValueError("platform build receipts are required")
