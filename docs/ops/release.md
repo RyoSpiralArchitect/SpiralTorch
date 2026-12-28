@@ -351,13 +351,32 @@ For a new release, require an absent version in a consistent PyPI project
 listing **and** a direct HTTP 404 from its version-specific JSON endpoint.
 Stop on disagreement, an ambiguous response, or `existing_verified=true`.
 Set `REVIEWED_MAIN_SHA` to the full 40-character commit you have reviewed.
-Use that same value for both the dry-run and publication; do not substitute
-a fresh branch lookup if main moves while approval is pending.
+Set `VERIFIED_WHEELS` to the directory holding the three original, independently
+signature-verified and qualified wheels. Do **not** derive the pin from a new
+GitHub download or the public checksums alone. The upload workflow compares
+bytes against your pin; it cannot establish that you checked their signatures.
+From the reviewed repository root, compute the digest of the name/hash set once:
+
+```bash
+REVIEWED_WHEEL_SET="$(python -I -S -B - "${VERIFIED_WHEELS:?set the verified wheel directory}" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path("scripts").resolve()))
+from publish_pypi_wheels import discover_wheels, wheel_digests, wheel_set_sha256
+print(wheel_set_sha256(wheel_digests(discover_wheels(Path(sys.argv[1])))))
+PY
+)"
+```
+
+Record both pins. Use the same values for the dry-run and publication; do
+not substitute a fresh lookup if main or the release assets change while
+approval is pending.
 
 ```bash
 python scripts/run_pypi_publish_from_release.py \
   --version "$VERSION" \
   --expected-main-sha "${REVIEWED_MAIN_SHA:?set the reviewed commit}" \
+  --expected-wheel-set "${REVIEWED_WHEEL_SET:?set the verified wheel set}" \
   --publish-method dry-run \
   --watch
 ```
@@ -421,6 +440,7 @@ is still unused. Never retry a failed upload from this section.
 python scripts/run_pypi_publish_from_release.py \
   --version "$VERSION" \
   --expected-main-sha "${REVIEWED_MAIN_SHA:?set the reviewed commit}" \
+  --expected-wheel-set "${REVIEWED_WHEEL_SET:?set the verified wheel set}" \
   --publish-method token \
   --no-skip-existing \
   --watch
@@ -482,9 +502,10 @@ Keep the failed run as evidence and use the verification-only workflow above.
 Select this alternative **before** any upload, not after a failed workflow.
 The local uploader checks a private copy against the original digests after
 the prompt and uses those same pins for the PyPI JSON comparison and a
-hash-required, wheel-only test install from the public index. Unlike the
-Actions verifier, it does not independently check the full Simple API file
-list. It does not share the GitHub Actions lock. Never start multiple uploaders.
+hash-required, wheel-only test install from the public index. The Actions
+verifier also checks availability and hashes of the expected wheels in the
+Simple API; neither check establishes the absence of unrelated index entries.
+The local uploader does not share the GitHub Actions lock. Never start multiple uploaders.
 Apply the same qualification, signature, dry-run and review requirements.
 Download the release payload into a fresh empty directory and require exactly
 three distinct top-level wheels matching the signed manifest. Stop if any
@@ -508,6 +529,7 @@ python scripts/publish_pypi_wheels.py \
   --dist "$DIST" \
   --expected-version "$VERSION" \
   --github-release-tag "$TAG" \
+  --expected-wheel-set "${REVIEWED_WHEEL_SET:?set the verified wheel set}" \
   --token-source prompt \
   --require-unused \
   --dry-run
@@ -521,6 +543,7 @@ python scripts/publish_pypi_wheels.py \
   --dist "$DIST" \
   --expected-version "$VERSION" \
   --github-release-tag "$TAG" \
+  --expected-wheel-set "${REVIEWED_WHEEL_SET:?set the verified wheel set}" \
   --token-source prompt
 ```
 
