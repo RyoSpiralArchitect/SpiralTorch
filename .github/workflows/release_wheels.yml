@@ -451,7 +451,22 @@ jobs:
           test "$actual" = "$WHEEL_SET"
           version="${RELEASE_TAG#v}"
           curl -qfsS https://pypi.org/pypi/spiraltorch/json |
-            jq -e --arg v "$version" '.info.name == "spiraltorch" and (.releases | type == "object" and (has($v) | not))'
+            jq -se --arg v "$version" '
+              def names:
+                if type == "array" and all(.[];
+                    type == "object" and (.filename | type == "string" and length > 0))
+                then map(.filename) | sort
+                else error("invalid PyPI file list") end
+                | if length == (unique | length) then . else error("duplicate PyPI filename") end;
+              length == 1 and (.[0] |
+                .info.version as $latest | (.urls | names) as $files | ("spiraltorch-" + $v) as $stem |
+                .info.name == "spiraltorch" and ($latest | type == "string" and length > 0) and
+                $latest != $v and ($files | length > 0) and
+                (.releases | type == "object" and has($latest) and (has($v) | not)) and
+                (.releases[$latest] | names) == $files and
+                all(.releases[] | names | .[];
+                    (startswith($stem + "-") or . == ($stem + ".zip") or . == ($stem + ".tar.gz")) | not))
+            '
           status="$(curl -qsS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/spiraltorch/$version/json")"
           [[ "$status" == 404 ]] || exit 1
 

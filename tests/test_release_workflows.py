@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
@@ -542,6 +543,30 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 verify = parts["verify" if gate == "publish" else "verify_pypi"]
                 for mode in ("token", "trusted"):
                     self.assertIn(f"needs.pypi_{mode}.result == 'success'", verify)
+
+    def test_recheck_refuses_ambiguous_project_even_when_version_returns_404(self) -> None:
+        files = [{"filename": "spiraltorch-0.4.33-a.whl"}]
+        target = [{"filename": "spiraltorch-0.4.34-b.whl"}]
+        index = dict(info=dict(name="spiraltorch", version="0.4.33"), urls=files, releases={"0.4.33": files})
+        scripts = []
+        for filename in ("publish_pypi_from_release.yml", "release_wheels.yml"):
+            workflow = (ROOT / ".github/workflows" / filename).read_text()
+            step = workflow.split("      - &restore_pypi\n")[1].split("\n      - ", 1)[0]
+            self.assertIn('[[ "$status" == 404 ]] || exit 1', step)
+            scripts.append(step.split("""jq -se --arg v "$version" '""", 1)[1].split("'", 1)[0])
+        self.assertEqual(*scripts)
+        for payload, expected in (
+            (index, True),
+            (dict(index, info=dict(index["info"], version="0.4.34"), urls=target), False),
+            (dict(index, urls=target), False),
+            (dict(index, releases={"0.4.33": files, "0.4.34": []}), False),
+            (dict(index, releases={"0.4.33": files, "0.4.31": target}), False),
+            (dict(index, releases={"0.4.33": files * 2}, urls=files * 2), False),
+        ):
+            with self.subTest(payload=payload):
+                result = subprocess.run(["jq", "-se", "--arg", "v", "0.4.34", scripts[0]],
+                                        input=json.dumps(payload), text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
 
     def test_partial_index_guard_precedes_both_real_uploads(self) -> None:
         workflow = (ROOT / ".github/workflows/publish_pypi_from_release.yml").read_text()

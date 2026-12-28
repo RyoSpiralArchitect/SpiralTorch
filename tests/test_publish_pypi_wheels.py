@@ -50,6 +50,38 @@ class PublishPyPIWheelsTests(unittest.TestCase):
                         archive.writestr(payload, "")
         return wheel
 
+    def test_install_smoke_uses_only_public_index_and_approved_hashes(self) -> None:
+        publisher = publish_pypi_wheels
+        pinned = {f"spiraltorch-0.4.34-{letter}.whl": letter * 64 for letter in "abc"}
+        commands = []
+
+        def capture(args, *, env, cwd):
+            commands.append(args)
+            self.assertTrue(cwd.is_dir())
+            self.assertIn("-I", args)
+            self.assertNotIn("PIP_EXTRA_INDEX_URL", env)
+            self.assertNotIn("PYTHONPATH", env)
+            if "install" in args:
+                self.assertEqual(env["PIP_CONFIG_FILE"], publisher.os.devnull)
+                self.assertIn("--isolated", args)
+                self.assertIn("--no-deps", args)
+                self.assertIn("--require-hashes", args)
+                self.assertEqual(args[args.index("--index-url") + 1], "https://pypi.org/simple")
+                spec = Path(args[args.index("-r") + 1]).read_text()
+                self.assertEqual(spec.split(), ["spiraltorch==0.4.34"] +
+                                 ["--hash=sha256:" + digest for digest in sorted(pinned.values())])
+            else:
+                self.assertIn("-S", args)
+                self.assertIn("sys.path.insert", args[-1])
+
+        with mock.patch.dict(publisher.os.environ, PIP_EXTRA_INDEX_URL="https://invalid.invalid", PYTHONPATH="/other"), \
+                mock.patch.object(publisher, "run", side_effect=capture):
+            publisher.smoke_pypi_install("python", "0.4.34", pinned)
+            self.assertEqual(len(commands), 2)
+            with self.assertRaises(publisher.PublishError):
+                publisher.smoke_pypi_install("python", "0.4.34\n--extra-index-url", pinned)
+            self.assertEqual(len(commands), 2)
+
     def test_read_token_supports_hidden_prompt_source(self) -> None:
         with mock.patch.object(publish_pypi_wheels.getpass, "getpass", return_value=" pypi-test-token\n"):
             token, metadata = publish_pypi_wheels.read_token("prompt", "PYPI_API_TOKEN")

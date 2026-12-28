@@ -40,6 +40,7 @@ def parse_args() -> argparse.Namespace:
         help="GitHub repository slug. Default: $GITHUB_REPOSITORY or RyoSpiralArchitect/SpiralTorch.",
     )
     parser.add_argument("--ref", default="main", help="Git ref used to run the workflow. Default: main.")
+    parser.add_argument("--expected-main-sha", help="Require this reviewed main commit before dispatch.")
     parser.add_argument("--expected-wheels", type=int, default=3, help="Expected wheel count. Default: 3.")
     parser.add_argument(
         "--publish-method",
@@ -185,6 +186,16 @@ def run(command: Sequence[str], *, capture: bool = False) -> subprocess.Complete
     )
 
 
+def _matches_run_url(value: Any, repo: str, run_id: int, *, api: bool = False) -> bool:
+    # GitHub canonicalizes owner/repo casing, not the route or the run ID.
+    prefix = "https://api.github.com/repos/" if api else "https://github.com/"
+    suffix = f"/actions/runs/{run_id}"
+    if not isinstance(value, str) or not value.startswith(prefix) or not value.endswith(suffix):
+        return False
+    slug = value[len(prefix):-len(suffix)]
+    return bool(re.fullmatch(r"[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+", slug)) and slug.lower() == repo.lower()
+
+
 def dispatched_run_id(repo: str, response: str) -> tuple[int, str]:
     """Never infer an ambiguous POST's outcome by listing prior successful runs."""
     try:
@@ -194,8 +205,9 @@ def dispatched_run_id(repo: str, response: str) -> tuple[int, str]:
     run_id = receipt.get("workflow_run_id") if isinstance(receipt, dict) else None
     if type(run_id) is not int or run_id < 1:
         raise PublishRunError("Missing or invalid dispatch ID; do not resubmit.")
-    url = f"https://github.com/{repo}/actions/runs/{run_id}"
-    if receipt.get("html_url") != url or receipt.get("run_url") != f"https://api.github.com/repos/{repo}/actions/runs/{run_id}":
+    url = receipt.get("html_url")
+    if (not _matches_run_url(url, repo, run_id)
+            or not _matches_run_url(receipt.get("run_url"), repo, run_id, api=True)):
         raise PublishRunError("Dispatch receipt URLs differ; do not resubmit.")
     return run_id, url
 
@@ -214,13 +226,12 @@ def check_run_identity(repo: str, run_id: int, tag: str, method: str, *, main_sh
     proc = run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}"], capture=True)
     data = json.loads(proc.stdout)
     expected = dict(id=run_id, run_attempt=1, head_branch="main", event="workflow_dispatch",
-                    head_sha=main_sha, html_url=f"https://github.com/{repo}/actions/runs/{run_id}",
+                    head_sha=main_sha,
                     path=f".github/workflows/{WORKFLOW}", display_title=f"PyPI {tag} ({method})")
     if finished:
         expected.update(status="completed", conclusion="success")
-    if not isinstance(data, dict) or any(
-        data.get(k) != v or type(data.get(k)) is not type(v) for k, v in expected.items()
-    ):
+    if (not isinstance(data, dict) or not _matches_run_url(data.get("html_url"), repo, run_id)
+            or any(data.get(k) != v or type(data.get(k)) is not type(v) for k, v in expected.items())):
         raise PublishRunError(f"Run {run_id} does not match the first {tag} {method} dispatch; do not resubmit.")
 
 
@@ -284,6 +295,8 @@ def main() -> int:
     ensure_publish_ready(status, publish_method=args.publish_method, allow_published=args.allow_published)
 
     main_sha = main_revision(args.repo)
+    if args.expected_main_sha is not None and args.expected_main_sha != main_sha:
+        raise PublishRunError("The reviewed main commit differs; stop before dispatch.")
     command = workflow_run_command(
         main_sha=main_sha,
         repo=args.repo,

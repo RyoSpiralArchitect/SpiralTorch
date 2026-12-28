@@ -473,15 +473,22 @@ def twine_upload(args: argparse.Namespace, wheels: Sequence[Path], token: str) -
     run(command, env=env)
 
 
-def smoke_pypi_install(python: str, version: str) -> None:
+def smoke_pypi_install(python: str, version: str, pinned: dict[str, str]) -> None:
+    if (not re.fullmatch(r"[0-9][0-9a-zA-Z.+!_]*", version) or len(pinned) != 3
+            or not all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in pinned.values())):
+        raise PublishError("Invalid pinned package requirement")
+    requirement = f"{PACKAGE}=={version}" + "".join(f" --hash=sha256:{h}" for h in sorted(pinned.values()))
     script = textwrap.dedent(
         f"""
-        import spiraltorch as st
         import os
+        import sys
         from pathlib import Path
-        from spiraltorch.nn import Linear
 
         smoke_target = Path(os.environ["SPIRALTORCH_SMOKE_TARGET"]).resolve()
+        sys.path.insert(0, str(smoke_target))
+        import spiraltorch as st
+        from spiraltorch.nn import Linear
+
         module_path = Path(st.__file__).resolve()
         assert smoke_target in module_path.parents, module_path
 
@@ -496,25 +503,18 @@ def smoke_pypi_install(python: str, version: str) -> None:
         print("pypi smoke ok", st.__version__, sorted(state), flush=True)
         """
     )
-    with tempfile.TemporaryDirectory(prefix="spiraltorch-pypi-smoke-") as target:
-        run(
-            [
-                python,
-                "-m",
-                "pip",
-                "install",
-                "--no-cache-dir",
-                "--target",
-                target,
-                f"{PACKAGE}=={version}",
-            ]
-        )
-        env = os.environ.copy()
-        env["PYTHONNOUSERSITE"] = "1"
-        env["PYTHONPATH"] = target
-        env["SPIRALTORCH_SMOKE_TARGET"] = target
-        with tempfile.TemporaryDirectory(prefix="spiraltorch-pypi-smoke-cwd-") as run_cwd:
-            run([python, "-c", script], env=env, cwd=Path(run_cwd))
+    with tempfile.TemporaryDirectory(prefix="spiraltorch-pypi-smoke-") as directory:
+        work = Path(directory)
+        spec, target = work / "requirements.txt", work / "site"
+        spec.write_text(requirement + "\n", encoding="ascii")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PIP_", "PYTHON", "TWINE_"))}
+        env["PIP_CONFIG_FILE"] = os.devnull
+        python = os.path.abspath(shutil.which(python) or python)
+        run([python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
+             "--index-url", "https://pypi.org/simple", "--no-cache-dir", "--no-deps", "--only-binary=:all:",
+             "--require-hashes", "--target", str(target), "-r", str(spec)], env=env, cwd=work)
+        env["SPIRALTORCH_SMOKE_TARGET"] = str(target)
+        run([python, "-I", "-S", "-B", "-c", script], env=env, cwd=work)
 
 
 def main() -> int:
@@ -588,7 +588,7 @@ def main() -> int:
         raise PublishError("PyPI project files disappeared after upload")
     verify_pypi_wheel_checksums(pinned, version)
     if not args.no_smoke:
-        smoke_pypi_install(args.python, version)
+        smoke_pypi_install(args.python, version, pinned)
     return 0
 
 

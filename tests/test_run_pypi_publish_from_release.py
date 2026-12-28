@@ -155,11 +155,41 @@ class RunPyPIPublishFromReleaseTests(unittest.TestCase):
                 self.assertEqual(calls[-1][-1], "repos/test/repo/actions/runs/123")
                 watch.assert_not_called()
 
+    def test_main_moved_since_review_stops_before_post(self) -> None:
+        runner = run_pypi_publish_from_release
+        for method in ("dry-run", "token", "trusted"):
+            argv = ["publish", "--publish-method", method, "--expected-main-sha", "a" * 40]
+            with self.subTest(method=method), mock.patch("sys.argv", argv), \
+                    mock.patch.object(runner.release_status, "print_text"), \
+                    mock.patch.object(runner.release_status, "build_status", return_value=ready_status(secret_present=True)), \
+                    mock.patch.object(runner, "main_revision", return_value="b" * 40), \
+                    mock.patch.object(runner, "run") as invoke:
+                with self.assertRaisesRegex(runner.PublishRunError, "reviewed main"):
+                    runner.main()
+                invoke.assert_not_called()
+
+    def test_receipt_allows_only_repo_casing_to_change(self) -> None:
+        runner = run_pypi_publish_from_release
+        url = "https://github.com/Test/Repo/actions/runs/123"
+        receipt = dict(workflow_run_id=123, html_url=url, run_url="https://api.github.com/repos/Test/Repo/actions/runs/123")
+        self.assertEqual(runner.dispatched_run_id("test/repo", runner.json.dumps(receipt)), (123, url))
+        data = dict(id=123, run_attempt=1, head_branch="main", event="workflow_dispatch", head_sha="a" * 40,
+                    html_url=url, path=".github/workflows/publish_pypi_from_release.yml", display_title="PyPI v0.4.34 (token)")
+        proc = runner.subprocess.CompletedProcess([], 0, stdout=runner.json.dumps(data))
+        with mock.patch.object(runner, "run", return_value=proc):
+            runner.check_run_identity("test/repo", 123, "v0.4.34", "token", main_sha="a" * 40, finished=False)
+        for key in ("run_url", "html_url"):
+            for wrong in ("Test/other/actions", "test/repo/ACTIONS", "Test/Repo/trick/actions"):
+                bad = dict(receipt)
+                bad[key] = bad[key].replace("Test/Repo/actions", wrong)
+                with self.subTest(key=key, wrong=wrong), self.assertRaises(runner.PublishRunError):
+                    runner.dispatched_run_id("test/repo", runner.json.dumps(bad))
+
     def test_watch_does_not_count_an_earlier_dry_run_when_dispatch_id_is_missing(self) -> None:
         runner = run_pypi_publish_from_release
         args = mock.Mock(repo="test/repo", ref="main", watch=True, run_list_delay=0, watch_interval=1,
                          publish_method="token", expected_wheels=3, skip_existing=False,
-                         allow_published=False, print_only=False)
+                         allow_published=False, print_only=False, expected_main_sha=None)
         old = '[{"databaseId": 123, "url": "https://github.com/test/repo/actions/runs/123"}]'
         submitted = runner.subprocess.CompletedProcess([], 0, stdout="", stderr="")
         stale = runner.subprocess.CompletedProcess([], 0, stdout=old, stderr="")
