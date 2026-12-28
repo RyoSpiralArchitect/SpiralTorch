@@ -84,6 +84,11 @@ Tag builds and ordinary manual builds stop after artifact retention; they do not
 publish a GitHub Release or PyPI package. The existing retained-payload finalizer
 is the normal route after qualification. Both PyPI paths use the same
 manifest-backed wheel validator before any token or trusted-publisher upload.
+They run the preflight without a PyPI environment or identity token. Only
+the selected upload job enters the environment; only the trusted uploader
+can request a PyPI identity token. The upload job fetches the published
+wheels again and checks their names and bytes against the preflight digest.
+Both routes share an upload lock per tag and recheck version absence.
 The legacy direct build/publication path now requires explicit
 `finalize_release=true`, a matching `release_tag`, and `publish_pypi=true` for a
 PyPI upload. It still waits for verified GitHub Release publication. Do not use
@@ -327,8 +332,9 @@ next_action: ... OR configure PyPI Trusted Publishing
 ```
 
 These are inventory indicators only: `ready=yes` does not verify signatures
-or file bytes, and `published=yes` measures the expected wheel count, not
-the identity of those wheels. The signed payload and both index checks matter.
+or file bytes. `published=yes` means that the project index lists exactly the
+expected number of non-yanked wheels with valid digests, not that those
+digests match GitHub. The signed payload and both index checks matter.
 Do not treat `published=no` alone as proof that the version is unused. It can
 also mean fewer than three wheels are visible. If the version already exists
 or the index result is unclear, stop and inspect the original publication;
@@ -352,28 +358,16 @@ python scripts/run_pypi_publish_from_release.py \
   --watch
 ```
 
-The runner preflights local/release/PyPI state first. It uses the run ID from
-the dispatch response, not the latest run. With `--watch`, it checks the exact
-workflow, tag, method, main branch and first attempt before and after the
-watch. It does not check the commit SHA. A missing receipt is an ambiguous
-dispatch, not permission to retry. For every method, confirm the reviewed
-commit is still the tip of main before dispatch. Record the returned run ID,
-manually compare its `head_sha` with that commit and verify terminal success
-on that ID before proceeding. Use `--print-only` to see the command without
-dispatching it.
-
-The following raw command passes the same inputs only. It does not run the
-local preflight or bind the run ID for you. Prefer the runner above; do not
-run both.
-
-```bash
-gh workflow run publish_pypi_from_release.yml \
-  --ref main \
-  -f release_tag="$TAG" \
-  -f expected_wheels=3 \
-  -f publish_method=dry-run \
-  -f skip_existing=false
-```
+Confirm the reviewed commit is still the tip of main before dispatch.
+The runner preflights local, GitHub Release and PyPI state, then passes
+the current main SHA to the workflow. It checks the workflow, tag, method,
+commit and first attempt on the run ID returned by that dispatch, not
+the latest run. With `--watch` it repeats those checks at completion.
+Without it, the receipt confirms submission only. A missing or mismatched
+receipt is an ambiguous dispatch, not permission to retry. Record the run ID
+and verify terminal success on that ID before proceeding. Use `--print-only`
+to inspect the command without dispatching it. Use `--repo OWNER/REPO` to
+select the repository explicitly, including for environment secret checks.
 
 ## Token Secret Setup
 
@@ -430,20 +424,7 @@ python scripts/run_pypi_publish_from_release.py \
 The runner refuses `--publish-method token` until the `pypi` environment can see
 `PYPI_API_TOKEN`, so a missing secret fails before dispatching an upload run.
 
-The following raw command passes the same inputs only. It does not run the
-local preflight or bind the run ID for you. Prefer the runner above; do not
-run both.
-
-```bash
-gh workflow run publish_pypi_from_release.yml \
-  --ref main \
-  -f release_tag="$TAG" \
-  -f expected_wheels=3 \
-  -f publish_method=token \
-  -f skip_existing=false
-```
-
-Use `publish_method=trusted` only after PyPI Trusted Publishing is configured
+Use `--publish-method trusted` only after PyPI Trusted Publishing is configured
 for the matching workflow and environment.
 
 ## Verify Without Republishing
@@ -494,6 +475,9 @@ Keep the failed run as evidence and use the verification-only workflow above.
 ## Local Dry-Run Or Emergency Manual Upload
 
 Select this alternative **before** any upload, not after a failed workflow.
+The local uploader checks a private copy against the original digests after
+the prompt and uses the same pins for post-upload verification. It does not
+share the GitHub Actions lock. Never start multiple uploaders.
 Apply the same qualification, signature, dry-run and review requirements.
 Download the release payload into a fresh empty directory and require exactly
 three distinct top-level wheels matching the signed manifest. Stop if any

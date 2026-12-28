@@ -58,8 +58,10 @@ Without an argument the command lists the catalogue; it does not check support.
   without reading the answers. Use `choice_target_plan` to focus the
   design on particular downstream events rather than all directions.
   Both planners expose `near_best` along the selected prefix.
-  `choice_decision` reads deterministic answers, holding on missing,
-  conflicting or tied evidence.
+  `choice_decision` requires all matching outcomes to agree by default.
+  With both `mistake_cost` and `hold_cost`, it can choose a uniquely
+  cheapest action even when outcomes disagree. Missing observations,
+  no matches and ties for the lowest cost always result in a hold.
   `choice_event_question` tests which single cell observation can settle
   an event threshold over every feasible pairing of two inventories.
   Fit [dependence between two choices](../../docs/python/choice-weave.md)

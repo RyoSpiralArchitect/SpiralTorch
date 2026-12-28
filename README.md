@@ -59,7 +59,7 @@ Pick a thread. Follow it as far into the machinery as you like.
 | [Geometric experiments](docs/geometric_learning_bridge.md) | WaveGate, Topos and fractional/elliptic mechanisms with learning recipes | Evaluate each intervention with controls; geometry is not a quality guarantee |
 | [Byte language models](docs/python/byte-language-models.md) | Resident training, paired studies, saved geometry and bounded generation | Requires the documented execution route; exact GPU replay has known failures |
 | [Native GPT-2](docs/python/native-hf-boundary.md) | CPU inference and geometry-only learning through frozen base weights | Core support since 0.4.33; not arbitrary HF architectures or full-model fine-tuning |
-| [Selective writes](docs/python/choice-patch.md) and [shared histories](docs/python/choice-trace.md) | Learn which relations to edit and protect the rest | Use explicit IDs, not raw prose |
+| [Selective writes](docs/python/choice-patch.md) and [shared histories](docs/python/choice-trace.md) | Learn relation edits and protect rows with an explicit `write_mask` | All rows are writable by default. Use IDs, not raw prose |
 | [Python and browser clients](docs/README.md#python-and-browser-clients) | Rust-owned contracts exposed through Python and WASM | Optional framework bridges and browser features have their own requirements |
 
 [Local serving gates](docs/python/byte-serving-gates.md) link **weights, learned geometry and policy**
