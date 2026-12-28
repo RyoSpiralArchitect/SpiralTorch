@@ -206,6 +206,21 @@ class RunPyPIPublishFromReleaseTests(unittest.TestCase):
                 with self.subTest(key=key, wrong=wrong), self.assertRaises(runner.PublishRunError):
                     runner.dispatched_run_id("test/repo", runner.json.dumps(bad))
 
+    def test_dispatch_connection_loss_never_suggests_a_repeat(self) -> None:
+        runner = run_pypi_publish_from_release
+        argv = ["publish", "--repo", "test/repo", "--watch", "--publish-method", "token",
+                "--expected-main-sha", "a" * 40, "--expected-wheel-set", "b" * 64]
+        error = runner.subprocess.CalledProcessError(1, ["gh"], stderr="connection lost")
+        with mock.patch("sys.argv", argv), mock.patch.object(runner.release_status, "print_text"), \
+                mock.patch.object(runner.release_status, "build_status", return_value=ready_status(secret_present=True)), \
+                mock.patch.object(runner, "main_revision", return_value="a" * 40), \
+                mock.patch.object(runner, "run", side_effect=error) as invoke, mock.patch.object(runner, "watch_run") as watch:
+            with self.assertRaisesRegex(runner.PublishRunError, "do not resubmit"):
+                runner.main()
+            self.assertEqual(invoke.call_count, 1)
+            self.assertIn("POST", invoke.call_args.args[0])
+            watch.assert_not_called()
+
     def test_watch_does_not_count_an_earlier_dry_run_when_dispatch_id_is_missing(self) -> None:
         runner = run_pypi_publish_from_release
         args = mock.Mock(repo="test/repo", ref="main", watch=True, run_list_delay=0, watch_interval=1,

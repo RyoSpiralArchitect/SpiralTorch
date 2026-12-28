@@ -576,7 +576,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('test "$actual" = "$EXPECTED_WHEEL_SET"', workflow)
         self.assertIn('guard+=(--expected-wheel-set "$EXPECTED_WHEEL_SET")', workflow)
         for method in ("token", "trusted", "dry-run"):
-            for sha, wheels, real in (("a" * 40, "b" * 64, True), ("a" * 40, "", False), ("", "b" * 64, False)):
+            for sha, wheels, real in (("a" * 40, "b" * 64, True), ("a" * 40, "", False),
+                                      ("", "b" * 64, False), ("", "", False)):
                 env = dict(GITHUB_REF="refs/heads/main", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="a" * 40,
                            EXPECTED_MAIN_SHA=sha, EXPECTED_WHEEL_SET=wheels, EXPECTED_WHEELS="3",
                            RELEASE_TAG="v0.4.34", GITHUB_REPOSITORY="test/repo", PUBLISH_METHOD=method)

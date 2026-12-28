@@ -320,7 +320,10 @@ def main() -> int:
         print("workflow_dispatch=print_only", flush=True)
         return 0
 
-    submitted = run(command, capture=True)
+    try:
+        submitted = run(command, capture=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PublishRunError("Dispatch may have been accepted; inspect remote history, do not resubmit.") from exc
     run_id, url = dispatched_run_id(args.repo, submitted.stdout)
     print(f"workflow_run id={run_id} url={url}", flush=True)
     time.sleep(args.run_list_delay)

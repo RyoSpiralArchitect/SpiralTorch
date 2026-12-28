@@ -327,7 +327,8 @@ class PublishPyPIWheelsTests(unittest.TestCase):
             manifest = "".join(f"{digest}  {name}\n" for name, digest in pinned.items())
             for count, token, changed in ((1, "none", False), (0, "prompt", False), (0, "none", True), (0, "none", False)):
                 argv = ["publish", "--dist", temporary, "--token-source", token, "--github-release-tag", "v0.4.34",
-                        "--dry-run", "--require-unused", "--github-output", str(output)]
+                        "--expected-wheel-set", p.wheel_set_sha256(pinned), "--dry-run", "--require-unused",
+                        "--github-output", str(output)]
                 with self.subTest(count=count, token=token, changed=changed), mock.patch("sys.argv", argv), \
                         mock.patch.object(p, "log"), mock.patch.object(p, "twine_check"), \
                         mock.patch.object(p, "validate_wheel_metadata"), \
