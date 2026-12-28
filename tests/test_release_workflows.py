@@ -477,6 +477,32 @@ class ReleaseWorkflowTests(unittest.TestCase):
         test = (ROOT / "bindings/st-py/tests/test_native_causal_lm_repetition.py").read_text()
         self.assertIn("NoForeignML()", test)
 
+    def test_partial_index_guard_precedes_both_real_uploads(self) -> None:
+        workflow = (ROOT / ".github/workflows/publish_pypi_from_release.yml").read_text()
+        start = workflow.index("python scripts/publish_pypi_wheels.py")
+        step = workflow[workflow.rindex("      - name:", 0, start):workflow.index("      - name:", start)]
+        self.assertIn("--dry-run", step)
+        self.assertIn("--token-source none", step)
+        self.assertIn("guard=(--require-unused)", step)
+        self.assertIn("if [[ \"$PUBLISH_METHOD\" == 'dry-run' ]]; then", step)
+        self.assertIn('"${guard[@]}"', step)
+        self.assertEqual(workflow.count("skip-existing: false"), 2)
+        self.assertIn("group: publish-pypi-${{ inputs.release_tag }}", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
+        guard_end = workflow.index("      - name:", start)
+        token_start = workflow.index("      - name: Publish to PyPI (token)")
+        self.assertNotIn("secrets.PYPI_API_TOKEN", workflow[:guard_end])
+        presence = workflow[guard_end:token_start]
+        self.assertIn("HAS_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}", presence)
+        self.assertIn("if: inputs.publish_method == 'token'", presence)
+        self.assertIn('if [ "$HAS_PYPI_TOKEN" != "true" ]; then', presence)
+        self.assertEqual(workflow.count("secrets.PYPI_API_TOKEN"), 2)
+        self.assertIn("password: ${{ secrets.PYPI_API_TOKEN }}", workflow)
+        self.assertNotIn("--skip-existing", step)
+        self.assertNotIn("if:", step)
+        for mode in ("token", "trusted publishing"):
+            self.assertLess(start, workflow.index(f"Publish to PyPI ({mode})"))
+
     def test_publish_from_release_has_safe_dry_run_mode(self) -> None:
         workflow = (
             ROOT / ".github" / "workflows" / "publish_pypi_from_release.yml"

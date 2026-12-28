@@ -34,6 +34,19 @@ def ready_status(*, secret_present: bool = False, published: bool = False) -> di
 
 
 class RunPyPIPublishFromReleaseTests(unittest.TestCase):
+    def test_partial_index_never_authorizes_token_or_trusted_upload(self) -> None:
+        for method in ("token", "trusted"):
+            for override in (True, False):
+                status = ready_status(secret_present=True)
+                status["ready"]["pypi_version_present"] = True
+                status["pypi"] = {"file_count": 1, "wheel_count": 1, "published": False}
+                with self.subTest(method=method, override=override), self.assertRaisesRegex(
+                    run_pypi_publish_from_release.PublishRunError, "partial"
+                ):
+                    run_pypi_publish_from_release.ensure_publish_ready(
+                        status, publish_method=method, allow_published=override
+                    )
+
     def test_token_publish_requires_environment_secret(self) -> None:
         with self.assertRaisesRegex(
             run_pypi_publish_from_release.PublishRunError,
@@ -60,6 +73,15 @@ class RunPyPIPublishFromReleaseTests(unittest.TestCase):
                 allow_published=False,
             )
 
+    def test_existing_version_is_never_an_upload_target_even_with_legacy_override(self) -> None:
+        for method in ("token", "trusted"):
+            with self.subTest(method=method), self.assertRaisesRegex(
+                run_pypi_publish_from_release.PublishRunError, "already exposes"
+            ):
+                run_pypi_publish_from_release.ensure_publish_ready(
+                    ready_status(secret_present=True, published=True), publish_method=method, allow_published=True
+                )
+
     def test_dry_run_allows_already_published_version(self) -> None:
         run_pypi_publish_from_release.ensure_publish_ready(
             ready_status(secret_present=False, published=True),
@@ -78,37 +100,62 @@ class RunPyPIPublishFromReleaseTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            command[:6],
+            command[:7],
             [
                 "gh",
-                "workflow",
-                "run",
-                "publish_pypi_from_release.yml",
-                "--repo",
-                "RyoSpiralArchitect/SpiralTorch",
+                "api",
+                "--method",
+                "POST",
+                "-H",
+                "X-GitHub-Api-Version: 2026-03-10",
+                "repos/RyoSpiralArchitect/SpiralTorch/actions/workflows/publish_pypi_from_release.yml/dispatches",
             ],
         )
-        self.assertIn("release_tag=v0.4.11", command)
-        self.assertIn("expected_wheels=3", command)
-        self.assertIn("publish_method=token", command)
-        self.assertIn("skip_existing=true", command)
+        self.assertIn("ref=main", command)
+        self.assertIn("inputs[release_tag]=v0.4.11", command)
+        self.assertIn("inputs[expected_wheels]=3", command)
+        self.assertIn("inputs[publish_method]=token", command)
+        self.assertIn("inputs[skip_existing]=false", command)
 
-    def test_latest_run_id_reads_first_run(self) -> None:
-        completed = run_pypi_publish_from_release.subprocess.CompletedProcess(
-            args=["gh"],
-            returncode=0,
-            stdout='[{"databaseId": 123, "url": "https://example.test/run"}]',
-            stderr="",
-        )
-        with mock.patch.object(run_pypi_publish_from_release, "run", return_value=completed):
-            run_id, url = run_pypi_publish_from_release.latest_run_id(
-                "RyoSpiralArchitect/SpiralTorch",
-                workflow="publish_pypi_from_release.yml",
-                branch="main",
-            )
+    def test_watch_does_not_count_an_earlier_dry_run_when_dispatch_id_is_missing(self) -> None:
+        runner = run_pypi_publish_from_release
+        args = mock.Mock(repo="test/repo", ref="main", watch=True, run_list_delay=0, watch_interval=1,
+                         publish_method="token", expected_wheels=3, skip_existing=False,
+                         allow_published=False, print_only=False)
+        old = '[{"databaseId": 123, "url": "https://github.com/test/repo/actions/runs/123"}]'
+        submitted = runner.subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        stale = runner.subprocess.CompletedProcess([], 0, stdout=old, stderr="")
+        with mock.patch.object(runner, "parse_args", return_value=args), \
+                mock.patch.object(runner, "status_args"), mock.patch.object(runner.release_status, "print_text"), \
+                mock.patch.object(runner.release_status, "build_status", return_value=ready_status(secret_present=True)), \
+                mock.patch.object(runner, "run", side_effect=[submitted, stale]) as invoke, \
+                mock.patch.object(runner, "watch_run") as watch:
+            with self.assertRaises(runner.PublishRunError):
+                runner.main()
+            self.assertEqual(invoke.call_count, 1)
+            watch.assert_not_called()
 
-        self.assertEqual(run_id, 123)
-        self.assertEqual(url, "https://example.test/run")
+    def test_dispatch_receipt_is_pinned_to_the_repository_and_exact_request(self) -> None:
+        runner = run_pypi_publish_from_release
+        receipt = ('{"workflow_run_id":123,"run_url":"https://api.github.com/repos/test/repo/actions/runs/123",'
+                   '"html_url":"https://github.com/test/repo/actions/runs/123"}')
+        self.assertEqual(runner.dispatched_run_id("test/repo", receipt),
+                         (123, "https://github.com/test/repo/actions/runs/123"))
+        for bad in (receipt.replace("test/repo", "elsewhere/repo"), receipt.replace(":123,", ":true,"), "{}"):
+            with self.assertRaises(runner.PublishRunError):
+                runner.dispatched_run_id("test/repo", bad)
+        data = dict(id=123, run_attempt=1, head_branch="main", event="workflow_dispatch",
+                    path=".github/workflows/publish_pypi_from_release.yml", display_title="PyPI v0.4.34 (token)",
+                    status="completed", conclusion="success")
+        proc = runner.subprocess.CompletedProcess([], 0, stdout=runner.json.dumps(data))
+        with mock.patch.object(runner, "run", return_value=proc):
+            runner.check_run_identity("test/repo", 123, "v0.4.34", "token", finished=True)
+            for change in (dict(id=121), dict(run_attempt=2), dict(head_branch="dev"),
+                           dict(display_title="PyPI v0.4.34 (dry-run)"), dict(display_title="PyPI v0.4.33 (token)"),
+                           dict(status="in_progress"), dict(conclusion="failure")):
+                proc.stdout = runner.json.dumps(dict(data, **change))
+                with self.subTest(change=change), self.assertRaises(runner.PublishRunError):
+                    runner.check_run_identity("test/repo", 123, "v0.4.34", "token", finished=True)
 
     def test_watch_run_accepts_successful_run_after_transient_watch_failure(self) -> None:
         watch_failure = run_pypi_publish_from_release.subprocess.CalledProcessError(

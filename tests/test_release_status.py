@@ -21,6 +21,66 @@ SPEC.loader.exec_module(release_status)
 
 
 class ReleaseStatusTests(unittest.TestCase):
+    def test_partial_index_presence_is_not_the_same_as_a_complete_release(self) -> None:
+        version = "0.4.34"
+        for files in ([], [{"filename": "one.whl"}], [{"filename": "source.tar.gz"}]):
+            with self.subTest(files=files), mock.patch.object(
+                release_status, "download_json", return_value={"releases": {version: files}}
+            ):
+                status = release_status.pypi_status("spiraltorch", version, 3)
+                self.assertFalse(status["published"])
+                self.assertTrue(status.get("version_present"))
+
+    def test_stale_index_requires_explicit_version_absence(self) -> None:
+        url = "https://pypi.org/pypi/spiraltorch/0.4.34/json"
+        files = [{"filename": "spiraltorch-0.4.33-x.whl"}]
+        result = {"info": {"name": "spiraltorch", "version": "0.4.33"},
+                  "releases": {"0.4.33": files}, "urls": files}
+        with mock.patch.object(release_status, "download_json", return_value=result):
+            with mock.patch.object(release_status, "urlopen"), self.assertRaises(release_status.StatusError):
+                release_status.pypi_status("spiraltorch", "0.4.34", 3)
+            with mock.patch.object(release_status, "urlopen", side_effect=TimeoutError()), \
+                    self.assertRaises(release_status.StatusError):
+                release_status.pypi_status("spiraltorch", "0.4.34", 3)
+            not_found = release_status.HTTPError(url, 404, "Not Found", {}, None)
+            with mock.patch.object(release_status, "urlopen", side_effect=not_found):
+                self.assertFalse(release_status.pypi_status("spiraltorch", "0.4.34", 3)["version_present"])
+
+    def test_unreadable_index_is_not_an_unused_version(self) -> None:
+        for result in ({}, {"releases": {"0.4.34": None}}, {"releases": {"0.4.34": [{}]}}):
+            with self.subTest(result=result), mock.patch.object(
+                release_status, "download_json", return_value=result
+            ), self.assertRaises(release_status.StatusError):
+                release_status.pypi_status("spiraltorch", "0.4.34", 3)
+
+    def test_inconsistent_project_cannot_prove_the_requested_version_is_unused(self) -> None:
+        wheel = {"filename": "spiraltorch-0.4.34-py3-none-any.whl"}
+        for result in (
+            {"info": {"version": "0.4.34"}, "urls": [wheel], "releases": {}},
+            {"info": {"version": "0.4.33"}, "urls": [wheel], "releases": {"0.4.33": []}},
+            {"releases": {}},
+        ):
+            with self.subTest(result=result), mock.patch.object(
+                release_status, "download_json", return_value=result
+            ), self.assertRaises(release_status.StatusError):
+                release_status.pypi_status("spiraltorch", "0.4.34", 3)
+
+    def test_partial_index_hides_upload_suggestions(self) -> None:
+        args = argparse.Namespace(root=ROOT, version="0.4.34", release_tag="v0.4.34", dist=None,
+                                  package="spiraltorch", expected_wheels=3, repo="test/repo",
+                                  token_env="TEST_ONLY", no_clipboard=True, github_secret_environment="pypi")
+        with mock.patch.object(release_status, "local_versions", return_value={"consistent": True,
+                                                                                "pyproject": args.version}), \
+                mock.patch.object(release_status, "github_release_status", return_value={"ready": True}), \
+                mock.patch.object(release_status, "github_secret_status", return_value={"present": True}), \
+                mock.patch.object(release_status, "download_json",
+                                  return_value={"releases": {args.version: [{"filename": "single.whl"}]}}):
+            status = release_status.build_status(args)
+        self.assertIn("stop", status["next_action"].lower())
+        self.assertTrue(status["ready"]["pypi_version_present"])
+        self.assertFalse(status["commands"].get("publish_token_workflow"))
+        self.assertFalse(status["commands"].get("publish_trusted_workflow"))
+
     def write_minimal_wheel(
         self,
         root: Path,
@@ -93,6 +153,18 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertFalse(pypi["published"])
         self.assertTrue(release["ready"])
         self.assertEqual(release["wheel_count"], 3)
+
+    def test_local_wheel_payload_status_rejects_nested_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            dist = Path(temporary)
+            first = self.write_minimal_wheel(dist)
+            (dist / "spiraltorch-0.4.11-py3-none-win.whl").write_bytes(first.read_bytes())
+            (dist / "old").mkdir()
+            self.write_minimal_wheel(dist / "old")
+            status = release_status.local_wheel_payload_status(
+                dist, package="spiraltorch", version="0.4.11", expected_wheels=3
+            )
+            self.assertFalse(status["ready"])
 
     def test_local_wheel_payload_status_requires_type_payloads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,7 +280,7 @@ class ReleaseStatusTests(unittest.TestCase):
             "repo:RyoSpiralArchitect/SpiralTorch:environment:pypi",
         )
 
-    def test_build_status_points_to_publish_workflow_when_secret_is_present(self) -> None:
+    def test_build_status_points_to_dry_run_even_when_secret_is_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "bindings" / "st-py").mkdir(parents=True)
@@ -251,8 +323,10 @@ class ReleaseStatusTests(unittest.TestCase):
                         with mock.patch.dict("os.environ", {"PYPI_API_TOKEN": ""}, clear=False):
                             status = release_status.build_status(args)
 
-        self.assertEqual(status["next_action"], status["commands"]["publish_token_workflow"])
-        self.assertIn("publish_method=token", status["next_action"])
+        self.assertEqual(status["next_action"], status["commands"]["dry_run_workflow"])
+        self.assertIn("publish_method=dry-run", status["next_action"])
+        self.assertIn("skip_existing=false", status["next_action"])
+        self.assertIn("publish_method=token", status["commands"]["publish_token_workflow"])
 
     def test_build_status_points_to_local_wheel_payloads_when_dist_is_bad(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

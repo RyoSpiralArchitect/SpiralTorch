@@ -1,4 +1,5 @@
 name: Publish PyPI From Release
+run-name: PyPI ${{ inputs.release_tag }} (${{ inputs.publish_method }})
 
 on:
   workflow_dispatch:
@@ -11,9 +12,9 @@ on:
         required: false
         default: "3"
       skip_existing:
-        description: "Allow reruns when one or more files are already on PyPI"
+        description: "Legacy input only. Never skips existing files."
         required: false
-        default: "true"
+        default: "false"
       publish_method:
         description: "PyPI authentication method: dry-run validates only; token/trusted upload"
         required: false
@@ -28,6 +29,10 @@ permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: publish-pypi-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Publish release wheels to PyPI
@@ -39,18 +44,13 @@ jobs:
       RELEASE_TAG: ${{ inputs.release_tag }}
       EXPECTED_WHEELS: ${{ inputs.expected_wheels }}
       PUBLISH_METHOD: ${{ inputs.publish_method }}
-      PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-      SKIP_EXISTING: ${{ inputs.skip_existing }}
     steps:
       - name: Validate PyPI publish method
         run: |
           set -euo pipefail
           case "$PUBLISH_METHOD" in
             token)
-              if [ -z "$PYPI_API_TOKEN" ]; then
-                echo "publish_method=token requires a PYPI_API_TOKEN repository or environment secret." >&2
-                exit 1
-              fi
+              echo "publish_method=token selected."
               ;;
             trusted)
               echo "publish_method=trusted selected."
@@ -118,7 +118,7 @@ jobs:
           mkdir -p pypi-dist
           cp release-dist/*.whl pypi-dist/
 
-      - name: Dry-run release publish preflight
+      - name: Report release state in dry-run mode
         if: inputs.publish_method == 'dry-run'
         run: |
           set -euo pipefail
@@ -129,7 +129,15 @@ jobs:
             --expected-wheels "$EXPECTED_WHEELS" \
             --dist release-dist \
             --no-clipboard
-          python scripts/publish_pypi_wheels.py \
+
+      - name: Check release payload and unused PyPI version before either upload
+        run: |
+          set -euo pipefail
+          guard=(--require-unused)
+          if [[ "$PUBLISH_METHOD" == 'dry-run' ]]; then
+            guard=()
+          fi
+          python scripts/publish_pypi_wheels.py "${guard[@]}" \
             --dist release-dist \
             --expected-version "${RELEASE_TAG#v}" \
             --github-release-tag "$RELEASE_TAG" \
@@ -137,22 +145,36 @@ jobs:
             --token-source none \
             --dry-run \
             --no-smoke
-          echo "Dry-run completed without uploading to PyPI."
+
+      - name: Confirm no upload
+        if: inputs.publish_method == 'dry-run'
+        run: echo "Dry-run completed without uploading to PyPI."
+
+      - name: Check PyPI token presence after release preflight
+        if: inputs.publish_method == 'token'
+        env:
+          HAS_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_PYPI_TOKEN" != "true" ]; then
+            echo "publish_method=token requires a PYPI_API_TOKEN repository or environment secret." >&2
+            exit 1
+          fi
 
       - name: Publish to PyPI (token)
         if: inputs.publish_method == 'token'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi-dist
-          password: ${{ env.PYPI_API_TOKEN }}
-          skip-existing: ${{ env.SKIP_EXISTING }}
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: false
 
       - name: Publish to PyPI (trusted publishing)
         if: inputs.publish_method == 'trusted'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi-dist
-          skip-existing: ${{ env.SKIP_EXISTING }}
+          skip-existing: false
 
   verify:
     name: Verify published PyPI wheels

@@ -15,6 +15,12 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import zipfile
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from pypi_release_index import confirm_version_absent, local_wheels, version_files
+
 PACKAGE = "spiraltorch"
 DEFAULT_REPO = os.environ.get("GITHUB_REPOSITORY", "RyoSpiralArchitect/SpiralTorch")
 DEFAULT_SECRET_ENVIRONMENT = "pypi"
@@ -159,19 +165,18 @@ def download_json(url: str) -> dict[str, Any]:
 def pypi_status(package: str, version: str, expected_wheels: int) -> dict[str, Any]:
     payload = download_json(f"https://pypi.org/pypi/{package}/json")
     info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-    releases = payload.get("releases") if isinstance(payload.get("releases"), dict) else {}
-    files = releases.get(version, []) if isinstance(releases, dict) else []
-    if not isinstance(files, list):
-        files = []
-    filenames = sorted(
-        file_info["filename"]
-        for file_info in files
-        if isinstance(file_info, dict) and isinstance(file_info.get("filename"), str)
-    )
-    wheels = [name for name in filenames if isinstance(name, str) and name.endswith(".whl")]
+    try:
+        found = version_files(payload, package, version)
+        if found is None:
+            confirm_version_absent(package, version, opener=urlopen)
+    except ValueError as exc:
+        raise StatusError(str(exc)) from exc
+    filenames = found or []
+    wheels = [name for name in filenames if name.endswith(".whl")]
     return {
         "latest": info.get("version") if isinstance(info.get("version"), str) else None,
         "file_count": len(filenames),
+        "version_present": found is not None,
         "wheel_count": len(wheels),
         "wheel_names": wheels,
         "published": len(wheels) >= expected_wheels,
@@ -210,10 +215,14 @@ def local_wheel_payload_status(
             "metadata_errors": {},
         }
 
-    wheels = sorted(path for path in dist.rglob(f"{package}-*.whl") if path.is_file())
     missing_payloads: dict[str, list[str]] = {}
     version_mismatches: dict[str, str | None] = {}
     metadata_errors: dict[str, str] = {}
+    try:
+        wheels = local_wheels(dist, package)
+    except ValueError as exc:
+        wheels = []
+        metadata_errors["wheel_set"] = str(exc)
     for wheel in wheels:
         try:
             with zipfile.ZipFile(wheel) as archive:
@@ -417,7 +426,7 @@ def publish_from_release_command(*, tag: str, expected_wheels: int, publish_meth
             "-f",
             f"publish_method={publish_method}",
             "-f",
-            "skip_existing=true",
+            "skip_existing=false",
         ]
     )
 
@@ -468,6 +477,7 @@ def build_status(args: argparse.Namespace) -> dict[str, Any]:
     )
     release_ready = bool(release.get("ready"))
     pypi_published = bool(pypi.get("published"))
+    pypi_present = bool(pypi.get("version_present") or pypi_published or pypi.get("file_count"))
     token_ready = bool(tokens["env"].get("upload_ready")) or bool(tokens.get("clipboard", {}).get("upload_ready"))
     github_secret_ready = bool(tokens["github_environment_secret"].get("present"))
     token_secret_command = token_secret_setup_command(
@@ -477,6 +487,9 @@ def build_status(args: argparse.Namespace) -> dict[str, Any]:
     token_secret_stdin_command = token_secret_setup_stdin_command(
         secret_name=args.token_env,
         environment=args.github_secret_environment,
+    )
+    dry_run_command = publish_from_release_command(
+        tag=tag, expected_wheels=args.expected_wheels, publish_method="dry-run",
     )
     token_publish_command = publish_from_release_command(
         tag=tag,
@@ -490,16 +503,16 @@ def build_status(args: argparse.Namespace) -> dict[str, Any]:
     )
     if pypi_published:
         next_action = "verify published PyPI wheels against the GitHub Release manifest"
+    elif pypi_present:
+        next_action = "stop: partial or empty PyPI release; preserve the evidence and do not upload"
     elif not local_ready:
         next_action = "align local pyproject/Cargo versions before publishing"
     elif not local_wheel_payloads_ready:
         next_action = "fix local wheel metadata/required payloads before publishing"
     elif not release_ready:
         next_action = "fix or rebuild the GitHub Release wheel assets before publishing"
-    elif github_secret_ready:
-        next_action = token_publish_command
-    elif token_ready:
-        next_action = "run scripts/publish_pypi_wheels.py with the ready local token source"
+    elif github_secret_ready or token_ready:
+        next_action = dry_run_command
     else:
         next_action = f"{token_secret_command} OR token_secret_setup_stdin OR configure PyPI Trusted Publishing"
 
@@ -515,10 +528,11 @@ def build_status(args: argparse.Namespace) -> dict[str, Any]:
         "pypi": pypi,
         "tokens": tokens,
         "commands": {
+            "dry_run_workflow": None if pypi_present else dry_run_command,
             "token_secret_setup": token_secret_command,
             "token_secret_setup_stdin": token_secret_stdin_command,
-            "publish_token_workflow": token_publish_command,
-            "publish_trusted_workflow": trusted_publish_command,
+            "publish_token_workflow": None if pypi_present else token_publish_command,
+            "publish_trusted_workflow": None if pypi_present else trusted_publish_command,
         },
         "trusted_publisher": trusted_publisher_claims(args.repo, environment=args.github_secret_environment),
         "ready": {
@@ -526,6 +540,7 @@ def build_status(args: argparse.Namespace) -> dict[str, Any]:
             "local_wheel_payloads": local_wheel_payloads_ready,
             "github_release": release_ready,
             "pypi_published": pypi_published,
+            "pypi_version_present": pypi_present,
             "local_token": token_ready,
             "github_token_secret": github_secret_ready,
         },
@@ -571,7 +586,8 @@ def print_text(status: dict[str, Any]) -> None:
         "pypi "
         f"latest={pypi.get('latest')} files_for_version={pypi.get('file_count')} "
         f"wheels_for_version={pypi.get('wheel_count')}/{status['expected_wheels']} "
-        f"published={yes_no(ready['pypi_published'])}"
+        f"published={yes_no(ready['pypi_published'])} "
+        f"version_present={yes_no(ready.get('pypi_version_present'))}"
     )
     env_token = tokens["env"]
     clipboard = tokens.get("clipboard")
@@ -590,16 +606,10 @@ def print_text(status: dict[str, Any]) -> None:
     if isinstance(commands, dict):
         token_secret_setup = commands.get("token_secret_setup")
         token_secret_setup_stdin = commands.get("token_secret_setup_stdin")
-        publish_token_workflow = commands.get("publish_token_workflow")
-        publish_trusted_workflow = commands.get("publish_trusted_workflow")
         if token_secret_setup:
             print(f"token_secret_setup: {token_secret_setup}")
         if token_secret_setup_stdin:
             print(f"token_secret_setup_stdin: {token_secret_setup_stdin}")
-        if publish_token_workflow:
-            print(f"publish_token_workflow: {publish_token_workflow}")
-        if publish_trusted_workflow:
-            print(f"publish_trusted_workflow: {publish_trusted_workflow}")
     trusted_publisher = status.get("trusted_publisher", {})
     if isinstance(trusted_publisher, dict):
         print(

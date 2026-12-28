@@ -102,6 +102,180 @@ class PublishPyPIWheelsTests(unittest.TestCase):
             with self.assertRaisesRegex(publish_pypi_wheels.PublishError, "expected version 0.4.11"):
                 publish_pypi_wheels.validate_wheel_metadata([wheel], "0.4.11")
 
+    def test_unreadable_index_or_empty_existing_version_cannot_authorize_upload(self) -> None:
+        for records in (None, {}, []):
+            payload = {"releases": {"0.4.34": records}}
+            with self.subTest(records=records), mock.patch.object(
+                publish_pypi_wheels, "urlopen", return_value=_Response(json.dumps(payload).encode())
+            ), self.assertRaises(publish_pypi_wheels.PublishError):
+                publish_pypi_wheels.pypi_release_file_count("0.4.34")
+
+    def test_project_files_hidden_in_older_release_block_preflight(self) -> None:
+        old = [{"filename": "spiraltorch-0.4.33-cp38-abi3-win_amd64.whl"}]
+        payload = {"info": {"name": "spiraltorch", "version": "0.4.33"}, "urls": old,
+                   "releases": {"0.4.33": old, "0.4.32": [{"filename": "spiraltorch-0.4.34-stale.whl"}]}}
+        with mock.patch.object(publish_pypi_wheels, "urlopen", return_value=_Response(json.dumps(payload).encode())), \
+                self.assertRaises(publish_pypi_wheels.PublishError):
+            publish_pypi_wheels.pypi_release_file_count("0.4.34")
+
+    def test_project_files_must_match_local_and_version_specific_files(self) -> None:
+        publisher = publish_pypi_wheels
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wheels = [root / f"spiraltorch-0.4.34-py3-none-{platform}.whl" for platform in ("x", "y", "z")]
+            for path in wheels:
+                path.touch()
+            urls = [{"filename": path.name, "digests": {"sha256": publisher.file_sha256(path)}} for path in wheels]
+            for defect in ("sdist", "digest", "yanked", "extra", None):
+                project = json.loads(json.dumps(urls))
+                version = json.loads(json.dumps(urls))
+                if defect == "sdist":
+                    project[2]["filename"] = "spiraltorch-0.4.34.tar.gz"
+                elif defect == "digest":
+                    project[1]["digests"]["sha256"] = "0" * 64
+                elif defect == "yanked":
+                    version[2]["yanked"] = True
+                elif defect == "extra":
+                    version.append({"filename": "spiraltorch-0.4.34.tar.gz"})
+                index = {"info": {"name": "spiraltorch", "version": "0.4.34"},
+                         "releases": {"0.4.34": project}, "urls": project}
+                def opener(url, **_kwargs):
+                    return _Response(json.dumps(index if url == publisher.PYPI_JSON_URL else {"urls": version}).encode())
+
+                argv = ["publish", "--dist", temporary, "--skip-existing", "--token-source", "none"]
+                with self.subTest(defect=defect), mock.patch("sys.argv", argv), \
+                        mock.patch.object(publisher, "urlopen", side_effect=opener), \
+                        mock.patch.object(publisher, "twine_check"), mock.patch.object(publisher, "validate_wheel_metadata"), \
+                        mock.patch.object(publisher, "read_token") as token, mock.patch.object(publisher, "twine_upload") as upload:
+                    if defect:
+                        with self.assertRaises(publisher.PublishError):
+                            publisher.main()
+                    else:
+                        self.assertEqual(publisher.main(), 0)
+                    upload.assert_not_called()
+                    token.assert_not_called()
+
+    def test_preflight_consistent_existing_project_and_unused_version(self) -> None:
+        files = [{"filename": f"spiraltorch-0.4.33-x-{os}.whl"} for os in ("linux", "macos", "win")]
+        payload = {"info": {"name": "spiraltorch", "version": "0.4.33"},
+                   "releases": {"0.4.33": files}, "urls": list(reversed(files))}
+        url = "https://pypi.org/pypi/spiraltorch/0.4.34/json"
+        absent = publish_pypi_wheels.HTTPError(url, 404, "Not Found", {}, None)
+        with mock.patch.object(publish_pypi_wheels, "urlopen",
+                               side_effect=[_Response(json.dumps(payload).encode()), absent]) as opener:
+            self.assertEqual(publish_pypi_wheels.pypi_release_file_count("0.4.34"), 0)
+            self.assertEqual([call.args[0] for call in opener.call_args_list],
+                             [publish_pypi_wheels.PYPI_JSON_URL, url])
+
+    def test_preflight_stale_project_requires_explicit_version_absence(self) -> None:
+        publisher = publish_pypi_wheels
+        url = "https://pypi.org/pypi/spiraltorch/0.4.34/json"
+        files = [{"filename": "spiraltorch-0.4.33-x.whl"}]
+        payload = {"info": {"name": "spiraltorch", "version": "0.4.33"},
+                   "releases": {"0.4.33": files}, "urls": files}
+        wheels = [Path(f"spiraltorch-0.4.34-py3-none-{platform}.whl") for platform in ("x", "y", "z")]
+        for response in (_Response(b'{"urls":[{"filename":"spiraltorch-0.4.34-x.whl"}]}'),
+                         _Response(b"{}"), _Response(b"not JSON"),
+                         publisher.HTTPError(url, 403, "Denied", {}, None),
+                         publisher.HTTPError(url, 429, "Rate limited", {}, None),
+                         publisher.HTTPError(url + "/other", 404, "Not Found", {}, None),
+                         publisher.URLError("not reachable"), TimeoutError()):
+            with self.subTest(response=response), mock.patch("sys.argv", [
+                "publish", "--dist", ".", "--require-unused", "--dry-run", "--token-source", "none",
+            ]), mock.patch.object(publisher, "discover_wheels", return_value=wheels), \
+                    mock.patch.object(publisher, "twine_check"), mock.patch.object(publisher, "validate_wheel_metadata"), \
+                    mock.patch.object(publisher, "urlopen",
+                                      side_effect=[_Response(json.dumps(payload).encode()), response]), \
+                    mock.patch.object(publisher, "read_token", wraps=publisher.read_token) as token, \
+                    mock.patch.object(publisher, "twine_upload") as upload:
+                with self.assertRaises(publisher.PublishError):
+                    publisher.main()
+                token.assert_not_called()
+                upload.assert_not_called()
+
+    def test_post_upload_visibility_wait_does_not_infer_a_new_upload_is_safe(self) -> None:
+        publisher = publish_pypi_wheels
+        files = [{"filename": "spiraltorch-0.4.33-x.whl"}]
+        stale = {"info": {"name": "spiraltorch", "version": "0.4.33"},
+                 "releases": {"0.4.33": files}, "urls": files}
+        current = {"releases": {"0.4.34": [{"filename": "spiraltorch-0.4.34-x.whl"}]}}
+        empty = {"releases": {"0.4.34": []}}
+        with mock.patch.object(publisher, "urlopen", side_effect=[
+            _Response(json.dumps(data).encode()) for data in (stale, empty, current)
+        ]) as opener, mock.patch.object(publisher.time, "sleep"):
+            self.assertEqual(publisher.wait_for_pypi_files("0.4.34", 1, 60), 1)
+            self.assertEqual([call.args[0] for call in opener.call_args_list], [publisher.PYPI_JSON_URL] * 3)
+
+    def test_inconsistent_project_cannot_prove_the_requested_version_is_unused(self) -> None:
+        payload = {"info": {"version": "0.4.34"}, "releases": {},
+                   "urls": [{"filename": "spiraltorch-0.4.34-py3-none-any.whl"}]}
+        with mock.patch.object(publish_pypi_wheels, "urlopen", return_value=_Response(json.dumps(payload).encode())), \
+                self.assertRaises(publish_pypi_wheels.PublishError):
+            publish_pypi_wheels.pypi_release_file_count("0.4.34")
+
+    def test_preflight_stops_on_nested_duplicate_or_incomplete_wheels(self) -> None:
+        publisher = publish_pypi_wheels
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wheels = [root / f"spiraltorch-0.4.34-py3-none-{platform}.whl" for platform in ("x", "y", "z")]
+            wheels[0].touch()
+            with self.subTest("partial"), self.assertRaises(publisher.PublishError):
+                publisher.discover_wheels(root)
+            for path in wheels[1:]:
+                path.touch()
+            self.assertEqual(publisher.discover_wheels(root), wheels)
+            (root / "a").mkdir()
+            (root / "a" / wheels[0].name).touch()
+            with self.subTest("nested"), self.assertRaises(publisher.PublishError):
+                publisher.discover_wheels(root)
+
+    def test_preflight_stops_on_new_partial_after_prompt_or_other_destination(self) -> None:
+        publisher = publish_pypi_wheels
+        wheels = [Path(f"spiraltorch-0.4.34-py3-none-{platform}.whl") for platform in ("x", "y", "z")]
+        for flags, counts in (([], [0, 1]), (["--skip-existing", "--repository-url", "https://example.invalid"], [3])):
+            argv = ["publish", "--dist", ".", "--token-source", "prompt", *flags]
+            with self.subTest(flags=flags), mock.patch("sys.argv", argv), \
+                    mock.patch.object(publisher, "discover_wheels", return_value=wheels), \
+                    mock.patch.object(publisher, "twine_check"), mock.patch.object(publisher, "validate_wheel_metadata"), \
+                    mock.patch.object(publisher, "pypi_release_file_count", side_effect=counts), \
+                    mock.patch.object(publisher, "verify_pypi_wheel_checksums"), \
+                    mock.patch.object(publisher, "read_token", return_value=("fake", {})) as token, \
+                    mock.patch.object(publisher, "require_upload_token"), \
+                    mock.patch.object(publisher, "twine_upload") as upload, \
+                    mock.patch.object(publisher, "wait_for_pypi_files"), mock.patch.object(publisher, "smoke_pypi_install"):
+                with self.assertRaises(publisher.PublishError):
+                    publisher.main()
+                self.assertEqual(token.call_count, 0 if flags else 1)
+                upload.assert_not_called()
+
+    def test_existing_version_is_verified_or_refused_before_any_token_or_upload(self) -> None:
+        wheels = [Path(f"spiraltorch-0.4.34-py3-none-{platform}.whl") for platform in ("x", "y", "z")]
+        publisher = publish_pypi_wheels
+        for count, flags, verify_only in (
+            (1, ["--skip-existing"], False),
+            (1, ["--dry-run"], False),
+            (3, [], False),
+            (3, ["--dry-run", "--require-unused"], False),
+            (3, ["--skip-existing"], True),
+            (3, ["--dry-run"], True),
+        ):
+            argv = ["publish", "--dist", ".", "--token-source", "none", *flags]
+            with self.subTest(count=count, flags=flags), mock.patch("sys.argv", argv), \
+                    mock.patch.object(publisher, "discover_wheels", return_value=wheels), \
+                    mock.patch.object(publisher, "twine_check"), mock.patch.object(publisher, "validate_wheel_metadata"), \
+                    mock.patch.object(publisher, "pypi_release_file_count", return_value=count), \
+                    mock.patch.object(publisher, "verify_pypi_wheel_checksums") as verify, \
+                    mock.patch.object(publisher, "read_token") as token, mock.patch.object(publisher, "twine_upload") as upload:
+                if verify_only:
+                    self.assertEqual(publisher.main(), 0)
+                    verify.assert_called_once_with(wheels, "0.4.34")
+                else:
+                    with self.assertRaises(publisher.PublishError):
+                        publisher.main()
+                    verify.assert_not_called()
+                token.assert_not_called()
+                upload.assert_not_called()
+
     def test_pypi_release_wheel_digests_filters_non_wheels(self) -> None:
         payload = {
             "urls": [
