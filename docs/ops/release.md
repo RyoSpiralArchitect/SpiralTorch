@@ -351,8 +351,9 @@ For a new release, require an absent version in a consistent PyPI project
 listing **and** a direct HTTP 404 from its version-specific JSON endpoint.
 Stop on disagreement, an ambiguous response, or `existing_verified=true`.
 Set `REVIEWED_MAIN_SHA` to the full 40-character commit you have reviewed.
-Set `VERIFIED_WHEELS` to the directory holding the three original, independently
-signature-verified and qualified wheels. Do **not** derive the pin from a new
+Place byte-identical copies of the three original, independently signature-verified
+and qualified wheels directly in a fresh directory, not in platform subdirectories.
+Set `VERIFIED_WHEELS` to that directory. Do **not** derive the pin from a new
 GitHub download or the public checksums alone. The upload workflow compares
 bytes against your pin; it cannot establish that you checked their signatures.
 From the reviewed repository root, compute the digest of the name/hash set once:
