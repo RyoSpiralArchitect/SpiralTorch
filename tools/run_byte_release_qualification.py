@@ -84,13 +84,14 @@ def child_start(directory, admission_sha256, pid):
             "input_sha256": artifacts.sha256(directory / "input.json")}
 
 
-def child_start_valid(directory, admission_sha256, child):
+def child_start_valid(directory, admission_sha256, child, row):
     expected = child_start(directory, admission_sha256, child.get("pid"))
-    return (contract.encoded(contract.read(directory / "child-start.json")) == contract.encoded(expected)
+    return (expected["input_sha256"] == row.get("input_sha256")
+            and contract.encoded(contract.read(directory / "child-start.json")) == contract.encoded(expected)
             and child.get("start_sha256") == contract.digest(expected))
 
 
-def child_worker(output, wheel, source, admission_path, admission_sha256):
+def child_worker(output, wheel, source, admission_path, admission_sha256, input_sha256):
     output = Path(output)
     record = {"schema": "spiraltorch.hosted_byte_replay.child.v1", "release_ready": False,
               "outcome": "execution_error", "pid": os.getpid(),
@@ -103,6 +104,8 @@ def child_worker(output, wheel, source, admission_path, admission_sha256):
         start = child_start(output, admission_sha256, record["pid"])
         contract.save(output / "child-start.json", start)
         record["start_sha256"] = contract.digest(start)
+        if start["input_sha256"] != input_sha256:
+            raise ValueError("retained inference input differs from parent stdin")
         replay.install_import_guards(record["foreign_import_attempts"])
         sys.addaudithook(setup.audit)
         st = importlib.import_module("spiraltorch")
@@ -144,17 +147,22 @@ class QualifiedChildren(replay.GuardedChildren):
         self.admission_path, self.admission_sha256, self.package = admission_path, admission_sha256, package
 
     def before_child(self, directory, input_text):
+        # Pin the actual subprocess argument independently of the retained file.
+        row = self.record["child_runs"][-1]
+        row["input_sha256"] = replay.hashlib.sha256(input_text.encode("utf-8")).hexdigest()
         evidence.raw_save(directory / "input.json", input_text)
 
     def child_bootstrap(self, directory):
+        input_sha256 = self.record["child_runs"][-1]["input_sha256"]
         return (f"import runpy\nrunpy.run_path({str(Path(__file__).resolve())!r})['child_worker']("
                 f"{str(directory)!r}, {str(self.wheel)!r}, {self.source!r}, "
-                f"{str(self.admission_path)!r}, {self.admission_sha256!r})\n")
+                f"{str(self.admission_path)!r}, {self.admission_sha256!r}, {input_sha256!r})\n")
 
     def additional_child_valid(self, child):
         qualified = child.get("qualification", {})
-        directory = self.output / self.record["child_runs"][-1]["directory"]
-        return (child_start_valid(directory, self.admission_sha256, child)
+        row = self.record["child_runs"][-1]
+        directory = self.output / row["directory"]
+        return (child_start_valid(directory, self.admission_sha256, child, row)
                 and qualified.get("admission_sha256") == self.admission_sha256
                 and contract.encoded(qualified.get("package")) == contract.encoded(self.package)
                 and runtime_valid(qualified.get("runtime"), self.native))
@@ -442,7 +450,7 @@ def verify_round_payload(directory, index, admission, package, *, archived=False
         child = contract.read(child_dir / "child-result.json")
         qualified = child.get("qualification", {})
         if (contract.encoded(contract.read(child_dir / "parent-result.json")) != contract.encoded(row)
-                or not child_start_valid(child_dir, contract.digest(admission), child)
+                or not child_start_valid(child_dir, contract.digest(admission), child, row)
                 or child.get("schema") != "spiraltorch.hosted_byte_replay.child.v1"
                 or child.get("release_ready") is not False
                 or child.get("harness_sha256") != artifacts.sha256(replay.__file__)

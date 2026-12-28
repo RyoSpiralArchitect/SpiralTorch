@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 import zipfile
 
@@ -131,9 +132,9 @@ def verify_sealed_round(location, admission, row, completed):
     package = contract.expected_installed_identity(admission["wheels"]["macos"])
     try:
         runner.verify_round_payload(location, row["round"] - 1, admission, package, archived=True)
-    except AssertionError as error:
-        # Numerical assertions from the live test become evidence rejections
-        # on import so the coordinator can record a terminal failure.
+    except (AssertionError, ArithmeticError, struct.error) as error:
+        # A finite JSON number may overflow the original float32 representation.
+        # Treat that as invalid evidence, not an interrupted transfer.
         raise ValueError("archived numerical evidence differs") from error
     return files
 

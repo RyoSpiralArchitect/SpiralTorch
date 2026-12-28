@@ -280,7 +280,7 @@ def _recover_bound_result(directory, admission, run, archive, expected_sha256, v
             handoff.verify_schedule_start(remote / "hosted-metal", admission, "hosted-metal")
             handoff.verify_retained_rounds(remote / "hosted-metal", admission, result, start)
         outcome = result
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RecursionError):
         # The decrypted raw return stays untouched, even if its records are
         # malformed. A derived failure is explicitly not a native worker result.
         outcome = None

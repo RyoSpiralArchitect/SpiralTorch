@@ -236,7 +236,8 @@ class HostedOffline(unittest.TestCase):
                 hosted.branch(n)
 
     def test_verified_remote_return_is_bound_and_rechecked_before_import(self):
-        for conclusion, defect in (("success", None), ("success", "numeric"), ("failure", None), ("failure", "start"),
+        for conclusion, defect in (("success", "overflow"), ("success", None), ("success", "numeric"),
+                                   ("failure", None), ("failure", "start"),
                                    ("failure", "budget"), ("failure", "rounds"), ("failure", "timeout"),
                                    ("failure", "during"), ("failure", "orphan"), ("failure", "null"),
                                    ("failure", "order"), ("success", "origin"), ("failure", "code"),
@@ -261,16 +262,22 @@ class HostedOffline(unittest.TestCase):
                 output = remote / "hosted-metal"
                 claim = dict(environment="hosted-metal", admission_sha256=c.digest(admission), release_ready=False)
                 c.save(remote / "hosted-metal.start.json", claim)
-                if defect in (None, "origin", "inputs", "numeric"):
+                if defect in (None, "origin", "inputs", "numeric", "overflow"):
                     result = verified_body(output, admission, claim)
-                    if defect == "numeric":
+                    if defect in ("numeric", "overflow"):
                         # The retained bytes and digests agree, the resume values do not.
                         location = output / "round-1"
                         long = location / "test-09/long"
-                        wrong = long / "split-64/resumed-report.json"
-                        wrong.write_bytes(b'{"changed":true}')
+                        name = "ordinary-report.json" if defect == "overflow" else "split-64/resumed-report.json"
+                        wrong = long / name
+                        if defect == "overflow":
+                            report = c.read(wrong)
+                            report["cases"][0]["final_parameters"][0][0] = 1e100
+                            wrong.write_bytes(c.encoded(report))
+                        else:
+                            wrong.write_bytes(b'{"changed":true}')
                         summary = c.read(long / "result.json")
-                        summary["files"]["split-64/resumed-report.json"] = {
+                        summary["files"][name] = {
                             "bytes": wrong.stat().st_size, "sha256": hosted.handoff.artifacts.sha256(wrong)}
                         (long / "result.json").write_bytes(c.encoded(summary))
                         seal = c.read(location / "verified-files.json")
@@ -357,6 +364,9 @@ class HostedOffline(unittest.TestCase):
                         self.assertEqual(c.read(raw / "start.json")["environment"],
                                          "local-metal" if defect == "start" else "hosted-metal")
                         self.assertEqual(c.encoded(c.read(raw / "result.json")), c.encoded(result))
+                        if defect == "overflow":
+                            retained = raw / "round-1/test-09/long/ordinary-report.json"
+                            self.assertEqual(retained.read_bytes(), c.encoded(report))
                     receipt = c.read(directory / "hosted-metal.result.json")
                     self.assertEqual(receipt["start_sha256"], c.digest(c.read(directory / "hosted-metal.start.json")))
 
