@@ -4,12 +4,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
+import runpy
 import subprocess
+import tempfile
 import textwrap
 import unittest
+from unittest import mock
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -320,14 +325,34 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_draft_recovery_reads_exact_retained_payload_without_regeneration(self) -> None:
         recovery = (ROOT / ".github/workflows/recover_github_release.yml").read_text()
+        runbook = (ROOT / "docs/ops/release.md").read_text()
+        dispatch = "gh workflow run recover_github_release.yml --ref main"
+        self.assertEqual(runbook.count(dispatch), 1)
+        invocation = runbook.split(dispatch)[1].split("```")[0]
+        self.assertIn("#approved-recovery-inputs", runbook)
         self.assertIn("recoveryArtifact({", recovery)
         self.assertIn("ref: ${{ github.sha }}", recovery)
         self.assertIn("ref: ${{ inputs.release_tag }}", recovery)
         self.assertIn("path: release-source", recovery)
         self.assertIn("cwd: 'release-source'", recovery)
-        self.assertIn("artifact-ids: ${{ steps.source.outputs.artifact_id }}", recovery)
-        self.assertIn("run-id: ${{ inputs.source_run_id }}", recovery)
-        self.assertIn("dist: 'retained-dist'", recovery)
+        self.assertEqual(recovery.count("ARTIFACT_ID: ${{ steps.source.outputs.artifact_id }}"), 2)
+        self.assertIn("artifactId: process.env.ARTIFACT_ID,", recovery)
+        self.assertIn("SOURCE_RUN_ID: ${{ inputs.source_run_id }}", recovery)
+        self.assertIn("actions/artifacts/$ARTIFACT_ID/zip", recovery)
+        self.assertIn('test "$GITHUB_RUN_ATTEMPT" = 1', recovery)
+        self.assertIn('test "$GITHUB_SHA" = "$EXPECTED_MAIN_SHA"', recovery)
+        self.assertIn('test "$GITHUB_REF" = refs/heads/main', recovery)
+        self.assertEqual(recovery.count("const approval = recoveryApproval(process.env);"), 2)
+        self.assertEqual(recovery.count("runId: process.env.SOURCE_RUN_ID, approval,"), 2)
+        self.assertIn("dist: 'retained-dist', approval,", recovery)
+        for field in ("main_sha", "source_sha", "draft_id", "notes_sha256", "archive_sha256", "payload_sha256"):
+            key = "expected_" + field
+            self.assertIn("-f " + key + "=", invocation)
+            self.assertIn(key.upper() + ": $" + "{{ inputs." + key + " }}", recovery)
+            self.assertRegex(recovery, rf"(?m)^      {key}:\n        description: [^\n]+\n        required: true$")
+        self.assertLess(recovery.index('test "$GITHUB_SHA"'), recovery.index("actions/checkout@"))
+        self.assertLess(recovery.index('retained-dist "$EXPECTED_ARCHIVE_SHA256"'), recovery.index("gh attestation verify"))
+        self.assertLess(recovery.index("gh attestation verify"), recovery.index("await finalize({"))
         self.assertIn("gh attestation verify", recovery)
         self.assertIn("attestations: read", recovery)
         self.assertNotIn("attestations: write", recovery)
@@ -345,6 +370,94 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "pypi-publish", "id-token: write",
         ]:
             self.assertNotIn(forbidden, recovery)
+
+    def test_recovery_verifies_every_wheel_and_stops_on_listing_failure(self) -> None:
+        workflow = (ROOT / ".github/workflows/recover_github_release.yml").read_text()
+        step = workflow.split("- name: Verify original exact-tag wheel provenance\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
+        prefix = """
+        gh() {
+          test "$1 $2" = "attestation verify"
+          printf '%s\\n' "$3"
+          test "$3" != "$FAIL"
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp, "retained-dist", "nested")
+            dest.mkdir(parents=True)
+
+            def execute(extra="", fail=""):
+                return subprocess.run(
+                    ["bash", "-c", textwrap.dedent(prefix) + extra + "\n" + script],
+                    cwd=tmp, capture_output=True, text=True, check=False,
+                    env={"PATH": os.defpath, "TMPDIR": tmp, "FAIL": fail, "RELEASE_TAG": "v1.2.3",
+                         "GITHUB_REPOSITORY": "example/project", "SOURCE_SHA": "a" * 40},
+                )
+
+            self.assertNotEqual(execute().returncode, 0)
+            for name in ("linux.whl", "mac.whl", "win.whl"):
+                (dest / name).touch()
+            result = execute()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(result.stdout.splitlines()), sorted(str(p.relative_to(tmp)) for p in dest.iterdir()))
+            self.assertNotEqual(execute(fail=result.stdout.splitlines()[1]).returncode, 0)
+            partial = execute('find() { command find "$@"; return 86; }')
+            self.assertEqual(partial.returncode, 86)
+            self.assertEqual(partial.stdout, "")
+            (dest / "unexpected.whl").touch()
+            self.assertNotEqual(execute().returncode, 0)
+
+    def test_recovery_checks_all_ten_bundles_before_publication(self) -> None:
+        workflow = (ROOT / ".github/workflows/recover_github_release.yml").read_text()
+        check = workflow.index("scripts/unpack_release_payload.py verify-signatures")
+        self.assertLess(workflow.index("gh attestation verify"), check)
+        self.assertLess(check, workflow.index("await finalize({"))
+        self.assertIn('verify-signatures retained-dist "$GITHUB_REPOSITORY" "$RELEASE_TAG"', workflow)
+        verify = runpy.run_path(str(ROOT / "scripts/unpack_release_payload.py"))["verify_signatures"]
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            files = [dest / f"payload-{i}" for i in range(10)]
+            for path in files:
+                path.write_bytes(b"fixture")
+                path.with_name(path.name + ".sigstore.json").write_bytes(b"bundle")
+            check_signature = mock.Mock()
+            with mock.patch.object(runpy, "run_path", return_value={"run_sigstore_verify": check_signature}):
+                verify(dest, "owner/repo", "v1.2.3")
+                self.assertEqual(check_signature.call_args_list, [
+                    mock.call(path, "owner/repo", "v1.2.3") for path in files
+                ])
+                check_signature.side_effect = SystemExit("signature rejected")
+                with self.assertRaisesRegex(SystemExit, "signature rejected"):
+                    verify(dest, "owner/repo", "v1.2.3")
+                (dest / "payload-9.sigstore.json").unlink()
+                with self.assertRaisesRegex(ValueError, "ten"):
+                    verify(dest, "owner/repo", "v1.2.3")
+
+    def test_recovery_checks_original_archive_before_writing_payload(self) -> None:
+        unpack = runpy.run_path(str(ROOT / "scripts/unpack_release_payload.py"))["unpack"]
+        with tempfile.TemporaryDirectory() as tmp:
+            archive, output = Path(tmp, "original.zip"), Path(tmp, "recovered")
+
+            def fixture(names):
+                with zipfile.ZipFile(archive, "w") as payload:
+                    for name in names:
+                        payload.writestr(name, b"example")
+                return hashlib.sha256(archive.read_bytes()).hexdigest()
+
+            names = ["wheels/linux.whl", "wheels/mac.whl", "wheels/win.whl", "wheels.sha256"]
+            for invalid in [names[1:], names + ["../other"], names + ["WHEELS.SHA256"]]:
+                with self.assertRaises(ValueError):
+                    unpack(archive, output, fixture(invalid))
+                self.assertFalse(output.exists())
+            expected = fixture(names)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                unpack(archive, output, "0" * 64)
+            self.assertFalse(output.exists())
+            unpack(archive, output, expected)
+            for name in names:
+                self.assertEqual((output / name).read_bytes(), b"example")
+            with self.assertRaises(FileExistsError):
+                unpack(archive, output, expected)
 
     def test_release_stages_verified_draft_before_publishing(self) -> None:
         workflow = (ROOT / ".github/workflows/release_wheels.yml").read_text()

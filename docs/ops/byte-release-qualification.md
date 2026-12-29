@@ -292,8 +292,9 @@ receipt; it cannot establish the truth of operator-authored build records, revie
 approval, unused PyPI versions or successful platform CI. Verify those separately.
 
 After the complete candidate gates and evidence review pass, use
-`recover_github_release.yml` with that original tag-push run ID to finalize the
-unchanged signed payload. Then use the separate publish-from-release dry-run
+`recover_github_release.yml` with the original successful tag-push run ID and
+the [reviewed recovery inputs](release.md) for the tooling commit, tagged
+source, existing draft, notes, ZIP and signed asset set. Then use the separate publish-from-release dry-run
 and upload path. The legacy combined build/publication option is not an
 alternative to qualification; it would build different, unqualified bytes.
 

@@ -178,13 +178,13 @@ recovery cannot repair a run that never produced that payload.
 
 Do not publish an empty release before the official wheel job finishes.
 The build only retains its signed payload by default. After qualification and
-evidence review, the explicit retained-payload finalizer creates a draft,
-attaches all signed assets, verifies their names,
+evidence review, prepare an unpublished draft. The explicit retained-payload
+finalizer attaches all signed assets to that draft, verifies their names,
 sizes and SHA-256 digests, and only then publishes. An existing draft may be
 resumed only when its assets match exactly; published releases are never
 overwritten. Tag/source identity is checked again before publication.
 
-If preparing notes in advance, use `gh release create "$TAG" --verify-tag --draft`
+Use `gh release create "$TAG" --verify-tag --draft --target "$SOURCE_SHA"`
 with explicit title/notes arguments. Never drop `--draft` before assets exist.
 Published immutable releases cannot accept new assets. Leave a failed release
 and its tag intact, record the failure in its notes, and use a new package
@@ -193,23 +193,93 @@ PyPI; 0.4.27 delivers the same LayerNorm implementation with this sequencing fix
 If an upload or publish response is uncertain, inspect the existing release
 before retrying; a notification or failed watcher is not evidence of non-delivery.
 
-For an unfinalized payload or unpublished partial draft, do not rerun the build/signing job: a fresh
-manifest timestamp or signature changes bytes and must be rejected. Instead,
-recover the `signed-release-payload-<tag>` artifact from the original completed
-tag-push run. Set `SOURCE_RUN_ID` to that verified run's numeric ID, then:
+### Approved Recovery Inputs
+
+Do not rerun a build/signing job: a fresh signature or manifest timestamp
+changes the approved bytes. To finalize an unpublished draft, use the original
+`signed-release-payload-<tag>` artifact from the **successful first tag-push run**.
+Stop for investigation on a failed or repeated run, missing artifact or draft,
+unexpected asset, or published release. The recovery workflow will not create
+a replacement draft.
+
+After qualification and review, record these inputs independently:
+
+- `MAIN_SHA`: reviewed recovery workflow commit on main. `SOURCE_SHA`: the
+  original release commit. `SOURCE_RUN_ID`: the original tag-push run ID.
+- `DRAFT_ID`: the numeric ID of the approved non-prerelease draft with title
+  `SpiralTorch <tag>` and target commit set to `SOURCE_SHA`. `NOTES_SHA256`:
+  SHA-256 of its exact UTF-8 body, including any final newline.
+- `ARCHIVE_SHA256`: SHA-256 of the **original ZIP**, checked against GitHub's
+  artifact metadata. `PAYLOAD_SHA256`: SHA-256 of the complete approved asset
+  list, including signatures. Sort unique ASCII basenames in byte order and
+  concatenate one line per file: lowercase hex SHA-256, two spaces, basename,
+  LF. Use 64 lowercase hex characters, without a prefix, for all digests.
+
+Recovery requires a unique source tag push and a single main dispatch titled
+`Recover <tag>` in the available Actions history. Incomplete results (including
+more than 1,000 matching workflow dispatches) stop the job. Retain the original
+run records independently: the API cannot prove the absence of deleted runs
+or identify tags in older dispatches without a per-tag title. Check these
+records before dispatch and reserve a single operator until publication.
+History, source refs, and the original unexpired artifact ID and digest
+are rechecked after uploads; this is not an atomic
+lock against a competing write between the final check and publication.
+The ZIP must expand to at most 256 MiB. Before any upload the workflow verifies
+all ten Sigstore bundles against the tag push, not a manual dispatch, in addition
+to checking the three wheels' GitHub attestations.
+
+Before the one permitted dispatch, rehearse the read-only checks below from
+the reviewed main checkout. Use Python 3.12, Node and an authenticated
+`gh` with read access. Set `ARCHIVE` to the retained original ZIP, `REPO` to
+the owner/repository, and the digest and source variables from **independent**
+approval records. Use a fresh directory, retain the first failure, and do not
+submit a recovery if any check fails. No draft or write token is needed here.
+
+```bash
+set -euo pipefail
+scratch="$(mktemp -d)"
+dist="$scratch/retained"
+python3.12 -I -m venv "$scratch/check"
+check="$scratch/check/bin/python"
+"$check" -I -m pip install --retries 0 "sigstore==4.1.*" "requests>=2.32,<3"
+"$check" -I -S -B scripts/unpack_release_payload.py "$ARCHIVE" "$dist" "$ARCHIVE_SHA256"
+node -e '
+  const r = require("./scripts/finalize_github_release.cjs");
+  const files = r.collectPayload(process.argv[1]);
+  r.assertApprovedLayout(files, process.argv[2]);
+  if (r.payloadDigest(files) !== process.argv[3]) throw Error("not approved");
+' "$dist" "$TAG" "$PAYLOAD_SHA256"
+"$check" -I -B scripts/unpack_release_payload.py verify-signatures "$dist" "$REPO" "$TAG"
+find "$dist" -type f -name '*.whl' -print0 > "$scratch/wheels"
+count=0
+while IFS= read -r -d '' wheel; do
+  gh attestation verify "$wheel" --repo "$REPO" --deny-self-hosted-runners \
+    --source-digest "$SOURCE_SHA" --signer-digest "$SOURCE_SHA" \
+    --source-ref "refs/tags/$TAG" \
+    --cert-identity "https://github.com/$REPO/.github/workflows/release_wheels.yml@refs/tags/$TAG"
+  count=$((count+1))
+done < "$scratch/wheels"
+test "$count" = 3
+```
+
+This cannot guarantee runner availability or the state of the draft at publish
+time. Only after a clean preflight and independent qualification of the same bytes:
 
 ```bash
 gh workflow run recover_github_release.yml --ref main \
-  -f release_tag="$TAG" -f source_run_id="$SOURCE_RUN_ID"
+  -f release_tag="$TAG" -f source_run_id="$SOURCE_RUN_ID" \
+  -f expected_main_sha="$MAIN_SHA" -f expected_source_sha="$SOURCE_SHA" \
+  -f expected_draft_id="$DRAFT_ID" -f expected_notes_sha256="$NOTES_SHA256" \
+  -f expected_archive_sha256="$ARCHIVE_SHA256" -f expected_payload_sha256="$PAYLOAD_SHA256"
 ```
 
-This route downloads the original artifact by ID, checks its original workflow,
-tag and source commit, verifies exact-tag wheel provenance, and passes the
-unchanged bytes to the same finalizer. It does not build, regenerate manifests,
+This route downloads the original artifact by ID, checks the ZIP before
+extraction, verifies exact-tag provenance of all three wheels, and checks
+the payload and draft before uploading. It does not build, regenerate manifests,
 sign, or upload to PyPI. An expired/missing artifact or an already-published
 release requires inspection, not a silent rebuild or overwrite. This route is
-for retained payloads from 0.4.27 onward; it cannot repair the published empty
-0.4.26 release.
+for the current layout of ten signed files and ten bundles; it cannot repair
+the published empty 0.4.26 release or missing artifacts from older layouts.
 
 Recovery tooling is pinned to the dispatched workflow commit. A separate
 checkout resolves the original release tag; all artifact identity and wheel
@@ -568,13 +638,9 @@ not an upload command. A failed upload needs independent review before any recov
 
 Finalize or recover only the original signed payload after qualification and
 evidence review. This does not rebuild, resign or overwrite published assets.
-`SOURCE_RUN_ID` must identify the original completed tag-push build; it is not
-a new run or an invitation to repeat a failed candidate.
-
-```bash
-gh workflow run recover_github_release.yml --ref main \
-  -f release_tag="$TAG" -f source_run_id="$SOURCE_RUN_ID"
-```
+Use the [approved recovery inputs](#approved-recovery-inputs) and the single
+command there. `SOURCE_RUN_ID` must identify the original successful tag-push
+build; it is not a new run or an invitation to repeat a failed candidate.
 
 Missing or expired retained bytes require an explicit new-candidate decision,
 not the legacy combined build/publication option. A rebuild is not recovery

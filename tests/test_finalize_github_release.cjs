@@ -6,7 +6,9 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { preflight, collectPayload, recoveryArtifact, finalize } = require("../scripts/finalize_github_release.cjs");
+const {
+  preflight, collectPayload, recoveryArtifact, finalize, recoveryApproval, payloadDigest,
+} = require("../scripts/finalize_github_release.cjs");
 
 function fixture(t) {
   const dist = fs.mkdtempSync(path.join(os.tmpdir(), "release-contract-"));
@@ -200,6 +202,217 @@ function recoveryClient() {
 test("recovery selects a retained artifact from a failed exact-tag build", async () => {
   const c = recoveryClient();
   assert.equal((await recoveryArtifact(c)).id, 7);
+});
+
+function approvedClient(t) {
+  const c = client();
+  const source = recoveryClient();
+  const dist = fixture(t);
+  for (const name of [
+    "wheels.sha512", "spiraltorch-repo-license-manifest.json", "spiraltorch-compliance-seal.json",
+    "spiraltorch-v1.2.3-manifest.json", "spiraltorch-v1.2.3-license-report.json",
+    "spiraltorch-v1.2.3-sbom.cdx.json",
+  ]) {
+    fs.writeFileSync(path.join(dist, name), "fixture");
+    fs.writeFileSync(path.join(dist, name + ".sigstore.json"), "{}");
+  }
+  const body = "Approved release\n";
+  const env = {
+    GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_SHA: "c".repeat(40), GITHUB_RUN_ID: "456",
+    EXPECTED_MAIN_SHA: "c".repeat(40), EXPECTED_SOURCE_SHA: "b".repeat(40),
+    EXPECTED_ARCHIVE_SHA256: "a".repeat(64), EXPECTED_DRAFT_ID: "9", SOURCE_RUN_ID: "123",
+    EXPECTED_PAYLOAD_SHA256: payloadDigest(collectPayload(dist)), RELEASE_TAG: "v1.2.3",
+    EXPECTED_NOTES_SHA256: crypto.createHash("sha256").update(body).digest("hex"),
+  };
+  const approval = recoveryApproval(env);
+  Object.assign(source.run, {
+    id: 123, run_attempt: 1, head_branch: approval.tag, head_sha: approval.source, conclusion: "success",
+  });
+  source.artifact.name = "signed-release-payload-" + approval.tag;
+  const state = c.state;
+  state.main = approval.main;
+  state.sha = approval.source;
+  state.release = {
+    id: 9, tag_name: approval.tag, name: "SpiralTorch " + approval.tag, body,
+    draft: true, target_commitish: approval.source, prerelease: false,
+  };
+  const gh = c.github;
+  gh.rest.actions = source.github.rest.actions;
+  const builds = [source.run];
+  const recoveries = [{
+    id: 456, run_attempt: 1, display_title: "Recover " + approval.tag, head_sha: approval.main,
+    head_branch: "main", event: "workflow_dispatch",
+  }];
+  gh.rest.actions.listWorkflowRuns = async ({ workflow_id, event, branch, per_page, page = 1 }) => {
+    const build = workflow_id === "release_wheels.yml";
+    assert(build || workflow_id === "recover_github_release.yml");
+    assert.equal(event, build ? "push" : "workflow_dispatch");
+    assert.equal(branch, build ? approval.tag : "main");
+    assert.equal(per_page, 100);
+    const runs = build ? builds : recoveries;
+    return { data: { total_count: runs.length, workflow_runs: runs.slice((page - 1) * per_page, page * per_page) } };
+  };
+  gh.rest.repos.getCommit = async ({ ref }) => {
+    assert(["refs/heads/main", "refs/tags/" + approval.tag].includes(ref));
+    return { data: { sha: ref === "refs/heads/main" ? state.main : state.sha } };
+  };
+  const page = gh.paginate;
+  gh.paginate = async (fn, args) => fn === gh.rest.actions.listWorkflowRunArtifacts
+    ? [source.artifact] : page(fn, args);
+  return {
+    ...c, approval, dist, env, builds, recoveries, run: source.run, artifact: source.artifact,
+    artifactId: String(source.artifact.id),
+    tag: approval.tag, sourceSha: approval.source, runId: approval.run,
+  };
+}
+
+test("recovery binds the first dispatch to the reviewed tooling and explicit pins", (t) => {
+  const { env } = approvedClient(t);
+  for (const key of Object.keys(env)) {
+    assert.throws(() => recoveryApproval({ ...env, [key]: undefined }), /approved/);
+  }
+  for (const bad of [
+    { GITHUB_RUN_ATTEMPT: "2" }, { GITHUB_SHA: "e".repeat(40) }, { GITHUB_REF: "refs/heads/other" },
+    { RELEASE_TAG: "refs/heads/main" }, { EXPECTED_ARCHIVE_SHA256: "A".repeat(64) },
+    { EXPECTED_DRAFT_ID: "9007199254740992" },
+  ]) assert.throws(() => recoveryApproval({ ...env, ...bad }), /approved/);
+});
+
+test("approved recovery cannot substitute another run, archive, tag, tooling or draft", async (t) => {
+  for (const mutate of [
+    c => { c.run.id++; }, c => { c.run.run_attempt++; }, c => { c.run.conclusion = "failure"; },
+    c => { c.artifact.digest = "sha256:" + "d".repeat(64); }, c => { c.state.main = c.sourceSha; },
+    c => { c.state.sha = c.state.main; }, c => { c.state.release.id++; },
+    c => { c.state.release.body += "changed"; }, c => { c.state.release = null; },
+  ]) {
+    const c = approvedClient(t);
+    mutate(c);
+    await assert.rejects(recoveryArtifact(c), /approved|approval|ref changed/);
+    assert.deepEqual(c.state.events, []);
+  }
+});
+
+test("first attempt is not evidence that the source run was unique", async (t) => {
+  for (const mutate of [
+    c => c.builds.unshift({ ...c.run, id: 122, conclusion: "failure" }),
+    c => c.builds.pop(),
+    c => { c.builds[0] = { ...c.run, id: 124 }; },
+    c => { c.builds[0] = { ...c.run, run_attempt: 2 }; },
+  ]) {
+    const c = approvedClient(t);
+    mutate(c);
+    await assert.rejects(recoveryArtifact(c), /unique/);
+    assert.deepEqual(c.state.events, []);
+  }
+});
+
+test("duplicate dispatches and incomplete recovery history stop publication", async (t) => {
+  for (const mutate of [
+    c => c.recoveries.push({ ...c.recoveries[0], id: 455 }),
+    c => { c.recoveries[0].id++; },
+    c => { c.recoveries[0].run_attempt++; },
+    c => c.recoveries.push({ id: 455, display_title: " " }),
+    c => c.recoveries.push(...Array(1000).fill({ display_title: "Recover v0.0.1" })),
+  ]) {
+    const c = approvedClient(t);
+    mutate(c);
+    await assert.rejects(recoveryArtifact(c), /unique|incomplete/);
+    assert.deepEqual(c.state.events, []);
+  }
+});
+
+test("recovery history checks older pages too", async (t) => {
+  const c = approvedClient(t);
+  for (let id = 1; id <= 101; id++) c.recoveries.push({ id, display_title: "Recover v0.0." + id });
+  assert.equal((await recoveryArtifact(c)).id, 7);
+  c.recoveries.at(-1).display_title = "Recover " + c.approval.tag;
+  await assert.rejects(recoveryArtifact(c), /unique/);
+  assert.deepEqual(c.state.events, []);
+});
+
+test("approved recovery publishes only the original draft with exactly the reviewed bytes", async (t) => {
+  const c = approvedClient(t);
+  c.recoveries.push({ id: 451, display_title: "Recover v0.0.1" });
+  assert.equal((await recoveryArtifact(c)).id, 7);
+  const result = await finalize(c);
+  assert.equal(result.id, 9);
+  assert.deepEqual(c.state.events.map(([event]) => event), [...Array(20).fill("upload"), "publish"]);
+});
+
+test("even a matching digest cannot approve an incomplete release inventory", async (t) => {
+  const c = approvedClient(t);
+  const sbom = path.join(c.dist, "spiraltorch-v1.2.3-sbom.cdx.json");
+  fs.unlinkSync(sbom);
+  fs.unlinkSync(sbom + ".sigstore.json");
+  c.approval = recoveryApproval({
+    ...c.env, EXPECTED_PAYLOAD_SHA256: payloadDigest(collectPayload(c.dist)),
+  });
+  await assert.rejects(finalize(c), /all ten/);
+  assert.deepEqual(c.state.events, []);
+});
+
+test("recovery rejects changes during or after archive selection", async (t) => {
+  for (const mutate of [
+    c => { c.state.release = null; }, c => { c.state.release.id++; },
+    c => fs.appendFileSync(path.join(c.dist, "linux.whl.sigstore.json"), " "),
+  ]) {
+    const c = approvedClient(t);
+    await recoveryArtifact(c);
+    mutate(c);
+    await assert.rejects(finalize(c), /draft|reviewed assets/);
+    assert.deepEqual(c.state.events, []);
+  }
+  for (const changed of ["notes", "main", "tag"]) {
+    const c = approvedClient(t);
+    const upload = c.github.rest.repos.uploadReleaseAsset;
+    c.github.rest.repos.uploadReleaseAsset = async args => {
+      if (changed === "notes") c.state.release.body = "other";
+      else if (changed === "main") c.state.main = c.state.sha;
+      else c.state.sha = c.state.main;
+      return upload(args);
+    };
+    await assert.rejects(finalize(c), /draft|ref changed/);
+    assert(!c.state.events.some(([event]) => event === "publish"));
+    assert.equal(c.state.release.draft, true);
+  }
+});
+
+test("a new run during uploads leaves the matched assets in draft", async (t) => {
+  for (const runs of ["builds", "recoveries"]) {
+    const c = approvedClient(t);
+    await recoveryArtifact(c);
+    const upload = c.github.rest.repos.uploadReleaseAsset;
+    c.github.rest.repos.uploadReleaseAsset = async (args) => {
+      const result = await upload(args);
+      if (c.state.events.length === 20) c[runs].push({ ...c[runs][0], id: 789 });
+      return result;
+    };
+    await assert.rejects(finalize(c), /unique/);
+    assert.deepEqual(c.state.events.map(([event]) => event), Array(20).fill("upload"));
+    assert.equal(c.state.release.draft, true);
+  }
+});
+
+test("the approved archive must survive uploads with the same ID and digest", async (t) => {
+  for (const change of [
+    asset => { asset.expired = true; },
+    asset => { asset.id++; },
+    asset => { asset.digest = "sha256:" + "f".repeat(64); },
+    asset => { asset.name = "withdrawn"; },
+  ]) {
+    const c = approvedClient(t);
+    await recoveryArtifact(c);
+    const upload = c.github.rest.repos.uploadReleaseAsset;
+    c.github.rest.repos.uploadReleaseAsset = async (args) => {
+      const result = await upload(args);
+      if (c.state.events.length === 20) change(c.artifact);
+      return result;
+    };
+    await assert.rejects(finalize(c), /artifact|archive|signed payload/i);
+    assert.deepEqual(c.state.events.map(([event]) => event), Array(20).fill("upload"));
+    assert.equal(c.state.release.draft, true);
+  }
 });
 
 test("finalization selects the unchanged artifact from a successful staged tag build", async () => {
