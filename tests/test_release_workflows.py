@@ -453,6 +453,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("pip install --no-deps --force-reinstall", floor)
                 self.assertNotIn("continue-on-error", floor)
 
+    def test_ci_python_floor_covers_release_wheel_tests(self) -> None:
+        def commands(filename):
+            workflow = (ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
+            marker = "      - name: Verify installed wheel on CPython 3.8 (Linux)\n"
+            self.assertEqual(workflow.count(marker), 1)
+            step = workflow.split(marker)[1].split("\n      - ", 1)[0]
+            self.assertNotIn("continue-on-error", step)
+            return {line.strip() for line in step.splitlines()
+                    if line.strip().startswith("python -I -B bindings/st-py/tests/")}
+
+        release = commands("release_wheels.yml")
+        self.assertIn("python -I -B bindings/st-py/tests/test_native_causal_lm_training.py -v", release)
+        self.assertLessEqual(release, commands("ci.yml"))
+
     def test_native_layer_learning_is_gated_without_foreign_ml_or_stubs(self) -> None:
         script = "bindings/st-py/tests/test_nn_native_learning.py -v"
         for filename in ("ci.yml", "wheels.yml", "release_wheels.yml"):
