@@ -573,8 +573,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertEqual(workflow.count(marker), 1)
             step = workflow.split(marker)[1].split("\n      - ", 1)[0]
             self.assertNotIn("continue-on-error", step)
-            return {line.strip() for line in step.splitlines()
-                    if line.strip().startswith("python -I -B bindings/st-py/tests/")}
+            commands = [line.strip() for line in step.splitlines()]
+            self.assertEqual(commands.count("python -I tools/smoke_learning_stack.py"), 1)
+            tests = [line.strip() for line in step.splitlines()
+                     if line.strip().startswith("python -I -B bindings/st-py/tests/")]
+            self.assertEqual(len(tests), len(set(tests)), filename)
+            return set(tests)
 
         release = commands("release_wheels.yml")
         self.assertIn("python -I -B bindings/st-py/tests/test_native_causal_lm_training.py -v", release)

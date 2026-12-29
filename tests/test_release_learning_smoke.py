@@ -73,9 +73,30 @@ class LearningSmokeTests(unittest.TestCase):
             "native_methods": 2 if st.wgpu_kernel_reports_available() else 0,
             "gpu_execution": "not attempted"})
         self.assertIn("not optimizer resume", report["topos"]["handoff"])
+        self.assertEqual(report["distortion_sweep_help"], "spiral-zspace-inference-distortion-sweep")
         self.assertEqual(set(report), {"scope", "sequential", "topos", "wave_gate",
                                        "elliptic", "fractional_history", "resident_plan",
-                                       "byte_decoder", "byte_corpus", "byte_clipping_api"})
+                                       "byte_decoder", "byte_corpus", "byte_clipping_api",
+                                       "distortion_sweep_help"})
+
+    def test_sweep_help_rejects_similar_flag_or_failed_command(self):
+        for flag, code in (
+            ("--from-probe-label", 0),
+            ("--from-probe-label LABEL\n    Label for the matching --from-probe path.", 0),
+            ("--from-probe", 1),
+        ):
+            def help_only(argv):
+                self.assertEqual(argv, ["--help"])
+                print(flag, "FROM_PROBE")
+                raise SystemExit(code)
+
+            entry = SimpleNamespace(group="console_scripts", name="spiral-zspace-inference-distortion-sweep",
+                                    load=lambda: help_only)
+            dist = SimpleNamespace(entry_points=[entry])
+            with self.subTest(flag=flag), mock.patch.object(
+                SMOKE.importlib.metadata, "distribution", return_value=dist
+            ), self.assertRaises(RuntimeError):
+                SMOKE.distortion_sweep_help()
 
     def test_clipped_gate_reads_installed_stub_not_checkout(self):
         package = Path(st.__file__).resolve().parent
