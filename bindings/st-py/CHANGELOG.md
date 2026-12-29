@@ -1,11 +1,15 @@
 # SpiralTorch (Python) changelog
 
-## 0.4.34
+## 0.4.35
 
 These notes describe the source, not a wheel qualification or publication
 receipt. Check the [installed APIs](../../docs/python/example-check.md) with
 `python -m spiraltorch.example_check --all` before picking an example.
 Without an argument the command lists the catalogue; it does not check support.
+
+- Carry forward the changes below from the unpublished 0.4.34 tag. Measure
+  checkpoint file reads in an isolated CPython process, including on 3.8.
+  The ordinary Linux CI floor now covers the release wheel's 3.8 tests.
 
 - **Before loading older weights**, check the
   [storage layout migration guide](../../docs/python/choice-patch.md#resuming-across-storage-layouts).
@@ -78,6 +82,12 @@ Without an argument the command lists the catalogue; it does not check support.
   buffers in one submission. This does not establish a cause for prior
   GPU failures. Source tests and [final-wheel qualification](../../docs/ops/byte-release-qualification.md)
   answer different questions; neither demonstrates a language quality gain.
+
+## 0.4.34 (not published)
+
+The [first wheel run](https://github.com/RyoSpiralArchitect/SpiralTorch/actions/runs/52461881913)
+stopped at the Linux CPython 3.8 allocation test before signing. No wheels
+from this tag were admitted for GPU qualification or published.
 
 ## 0.4.33
 

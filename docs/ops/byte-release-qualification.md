@@ -15,12 +15,17 @@ original decision or reinterpret old results. No candidate had been admitted
 before this amendment. Timings from that engineering wheel are planning
 evidence, not final-wheel qualification or a runtime guarantee.
 
-## Release decision for 0.4.34
+## Release decision for 0.4.35
 
 The completed 0.4.33 decision (`spiraltorch.byte_release.2026-10-25.v1`)
 is historical. Retain its ledger unchanged and use its tagged tools for
-historical inspection. The next decision, `spiraltorch.byte_release.0.4.34.v1`,
-admits exactly 0.4.34 in slot 1. Neither a source version nor a new ledger
+historical inspection. The [0.4.34 tag build](https://github.com/RyoSpiralArchitect/SpiralTorch/actions/runs/52461881913)
+failed its Linux CPython 3.8 test before signing, admission or any candidate
+GPU round. Preserve that failure. No slot was consumed. The transition is
+specific to this pre-admission failure, not a way to restart a ledger.
+
+The next decision, `spiraltorch.byte_release.0.4.35.v1`, admits exactly
+0.4.35 in slot 1. Neither a source version nor a new ledger
 is permission to start execution. Check for an existing ledger and any
 previous dispatch first. The same shared workflow lock, two slots, fixed
 matrix, per-environment budgets and first-failure stops apply.
@@ -374,8 +379,8 @@ repository secret `ST_BYTE_RELEASE_CANDIDATE_1_INPUT_IDENTITY` (or `_2_` for the
 reviewed repair). Do not reuse PyPI or provider credentials for transport.
 
 Create the dedicated controller branch
-`spiralreality/byte-release-candidate-1-v0-4-34` (or
-`spiralreality/byte-release-candidate-2-v0-4-34` for the reviewed repair) directly from
+`spiralreality/byte-release-candidate-1-v0-4-35` (or
+`spiralreality/byte-release-candidate-2-v0-4-35` for the reviewed repair) directly from
 the frozen source commit. Add exactly one commit containing exactly one file:
 `.github/byte-release-input.zip.age`. No code/workflow edits belong on this
 branch, and it must not merge into main. Push it only after reviewing the frozen

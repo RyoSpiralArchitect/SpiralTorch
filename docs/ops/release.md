@@ -222,13 +222,13 @@ final publication rechecks the known release ID.
 ## Common Variables
 
 ```bash
-VERSION=0.4.34
+VERSION=0.4.35
 TAG="v${VERSION}"
 ```
 
 ## Readiness Snapshot
 
-### 0.4.34 Source Candidate
+### 0.4.35 Source Candidate
 
 The source version alone is not a tag, a signed wheel set or an admitted
 final candidate. Record the reviewed commits and their original CI and
@@ -237,6 +237,16 @@ A local architecture-only
 wheel and CPU checks do not replace the three installed-wheel gates or
 [bounded qualification](byte-release-qualification.md). Do not republish the
 [existing 0.4.33 release](https://pypi.org/project/spiraltorch/0.4.33/).
+
+### 0.4.34 (not published)
+
+The [first build](https://github.com/RyoSpiralArchitect/SpiralTorch/actions/runs/52461881913)
+for `c9b760b99f468b82bdd264c7249f9e674ff6f1b8` failed the Linux CPython 3.8
+test for tiny checkpoint reads. The test called `tracemalloc.reset_peak()`
+before either reader ran. The macOS and Windows jobs passed, but the
+signing and publishing jobs did not run. No final candidate was admitted.
+Keep the tag unchanged. Do not retry, publish or transfer these artifacts
+into the next decision. Repeat the full checks for the new version.
 
 ### 0.4.33 Preparation (historical)
 
@@ -318,7 +328,7 @@ python scripts/release_status.py \
   --no-clipboard
 ```
 
-Expected pre-publish shape for `0.4.34`, after the official wheel build, bounded
+Expected pre-publish shape for `0.4.35`, after the official wheel build, bounded
 final-wheel qualification and verified GitHub Release. This is an example, not
 an observation that those gates have already passed. The credential reminder
 below applies when authentication still needs configuration. Never re-upload

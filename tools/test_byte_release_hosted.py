@@ -287,7 +287,7 @@ class HostedOffline(unittest.TestCase):
 
     def test_new_release_uses_distinct_controller_refs(self):
         for n in (1, 2):
-            self.assertEqual(hosted.branch(n), f"spiralreality/byte-release-candidate-{n}-v0-4-34")
+            self.assertEqual(hosted.branch(n), f"spiralreality/byte-release-candidate-{n}-v0-4-35")
         for n in (True, 0, 3):
             with self.assertRaises(ValueError):
                 hosted.branch(n)

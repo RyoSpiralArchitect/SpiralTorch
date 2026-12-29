@@ -18,7 +18,7 @@ def fabricated_admission():
                  tests=[list(row) for row in contract.TESTS], rounds=3,
                  environment_budget_seconds={"local-metal": 5400, "hosted-metal": 14400},
                  long_request_sha256=contract.long_resume.REQUEST_SHA256, release_ready=False,
-                 version="0.4.34", source={"commit": "a" * 40, "tree": "b" * 40}, wheels={}, builds={})
+                 version="0.4.35", source={"commit": "a" * 40, "tree": "b" * 40}, wheels={}, builds={})
     root = Path(__file__).resolve().parents[1]
     value["source"]["files"] = {name: contract.artifacts.sha256(root / name) for name in (
         "Cargo.lock", contract.STUDY, "tools/run_byte_study_replay.py", "tools/run_byte_release_qualification.py",
@@ -36,7 +36,7 @@ def fabricated_admission():
 
 def fabricated_repair(previous):
     value = copy.deepcopy(previous)
-    value.update(candidate=2, version="0.4.35", prior_admission_sha256=contract.digest(previous),
+    value.update(candidate=2, version="0.4.36", prior_admission_sha256=contract.digest(previous),
                  repair_review="https://github.com/RyoSpiralArchitect/SpiralTorch/pull/999999")
     value["source"].update(commit="9" * 40, tree="f" * 40)
     for index, (platform, wheel) in enumerate(value["wheels"].items(), 4):
@@ -102,29 +102,30 @@ class AdmissionOffline(unittest.TestCase):
 
     def test_future_version_cannot_consume_the_initial_slot(self):
         value = fabricated_admission()
-        value["version"] = "0.4.35"
+        value["version"] = "0.4.36"
         for wheel in value["wheels"].values():
             wheel["version"] = value["version"]
         with self.assertRaises(ValueError):
             contract.validate_admission(value)
 
-    def test_published_version_cannot_qualify_for_the_next_decision(self):
-        value = fabricated_admission()
-        value["version"] = "0.4.33"
-        for wheel in value["wheels"].values():
-            wheel["version"] = value["version"]
-        with self.assertRaises(ValueError):
-            contract.validate_admission(value)
+    def test_published_and_failed_versions_cannot_qualify_for_the_next_decision(self):
+        for version in ("0.4.33", "0.4.34"):
+            with self.subTest(version=version):
+                value = fabricated_admission()
+                value["version"] = version
+                for wheel in value["wheels"].values():
+                    wheel["version"] = version
+                with self.assertRaises(ValueError):
+                    contract.validate_admission(value)
 
     def test_old_ledger_cannot_supply_a_new_attempt(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            ledger = Path(temporary)
-            contract.save(ledger / "decision.json", {
-                "decision": "spiraltorch.byte_release.2026-10-25.v1", "candidate_limit": 2,
-            })
-            with self.assertRaisesRegex(ValueError, "another decision"):
-                contract.admit(ledger, fabricated_admission())
-            self.assertFalse((ledger / "candidate-1").exists())
+        for previous in ("spiraltorch.byte_release.2026-10-25.v1", "spiraltorch.byte_release.0.4.34.v1"):
+            with self.subTest(previous=previous), tempfile.TemporaryDirectory() as temporary:
+                ledger = Path(temporary)
+                contract.save(ledger / "decision.json", {"decision": previous, "candidate_limit": 2})
+                with self.assertRaisesRegex(ValueError, "another decision"):
+                    contract.admit(ledger, fabricated_admission())
+                self.assertFalse((ledger / "candidate-1").exists())
 
     def test_freeze_inventories_all_final_bytes_and_original_receipts(self):
         source = fabricated_admission()["source"]
@@ -133,7 +134,7 @@ class AdmissionOffline(unittest.TestCase):
             wheels, receipts = {}, {}
             for platform, target in (("linux", "manylinux2014_x86_64"), ("macos", "macosx_14_0_universal2"),
                                      ("windows", "win_amd64")):
-                wheels[platform] = fabricated_wheel(root, target=target, version="0.4.34")
+                wheels[platform] = fabricated_wheel(root, target=target, version="0.4.35")
                 receipts[platform] = root / (platform + ".json")
                 contract.save(receipts[platform], dict(source_commit=source["commit"],
                               wheel_sha256=contract.artifacts.sha256(wheels[platform]),
@@ -400,7 +401,7 @@ class LedgerOffline(unittest.TestCase):
         repair["source"] = self.admission["source"]
         for build in repair["builds"].values():
             build["source_commit"] = self.admission["source"]["commit"]
-        repair["version"] = "0.4.35"
+        repair["version"] = "0.4.36"
         for wheel in repair["wheels"].values():
             wheel["version"] = repair["version"]
         with self.assertRaisesRegex(ValueError, "unchanged retry"):
