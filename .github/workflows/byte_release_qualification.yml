@@ -22,7 +22,15 @@ on:
         type: string
         required: true
       input_ciphertext_sha256:
-        description: "Digest of the single committed age ciphertext"
+        description: "Digest of the separate pinned age ciphertext"
+        type: string
+        required: true
+      transport_amendment:
+        description: "Externally approved transport-only amendment JSON; never a credential"
+        type: string
+        required: true
+      transport_amendment_sha256:
+        description: "Canonical digest of the externally approved amendment"
         type: string
         required: true
       result_recipient:
@@ -53,15 +61,22 @@ jobs:
       INPUT_PLAINTEXT_SHA256: ${{ inputs.input_plaintext_sha256 }}
       INPUT_CIPHERTEXT_SHA256: ${{ inputs.input_ciphertext_sha256 }}
       RESULT_RECIPIENT: ${{ inputs.result_recipient }}
+      TRANSPORT_AMENDMENT: ${{ inputs.transport_amendment }}
+      TRANSPORT_AMENDMENT_SHA256: ${{ inputs.transport_amendment_sha256 }}
     steps:
       - name: Create private evidence roots
         run: |
+          test "$GITHUB_ACTOR_ID" = 217557962
+          test "$GITHUB_RUN_ATTEMPT" = 1
           case "$CANDIDATE" in 1|2) ;; *) exit 1 ;; esac
           umask 077
           TRANSPORT_ROOT="$RUNNER_TEMP/byte-release-candidate-$CANDIDATE"
           EVIDENCE_ROOT="$TRANSPORT_ROOT/evidence"
           mkdir -m 700 "$TRANSPORT_ROOT"
           mkdir -m 700 "$EVIDENCE_ROOT"
+          printf '%s\n' '{"stage":"transport_start","release_ready":false}' > "$EVIDENCE_ROOT/transport-start.json"
+          printf '{"run_id":%s,"attempt":%s,"controller":"%s","actor_id":%s,"release_ready":false}\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$GITHUB_ACTOR_ID" > "$EVIDENCE_ROOT/transport-run.json"
           printf 'TRANSPORT_ROOT=%s\nEVIDENCE_ROOT=%s\n' "$TRANSPORT_ROOT" "$EVIDENCE_ROOT" >> "$GITHUB_ENV"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -85,37 +100,40 @@ jobs:
           printf 'SpiralTorch private release result recipient preflight\n' | \
             "$TRANSPORT_ROOT/age/age" --encrypt --recipient "$RESULT_RECIPIENT" \
             --output "$TRANSPORT_ROOT/recipient-probe.age"
-      - name: Reject repeated or unbound invocations before accessing input secrets
-        working-directory: controller
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python -I -S -B tools/byte_release_hosted.py admit-run \
-            --output "$EVIDENCE_ROOT/hosted-context.json" > "$EVIDENCE_ROOT/admission.log" 2>&1
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_commit }}
           path: source
           persist-credentials: false
-      - name: Decrypt the packet without exposing the input identity to execution
-        working-directory: source
+      - name: Reject repeated or unbound invocations before accessing input secrets
+        working-directory: controller
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -I -S -B tools/byte_release_hosted_v2.py admit-run --source ../source \
+            --output "$EVIDENCE_ROOT/hosted-context.json" > "$EVIDENCE_ROOT/admission.log" 2>&1
+      - name: Fetch and decrypt the pinned Actions ciphertext
+        working-directory: controller
         env:
           INPUT_IDENTITY: ${{ secrets[format('ST_BYTE_RELEASE_CANDIDATE_{0}_INPUT_IDENTITY', inputs.candidate)] }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           umask 077
           test -n "$INPUT_IDENTITY"
+          test -n "$GH_TOKEN"
           key="$TRANSPORT_ROOT/input-key.txt"
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$INPUT_IDENTITY" > "$key"
           unset INPUT_IDENTITY
           {
+            python -I -S -B tools/byte_release_hosted_v2.py fetch-input \
+              --output "$EVIDENCE_ROOT/input.zip.age"
+            unset GH_TOKEN GITHUB_TOKEN
             "$TRANSPORT_ROOT/age/age" --decrypt --identity "$key" \
-              --output "$TRANSPORT_ROOT/input.zip" ../controller/.github/byte-release-input.zip.age
-            python -I -S -B tools/byte_release_handoff.py unpack-input \
-              --input "$TRANSPORT_ROOT/input.zip" --output "$TRANSPORT_ROOT/input" \
-              --sha256 "$INPUT_PLAINTEXT_SHA256" --admission-sha256 "$ADMISSION_SHA256"
-            python -I -S -B tools/byte_release_hosted.py verify-input \
-              --input "$TRANSPORT_ROOT/input" --candidate "$CANDIDATE" --admission-sha256 "$ADMISSION_SHA256"
+              --output "$TRANSPORT_ROOT/input.zip" "$EVIDENCE_ROOT/input.zip.age"
+            rm -f "$key"
+            python -I -S -B tools/byte_release_hosted_v2.py prepare-input --source ../source \
+              --input "$TRANSPORT_ROOT/input.zip" --output "$TRANSPORT_ROOT/input"
           } > "$EVIDENCE_ROOT/input-preflight.log" 2>&1
       - name: Install the same wheel offline without cached Python code
         run: |
@@ -140,30 +158,56 @@ jobs:
             --ledger "$TRANSPORT_ROOT/input/ledger" --environment hosted-metal --execute \
             > "$EVIDENCE_ROOT/qualification.log" 2>&1
           code=$?
+          set -e
           printf '%s\n' "$code" > "$EVIDENCE_ROOT/qualification-exit.txt"
           exit "$code"
       - name: Encrypt the first outcome including incomplete evidence
         if: ${{ always() && env.TRANSPORT_ROOT != '' }}
+        id: seal
         working-directory: controller
         run: |
           umask 077
           test -x "$TRANSPORT_ROOT/age/age"
-          python -I -S -B tools/byte_release_hosted.py pack-result \
+          test ! -e "$TRANSPORT_ROOT/public"
+          test ! -L "$TRANSPORT_ROOT/public"
+          mkdir -m 700 "$TRANSPORT_ROOT/return-private"
+          publish_pair() {
+            cd "$TRANSPORT_ROOT/return-private"
+            test -s "$1"
+            test -f "$1"
+            test ! -L "$1"
+            line=$(shasum -a 256 "$1")
+            digest=${line%% *}
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            test "$line" = "$digest  $1"
+            printf '%s\n' "$line" > SHA256SUMS
+            test ! -e "$TRANSPORT_ROOT/public"
+            test ! -L "$TRANSPORT_ROOT/public"
+            mv "$TRANSPORT_ROOT/return-private" "$TRANSPORT_ROOT/public"
+            test "$TRANSPORT_ROOT/public" -ef .
+            printf 'pair=%s\n' "$1" >> "$GITHUB_OUTPUT"
+          }
+          if ! python -I -S -B tools/byte_release_hosted_v2.py pack-result \
             --evidence "$EVIDENCE_ROOT" --input "$TRANSPORT_ROOT/input" --candidate "$CANDIDATE" \
             --output "$TRANSPORT_ROOT/result.zip" --admission-sha256 "$ADMISSION_SHA256" \
-            > "$TRANSPORT_ROOT/packing.json"
-          mkdir -m 700 "$TRANSPORT_ROOT/public"
+            > "$TRANSPORT_ROOT/packing.json"; then
+            printf '{"stage":"pack_failed","run_id":%s,"attempt":%s,"controller":"%s","actor_id":%s,"release_ready":false}\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$GITHUB_ACTOR_ID" | \
+              "$TRANSPORT_ROOT/age/age" --encrypt --recipient "$RESULT_RECIPIENT" \
+                --output "$TRANSPORT_ROOT/return-private/packing-failed.json.age"
+            publish_pair packing-failed.json.age
+            exit 1
+          fi
           "$TRANSPORT_ROOT/age/age" --encrypt --recipient "$RESULT_RECIPIENT" \
-            --output "$TRANSPORT_ROOT/public/result.zip.age" "$TRANSPORT_ROOT/result.zip"
-          cd "$TRANSPORT_ROOT/public"
-          shasum -a 256 result.zip.age > SHA256SUMS
+            --output "$TRANSPORT_ROOT/return-private/result.zip.age" "$TRANSPORT_ROOT/result.zip"
+          publish_pair result.zip.age
       - name: Upload only ciphertext and its digest
-        if: ${{ always() && env.TRANSPORT_ROOT != '' }}
+        if: ${{ always() && (steps.seal.outputs.pair == 'result.zip.age' || steps.seal.outputs.pair == 'packing-failed.json.age') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: byte-release-encrypted-${{ inputs.candidate }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/byte-release-candidate-${{ inputs.candidate }}/public/result.zip.age
+            ${{ runner.temp }}/byte-release-candidate-${{ inputs.candidate }}/public/${{ steps.seal.outputs.pair }}
             ${{ runner.temp }}/byte-release-candidate-${{ inputs.candidate }}/public/SHA256SUMS
           if-no-files-found: error
           retention-days: 3
