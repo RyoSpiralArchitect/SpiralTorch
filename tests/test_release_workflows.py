@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
@@ -261,13 +262,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(publish=publish, finalize=finalize, tag=tag):
                 env = dict(os.environ, EVENT_NAME="workflow_dispatch", REF_NAME="main",
                            INPUT_PUBLISH_PYPI=publish, INPUT_RELEASE_TAG=tag,
-                           INPUT_CHECKOUT_REF=tag, INPUT_FINALIZE_RELEASE=finalize)
+                           INPUT_CHECKOUT_REF=tag, INPUT_FINALIZE_RELEASE=finalize,
+                           GITHUB_REF="refs/heads/main", GITHUB_RUN_ATTEMPT="1", INPUT_PYPI_METHOD="token")
                 result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env,
                                         text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 1 if expected_error else 0, result.stdout + result.stderr)
                 if expected_error:
                     self.assertIn(expected_error, result.stderr)
         self.assertIn("INPUT_PUBLISH_PYPI: ${{ inputs.publish_pypi }}", contract)
+        for extra in ({"GITHUB_REF": "refs/heads/another"}, {"GITHUB_RUN_ATTEMPT": "2"},
+                      {"INPUT_PYPI_METHOD": "unsupported"}):
+            with self.subTest(extra=extra):
+                settings = dict(os.environ, EVENT_NAME="workflow_dispatch", REF_NAME="main",
+                                GITHUB_REF="refs/heads/main", GITHUB_RUN_ATTEMPT="1", INPUT_PYPI_METHOD="trusted",
+                                INPUT_PUBLISH_PYPI="true", INPUT_FINALIZE_RELEASE="true",
+                                INPUT_RELEASE_TAG=f"v{version}", INPUT_CHECKOUT_REF=f"v{version}")
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, env={**settings, **extra},
+                                        text=True, capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
 
     def test_tag_build_retains_signed_payload_without_automatic_publication(self) -> None:
         workflow = (ROOT / ".github/workflows/release_wheels.yml").read_text()
@@ -476,6 +488,134 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("bindings/st-py/tests/test_native_causal_lm_repetition_parity.py", ci)
         test = (ROOT / "bindings/st-py/tests/test_native_causal_lm_repetition.py").read_text()
         self.assertIn("NoForeignML()", test)
+
+    def test_release_payload_must_use_the_first_reviewed_main_dispatch(self) -> None:
+        workflow = (ROOT / ".github/workflows/publish_pypi_from_release.yml").read_text()
+        step = workflow.split("      - name: Validate PyPI publish method\n", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        env = dict(os.environ, GITHUB_REF="refs/heads/main", GITHUB_SHA="a" * 40, GITHUB_RUN_ATTEMPT="1",
+                   EXPECTED_MAIN_SHA="a" * 40, EXPECTED_WHEEL_SET="b" * 64, RELEASE_TAG="v0.4.34", EXPECTED_WHEELS="3",
+                   PUBLISH_METHOD="dry-run", GITHUB_REPOSITORY="test/repo")
+        for extra in ({}, {"PUBLISH_METHOD": "token"}, {"PUBLISH_METHOD": "trusted"},
+                      {"EXPECTED_MAIN_SHA": "b" * 40}, {"GITHUB_REF": "refs/tags/main"},
+                      {"GITHUB_REF": "refs/heads/another"}, {"GITHUB_RUN_ATTEMPT": "2"},
+                      {"EXPECTED_WHEELS": "2"}, {"RELEASE_TAG": "--help"}, {"PUBLISH_METHOD": "other"}):
+            with self.subTest(extra=extra):
+                result = subprocess.run(["bash", "-c", script], env={**env, **extra},
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, not extra or extra.get("PUBLISH_METHOD") in ("token", "trusted"))
+
+    def test_both_release_routes_isolate_upload_authority(self) -> None:
+        for filename, gate, method in (("publish_pypi_from_release.yml", "publish", "publish_method"),
+                                       ("release_wheels.yml", "pypi", "pypi_publish_method")):
+            with self.subTest(filename=filename):
+                workflow = (ROOT / ".github/workflows" / filename).read_text()
+                jobs = re.split(r"(?m)^  ([a-z_]+):\n", workflow.split("\njobs:\n", 1)[1])
+                parts = dict(zip(jobs[1::2], jobs[2::2]))
+                preflight = parts[gate]
+                self.assertIn("contents: read", preflight)
+                self.assertNotIn("id-token:", preflight)
+                self.assertNotIn("secrets.", preflight)
+                self.assertNotIn("environment:", preflight)
+                self.assertNotIn("continue-on-error", preflight)
+                self.assertIn("--require-unused", preflight)
+                self.assertIn("--github-output", preflight)
+                self.assertIn("python scripts/publish_pypi_wheels.py", preflight)
+                self.assertIn("github.ref == 'refs/heads/main'", workflow)
+                self.assertIn("group: publish-pypi-${{ inputs.release_tag }}", workflow)
+                for mode in ("token", "trusted"):
+                    job = parts[f"pypi_{mode}"]
+                    self.assertIn(f"needs: {gate}\n", job)
+                    self.assertIn(f"if: inputs.{method} == '{mode}'", job)
+                    self.assertIn("github.ref == 'refs/heads/main'", job)
+                    self.assertIn("github.run_attempt == 1", job)
+                    self.assertIn("environment: pypi", job)
+                    self.assertIn("skip-existing: false", job)
+                    self.assertNotIn("continue-on-error", job)
+                    self.assertNotIn("checkout@", job)
+                    self.assertNotIn("pip install", job)
+                    self.assertEqual("id-token: write" in job, mode == "trusted")
+                    self.assertEqual("secrets.PYPI_API_TOKEN" in job, mode == "token")
+                    self.assertLess(job.index("restore_pypi"), job.index("pypa/gh-action-pypi-publish@"))
+                self.assertEqual(workflow.count("pypa/gh-action-pypi-publish@"), 2)
+                self.assertIn(f"needs.{gate}.outputs.wheel_set", parts["pypi_token"])
+                self.assertIn("== 404", parts["pypi_token"])
+                verify = parts["verify" if gate == "publish" else "verify_pypi"]
+                for mode in ("token", "trusted"):
+                    self.assertIn(f"needs.pypi_{mode}.result == 'success'", verify)
+
+    def test_recheck_refuses_ambiguous_project_even_when_version_returns_404(self) -> None:
+        files = [{"filename": "spiraltorch-0.4.33-a.whl"}]
+        target = [{"filename": "spiraltorch-0.4.34-b.whl"}]
+        index = dict(info=dict(name="spiraltorch", version="0.4.33"), urls=files, releases={"0.4.33": files})
+        scripts = []
+        for filename in ("publish_pypi_from_release.yml", "release_wheels.yml"):
+            workflow = (ROOT / ".github/workflows" / filename).read_text()
+            step = workflow.split("      - &restore_pypi\n")[1].split("\n      - ", 1)[0]
+            self.assertIn('[[ "$status" == 404 ]] || exit 1', step)
+            before_download = textwrap.dedent(step.split("        run: |\n", 1)[1].split("          gh release view", 1)[0])
+            command = 'gh() { echo "$GITHUB_SHA"; return 26; }\n' + before_download
+            result = subprocess.run(["bash", "-c", command], env=dict(GITHUB_SHA="a" * 40, GITHUB_REPOSITORY="test/repo"),
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 26, result.stderr)
+            scripts.append(step.split("""jq -se --arg v "$version" '""", 1)[1].split("'", 1)[0])
+        self.assertEqual(*scripts)
+        for payload, expected in (
+            (index, True),
+            (dict(index, info=dict(index["info"], version="0.4.34"), urls=target), False),
+            (dict(index, urls=target), False),
+            (dict(index, releases={"0.4.33": files, "0.4.34": []}), False),
+            (dict(index, releases={"0.4.33": files, "0.4.31": target}), False),
+            (dict(index, releases={"0.4.33": files * 2}, urls=files * 2), False),
+        ):
+            with self.subTest(payload=payload):
+                result = subprocess.run(["jq", "-se", "--arg", "v", "0.4.34", scripts[0]],
+                                        input=json.dumps(payload), text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+    def test_existing_release_upload_requires_operator_pins_before_checkout(self) -> None:
+        workflow = (ROOT / ".github/workflows/publish_pypi_from_release.yml").read_text()
+        start = workflow.index("      - name: Validate PyPI publish method")
+        check = textwrap.dedent(workflow[start:].split("        run: |\n", 1)[1].split("\n      - uses:", 1)[0])
+        self.assertIn("EXPECTED_WHEEL_SET: ${{ inputs.expected_wheel_set }}", workflow)
+        self.assertIn('test "$actual" = "$EXPECTED_WHEEL_SET"', workflow)
+        self.assertIn('guard+=(--expected-wheel-set "$EXPECTED_WHEEL_SET")', workflow)
+        for method in ("token", "trusted", "dry-run"):
+            for sha, wheels, real in (("a" * 40, "b" * 64, True), ("a" * 40, "", False),
+                                      ("", "b" * 64, False), ("", "", False)):
+                env = dict(GITHUB_REF="refs/heads/main", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="a" * 40,
+                           EXPECTED_MAIN_SHA=sha, EXPECTED_WHEEL_SET=wheels, EXPECTED_WHEELS="3",
+                           RELEASE_TAG="v0.4.34", GITHUB_REPOSITORY="test/repo", PUBLISH_METHOD=method)
+                with self.subTest(method=method, sha=sha, wheels=wheels):
+                    result = subprocess.run(["bash", "-c", check], env=env, text=True, capture_output=True)
+                    self.assertEqual(result.returncode == 0, real or method == "dry-run", result.stderr)
+
+    def test_partial_index_guard_precedes_both_real_uploads(self) -> None:
+        workflow = (ROOT / ".github/workflows/publish_pypi_from_release.yml").read_text()
+        start = workflow.index("python scripts/publish_pypi_wheels.py")
+        step = workflow[workflow.rindex("      - name:", 0, start):workflow.index("      - name:", start)]
+        self.assertIn("--dry-run", step)
+        self.assertIn("--token-source none", step)
+        self.assertIn("guard=(--require-unused)", step)
+        self.assertIn("if [[ \"$PUBLISH_METHOD\" == 'dry-run' ]]; then", step)
+        self.assertIn('"${guard[@]}"', step)
+        self.assertEqual(workflow.count("skip-existing: false"), 2)
+        self.assertIn("group: publish-pypi-${{ inputs.release_tag }}", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
+        guard_end = workflow.index("      - name:", start)
+        token_start = workflow.index("      - name: Publish to PyPI (token)")
+        self.assertNotIn("secrets.PYPI_API_TOKEN", workflow[:guard_end])
+        presence = workflow[guard_end:token_start]
+        self.assertIn("HAS_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}", presence)
+        self.assertIn("if: inputs.publish_method == 'token'", presence)
+        self.assertIn('if [ "$HAS_PYPI_TOKEN" != "true" ]; then', presence)
+        self.assertEqual(workflow.count("secrets.PYPI_API_TOKEN"), 2)
+        self.assertIn("password: ${{ secrets.PYPI_API_TOKEN }}", workflow)
+        self.assertNotIn("--skip-existing", step)
+        self.assertNotIn("if:", step)
+        self.assertNotIn("continue-on-error", step)
+        for mode in ("token", "trusted publishing"):
+            self.assertLess(start, workflow.index(f"Publish to PyPI ({mode})"))
 
     def test_publish_from_release_has_safe_dry_run_mode(self) -> None:
         workflow = (

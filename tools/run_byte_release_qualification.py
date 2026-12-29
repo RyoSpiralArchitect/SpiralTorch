@@ -5,6 +5,7 @@ import ast
 from collections import Counter
 import importlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -37,10 +38,13 @@ def preflight(path, expected, wheel):
         raise ValueError("the admitted runtime environments are macOS Metal")
     if contract.source_identity(ROOT) != admission["source"]:
         raise ValueError("source tree or qualification tooling changed")
-    if artifacts.wheel_inventory(wheel) != admission["wheels"]["macos"]:
+    inventory = admission["wheels"]["macos"]
+    if artifacts.wheel_inventory(wheel) != inventory:
         raise ValueError("selected wheel differs from the frozen macOS artifact")
     replay.require_foreign_free_environment()
-    package = artifacts.installed_identity(admission["wheels"]["macos"])
+    package = artifacts.installed_identity(inventory)
+    if contract.encoded(package) != contract.encoded(contract.expected_installed_identity(inventory)):
+        raise ValueError("installed package receipt differs from the admitted wheel")
     for kind in replay.DIAGNOSTICS:
         if os.environ.get("SPIRALTORCH_" + kind + "_STUDY_DIAGNOSTICS"):
             raise ValueError("normal-path qualification must not enable numerical diagnostics")
@@ -56,7 +60,7 @@ def runtime_valid(value, native):
             and type(adapter.get("name")) is str and bool(adapter["name"]))
 
 
-def audit_valid(record):
+def audit_valid(record, commands):
     return (type(record.get("foreign_import_attempts")) is list
             and type(record.get("blocked_setup_import_attempts")) is list
             and record["foreign_import_attempts"] == record["blocked_setup_import_attempts"]
@@ -64,11 +68,31 @@ def audit_valid(record):
                     for name in record["foreign_import_attempts"])
             and type(record.get("unexpected_child_spawns")) is int and record["unexpected_child_spawns"] == 0
             and type(record.get("setup_subprocesses")) is list
-            and all(type(command) is list and tuple(command) in replay.SETUP_COMMANDS
+            and all(type(command) is list and tuple(command) in commands
                     for command in record["setup_subprocesses"]))
 
 
-def child_worker(output, wheel, source, admission_path, admission_sha256):
+def child_start(directory, admission_sha256, pid):
+    """Bind the child to its parent invocation and input without absolute host paths."""
+    worker = contract.read(directory.parent.parent / "worker-start.json")
+    if (type(pid) is not int or pid <= 0 or type(worker.get("pid")) is not int
+            or worker["pid"] <= 0 or pid == worker["pid"]
+            or worker.get("admission_sha256") != admission_sha256
+            or not contract.is_hash(worker.get("invocation_sha256"))):
+        raise ValueError("invalid inference child or parent identity")
+    return {"pid": pid, "parent_pid": worker["pid"], "admission_sha256": admission_sha256, "directory": directory.name,
+            "invocation_sha256": worker["invocation_sha256"],
+            "input_sha256": artifacts.sha256(directory / "input.json")}
+
+
+def child_start_valid(directory, admission_sha256, child, row):
+    expected = child_start(directory, admission_sha256, child.get("pid"))
+    return (expected["input_sha256"] == row.get("input_sha256")
+            and contract.encoded(contract.read(directory / "child-start.json")) == contract.encoded(expected)
+            and child.get("start_sha256") == contract.digest(expected))
+
+
+def child_worker(output, wheel, source, admission_path, admission_sha256, input_sha256):
     output = Path(output)
     record = {"schema": "spiraltorch.hosted_byte_replay.child.v1", "release_ready": False,
               "outcome": "execution_error", "pid": os.getpid(),
@@ -78,7 +102,15 @@ def child_worker(output, wheel, source, admission_path, admission_sha256):
     setup = replay.SetupSubprocesses(record)
     try:
         admission, package = preflight(admission_path, admission_sha256, wheel)
-        contract.save(output / "child-start.json", {"admission_sha256": admission_sha256, "pid": os.getpid()})
+        start = child_start(output, admission_sha256, record["pid"])
+        contract.save(output / "child-start.json", start)
+        record["start_sha256"] = contract.digest(start)
+        if start["parent_pid"] != os.getppid():
+            raise ValueError("unexpected inference parent PID")
+        incoming = sys.stdin.read(evidence.MAX_FILE + 1)
+        if (start["input_sha256"] != input_sha256 or len(incoming) > evidence.MAX_FILE
+                or replay.hashlib.sha256(incoming.encode("utf-8")).hexdigest() != input_sha256):
+            raise ValueError("retained inference input differs from parent stdin")
         replay.install_import_guards(record["foreign_import_attempts"])
         sys.addaudithook(setup.audit)
         st = importlib.import_module("spiraltorch")
@@ -96,11 +128,18 @@ def child_worker(output, wheel, source, admission_path, admission_sha256):
                 raise RuntimeError("undeclared nested qualification process")
         sys.addaudithook(reject_spawn)
         namespace = {"__name__": "__main__"}
-        exec(compile(source, "<qualified-fresh-inference>", "exec"), namespace)
+        # Feed the exact checked text to the original json.load(sys.stdin).
+        original_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO(incoming)
+            exec(compile(source, "<qualified-fresh-inference>", "exec"), namespace)
+        finally:
+            sys.stdin = original_stdin
         after = artifacts.installed_identity(admission["wheels"]["macos"])
         runtime = runtime_identity(st)
         replay.require_native_runtime(record["foreign_import_attempts"], setup_count)
-        if package != after or record["unexpected_child_spawns"] or not runtime_valid(runtime, record["native_library"]):
+        if (contract.encoded(package) != contract.encoded(after) or record["unexpected_child_spawns"]
+                or not runtime_valid(runtime, record["native_library"])):
             raise ValueError("child identity or runtime postlude differs")
         record.update(outcome="no_foreign_ml_observed", qualification={
             "admission_sha256": admission_sha256, "package": after, "runtime": runtime,
@@ -116,20 +155,28 @@ def child_worker(output, wheel, source, admission_path, admission_sha256):
 class QualifiedChildren(replay.GuardedChildren):
     def __init__(self, output, wheel, source, native, record, admission_path, admission_sha256, package):
         super().__init__(output, wheel, source, native, record)
+        record["inference_outputs"] = []
         self.admission_path, self.admission_sha256, self.package = admission_path, admission_sha256, package
 
     def before_child(self, directory, input_text):
+        # Pin the actual subprocess argument independently of the retained file.
+        row = self.record["child_runs"][-1]
+        row["input_sha256"] = replay.hashlib.sha256(input_text.encode("utf-8")).hexdigest()
         evidence.raw_save(directory / "input.json", input_text)
 
     def child_bootstrap(self, directory):
+        input_sha256 = self.record["child_runs"][-1]["input_sha256"]
         return (f"import runpy\nrunpy.run_path({str(Path(__file__).resolve())!r})['child_worker']("
                 f"{str(directory)!r}, {str(self.wheel)!r}, {self.source!r}, "
-                f"{str(self.admission_path)!r}, {self.admission_sha256!r})\n")
+                f"{str(self.admission_path)!r}, {self.admission_sha256!r}, {input_sha256!r})\n")
 
     def additional_child_valid(self, child):
         qualified = child.get("qualification", {})
-        return (qualified.get("admission_sha256") == self.admission_sha256
-                and qualified.get("package") == self.package
+        row = self.record["child_runs"][-1]
+        directory = self.output / row["directory"]
+        return (child_start_valid(directory, self.admission_sha256, child, row)
+                and qualified.get("admission_sha256") == self.admission_sha256
+                and contract.encoded(qualified.get("package")) == contract.encoded(self.package)
                 and runtime_valid(qualified.get("runtime"), self.native))
 
     def run(self, command, **kwargs):
@@ -139,7 +186,8 @@ class QualifiedChildren(replay.GuardedChildren):
         directory = self.output / self.record["child_runs"][-1]["directory"]
         # Failed streams are retained by the base guard. Successful streams are
         # retained here before the original test compares its inference output.
-        evidence.raw_save(directory / "stdout.log", result.stdout)
+        receipt = evidence.raw_save(directory / "stdout.log", result.stdout)
+        self.record["inference_outputs"].append(receipt)
         evidence.raw_save(directory / "stderr.log", result.stderr)
         return result
 
@@ -164,8 +212,12 @@ def worker(output, wheel, admission_path, admission_sha256, round_index):
     if (start.get("admission_sha256") != admission_sha256 or type(round_index) is not int
             or not 0 <= round_index < 3 or start.get("round") != round_index + 1):
         raise ValueError("worker lacks the exact supervisor round claim")
-    contract.save(output / "worker-start.json", {"pid": os.getpid(), "admission_sha256": admission_sha256})
+    invocation = contract.digest(start)
+    interpreter = replay.interpreter_file_command()[2]
+    contract.save(output / "worker-start.json", {"pid": os.getpid(), "admission_sha256": admission_sha256,
+                                                  "invocation_sha256": invocation, "interpreter_file": interpreter})
     record = {"schema": "spiraltorch.byte_release.worker.v1", "admission_sha256": admission_sha256,
+              "invocation_sha256": invocation, "interpreter_file": interpreter,
               "round": round_index + 1, "outcome": "execution_error", "release_ready": False,
               "harness_sha256": artifacts.sha256(replay.__file__), "tests": [],
               "foreign_import_attempts": [], "unexpected_child_spawns": 0}
@@ -229,7 +281,8 @@ def worker(output, wheel, admission_path, admission_sha256, round_index):
             if code == 0:
                 if artifacts.sha256(wheel) != admission["wheels"]["macos"]["sha256"]:
                     raise ValueError("wheel changed during the round")
-                if artifacts.installed_identity(admission["wheels"]["macos"]) != record["package"]:
+                after = artifacts.installed_identity(admission["wheels"]["macos"])
+                if contract.encoded(after) != contract.encoded(record["package"]):
                     raise ValueError("installed package changed during the round")
                 replay.require_native_runtime(record["foreign_import_attempts"], setup_count)
                 if record["unexpected_child_spawns"] or not native_complete:
@@ -335,11 +388,15 @@ def verify_long(directory):
     expected.update(f"split-{cursor}/{name}.json" for cursor in (1, 64)
                     for name in ("first-report", "first-checkpoint", "resumed-report", "resumed-checkpoint"))
     if (result.get("schema") != long_resume.PROFILE or result.get("status") != "passed"
-            or result.get("stage") != "complete" or result.get("updates") != 128
+            or result.get("stage") != "complete" or type(result.get("updates")) is not int
+            or result["updates"] != long_resume.UPDATES
             or result.get("request_sha256") != long_resume.REQUEST_SHA256
-            or result.get("splits") != [1, 64] or result.get("release_ready") is not False
+            or contract.encoded(result.get("splits")) != contract.encoded(list(long_resume.SPLITS))
+            or result.get("release_ready") is not False
             or type(result.get("files")) is not dict or set(result["files"]) != expected):
         raise ValueError("long study is incomplete")
+    if {p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()} != expected | {"result.json"}:
+        raise ValueError("unexpected long study file inventory")
     for name, entry in result["files"].items():
         path = directory / name
         if (type(entry.get("bytes")) is not int or not 0 <= entry["bytes"] <= evidence.MAX_FILE
@@ -348,39 +405,62 @@ def verify_long(directory):
             raise ValueError("long study evidence changed")
     raw = (directory / "request.json").read_bytes()
     ordinary = (directory / "ordinary-report.json").read_bytes()
-    long_resume.validate_completed_report(ordinary, raw)
+    completed = long_resume.validate_completed_report(ordinary, raw)
+    request = long_resume.protocol.decode_json(raw)
+    for cursor in (*long_resume.SPLITS, long_resume.UPDATES):
+        stem = "full" if cursor == long_resume.UPDATES else f"split-{cursor}/first"
+        long_resume.validate_boundary((directory / f"{stem}-report.json").read_bytes(),
+                                      (directory / f"{stem}-checkpoint.json").read_bytes(),
+                                      cursor, request, completed)
     for path in ("full-report.json", "split-1/resumed-report.json", "split-64/resumed-report.json"):
         long_resume.require_exact(ordinary, (directory / path).read_bytes(), path)
     for path in ("split-1/resumed-checkpoint.json", "split-64/resumed-checkpoint.json"):
         long_resume.require_exact((directory / "full-checkpoint.json").read_bytes(), (directory / path).read_bytes(), path)
 
 
-def verify_round(directory, index, admission, package):
-    if contract.source_identity(ROOT) != admission["source"]:
-        raise ValueError("source changed during execution")
-    record = contract.read(directory / "worker-result.json")
+def verify_round_payload(directory, index, admission, package, *, archived=False):
+    """Check all retained numerical inputs, results and child records without writing."""
+    record = contract.verified_worker(directory, contract.digest(admission), index + 1)
+    interpreter = contract.read(directory / "worker-start.json").get("interpreter_file")
+    if (type(interpreter) is not str or not interpreter.startswith("/") or interpreter.startswith("//")
+            or not Path(interpreter).name or "\x00" in interpreter or os.path.normpath(interpreter) != interpreter
+            or record.get("interpreter_file") != interpreter):
+        raise ValueError("interpreter identity differs from worker start")
+    # Live acceptance always uses this host's allowlist. Only replay of a sealed
+    # round compares file -b to the original host's path, never executing it.
+    command = ("file", "-b", interpreter)
+    commands = replay.SETUP_COMMANDS
+    if archived:
+        commands = tuple(item for item in commands if item[0] != "file") + (command,)
+    elif command not in commands:
+        raise ValueError("interpreter differs from the live allowlist")
+    numeric = dict(record, outcome="tests_passed")
+    numeric.pop("returncode")
+    numeric.pop("seconds", None)
+    if contract.digest(contract.read(directory / "numeric-result.json")) != contract.digest(numeric):
+        raise ValueError("numerical result differs from the completed worker")
     native = {"filename": Path(admission["wheels"]["macos"]["native"]["path"]).name,
               "sha256": admission["wheels"]["macos"]["native"]["sha256"]}
-    if (record.get("schema") != "spiraltorch.byte_release.worker.v1" or record.get("outcome") != "completed"
-            or record.get("admission_sha256") != contract.digest(admission) or record.get("round") != index + 1
-            or record.get("returncode") != 0 or record.get("release_ready") is not False
-            or record.get("package") != package or record.get("native_library") != native
-            or record.get("harness_sha256") != artifacts.sha256(replay.__file__) or not audit_valid(record)
+    if (contract.encoded(record.get("package")) != contract.encoded(package) or record.get("native_library") != native
+            or record.get("harness_sha256") != artifacts.sha256(replay.__file__) or not audit_valid(record, commands)
             or len(record.get("tests", [])) != len(contract.TESTS)
             or not runtime_valid(contract.read(directory / "runtime.json"), native)):
         raise ValueError("round completion or runtime identity is incomplete")
     for position, (row, expected, required) in enumerate(zip(record["tests"], contract.TESTS, contract.CAPTURES)):
         if (row.get("test") != list(expected) or row.get("directory") != f"test-{position:02d}"
-                or row.get("valid") is not True or row.get("tests_run") != 1
+                or row.get("valid") is not True or type(row.get("tests_run")) is not int or row["tests_run"] != 1
                 or any(row.get(key) for key in ("skipped", "failures", "errors", "expected_failures", "unexpected_successes"))):
             raise ValueError("test matrix coverage differs")
         location = directory / row["directory"]
-        if contract.read(location / "result.json") != row:
+        if contract.encoded(contract.read(location / "result.json")) != contract.encoded(row):
             raise ValueError("test result changed")
         events = verify_retained(location / "retained", required)
         verify_short(position, events)
     verify_long(directory / "test-09/long")
-    if len(record.get("child_runs", [])) != 4:
+    if ({p.name for p in (directory / "children").iterdir()} != {f"{i:04d}" for i in range(4)}
+            or type(record.get("child_runs")) is not list or len(record["child_runs"]) != 4
+            or type(record.get("inference_outputs")) is not list
+            or len(record["inference_outputs"]) != 4):
         raise ValueError("four fresh inference audits are required")
     tree = ast.parse((ROOT / contract.STUDY).read_text())
     source = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
@@ -389,28 +469,43 @@ def verify_round(directory, index, admission, package):
         raise ValueError("fresh inference source differs from the frozen test")
     for index, row in enumerate(record["child_runs"]):
         if (row.get("directory") != f"children/{index:04d}" or row.get("valid") is not True
-                or row.get("spawn_observed") is not True or row.get("returncode") != 0
+                or row.get("spawn_observed") is not True or type(row.get("returncode")) is not int or row["returncode"] != 0
                 or row.get("child_outcome") != "no_foreign_ml_observed"):
             raise ValueError("child coverage differs")
         child_dir = directory / row["directory"]
+        if {p.name for p in child_dir.iterdir()} != {"child-start.json", "child-result.json", "parent-result.json",
+                                                     "input.json", "stdout.log", "stderr.log"}:
+            raise ValueError("fresh inference file inventory differs")
         child = contract.read(child_dir / "child-result.json")
         qualified = child.get("qualification", {})
-        if (contract.read(child_dir / "parent-result.json") != row
+        if (contract.encoded(contract.read(child_dir / "parent-result.json")) != contract.encoded(row)
+                or not child_start_valid(child_dir, contract.digest(admission), child, row)
                 or child.get("schema") != "spiraltorch.hosted_byte_replay.child.v1"
                 or child.get("release_ready") is not False
                 or child.get("harness_sha256") != artifacts.sha256(replay.__file__)
                 or child.get("outcome") != "no_foreign_ml_observed"
                 or child.get("source_sha256") != record["inference_source_sha256"]
-                or child.get("native_library") != native or not audit_valid(child)
+                or child.get("native_library") != native or not audit_valid(child, commands)
                 or qualified.get("admission_sha256") != contract.digest(admission)
-                or qualified.get("package") != package or not runtime_valid(qualified.get("runtime"), native)):
+                or contract.encoded(qualified.get("package")) != contract.encoded(package)
+                or not runtime_valid(qualified.get("runtime"), native)):
             raise ValueError("fresh inference identity/audit differs")
         contract.read(child_dir / "input.json")
-        contract.read(child_dir / "stdout.log")
+        stdout = child_dir / "stdout.log"
+        receipt = {"sha256": artifacts.sha256(stdout), "bytes": stdout.stat().st_size}
+        if contract.encoded(record["inference_outputs"][index]) != contract.encoded(receipt):
+            raise ValueError("inference stdout differs from the parent's observed output")
+        contract.read(stdout)
         if (child_dir / "stderr.log").stat().st_size != 0:
             raise ValueError("unexpected inference stderr")
     if any(path.is_symlink() for path in directory.rglob("*")):
         raise ValueError("round evidence contains a symbolic link")
+
+
+def verify_round(directory, index, admission, package):
+    if contract.source_identity(ROOT) != admission["source"]:
+        raise ValueError("source changed during execution")
+    verify_round_payload(directory, index, admission, package)
     files = {path.relative_to(directory).as_posix(): artifacts.sha256(path)
              for path in sorted(directory.rglob("*")) if path.is_file()}
     contract.save(directory / "verified-files.json", files)
@@ -420,24 +515,52 @@ def verify_round(directory, index, admission, package):
 def supervise(ledger, admission_path, expected, wheel, environment):
     admission, package = preflight(admission_path, expected, wheel)
     directory = contract.admit(ledger, admission)
-    output = contract.claim_environment(directory, environment)
+    output, claim = contract.reserve_environment(directory, environment)
     admitted_path = directory / "admission.json"
 
     def command(index, location):
         return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker",
                 "--admission", str(admitted_path), "--admission-sha256", expected, "--wheel", str(wheel),
                 "--output", str(location), "--round", str(index)]
-    try:
-        return schedule.run_three_rounds(output, expected, environment, command,
-                                         lambda location, index: verify_round(location, index, admission, package))
-    finally:
-        if (output / "result.json").is_file():
-            contract.finish_environment(directory, environment, contract.read(output / "result.json"))
+    # A claim alone does not mean this invocation created the output.
+    owned = written = None
+
+    def saved(result):
+        nonlocal written
+        written = contract.digest(result)
+
+    def acquired():
+        nonlocal owned
+        owned = output.lstat()
+
+    def finish():
+        if output.is_symlink() or not os.path.samestat(owned, output.lstat()):
+            raise ValueError("environment output changed after reservation")
+        path = output / "result.json"
+        if written is not None:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("schedule file changed after write")
+            result = contract.read(path)
+            if contract.digest(result) != written:
+                raise ValueError("schedule contents changed after write")
+            contract.finish_environment(directory, environment, result, expected_claim=claim)
         else:
-            contract.finish_environment(directory, environment, {
+            # Exclusive create only. Never adopt a result found after a failed write.
+            failure = {
                 "schema": "spiraltorch.byte_release.environment_schedule.v1", "status": "failed",
                 "admission_sha256": expected, "environment": environment, "release_ready": False,
-            })
+                "origin": "supervisor_missing_schedule", "gpu_execution": "not_inferred",
+            }
+            contract.save(output / "result.json", failure)
+            contract.finish_environment(directory, environment, failure, expected_claim=claim)
+
+    try:
+        return schedule.run_three_rounds(output, expected, environment, command,
+                                         lambda location, index: verify_round(location, index, admission, package),
+                                         on_created=acquired, on_saved=saved, claim_sha256=claim)
+    finally:
+        if owned is not None:
+            finish()
 
 
 def main(argv=None):

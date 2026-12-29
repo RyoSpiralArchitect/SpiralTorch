@@ -20,9 +20,10 @@ ENVIRONMENTS = tuple(ENVIRONMENT_BUDGET_SECONDS)
 
 
 def save(path, value):
-    with Path(path).open("x", encoding="utf-8") as stream:
-        json.dump(value, stream, sort_keys=True, indent=2, allow_nan=False)
-        stream.write("\n")
+    raw = (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    with Path(path).open("xb") as stream:
+        stream.write(raw)
+    return raw
 
 
 def remaining(started, budget_seconds):
@@ -32,7 +33,8 @@ def remaining(started, budget_seconds):
     return available
 
 
-def run_three_rounds(output, admission_sha256, environment, command_factory, verify_round):
+def run_three_rounds(output, admission_sha256, environment, command_factory, verify_round, *,
+                     on_created=None, on_saved=None, claim_sha256=None):
     """Sequential fresh processes, one decreasing budget, no continuation retry.
 
     `verify_round` must independently inspect the saved numerical/child/identity
@@ -47,6 +49,8 @@ def run_three_rounds(output, admission_sha256, environment, command_factory, ver
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     budget_seconds = ENVIRONMENT_BUDGET_SECONDS[environment]
     started = time.monotonic()
+    if on_created is not None:
+        on_created()
     record = {"schema": "spiraltorch.byte_release.environment_schedule.v1",
               "admission_sha256": admission_sha256, "environment": environment,
               "budget_seconds": budget_seconds, "planned_rounds": ROUNDS,
@@ -65,7 +69,11 @@ def run_three_rounds(output, admission_sha256, environment, command_factory, ver
             row = {"round": index + 1, "status": "started", "budget_remaining_seconds": available,
                    "command_sha256": hashlib.sha256(json.dumps(command).encode()).hexdigest()}
             record["rounds"].append(row)
-            save(directory / "start.json", dict(row, admission_sha256=admission_sha256))
+            claim = directory / "start.json"
+            initial = save(claim, dict(row, admission_sha256=admission_sha256,
+                                       environment=environment, claim_sha256=claim_sha256))
+            if claim.is_symlink() or claim.read_bytes() != initial:
+                raise ValueError("round claim changed before the worker started")
             with (directory / "process.log").open("x", encoding="utf-8") as stream:
                 completed = owned_run(command, timeout=remaining(started, budget_seconds), stdout=stream)
             row["returncode"] = completed.returncode
@@ -73,6 +81,8 @@ def run_three_rounds(output, admission_sha256, environment, command_factory, ver
                 row["status"] = "process_failed"
                 raise RuntimeError("round failed; later rounds must not run")
             remaining(started, budget_seconds)
+            if claim.is_symlink() or claim.read_bytes() != initial:
+                raise ValueError("round claim changed while the worker was running")
             evidence = verify_round(directory, index)
             if type(evidence) is not str or not re.fullmatch("[0-9a-f]{64}", evidence):
                 raise ValueError("round lacks a verified evidence digest")
@@ -97,3 +107,5 @@ def run_three_rounds(output, admission_sha256, environment, command_factory, ver
         if record["rounds"] and record["rounds"][-1]["status"] == "started":
             record["rounds"][-1]["status"] = record["status"]
         save(output / "result.json", record)
+        if on_saved is not None:
+            on_saved(record)

@@ -11,6 +11,8 @@ older installed wheel.
 ## First Steps
 
 - [Getting started](getting-started.md): installation, native tensors, and first models.
+- [Check the installed build](python/example-check.md): inspect required API names and signatures offline without running the examples.
+- [Fixed-width text](python/zspace-text.md), [masked edits](python/choice-patch.md) and [shared histories](python/choice-trace.md): local examples for 0.4.34.
 - [Installation and backends](reference/installation.md): source builds, CPU-only wheels, and troubleshooting.
 - [Example gallery](example-gallery.md) and [model zoo](../models/README.md): runnable entry points.
 - [Z-space introduction](zspace_intro.md) and [manifesto](spiraltorch_manifesto.md): the project's vocabulary and motivation.
@@ -34,7 +36,7 @@ For language experiments, choose the execution owner before following a recipe:
 - **Resident byte LM:** native GPU model/study state, geometry-bearing artifacts,
   local serving admission and rollback. See [language MLOps](language_mlops.md).
 - **Native GPT-2:** supported frozen decoder on CPU, with geometry-only learning
-  and generation; newer than published 0.4.32. See the
+  and generation available since 0.4.33. See the
   [native/HF boundary](python/native-hf-boundary.md).
 - **Optional HF client:** Transformers/Torch execute the base model; supported
   geometric operators and artifact validation remain Rust-owned. See
@@ -53,9 +55,9 @@ model formats interchangeable or establish a language-quality gain.
 - [Durable byte-LM runs](python/byte-study-runs.md): sealed geometric checkpoints and explicit recovery through the Rust owner.
 - [Geometry adapter stack](geometry_adapter_stack.md): composing geometric interventions.
 - [HF geometry Trainer](python/hf-geometry-training.md): train geometric adapters through HF clipping, checkpoints and resume.
-- [Torch-free GPT-2 geometry learning](python/native-causal-lm.md): Rust-owned checkpoint import, inference and language-loss gradients through a frozen decoder; CPU, source-only after the fixed 0.4.32 candidate.
+- [Torch-free GPT-2 geometry learning](python/native-causal-lm.md): Rust-owned checkpoint import, inference and language-loss gradients through a frozen decoder on CPU.
 - [Native weights](python/native-weights.md) and [geometry runtime](python/native-geometry-runtime.md): owning tensor views and standalone geometric updates without an optional ML framework.
-- [Native geometry AdamW](python/native-geometry-adamw.md): shared Rust adaptive updates, clipping and exact optimizer/artifact resume for geometry and language-loss learning; source-only after 0.4.32.
+- [Native geometry AdamW](python/native-geometry-adamw.md): shared Rust adaptive updates, clipping and exact optimizer/artifact resume for geometry and language-loss learning.
 - [Document-safe HF geometry data](python/hf-geometry-data.md): Rust-owned contexts, spawned workers and an offline pretrained-model example.
 - [Training reference](reference/learning.md): language models, GoldenRetriever, RL, Rec, coherence, and Rust training examples.
 - [Geometric toolkits](reference/geometry.md): topos, GNNs, desire, quantum overlays, and telemetry.
@@ -114,10 +116,10 @@ As of 2026-10-26, historical
 [#2289](https://github.com/RyoSpiralArchitect/SpiralTorch/issues/2289) is closed
 because its bounded investigation ended; the cause remains unresolved.
 [PR #2297's retained first failure](https://github.com/RyoSpiralArchitect/SpiralTorch/pull/2297#issuecomment-6407901854)
-records a new macOS WGPU concurrent-study divergence and an owner-held stop on
-merge, tagging, final-wheel qualification and publication. These are separate
-records, not interchangeable evidence of a fix. Follow their current decisions
-before release work; this index grants no qualification or rerun approval.
+records a macOS WGPU concurrent-study divergence and the hold in effect at that
+time. [Publication of 0.4.33](https://pypi.org/project/spiraltorch/0.4.33/)
+does not identify the root cause or qualify a different build. Follow the
+[current release policy](ops/release.md) for each new candidate.
 
 The [manifesto](spiraltorch_manifesto.md) describes the research ambition;
 [Z-space](zspace_intro.md) introduces its vocabulary. Read design documents,

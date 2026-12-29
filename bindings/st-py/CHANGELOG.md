@@ -1,5 +1,84 @@
 # SpiralTorch (Python) changelog
 
+## 0.4.34
+
+These notes describe the source, not a wheel qualification or publication
+receipt. Check the [installed APIs](../../docs/python/example-check.md) with
+`python -m spiraltorch.example_check --all` before picking an example.
+Without an argument the command lists the catalogue; it does not check support.
+
+- **Before loading older weights**, check the
+  [storage layout migration guide](../../docs/python/choice-patch.md#resuming-across-storage-layouts).
+  New JSON and bincode state dictionaries store logical row-major values.
+  For ambiguous untagged weights, pass verified per-parameter `legacy_layouts`
+  to `st.nn.load` rather than guessing. Keep the originals. Migrating weights
+  does not recover ambiguous optimizer history or guarantee exact resume.
+
+- Use `AutogradTensor.tolist()` for rows or `.item()` for one scalar.
+  [Batch text](../../docs/python/zspace-text.md) at a fixed width with
+  optional Unicode normalization. Opt into `encoding="lifted"` for high
+  code-point bits and inspect symbol and coordinate collisions separately.
+- Use [strict row distances](../../docs/python/poincare-rows.md) from the
+  attention geometry and opt into standalone `Hypergrad.apply_projected`
+  to avoid the final tanh rewrite of interior weights.
+- Find [CPU examples](../../docs/python/example-check.md) by purpose with
+  `st.find_examples("regression")` or `python -m spiraltorch.example_check --find VJP`.
+  Search Japanese or mixed terms (`st.find_examples("履歴 VJP")`) or
+  request Japanese descriptions with `language="ja"`.
+  After a miss use `st.suggest_example_terms(query)` or `--suggest` for
+  shorter search terms without changing the original results.
+  Inspect a specific vote's sensitivity with `choice-sensitivity`.
+  Discover `tensor` and `label_tensor` in `dir(spiraltorch)`. Show source with
+  `python -m spiraltorch.example_check training-basics --show`.
+  `LinearTrainer` names the built-in linear model trainer and
+  `NetworkTrainer` (NN builds) names the supplied-module trainer.
+  Both original `ModuleTrainer` names still work on full builds. In a
+  build without NN, the namespace no longer substitutes the incompatible
+  root trainer. Try `python -m spiraltorch.example_check linear-fit --show`.
+  Mixed Hypergrad and Realgrad updates validate both tapes before
+  committing a parameter. This does not roll back an entire module.
+  Rebind updated [SGD parameters](../../docs/getting-started.md#python-reuse-the-updated-weights)
+  with `step_and_parameters()`; old handles do not follow the optimizer.
+- [Edit selected relations](../../docs/python/choice-patch.md) with an
+  explicit write mask, learn [transport](../../docs/python/choice-transport.md)
+  or address a [relay](../../docs/python/choice-relay.md) through current
+  predictions. Keep a fixed mask across edits with `choice_ledger`,
+  seal more rows with `restrict` or [hand off exact logits and locks](../../docs/python/choice-patch.md#handoff-between-shifts).
+  Select a single edit with `event_mask` without changing the persistent
+  policy. A fully skipped event validates the request but attaches no
+  route to the graph. `route_history()` returns one cumulative participation
+  flag per row, not an event log or a promise of nonzero gradients.
+  A soft identity preference alone is not write protection.
+- Keep alternative histories together using [paths](../../docs/python/choice-paths.md)
+  or a [trace](../../docs/python/choice-trace.md) of selected identities;
+  `weighted()` returns probabilities with labels and contributing paths.
+  Bound an [event](../../docs/python/choice-event-bounds.md) from two
+  inventories, optionally with cell `limits` and an infeasibility
+  certificate, or [plan binary observations](../../docs/python/choice-probes.md)
+  without reading the answers. Use `choice_target_plan` to focus the
+  design on particular downstream events rather than all directions.
+  Both planners expose `near_best` along the selected prefix.
+  `choice_decision` requires all matching outcomes to agree by default.
+  With both `mistake_cost` and `hold_cost`, it can choose a uniquely
+  cheapest action even when outcomes disagree. Missing observations,
+  no matches and ties for the lowest cost always result in a hold.
+  `choice_event_question` tests which single cell observation can settle
+  an event threshold over every feasible pairing of two inventories.
+  Fit [dependence between two choices](../../docs/python/choice-weave.md)
+  without altering the supplied marginals. These are bounded local tensor
+  graphs, not resident GPU execution or an implicit language parser.
+- Compare [reordered choices](../../docs/python/choice-orbit.md) and
+  [train an aligned readout](../../docs/python/choice-orbit-learning.md).
+  To distinguish a missing provider token total from a derived one, pass
+  `derive_total=False` to `api_llm_usage_from_response`.
+- Use [keyed prefix transport](../../docs/python/keyed-prefix-transport.md)
+  with supported native CPU decoder configurations. Frozen base weights,
+  optional integrations and full-model fine-tuning remain distinct.
+- Large Metal attention backward passes now split work across command
+  buffers in one submission. This does not establish a cause for prior
+  GPU failures. Source tests and [final-wheel qualification](../../docs/ops/byte-release-qualification.md)
+  answer different questions; neither demonstrates a language quality gain.
+
 ## 0.4.33
 
 This section describes the source release contents, not a publication receipt.

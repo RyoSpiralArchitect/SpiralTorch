@@ -58,15 +58,13 @@ Pick a thread. Follow it as far into the machinery as you like.
 | [Tensors and learning](docs/python/recipes.md) | Native autograd, neural layers, optimizers and checkpoints | Start on CPU; GPU residency is explicit |
 | [Geometric experiments](docs/geometric_learning_bridge.md) | WaveGate, Topos and fractional/elliptic mechanisms with learning recipes | Evaluate each intervention with controls; geometry is not a quality guarantee |
 | [Byte language models](docs/python/byte-language-models.md) | Resident training, paired studies, saved geometry and bounded generation | Requires the documented execution route; exact GPU replay has known failures |
-| [Native GPT-2 (source builds)](docs/python/native-hf-boundary.md) | CPU inference and geometry-only learning through frozen base weights | Newer than the published 0.4.32 wheels; not arbitrary HF architectures or full-model fine-tuning |
+| [Native GPT-2](docs/python/native-hf-boundary.md) | CPU inference and geometry-only learning through frozen base weights | Core support since 0.4.33; not arbitrary HF architectures or full-model fine-tuning |
+| [Selective writes](docs/python/choice-patch.md) and [shared histories](docs/python/choice-trace.md) | Learn relation edits and protect rows with an explicit `write_mask` | `choice_patch` defaults to all rows; `choice_ledger` requires a mask. Use IDs, not raw prose |
 | [Python and browser clients](docs/README.md#python-and-browser-clients) | Rust-owned contracts exposed through Python and WASM | Optional framework bridges and browser features have their own requirements |
 
-The language-model direction carries **weights, learned geometry and an explicit
-operating policy together**. [Model artifacts and serving gates](docs/python/byte-serving-gates.md)
-connect paired evaluation to local activation and rollback, with
-[bounded byte generation](docs/python/byte-generation.md). These are local
-research mechanisms, not yet a durable deployment service. The guides and
-[package changelog](bindings/st-py/CHANGELOG.md) identify each API's release boundary.
+[Local serving gates](docs/python/byte-serving-gates.md) link **weights, learned geometry and policy**
+to evaluation, activation, rollback and [bounded byte generation](docs/python/byte-generation.md).
+These are not a hosted service. See the [package changelog](bindings/st-py/CHANGELOG.md) for API availability.
 
 ## Environments and Verification Limits
 
@@ -76,17 +74,14 @@ device and a fully resident workload are three different things. Consult the
 [resident training contract](docs/resident_nn_training.md) before choosing a route.
 The separate MPS feature is a placeholder; it is not the WGPU/Metal path.
 
-**Release snapshot — 2026-10-26:** 0.4.32 wheels omit the newer native GPT-2 APIs.
+The [0.4.33 wheels](https://pypi.org/project/spiraltorch/0.4.33/) predate the
+0.4.34 examples. [Check your installed APIs](docs/python/example-check.md)
+and [verify older weight layouts](docs/python/choice-patch.md#resuming-across-storage-layouts)
+before resuming training. The macOS WGPU divergence in
 [PR #2297](https://github.com/RyoSpiralArchitect/SpiralTorch/pull/2297#issuecomment-6407901854)
-retains a macOS WGPU concurrent-study divergence; merge, tagging, final-wheel
-qualification and publication remain held. Historical
-[#2289](https://github.com/RyoSpiralArchitect/SpiralTorch/issues/2289) closed at a
-bounded investigation cutoff, with its cause unresolved. Closure is neither a
-repair nor release qualification. The [evidence guide](docs/README.md#research-and-evidence)
-links the separate investigation and artifact-qualification records.
-
-Working APIs, language-quality results and final-wheel acceptance need different
-evidence: see [matched benchmarks and learning controls](docs/README.md#research-and-evidence).
+and the unresolved cause in [#2289](https://github.com/RyoSpiralArchitect/SpiralTorch/issues/2289)
+remain [historical evidence](docs/README.md#research-and-evidence). A working API,
+better language quality and a qualified wheel each require separate evidence.
 
 ## Native Autograd, Two Ways
 

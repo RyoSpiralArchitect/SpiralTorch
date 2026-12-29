@@ -14,6 +14,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +25,14 @@ from typing import Iterable, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import zipfile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from pypi_release_index import confirm_version_absent, exact_wheel_digests as index_digests, local_wheels, version_files
+
+UPLOAD_URL = "https://upload.pypi.org/legacy/"
 
 PACKAGE = "spiraltorch"
 PYPI_JSON_URL = f"https://pypi.org/pypi/{PACKAGE}/json"
@@ -64,6 +74,7 @@ def log(message: str) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, required=True, help="Directory containing wheel artifacts.")
+    parser.add_argument("--expected-wheel-set", help="Digest computed independently from the approved release wheels.")
     parser.add_argument(
         "--expected-version",
         help="Require every discovered wheel to use this exact package version.",
@@ -88,13 +99,23 @@ def parse_args() -> argparse.Namespace:
         help="Validate wheels and report PyPI/token readiness without uploading.",
     )
     parser.add_argument(
+        "--github-output",
+        type=Path,
+        help="Emit the verified wheel set digest for an unused release in an Actions preflight.",
+    )
+    parser.add_argument(
+        "--require-unused",
+        action="store_true",
+        help="Fail the preflight on any existing release, even in a dry-run.",
+    )
+    parser.add_argument(
         "--skip-existing",
         action="store_true",
-        help="Pass --skip-existing to twine upload and allow already-present PyPI files.",
+        help="Verify an already complete, byte-identical release instead of uploading again.",
     )
     parser.add_argument(
         "--repository-url",
-        help="Optional twine repository URL. Omit for production PyPI.",
+        help="Only the production PyPI endpoint is supported; digest checks use the same index.",
     )
     parser.add_argument(
         "--github-release-tag",
@@ -146,9 +167,12 @@ def run(
 
 
 def discover_wheels(dist: Path) -> list[Path]:
-    wheels = sorted(path for path in dist.rglob(f"{PACKAGE}-*.whl") if path.is_file())
-    if not wheels:
-        raise PublishError(f"No {PACKAGE} wheels found under {dist}")
+    try:
+        wheels = local_wheels(dist, PACKAGE)
+    except ValueError as exc:
+        raise PublishError(str(exc)) from exc
+    if len(wheels) != 3:
+        raise PublishError(f"Expected three distinct top-level {PACKAGE} wheels in a clean directory")
     return wheels
 
 
@@ -250,7 +274,7 @@ def verify_github_release_wheel_checksums(
     repo: str,
     tag: str,
     token_env: str,
-) -> None:
+) -> dict[str, str]:
     url = f"https://github.com/{repo}/releases/download/{tag}/wheels.sha256"
     token = os.environ.get(token_env) or None
     expected = parse_sha256_lines(download_text(url, token=token))
@@ -276,6 +300,7 @@ def verify_github_release_wheel_checksums(
         )
 
     log(f"github_release_wheel_checksums=ok repo={repo} tag={tag} wheels={len(local)}")
+    return expected_wheels
 
 
 def read_clipboard() -> str:
@@ -323,20 +348,58 @@ def require_upload_token(token: str, metadata: dict[str, object]) -> None:
         )
 
 
-def pypi_release_file_count(version: str) -> int:
+def wheel_digests(wheels: Sequence[Path] | dict[str, str]) -> dict[str, str]:
+    if isinstance(wheels, dict):
+        return wheels
+    return {path.name: file_sha256(path) for path in wheels}
+
+
+def wheel_set_sha256(pinned: dict[str, str]) -> str:
+    """Hash the exact LC_ALL=C sha256sum listing rechecked in the upload job."""
+    if not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*\.whl", name) for name in pinned):
+        raise PublishError("Unsupported wheel name for Actions handoff")
+    listing = "".join(f"{pinned[name]}  {name}\n" for name in sorted(pinned))
+    return hashlib.sha256(listing.encode("ascii")).hexdigest()
+
+
+def pypi_release_file_count(
+    version: str, *, expected: Sequence[Path] | dict[str, str] | None = None, awaiting_visibility: bool = False
+) -> int:
     try:
         with urlopen(PYPI_JSON_URL, timeout=20) as response:
             payload = json.load(response)
     except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise PublishError(f"Unable to read PyPI JSON from {PYPI_JSON_URL}") from exc
-    releases = payload.get("releases")
-    if not isinstance(releases, dict):
-        raise PublishError("PyPI JSON did not include a releases object")
-    files = releases.get(version, [])
-    return len(files) if isinstance(files, list) else 0
+    try:
+        files = version_files(payload, PACKAGE, version)
+        if files is None and not awaiting_visibility:
+            confirm_version_absent(PACKAGE, version, opener=urlopen)
+    except ValueError as exc:
+        raise PublishError(str(exc)) from exc
+    if files is None or (awaiting_visibility and not files):
+        return 0
+    if not files:
+        raise PublishError(f"PyPI returned an empty or invalid file list for existing version {version}")
+    if expected is not None:
+        local = wheel_digests(expected)
+        if sorted(local) != files or len(local) != len(expected):
+            raise PublishError("PyPI project file set does not equal the local wheel set")
+        for entries in [payload["releases"][version]] + (
+            [payload.get("urls")] if payload.get("info", {}).get("version") == version else []
+        ):
+            if exact_wheel_digests(entries) != local:
+                raise PublishError("PyPI project digests do not match the local wheel set")
+    return len(files)
 
 
-def pypi_release_wheel_digests(version: str) -> dict[str, str]:
+def exact_wheel_digests(entries: object) -> dict[str, str]:
+    try:
+        return index_digests(entries)
+    except ValueError as exc:
+        raise PublishError(str(exc)) from exc
+
+
+def pypi_release_wheel_digests(version: str, *, exact: bool = False) -> dict[str, str]:
     url = f"https://pypi.org/pypi/{PACKAGE}/{version}/json"
     try:
         with urlopen(url, timeout=20) as response:
@@ -344,7 +407,9 @@ def pypi_release_wheel_digests(version: str) -> dict[str, str]:
     except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise PublishError(f"Unable to read PyPI JSON from {url}") from exc
 
-    urls = payload.get("urls")
+    urls = payload.get("urls") if isinstance(payload, dict) else None
+    if exact:
+        return exact_wheel_digests(urls)
     if not isinstance(urls, list):
         raise PublishError(f"PyPI JSON for {PACKAGE}=={version} did not include a urls list")
 
@@ -364,9 +429,9 @@ def pypi_release_wheel_digests(version: str) -> dict[str, str]:
     return wheels
 
 
-def verify_pypi_wheel_checksums(wheels: Sequence[Path], version: str) -> None:
-    local = {path.name: file_sha256(path) for path in wheels}
-    pypi = pypi_release_wheel_digests(version)
+def verify_pypi_wheel_checksums(wheels: Sequence[Path] | dict[str, str], version: str) -> None:
+    local = wheel_digests(wheels)
+    pypi = pypi_release_wheel_digests(version, exact=True)
 
     missing = sorted(set(local) - set(pypi))
     extra = sorted(set(pypi) - set(local))
@@ -385,7 +450,8 @@ def wait_for_pypi_files(version: str, expected_at_least: int, timeout: float) ->
     deadline = time.monotonic() + timeout
     last_count = 0
     while True:
-        last_count = pypi_release_file_count(version)
+        # A successful upload can appear on the version endpoint before this listing.
+        last_count = pypi_release_file_count(version, awaiting_visibility=True)
         if last_count >= expected_at_least:
             return last_count
         if time.monotonic() >= deadline:
@@ -397,27 +463,33 @@ def wait_for_pypi_files(version: str, expected_at_least: int, timeout: float) ->
 
 def twine_upload(args: argparse.Namespace, wheels: Sequence[Path], token: str) -> None:
     command = [args.python, "-m", "twine", "upload", "--non-interactive"]
-    if args.skip_existing:
-        command.append("--skip-existing")
-    if args.repository_url:
-        command.extend(["--repository-url", args.repository_url])
+    command.extend(["--repository-url", UPLOAD_URL])
     command.extend(str(path) for path in wheels)
 
     env = os.environ.copy()
+    env.pop("TWINE_REPOSITORY", None)
+    env.pop("TWINE_REPOSITORY_URL", None)
     env["TWINE_USERNAME"] = "__token__"
     env["TWINE_PASSWORD"] = token
     run(command, env=env)
 
 
-def smoke_pypi_install(python: str, version: str) -> None:
+def smoke_pypi_install(python: str, version: str, pinned: dict[str, str]) -> None:
+    if (not re.fullmatch(r"[0-9][0-9a-zA-Z.+!_]*", version) or len(pinned) != 3
+            or not all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in pinned.values())):
+        raise PublishError("Invalid pinned package requirement")
+    requirement = f"{PACKAGE}=={version}" + "".join(f" --hash=sha256:{h}" for h in sorted(pinned.values()))
     script = textwrap.dedent(
         f"""
-        import spiraltorch as st
         import os
+        import sys
         from pathlib import Path
-        from spiraltorch.nn import Linear
 
         smoke_target = Path(os.environ["SPIRALTORCH_SMOKE_TARGET"]).resolve()
+        sys.path.insert(0, str(smoke_target))
+        import spiraltorch as st
+        from spiraltorch.nn import Linear
+
         module_path = Path(st.__file__).resolve()
         assert smoke_target in module_path.parents, module_path
 
@@ -432,29 +504,29 @@ def smoke_pypi_install(python: str, version: str) -> None:
         print("pypi smoke ok", st.__version__, sorted(state), flush=True)
         """
     )
-    with tempfile.TemporaryDirectory(prefix="spiraltorch-pypi-smoke-") as target:
-        run(
-            [
-                python,
-                "-m",
-                "pip",
-                "install",
-                "--no-cache-dir",
-                "--target",
-                target,
-                f"{PACKAGE}=={version}",
-            ]
-        )
-        env = os.environ.copy()
-        env["PYTHONNOUSERSITE"] = "1"
-        env["PYTHONPATH"] = target
-        env["SPIRALTORCH_SMOKE_TARGET"] = target
-        with tempfile.TemporaryDirectory(prefix="spiraltorch-pypi-smoke-cwd-") as run_cwd:
-            run([python, "-c", script], env=env, cwd=Path(run_cwd))
+    with tempfile.TemporaryDirectory(prefix="spiraltorch-pypi-smoke-") as directory:
+        work = Path(directory)
+        spec, target = work / "requirements.txt", work / "site"
+        spec.write_text(requirement + "\n", encoding="ascii")
+        # A custom upload credential can have an arbitrary environment name.
+        allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL"}
+        env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+        env["PIP_CONFIG_FILE"] = os.devnull
+        python = os.path.abspath(shutil.which(python) or python)
+        run([python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
+             "--index-url", "https://pypi.org/simple", "--no-cache-dir", "--no-deps", "--only-binary=:all:",
+             "--require-hashes", "--target", str(target), "-r", str(spec)], env=env, cwd=work)
+        env["SPIRALTORCH_SMOKE_TARGET"] = str(target)
+        run([python, "-I", "-S", "-B", "-c", script], env=env, cwd=work)
 
 
 def main() -> int:
     args = parse_args()
+    if args.github_output and not (args.require_unused and args.github_release_tag
+                                   and args.dry_run and args.token_source == "none"):
+        raise PublishError("GitHub output requires an unauthenticated unused-release preflight")
+    if args.repository_url not in (None, UPLOAD_URL):
+        raise PublishError("Only the production PyPI repository can be verified")
     wheels = discover_wheels(args.dist)
     version = validate_versions(wheels, args.expected_version)
 
@@ -463,38 +535,65 @@ def main() -> int:
     for wheel in wheels:
         log(f"wheel={wheel}")
 
+    pinned = wheel_digests(wheels)
+    if args.expected_wheel_set is not None and args.expected_wheel_set != wheel_set_sha256(pinned):
+        raise PublishError("The reviewed wheel set differs from these files")
     twine_check(args.python, wheels)
     validate_wheel_metadata(wheels, version)
     if args.github_release_tag:
-        verify_github_release_wheel_checksums(
+        manifest = verify_github_release_wheel_checksums(
             wheels,
             repo=args.github_release_repo,
             tag=args.github_release_tag,
             token_env=args.github_token_env,
         )
+        if manifest != pinned:
+            raise PublishError("Release wheels changed during validation")
+
+    pypi_files = pypi_release_file_count(version, expected=pinned)
+    log(f"pypi_files_for_{version}={pypi_files}")
+    if pypi_files:
+        if pypi_files != len(wheels):
+            raise PublishError(f"PyPI has a partial or unexpected set of {pypi_files} files for {version}")
+        if args.require_unused or not (args.skip_existing or args.dry_run):
+            raise PublishError(f"PyPI already exposes {pypi_files} file(s) for {version}; refusing upload")
+        verify_pypi_wheel_checksums(pinned, version)
+        log("existing_verified=true uploaded=false")
+        return 0
 
     token, token_metadata = read_token(args.token_source, args.token_env)
     redacted_token_metadata = dict(token_metadata)
     log("token_metadata=" + json.dumps(redacted_token_metadata, sort_keys=True))
 
-    pypi_files = pypi_release_file_count(version)
-    log(f"pypi_files_for_{version}={pypi_files}")
-    if pypi_files and not args.skip_existing:
-        raise PublishError(
-            f"PyPI already exposes {pypi_files} file(s) for {version}; rerun with --skip-existing to tolerate this."
-        )
-
     if args.dry_run:
+        if args.github_output:
+            with args.github_output.open("a", encoding="utf-8") as output:
+                output.write(f"wheel_set={wheel_set_sha256(pinned)}\n")
         log(f"dry_run=true upload_ready={token_is_upload_ready(token_metadata)}")
         return 0
 
     require_upload_token(token, token_metadata)
-    twine_upload(args, wheels, token)
+    if pypi_release_file_count(version):
+        raise PublishError("PyPI release appeared during preflight; refusing upload")
+    # A build can replace a same-named wheel while the prompt is open. Do not
+    # pass mutable build paths to Twine or re-derive the expected digests later.
+    with tempfile.TemporaryDirectory(prefix="spiraltorch-pypi-upload-") as staging:
+        if discover_wheels(args.dist) != wheels:
+            raise PublishError("Release wheel inventory changed during preflight")
+        for wheel in wheels:
+            with wheel.open("rb") as source, (Path(staging) / wheel.name).open("xb") as target:
+                shutil.copyfileobj(source, target)
+        staged = discover_wheels(Path(staging))
+        if wheel_digests(staged) != pinned:
+            raise PublishError("Release wheel bytes changed during preflight")
+        twine_upload(args, staged, token)
     visible_files = wait_for_pypi_files(version, len(wheels), args.verify_timeout)
     log(f"pypi_visible_files_for_{version}={visible_files}")
-    verify_pypi_wheel_checksums(wheels, version)
+    if pypi_release_file_count(version, expected=pinned) != len(wheels):
+        raise PublishError("PyPI project files disappeared after upload")
+    verify_pypi_wheel_checksums(pinned, version)
     if not args.no_smoke:
-        smoke_pypi_install(args.python, version)
+        smoke_pypi_install(args.python, version, pinned)
     return 0
 
 

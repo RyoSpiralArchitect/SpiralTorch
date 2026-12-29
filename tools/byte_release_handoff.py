@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 import zipfile
 
@@ -71,6 +72,15 @@ def inventory(root):
     return dict(sorted(files.items()))
 
 
+def verify_schedule_start(root, admission, environment):
+    expected = dict(schema="spiraltorch.byte_release.environment_schedule.v1",
+                    admission_sha256=contract.digest(admission), environment=environment,
+                    budget_seconds=admission["environment_budget_seconds"][environment],
+                    planned_rounds=contract.schedule.ROUNDS, status="incomplete", rounds=[], release_ready=False)
+    if contract.encoded(contract.read(root / "start.json")) != contract.encoded(expected):
+        raise ValueError("environment schedule start differs")
+
+
 def verify_environment(directory, environment, *, receipt=None):
     """Read only: receipt -> schedule -> round seal -> exact retained bytes."""
     directory = Path(directory)
@@ -92,30 +102,87 @@ def verify_environment(directory, environment, *, receipt=None):
             or result.get("planned_rounds") != 3 or len(result.get("rounds", [])) != 3):
         raise ValueError("environment lacks a matching complete acceptance receipt")
     claimed = contract.read(directory / (environment + ".start.json"))
-    if claimed.get("admission_sha256") != contract.digest(admission) or claimed.get("environment") != environment:
+    contract.validate_result(admission, environment, claimed, result)
+    if (claimed.get("admission_sha256") != contract.digest(admission) or claimed.get("environment") != environment
+            or claimed.get("release_ready") is not False or receipt.get("start_sha256") != contract.digest(claimed)):
         raise ValueError("environment claim differs")
-    roster = {"start.json", "result.json"}
-    for index, row in enumerate(result["rounds"], 1):
-        if (row.get("round") != index or row.get("status") != "verified" or row.get("returncode") != 0
-                or not contract.is_hash(row.get("evidence_sha256"))):
-            raise ValueError("round acceptance is incomplete")
-        location = root / f"round-{index}"
-        seal = contract.read(location / "verified-files.json")
-        if (type(seal) is not dict or not seal or contract.digest(seal) != row["evidence_sha256"]
-                or contract.read(location / "result.json") != row):
-            raise ValueError("round seal differs from the accepted schedule")
-        for name, expected in seal.items():
-            if not name_ok(name) or not contract.is_hash(expected) or regular(location / name)["sha256"] != expected:
-                raise ValueError("accepted round bytes changed")
-        if set(inventory(location)) != set(seal) | {"verified-files.json", "result.json"}:
-            raise ValueError("accepted round has missing or extra files")
-        roster.update(f"round-{index}/{name}" for name in (*seal, "verified-files.json", "result.json"))
-    if set(inventory(root)) != roster:
-        raise ValueError("environment evidence roster differs")
+    verify_schedule_start(root, admission, environment)
+    verify_retained_rounds(root, admission, result, claimed)
     return admission
 
 
+def verify_sealed_round(location, admission, row, completed):
+    """Bind the schedule to both the supervisor start and the worker inside the seal."""
+    seal = contract.read(location / "verified-files.json")
+    if (type(seal) is not dict or not {"start.json", "worker-start.json", "worker-result.json"} <= set(seal)
+            or "result.json" in seal or "verified-files.json" in seal
+            or (completed and (contract.digest(seal) != row["evidence_sha256"]
+                or contract.encoded(contract.read(location / "result.json")) != contract.encoded(row)))):
+        raise ValueError("round seal differs from the accepted schedule")
+    for name, expected in seal.items():
+        if not name_ok(name) or not contract.is_hash(expected) or regular(location / name)["sha256"] != expected:
+            raise ValueError("accepted round bytes changed")
+    files = set(seal) | {"verified-files.json"}
+    if completed:
+        files.add("result.json")
+    if set(inventory(location)) != files:
+        raise ValueError("accepted round has missing or extra files")
+    # A self-consistent manifest does not prove that the matrix was retained.
+    import run_byte_release_qualification as runner
+    package = contract.expected_installed_identity(admission["wheels"]["macos"])
+    try:
+        runner.verify_round_payload(location, row["round"] - 1, admission, package, archived=True)
+    except (AssertionError, ArithmeticError, struct.error) as error:
+        # A finite JSON number may overflow the original float32 representation.
+        # Treat that as invalid evidence, not an interrupted transfer.
+        raise ValueError("archived numerical evidence differs") from error
+    return files
+
+
+def verify_retained_rounds(root, admission, result, claim):
+    """Only the final interrupted round may have incomplete files."""
+    roster = {"start.json", "result.json"}
+    seen = set()
+    remaining = admission["environment_budget_seconds"][result["environment"]]
+    for index, row in enumerate(result.get("rounds", []), 1):
+        location = root / f"round-{index}"
+        command = row.get("command_sha256")
+        budget = row.get("budget_remaining_seconds")
+        initial = dict(status="started", round=index, command_sha256=command,
+                       environment=result["environment"], claim_sha256=contract.digest(claim),
+                       budget_remaining_seconds=budget, admission_sha256=contract.digest(admission))
+        if (not contract.is_hash(command) or command in seen or type(budget) not in (int, float)
+                or not 0 < budget <= remaining
+                or contract.encoded(contract.read(location / "start.json")) != contract.encoded(initial)):
+            raise ValueError("round start differs from the scheduled invocation")
+        seen.add(command)
+        remaining = budget
+        completed = row["status"] == "verified"
+        if completed or (location / "verified-files.json").exists():
+            # The shared deadline may expire between verifying the files
+            # and recording the round as successful. Keep that failure.
+            if row.get("returncode") != 0:
+                raise ValueError("an uncompleted worker cannot have sealed evidence")
+            files = verify_sealed_round(location, admission, row, completed)
+        else:
+            if (location / "result.json").exists():
+                raise ValueError("terminal round has an unexpected success file")
+            files = inventory(location)
+            contract.bound_worker(location, contract.digest(admission), index, partial=True)
+        roster.update(f"round-{index}/{name}" for name in files)
+    if set(inventory(root)) != roster:
+        raise ValueError("environment evidence roster differs")
+
+
 def pack(paths, output, kind, admission_sha256, pins=None):
+    _write_archive(paths, output, kind, admission_sha256, pins)
+    identity = regular(output, MAX_INPUT_ARCHIVE if kind == "input" else MAX_ARCHIVE)
+    return dict(schema=SCHEMA, kind=kind, admission_sha256=admission_sha256,
+                archive_sha256=identity["sha256"], bytes=identity["bytes"], release_ready=False)
+
+
+def _write_archive(paths, output, kind, admission_sha256, pins):
+    """Write the common inner format. Only an outer transport can issue a receipt."""
     if kind not in ("input", "result") or not contract.is_hash(admission_sha256):
         raise ValueError("handoff requires a kind and frozen admission digest")
     if (not 1 <= len(paths) <= MAX_FILES or MANIFEST in paths
@@ -143,9 +210,6 @@ def pack(paths, output, kind, admission_sha256, pins=None):
                     raise ValueError("input changed while packing")
         stream.flush()
         os.fsync(stream.fileno())
-    identity = regular(output, MAX_INPUT_ARCHIVE if kind == "input" else MAX_ARCHIVE)
-    return dict(schema=SCHEMA, kind=kind, admission_sha256=admission_sha256,
-                archive_sha256=identity["sha256"], bytes=identity["bytes"], release_ready=False)
 
 
 def unpack(archive_path, output, expected_sha256, kind, admission_sha256):
@@ -201,37 +265,89 @@ def unpack(archive_path, output, expected_sha256, kind, admission_sha256):
     return manifest
 
 
+def require_vacant_hosted_output(directory, *, recovering=False):
+    names = ["hosted-metal", "hosted-metal.start.json", "hosted-metal.result.json", "hosted-metal.import.json"]
+    if not recovering:
+        names.extend(["hosted-metal.owner.json", "hosted-metal.dispatch.json",
+                      "hosted-metal.dispatch-response.json", "hosted-metal.run.json"])
+    for name in names:
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        if recovering:
+            raise ValueError("hosted outcome already exists; never replace its first result")
+        raise ValueError("hosted ownership is already reserved or consumed")
+
+
 def pack_input(ledger, wheel, output):
+    return _pack_input(ledger, wheel, output, pack)
+
+
+def _pack_input(ledger, wheel, output, writer):
+    """Keep admission, complete roster and post-write checks identical across transports."""
     ledger = Path(ledger)
-    if contract.read(ledger / "decision.json") != {"decision": contract.DECISION, "candidate_limit": 2}:
-        raise ValueError("unexpected canonical decision")
+    contract.validate_decision(ledger)
     candidate = 2 if (ledger / "candidate-2").exists() else 1
     directory = ledger / f"candidate-{candidate}"
     admission = verify_environment(directory, "local-metal")
     if admission["candidate"] != candidate or artifacts.wheel_inventory(wheel) != admission["wheels"]["macos"]:
         raise ValueError("handoff candidate or macOS wheel differs")
-    if any((directory / ("hosted-metal." + suffix + ".json")).exists() for suffix in ("start", "result", "dispatch")):
-        raise ValueError("hosted ownership is already reserved or consumed")
+    contract.validate_predecessor(ledger, admission)
+    require_vacant_hosted_output(directory)
+    paths = _input_roster(ledger, wheel, admission)
+    macos = admission["wheels"]["macos"]
+    wheel_name = "wheel/" + macos["filename"]
+    result = writer(paths, output, "input", contract.digest(admission),
+                    {wheel_name: {key: macos[key] for key in ("bytes", "sha256")}})
+    if verify_environment(directory, "local-metal") != admission:
+        raise ValueError("admission changed while packing")
+    contract.validate_decision(ledger)
+    contract.validate_predecessor(ledger, admission)
+    require_vacant_hosted_output(directory)
+    if _input_roster(ledger, wheel, admission) != paths:
+        raise ValueError("input roster changed while packing")
+    return result
+
+
+def _input_roster(ledger, wheel, admission):
+    candidate = admission["candidate"]
+    if candidate != (2 if (ledger / "candidate-2").exists() else 1):
+        raise ValueError("input is not from the active slot")
+    directory = ledger / f"candidate-{candidate}"
     paths = {"ledger/decision.json": ledger / "decision.json"}
     for index in range(1, candidate + 1):
         prefix = f"candidate-{index}"
         base = ledger / prefix
         paths[f"ledger/{prefix}/admission.json"] = base / "admission.json"
         for environment in contract.schedule.ENVIRONMENTS:
+            if index < candidate and (base / environment / "result.json").is_file():
+                paths[f"ledger/{prefix}/{environment}/result.json"] = base / environment / "result.json"
             for suffix in ("start", "result"):
                 name = f"{environment}.{suffix}.json"
                 if (base / name).is_file():
                     paths[f"ledger/{prefix}/{name}"] = base / name
     paths.update({f"ledger/candidate-{candidate}/local-metal/{name}": path
                   for name, path in inventory(directory / "local-metal").items()})
-    macos = admission["wheels"]["macos"]
-    wheel_name = "wheel/" + macos["filename"]
-    paths[wheel_name] = Path(wheel)
-    result = pack(paths, output, "input", contract.digest(admission),
-                  {wheel_name: {key: macos[key] for key in ("bytes", "sha256")}})
-    if verify_environment(directory, "local-metal") != admission:
-        raise ValueError("admission changed while packing")
-    return result
+    paths["wheel/" + admission["wheels"]["macos"]["filename"]] = Path(wheel)
+    return paths
+
+
+def verify_input_roster(root, admission):
+    """A pinned archive must still match exactly what the coordinator would send."""
+    root = Path(root)
+    ledger = root / "ledger"
+    contract.validate_decision(ledger)
+    contract.validate_predecessor(ledger, admission)
+    require_vacant_hosted_output(ledger / f"candidate-{admission['candidate']}")
+    wheel = root / "wheel" / admission["wheels"]["macos"]["filename"]
+    expected = _input_roster(ledger, wheel, admission)
+    if {entry.name for entry in root.iterdir()} != {MANIFEST, "wheel", "ledger"}:
+        raise ValueError("input root differs from its fixed roster")
+    actual = {f"{part}/{name}": path for part in ("wheel", "ledger")
+              for name, path in inventory(root / part).items()}
+    if actual != expected or set(contract.read(root / MANIFEST)["files"]) != set(expected):
+        raise ValueError("input files differ from the admitted roster")
 
 
 def main(argv=None):

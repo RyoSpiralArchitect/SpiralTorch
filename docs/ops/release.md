@@ -84,6 +84,11 @@ Tag builds and ordinary manual builds stop after artifact retention; they do not
 publish a GitHub Release or PyPI package. The existing retained-payload finalizer
 is the normal route after qualification. Both PyPI paths use the same
 manifest-backed wheel validator before any token or trusted-publisher upload.
+They run the preflight without a PyPI environment or identity token. Only
+the selected upload job enters the environment; only the trusted uploader
+can request a PyPI identity token. The upload job fetches the published
+wheels again and checks their names and bytes against the preflight digest.
+Both routes share an upload lock per tag and recheck version absence.
 The legacy direct build/publication path now requires explicit
 `finalize_release=true`, a matching `release_tag`, and `publish_pypi=true` for a
 PyPI upload. It still waits for verified GitHub Release publication. Do not use
@@ -217,17 +222,26 @@ final publication rechecks the known release ID.
 ## Common Variables
 
 ```bash
-VERSION=0.4.33
+VERSION=0.4.34
 TAG="v${VERSION}"
-DIST="/tmp/spiraltorch-${VERSION}-dist"
 ```
 
 ## Readiness Snapshot
 
-### 0.4.33 Preparation
+### 0.4.34 Source Candidate
 
-The next source version is 0.4.33. Release prerequisites #2291, #2295, #2296 and
-#2300 are integrated in main at `3bab598999eff8b6c67855684ab4f4b3f29eb8a1`.
+The source version alone is not a tag, a signed wheel set or an admitted
+final candidate. Record the reviewed commits and their original CI and
+security/license results. Recheck version availability before tagging.
+A local architecture-only
+wheel and CPU checks do not replace the three installed-wheel gates or
+[bounded qualification](byte-release-qualification.md). Do not republish the
+[existing 0.4.33 release](https://pypi.org/project/spiraltorch/0.4.33/).
+
+### 0.4.33 Preparation (historical)
+
+For 0.4.33, release prerequisites #2291, #2295, #2296 and #2300 were integrated
+in main at `3bab598999eff8b6c67855684ab4f4b3f29eb8a1`.
 The first [integration CI](https://github.com/RyoSpiralArchitect/SpiralTorch/actions/runs/40723544222)
 passed all ten jobs. #2300 adds build provenance and unqualified-wheel retention;
 that engineering success does not qualify final release wheels or recover
@@ -304,55 +318,80 @@ python scripts/release_status.py \
   --no-clipboard
 ```
 
-Expected pre-publish shape for `0.4.33`, after the official wheel build, bounded
+Expected pre-publish shape for `0.4.34`, after the official wheel build, bounded
 final-wheel qualification and verified GitHub Release. This is an example, not
 an observation that those gates have already passed. The credential reminder
 below applies when authentication still needs configuration. Never re-upload
-the already-published 0.4.32 wheels as a new candidate.
+the already-published 0.4.33 wheels as a new candidate.
 
 ```text
 local_versions ... consistent=yes
 github_release ... ready=yes wheels=3/3 wheels_sha256=yes
-pypi ... published=no
-next_action: python scripts/configure_pypi_token_secret.py --token-source prompt OR configure PyPI Trusted Publishing
+pypi ... published=no version_present=no
+next_action: ... OR configure PyPI Trusted Publishing
 ```
 
-Current helpers also print concrete resume commands:
-
-```text
-token_secret_setup: python scripts/configure_pypi_token_secret.py --token-source prompt
-publish_token_workflow: gh workflow run publish_pypi_from_release.yml --ref main -f release_tag=v0.4.33 -f expected_wheels=3 -f publish_method=token -f skip_existing=true
-publish_trusted_workflow: gh workflow run publish_pypi_from_release.yml --ref main -f release_tag=v0.4.33 -f expected_wheels=3 -f publish_method=trusted -f skip_existing=true
-trusted_publisher sub=repo:RyoSpiralArchitect/SpiralTorch:environment:pypi workflow_ref=RyoSpiralArchitect/SpiralTorch/.github/workflows/publish_pypi_from_release.yml@refs/heads/main environment=pypi
-next_action: python scripts/configure_pypi_token_secret.py --token-source prompt OR configure PyPI Trusted Publishing
-```
+These are inventory indicators only: `ready=yes` does not verify signatures
+or file bytes. `published=yes` means that the project index lists exactly the
+expected number of non-yanked wheels with valid digests, not that those
+digests match GitHub. The signed payload and both index checks matter.
+Do not treat `published=no` alone as proof that the version is unused. It can
+also mean fewer than three wheels are visible. If the version already exists
+or the index result is unclear, stop and inspect the original publication;
+never fill a partial version by skipping existing files. The next step for a
+new version is the dry-run, not a token or trusted upload.
 
 ## GitHub Actions Dry-Run
 
-This is safe to run repeatedly. The workflow default is `publish_method=dry-run`,
+The workflow default is `publish_method=dry-run`,
 and the PyPI upload and post-upload smoke steps are skipped in that mode.
+A successful dry-run is not evidence that the version is unused: an exact
+match to the already published wheels can also pass without uploading.
+For a new release, require an absent version in a consistent PyPI project
+listing **and** a direct HTTP 404 from its version-specific JSON endpoint.
+Stop on disagreement, an ambiguous response, or `existing_verified=true`.
+Set `REVIEWED_MAIN_SHA` to the full 40-character commit you have reviewed.
+Place byte-identical copies of the three original, independently signature-verified
+and qualified wheels directly in a fresh directory, not in platform subdirectories.
+Set `VERIFIED_WHEELS` to that directory. Do **not** derive the pin from a new
+GitHub download or the public checksums alone. The upload workflow compares
+bytes against your pin; it cannot establish that you checked their signatures.
+From the reviewed repository root, compute the digest of the name/hash set once:
+
+```bash
+REVIEWED_WHEEL_SET="$(python -I -S -B - "${VERIFIED_WHEELS:?set the verified wheel directory}" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path("scripts").resolve()))
+from publish_pypi_wheels import discover_wheels, wheel_digests, wheel_set_sha256
+print(wheel_set_sha256(wheel_digests(discover_wheels(Path(sys.argv[1])))))
+PY
+)"
+```
+
+Record both pins. Use the same values for the dry-run and publication; do
+not substitute a fresh lookup if main or the release assets change while
+approval is pending.
 
 ```bash
 python scripts/run_pypi_publish_from_release.py \
   --version "$VERSION" \
+  --expected-main-sha "${REVIEWED_MAIN_SHA:?set the reviewed commit}" \
+  --expected-wheel-set "${REVIEWED_WHEEL_SET:?set the verified wheel set}" \
   --publish-method dry-run \
   --watch
 ```
 
-The runner preflights local/release/PyPI state first, then dispatches and
-optionally watches the workflow. If you only want to inspect the exact workflow
-command without dispatching it, add `--print-only`.
-
-The equivalent raw workflow command is:
-
-```bash
-gh workflow run publish_pypi_from_release.yml \
-  --ref main \
-  -f release_tag="$TAG" \
-  -f expected_wheels=3 \
-  -f publish_method=dry-run \
-  -f skip_existing=true
-```
+Confirm the reviewed commit is still the tip of main before dispatch.
+The runner preflights local, GitHub Release and PyPI state, then passes
+the current main SHA to the workflow. It checks the workflow, tag, method,
+commit and first attempt on the run ID returned by that dispatch, not
+the latest run. With `--watch` it repeats those checks at completion.
+Without it, the receipt confirms submission only. A missing or mismatched
+receipt is an ambiguous dispatch, not permission to retry. Record the run ID
+and verify terminal success on that ID before proceeding. Use `--print-only`
+to inspect the command without dispatching it. Use `--repo OWNER/REPO` to
+select the repository explicitly, including for environment secret checks.
 
 ## Token Secret Setup
 
@@ -364,8 +403,8 @@ workflow environment. The helper does not echo the token and passes it to
 python scripts/configure_pypi_token_secret.py --token-source prompt
 ```
 
-If the token secret is intentionally repo-wide instead of environment-scoped,
-omit `--env pypi`. If the workflow fails with
+The helper defaults to the `pypi` environment; omitting `--environment` does
+not make the secret repository-wide. If the workflow fails with
 `publish_method=token requires a PYPI_API_TOKEN`, the selected GitHub
 environment cannot see that secret yet.
 
@@ -393,29 +432,25 @@ Use `--dry-run` to validate token shape and secret target without storing it.
 ## Publish Signed Release Wheels
 
 The preferred PyPI path reuses the already-signed GitHub Release wheels.
+Use it only after the reviewed source and security/license checks pass, all
+three retained wheels and both three-round Metal gates verify, the GitHub
+Release matches the signed payload, the dry-run succeeds, and the version
+is still unused. Never retry a failed upload from this section.
 
 ```bash
 python scripts/run_pypi_publish_from_release.py \
   --version "$VERSION" \
+  --expected-main-sha "${REVIEWED_MAIN_SHA:?set the reviewed commit}" \
+  --expected-wheel-set "${REVIEWED_WHEEL_SET:?set the verified wheel set}" \
   --publish-method token \
+  --no-skip-existing \
   --watch
 ```
 
 The runner refuses `--publish-method token` until the `pypi` environment can see
 `PYPI_API_TOKEN`, so a missing secret fails before dispatching an upload run.
 
-The equivalent raw workflow command is:
-
-```bash
-gh workflow run publish_pypi_from_release.yml \
-  --ref main \
-  -f release_tag="$TAG" \
-  -f expected_wheels=3 \
-  -f publish_method=token \
-  -f skip_existing=true
-```
-
-Use `publish_method=trusted` only after PyPI Trusted Publishing is configured
+Use `--publish-method trusted` only after PyPI Trusted Publishing is configured
 for the matching workflow and environment.
 
 ## Verify Without Republishing
@@ -465,27 +500,39 @@ Keep the failed run as evidence and use the verification-only workflow above.
 
 ## Local Dry-Run Or Emergency Manual Upload
 
-Download the release payload:
+Select this alternative **before** any upload, not after a failed workflow.
+The local uploader checks a private copy against the original digests after
+the prompt and uses those same pins for the PyPI JSON comparison and a
+hash-required, wheel-only test install from the public index. The Actions
+verifier also checks availability and hashes of the expected wheels in the
+Simple API; neither check establishes the absence of unrelated index entries.
+The local uploader does not share the GitHub Actions lock. Never start multiple uploaders.
+Apply the same qualification, signature, dry-run and review requirements.
+Download the release payload into a fresh empty directory and require exactly
+three distinct top-level wheels matching the signed manifest. Stop if any
+command fails; never reuse an old directory.
 
 ```bash
-mkdir -p "$DIST"
+DIST="$(mktemp -d "${TMPDIR:-/tmp}/spiraltorch-${VERSION}.XXXXXXXX")"
 gh release download "$TAG" \
   --dir "$DIST" \
-  --clobber \
   --pattern 'spiraltorch-*.whl' \
   --pattern 'wheels.sha256'
 ```
 
-Validate wheels, release checksums, PyPI state, and token shape without
-uploading. Use `--token-source none` when you only want wheel/release validation
-without credential readiness.
+Validate wheels, release checksums, unused version, and token shape without
+uploading. Use `--token-source none` to skip credential readiness.
+With a prompt, require `upload_ready=True`; an invalid token shape can still
+give a zero exit status in dry-run mode. This checks format, not permission.
 
 ```bash
 python scripts/publish_pypi_wheels.py \
   --dist "$DIST" \
   --expected-version "$VERSION" \
   --github-release-tag "$TAG" \
+  --expected-wheel-set "${REVIEWED_WHEEL_SET:?set the verified wheel set}" \
   --token-source prompt \
+  --require-unused \
   --dry-run
 ```
 
@@ -497,24 +544,15 @@ python scripts/publish_pypi_wheels.py \
   --dist "$DIST" \
   --expected-version "$VERSION" \
   --github-release-tag "$TAG" \
-  --token-source prompt \
-  --skip-existing
+  --expected-wheel-set "${REVIEWED_WHEEL_SET:?set the verified wheel set}" \
+  --token-source prompt
 ```
 
-If a local multi-wheel upload stalls on a slow uplink, upload one wheel at a
-time from a clean twine venv. Keep `--skip-existing` so interrupted retries are
-safe after PyPI accepts an earlier file. `read -s` keeps the token out of stdout
-and shell history.
-
-```bash
-read -rsp "PyPI token for spiraltorch (hidden): " TWINE_PASSWORD
-echo
-for wheel in "$DIST"/spiraltorch-"$VERSION"-*.whl; do
-  TWINE_USERNAME=__token__ TWINE_PASSWORD="$TWINE_PASSWORD" \
-    python -m twine upload --non-interactive --skip-existing --disable-progress-bar "$wheel"
-done
-unset TWINE_PASSWORD
-```
+Stop on an interrupted upload, a partial version, or an unreadable index.
+Keep the first response and compare the public filenames and SHA-256 digests
+with the signed manifest. Do not retry individual files or switch upload paths.
+For a complete existing release use [Verify Without Republishing](#verify-without-republishing),
+not an upload command. A failed upload needs independent review before any recovery.
 
 ## Retained-Payload Finalization
 
@@ -551,7 +589,8 @@ python scripts/security/verify_pypi_release.py \
   --version "$VERSION" \
   --release-tag "$TAG" \
   --expected-wheels 3 \
-  --require-latest
+  --require-latest \
+  --require-simple-index
 ```
 
 ## Trusted Publishing
@@ -573,9 +612,8 @@ workflow_ref=RyoSpiralArchitect/SpiralTorch/.github/workflows/publish_pypi_from_
 environment=pypi
 ```
 
-If the trusted path fails with `invalid-publisher`, the PyPI-side publisher is
-missing or one of those fields does not match. Without that PyPI-side publisher,
-select `token` and provide `PYPI_API_TOKEN` as a GitHub secret, or use the local
-helper with `--token-source prompt` when `pbpaste` is not visible from the
-current shell. `--token-source env --token-env PYPI_API_TOKEN` is also available
-for non-interactive local automation.
+Choose trusted publishing only if the PyPI-side publisher is already configured.
+If the trusted path fails with `invalid-publisher`, stop: the publisher may be
+missing or one of those fields may differ. Preserve the original run and
+index state. Do not switch to a token or local upload after a failure.
+Any recovery needs independent review and fresh authorization.

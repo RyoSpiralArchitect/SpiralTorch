@@ -10,24 +10,25 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import byte_release_artifacts as artifacts
+import byte_release_contract as contract
 
 
-def files(target="macosx_14_0_universal2"):
+def files(target="macosx_14_0_universal2", version="0.4.33"):
     native = "spiraltorch/spiraltorch.pyd" if target == "win_amd64" else "spiraltorch/spiraltorch.abi3.so"
     return {
         "spiraltorch/__init__.py": b"# synthetic, never executed\n",
         "spiraltorch/helper.py": b"value = 1\n",
         native: b"synthetic native bytes, never loaded",
-        "spiraltorch-0.4.33.dist-info/METADATA": b"Name: spiraltorch\nVersion: 0.4.33\n",
-        "spiraltorch-0.4.33.dist-info/WHEEL": ("Wheel-Version: 1.0\nTag: cp38-abi3-" + target + "\n").encode(),
-        "spiraltorch-0.4.33.dist-info/RECORD": b"",
+        f"spiraltorch-{version}.dist-info/METADATA": f"Name: spiraltorch\nVersion: {version}\n".encode(),
+        f"spiraltorch-{version}.dist-info/WHEEL": ("Wheel-Version: 1.0\nTag: cp38-abi3-" + target + "\n").encode(),
+        f"spiraltorch-{version}.dist-info/RECORD": b"",
     }
 
 
-def wheel(directory, contents=None, target="macosx_14_0_universal2"):
-    path = Path(directory) / f"spiraltorch-0.4.33-cp38-abi3-{target}.whl"
+def wheel(directory, contents=None, target="macosx_14_0_universal2", version="0.4.33"):
+    path = Path(directory) / f"spiraltorch-{version}-cp38-abi3-{target}.whl"
     with zipfile.ZipFile(path, "w") as archive:
-        for name, raw in (files(target) if contents is None else contents).items():
+        for name, raw in (files(target, version) if contents is None else contents).items():
             archive.writestr(name, raw)
     return path
 
@@ -40,6 +41,19 @@ def install(root, contents):
 
 
 class ArtifactIdentity(unittest.TestCase):
+    def test_expected_receipt_agrees_with_independent_file_verification(self):
+        for target in ("macosx_14_0_universal2", "manylinux2014_x86_64", "win_amd64"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "site"
+                contents = files(target)
+                contents.update({"spiral/__init__.py": b"", "examples/demo.py": b""})
+                inventory = artifacts.wheel_inventory(wheel(temporary, contents, target))
+                install(root, contents)
+                actual = artifacts.verify_installed_files(
+                    inventory, root, root / "spiraltorch/__init__.py", inventory["version"])
+                self.assertEqual(contract.expected_installed_identity(inventory), actual)
+                self.assertEqual(actual["package_files"], 5)
+
     def test_shipped_spiral_and_examples_are_checked_not_excluded(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "site"

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -39,6 +40,8 @@ def parse_args() -> argparse.Namespace:
         help="GitHub repository slug. Default: $GITHUB_REPOSITORY or RyoSpiralArchitect/SpiralTorch.",
     )
     parser.add_argument("--ref", default="main", help="Git ref used to run the workflow. Default: main.")
+    parser.add_argument("--expected-main-sha", help="Reviewed main commit. Required for upload.")
+    parser.add_argument("--expected-wheel-set", help="Digest of the independently verified wheels. Required for upload.")
     parser.add_argument("--expected-wheels", type=int, default=3, help="Expected wheel count. Default: 3.")
     parser.add_argument(
         "--publish-method",
@@ -50,19 +53,19 @@ def parse_args() -> argparse.Namespace:
         "--skip-existing",
         dest="skip_existing",
         action="store_true",
-        default=True,
-        help="Pass skip_existing=true to the workflow. Default.",
+        default=False,
+        help="Legacy request only; never authorizes a partial upload.",
     )
     parser.add_argument(
         "--no-skip-existing",
         dest="skip_existing",
         action="store_false",
-        help="Pass skip_existing=false to the workflow.",
+        help="Pass skip_existing=false to the workflow. Default.",
     )
     parser.add_argument(
         "--allow-published",
         action="store_true",
-        help="Allow dispatch even when PyPI already exposes this version.",
+        help="Legacy input only. Never permits dispatch of an upload to an existing version.",
     )
     parser.add_argument(
         "--watch",
@@ -74,7 +77,7 @@ def parse_args() -> argparse.Namespace:
         "--run-list-delay",
         type=float,
         default=3.0,
-        help="Seconds to wait before locating the dispatched run. Default: 3.",
+        help="Delay before reading the exact dispatched run. Default: 3.",
     )
     parser.add_argument(
         "--print-only",
@@ -124,9 +127,11 @@ def ensure_publish_ready(status: dict[str, Any], *, publish_method: str, allow_p
         raise PublishRunError("Local pyproject/Cargo versions are not aligned.")
     if not ready.get("github_release"):
         raise PublishRunError("GitHub Release assets are not ready for publishing.")
-    if publish_method != "dry-run" and ready.get("pypi_published") and not allow_published:
+    if ready.get("pypi_version_present") and not ready.get("pypi_published"):
+        raise PublishRunError("PyPI exposes a partial or empty version; stop without dispatching.")
+    if publish_method != "dry-run" and ready.get("pypi_published"):
         raise PublishRunError(
-            "PyPI already exposes this version; rerun with --allow-published if you intentionally want a workflow rerun."
+            "PyPI already exposes this version; verify the existing files instead of uploading."
         )
     if publish_method == "token" and not ready.get("github_token_secret"):
         raise PublishRunError(
@@ -143,24 +148,39 @@ def workflow_run_command(
     expected_wheels: int,
     publish_method: str,
     skip_existing: bool,
+    main_sha: str,
+    expected_wheel_set: str | None = None,
 ) -> list[str]:
+    if ref != "main":
+        raise PublishRunError("Only the reviewed main workflow may publish release wheels")
+    if not re.fullmatch(r"[a-f0-9]{40}", main_sha):
+        raise PublishRunError("Invalid reviewed main revision")
+    if (expected_wheel_set is not None or publish_method != "dry-run") and not re.fullmatch(
+        r"[a-f0-9]{64}", expected_wheel_set or ""
+    ):
+        raise PublishRunError("Require the independently reviewed wheel set digest before dispatch")
     return [
         "gh",
-        "workflow",
-        "run",
-        WORKFLOW,
-        "--repo",
-        repo,
-        "--ref",
-        ref,
+        "api",
+        "--method",
+        "POST",
+        "-H",
+        "X-GitHub-Api-Version: 2026-03-10",
+        f"repos/{repo}/actions/workflows/{WORKFLOW}/dispatches",
         "-f",
-        f"release_tag={tag}",
+        f"ref={ref}",
         "-f",
-        f"expected_wheels={expected_wheels}",
+        f"inputs[expected_main_sha]={main_sha}",
         "-f",
-        f"publish_method={publish_method}",
+        f"inputs[expected_wheel_set]={expected_wheel_set or ''}",
         "-f",
-        f"skip_existing={str(skip_existing).lower()}",
+        f"inputs[release_tag]={tag}",
+        "-f",
+        f"inputs[expected_wheels]={expected_wheels}",
+        "-f",
+        f"inputs[publish_method]={publish_method}",
+        "-f",
+        "inputs[skip_existing]=false",
     ]
 
 
@@ -174,30 +194,53 @@ def run(command: Sequence[str], *, capture: bool = False) -> subprocess.Complete
     )
 
 
-def latest_run_id(repo: str, *, workflow: str, branch: str) -> tuple[int, str]:
-    proc = run(
-        [
-            "gh",
-            "run",
-            "list",
-            "--repo",
-            repo,
-            "--workflow",
-            workflow,
-            "--branch",
-            branch,
-            "--limit",
-            "1",
-            "--json",
-            "databaseId,url",
-        ],
-        capture=True,
-    )
-    runs = json.loads(proc.stdout)
-    if not runs:
-        raise PublishRunError(f"No recent runs found for workflow={workflow} branch={branch}")
-    run_id = int(runs[0]["databaseId"])
-    return run_id, str(runs[0].get("url", ""))
+def _matches_run_url(value: Any, repo: str, run_id: int, *, api: bool = False) -> bool:
+    # GitHub canonicalizes owner/repo casing, not the route or the run ID.
+    prefix = "https://api.github.com/repos/" if api else "https://github.com/"
+    suffix = f"/actions/runs/{run_id}"
+    if not isinstance(value, str) or not value.startswith(prefix) or not value.endswith(suffix):
+        return False
+    slug = value[len(prefix):-len(suffix)]
+    return bool(re.fullmatch(r"[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+", slug)) and slug.lower() == repo.lower()
+
+
+def dispatched_run_id(repo: str, response: str) -> tuple[int, str]:
+    """Never infer an ambiguous POST's outcome by listing prior successful runs."""
+    try:
+        receipt = json.loads(response)
+    except ValueError as exc:
+        raise PublishRunError("No dispatch receipt; inspect remotely, do not resubmit.") from exc
+    run_id = receipt.get("workflow_run_id") if isinstance(receipt, dict) else None
+    if type(run_id) is not int or run_id < 1:
+        raise PublishRunError("Missing or invalid dispatch ID; do not resubmit.")
+    url = receipt.get("html_url")
+    if (not _matches_run_url(url, repo, run_id)
+            or not _matches_run_url(receipt.get("run_url"), repo, run_id, api=True)):
+        raise PublishRunError("Dispatch receipt URLs differ; do not resubmit.")
+    return run_id, url
+
+
+def main_revision(repo: str) -> str:
+    proc = run(["gh", "api", f"repos/{repo}/git/ref/heads/main"], capture=True)
+    data = json.loads(proc.stdout)
+    target = data.get("object") if isinstance(data, dict) else None
+    if (not isinstance(target, dict) or data.get("ref") != "refs/heads/main" or target.get("type") != "commit"
+            or not isinstance(target.get("sha"), str) or not re.fullmatch(r"[a-f0-9]{40}", target["sha"])):
+        raise PublishRunError("Cannot establish the exact main commit")
+    return target["sha"]
+
+
+def check_run_identity(repo: str, run_id: int, tag: str, method: str, *, main_sha: str, finished: bool) -> None:
+    proc = run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}"], capture=True)
+    data = json.loads(proc.stdout)
+    expected = dict(id=run_id, run_attempt=1, head_branch="main", event="workflow_dispatch",
+                    head_sha=main_sha,
+                    path=f".github/workflows/{WORKFLOW}", display_title=f"PyPI {tag} ({method})")
+    if finished:
+        expected.update(status="completed", conclusion="success")
+    if (not isinstance(data, dict) or not _matches_run_url(data.get("html_url"), repo, run_id)
+            or any(data.get(k) != v or type(data.get(k)) is not type(v) for k, v in expected.items())):
+        raise PublishRunError(f"Run {run_id} does not match the first {tag} {method} dispatch; do not resubmit.")
 
 
 def run_status(repo: str, run_id: int) -> dict[str, str]:
@@ -259,7 +302,12 @@ def main() -> int:
     release_status.print_text(status)
     ensure_publish_ready(status, publish_method=args.publish_method, allow_published=args.allow_published)
 
+    main_sha = main_revision(args.repo)
+    if (args.expected_main_sha is not None or args.publish_method != "dry-run") and args.expected_main_sha != main_sha:
+        raise PublishRunError("The reviewed main commit differs; stop before dispatch.")
     command = workflow_run_command(
+        main_sha=main_sha,
+        expected_wheel_set=args.expected_wheel_set,
         repo=args.repo,
         ref=args.ref,
         tag=status["release_tag"],
@@ -272,12 +320,17 @@ def main() -> int:
         print("workflow_dispatch=print_only", flush=True)
         return 0
 
-    run(command)
+    try:
+        submitted = run(command, capture=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PublishRunError("Dispatch may have been accepted; inspect remote history, do not resubmit.") from exc
+    run_id, url = dispatched_run_id(args.repo, submitted.stdout)
+    print(f"workflow_run id={run_id} url={url}", flush=True)
+    time.sleep(args.run_list_delay)
+    check_run_identity(args.repo, run_id, status["release_tag"], args.publish_method, main_sha=main_sha, finished=False)
     if args.watch:
-        time.sleep(args.run_list_delay)
-        run_id, url = latest_run_id(args.repo, workflow=WORKFLOW, branch=args.ref)
-        print(f"workflow_run id={run_id} url={url}", flush=True)
         watch_run(args.repo, run_id, interval=args.watch_interval)
+        check_run_identity(args.repo, run_id, status["release_tag"], args.publish_method, main_sha=main_sha, finished=True)
     return 0
 
 
