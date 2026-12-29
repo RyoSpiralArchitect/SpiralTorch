@@ -443,7 +443,7 @@ import spiraltorch as st
 scores = st.AutogradTensor(st.tensor([[0., 2.], [1., 1.]]))
 loss = scores.cross_entropy_with_logits([1, 0])
 print(loss.item())  # one scalar, about 0.410
-rows = scores.row_softmax().value().tolist()  # also .tolist() directly since 0.4.34
+rows = scores.row_softmax().value().tolist()  # also .tolist() directly in 0.4.35
 winners = [row.index(max(row)) if row.count(max(row)) == 1 else None for row in rows]
 assert winners == [1, None]  # keep a tie explicit
 leaders = [[i for i, v in enumerate(row) if v == max(row)] for row in rows]
@@ -455,7 +455,7 @@ assert scores.grad().shape() == (2, 2)
 ### Python: reuse the updated weights
 
 CPU autograd uses **new** leaves on each SGD step. On builds with
-`AutogradSgd.step_and_parameters` (target: 0.4.34), rebind the returned
+`AutogradSgd.step_and_parameters` (target: 0.4.35), rebind the returned
 handles below. Check `hasattr(opt, "step_and_parameters")` if you are
 using a development build. On older builds call `opt.step()` then
 `weight, bias = opt.parameters()` **instead**, not in addition.

@@ -12,7 +12,7 @@ older installed wheel.
 
 - [Getting started](getting-started.md): installation, native tensors, and first models.
 - [Check the installed build](python/example-check.md): inspect required API names and signatures offline without running the examples.
-- [Fixed-width text](python/zspace-text.md), [masked edits](python/choice-patch.md) and [shared histories](python/choice-trace.md): local examples for 0.4.34.
+- [Fixed-width text](python/zspace-text.md), [masked edits](python/choice-patch.md) and [shared histories](python/choice-trace.md): local examples for 0.4.35.
 - [Installation and backends](reference/installation.md): source builds, CPU-only wheels, and troubleshooting.
 - [Example gallery](example-gallery.md) and [model zoo](../models/README.md): runnable entry points.
 - [Z-space introduction](zspace_intro.md) and [manifesto](spiraltorch_manifesto.md): the project's vocabulary and motivation.

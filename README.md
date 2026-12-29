@@ -75,7 +75,7 @@ device and a fully resident workload are three different things. Consult the
 The separate MPS feature is a placeholder; it is not the WGPU/Metal path.
 
 The [0.4.33 wheels](https://pypi.org/project/spiraltorch/0.4.33/) predate the
-0.4.34 examples. [Check your installed APIs](docs/python/example-check.md)
+0.4.35 examples. [Check your installed APIs](docs/python/example-check.md)
 and [verify older weight layouts](docs/python/choice-patch.md#resuming-across-storage-layouts)
 before resuming training. The macOS WGPU divergence in
 [PR #2297](https://github.com/RyoSpiralArchitect/SpiralTorch/pull/2297#issuecomment-6407901854)

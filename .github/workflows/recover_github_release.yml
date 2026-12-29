@@ -1,4 +1,5 @@
 name: Recover Retained GitHub Release Payload
+run-name: Recover ${{ inputs.release_tag }}
 
 on:
   workflow_dispatch:
@@ -9,6 +10,30 @@ on:
         type: string
       source_run_id:
         description: "Completed Release Wheels tag-push run containing the exact signed payload"
+        required: true
+        type: string
+      expected_main_sha:
+        description: "Reviewed recovery tooling commit on main"
+        required: true
+        type: string
+      expected_source_sha:
+        description: "Reviewed original tag commit"
+        required: true
+        type: string
+      expected_draft_id:
+        description: "Existing approved GitHub Release draft ID"
+        required: true
+        type: string
+      expected_notes_sha256:
+        description: "SHA-256 of the approved draft body as UTF-8"
+        required: true
+        type: string
+      expected_archive_sha256:
+        description: "SHA-256 of the original signed payload ZIP"
+        required: true
+        type: string
+      expected_payload_sha256:
+        description: "SHA-256 of the reviewed sorted asset checksum list"
         required: true
         type: string
 
@@ -27,7 +52,20 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
       SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+      EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+      EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+      EXPECTED_DRAFT_ID: ${{ inputs.expected_draft_id }}
+      EXPECTED_NOTES_SHA256: ${{ inputs.expected_notes_sha256 }}
+      EXPECTED_ARCHIVE_SHA256: ${{ inputs.expected_archive_sha256 }}
+      EXPECTED_PAYLOAD_SHA256: ${{ inputs.expected_payload_sha256 }}
     steps:
+      - name: Require the first dispatch on the reviewed main commit
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_SHA" = "$EXPECTED_MAIN_SHA"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
@@ -43,33 +81,43 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
-            const { preflight, recoveryArtifact } = require('./scripts/finalize_github_release.cjs');
+            const { recoveryApproval, recoveryArtifact } = require('./scripts/finalize_github_release.cjs');
+            const approval = recoveryApproval(process.env);
             const sourceSha = require('node:child_process')
               .execFileSync('git', ['rev-parse', 'HEAD'], {
                 cwd: 'release-source', encoding: 'utf8',
               }).trim();
-            await preflight({ github, repo: context.repo, tag: process.env.RELEASE_TAG });
             const artifact = await recoveryArtifact({
               github, repo: context.repo, tag: process.env.RELEASE_TAG,
-              sourceSha, runId: process.env.SOURCE_RUN_ID,
+              sourceSha, runId: process.env.SOURCE_RUN_ID, approval,
             });
             core.setOutput('artifact_id', artifact.id);
             core.setOutput('source_sha', sourceSha);
             core.info('Retained archive digest: ' + artifact.digest);
-      - uses: actions/download-artifact@v7
-        with:
-          artifact-ids: ${{ steps.source.outputs.artifact_id }}
-          run-id: ${{ inputs.source_run_id }}
-          github-token: ${{ github.token }}
-          path: retained-dist
-          merge-multiple: true
+      - name: Verify the retained ZIP before extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.source.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          archive="$(mktemp)"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$archive"
+          python3 -I -S -B scripts/unpack_release_payload.py "$archive" retained-dist "$EXPECTED_ARCHIVE_SHA256"
       - name: Verify original exact-tag wheel provenance
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
           set -euo pipefail
+          listing="$(mktemp)"
+          find retained-dist -type f -name '*.whl' -print0 > "$listing"
+          wheels=()
           while IFS= read -r -d '' wheel; do
+            wheels+=("$wheel")
+          done < "$listing"
+          test "${#wheels[@]}" -eq 3
+          for wheel in "${wheels[@]}"; do
+            test -f "$wheel"
             gh attestation verify "$wheel" \
               --repo "$GITHUB_REPOSITORY" \
               --source-digest "$SOURCE_SHA" \
@@ -77,15 +125,33 @@ jobs:
               --source-ref "refs/tags/$RELEASE_TAG" \
               --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release_wheels.yml@refs/tags/$RELEASE_TAG" \
               --deny-self-hosted-runners
-          done < <(find retained-dist -type f -name '*.whl' -print0)
+          done
+      - name: Set up Python for the offline signature verifier
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify all ten retained signatures against the original tag push
+        run: |
+          set -euo pipefail
+          python -I -m venv "$RUNNER_TEMP/verify-retained"
+          verifier="$RUNNER_TEMP/verify-retained/bin/python"
+          "$verifier" -I -m pip install --retries 0 "sigstore==4.1.*" "requests>=2.32,<3"
+          "$verifier" -I -B scripts/unpack_release_payload.py verify-signatures retained-dist "$GITHUB_REPOSITORY" "$RELEASE_TAG"
       - name: Finalize unchanged retained bytes without rebuilding or resigning
         uses: actions/github-script@v8
         env:
+          ARTIFACT_ID: ${{ steps.source.outputs.artifact_id }}
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         with:
           script: |
-            const { finalize } = require('./scripts/finalize_github_release.cjs');
+            const { recoveryApproval, recoveryArtifact, finalize } = require('./scripts/finalize_github_release.cjs');
+            const approval = recoveryApproval(process.env);
+            await recoveryArtifact({
+              github, repo: context.repo, tag: process.env.RELEASE_TAG,
+              sourceSha: process.env.SOURCE_SHA, runId: process.env.SOURCE_RUN_ID, approval,
+            });
             await finalize({
               github, repo: context.repo, tag: process.env.RELEASE_TAG,
-              sourceSha: process.env.SOURCE_SHA, dist: 'retained-dist',
+              artifactId: process.env.ARTIFACT_ID,
+              sourceSha: process.env.SOURCE_SHA, dist: 'retained-dist', approval,
             });

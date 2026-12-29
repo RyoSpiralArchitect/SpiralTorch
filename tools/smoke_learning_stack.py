@@ -2,11 +2,14 @@
 
 from array import array
 import ast
+from contextlib import redirect_stdout
 import hashlib
 import importlib
 import importlib.abc
 import importlib.machinery
+import importlib.metadata
 import inspect
+from io import StringIO
 import json
 import math
 from pathlib import Path
@@ -354,6 +357,25 @@ def byte_corpus_portable():
             "segment_validation": "CPU-only", "gpu_execution": "not attempted"}
 
 
+def distortion_sweep_help():
+    """Resolve the installed entry point and import the shipped example, without inference."""
+    name = "spiral-zspace-inference-distortion-sweep"
+    scripts = importlib.metadata.distribution("spiraltorch").entry_points
+    (entry,) = [item for item in scripts if item.group == "console_scripts" and item.name == name]
+    output = StringIO()
+    command = entry.load()
+    try:
+        with redirect_stdout(output):
+            command(["--help"])
+    except SystemExit as exc:
+        if exc.code == 0 and any(
+            line.split()[:2] == ["--from-probe", "FROM_PROBE"]
+            for line in output.getvalue().splitlines()
+        ):
+            return name
+    raise RuntimeError(f"{name} --help did not return the installed sweep usage")
+
+
 def main():
     native = importlib.import_module("spiraltorch.spiraltorch")
     assert any(str(native.__file__).endswith(suffix) for suffix in importlib.machinery.EXTENSION_SUFFIXES)
@@ -370,6 +392,7 @@ def main():
         "byte_clipping_api": byte_clipped_api(),
         "byte_decoder": byte_decoder_portable(),
         "byte_corpus": byte_corpus_portable(),
+        "distortion_sweep_help": distortion_sweep_help(),
     }
     print(json.dumps(report, sort_keys=True, allow_nan=False))
     return report

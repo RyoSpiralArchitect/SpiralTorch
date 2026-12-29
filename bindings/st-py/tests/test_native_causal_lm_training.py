@@ -213,25 +213,17 @@ class NativeCausalLmTrainingTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.implementation.name == "cpython", "CPython allocation regression")
     def test_tiny_recovery_inputs_do_not_allocate_the_checkpoint_budget(self):
-        import tracemalloc
-        example = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/native_geometry_corpus_training.py"))
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "tiny"
-            data = b"x" * 2048
-            path.write_bytes(data)
-            for read in (example["read"], runs._read):
-                with self.subTest(read=read.__name__):
-                    was_tracing = tracemalloc.is_tracing()
-                    if not was_tracing:
-                        tracemalloc.start()
-                    try:
-                        tracemalloc.reset_peak()
-                        before = tracemalloc.get_traced_memory()[0]
-                        self.assertEqual(read(path, st.NativeCausalLmTrainer.MAX_CHECKPOINT_BYTES), data)
-                        self.assertLess(tracemalloc.get_traced_memory()[1] - before, 512 * 1024)
-                    finally:
-                        if not was_tracing:
-                            tracemalloc.stop()
+        # A fresh tracer per reader works on 3.8 and preserves any caller's peak.
+        probe = Path(__file__).with_name("probe_training_input_allocations.py")
+        child = subprocess.run([sys.executable, "-I", "-B", str(probe)],
+                               capture_output=True, text=True, check=True, timeout=30)
+        peaks = json.loads(child.stdout)
+        self.assertEqual(set(peaks), {"example", "recovery"})
+        for reader, peak in peaks.items():
+            with self.subTest(read=reader):
+                self.assertIs(type(peak), int)
+                self.assertGreaterEqual(peak, 2048)
+                self.assertLess(peak, 512 * 1024)
 
     @unittest.skipUnless(os.name == "posix", "requires a child-local file size limit")
     def test_os_write_failure_keeps_adamw_moments_and_cursor_for_both_segment_kinds(self):

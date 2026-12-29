@@ -11,7 +11,7 @@ import byte_release_artifacts as artifacts
 import byte_release_long_resume as long_resume
 import byte_release_schedule as schedule
 
-INITIAL_VERSION = "0.4.34"
+INITIAL_VERSION = "0.4.35"
 DECISION = f"spiraltorch.byte_release.{INITIAL_VERSION}.v1"
 # Only a reviewed implementation repair can pin (unused version, PR, prior digest).
 # Never set this from a CLI argument or the candidate's own manifest.

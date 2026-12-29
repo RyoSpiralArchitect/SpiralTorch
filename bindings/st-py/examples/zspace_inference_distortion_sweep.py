@@ -7,7 +7,7 @@ import shlex
 import sys
 from itertools import product
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
@@ -20,7 +20,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import spiraltorch as st
 import zspace_inference_distortion_probe as probe
 
-MappingLike = dict[str, Any]
+MappingLike = Dict[str, Any]
 SUCCESS_STATUSES = {"ok", "reused", "reported"}
 
 

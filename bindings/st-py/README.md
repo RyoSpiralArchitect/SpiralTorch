@@ -12,7 +12,7 @@ making NumPy, PyTorch, Transformers, or provider SDKs mandatory dependencies.
 python -m pip install -U spiraltorch
 ```
 
-Source package version: **Version 0.4.34**. Wheels target CPython 3.8+, Linux x86_64,
+Source package version: **Version 0.4.35**. Wheels target CPython 3.8+, Linux x86_64,
 Windows x86_64, and macOS 14+ universal2. The default wheel includes WGPU with
 CPU fallback; a compatible GPU and the appropriate execution route are still
 required for GPU use.
@@ -21,7 +21,7 @@ These docs follow main, which can be ahead of published wheels. Compare your
 installed version with the [PyPI release history](https://pypi.org/project/spiraltorch/#history)
 and [package changelog](https://github.com/RyoSpiralArchitect/SpiralTorch/blob/main/bindings/st-py/CHANGELOG.md).
 
-In 0.4.34, `python -m spiraltorch.example_check --find regression`
+In 0.4.35, `python -m spiraltorch.example_check --find regression`
 searches by task. `--find "お届け先の訂正"` が0件なら `--suggest "お届け先の訂正"` で短い語を探せます。
 Use `--all` to check prerequisites or `training-basics --show` and `sgd --show`
 to read CPU training loops. None of these commands runs a model.
