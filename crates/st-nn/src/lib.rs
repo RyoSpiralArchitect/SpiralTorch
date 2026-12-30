@@ -40,6 +40,7 @@ pub mod geometry_runtime;
 pub mod gnn;
 #[cfg(feature = "golden")]
 pub mod golden;
+mod golden_barycenter;
 pub mod highlevel;
 pub mod injector;
 pub mod io;

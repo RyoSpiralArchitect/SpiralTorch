@@ -24,6 +24,17 @@ pub fn choose_unified_rank(
     super::unison_heuristics::choose_unified_rank(rows, cols, k, caps, kind)
 }
 
+/// The same baseline as the adaptive chooser, without querying any candidates.
+pub(crate) fn choose_baseline_rank(
+    rows: u32,
+    cols: u32,
+    k: u32,
+    caps: DeviceCaps,
+    kind: RankKind,
+) -> Choice {
+    super::unison_heuristics::fallback(rows, cols, k, &caps, kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

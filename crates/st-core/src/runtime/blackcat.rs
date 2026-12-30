@@ -4453,6 +4453,34 @@ pub mod bandit {
             })
         }
 
+        /// Borrow the row-major precision matrix and reward-weighted feature sums.
+        /// These are sufficient for resuming the arm; no contexts are replayed.
+        pub fn sufficient_statistics(&self) -> (&[f64], &[f64]) {
+            (&self.a, &self.b)
+        }
+
+        /// Restore one arm, with the same positive-definiteness checks as an update.
+        /// The enclosing model owns the regularizer and observation-count contract.
+        pub fn try_from_sufficient_statistics(
+            precision: &[f64],
+            reward_sums: &[f64],
+            observations: u64,
+        ) -> Result<Self, &'static str> {
+            let dim = reward_sums.len();
+            if !(1..=super::BLACKCAT_MAX_FEATURE_DIM).contains(&dim) || precision.len() != dim * dim
+            {
+                return Err("bandit.posterior_shape");
+            }
+            let arm = Self {
+                dim,
+                a: precision.to_vec(),
+                b: reward_sums.to_vec(),
+                observations,
+            };
+            arm.validate_state(dim)?;
+            Ok(arm)
+        }
+
         /// Compatibility sampler backed by thread entropy. Runtime decisions
         /// use the owned, replayable stream in [`SoftBandit`] instead.
         pub fn sample_score(&self, x: &[f64]) -> f64 {
@@ -4573,16 +4601,11 @@ pub mod bandit {
             {
                 return Err("bandit.posterior_state");
             }
-            let scale = self
-                .a
-                .iter()
-                .fold(1.0f64, |acc, value| acc.max(value.abs()));
-            let symmetry_tolerance = 64.0 * f64::EPSILON * scale;
+            // rank1_add applies the same product to both entries in the same
+            // order. No unrelated large diagonal can justify an asymmetric pair.
             for row in 0..self.dim {
                 for col in 0..row {
-                    if (self.a[row * self.dim + col] - self.a[col * self.dim + row]).abs()
-                        > symmetry_tolerance
-                    {
+                    if self.a[row * self.dim + col] != self.a[col * self.dim + row] {
                         return Err("bandit.posterior_symmetry");
                     }
                 }
@@ -5309,6 +5332,36 @@ pub mod bandit {
             assert_eq!(decision.posterior_estimator, POSTERIOR_ESTIMATOR);
             assert_eq!(decision.rng_algorithm, Some(THOMPSON_RNG_ALGORITHM));
             assert_eq!(decision.rng_stream_seed.as_deref(), Some("31"));
+        }
+
+        #[test]
+        fn posterior_rejects_asymmetry_hidden_by_an_unrelated_scale() {
+            let a = [2.0_f64.powi(48), 0., 0., 0., 1., 0.5, 0., -0.5, 1.];
+            assert!(LinTSArm::try_from_sufficient_statistics(&a, &[0., 1., 0.], 1).is_err());
+        }
+
+        #[test]
+        fn sufficient_statistics_resume_and_reject_invalid_arms() {
+            let mut arm = LinTSArm::try_new(2, 1.0).unwrap();
+            arm.try_update(&[1., -0.5], 0.9).unwrap();
+            let (a, b) = arm.sufficient_statistics();
+            let mut resumed =
+                LinTSArm::try_from_sufficient_statistics(a, b, arm.observations()).unwrap();
+            for candidate in [&mut arm, &mut resumed] {
+                candidate.try_update(&[0., 0.75], -0.5).unwrap();
+            }
+            assert_eq!(resumed.observations(), 2);
+            assert_eq!(resumed.sufficient_statistics(), arm.sufficient_statistics());
+            for (matrix, rewards) in [
+                (&[][..], &[][..]),
+                (&[1.0], &[1.0, 0.0]),
+                (&[1.0, 0.0, 0.1, 1.0], &[0.0, 0.0]),
+                (&[1.0, 2.0, 2.0, 1.0], &[0.0, 0.0]),
+                (&[f64::INFINITY], &[1.0]),
+                (&[1.0], &[f64::NAN]),
+            ] {
+                assert!(LinTSArm::try_from_sufficient_statistics(matrix, rewards, 0).is_err());
+            }
         }
 
         #[test]

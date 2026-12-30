@@ -1653,6 +1653,19 @@ declare module "spiraltorch-wasm" {
         free(): void;
     }
 
+    /** Bounded host-side next-byte correction. Available with nn, no GPU required. */
+    export class ByteCouncil {
+        constructor();
+        static fromBytes(data: Uint8Array): ByteCouncil;
+        static fromConfigJson(input: string): ByteCouncil;
+        readonly observations: number;
+        configJson(): string;
+        toBytes(): Uint8Array;
+        predictJson(window: Uint8Array, logits: Float32Array): string;
+        observeJson(window: Uint8Array, logits: Float32Array, target: number): string;
+        free(): void;
+    }
+
     /** webgpu only. Pending operations retain ownership; concurrent work fails busy. */
     export class ResidentByteInference {
         private constructor();
@@ -1660,6 +1673,8 @@ declare module "spiraltorch-wasm" {
         readonly windowShape: Uint32Array;
         forward(windows: Uint8Array): Promise<string>;
         generateGreedy(input: Uint8Array, max_new_bytes: number): Promise<string>;
+        nextByteLogits(input: Uint8Array): Promise<Float32Array>;
+        generateWithCouncil(input: Uint8Array, max_new_bytes: number, council: ByteCouncil): Promise<string>;
         free(): void;
     }
 

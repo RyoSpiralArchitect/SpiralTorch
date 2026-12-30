@@ -24,6 +24,10 @@
 #![cfg(feature = "golden")]
 
 use crate::dataset::DataLoader;
+use crate::golden_barycenter::{
+    golden_barycenter_invalid, golden_barycenter_plan_parameters, golden_barycenter_shape,
+    guarded_mean,
+};
 use crate::loss::Loss;
 use crate::module::Module;
 use crate::roundtable::{HeurOp, HeurOpKind, HeurOpLog, ModeratorMinutes};
@@ -814,24 +818,8 @@ impl GoldenRetriever {
         plan: &RankPlan,
         plan_source: &'static str,
     ) -> PureResult<(Tensor, GoldenBarycenterReceipt)> {
-        let (rows, cols) = golden_barycenter_shape(partials)?;
-        let invalid = golden_barycenter_invalid;
-        if rows == 0 || cols == 0 {
-            return Err(invalid("a rank plan cannot describe an empty tensor"));
-        }
-
-        let (effective_rank, guard) = golden_barycenter_plan_parameters(rows, cols, rank, plan)?;
-
-        let tensor =
-            st_tensor::mean_tensors_scaled(partials, 1.0 + guard).map_err(|error| match error {
-                TensorError::InvalidValue {
-                    label: "mean_tensors_partials_must_be_finite",
-                } => invalid("partials must be finite"),
-                TensorError::NonFiniteValue { .. } => {
-                    invalid("result exceeds finite float32 range")
-                }
-                other => other,
-            })?;
+        let (tensor, effective_rank, guard) = guarded_mean(partials, rank, plan)?;
+        let (rows, cols) = tensor.shape();
         let receipt = golden_barycenter_receipt(
             partials.len(),
             rows,
@@ -1317,60 +1305,6 @@ impl GoldenRetriever {
             dominant_plan,
         }
     }
-}
-
-fn golden_barycenter_invalid(message: &str) -> TensorError {
-    TensorError::IoError {
-        message: format!("golden_z_barycenter: {message}"),
-    }
-}
-
-fn golden_barycenter_shape(partials: &[Tensor]) -> PureResult<(usize, usize)> {
-    if partials.is_empty() {
-        return Err(TensorError::EmptyInput("golden_z_barycenter"));
-    }
-    let shape = partials[0].shape();
-    for tensor in partials.iter().skip(1) {
-        if tensor.shape() != shape {
-            return Err(TensorError::ShapeMismatch {
-                left: shape,
-                right: tensor.shape(),
-            });
-        }
-    }
-    Ok(shape)
-}
-
-fn golden_barycenter_plan_parameters(
-    rows: usize,
-    cols: usize,
-    rank: u32,
-    plan: &RankPlan,
-) -> PureResult<(u32, f32)> {
-    let invalid = golden_barycenter_invalid;
-    if rows == 0 || cols == 0 {
-        return Err(invalid("a rank plan cannot describe an empty tensor"));
-    }
-    let rows_u32 = u32::try_from(rows).map_err(|_| invalid("rows exceed u32"))?;
-    let cols_u32 = u32::try_from(cols).map_err(|_| invalid("columns exceed u32"))?;
-    let effective_rank = rank.max(1).min(cols_u32);
-    plan.validate()
-        .map_err(|error| invalid(&error.to_string()))?;
-    if plan.kind != RankKind::TopK {
-        return Err(invalid("plan rank kind must be topk"));
-    }
-    if (plan.rows, plan.cols, plan.k) != (rows_u32, cols_u32, effective_rank) {
-        return Err(invalid(&format!(
-            "plan shape/rank ({}, {}, {}) does not match ({rows_u32}, {cols_u32}, {effective_rank})",
-            plan.rows, plan.cols, plan.k
-        )));
-    }
-    let tile_cols = plan
-        .fft_plan()
-        .map_err(|error| invalid(&error.to_string()))?
-        .tile_cols();
-    let guard = ((tile_cols as f32).log2() / rank.max(1) as f32).tanh();
-    Ok((effective_rank, guard))
 }
 
 /// Stable identity for the plan fields consumed by Golden's barycenter guard.

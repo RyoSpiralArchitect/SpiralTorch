@@ -10,6 +10,7 @@ use st_nn::resident::{
 mod training;
 use training::*;
 mod artifact;
+mod council;
 mod serving;
 pub(super) use artifact::PyByteCorpusModelArtifact;
 
@@ -492,6 +493,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyByteDecoderGeometryPlan>()?;
     module.add_class::<PyByteDecoderPlan>()?;
     module.add_class::<PyByteDecoderCheckpoint>()?;
+    module.add_class::<council::PyByteCouncil>()?;
     artifact::register(module)?;
     serving::register(module)?;
     training::register(module)

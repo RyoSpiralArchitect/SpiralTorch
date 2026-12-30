@@ -366,24 +366,30 @@ impl RoundtableSchedule {
         &self.beneath
     }
 
-    /// Splits a gradient tensor into Above/Here/Beneath bands.
-    pub fn split(&self, gradient: &Tensor) -> PureResult<GradientBands> {
-        let len = gradient.data().len();
-        let assignment = match zspace_round::classify_roundtable(
-            gradient.data(),
+    /// Keep membership available even where a nonzero gradient rounds to zero.
+    pub(crate) fn assignment(
+        &self,
+        gradient: &[f32],
+    ) -> PureResult<zspace_round::RoundtableAssignment> {
+        zspace_round::classify_roundtable(
+            gradient,
             &self.above,
             &self.here,
             &self.beneath,
             self.here_tolerance,
-        ) {
-            Ok(assign) => assign,
-            Err(RoundtableError::EmptyGradient) => {
-                return Err(TensorError::DataLength {
-                    expected: 1,
-                    got: 0,
-                })
-            }
-        };
+        )
+        .map_err(|err| match err {
+            RoundtableError::EmptyGradient => TensorError::DataLength {
+                expected: 1,
+                got: 0,
+            },
+        })
+    }
+
+    /// Splits a gradient tensor into Above/Here/Beneath bands.
+    pub fn split(&self, gradient: &Tensor) -> PureResult<GradientBands> {
+        let len = gradient.data().len();
+        let assignment = self.assignment(gradient.data())?;
 
         let (rows, cols) = gradient.shape();
         let mut above_data = vec![0.0f32; len];
@@ -406,19 +412,7 @@ impl RoundtableSchedule {
 
     /// Returns the absolute sum of each band without allocating tensors.
     pub fn band_energy(&self, gradient: &Tensor) -> PureResult<BandEnergy> {
-        let assignment = zspace_round::classify_roundtable(
-            gradient.data(),
-            &self.above,
-            &self.here,
-            &self.beneath,
-            self.here_tolerance,
-        )
-        .map_err(|err| match err {
-            RoundtableError::EmptyGradient => TensorError::DataLength {
-                expected: 1,
-                got: 0,
-            },
-        })?;
+        let assignment = self.assignment(gradient.data())?;
         let (above, here, beneath) = assignment.energy(gradient.data());
         let spectral = zspace_round::roundtable_spectral_features(
             gradient.data(),

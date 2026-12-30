@@ -169,7 +169,7 @@ impl ZSpaceTextSpec {
     pub fn inspect(&self) -> Result<ZSpaceTextReport, ZSpaceTextError> {
         if !(1..=512).contains(&self.texts.len())
             || !(2..=2048).contains(&self.width)
-            || self.width % 2 != 0
+            || !self.width.is_multiple_of(2)
             || self.texts.len() * self.width > 262144
         {
             return Err(ZSpaceTextError::Shape);
