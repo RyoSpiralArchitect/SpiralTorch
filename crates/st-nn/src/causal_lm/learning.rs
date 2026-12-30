@@ -24,6 +24,7 @@ pub struct NativeCausalLmGradients {
     parameters: Parameters,
     causal_parameters: Option<Parameters>,
     repetition: Option<RepetitionGradients>,
+    repetition_denominator: usize,
 }
 
 #[derive(Debug)]
@@ -45,6 +46,10 @@ impl NativeCausalLmGradients {
     }
     pub fn repetition_positions(&self) -> usize {
         self.repetition.as_ref().map_or(0, |r| r.active_positions)
+    }
+    /// Divisor of the negative loss, including exempt active positions when requested.
+    pub fn repetition_denominator(&self) -> usize {
+        self.repetition_denominator
     }
     pub fn base_model_identity(&self) -> &str {
         &self.base_id
@@ -344,18 +349,19 @@ impl NativeCausalLm {
             ..
         } = prepared;
         let runtime = self.geometry.as_ref().unwrap();
-        let repetition = match repetition {
+        let (repetition, repetition_denominator) = match repetition {
             Some(window) => {
-                let (loss, gradient, active_positions) =
+                let auxiliary =
                     window.loss_gradient(&logits, selected_rows.as_deref(), shape[1])?;
-                if active_positions == 0 {
+                let pullback = if auxiliary.active_positions == 0 {
                     None
                 } else {
-                    let d_normalized = self.vocabulary_head_pullback(&gradient)?;
-                    Some((loss, active_positions, d_normalized))
-                }
+                    let d_normalized = self.vocabulary_head_pullback(&auxiliary.gradient)?;
+                    Some((auxiliary.loss, auxiliary.active_positions, d_normalized))
+                };
+                (pullback, auxiliary.denominator)
             }
-            None => None,
+            None => (None, 0),
         };
         drop(logits);
         let auxiliary_checkpoints = repetition.as_ref().map(|_| checkpoints.clone());
@@ -416,6 +422,7 @@ impl NativeCausalLm {
             parameters,
             causal_parameters,
             repetition,
+            repetition_denominator,
         })
     }
 

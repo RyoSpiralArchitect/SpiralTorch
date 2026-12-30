@@ -83,6 +83,10 @@ impl PyNativeCausalLmTrainingStep {
         self.inner.repetition_positions
     }
     #[getter]
+    fn repetition_denominator(&self) -> Option<u64> {
+        self.inner.repetition_denominator
+    }
+    #[getter]
     fn pre_geometry_artifact_id(&self) -> &str {
         &self.inner.pre_geometry_artifact_id
     }

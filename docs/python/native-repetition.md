@@ -76,16 +76,61 @@ With positive strength, supplied labels must equal the input IDs or `-100`.
 Ignored labels remove objective terms, not their tokens from attention/history.
 No selected targets is an error; no negative candidates gives exact zero UL.
 
+## Exempt a target without losing its label (development)
+
+Use `native_v2` when, for example, an end marker is a valid target but
+should not teach the model to suppress a neighbouring repeated word. The
+filter is on the **shifted target**, not the previous context token or the
+ID of a negative candidate. It removes only that position's unlikelihood
+(UL) term. CE, label masks, candidate history and proposal validation are
+unchanged. This is not a guarantee about generations: shared parameters
+can still change other predictions.
+
+```python
+# Use the model's actual marker ID; 3 is just a fixture.
+scoped = dict(repetition, kind="native_v2", exempt_target_token_id=3,
+              normalization="original_active")
+batch = model.geometry_loss_gradients([1, 2, 1, 2, 1, 3], [1, 6], repetition=scoped)
+print(batch.repetition_positions, batch.repetition_denominator)
+```
+
+With four originally active positions and one exemption, `original_active`
+divides the three remaining losses by four, preserving each coefficient.
+`retained_active` divides by three. The denominator travels with gradients
+across microbatches, even when every position in one microbatch was
+exempted. No retained position means zero UL, not zero CE. Keep the same
+recipe for the accumulator, trainer and resume.
+
+For offline selection, Python and WASM pass the complete v3 **request**
+(not its output positions) through the same Rust selector:
+
+```python
+seq = {"token_ids": [1, 2, 3, 1, 2, 4], "token_mask": [True] * 6,
+       "label_mask": [False] + [True] * 5}
+plan = st.zspace_repetition_unlikelihood_plan(sequences=[seq])
+scope = st.zspace_repetition_scope(
+    request=plan["request"], filter={"kind": "exempt_target", "token_id": 4},
+    normalization="original_active",
+)
+assert scope["positions"] == [] and scope["denominator"] == 1
+```
+
+The planner also accepts `{"kind": "target_mask", "penalty_mask": [[...]]}`,
+one boolean per token. Only supervised, non-initial targets can be true.
+This per-row mask is not a trainer recipe. WASM exposes the planner as
+`zspaceRepetitionScopeObject` and `zspaceRepetitionScopeJson`; the native
+training step is not a WASM training export.
+
 ## Reduction and Continuation
 
 For each active position, take the candidate mean of
 `-log(1 - min(softmax(logits)[candidate], 1 - 1e-6))`.
-UL is the mean across active positions. The objective is
+In v1, UL is the mean across active positions. The objective is
 `CE + strength * UL`; smoothing affects CE only.
 
 CE and its gradients accumulate by selected shifted target count, while UL and
-its gradients accumulate by active-position count. They combine once before the
-optimizer's clipping/update. Thus a microbatch with no candidates contributes CE
+its gradients accumulate by the chosen denominator. They combine once before the
+optimizer's clipping/update. A microbatch with no original candidates contributes CE
 but does not dilute UL. A simple average of combined microbatch losses is wrong.
 The separate pullbacks cost extra work; this is not a speed optimization claim.
 

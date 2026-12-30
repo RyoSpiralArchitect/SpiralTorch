@@ -3439,6 +3439,26 @@ declare module "spiraltorch-wasm" {
     export function zspaceRepetitionObjectiveControlObject(request: ZSpaceRepetitionObjectiveRequest): ZSpaceRepetitionObjectiveControl;
     export function zspaceRepetitionObjectiveControlJson(requestJson: string): string;
 
+    export type ZSpaceRepetitionNormalization = "original_active" | "retained_active";
+    export type ZSpaceRepetitionScopeRequest = {
+        request: ZSpaceRepetitionUnlikelihoodRequest;
+        filter: { kind: "exempt_target"; token_id: number }
+            | { kind: "target_mask"; penalty_mask: boolean[][] };
+        normalization: ZSpaceRepetitionNormalization;
+    };
+    export type ZSpaceRepetitionScope = {
+        contract_version: "spiraltorch.zspace_repetition_scope.v1";
+        normalization: ZSpaceRepetitionNormalization;
+        original: ZSpaceRepetitionUnlikelihoodAggregate;
+        active_position_count: number;
+        excluded_position_count: number;
+        denominator: number;
+        mean_scale: number;
+        positions: ZSpaceRepetitionUnlikelihoodPosition[];
+    };
+    /** Target-indexed auxiliary loss only. Does not remove labels or edit token history. */
+    export function zspaceRepetitionScopeObject(request: ZSpaceRepetitionScopeRequest): ZSpaceRepetitionScope;
+    export function zspaceRepetitionScopeJson(requestJson: string): string;
     export function zspaceRepetitionUnlikelihoodPlanJson(requestJson: string): string;
     export function zspaceRepetitionUnlikelihoodPlanObject(
         request: ZSpaceRepetitionUnlikelihoodRequest,

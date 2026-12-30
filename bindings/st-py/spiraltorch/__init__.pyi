@@ -2207,6 +2207,8 @@ class NativeCausalLmTrainingStep:
     @property
     def repetition_positions(self) -> int | None: ...
     @property
+    def repetition_denominator(self) -> int | None: ...
+    @property
     def update(self) -> int: ...
     @property
     def epoch(self) -> int: ...
@@ -2380,6 +2382,8 @@ class NativeCausalLmAccumulator:
     @property
     def repetition_positions(self) -> int: ...
     @property
+    def repetition_denominator(self) -> int: ...
+    @property
     def readout_accumulator(self) -> str: ...
     @property
     def label_smoothing(self) -> float: ...
@@ -2408,6 +2412,8 @@ class NativeCausalLmGradients:
     def repetition_loss(self) -> float: ...
     @property
     def repetition_positions(self) -> int: ...
+    @property
+    def repetition_denominator(self) -> int: ...
     @property
     def readout_accumulator(self) -> str: ...
     @property
@@ -8503,6 +8509,12 @@ def zspace_repetition_objective_control(
     completed_update_slots: int,
     active_position_count: int,
     eligible_target_count: int,
+) -> Dict[str, Any]: ...
+def zspace_repetition_scope(
+    *,
+    request: Dict[str, object],
+    filter: Dict[str, object],
+    normalization: str,
 ) -> Dict[str, Any]: ...
 def zspace_repetition_unlikelihood_plan(
     *,
@@ -17494,6 +17506,7 @@ __all__ = [
     "zspace_stochastic_schrodinger_vjp",
     "zspace_stochastic_schrodinger_complex_step",
     "validate_zspace_stochastic_schrodinger_complex",
+    "zspace_repetition_scope",
     "zspace_repetition_unlikelihood_plan",
     "zspace_repetition_objective_control",
     "zspace_imaginary_time_schrodinger",
