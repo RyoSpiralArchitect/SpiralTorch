@@ -189,7 +189,7 @@ pub fn product_kernel<G: ZFrameGeometry>(
     product_kernel_checked(frame, weights, indices_a, indices_b, ard).unwrap_or(0.0)
 }
 
-fn product_kernel_checked<G: ZFrameGeometry>(
+pub(crate) fn product_kernel_checked<G: ZFrameGeometry>(
     frame: &G,
     weights: &ZMetricWeights,
     indices_a: &ZIndex,

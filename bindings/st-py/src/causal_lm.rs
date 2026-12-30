@@ -42,6 +42,7 @@ mod session;
 mod session_input;
 mod supervision;
 mod training;
+mod wave_attention;
 use accumulation::PyNativeCausalLmAccumulator;
 use session::PyNativeCausalLmAdaptationGradients;
 
@@ -2693,6 +2694,7 @@ impl PyNativeCausalLm {
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     qkv::register(module)?;
+    wave_attention::register(module)?;
     qkv_session::register(module)?;
     module.add_function(wrap_pyfunction!(score_token_logits_f32le, module)?)?;
     decoding::register(module)?;

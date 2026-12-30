@@ -740,11 +740,49 @@ declare module "spiraltorch-wasm" {
         withSuffix(ids: Uint32Array): QueryGeometryContext;
         free(): void;
     }
+    /** Requires nn. Immutable subset measurements for one pair and prompt. */
+    export class CausalLmWaveAtlas {
+        private constructor();
+        reportJson(): string;
+        frameJson(timestamp: number): string;
+        free(): void;
+    }
+    /** Requires nn. Gradient of the selected-token mean before either optimizer acts. */
+    export class CausalLmWaveGradient {
+        private constructor();
+        contrastJson(): string;
+        readonly objectiveLoss: number;
+        readonly targetTokens: number;
+        readonly atlasVolume: number;
+        readonly geometryGradient: Float32Array;
+        readonly qkvGradient: Float32Array;
+        readonly qkvShape: Uint32Array;
+        free(): void;
+    }
+    /** Requires nn. One wave-aware model snapshot with two independent optimizer clocks. */
+    export class NativeCausalLmWaveAttention {
+        private constructor();
+        readonly coefficients: Float32Array;
+        readonly geometrySteps: number;
+        readonly qkvSteps: number;
+        configJson(): string;
+        probeAtlas(ids: Uint32Array, target: number, alternative: number): CausalLmWaveAtlas;
+        indexedGradients(ids: Uint32Array, target: number, alternative: number): CausalLmWaveGradient;
+        stepIndexedJson(ids: Uint32Array, target: number, alternative: number, geometryRate: number, qkvRate: number, weightDecay: number): string;
+        logits(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): Float32Array;
+        gradients(ids: Uint32Array, batch: number, steps: number, labels: Int32Array | null, smoothing: number): CausalLmWaveGradient;
+        stepWindowsJson(ids: Uint32Array, batch: number, steps: number, labels: Int32Array | null, smoothing: number, geometryRate: number, qkvRate: number, weightDecay: number): string;
+        checkpoint(): QueryGeometryCheckpoint;
+        free(): void;
+    }
     /** Requires nn. One immutable native GPT-2-format decoder in WASM host memory. */
     export class NativeCausalLm {
         boundRoleContinuationBudgetJson(path: string, prefixTokens: number, suffixTokens: number, decisions: number, position: number, bindingJson: string): string;
         private constructor();
         static fromGpt2(config: string, weights: Uint8Array): NativeCausalLm;
+        waveAttention(layer: number, configJson: string, coefficients?: Float32Array | null): NativeCausalLmWaveAttention;
+        waveAttentionFromQkv(payload: Uint8Array, expectedId: string, configJson: string, coefficients?: Float32Array | null): NativeCausalLmWaveAttention;
+        restoreWaveAttention(payload: Uint8Array, expectedId: string): NativeCausalLmWaveAttention;
         /** Requires wasm-gpt2-blob-import. Reads a GPT-2 Blob in slices; an untied config requires lm_head.weight. */
         static fromGpt2Blob(config: string, weights: Blob): Promise<NativeCausalLm>;
         /** Requires wasm-gpt2-blob-import. Observe or cancel the same staged loader. */
@@ -2838,10 +2876,12 @@ declare module "spiraltorch-wasm" {
         free(): void;
         constructor(curvature: number, learningRate: number, rows: number, cols: number);
         accumulateWave(values: Float32Array): void;
+        accumulateVjp(values: Float32Array): void;
         applyProjected(values: Float32Array): Float32Array;
         gradient(): Float32Array;
         reset(): void;
     }
+    export function encodeCausalPiecesJson(piecesJson: string, window: number, curvature: number, temperature: number): Float32Array;
     export function clipPoincareRows(data: Float32Array, width: number, curvature: number): Float32Array;
     export function poincareDistances(data: Float32Array, other: Float32Array, width: number, curvature: number): Float64Array;
 

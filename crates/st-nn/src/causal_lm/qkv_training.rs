@@ -12,9 +12,14 @@ pub use causal::{CausalLmQkvRivalWindowStep, CausalLmQkvWindowStep};
 mod documents;
 pub use documents::CausalLmQkvDocumentStep;
 mod session;
+mod wave_attention;
 pub use session::{
     CausalLmQkvTrainingConfig, CausalLmQkvTrainingResume, CausalLmQkvTrainingStep,
     NativeCausalLmQkvTrainer,
+};
+pub use wave_attention::{
+    CausalLmWaveArm, CausalLmWaveAtlas, CausalLmWaveConfig, CausalLmWaveGradient, CausalLmWaveStep,
+    CausalLmWaveSymbol, NativeCausalLmWaveAttention,
 };
 
 pub(super) const MAX_VALUES: usize = 1 << 22;
@@ -668,6 +673,15 @@ impl NativeCausalLmQkvAdamW {
         Ok((out, pin))
     }
     pub fn restore(base: &NativeCausalLm, bytes: &[u8], pin: &str) -> CausalLmResult<Self> {
+        Self::restore_inner(base, bytes, pin, false)
+    }
+
+    fn restore_inner(
+        base: &NativeCausalLm,
+        bytes: &[u8],
+        pin: &str,
+        canonical: bool,
+    ) -> CausalLmResult<Self> {
         if !(4..=Self::MAX_CHECKPOINT_BYTES).contains(&bytes.len())
             || format!("sha256:{:x}", Sha256::digest(bytes)) != pin
         {
@@ -678,6 +692,9 @@ impl NativeCausalLmQkvAdamW {
             return Err("invalid QKV header size".into());
         }
         let h: Header = serde_json::from_slice(&bytes[4..4 + n])?;
+        if canonical && serde_json::to_vec(&h)? != bytes[4..4 + n] {
+            return Err("noncanonical embedded QKV header".into());
+        }
         if h.schema != "spiraltorch.qkv_adamw.v1"
             || h.base != base.base_id
             || h.readout != base.readout_accumulator

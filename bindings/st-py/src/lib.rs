@@ -7,6 +7,7 @@ use pyo3::types::PyModule;
 use pyo3::IntoPyObjectExt;
 
 mod autograd;
+mod bounded_text;
 #[cfg(feature = "nn")]
 mod causal_lm;
 #[cfg(feature = "nn")]

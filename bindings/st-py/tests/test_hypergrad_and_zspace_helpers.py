@@ -61,6 +61,57 @@ def test_hypergrad_rescale_rms_targets_value() -> None:
     assert abs(summary.rms() - target) < 5e-3
 
 
+def test_hypergrad_inherits_only_missing_curvature() -> None:
+    _require_native()
+    guard = st.hypergrad_topos(curvature=-0.5)
+    session = st.HypergradSession(1, 2, backend="cpu", topos=guard, telemetry=False)
+    assert session.curvature == -0.5
+    for tape in (
+        st.hg[1, 2].with_topos(curvature=-0.5),
+        st.hg[1, 2].with_topos(topos=guard),
+        st.hypergrad(1, 2, curvature=-0.5, topos={"max_volume": 2}),
+        st.hypergrad(1, 2, topos={"curvature": -0.5}),
+        st.hypergrad(1, 2, topos=(-0.5, 1e-3, 1.0, 64, 512)),
+        session.hyper,
+    ):
+        assert tape.curvature() == tape.topos().curvature() == -0.5
+    assert st.hypergrad(1, 2).curvature() == -1.0
+    with pytest.raises(RuntimeError, match="curvature mismatch"):
+        st.hypergrad(1, 2, curvature=-1.0, topos=guard)
+
+
+def test_hypergrad_session_coerces_explicit_curvature_once() -> None:
+    _require_native()
+
+    class CheckedFloat(float):
+        conversions = 0
+
+        def __float__(self) -> float:
+            self.conversions += 1
+            return -0.5 if self.conversions == 1 else -1.0
+
+    curve = CheckedFloat(-0.5)
+    session = st.HypergradSession(1, 2, backend="cpu", curvature=curve, telemetry=False)
+    assert curve.conversions == 1
+    assert session.curvature == session.hyper.curvature() == -0.5
+
+
+def test_hypergrad_session_accepts_native_canvas_and_stream_frames() -> None:
+    _require_native()
+    session = st.HypergradSession(1, 2, backend="cpu", telemetry=True)
+    assert isinstance(session.route, st.telemetry.AtlasRoute)
+    frame = st.canvas.CanvasProjector(3, 3).emit_atlas_frame(timestamp=1.0)
+    assert isinstance(frame, st.telemetry.AtlasFrame)
+    assert not isinstance(frame, st.AtlasFrame)
+    session.route.push_bounded(frame, 2)
+    stream = st.ZSpaceStreamFrame([st.Tensor((2, 2))], atlas_frame=frame)
+    stream.with_atlas(frame)
+    other = stream.atlas_frame
+    assert isinstance(other, st.telemetry.AtlasFrame)
+    session.route.push_bounded(other, 2)
+    assert session.route.len() == 2
+
+
 def test_hypergrad_helper_accepts_mapping_topos() -> None:
     _require_native()
     tape = st.hypergrad(

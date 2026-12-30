@@ -98,7 +98,7 @@ fn sum<const N: usize>(xs: [f64; N]) -> f64 {
     s.value()
 }
 
-fn softplus_sigmoid(x: f64) -> (f64, f64) {
+pub(super) fn softplus_sigmoid(x: f64) -> (f64, f64) {
     let tail = (-x.abs()).exp();
     (
         x.max(0.) + tail.ln_1p(),

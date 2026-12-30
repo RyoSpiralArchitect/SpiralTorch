@@ -163,6 +163,12 @@ pub(super) enum DecoderTarget<'a> {
     Joint,
     Projection(&'a mut dyn projection_probe::ProjectionCapture),
     QkvWeight(&'a mut Option<Tensor>),
+    WaveQkv {
+        bias: &'a [f32],
+        features: &'a [f32],
+        geometry: &'a mut Option<Vec<f32>>,
+        weight: &'a mut Option<Tensor>,
+    },
     Router(
         &'a ProjectedRouter,
         &'a mut Option<RouterGradients>,
@@ -187,6 +193,7 @@ fn geometry_pullback(
             DecoderTarget::Lora
                 | DecoderTarget::Projection(_)
                 | DecoderTarget::QkvWeight(_)
+                | DecoderTarget::WaveQkv { .. }
                 | DecoderTarget::Router(..)
         ) {
             let input = batch.vjp_input(upstream.data())?;
@@ -727,6 +734,7 @@ impl NativeCausalLm {
         for index in (first_layer..self.config.layers).rev() {
             let input = checkpoints.pop().unwrap();
             let pair_bias = match &target {
+                DecoderTarget::WaveQkv { bias, .. } if index == first_layer => Some(*bias),
                 DecoderTarget::Router(router, ..) if index == first_layer => {
                     Some(router.mixture().output())
                 }
@@ -800,6 +808,7 @@ impl NativeCausalLm {
             || matches!(
                 target,
                 DecoderTarget::QkvWeight(_)
+                    | DecoderTarget::WaveQkv { .. }
                     | DecoderTarget::Router(_, _, Some(query_geometry::QueryTarget::Joint { .. }))
             )
             || matches!(target,DecoderTarget::Projection(p) if p.site()!=CausalLmProjectionSite::Output);
@@ -878,6 +887,19 @@ impl NativeCausalLm {
         let lag = self.key_lag_at(index);
         let [query, key, value] = &cache.qkv;
         let mut d_qkv = match target {
+            DecoderTarget::WaveQkv {
+                bias,
+                features,
+                geometry,
+                ..
+            } if index == first_layer => {
+                let (direct, gradient) =
+                    st_kernel_contracts::attention::linear_pair_attention_vjp_reference::<3>(
+                        spec, query, key, value, bias, features, &d_heads, lag,
+                    )?;
+                **geometry = Some(gradient);
+                direct
+            }
             DecoderTarget::Router(router, result, path) if index == first_layer => {
                 use query_geometry::QueryTarget;
                 let mix = router.mixture();
@@ -949,6 +971,7 @@ impl NativeCausalLm {
             shape,
         )?;
         if let DecoderTarget::QkvWeight(slot)
+        | DecoderTarget::WaveQkv { weight: slot, .. }
         | DecoderTarget::Router(
             _,
             _,
