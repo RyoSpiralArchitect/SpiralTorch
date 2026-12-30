@@ -1,6 +1,7 @@
 //! Bounded byte decoding shared by native and browser inference owners.
 use super::*;
 
+#[cfg(any(feature = "wgpu", test))]
 fn validate_lengths(
     mut lengths: impl ExactSizeIterator<Item = usize>,
     shape: &[usize],
@@ -21,7 +22,7 @@ fn validate_lengths(
     Ok(())
 }
 
-fn greedy(values: &[f32]) -> Result<u8> {
+pub(super) fn greedy(values: &[f32]) -> Result<u8> {
     if values.len() != 256 || values.iter().any(|v| !v.is_finite()) {
         return Err("generation requires 256 finite next-byte logits per row".into());
     }
@@ -51,6 +52,97 @@ pub struct ByteCorpusGeneration {
     generated_bytes: Vec<Vec<u8>>,
     next_logits_f32le_sha256: Vec<String>,
     serving: Option<ServingIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    council: Option<CouncilTrace>,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+#[derive(Serialize)]
+struct CouncilTrace {
+    config: ByteCouncilConfig,
+    adapter_sha256: String,
+    observations: String,
+    corrected_logits_f32le_sha256: Vec<String>,
+    raw_argmax_by_step: Vec<Vec<u8>>,
+    gain_by_step: Vec<Vec<f32>>,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+impl CouncilTrace {
+    fn new(model: &ByteCouncil, count: usize) -> Result<Self> {
+        Ok(Self {
+            config: model.config(),
+            observations: model.observations().to_string(),
+            adapter_sha256: format!("{:x}", Sha256::digest(model.to_bytes()?)),
+            corrected_logits_f32le_sha256: Vec::with_capacity(count),
+            raw_argmax_by_step: Vec::with_capacity(count),
+            gain_by_step: Vec::with_capacity(count),
+        })
+    }
+
+    fn choose(
+        &mut self,
+        model: &ByteCouncil,
+        windows: &[Vec<u8>],
+        values: &[f32],
+    ) -> Result<Vec<u8>> {
+        let batch_size = windows.len();
+        if !(1..=32).contains(&batch_size) || values.len() != batch_size * 256 {
+            return Err("invalid council batch dimensions".into());
+        }
+        let mut selected = Vec::with_capacity(batch_size);
+        let mut raw = Vec::with_capacity(batch_size);
+        let mut gains = Vec::with_capacity(batch_size);
+        let mut corrected = Sha256::new();
+        for (window, row) in windows.iter().zip(values.chunks_exact(256)) {
+            let decision = model.predict(window, row)?;
+            selected.push(decision.selected_byte);
+            raw.push(decision.raw_byte);
+            gains.push(decision.gain);
+            for value in decision.logits {
+                corrected.update(value.to_le_bytes());
+            }
+        }
+        self.corrected_logits_f32le_sha256
+            .push(format!("{:x}", corrected.finalize()));
+        self.raw_argmax_by_step.push(raw);
+        self.gain_by_step.push(gains);
+        Ok(selected)
+    }
+}
+
+// Select the complete batch before changing any window. The trace and
+// successive prompts must describe the same decisions, even on row errors.
+#[cfg(any(feature = "wgpu", test))]
+fn advance_windows(
+    windows: &mut [Vec<u8>],
+    outputs: &mut [Vec<u8>],
+    values: &[f32],
+    council: Option<(&ByteCouncil, &mut CouncilTrace)>,
+) -> Result<String> {
+    let count = windows.len();
+    let steps = windows.first().map_or(0, Vec::len);
+    validate_lengths(windows.iter().map(Vec::len), &[count, steps, 256], 1)?;
+    if outputs.len() != count || values.len() != count * 256 {
+        return Err("invalid generation batch dimensions".into());
+    }
+    let next = match council {
+        Some((model, record)) => record.choose(model, windows, values)?,
+        None => values
+            .chunks_exact(256)
+            .map(greedy)
+            .collect::<Result<Vec<_>>>()?,
+    };
+    let mut hash = Sha256::new();
+    for value in values {
+        hash.update(value.to_le_bytes());
+    }
+    for ((window, output), byte) in windows.iter_mut().zip(outputs).zip(next) {
+        output.push(byte);
+        window.rotate_left(1);
+        window[steps - 1] = byte;
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 #[cfg(feature = "wgpu")]
@@ -102,6 +194,70 @@ impl ResidentByteInference {
         prompts: &[Vec<u8>],
         max_new_bytes: usize,
     ) -> Result<ByteCorpusGeneration> {
+        self.run_generation(prompts, max_new_bytes, None).await
+    }
+
+    /// The same frozen model and sliding window with an explicit, read-only
+    /// council. This sidecar is not part of the serving gate or checkpoint.
+    pub async fn generate_with_council(
+        &mut self,
+        prompts: &[Vec<u8>],
+        max_new_bytes: usize,
+        council: &ByteCouncil,
+    ) -> Result<ByteCorpusGeneration> {
+        self.run_generation(prompts, max_new_bytes, Some(council))
+            .await
+    }
+
+    /// Uncorrected B*256 logits (batch-major, byte ID minor). Evaluate once
+    /// to train or compare multiple councils on identical, teacher-forced rows.
+    pub async fn next_byte_logits(&mut self, prompts: &[Vec<u8>]) -> Result<Vec<f32>> {
+        self.validate_generation(prompts.iter().map(Vec::len), 1)?;
+        self.read_next(prompts, self.attempted_revision()).await
+    }
+
+    async fn read_next(&mut self, windows: &[Vec<u8>], revision: u64) -> Result<Vec<f32>> {
+        let shape = self.input_layout().shape();
+        let [batch_size, steps] = [shape[0], shape[1]];
+        let padded: Vec<_> = windows
+            .iter()
+            .map(|row| {
+                let mut row = row.clone();
+                row.push(0); // Only a target placeholder; never an input.
+                row
+            })
+            .collect();
+        let rows: Vec<_> = padded.iter().map(Vec::as_slice).collect();
+        let host = ByteLmBatch::from_windows(&rows)?;
+        let batch = self.prepare_batch(&host)?;
+        let tagged = self.forward(&batch)?;
+        if tagged.artifact_id() != self.artifact_id()
+            || tagged.forward().parameter_revision() != revision
+        {
+            return Err("generation lost artifact/revision ownership".into());
+        }
+        // Map B*256 next-byte logits, not B*T*256 full-window logits.
+        let last = tagged.forward().prediction().select(1, steps - 1)?;
+        let snapshot = last.snapshot()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let values = snapshot.read()?;
+        #[cfg(target_arch = "wasm32")]
+        let values = snapshot.read_async().await?;
+        if values.len() != batch_size * 256 {
+            return Err("generation next-byte logit shape changed".into());
+        }
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err("generation requires 256 finite next-byte logits per row".into());
+        }
+        Ok(values)
+    }
+
+    async fn run_generation(
+        &mut self,
+        prompts: &[Vec<u8>],
+        max_new_bytes: usize,
+        council: Option<&ByteCouncil>,
+    ) -> Result<ByteCorpusGeneration> {
         self.validate_generation(prompts.iter().map(Vec::len), max_new_bytes)?;
         let shape = self.input_layout().shape();
         let [batch_size, steps] = [shape[0], shape[1]];
@@ -109,55 +265,32 @@ impl ResidentByteInference {
         let mut windows = prompts.to_vec();
         let mut generated = vec![Vec::with_capacity(max_new_bytes); batch_size];
         let mut hashes = Vec::with_capacity(max_new_bytes);
+        let mut trace = council
+            .map(|model| CouncilTrace::new(model, max_new_bytes))
+            .transpose()?;
         for _ in 0..max_new_bytes {
-            let padded: Vec<_> = windows
-                .iter()
-                .map(|row| {
-                    let mut row = row.clone();
-                    row.push(0); // Only a target placeholder; never an input.
-                    row
-                })
-                .collect();
-            let rows: Vec<_> = padded.iter().map(Vec::as_slice).collect();
-            let host = ByteLmBatch::from_windows(&rows)?;
-            let batch = self.prepare_batch(&host)?;
-            let tagged = self.forward(&batch)?;
-            if tagged.artifact_id() != self.artifact_id()
-                || tagged.forward().parameter_revision() != revision
-            {
-                return Err("generation lost artifact/revision ownership".into());
-            }
-            // Map B*256 next-byte logits, not B*T*256 full-window logits.
-            let last = tagged.forward().prediction().select(1, steps - 1)?;
-            let snapshot = last.snapshot()?;
-            #[cfg(not(target_arch = "wasm32"))]
-            let values = snapshot.read()?;
-            #[cfg(target_arch = "wasm32")]
-            let values = snapshot.read_async().await?;
-            if values.len() != batch_size * 256 {
-                return Err("generation next-byte logit shape changed".into());
-            }
-            let next = values
-                .chunks_exact(256)
-                .map(greedy)
-                .collect::<Result<Vec<_>>>()?;
-            let mut hash = Sha256::new();
-            for value in &values {
-                hash.update(value.to_le_bytes());
-            }
-            hashes.push(format!("{:x}", hash.finalize()));
-            for ((window, output), byte) in windows.iter_mut().zip(&mut generated).zip(next) {
-                output.push(byte);
-                window.rotate_left(1);
-                window[steps - 1] = byte;
-            }
+            let values = self.read_next(&windows, revision).await?;
+            hashes.push(advance_windows(
+                &mut windows,
+                &mut generated,
+                &values,
+                council.zip(trace.as_mut()),
+            )?);
         }
         Ok(ByteCorpusGeneration {
-            schema: "spiraltorch.byte_corpus.generation.v1",
+            schema: if council.is_some() {
+                "spiraltorch.byte_corpus.council_generation.v1"
+            } else {
+                "spiraltorch.byte_corpus.generation.v1"
+            },
             artifact_id: self.artifact_id().to_owned(),
             revision: revision.to_string(),
             policy: ByteCorpusInferencePolicy::FixedWindowFrozenV1,
-            decoding: "greedy_lowest_id_sliding_window.v1",
+            decoding: if council.is_some() {
+                "council_lowest_id_sliding_window.v1"
+            } else {
+                "greedy_lowest_id_sliding_window.v1"
+            },
             window_shape: [batch_size, steps],
             prompt_sha256: prompts
                 .iter()
@@ -166,6 +299,7 @@ impl ResidentByteInference {
             generated_bytes: generated,
             next_logits_f32le_sha256: hashes,
             serving: None,
+            council: trace,
         })
     }
 }

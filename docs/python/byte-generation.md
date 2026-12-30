@@ -49,6 +49,97 @@ readback and a new input upload per step. This is not a throughput improvement
 claim or an optimized streaming decoder. A synthetic target byte supports the
 existing batch layout; it is never used to select output or to report a loss.
 
+## Optional Byte Council (source build)
+
+The original greedy policy above is unchanged. For a separate, trainable
+last-byte correction, use `st.nn.ByteCouncil` (native `nn`, no GPU required).
+You can inspect it with fixed logits before connecting a decoder:
+
+```python
+import spiraltorch as st
+
+# The linear control keeps a trainable suffix voter. It is not raw greedy.
+c = st.nn.ByteCouncil(
+    roundtable=False, golden=False, desire=False, topos=False, blackcat=False,
+)
+history = b"log#a:0;log#b:0;put#a:1;skip#a:0;"
+changed, kept = history + b"ask#a:", history + b"ask#b:"
+row = [-16.0] * 256
+row[ord("0")], row[ord("1")] = 0.0, 0.001
+
+def answers(policy):
+    return bytes(policy.predict(p, row)["selected_byte"] for p in (changed, kept))
+
+assert answers(c) == b"00"
+report = c.observe(changed, row, ord("1"))  # one labelled update
+assert report["observations"] == 1
+saved = c.to_bytes()
+restored = st.nn.ByteCouncil.from_bytes(saved)
+assert answers(restored) == b"10"
+assert restored.to_bytes() == saved  # no feedback from predictions
+```
+
+In this constructed example, the visible suffix `#a:` has three completed
+continuations. Their preceding bytes (`g`, `t`, `p`) select shared weights.
+One label changes the vote for `#a:` while the single vote for `#b:` still wins.
+This tests mechanics, not language understanding or general retention. A
+different context can reuse a weight; there is no isolation guarantee.
+
+With defaults enabled, **Topos** transforms each gate, **Golden** blends the
+longest matches with one-byte transitions, and **Desire** penalizes frequent
+bytes. **BlackCat** chooses a correction gain (1, 0 or 2) by posterior mean,
+without sampling. Only `observe` updates the three arms, using the same
+pre-update evidence at every gain. Rewards use the log probability change
+directly: two huge reported losses can round to the same value and still
+produce different rewards. Rust uses the same pinned math functions and
+compensated sums for the reward and cross-entropy reductions on native and
+WASM. Restoring a saved posterior does not recompute the original reward.
+The gates always train at unit gain;
+**Roundtable** scales the above/here/beneath gradient bands before their
+shared update. Flags remove individual mechanisms, not the suffix voter.
+For example, switching off Golden disables blending but not the local
+transition feature used by BlackCat. Switching off Roundtable disables
+band weighting, not the rank plan for Golden. The council uses CPU baseline
+plans without global gradient, cached or environment DSL choices or
+external latency hints. A different saved rank-plan digest is rejected,
+not silently replaced. See [the WASM client](../wasm_byte_language_mlops.md#bounded-byte-correction)
+for moving the same adapter between Python and JavaScript.
+
+`predict` and `observe` consume one nonempty window of at most 512 bytes
+and a list or tuple of 256 finite raw logits. Targets are integer byte IDs,
+not decoded strings. Reports describe the decision **before** an update.
+The fixed-size v1 snapshot (1,429 bytes) records flags, the rank-plan digest,
+count, 257 gates, posterior statistics and a checksum. No raw examples or
+decoder weights are stored. Treat learned state as private; the checksum is
+not authentication. A mismatched rank plan is rejected, not silently rebuilt.
+
+For a WGPU artifact owner, use separate calibration and inference windows:
+
+```python
+import hashlib
+import json
+
+council = st.nn.ByteCouncil()
+rows = owner.next_byte_logits(calibration_prompts)  # one forward, B rows
+assert len(calibration_prompts) == len(labels) == len(rows)
+for prompt, logits, label in zip(calibration_prompts, rows, labels):
+    council.observe(prompt, logits, label)
+
+frozen = council.to_bytes()
+run = json.loads(owner.generate_with_council(prompts, council, max_new_bytes=8))
+assert run["council"]["adapter_sha256"] == hashlib.sha256(frozen).hexdigest()
+assert council.to_bytes() == frozen
+```
+
+The Rust equivalents are `ByteCouncil::{new,predict,observe,to_bytes,from_bytes}`
+and the async owner methods `next_byte_logits` (flat B*256) and
+`generate_with_council`. The latter returns
+`spiraltorch.byte_corpus.council_generation.v1`, including raw and corrected
+logit hashes, raw argmax and gain for each step. The raw logits follow the
+**corrected** prefix after a choice changes. For an independent uncorrected
+trajectory call `generate_greedy` separately. The adapter runs on the host;
+it has no serving-slot permit and is not part of the decoder checkpoint.
+
 ## Ownership And Output
 
 `spiraltorch.byte_corpus.generation.v1` includes the artifact ID, decimal revision,

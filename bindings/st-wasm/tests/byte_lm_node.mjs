@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import {runInNewContext} from 'node:vm';
+import {councilChecks, councilOwnerChecks} from './byte_lm_council.mjs';
 import {pathToFileURL} from 'node:url';
 import {assert, cpuChecks} from './byte_lm_boundaries.mjs';
 import {feedVjpCpuChecks} from './byte_lm_feed_vjp.mjs';
@@ -30,6 +32,15 @@ if (gpu) {
 assert((typeof M.ByteCorpusServingGate.prototype.bootstrapWebGpu === 'function') === gpu, 'gate feature mismatch');
 const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
 const checks = await cpuChecks(M, fixture);
+checks.push(await councilChecks(M, gpu));
+if (fixture.council) checks.push(await councilOwnerChecks(M, fixture.council));
+const council = new M.ByteCouncil();
+try {
+  const values = runInNewContext('new Float32Array(256)');
+  const window = Uint8Array.of(0, 255, 0);
+  assert(council.predictJson(window, values) === council.predictJson(window, new Float32Array(256)),
+    'cross-realm Float32Array changed scores');
+} finally { council.free(); }
 checks.push(await feedVjpCpuChecks(M, fixture, gpu));
 const selection = selectionMode === 'selection' || fixture.selection
   ? await selectionChecks(M, fixture.selection) : undefined;

@@ -51,9 +51,9 @@ mod boundary;
 mod calibration;
 mod clipping;
 mod comparison;
+mod council;
 mod embedding_probe;
 mod forward_diagnostic;
-#[cfg(any(feature = "wgpu", test))]
 mod generation;
 mod headwise;
 mod mixture;
@@ -72,6 +72,7 @@ pub use artifact::{ResidentByteInference, ResidentByteInferenceForward};
 #[cfg(feature = "wgpu")]
 pub use boundary::{ByteCorpusBoundaryObservation, ByteCorpusBoundarySegmentObservation};
 pub use calibration::{ByteCorpusBiasCalibration, ByteCorpusPreparedBiasStudy};
+pub use council::{ByteCouncil, ByteCouncilConfig, ByteCouncilDecision, ByteCouncilUpdate};
 #[cfg(feature = "wgpu")]
 pub use embedding_probe::{ByteEmbeddingObservation, ByteEmbeddingViews};
 pub use embedding_probe::{ByteEmbeddingProbe, ByteEmbeddingSelection};

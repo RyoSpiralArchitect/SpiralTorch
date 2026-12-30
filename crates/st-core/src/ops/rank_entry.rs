@@ -528,8 +528,51 @@ pub fn try_plan_rank_with_config(
     caps: DeviceCaps,
     execution_config: ExecutionConfig,
 ) -> Result<RankPlan, RankPlanError> {
+    try_plan_rank_using(
+        kind,
+        rows,
+        cols,
+        k,
+        caps,
+        execution_config,
+        unison::choose_unified_rank,
+    )
+}
+
+/// Use only the heuristic baseline, independent of global gradient telemetry,
+/// external latency advisors, environment DSL overrides and the runtime
+/// candidate cache. The policy's device, limits and provenance still apply.
+pub fn try_plan_baseline_rank_with_policy(
+    kind: RankKind,
+    rows: u32,
+    cols: u32,
+    k: u32,
+    policy: BackendPolicy,
+) -> Result<RankPlan, RankPlanError> {
+    let mut plan = try_plan_rank_using(
+        kind,
+        rows,
+        cols,
+        k,
+        policy.device_caps(),
+        policy.execution_config(),
+        unison::choose_baseline_rank,
+    )?;
+    plan.runtime_execution_plan_output_sha256 = policy.runtime_plan_output_sha256_hex();
+    Ok(plan)
+}
+
+fn try_plan_rank_using(
+    kind: RankKind,
+    rows: u32,
+    cols: u32,
+    k: u32,
+    caps: DeviceCaps,
+    execution_config: ExecutionConfig,
+    choose: impl FnOnce(u32, u32, u32, DeviceCaps, RankKind) -> Choice,
+) -> Result<RankPlan, RankPlanError> {
     validate_rank_request(rows, cols, k, caps)?;
-    let choice = unison::choose_unified_rank(rows, cols, k, caps, kind);
+    let choice = choose(rows, cols, k, caps, kind);
     let plan = RankPlan {
         kind,
         rows,

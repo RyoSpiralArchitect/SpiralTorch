@@ -149,6 +149,11 @@ pub struct DesireWeights {
 }
 
 impl DesireWeights {
+    /// The local part of Desire, independent of phase, temperature and global feedback.
+    pub(crate) fn repression_cost(&self, field: &RepressionField, token: usize) -> f32 {
+        self.lambda * field.value(token)
+    }
+
     pub fn new(alpha: f32, beta: f32, gamma: f32, lambda: f32) -> Self {
         Self {
             alpha: alpha.max(0.0),
@@ -494,7 +499,6 @@ impl DesireLagrangian {
         for (pos, &token) in active.iter().enumerate() {
             let log_syn = self.geometry.log_syn(previous_token, token);
             let log_par = self.geometry.log_par(previous_token, token);
-            let repression = self.repression.value(token);
             let g = self.semantics.expectation(token, &concepts);
             let bias = self.desire_bias.get(token).copied().unwrap_or(0.0);
             let phase_bias = match phase {
@@ -503,7 +507,7 @@ impl DesireLagrangian {
                 DesirePhase::Integration => (weights.alpha + weights.gamma) * bias,
             };
             let adjustment = weights.alpha * log_syn + weights.beta * log_par
-                - weights.lambda * repression
+                - weights.repression_cost(&self.repression, token)
                 + weights.gamma * g
                 + schrodinger[token]
                 + phase_bias;

@@ -11214,6 +11214,7 @@ fn register_impl(py: Python<'_>, parent: &Bound<PyModule>) -> PyResult<()> {
             "BYTE_CORPUS_FEED_VJP_MAX_BYTES",
             "BYTE_CORPUS_GEOMETRY_VJP_MAX_BYTES",
             "ByteCorpusStudy",
+            "ByteCouncil",
             "ByteCorpusModelArtifact",
             "ResidentByteInference",
             "ByteCorpusServingGate",

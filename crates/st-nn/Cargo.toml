@@ -45,7 +45,10 @@ safetensors = { version = "=0.8.0", default-features = false, features = ["alloc
 half = { version = "2", default-features = false }
 bincode = "1"
 thiserror = "2"
+num-bigint = "0.4.8"
 num-complex = "0.4"
+num-rational = "0.4.2"
+num-traits = "0.2.19"
 nalgebra = "0.32"
 # Scheduler restart uses the same cosine implementation on native and wasm32.
 libm = "=0.2.16"
