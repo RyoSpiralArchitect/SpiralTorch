@@ -4,6 +4,7 @@ use serde_json::Value;
 use st_core::runtime::zspace_repetition_objective::{
     zspace_repetition_objective_control, ZSpaceRepetitionObjectiveRequest,
 };
+use st_core::runtime::zspace_repetition_scope::ZSpaceRepetitionScopeRequest;
 use st_core::runtime::zspace_repetition_unlikelihood::{
     plan_zspace_repetition_unlikelihood, validate_zspace_repetition_unlikelihood_value,
     ZSpaceRepetitionUnlikelihoodError, ZSpaceRepetitionUnlikelihoodRequest,
@@ -156,6 +157,34 @@ pub fn validate_zspace_repetition_unlikelihood_plan_object(
     let plan = plan_from_value(plan).map_err(js_error)?;
     let plan = validate_zspace_repetition_unlikelihood_plan_value(plan).map_err(js_error)?;
     to_json_compatible_js(&plan)
+}
+
+pub fn zspace_repetition_scope_value(value: Value) -> Result<Value, String> {
+    let request = ZSpaceRepetitionScopeRequest::from_value(value)?;
+    let scope = request.select().map_err(|error| error.to_string())?;
+    serde_json::to_value(scope).map_err(|error| error.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = zspaceRepetitionScopeJson)]
+pub fn zspace_repetition_scope_json(request_json: &JsString) -> Result<String, JsValue> {
+    let input = bounded_json_string_from_js(
+        request_json,
+        ZSPACE_REPETITION_UNLIKELIHOOD_MAX_INGRESS_BYTES,
+        "repetition scope JSON",
+    )?;
+    let value = bounded_json_value(&input, "repetition scope").map_err(js_error)?;
+    let result = zspace_repetition_scope_value(value).map_err(js_error)?;
+    serde_json::to_string(&result).map_err(js_error)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = zspaceRepetitionScopeObject)]
+pub fn zspace_repetition_scope_object(request: &JsValue) -> Result<JsValue, JsValue> {
+    let request = snapshot_repetition_js_value(request, "repetition scope")?;
+    let value = serde_wasm_bindgen::from_value::<Value>(request).map_err(js_error)?;
+    let scope = zspace_repetition_scope_value(value).map_err(js_error)?;
+    to_json_compatible_js(&scope)
 }
 
 pub fn zspace_repetition_objective_control_value(request: Value) -> Result<Value, String> {
@@ -433,10 +462,56 @@ mod tests {
     }
 
     #[test]
+    fn wasm_repetition_scope_is_the_rust_selection_not_a_caller_plan() {
+        let mut input = json!({
+            "request": request(),
+            "filter": {"kind":"exempt_target", "token_id":4},
+            "normalization": "original_active"
+        });
+        let scoped = zspace_repetition_scope_value(input.clone()).unwrap();
+        assert_eq!(scoped["denominator"], 1);
+        assert_eq!(scoped["active_position_count"], 0);
+        assert_eq!(scoped["mean_scale"], 0.);
+        assert_eq!(scoped["positions"], json!([]));
+        input["filter"] = json!({"kind":"target_mask","penalty_mask":[[false, false, false, false, false, true]]});
+        let scoped = zspace_repetition_scope_value(input.clone()).unwrap();
+        assert_eq!(scoped["positions"][0]["target_index"], 5);
+        assert_eq!(scoped["positions"][0]["candidates"][0]["token_id"], 3);
+        input["positions"] = json!([]);
+        assert!(zspace_repetition_scope_value(input).is_err());
+        assert!(zspace_repetition_scope_value(json!({
+            "request":over_budget_request(), "normalization":"original_active",
+            "filter":{"kind":"exempt_target","token_id":0}
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn wasm_repetition_scope_cannot_mask_away_a_budget_error() {
+        for request in [over_budget_request(), materialization_heavy_request()] {
+            let mask = request
+                .sequences
+                .iter()
+                .map(|s| vec![false; s.token_ids.len()])
+                .collect::<Vec<_>>();
+            let expected = zspace_repetition_unlikelihood_plan_value(request.clone()).unwrap_err();
+            let result = zspace_repetition_scope_value(json!({
+                "request": request, "normalization":"original_active",
+                "filter":{"kind":"target_mask","penalty_mask":mask}
+            }))
+            .unwrap_err();
+            assert_eq!(result, expected.to_string());
+        }
+    }
+
+    #[test]
     fn wasm_repetition_types_declare_the_complete_surface() {
         let declarations = include_str!("../types/spiraltorch-wasm.d.ts");
 
         for symbol in [
+            "ZSpaceRepetitionScopeRequest",
+            "zspaceRepetitionScopeJson",
+            "zspaceRepetitionScopeObject",
             "ZSpaceRepetitionUnlikelihoodRequest",
             "ZSpaceRepetitionUnlikelihoodPlan",
             "zspaceRepetitionUnlikelihoodPlanJson",

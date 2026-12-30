@@ -1,5 +1,10 @@
 use super::{finite, score, validate_inputs, AttentionError, AttentionMask, AttentionSpec};
 use crate::compensated::Sum;
+mod retained;
+mod rounding;
+mod rows;
+use rounding::Ratios;
+use rows::{narrow, zeros, Acc};
 
 /// Gradients have the exact input shapes; absent biases have no gradient buffer.
 #[derive(Clone, Debug)]
@@ -16,6 +21,13 @@ pub struct AttentionGradients {
 /// normalization and gradient accumulation use f64 before checked f32 output.
 /// This is an algebraic derivative, not differentiation of floating-point
 /// rounding. It uses O(K) row scratch, no retained quadratic probability matrix.
+/// In the rare case of an unresolved f32 rounding boundary, exact rational
+/// replay groups contributions by reduced denominator (at most 1,024 distinct
+/// keys and 262,144 denominator bits per lane). Each denominator and the
+/// combined reduced denominator are limited to 65,536 bits. A replay pass
+/// across all output lanes allows at most 262,144 denominator buckets and
+/// 33,554,432 denominator bits in total. Exceeding any of
+/// these limits returns Overflow, never a silently rounded approximation.
 pub fn attention_vjp_reference(
     spec: AttentionSpec,
     query: &[f32],
@@ -67,12 +79,99 @@ pub fn routed_attention_vjp_reference(
         upstream,
         lag,
     )?;
-    let mut precise = vec![0.; pair_bias.len()];
+    let mut precise = zeros::<f64>(pair_bias.len())?;
     let gradients = scores.visit_with_qkv(|s| {
         precise[s.row * spec.keys() + s.slot] = s.derivative;
         Ok(())
     })?;
     Ok((gradients, precise))
+}
+
+/// Score bias with a small fixed basis shared across heads. For a supplied
+/// bias [B,H,Q,K] and basis [B,Q,K,N], differentiate the coefficients [H,N]
+/// alongside QKV. Basis coordinates belong to attended slots, not lagged keys.
+/// The caller provides the exact bias from its forward pass. The result
+/// contains the Q/K/V gradients and one coefficient gradient per head and
+/// basis column, not the per-slot `pair_bias` gradient. All axes must be
+/// nonempty, with `1 <= N <= 64` and `H * N <= 2^20`. The same rational
+/// replay limit as [`attention_vjp_reference`] applies.
+///
+/// Unlike materializing a matrix of score adjoints, this reduces each row's
+/// expanded numerator before division. Slot zero is always visible. Subtract
+/// its features algebraically: a constant logit shift is a null direction.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_pair_attention_vjp_reference<const N: usize>(
+    spec: AttentionSpec,
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    pair_bias: &[f32],
+    features: &[f32],
+    upstream: &[f32],
+    lag: usize,
+) -> Result<(AttentionGradients, Vec<f32>), AttentionError> {
+    let [batch, heads, queries, _] = spec.query_shape();
+    if batch == 0 || heads == 0 || queries == 0 || !(1..=64).contains(&N) {
+        return Err(AttentionError::Shape);
+    }
+    let keys = spec.keys();
+    let parameters = super::product(&[heads, N])?;
+    if parameters > 1 << 20 || features.len() != super::product(&[batch, queries, keys, N])? {
+        return Err(AttentionError::Length);
+    }
+    let scores = ScorePullback::new(
+        spec,
+        query,
+        key,
+        value,
+        None,
+        Some(pair_bias),
+        upstream,
+        lag,
+    )?;
+    if !features.iter().all(|v| v.is_finite()) {
+        return Err(AttentionError::NonFinite);
+    }
+    let mut total = zeros::<Ratios>(parameters)?;
+    let mut budget = rounding::ReplayBudget::default();
+    let mut row = vec![Sum::default(); N];
+    let mut contract = |s: ScoreDerivative<'_>, totals: &mut [Ratios], replay: bool| {
+        let context = s.row / queries;
+        let head = context % heads;
+        let offset = ((context / heads) * queries + s.row % queries) * keys * N;
+        for (j, acc) in row.iter_mut().enumerate() {
+            let coefficient = &mut totals[head * N + j];
+            if replay && !coefficient.replaying() {
+                continue;
+            }
+            let origin = features[offset + j];
+            let x = features[offset + s.slot * N + j];
+            if x != origin {
+                acc.add_scaled(s.numerator, f64::from(x));
+                acc.add_scaled(s.numerator, -f64::from(origin));
+            }
+            if s.last_visible {
+                coefficient.add(&mut budget, acc, s.square, s.raw, |raw| {
+                    raw.contract(|k| features[offset + k * N + j])
+                })?;
+                acc.clear();
+            }
+        }
+        Ok(())
+    };
+    let direct = scores.visit_with_qkv(|s| contract(s, &mut total, false))?;
+    let mut replay = false;
+    for sum in &mut total {
+        replay |= sum.prepare();
+    }
+    if replay {
+        scores.visit::<true>(|s| contract(s, &mut total, true))?;
+    }
+    let weights = total
+        .into_iter()
+        .map(|s| finite(s.finish()?))
+        .collect::<Result<_, _>>()?;
+    Ok((direct, weights))
 }
 
 fn qkv_pullback<const ROUTED: bool>(
@@ -89,80 +188,99 @@ fn qkv_pullback<const ROUTED: bool>(
         upstream,
         lag,
     } = scores;
-    // Each key/value can receive many query rows. Retain the low part
-    // of their sum without allocating an expansion per output element.
-    #[derive(Clone, Copy, Default)]
-    struct Acc(f64, f64);
-    impl Acc {
-        fn add(&mut self, term: f64) {
-            let sum = self.0 + term;
-            self.1 += if self.0.abs() >= term.abs() {
-                (self.0 - sum) + term
-            } else {
-                (term - sum) + self.0
-            };
-            self.0 = sum;
-        }
-    }
-    let mut dq = vec![0.0_f32; query.len()];
-    let mut dk = vec![Acc::default(); key.len()];
-    let mut dv = vec![Acc::default(); value.len()];
-    let mut dz = z_bias.map(|v| vec![Acc::default(); v.len()]);
+    let d = spec.head_dim();
+    rows::check_workspace(
+        spec.keys(),
+        d,
+        key.len(),
+        !query.is_empty(),
+        isize::MAX as usize,
+    )?;
+    let mut dk = zeros::<Acc>(key.len())?;
+    let mut dv = zeros::<Acc>(value.len())?;
+    let mut dz = z_bias.map(|v| zeros::<Acc>(v.len())).transpose()?;
+    let mut dq = zeros::<f32>(query.len())?;
     let mut dpair = pair_bias
         .filter(|_| !ROUTED)
-        .map(|v| vec![0.0_f32; v.len()]);
-    let d = spec.head_dim();
-    let mut row_query = Vec::<Sum>::new();
+        .map(|v| zeros::<f32>(v.len()))
+        .transpose()?;
+    let mut row_query = zeros::<Sum>(if query.is_empty() { 0 } else { d })?;
     let mut repeated_key = Sum::default();
     scores.visit::<true>(|s| {
         let ds = s.derivative;
-        let source = s.key_row - s.slot.min(lag);
-        let scale = f64::from(spec.scale());
-        // Every slot contributes to one query. Dividing each contribution
-        // separately can leave a large false dQ when identical keys cancel.
-        if row_query.is_empty() {
-            row_query.resize_with(d, Sum::default);
-        }
-        for (i, acc) in row_query.iter_mut().enumerate() {
-            acc.add_scaled(s.numerator, f64::from(key[source * d + i]));
-            if s.last_visible {
-                dq[s.row * d + i] = finite((scale * acc.total() / s.denominator) as f32)?;
-                acc.clear();
+        // A shared key adds the same score to every visible slot. Its
+        // derivative vanishes before contraction, even for tiny masses.
+        if !s.one_source {
+            let source = s.key_row - s.slot.min(lag);
+            let scale = f64::from(spec.scale());
+            // Every slot contributes to one query. Dividing each contribution
+            // separately can leave a large false dQ when identical keys cancel.
+            for (i, acc) in row_query.iter_mut().enumerate() {
+                acc.add_scaled(s.numerator, f64::from(key[source * d + i]));
+                if s.last_visible {
+                    let estimate = scale * acc.total() / s.denominator;
+                    dq[s.row * d + i] = finite(rounding::single(
+                        acc,
+                        scale,
+                        s.square,
+                        estimate,
+                        s.raw,
+                        |raw| {
+                            let start = s.key_row - s.slot;
+                            raw.contract(|k| key[(start + k.saturating_sub(lag)) * d + i])
+                        },
+                    ))?;
+                    acc.clear();
+                }
             }
-        }
-        // With lag, slots 0..=lag all contribute to key zero.
-        let dk_score = if lag != 0 && s.slot <= lag {
-            repeated_key.add_scaled(s.numerator, 1.);
-            if s.slot == lag || s.last_visible {
-                let reduced = repeated_key.total() / s.denominator;
-                repeated_key.clear();
-                reduced
+            // With lag, slots 0..=lag all contribute to key zero.
+            let dk_score = if lag != 0 && s.slot <= lag {
+                repeated_key.add_scaled(s.numerator, 1.);
+                if s.slot == lag || s.last_visible {
+                    let reduced = repeated_key.total() / s.denominator;
+                    repeated_key.clear();
+                    reduced
+                } else {
+                    0.
+                }
             } else {
-                0.
+                ds
+            };
+            if s.slot >= lag {
+                let scaled = scale * dk_score;
+                for i in 0..d {
+                    let x = f64::from(query[s.row * d + i]);
+                    let contribution = scaled * x;
+                    // A shared key's quotient can be tiny after cancellation
+                    // even if all the individual masses were well scaled.
+                    // Screen both products before +0 can erase their sign.
+                    let underflow = dk_score != 0.
+                        && x != 0.
+                        && (scaled.abs() < f64::MIN_POSITIVE
+                            || contribution.abs() < f64::MIN_POSITIVE);
+                    dk[source * d + i].add_score(contribution, s.raw.is_some() || underflow);
+                }
             }
-        } else {
-            ds
-        };
+        }
         for i in 0..d {
-            dk[source * d + i].add(scale * dk_score * f64::from(query[s.row * d + i]));
-            dv[s.key_row * d + i].add(s.probability * f64::from(upstream[s.row * d + i]));
+            dv[s.key_row * d + i].add_value(s.mass, s.probability, upstream[s.row * d + i]);
         }
         if let Some(values) = &mut dz {
-            values[s.key_row].add(ds);
+            values[s.key_row].add_score(ds, s.raw.is_some());
         }
         if ROUTED {
             route(s)?;
         } else if let Some(values) = &mut dpair {
-            values[s.row * spec.keys() + s.slot] = finite(ds as f32)?;
+            values[s.row * spec.keys() + s.slot] = finite(s.narrow())?;
         }
         Ok(())
     })?;
-    fn narrow(values: Vec<Acc>) -> Result<Vec<f32>, AttentionError> {
-        values
-            .into_iter()
-            .map(|v| finite((v.0 + v.1) as f32))
-            .collect()
-    }
+    rows::refine(
+        scores,
+        &mut dk,
+        &mut dv,
+        dz.as_deref_mut().unwrap_or_default(),
+    )?;
     Ok(AttentionGradients {
         query: dq,
         key: narrow(dk)?,
@@ -198,12 +316,13 @@ pub fn attention_key_lag_pair_vjp_reference(
     )?;
     let mut pair = vec![0.; pair_bias.len()];
     scores.visit::<false>(|s| {
-        pair[s.row * spec.keys() + s.slot] = finite(s.derivative as f32)?;
+        pair[s.row * spec.keys() + s.slot] = finite(s.narrow())?;
         Ok(())
     })?;
     Ok(pair)
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ScorePullback<'a> {
     spec: AttentionSpec,
     query: &'a [f32],
@@ -219,12 +338,30 @@ pub(crate) struct ScoreDerivative<'a> {
     pub row: usize,
     pub slot: usize,
     pub last_visible: bool,
+    one_source: bool,
     key_row: usize,
     probability: f64,
+    mass: f64,
+    raw: Option<&'a retained::RawRow<'a>>,
+    normalizer: &'a Sum,
+    square: &'a Sum,
     // Share the scalar across consumers, retaining the expansion for contractions.
     pub derivative: f64,
     pub numerator: &'a Sum,
     pub denominator: f64,
+}
+
+impl ScoreDerivative<'_> {
+    fn narrow(&self) -> f32 {
+        rounding::single(
+            self.numerator,
+            1.,
+            self.square,
+            self.derivative,
+            self.raw,
+            |raw| raw.slot(self.slot),
+        )
+    }
 }
 
 impl<'a> ScorePullback<'a> {
@@ -292,14 +429,15 @@ impl<'a> ScorePullback<'a> {
         if query.is_empty() {
             return Ok(());
         }
-        let mut masses = vec![0.; spec.keys()];
+        let mut masses = zeros::<f64>(spec.keys())?;
         let mut dots = if CONTRACT_KEYS {
             Vec::new()
         } else {
-            vec![0.; spec.keys()]
+            zeros::<f64>(spec.keys())?
         };
         let mut dot = Sum::default();
         let mut z = Sum::default();
+        let mut square = Sum::default();
         let mut weighted = Sum::default();
         let mut centered = Sum::default();
         let mut numerator = Sum::default();
@@ -333,15 +471,22 @@ impl<'a> ScorePullback<'a> {
                     })
                 };
                 let mut total = 0.;
+                let mut tiny_mass = false;
                 for e in &mut masses[..visible] {
                     *e = super::adjoint_exp(*e - maximum);
                     total += *e;
+                    // At most two masses and four f32 operands enter a
+                    // product. Above 2^-180 its lowest possible bit is
+                    // -2*(180+52)-4*149 = -1060, within binary64.
+                    tiny_mass |= *e > 0. && *e < 2f64.powi(-180);
                 }
                 // Keep the ordinary f64 VJP for well-separated scalar
                 // derivatives. If subtraction risks losing f32 precision,
                 // recompute the whole row with expansions. A router contracts
                 // across keys, so local separation is never sufficient there.
-                if !CONTRACT_KEYS {
+                // A separated dot cannot protect the sign of a product
+                // that underflows. Retain tiny masses for pair-only VJPs too.
+                if !CONTRACT_KEYS && !tiny_mass {
                     let mut center = 0.;
                     let mut magnitude = 0f64;
                     for (k, &e) in masses[..visible].iter().enumerate() {
@@ -361,8 +506,19 @@ impl<'a> ScorePullback<'a> {
                         * (4. * f64::EPSILON / f64::from(f32::EPSILON));
                     if visible == 1
                         || magnitude == 0.
-                        || dots[..visible].iter().all(|x| (x - center).abs() > guard)
+                        || dots[..visible].iter().zip(&masses).all(|(&x, &mass)| {
+                            let p = mass / total;
+                            (x - center).abs() > guard
+                                && !rounding::near_boundary(
+                                    p * (x - center),
+                                    p * guard * f64::from(f32::EPSILON),
+                                )
+                        })
                     {
+                        z.clear();
+                        z.add(total);
+                        square.clear();
+                        square.add(1.);
                         for (k, &e) in masses[..visible].iter().enumerate() {
                             let probability = e / total;
                             numerator.clear();
@@ -371,8 +527,13 @@ impl<'a> ScorePullback<'a> {
                                 row,
                                 slot: k,
                                 last_visible: k + 1 == visible,
+                                one_source: visible.saturating_sub(1) <= lag,
                                 key_row: slot_start + k,
                                 probability,
+                                mass: e,
+                                raw: None,
+                                normalizer: &z,
+                                square: &square,
                                 derivative: numerator.total(),
                                 numerator: &numerator,
                                 denominator: 1.,
@@ -391,7 +552,19 @@ impl<'a> ScorePullback<'a> {
                     }
                     weighted.add_scaled(&dot, e);
                 }
-                let denominator = z.total().powi(2);
+                let raw = tiny_mass
+                    .then(|| {
+                        retained::RawRow::new(
+                            &masses[..visible],
+                            &upstream[row * d..(row + 1) * d],
+                            &value[slot_start * d..(slot_start + visible) * d],
+                        )
+                    })
+                    .transpose()?;
+                let normalizer = z.total();
+                square.clear();
+                square.add_product(&z, &z);
+                let denominator = square.total();
                 for (k, &e) in masses[..visible].iter().enumerate() {
                     dot.clear();
                     for term in terms(k) {
@@ -406,8 +579,13 @@ impl<'a> ScorePullback<'a> {
                         row,
                         slot: k,
                         last_visible: k + 1 == visible,
+                        one_source: visible.saturating_sub(1) <= lag,
                         key_row: slot_start + k,
-                        probability: e / total,
+                        probability: e / normalizer,
+                        mass: e,
+                        raw: raw.as_ref(),
+                        normalizer: &z,
+                        square: &square,
                         derivative: numerator.total() / denominator,
                         numerator: &numerator,
                         denominator,

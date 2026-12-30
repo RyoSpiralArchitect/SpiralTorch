@@ -302,6 +302,7 @@ pub use session::{
     CausalLmSessionWindowPolicy, CausalLmTrainingSessionConfig, CausalLmTrainingSessionResume,
     CausalLmTrainingSessionStep, NativeCausalLmTrainingPrefixCache, NativeCausalLmTrainingSession,
 };
+pub use st_core::runtime::zspace_repetition_scope::RepetitionNormalization;
 pub use st_tensor::classification::{
     ContextTokenPreference, DeclaredRivalReport, DeclaredRivalRow, DeclaredSetNll,
     RivalCrossEntropy, RivalCrossEntropyReport, TargetClassScore, MAX_DECLARED_RIVAL_IDS,

@@ -184,6 +184,13 @@ pub struct CausalLmTrainingStep {
     pub repetition_loss: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repetition_positions: Option<u64>,
+    /// V2 only. V1 always divides by repetition_positions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repetition_denominator: Option<u64>,
+    /// Full V2 recipe so a standalone step distinguishes exemptions and weighting.
+    /// V1 is left out to preserve its historical serialized representation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repetition_recipe: Option<CausalLmRepetition>,
     pub pre_geometry_artifact_id: String,
     pub post_geometry_artifact_id: String,
 }
@@ -520,6 +527,10 @@ impl NativeCausalLmTrainer {
                 Ok(())
             },
         )?;
+        let repetition_recipe = self
+            .config
+            .repetition
+            .filter(|r| matches!(r, CausalLmRepetition::NativeV2 { .. }));
         let report = CausalLmTrainingStep {
             update: self.updates + 1,
             epoch: self.epoch(),
@@ -536,6 +547,8 @@ impl NativeCausalLmTrainer {
                 .config
                 .repetition
                 .map(|_| accumulator.repetition_positions()),
+            repetition_denominator: repetition_recipe.map(|_| accumulator.repetition_denominator()),
+            repetition_recipe,
             pre_geometry_artifact_id: self.model.geometry_artifact_id().unwrap().into(),
             post_geometry_artifact_id: model.geometry_artifact_id().unwrap().into(),
         };

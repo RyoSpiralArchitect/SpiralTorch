@@ -207,7 +207,7 @@ impl NativeCausalLm {
         let hidden = self.decode_hidden(&prepared.input, prepared.shape)?;
         let (logits, causal) = self.causal_readout(hidden, &prepared)?;
         if let Some(repetition) = prepared.repetition {
-            let (loss, _, _) = repetition.loss_gradient(
+            let super::repetition::RepetitionLoss { loss, .. } = repetition.loss_gradient(
                 &logits,
                 prepared.selected_rows.as_deref(),
                 prepared.shape[1],

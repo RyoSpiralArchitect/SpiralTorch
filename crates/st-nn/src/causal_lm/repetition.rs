@@ -1,11 +1,15 @@
-//! Native objective v1: canonical history matching, native deterministic proposals.
+//! Native repetition objectives: canonical matching, deterministic proposals.
 use super::*;
+use st_core::runtime::zspace_repetition_scope::{
+    select_scoped_repetition_candidates, RepetitionFilter,
+};
 use st_core::runtime::zspace_repetition_unlikelihood::{
     admit_repetition_unlikelihood_request, select_repetition_unlikelihood_candidates,
     ZSpaceRepetitionUnlikelihoodCandidateSource as Source,
     ZSpaceRepetitionUnlikelihoodConfig as Config, ZSpaceRepetitionUnlikelihoodRequest as Request,
     ZSpaceRepetitionUnlikelihoodSequence as Sequence,
     ZSPACE_REPETITION_UNLIKELIHOOD_MAX_MATERIALIZED_PLAN_BYTES as MAX_BYTES,
+    ZSPACE_REPETITION_UNLIKELIHOOD_MAX_SAFE_INTEGER,
     ZSPACE_REPETITION_UNLIKELIHOOD_MAX_SEQUENCES as MAX_SEQUENCES,
     ZSPACE_REPETITION_UNLIKELIHOOD_MAX_TOKENS_PER_SEQUENCE as MAX_SEQUENCE,
     ZSPACE_REPETITION_UNLIKELIHOOD_MAX_TOTAL_TOKENS as MAX_TOKENS,
@@ -19,17 +23,31 @@ use st_tensor::UnlikelihoodPosition;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CausalLmRepetition {
-    NativeV1 { config: Config },
+    NativeV1 {
+        config: Config,
+    },
+    /// Omit the negative term at occurrences of a gold token (e.g. EOS).
+    /// Keeps that token supervised, in the history and eligible as a negative
+    /// candidate at other targets. No EOS token is inferred.
+    NativeV2 {
+        config: Config,
+        exempt_target_token_id: u64,
+        normalization: RepetitionNormalization,
+    },
 }
 
 impl CausalLmRepetition {
     pub fn config(self) -> Config {
         match self {
-            Self::NativeV1 { config } => config,
+            Self::NativeV1 { config } | Self::NativeV2 { config, .. } => config,
         }
     }
     pub fn validate(self) -> CausalLmResult<()> {
         self.config().validate()?;
+        if matches!(self, Self::NativeV2 { exempt_target_token_id, .. } if exempt_target_token_id > ZSPACE_REPETITION_UNLIKELIHOOD_MAX_SAFE_INTEGER)
+        {
+            return Err("native repetition exempt target exceeds portable integer limit".into());
+        }
         Ok(())
     }
     fn top_k(self) -> Option<usize> {
@@ -41,6 +59,10 @@ impl CausalLmRepetition {
     }
     pub(super) fn admit_shape(self, shape: [usize; 2], vocabulary: usize) -> CausalLmResult<()> {
         self.validate()?;
+        if matches!(self, Self::NativeV2 { exempt_target_token_id, .. } if exempt_target_token_id >= vocabulary as u64)
+        {
+            return Err("native repetition exempt target outside vocabulary".into());
+        }
         if shape[0] == 0 || shape[0] > MAX_SEQUENCES || shape[1] > MAX_SEQUENCE {
             return Err("native repetition window exceeds sequence limits".into());
         }
@@ -61,6 +83,14 @@ impl CausalLmRepetition {
 
 pub(super) struct RepetitionWindow {
     request: Request,
+    recipe: CausalLmRepetition,
+}
+
+pub(super) struct RepetitionLoss {
+    pub loss: f32,
+    pub gradient: Tensor,
+    pub active_positions: usize,
+    pub denominator: usize,
 }
 
 impl RepetitionWindow {
@@ -115,7 +145,7 @@ impl RepetitionWindow {
             sequences,
         };
         admit_repetition_unlikelihood_request(&request)?;
-        Ok(Some(Self { request }))
+        Ok(Some(Self { request, recipe }))
     }
 
     pub fn loss_gradient(
@@ -123,7 +153,7 @@ impl RepetitionWindow {
         logits: &Tensor,
         selected_rows: Option<&[usize]>,
         steps: usize,
-    ) -> CausalLmResult<(f32, Tensor, usize)> {
+    ) -> CausalLmResult<RepetitionLoss> {
         let index = |flat: usize| -> CausalLmResult<usize> {
             match selected_rows {
                 Some(rows) => rows
@@ -161,7 +191,26 @@ impl RepetitionWindow {
                 }
             }
         }
-        let (positions, _) = select_repetition_unlikelihood_candidates(&self.request)?;
+        let (positions, denominator) = match self.recipe {
+            CausalLmRepetition::NativeV1 { .. } => {
+                let (positions, stats) = select_repetition_unlikelihood_candidates(&self.request)?;
+                (positions, stats.active_position_count)
+            }
+            CausalLmRepetition::NativeV2 {
+                exempt_target_token_id,
+                normalization,
+                ..
+            } => {
+                let scope = select_scoped_repetition_candidates(
+                    &self.request,
+                    &RepetitionFilter::ExemptTarget {
+                        token_id: exempt_target_token_id,
+                    },
+                    normalization,
+                )?;
+                (scope.positions, scope.denominator)
+            }
+        };
         let positions = positions
             .into_iter()
             .map(|p| {
@@ -171,8 +220,14 @@ impl RepetitionWindow {
                 })
             })
             .collect::<CausalLmResult<Vec<_>>>()?;
-        let (loss, gradient) = logits.unlikelihood_with_logits(&positions, EPSILON)?;
-        Ok((loss, gradient, positions.len()))
+        let (loss, gradient) =
+            logits.unlikelihood_with_logits_normalized(&positions, EPSILON, denominator)?;
+        Ok(RepetitionLoss {
+            loss,
+            gradient,
+            active_positions: positions.len(),
+            denominator,
+        })
     }
 }
 
@@ -201,7 +256,13 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            let (loss, grad, positions) = window.loss_gradient(&logits, None, 1).unwrap();
+            let RepetitionLoss {
+                loss,
+                gradient: grad,
+                active_positions: positions,
+                denominator,
+            } = window.loss_gradient(&logits, None, 1).unwrap();
+            assert_eq!(denominator, expected);
             assert_eq!(positions, expected);
             if expected == 1 {
                 assert!((loss - (4f32 / 3.).ln()).abs() < 1e-7);
@@ -222,7 +283,13 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let (loss, grad, positions) = window.loss_gradient(&logits, Some(&[4]), 5).unwrap();
+        let RepetitionLoss {
+            loss,
+            gradient: grad,
+            active_positions: positions,
+            denominator,
+        } = window.loss_gradient(&logits, Some(&[4]), 5).unwrap();
+        assert_eq!(denominator, positions);
         assert_eq!(positions, 1);
         assert!((loss - (4f32 / 3.).ln()).abs() < 1e-7);
         assert_eq!(grad.data()[2], 0.25);

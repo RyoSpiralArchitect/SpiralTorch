@@ -55,8 +55,77 @@ impl Sum {
         self.add(a.mul_add(b, -product));
     }
 
+    pub(crate) fn terms(&self) -> impl Iterator<Item = f64> + '_ {
+        self.partials.iter().copied()
+    }
+
+    pub(crate) fn sign(&self) -> std::cmp::Ordering {
+        self.partials
+            .last()
+            .copied()
+            .unwrap_or_default()
+            .partial_cmp(&0.)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }
+
     pub(crate) fn total(&self) -> f64 {
         self.partials.iter().sum()
+    }
+
+    /// Add a row numerator divided by a positive softmax normalizer (or
+    /// its square). Feeding only the rounded quotient to a compensated
+    /// sum loses the division remainder *before* later rows can cancel.
+    /// Returns true if there may be an unrepresented division residual.
+    pub(crate) fn add_quotient(&mut self, numerator: &Self, denominator: &Self) -> bool {
+        if numerator.partials.is_empty() {
+            return false;
+        }
+        let divisor = denominator.total();
+        debug_assert!(divisor >= 1. && divisor.is_finite());
+        // A product with leading exponent e can have bits down to e - 105.
+        // Below 2^-969 even the FMA residual may underflow (last bit -1074).
+        // Mark such divisions for replay if the final row sum is ambiguous.
+        const SAFE_PRODUCT: f64 = f64::from_bits((1023 - 969) << 52);
+        if denominator.partials.len() > 1 {
+            // Different rows can have exactly proportional Z values whose
+            // rounded f64 approximations are not proportional. Subtract the
+            // *expanded* product so division corrects that error as well.
+            let mut residual = numerator.clone();
+            let mut truncated = false;
+            for _ in 0..26 {
+                let part = residual.total() / divisor;
+                self.add(part);
+                // The expansion stores the smallest nonzero term first.
+                truncated |= (part * denominator.partials[0]).abs() <= SAFE_PRODUCT;
+                residual.add_scaled(denominator, -part);
+                if part.abs() < 1e-80 || residual.partials.is_empty() {
+                    break;
+                }
+            }
+            return truncated || !residual.partials.is_empty();
+        }
+        if divisor == 1. {
+            self.add_scaled(numerator, 1.);
+            return false;
+        }
+        let mut truncated = false;
+        for &term in &numerator.partials {
+            let mut residual = term;
+            // Each FMA leaves at most half an ulp of the preceding quotient
+            // after scaling. Stop far below the f32 subnormal range even
+            // after summation over a usize-sized number of contributions.
+            for _ in 0..26 {
+                let part = residual / divisor;
+                self.add(part);
+                truncated |= part.abs() <= SAFE_PRODUCT;
+                residual = (-part).mul_add(divisor, residual);
+                if part.abs() < 1e-80 || residual == 0. {
+                    break;
+                }
+            }
+            truncated |= residual != 0.;
+        }
+        truncated
     }
 
     /// Round the finite expansion directly, including subnormal/overflow ties.
