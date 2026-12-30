@@ -96,6 +96,7 @@ pub mod span_response_route;
 mod sum;
 pub use bound_role_budget::CausalLmBoundRoleContinuationBudget;
 pub use bound_role_objective::CausalLmBoundRoleObjective;
+pub(crate) use sum::Sum as CompensatedSum;
 mod token_menu;
 mod training;
 mod wave_margin;

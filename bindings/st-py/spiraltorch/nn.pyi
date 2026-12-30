@@ -19,6 +19,7 @@ ByteCorpusServingGate = _st._NnByteCorpusServingGate
 ByteCorpusStudy = _st._NnByteCorpusStudy
 ByteCorpusStudyCheckpoint = _st._NnByteCorpusStudyCheckpoint
 ByteCorpusStudySegment = _st._NnByteCorpusStudySegment
+ByteCouncil = _st._NnByteCouncil
 ByteDecoderCheckpoint = _st._NnByteDecoderCheckpoint
 ByteDecoderCheckpointSnapshot = _st._NnByteDecoderCheckpointSnapshot
 ByteDecoderForward = _st._NnByteDecoderForward

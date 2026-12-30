@@ -38,6 +38,135 @@ fn decoding_is_bounded_and_never_pads_or_truncates_prompts() {
     }
 }
 
+fn two_byte_control() -> ByteCouncil {
+    ByteCouncil::new(ByteCouncilConfig {
+        golden: false,
+        topos: false,
+        blackcat: false,
+        roundtable: false,
+        desire: true,
+    })
+    .unwrap()
+}
+
+// T=2: distinct IDs each pay 0.25. For an identical pair the one suffix
+// vote (+0.25) and two penalties (-0.50) give the same cost exactly once.
+fn two_byte_oracle(window: &[u8], logits: &[f32]) -> Vec<f32> {
+    assert_eq!(window.len(), 2);
+    logits
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            x + if window.contains(&(i as u8)) {
+                -0.25
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn two_byte_reference_changes_the_next_window_for_both_rows() -> Result<()> {
+    let model = two_byte_control();
+    let mut trace = CouncilTrace::new(&model, 2)?;
+    let mut windows = vec![vec![0, 0], vec![0, 1]];
+    let mut outputs = vec![vec![], vec![]];
+    let row = vec![0.0; 256];
+    let hash = format!("{:x}", Sha256::digest([0_u8; 512 * 4]));
+    for expected in [[[0, 1], [1, 2]], [[1, 2], [2, 0]]] {
+        for window in &windows {
+            assert_eq!(
+                two_byte_oracle(window, &row),
+                model.predict(window, &row)?.logits
+            );
+        }
+        let raw = advance_windows(
+            &mut windows,
+            &mut outputs,
+            &row.repeat(2),
+            Some((&model, &mut trace)),
+        )?;
+        assert_eq!(raw, hash);
+        assert_eq!(windows, expected);
+    }
+    assert_eq!(outputs, [[1, 2], [2, 0]]);
+    assert_eq!(trace.raw_argmax_by_step, [vec![0, 0], vec![0, 0]]);
+    Ok(())
+}
+
+#[test]
+fn batch_step_leaves_windows_outputs_and_trace_untouched_on_invalid_last_row() -> Result<()> {
+    let model = two_byte_control();
+    for enabled in [false, true] {
+        let mut trace = CouncilTrace::new(&model, 2)?;
+        let mut windows = vec![vec![9], vec![7]];
+        let mut outputs = vec![vec![], vec![]];
+        let mut values = vec![0.0; 512];
+        values[2] = 4.0;
+        values[511] = 4.0;
+        advance_windows(
+            &mut windows,
+            &mut outputs,
+            &values,
+            enabled.then_some((&model, &mut trace)),
+        )?;
+        let progress = serde_json::to_string(&trace)?;
+        values[3] = 6.0;
+        values[511] = f32::NAN;
+        assert!(advance_windows(
+            &mut windows,
+            &mut outputs,
+            &values,
+            enabled.then_some((&model, &mut trace)),
+        )
+        .is_err());
+        assert_eq!(windows, [[2], [255]]);
+        assert_eq!(outputs, [[2], [255]]);
+        assert_eq!(serde_json::to_string(&trace)?, progress);
+    }
+    Ok(())
+}
+
+#[test]
+fn council_trace_matches_independent_rows_and_commits_only_valid_steps() -> Result<()> {
+    let model = ByteCouncil::new(ByteCouncilConfig::default())?;
+    let saved = model.to_bytes()?;
+    let mut trace = CouncilTrace::new(&model, 3)?;
+    assert_eq!(
+        trace.adapter_sha256,
+        format!("{:x}", Sha256::digest(&saved))
+    );
+    let windows = vec![b"ab\xffab".to_vec(), b"ab\0ab".to_vec()];
+    let mut row = vec![-20.0; 256];
+    row[0] = 0.0;
+    row[255] = 0.0;
+    let values = row.repeat(2);
+    assert_eq!(trace.choose(&model, &windows, &values)?, [255, 0]);
+    assert_eq!(trace.raw_argmax_by_step, [vec![0, 0]]);
+    assert_eq!(trace.gain_by_step, [vec![1.0, 1.0]]);
+    let mut corrected = Sha256::new();
+    for window in &windows {
+        for x in model.predict(window, &row)?.logits {
+            corrected.update(x.to_le_bytes());
+        }
+    }
+    assert_eq!(
+        trace.corrected_logits_f32le_sha256,
+        [format!("{:x}", corrected.finalize())]
+    );
+    let progress = serde_json::to_string(&trace)?;
+    assert!(trace.choose(&model, &windows, &values[..511]).is_err());
+    let mut bad = values.clone();
+    bad[511] = f32::NAN;
+    assert!(trace.choose(&model, &windows, &bad).is_err());
+    assert_eq!(progress, serde_json::to_string(&trace)?);
+    let reversed = windows.into_iter().rev().collect::<Vec<_>>();
+    assert_eq!(trace.choose(&model, &reversed, &values)?, [0, 255]);
+    assert_eq!(saved, model.to_bytes()?);
+    Ok(())
+}
+
 #[test]
 fn greedy_uses_lowest_byte_id_and_rejects_every_nonfinite_logit() {
     let mut scores = vec![-3.; 256];
@@ -138,6 +267,74 @@ fn batched_generation_matches_full_forward_oracle_and_preserves_owner() {
             result.to_json().unwrap()
         );
         assert!(pollster::block_on(owner.generate_greedy(&prompts[..1], 5)).is_err());
+        assert!(!result.to_json().unwrap().contains("\"council\""));
+
+        let model = two_byte_control();
+        let adapter = model.to_bytes().unwrap();
+        let corrected =
+            pollster::block_on(owner.generate_with_council(&prompts, 2, &model)).unwrap();
+        let trace = corrected.council.as_ref().unwrap();
+        assert_eq!(
+            trace.adapter_sha256,
+            format!("{:x}", Sha256::digest(&adapter))
+        );
+        assert_eq!(
+            corrected.next_logits_f32le_sha256[0],
+            result.next_logits_f32le_sha256[0]
+        );
+        let mut windows = prompts.clone();
+        for step in 0..2 {
+            let mut rows = windows.clone();
+            for row in &mut rows {
+                row.push(255);
+            }
+            let host =
+                ByteLmBatch::from_windows(&rows.iter().map(Vec::as_slice).collect::<Vec<_>>())
+                    .unwrap();
+            let batch = reference.prepare_batch(&host).unwrap();
+            let forward = reference.forward(&batch).unwrap();
+            let full = forward
+                .forward()
+                .prediction()
+                .snapshot()
+                .unwrap()
+                .read()
+                .unwrap();
+            let raw = pollster::block_on(owner.next_byte_logits(&windows)).unwrap();
+            assert_eq!(raw.len(), 512);
+            let mut raw_hash = Sha256::new();
+            let mut selected_hash = Sha256::new();
+            for (i, (window, row)) in windows.iter_mut().zip(raw.chunks_exact(256)).enumerate() {
+                let last = &full[(i * 2 + 1) * 256..(i * 2 + 2) * 256];
+                assert_eq!(last, row);
+                let logits = two_byte_oracle(window, last);
+                let winner = |values: &[f32]| {
+                    let top = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    values.iter().position(|&x| x == top).unwrap() as u8
+                };
+                let expected = winner(&logits);
+                assert_eq!(expected, corrected.generated_bytes()[i][step]);
+                assert_eq!(winner(last), trace.raw_argmax_by_step[step][i]);
+                assert_eq!(1.0, trace.gain_by_step[step][i]);
+                for value in last {
+                    raw_hash.update(value.to_le_bytes());
+                }
+                for value in logits {
+                    selected_hash.update(value.to_le_bytes());
+                }
+                *window = vec![window[1], expected];
+            }
+            assert_eq!(
+                corrected.next_logits_f32le_sha256[step],
+                format!("{:x}", raw_hash.finalize())
+            );
+            assert_eq!(
+                trace.corrected_logits_f32le_sha256[step],
+                format!("{:x}", selected_hash.finalize())
+            );
+        }
+        assert_eq!(model.to_bytes().unwrap(), adapter);
+        assert!(pollster::block_on(owner.next_byte_logits(&prompts[..1])).is_err());
         assert_eq!(owner.attempted_revision(), 2);
         assert_eq!(artifact.checkpoint().to_json().unwrap(), model_before);
     }

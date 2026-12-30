@@ -192,6 +192,11 @@ mod go_bridge {
 
     static ENDPOINT: OnceLock<Option<String>> = OnceLock::new();
 
+    #[cfg(test)]
+    thread_local! {
+        static FIXTURE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    }
+
     pub(super) fn request_hint(
         rows: u32,
         cols: u32,
@@ -199,6 +204,18 @@ mod go_bridge {
         lanes: u32,
         window: &LaneWindow,
     ) -> Option<GoHints> {
+        #[cfg(test)]
+        if let Some(average) = FIXTURE.get() {
+            return hints(
+                window,
+                PredictResponse {
+                    average,
+                    sum: average,
+                    count: 1,
+                },
+            );
+        }
+
         let endpoint = ENDPOINT
             .get_or_init(|| std::env::var("SPIRALTORCH_GO_LATENCY_ENDPOINT").ok())
             .as_ref()?;
@@ -225,11 +242,15 @@ mod go_bridge {
             .send_json(payload)
             .ok()?;
 
+        hints(window, response.into_json().ok()?)
+    }
+
+    fn hints(window: &LaneWindow, response: PredictResponse) -> Option<GoHints> {
         let PredictResponse {
             average,
             sum,
             count,
-        } = response.into_json().ok()?;
+        } = response;
         if !average.is_finite() || count == 0 {
             return None;
         }
@@ -245,6 +266,21 @@ mod go_bridge {
             stride_scale,
             target_shift,
         })
+    }
+
+    #[test]
+    fn baseline_plan_skips_foreign_latency_but_adaptive_plan_does_not() {
+        use crate::backend::{device_caps::DeviceCaps, unison, unison_heuristics as heuristic};
+
+        let caps = DeviceCaps::cpu();
+        let kind = unison::RankKind::MidK;
+        let slack = |choice: unison::Choice| choice.latency_window.unwrap().slack;
+        FIXTURE.set(Some(3.0));
+        let adaptive = heuristic::choose_unified_rank_with_realgrad(1, 256, 8, caps, kind, None);
+        let fixed = unison::choose_baseline_rank(1, 256, 8, caps, kind);
+        FIXTURE.set(None);
+        assert_eq!(slack(adaptive), 3);
+        assert_eq!(slack(fixed), 2);
     }
 }
 

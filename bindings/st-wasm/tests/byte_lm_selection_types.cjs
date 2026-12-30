@@ -21,9 +21,24 @@ try {
     const gpu = label === 'handwritten' || /\badvanceWebGpu\(/.test(fs.readFileSync(declarationPath(module), 'utf8'));
     const source = path.join(temporary, label + '.ts');
     fs.writeFileSync(source, `
-import {ByteCorpusStudy, ByteCorpusStudyCheckpoint, ByteCorpusCheckpointCandidates,
+import {ByteCouncil, ByteCorpusStudy, ByteCorpusStudyCheckpoint, ByteCorpusCheckpointCandidates,
         ByteCorpusCheckpointSelection, ByteCorpusModelArtifact, ByteCorpusFeedVjpSelection} from ${JSON.stringify(module)};
 declare const study: ByteCorpusStudy;
+const council = new ByteCouncil();
+const saved: Uint8Array = council.toBytes();
+const resumed: ByteCouncil = ByteCouncil.fromBytes(saved);
+const ablation: ByteCouncil = ByteCouncil.fromConfigJson(council.configJson());
+const scores = new Float32Array(256);
+const windowBytes = new Uint8Array(2);
+const vote: string = council.predictJson(windowBytes, scores);
+const observationJson: string = resumed.observeJson(windowBytes, scores, 255);
+const count: number = resumed.observations;
+// @ts-expect-error Raw arrays are not a byte view.
+ByteCouncil.fromBytes([0, 1]);
+// @ts-expect-error Scores are f32, not bytes.
+council.predictJson(windowBytes, windowBytes);
+// @ts-expect-error Updating requires an explicit label.
+council.observeJson(windowBytes, scores);
 declare const checkpoint: ByteCorpusStudyCheckpoint;
 const owner: string = study.caseCheckpointJson(checkpoint, 'plain');
 const checkpointDiff: string = study.compareCheckpoints(checkpoint, checkpoint);
@@ -78,6 +93,12 @@ study.selectFeedVjpDiagnostic('plain', 2);
 // @ts-expect-error Selection must originate from an actual study.
 new ByteCorpusFeedVjpSelection();
 ${gpu ? `async function inspect() {
+  const infer = await artifact.restoreWebGpu();
+  const logits: Float32Array = await infer.nextByteLogits(windowBytes);
+  const resultJson: string = await infer.generateWithCouncil(windowBytes, 2, council);
+  // @ts-expect-error Only a restored handle can be attached.
+  infer.generateWithCouncil(windowBytes, 2, saved);
+  infer.free();
   const geometry: import(${JSON.stringify(module)}).ByteCorpusGeometryVjpObservation = await split.runWebGpu();
   const geometryOutcome: string = geometry.runOutcomeJson;
   const geometryReport: string | undefined = geometry.reportJson;
