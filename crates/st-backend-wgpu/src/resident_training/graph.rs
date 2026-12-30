@@ -132,7 +132,7 @@ pub struct ResidentGraphTraining {
     effective_gradients: Vec<wgpu::Buffer>,
     candidates: Vec<wgpu::Buffer>,
     nodes: Vec<Node>,
-    layer_norm: Option<LayerNormKernels>,
+    layer_norm: Option<Shared<LayerNormKernels>>,
     stage_resources: StageResources,
     loss_passes: Vec<Pass>,
     update_passes: Vec<Pass>,
@@ -367,7 +367,7 @@ impl ResidentGraphTraining {
             .stages()
             .iter()
             .any(|stage| matches!(stage, GraphStage::LayerNorm { .. }))
-            .then(|| LayerNormKernels::new(gpu));
+            .then(|| LayerNormKernels::for_context(context));
         let entries: Vec<_> = (0..9)
             .map(|i| wgpu::BindGroupLayoutEntry {
                 binding: i,
@@ -698,6 +698,7 @@ impl ResidentGraphTraining {
                         2 | 4 | LayerNormBackward::SPLIT_AFFINE,
                     )?;
                     let kernels = layer_norm.as_ref().unwrap();
+                    kernels.prepare_graph(shape.cols, Some(affine_pipeline));
                     let forward = input.zip(output).map(|(input, output)| {
                         normalization::bind(
                             gpu,
@@ -1152,7 +1153,7 @@ impl ResidentGraphTraining {
                                 label: Some("graph.layer_norm.backward.input.diagnostic"),
                                 timestamp_writes: timestamps.next(),
                             });
-                        compute.set_pipeline(&kernels.input);
+                        compute.set_pipeline(kernels.input());
                         compute.set_bind_group(0, &backward.input, &[]);
                         compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
                         drop(compute);
@@ -1162,7 +1163,7 @@ impl ResidentGraphTraining {
                                 label: Some("graph.layer_norm.backward.affine.diagnostic"),
                                 timestamp_writes: timestamps.next(),
                             });
-                        compute.set_pipeline(&kernels.affine[node.affine_pipeline]);
+                        compute.set_pipeline(kernels.affine(node.affine_pipeline));
                         compute.set_bind_group(0, &backward.affine, &[]);
                         compute.dispatch_workgroups(node.col_grid[0], node.col_grid[1], 1);
                     } else {
@@ -1171,10 +1172,10 @@ impl ResidentGraphTraining {
                                 label: Some("graph.layer_norm.backward"),
                                 timestamp_writes: timestamps.next(),
                             });
-                        compute.set_pipeline(&kernels.input);
+                        compute.set_pipeline(kernels.input());
                         compute.set_bind_group(0, &backward.input, &[]);
                         compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
-                        compute.set_pipeline(&kernels.affine[node.affine_pipeline]);
+                        compute.set_pipeline(kernels.affine(node.affine_pipeline));
                         compute.set_bind_group(0, &backward.affine, &[]);
                         compute.dispatch_workgroups(node.col_grid[0], node.col_grid[1], 1);
                     }

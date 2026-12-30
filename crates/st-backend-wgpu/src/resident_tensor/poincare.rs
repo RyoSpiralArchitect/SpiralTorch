@@ -86,10 +86,7 @@ fn source() -> String {
         .replace("FISHER_MATH", include_str!("shaders/fisher_math.wgsl"))
         .replace("FISHER_PAIR", include_str!("shaders/fisher_pair.wgsl"))
         .replace("ROUNDED_ADD", include_str!("../shaders/rounded_add.wgsl"))
-        .replace(
-            "WIDE_ARITHMETIC",
-            include_str!("shaders/layer_norm_wide.wgsl"),
-        )
+        .replace("WIDE_ARITHMETIC", include!("shaders/wide/general.rs"))
         .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
 }
 

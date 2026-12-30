@@ -22,10 +22,7 @@ pub(super) fn source() -> String {
             "ROUNDED_ADD",
             include_str!("../../shaders/rounded_add.wgsl"),
         )
-        .replace(
-            "WIDE_ARITHMETIC",
-            include_str!("../shaders/layer_norm_wide.wgsl"),
-        )
+        .replace("WIDE_ARITHMETIC", include!("../shaders/wide/general.rs"))
         .replace("INVALID_TENSOR_FLAG", &format!("{INVALID_TENSOR_FLAG}u"))
 }
 

@@ -90,7 +90,7 @@ pub struct ResidentGraph {
     empty_flags: wgpu::Buffer,
     nodes: Vec<Node>,
     kernel: Option<DenseKernel>,
-    layer_norm: Option<LayerNormKernels>,
+    layer_norm: Option<runtime::Shared<LayerNormKernels>>,
     row_input: RowInputCache,
     pointwise_input: Option<runtime::Shared<PointwisePlan>>,
     validation: wgpu::Buffer,
@@ -161,7 +161,7 @@ impl ResidentGraph {
             .stages()
             .iter()
             .any(|stage| matches!(stage, GraphStage::LayerNorm { .. }))
-            .then(|| LayerNormKernels::new(gpu));
+            .then(|| LayerNormKernels::for_context(context));
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
@@ -258,6 +258,7 @@ impl ResidentGraph {
                     )
                     .map_err(TensorError::from)?;
                     normalization::preflight(shape, &limits)?;
+                    layer_norm.as_ref().unwrap().prepare_graph(shape.cols, None);
                     let grid = normalization::groups(shape.rows, &limits)?;
                     let centered = runtime::empty_buffer::<[u32; 4]>(
                         gpu,

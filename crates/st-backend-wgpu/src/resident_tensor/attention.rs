@@ -14,10 +14,7 @@ const WORKGROUP_BYTES: u32 = 1536;
 fn compose_shader(source: &str) -> String {
     source
         .replace("ROUNDED_ADD", include_str!("../shaders/rounded_add.wgsl"))
-        .replace(
-            "WIDE_ARITHMETIC",
-            include_str!("shaders/layer_norm_wide.wgsl"),
-        )
+        .replace("WIDE_ARITHMETIC", include!("shaders/wide/general.rs"))
         .replace(
             "ATTENTION_EXPONENTIAL",
             include_str!("shaders/attention_exponential.wgsl"),

@@ -16,48 +16,24 @@ async fn read(tensor: &ResidentTensor) -> Result<Vec<f32>> {
     Ok(values)
 }
 
-pub async fn run(runtime: WgpuRuntime) -> Result<Value> {
-    let fixture_raw = include_str!("../fixtures/wide_rounding.json");
-    let fixture: Value = serde_json::from_str(fixture_raw)?;
-    if fixture["schema"] != "spiraltorch.wide_rounding.fixture.v1" {
-        return Err("unexpected fixture schema".into());
-    }
-    let cases: Vec<[i64; 5]> = serde_json::from_value(fixture["cases"].clone())?;
-    if !(1000..=8192).contains(&cases.len()) {
-        return Err("unexpected fixture size".into());
-    }
-    let mut input = Vec::with_capacity(cases.len() * 4);
-    let mut expected = Vec::with_capacity(cases.len());
-    for case in &cases {
-        for &bits in &case[..3] {
-            input.push(u32::try_from(bits)?);
-        }
-        input.push(i32::try_from(case[3])? as u32);
-        expected.push(u32::try_from(case[4])?);
-    }
-    let source = [
-        include_str!("../../src/shaders/rounded_add.wgsl"),
-        include_str!("../../src/resident_tensor/shaders/layer_norm_wide.wgsl"),
-        "@group(0) @binding(0) var<storage, read> input: array<u32>;\n\
-         @group(0) @binding(1) var<storage, read_write> output: array<u32>;\n\
-         @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {\n\
-           if (id.x >= arrayLength(&output)) { return; }\n\
-           let p = id.x * 4u;\n\
-           output[id.x] = bitcast<u32>(wide_float(Wide(bitcast<f32>(input[p]),\n\
-               bitcast<f32>(input[p+1u]), bitcast<i32>(input[p+3u]), bitcast<f32>(input[p+2u]))));\n\
-         }",
-    ].join("\n");
+pub(super) async fn dispatch(
+    runtime: &WgpuRuntime,
+    source: String,
+    input: &[u32],
+    cases: usize,
+    words: usize,
+    prefill: Option<u32>,
+) -> Result<Vec<u32>> {
     let context = runtime.context();
     let device = context.device();
     device.push_error_scope(wgpu::ErrorFilter::Validation);
     let input_buffer =
-        runtime::upload_slice(device, "wide.inputs", &input, wgpu::BufferUsages::STORAGE)?;
-    let output_buffer = runtime::empty_buffer::<u32>(
-        device,
-        "wide.outputs",
-        cases.len(),
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    )?;
+        runtime::upload_slice(device, "wide.inputs", input, wgpu::BufferUsages::STORAGE)?;
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    let output_buffer = match prefill {
+        Some(word) => runtime::upload_slice(device, "wide.outputs", &vec![word; words], usage)?,
+        None => runtime::empty_buffer::<u32>(device, "wide.outputs", words, usage)?,
+    };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("wide.rounding"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -91,24 +67,56 @@ pub async fn run(runtime: WgpuRuntime) -> Result<Value> {
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups((cases.len() as u32).div_ceil(64), 1, 1);
+        pass.dispatch_workgroups((cases as u32).div_ceil(64), 1, 1);
     }
     context.queue().submit(Some(encoder.finish()));
     if let Some(error) = device.pop_error_scope().await {
         return Err(error.into());
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let actual: Vec<u32> = runtime::read_buffer(
-        device,
-        context.queue(),
-        &output_buffer,
-        cases.len(),
-        "wide.read",
-    )?;
+    let actual: Vec<u32> =
+        runtime::read_buffer(device, context.queue(), &output_buffer, words, "wide.read")?;
     #[cfg(target_arch = "wasm32")]
     let actual: Vec<u32> =
-        runtime::read_buffer_async(context.clone(), &output_buffer, cases.len(), "wide.read")
-            .await?;
+        runtime::read_buffer_async(context.clone(), &output_buffer, words, "wide.read").await?;
+    if actual.len() != words {
+        return Err("wide arithmetic readback length mismatch".into());
+    }
+    Ok(actual)
+}
+
+pub async fn run(runtime: WgpuRuntime) -> Result<Value> {
+    let fixture_raw = include_str!("../fixtures/wide_rounding.json");
+    let fixture: Value = serde_json::from_str(fixture_raw)?;
+    if fixture["schema"] != "spiraltorch.wide_rounding.fixture.v1" {
+        return Err("unexpected fixture schema".into());
+    }
+    let cases: Vec<[i64; 5]> = serde_json::from_value(fixture["cases"].clone())?;
+    if !(1000..=8192).contains(&cases.len()) {
+        return Err("unexpected fixture size".into());
+    }
+    let mut input = Vec::with_capacity(cases.len() * 4);
+    let mut expected = Vec::with_capacity(cases.len());
+    for case in &cases {
+        for &bits in &case[..3] {
+            input.push(u32::try_from(bits)?);
+        }
+        input.push(i32::try_from(case[3])? as u32);
+        expected.push(u32::try_from(case[4])?);
+    }
+    let source = [
+        include_str!("../../src/shaders/rounded_add.wgsl"),
+        include!("../../src/resident_tensor/shaders/wide/general.rs"),
+        "@group(0) @binding(0) var<storage, read> input: array<u32>;\n\
+         @group(0) @binding(1) var<storage, read_write> output: array<u32>;\n\
+         @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {\n\
+           if (id.x >= arrayLength(&output)) { return; }\n\
+           let p = id.x * 4u;\n\
+           output[id.x] = bitcast<u32>(wide_float(Wide(bitcast<f32>(input[p]),\n\
+               bitcast<f32>(input[p+1u]), bitcast<i32>(input[p+3u]), bitcast<f32>(input[p+2u]))));\n\
+         }",
+    ].join("\n");
+    let actual = dispatch(&runtime, source, &input, cases.len(), cases.len(), None).await?;
     let mismatches: Vec<_> = expected
         .iter()
         .zip(&actual)
