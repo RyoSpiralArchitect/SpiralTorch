@@ -1,4 +1,32 @@
 import {sampleTokenIdF32, sampleTokenDecisionJsonF32} from 'spiraltorch-wasm';
+import type {NativeCausalLmWaveAttention} from 'spiraltorch-wasm';
+
+type GuardArgs = Parameters<NativeCausalLmWaveAttention["stepGuardedIndexedJson"]>;
+
+export function querySpans(wave: NativeCausalLmWaveAttention, ids: Uint32Array, ends: Uint32Array) {
+    const one = wave.indexedRowGradients(ids, 6, 7, 0, 1);
+    let all: ReturnType<NativeCausalLmWaveAttention["indexedPartitionGradients"]> | undefined;
+    try {
+        all = wave.indexedPartitionGradients(ids, 6, 7, ends);
+        const ranges: Uint32Array = all.rowEnds;
+        const gradients: Float32Array = all.spanGeometryGradients;
+        return [ranges, gradients, one.geometryGradient] as const;
+    } finally {
+        one.free();
+        all?.free();
+    }
+}
+
+export function forwardGuard(wave: NativeCausalLmWaveAttention, ids: Uint32Array, heads: Uint32Array) {
+    const forward = (...args: GuardArgs) => wave.stepGuardedIndexedJson(...args);
+    const ordinary: GuardArgs = [ids, 6, 7, ids, 6, 7, heads, .05, 0, 0, 0];
+    const bounded: GuardArgs = [ids, 6, 7, ids, 6, 7, heads, .05, 0, 0, 0, 0, 2];
+    // @ts-expect-error a start alone cannot select a query span
+    wave.stepGuardedIndexedJson(ids, 6, 7, ids, 6, 7, heads, .05, 0, 0, 0, 0);
+    // @ts-expect-error a forwarded call must also provide both bounds
+    forward(ids, 6, 7, ids, 6, 7, heads, .05, 0, 0, 0, undefined, 2);
+    return [forward(...ordinary), forward(...bounded)];
+}
 
 export function sampleRow(scores: Float32Array, history: Uint32Array, u: number, config: string): [number, string] {
     return [sampleTokenIdF32(scores, history, u, config), sampleTokenDecisionJsonF32(scores, history, u, config)];

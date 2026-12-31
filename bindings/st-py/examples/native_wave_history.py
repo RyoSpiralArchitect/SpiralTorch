@@ -119,6 +119,34 @@ def by_hand():
     return gap(x), per_column, gap(read(2 * per_column))
 
 
+def row_credit(reference):
+    """Split the gradient without masking tokens or changing the forward pass."""
+    wave = learner()
+    before = wave.checkpoint_with_id()
+    credits = {}
+    for label, query in (("balanced", BALANCED), ("near_left", NEAR_LEFT)):
+        edit = (PREFIX + [query], TARGET, RIVAL)
+        joint = wave.indexed_partition_gradients(*edit, [2, 3])
+        assert joint["row_ends"] == [2, 3]
+        spans = joint["span_geometry_gradients"]
+        history, question = spans[:3], spans[3:]
+        for a, b, total in zip(history, question, joint["geometry_gradient"]):
+            assert abs(a + b - total) < 1e-6
+        credits[label] = dict(history=history, question=question)
+    assert max(map(abs, credits["balanced"]["question"])) < 1e-7
+    assert credits["near_left"]["history"][1] > 0 > credits["near_left"]["question"][1]
+
+    # A duplicate write is invariant by construction, not a held-out task.
+    edit = (PREFIX + [BALANCED], TARGET, RIVAL)
+    hold = ([1, 1], TARGET, RIVAL)
+    opts = dict(heads=[0], geometry_rate=RATE)
+    no = wave.step_guarded_indexed(*edit, *hold, row_start=2, row_end=3, **opts)
+    assert not no["accepted"] and wave.checkpoint_with_id() == before
+    yes = wave.step_guarded_indexed(*edit, *hold, row_start=0, row_end=2, **opts)
+    assert yes["accepted"] and wave.checkpoint_with_id() == reference.checkpoint_with_id()
+    return credits
+
+
 def compare():
     wave = learner()
     old = wave.prefill(PREFIX)
@@ -142,7 +170,8 @@ def compare():
     assert len(wave.coefficients) == 3
     for actual, expected in zip(wave.coefficients, [0., weight, weight]):
         assert abs(actual - expected) < 2e-6
-    return dict(before=before, balanced=balanced, near_left=near, coefficients=wave.coefficients)
+    return dict(before=before, balanced=balanced, near_left=near, coefficients=wave.coefficients,
+                credit_at_zero=row_credit(wave))
 
 
 if __name__ == "__main__":

@@ -755,6 +755,9 @@ declare module "spiraltorch-wasm" {
         readonly targetTokens: number;
         readonly atlasVolume: number;
         readonly geometryGradient: Float32Array;
+        /** Exclusive query ends and flat [spans, heads, 3] credit. Empty for other calls. */
+        readonly rowEnds: Uint32Array;
+        readonly spanGeometryGradients: Float32Array;
         readonly qkvGradient: Float32Array;
         readonly qkvShape: Uint32Array;
         free(): void;
@@ -785,10 +788,15 @@ declare module "spiraltorch-wasm" {
         configJson(): string;
         probeAtlas(ids: Uint32Array, target: number, alternative: number): CausalLmWaveAtlas;
         indexedGradients(ids: Uint32Array, target: number, alternative: number): CausalLmWaveGradient;
-        stepGuardedIndexedJson(ids: Uint32Array, target: number, alternative: number,
+        indexedRowGradients(ids: Uint32Array, target: number, alternative: number,
+            rowStart: number, rowEnd: number): CausalLmWaveGradient;
+        indexedPartitionGradients(ids: Uint32Array, target: number, alternative: number,
+            rowEnds: Uint32Array): CausalLmWaveGradient;
+        stepGuardedIndexedJson(...args: [ids: Uint32Array, target: number, alternative: number,
             controlIds: Uint32Array, controlTarget: number, controlAlternative: number,
             heads: Uint32Array, geometryRate: number, minGain: number, maxMarginDrop: number,
-            maxFisherRao: number): string;
+            maxFisherRao: number,
+            ...bounds: [rowStart?: undefined, rowEnd?: undefined] | [rowStart: number, rowEnd: number]]): string;
         stepIndexedJson(ids: Uint32Array, target: number, alternative: number, geometryRate: number, qkvRate: number, weightDecay: number): string;
         logits(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): Float32Array;
         gradients(ids: Uint32Array, batch: number, steps: number, labels: Int32Array | null, smoothing: number): CausalLmWaveGradient;

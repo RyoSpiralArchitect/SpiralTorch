@@ -1,5 +1,9 @@
 use super::{finite, score, validate_inputs, AttentionError, AttentionMask, AttentionSpec};
 use crate::compensated::Sum;
+mod partition;
+pub use partition::{
+    linear_pair_attention_partition_vjp_reference, linear_pair_span_count, LinearPairCredit,
+};
 mod retained;
 mod rounding;
 mod rows;
@@ -110,68 +114,10 @@ pub fn linear_pair_attention_vjp_reference<const N: usize>(
     upstream: &[f32],
     lag: usize,
 ) -> Result<(AttentionGradients, Vec<f32>), AttentionError> {
-    let [batch, heads, queries, _] = spec.query_shape();
-    if batch == 0 || heads == 0 || queries == 0 || !(1..=64).contains(&N) {
-        return Err(AttentionError::Shape);
-    }
-    let keys = spec.keys();
-    let parameters = super::product(&[heads, N])?;
-    if parameters > 1 << 20 || features.len() != super::product(&[batch, queries, keys, N])? {
-        return Err(AttentionError::Length);
-    }
-    let scores = ScorePullback::new(
-        spec,
-        query,
-        key,
-        value,
-        None,
-        Some(pair_bias),
-        upstream,
-        lag,
+    let (direct, credit) = partition::pullback::<N>(
+        spec, query, key, value, pair_bias, features, upstream, lag, None,
     )?;
-    if !features.iter().all(|v| v.is_finite()) {
-        return Err(AttentionError::NonFinite);
-    }
-    let mut total = zeros::<Ratios>(parameters)?;
-    let mut budget = rounding::ReplayBudget::default();
-    let mut row = vec![Sum::default(); N];
-    let mut contract = |s: ScoreDerivative<'_>, totals: &mut [Ratios], replay: bool| {
-        let context = s.row / queries;
-        let head = context % heads;
-        let offset = ((context / heads) * queries + s.row % queries) * keys * N;
-        for (j, acc) in row.iter_mut().enumerate() {
-            let coefficient = &mut totals[head * N + j];
-            if replay && !coefficient.replaying() {
-                continue;
-            }
-            let origin = features[offset + j];
-            let x = features[offset + s.slot * N + j];
-            if x != origin {
-                acc.add_scaled(s.numerator, f64::from(x));
-                acc.add_scaled(s.numerator, -f64::from(origin));
-            }
-            if s.last_visible {
-                coefficient.add(&mut budget, acc, s.square, s.raw, |raw| {
-                    raw.contract(|k| features[offset + k * N + j])
-                })?;
-                acc.clear();
-            }
-        }
-        Ok(())
-    };
-    let direct = scores.visit_with_qkv(|s| contract(s, &mut total, false))?;
-    let mut replay = false;
-    for sum in &mut total {
-        replay |= sum.prepare();
-    }
-    if replay {
-        scores.visit::<true>(|s| contract(s, &mut total, true))?;
-    }
-    let weights = total
-        .into_iter()
-        .map(|s| finite(s.finish()?))
-        .collect::<Result<_, _>>()?;
-    Ok((direct, weights))
+    Ok((direct, credit.total))
 }
 
 fn qkv_pullback<const ROUTED: bool>(

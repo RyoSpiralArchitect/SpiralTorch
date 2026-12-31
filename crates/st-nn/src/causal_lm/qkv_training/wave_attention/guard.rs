@@ -128,7 +128,7 @@ impl NativeCausalLmWaveAttention {
 
     /// Check combined *forward* budgets before forming the gradient. This
     /// counts the indexed objective and two deployment reads per prompt.
-    fn admit_guard(
+    pub(super) fn admit_guard(
         &self,
         edit: CausalLmWavePair<'_>,
         control: CausalLmWavePair<'_>,
@@ -200,6 +200,16 @@ impl NativeCausalLmWaveAttention {
     ) -> CausalLmResult<CausalLmWaveDecision> {
         self.admit_guard(edit, control, policy)?;
         let g = self.indexed_gradients(edit.ids, edit.target, edit.alternative)?;
+        self.apply_guarded_gradient(edit, control, policy, g)
+    }
+
+    pub(super) fn apply_guarded_gradient(
+        &mut self,
+        edit: CausalLmWavePair<'_>,
+        control: CausalLmWavePair<'_>,
+        policy: CausalLmWaveGuard<'_>,
+        g: CausalLmWaveGradient,
+    ) -> CausalLmResult<CausalLmWaveDecision> {
         let (clock, next) =
             self.geometry_proposal(&g.geometry, policy.geometry_rate, Some(policy.heads))?;
         let trained = g.contrast;

@@ -7,7 +7,8 @@ use thiserror::Error;
 mod backward;
 pub use backward::{
     attention_key_lag_pair_vjp_reference, attention_key_lag_vjp_reference, attention_vjp_reference,
-    linear_pair_attention_vjp_reference, routed_attention_vjp_reference, AttentionGradients,
+    linear_pair_attention_partition_vjp_reference, linear_pair_attention_vjp_reference,
+    linear_pair_span_count, routed_attention_vjp_reference, AttentionGradients, LinearPairCredit,
 };
 pub(crate) use backward::{ScoreDerivative, ScorePullback};
 
