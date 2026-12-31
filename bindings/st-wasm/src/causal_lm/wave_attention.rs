@@ -89,7 +89,13 @@ impl NativeCausalLmWaveContext {
 }
 
 #[wasm_bindgen]
-pub struct CausalLmWaveGradient(Gradient);
+pub struct CausalLmWaveGradient(Gradient, Vec<u32>, Vec<f32>);
+
+impl From<Gradient> for CausalLmWaveGradient {
+    fn from(g: Gradient) -> Self {
+        Self(g, Vec::new(), Vec::new())
+    }
+}
 
 #[wasm_bindgen]
 pub struct CausalLmWaveAtlas(st_nn::causal_lm::CausalLmWaveAtlas);
@@ -310,7 +316,7 @@ impl NativeCausalLmWaveAttention {
         let w = self.window(ids, b, t, labels)?;
         self.0
             .gradients(&w.ids, w.shape, w.labels.as_deref(), eps)
-            .map(CausalLmWaveGradient)
+            .map(CausalLmWaveGradient::from)
             .map_err(js_error)
     }
 
@@ -366,7 +372,58 @@ impl NativeCausalLmWaveAttention {
         let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
         self.0
             .indexed_gradients(&ids, target, alternative)
-            .map(CausalLmWaveGradient)
+            .map(CausalLmWaveGradient::from)
+            .map_err(js_error)
+    }
+
+    /// One global derivative and all consecutive spans, at fixed weights.
+    #[wasm_bindgen(js_name=indexedPartitionGradients)]
+    pub fn indexed_partition_gradients(
+        &self,
+        ids: &Uint32Array,
+        target: &JsValue,
+        alternative: &JsValue,
+        row_ends: &Uint32Array,
+    ) -> Result<CausalLmWaveGradient, JsValue> {
+        let (ids, n) = query_geometry::pinned(ids)?;
+        let count = id_count(row_ends, n)?;
+        let ends = stable_ids(row_ends, count, &wasm_bindgen::memory())?;
+        let target = js_u32(target, "target")? as usize;
+        let alternative = js_u32(alternative, "alternative")? as usize;
+        self.0
+            .indexed_input_count(n, target, alternative)
+            .map_err(js_error)?;
+        let g = self
+            .0
+            .indexed_partition_gradients(
+                &snapshot_ids(ids),
+                target,
+                alternative,
+                &snapshot_ids(ends),
+            )
+            .map_err(js_error)?;
+        Ok(CausalLmWaveGradient(
+            g.full,
+            g.row_ends.into_iter().map(|end| end as u32).collect(),
+            g.span_geometry,
+        ))
+    }
+
+    /// Only the geometry gradient is restricted to the given query rows.
+    #[wasm_bindgen(js_name=indexedRowGradients)]
+    pub fn indexed_row_gradients(
+        &self,
+        ids: &Uint32Array,
+        target: &JsValue,
+        alternative: &JsValue,
+        row_start: &JsValue,
+        row_end: &JsValue,
+    ) -> Result<CausalLmWaveGradient, JsValue> {
+        let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
+        let rows = js_u32(row_start, "row start")? as usize..js_u32(row_end, "row end")? as usize;
+        self.0
+            .indexed_row_gradients(&ids, target, alternative, rows)
+            .map(CausalLmWaveGradient::from)
             .map_err(js_error)
     }
 
@@ -409,6 +466,8 @@ impl NativeCausalLmWaveAttention {
         min_gain: &JsValue,
         max_margin_drop: &JsValue,
         max_fisher_rao: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] row_start: &JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] row_end: &JsValue,
     ) -> Result<String, JsValue> {
         // Pin all three views before a Rust allocation can grow Wasm memory.
         let (ids, n) = query_geometry::pinned(ids)?;
@@ -444,11 +503,29 @@ impl NativeCausalLmWaveAttention {
             target: control_target,
             alternative: control_alternative,
         };
-        let report = self
-            .0
-            .step_guarded_indexed(edit, control, policy)
-            .map_err(js_error)?;
-        serde_json::to_string(&report).map_err(js_error)
+        let bound = |v: &JsValue| {
+            if v.is_undefined() {
+                Ok(None)
+            } else {
+                js_u32(v, "query row").map(|x| Some(x as usize))
+            }
+        };
+        let rows =
+            Wave::checked_credit_rows(n, bound(row_start)?, bound(row_end)?).map_err(js_error)?;
+        let value = if let Some(rows) = rows {
+            let report = self
+                .0
+                .step_guarded_indexed_rows(edit, control, policy, rows)
+                .map_err(js_error)?;
+            serde_json::to_string(&report)
+        } else {
+            let report = self
+                .0
+                .step_guarded_indexed(edit, control, policy)
+                .map_err(js_error)?;
+            serde_json::to_string(&report)
+        };
+        value.map_err(js_error)
     }
 
     pub fn checkpoint(&self) -> Result<QueryGeometryCheckpoint, JsValue> {
@@ -479,6 +556,14 @@ impl CausalLmWaveGradient {
     #[wasm_bindgen(getter,js_name=geometryGradient)]
     pub fn geometry_gradient(&self) -> Vec<f32> {
         self.0.geometry.data().to_vec()
+    }
+    #[wasm_bindgen(getter,js_name=rowEnds)]
+    pub fn row_ends(&self) -> Vec<u32> {
+        self.1.clone()
+    }
+    #[wasm_bindgen(getter,js_name=spanGeometryGradients)]
+    pub fn span_geometry_gradients(&self) -> Vec<f32> {
+        self.2.clone()
     }
     #[wasm_bindgen(getter,js_name=qkvGradient)]
     pub fn qkv_gradient(&self) -> Vec<f32> {

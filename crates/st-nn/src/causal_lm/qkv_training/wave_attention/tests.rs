@@ -3,6 +3,7 @@ use super::*;
 use crate::causal_lm::tests::{artifact, load};
 
 mod atlas;
+mod credit;
 mod guard;
 mod prefix;
 mod suffix_atlas;

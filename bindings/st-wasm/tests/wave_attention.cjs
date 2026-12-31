@@ -10,7 +10,8 @@ function compare(name, a, b, tol = 2e-6) {
   assert.equal(a.length, b.length);
   const errors = Array.from(a, (x, i) => Math.abs(x - b[i]));
   assert(errors.every(e => e < tol), name + " max difference: " + Math.max(...errors));
-  checks[name] = { n: errors.length, maxAbs: Math.max(...errors) };
+  const prior = checks[name] ?? {n: 0, maxAbs: 0};
+  checks[name] = { n: prior.n + errors.length, maxAbs: Math.max(prior.maxAbs, ...errors) };
 }
 function snapshot(w) {
   const saved = w.checkpoint();
@@ -147,6 +148,31 @@ for (const ids of [[], [11], [3, 11]]) {
   assert.throws(() => prefix.probeSuffixAtlas(Uint32Array.from(ids), 10, 7));
 }
 const pair = learner.indexedGradients(prompt, 10, 7);
+assert.equal(pair.rowEnds.length, 0);
+assert.equal(pair.spanGeometryGradients.length, 0);
+const chunks = learner.indexedPartitionGradients(prompt, 10, 7, Uint32Array.of(2, 5));
+assert.deepEqual(chunks.rowEnds, Uint32Array.of(2, 5));
+assert.deepEqual(chunks.geometryGradient, pair.geometryGradient);
+assert.deepEqual(chunks.qkvGradient, pair.qkvGradient);
+assert.equal(chunks.contrastJson(), pair.contrastJson());
+assert.equal(chunks.objectiveLoss, pair.objectiveLoss);
+compare("partitionGradient", chunks.spanGeometryGradients, r.partitions, 1e-7);
+for (const ends of [[], [0, 5], [3, 2, 5], [2, 2, 5], [2, 3], [6], [0xffffffff]]) {
+  assert.throws(() => learner.indexedPartitionGradients(prompt, 10, 7, Uint32Array.from(ends)));
+}
+for (const [i, [start, end]] of [[0, 2], [2, 5]].entries()) {
+  const piece = learner.indexedRowGradients(prompt, 10, 7, start, end);
+  try {
+    assert.equal(piece.contrastJson(), pair.contrastJson());
+    assert.equal(piece.objectiveLoss, pair.objectiveLoss);
+    assert.deepEqual(piece.qkvGradient, pair.qkvGradient);
+    assert.deepEqual(piece.geometryGradient, chunks.spanGeometryGradients.slice(6 * i, 6 * (i + 1)));
+    compare("queryCredit" + i, piece.geometryGradient, r.credit[i], 1e-7);
+  } finally {
+    piece.free();
+  }
+}
+chunks.free();
 assert.deepEqual(JSON.parse(pair.contrastJson()), report.arms.at(-1).contrast);
 compare("indexedLoss", [pair.objectiveLoss], [r.binary.objective_loss]);
 compare("indexedGeometry", pair.geometryGradient, r.binary_geometry, 1e-7);
@@ -224,6 +250,26 @@ const tiny = wasm.NativeCausalLm.fromGpt2(fixture.model, from64(fixture.weights)
 let guarded;
 const triple = ([xs, a, b]) => [Uint32Array.from(xs), a, b];
 const train = triple(fixture.edit), keep = triple(fixture.control);
+const scoped = tiny.waveAttention(0, fixture.config);
+try {
+  const attempt = (...rows) => scoped.stepGuardedIndexedJson(
+    ...train, ...keep, Uint32Array.of(0), fixture.rate, 0, 0, 0, ...rows);
+  const before = snapshot(scoped);
+  for (const bad of [[0], [undefined, 3], [null, 3], [false, 3], [-1, 2], [0, 1.5],
+                     [0, 2 ** 32], [2, 1], [1, 1], [0, 4]]) {
+    assert.throws(() => scoped.indexedRowGradients(...train, ...bad));
+    assert.throws(() => attempt(...bad));
+  }
+  assert.equal(JSON.parse(attempt(0, 1)).accepted, false);
+  assert.deepEqual(snapshot(scoped), before);
+  const step = JSON.parse(attempt(2, 3));
+  assert.equal(step.accepted, true);
+  assert.deepEqual([step.row_start, step.row_end], [2, 3]);
+  compare("guardedCredit", step.geometry_gradient, fixture.scoped.step.geometry_gradient);
+  compare("guardedCreditWeights", scoped.coefficients, fixture.scoped.weights);
+} finally {
+  scoped.free();
+}
 for (const item of fixture.cases) {
   const instance = tiny.waveAttention(0, fixture.config);
   try {
@@ -282,5 +328,54 @@ for (const item of fixture.cases) {
 }
 tiny.free();
 assert(guarded);
-console.log(JSON.stringify({state, logits, checks, indexed, indexed_logits, guarded}));
+// Exchange both independently updated checkpoints, including rejected proposals.
+// Serialization is lossless; independent floating point readouts have a tolerance.
+const memory = wasm.NativeCausalLm.fromGpt2(r.rows.shape, from64(r.rows.weights));
+// A rejected edit leaves no trace in the coefficients. Check the proposals
+// themselves against an independent enumeration, not only their outcomes.
+const conditions = [];
+for (const query of [3, 4]) for (const protect of ["repeat", "other"])
+  for (const rate of [.01, .05, .1, .2]) for (const [start, end] of [[0, 2], [2, 3], [0, 3]])
+    conditions.push([query, protect, rate, start, end]);
+assert.equal(r.rows.cases.length, conditions.length);
+const rows = r.rows.cases.map(({edit, control, rate, start, end, accepted, state, logits, control_logits}, i) => {
+  const [query, protect] = conditions[i];
+  assert.deepEqual(edit, [1, 2, query]);
+  assert.deepEqual(control, protect === "repeat" ? [1, 1] : [1, 2, 7 - query]);
+  assert.deepEqual([query, protect, rate, start, end], conditions[i]);
+  const restored = memory.restoreWaveAttention(from64(state.bytes), state.id);
+  const native = memory.waveAttention(0, r.rows.config);
+  try {
+    const ids = Uint32Array.from(edit);
+    const guard = Uint32Array.from(control);
+    assert.deepEqual(JSON.parse(restored.configJson()), JSON.parse(native.configJson()));
+    assert.deepEqual(snapshot(restored), state);
+    assert.deepEqual([restored.geometrySteps, restored.qkvSteps], [Number(accepted), 0]);
+    compare("rowRestore", restored.logits(ids, 1, 3, true), logits);
+    compare("controlRestore", restored.logits(guard, 1, guard.length, true), control_logits);
+    const initial = snapshot(native);
+    const report = JSON.parse(native.stepGuardedIndexedJson(ids, 6, 7, guard,
+      6, 7, Uint32Array.of(0), rate, 0, 0, 0, start, end));
+    assert.equal(report.accepted, accepted);
+    const live = snapshot(native);
+    // Symmetric histories can hide a redistribution between I and W*I
+    // even when both sets of logits agree. Check the incoming state too.
+    compare("rowCoefficients", restored.coefficients, native.coefficients);
+    if (!accepted) {
+      assert.deepEqual(live, initial);
+      assert.deepEqual(state, initial);
+    }
+    const read = [...native.logits(ids, 1, 3, true)];
+    compare("rowUpdate", read, logits);
+    const protectedRead = [...native.logits(guard, 1, guard.length, true)];
+    compare("controlUpdate", protectedRead, control_logits);
+    return {condition: conditions[i], edit, control, accepted, state: live,
+      logits: read, control_logits: protectedRead};
+  } finally {
+    native.free();
+    restored.free();
+  }
+});
+memory.free();
+console.log(JSON.stringify({state, logits, checks, indexed, indexed_logits, guarded, rows}));
 for (const x of [copy, trained, model]) x.free();

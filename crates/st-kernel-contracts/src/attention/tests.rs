@@ -1,4 +1,5 @@
 use super::*;
+mod partition;
 
 #[test]
 fn replay_shared_key_denominator_tail() {

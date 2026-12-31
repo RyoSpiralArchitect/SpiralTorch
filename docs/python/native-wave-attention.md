@@ -292,6 +292,67 @@ Rust: `step_guarded_indexed(edit, control, policy)`, using two borrowed
 `stepGuardedIndexedJson(ids, target, rival, controlIds, controlTarget, controlRival, heads, rate, minGain, maxMarginDrop, maxFisherRao)`.
 Pass all three arrays as `Uint32Array` and specify all bounds explicitly.
 
+## Learn from Selected Queries
+
+Which writes should teach the geometry? In the two-block
+[`native_wave_history.py`](../../bindings/st-py/examples/native_wave_history.py)
+example, the balanced question has almost no local gradient. Earlier writes
+teach the model, even though the loss is measured on the very last token.
+For the other question the history and question gradients have opposite
+signs in the Index column at initialization.
+
+```python
+# Use learner() from native_wave_history.py, not the two-head example.
+wave = learner()
+edit = ([1, 2, 3], 6, 7)
+hold = ([1, 1], 6, 7)  # invariant duplicate write, not a generalization test
+report = wave.indexed_partition_gradients(*edit, [2, 3])
+spans = report["span_geometry_gradients"]
+history, question = spans[:3], spans[3:]  # one head, three coefficients
+decision = wave.step_guarded_indexed(
+    *edit, *hold, heads=[0], geometry_rate=0.05, row_start=0, row_end=2,
+)
+print(history, question, decision["accepted"])
+```
+
+Rows are zero-based **query positions** in the edit, not key indices,
+label positions or character offsets. Supply both bounds of a nonempty
+half-open interval within the prompt, or omit both for the ordinary step.
+The complete forward pass, binary loss and QKV derivative are unchanged.
+Only the derivative with respect to the geometry is restricted: imagine a
+second copy of the coefficients used on just these queries and differentiate
+it at equality. At fixed weights, disjoint spans that cover every query
+exactly once sum to the full gradient up to rounding. This does not hold
+for separate parameter updates. The candidate uses **shared** coefficients on
+every row; both the edit and control are checked on their entire prompts.
+The row decision adds `row_start`, `row_end` and the raw flat
+`geometry_gradient` (three entries per head, before head selection).
+
+**One backward pass for many spans.** Supply the exclusive ends of a
+complete partition to `indexed_partition_gradients`. For five input tokens,
+`[1, 3, 5]` selects `[0,1)`, `[1,3)`, `[3,5)` in order. Ends must increase
+strictly from a positive value to the prompt length. The extra output is
+limited to 65,536 scalars. The ordinary result, including `geometry_gradient`
+for the **whole** prompt, comes with `row_ends` and flat
+`span_geometry_gradients` in [span, head, column] order. Read the full
+gradient directly: adding rounded f32 span values can lose small residuals.
+This saves repeated decoder work, not the guard's independent checks.
+Use `indexed_row_gradients(*edit, 0, 2)` for just one span.
+
+Python reads sequences element by element. Keep both the IDs and ends stable
+through the call; this is not an atomic snapshot of custom or mutable inputs.
+For a producer that reuses its buffers, pass tuples made while it is idle.
+
+Rust returns `CausalLmWavePartitionGradient { full, row_ends, span_geometry }`.
+WASM: `indexedPartitionGradients(ids, target, rival, Uint32Array.of(2, 3))`;
+read `rowEnds`, `spanGeometryGradients` and the usual gradient fields,
+then free the handle. These two arrays are empty for non-partition calls.
+
+Rust: `indexed_row_gradients(ids, target, rival, 0..2)` and
+`step_guarded_indexed_rows(edit, control, policy, 0..2)`.
+WASM: `indexedRowGradients(ids, target, rival, 0, 2)`; append
+`0, 2` after the three bounds in `stepGuardedIndexedJson`.
+
 ## Other Clients
 
 Rust: `st_nn::causal_lm::NativeCausalLmWaveAttention`, with
