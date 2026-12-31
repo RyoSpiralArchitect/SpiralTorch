@@ -26,6 +26,16 @@ impl NativeCausalLmWaveAttention {
         target: usize,
         alternative: usize,
     ) -> CausalLmResult<CausalLmWaveGradient> {
+        self.indexed_pullback(ids, target, alternative, QueryCredit::All)
+    }
+
+    pub(super) fn indexed_pullback(
+        &self,
+        ids: &[usize],
+        target: usize,
+        alternative: usize,
+        credit: QueryCredit<'_>,
+    ) -> CausalLmResult<CausalLmWaveGradient> {
         let n = self.indexed_input_count(ids.len(), target, alternative)?;
         let mut window = Vec::with_capacity(n + 1);
         window.extend_from_slice(ids);
@@ -38,7 +48,7 @@ impl NativeCausalLmWaveAttention {
             Some(&labels),
             Default::default(),
         )?;
-        self.pullback(prepared, Some([target, alternative]))
+        self.pullback(prepared, Some([target, alternative]), credit)
     }
 
     /// One joint update of the same state and clocks as step_windows. The

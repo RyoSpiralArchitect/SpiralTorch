@@ -418,6 +418,14 @@ impl FisherRaoBiasForward {
         for b in 0..batch {
             dx.clear();
             dx.resize(time * cols, Acc::default());
+            let first = b * time * cols;
+            let range = first..first + time * cols;
+            let (roots, raised) = close_chart::projection_roots(
+                &self.logits[range.clone()],
+                &self.roots[range],
+                cols,
+                &seed[b * (s.scores / batch)..(b + 1) * (s.scores / batch)],
+            )?;
             for q in 0..time {
                 for k in 0..q {
                     let &PairMetric {
@@ -475,9 +483,9 @@ impl FisherRaoBiasForward {
                     };
                     let scale = scale * slope;
                     let mass = mass * slope.abs();
-                    let a = &self.roots[qi..qi + cols];
-                    let b = &self.roots[ki..ki + cols];
-                    close_chart::visit_lifted(x, y, a, b, |i, x, y| {
+                    let a = &roots[q * cols..(q + 1) * cols];
+                    let b = &roots[k * cols..(k + 1) * cols];
+                    close_chart::visit_scaled(x, y, a, b, &raised, |i, x, y| {
                         add_pullback(
                             &mut dx[q * cols + i],
                             scale * x.value,
@@ -494,7 +502,7 @@ impl FisherRaoBiasForward {
                 }
             }
             self.refine_batch(b, seed, &mut dx, &mut precise)?;
-            let first = b * time * cols;
+            drop(roots);
             for (value, &root) in dx.iter().zip(&self.roots[first..]) {
                 coordinates.push(narrow(value.total() * close_chart::unlift(root))?);
             }

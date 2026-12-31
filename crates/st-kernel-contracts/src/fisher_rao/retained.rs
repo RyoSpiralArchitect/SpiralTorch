@@ -66,12 +66,27 @@ fn mark(values: &[Acc], unit: impl Fn(usize) -> f64) -> Vec<Option<BigInt>> {
         .collect()
 }
 
-fn merge(out: &mut [Acc], corrections: Vec<Option<BigInt>>, unit: impl Fn(usize) -> f64) {
+// The coordinate determinant has four root factors and can be
+// smaller than the two-root mass lattice. Preserve all those places
+// plus the angular factor through the division by the row mass, then
+// multiply by the two-factor head scale. Gain replay uses its own unit.
+const COORD_BITS: usize = 7 * BITS;
+
+fn coordinate_term(n: BigInt, row: &BigInt, scale: &BigInt) -> BigInt {
+    #[cfg(test)]
+    TERM_DIVISIONS.with(|calls| calls.set(calls.get() + 1));
+    scale * ((n << (2 * BITS)) / row)
+}
+
+fn merge(
+    out: &mut [Acc],
+    corrections: Vec<Option<BigInt>>,
+    unit: impl Fn(usize) -> f64,
+    fraction_bits: usize,
+) {
     for (i, (v, c)) in out.iter_mut().zip(corrections).enumerate() {
         if let Some(value) = c {
-            // Both paths have four factors: mass, mass, seed and either
-            // the head gain or its derivative.
-            v.sum = f64::from(rounded(&value, 4 * BITS)) / unit(i);
+            v.sum = f64::from(rounded(&value, fraction_bits)) / unit(i);
             v.tail = 0.;
         }
     }
@@ -80,6 +95,7 @@ fn merge(out: &mut [Acc], corrections: Vec<Option<BigInt>>, unit: impl Fn(usize)
 #[cfg(test)]
 thread_local! {
     pub(super) static PAIR_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TERM_DIVISIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FORWARD_REFINEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -319,14 +335,24 @@ impl FisherRaoBiasForward {
                 let unit = |j| row_unit(page * WINDOW + j);
                 let mut fix = mark(out, unit);
                 for (cursor, aa, ab, weight, scale) in &mut pairs {
+                    // Within this pair, the moments, scale and angular
+                    // weight are fixed. Runs of identical masses (e.g.
+                    // the background of a sparse edit) need just one
+                    // exact division, even across unmarked positions.
+                    let mut last = None;
+                    let mut term = BigInt::zero();
                     for ([p, c, _], slot) in cursor.take(out.len()).zip(&mut fix) {
                         if let Some(target) = slot {
-                            let n = (p * &*ab - c * &*aa) * &*weight;
-                            *target += &*scale * (n / (&*aa << BITS));
+                            if last.as_ref().is_none_or(|(a, b)| a != &p || b != &c) {
+                                let n = (&p * &*ab - &c * &*aa) * &*weight;
+                                term = coordinate_term(n, aa, scale);
+                                last = Some((p, c));
+                            }
+                            *target += &term;
                         }
                     }
                 }
-                merge(out, fix, unit);
+                merge(out, fix, unit, COORD_BITS);
             }
         }
         Ok(())
@@ -399,14 +425,13 @@ impl FisherRaoBiasForward {
                                 // d(4 theta^2)/dx_i = (4 theta / S)
                                 // times (mass_i C - overlap_i A)/A.
                                 let n = (m * &ab - &c * t) * &weight;
-                                let coefficient = n / (t << BITS);
-                                *target += &scale * coefficient;
+                                *target += coordinate_term(n, t, &scale);
                             }
                         }
                     }
                 }
             }
-            merge(out, fix, unit);
+            merge(out, fix, unit, COORD_BITS);
         }
         Ok(())
     }
@@ -458,7 +483,7 @@ impl FisherRaoBiasForward {
                     multiply_derivative(value, gain.raw);
                 }
             }
-            merge(out, fix, |_| 1.);
+            merge(out, fix, |_| 1., 4 * BITS);
         }
     }
 }

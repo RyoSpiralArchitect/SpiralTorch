@@ -200,6 +200,12 @@ pub(super) struct Ratios {
 }
 
 impl Ratios {
+    /// A zero-feature row contributes exactly zero, but its retained mass
+    /// still marks the masked reference reduction for midpoint/zero replay.
+    pub(super) fn note_masked_raw(&mut self) {
+        self.truncated = true;
+    }
+
     pub(super) fn add(
         &mut self,
         budget: &mut ReplayBudget,

@@ -64,8 +64,8 @@ impl NativeCausalLmWaveContext {
     pub fn probe_suffix_atlas(
         &self,
         ids: &Uint32Array,
-        target: &JsValue,
-        alternative: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] target: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] alternative: &JsValue,
     ) -> Result<CausalLmWaveAtlas, JsValue> {
         let target = js_u32(target, "target")? as usize;
         let alternative = js_u32(alternative, "alternative")? as usize;
@@ -88,8 +88,26 @@ impl NativeCausalLmWaveContext {
     }
 }
 
+// Separate optional parameters cannot express that the two bounds travel together.
+#[wasm_bindgen(typescript_custom_section)]
+const GUARDED_INDEXED_STEP: &str = r#"
+export interface NativeCausalLmWaveAttention {
+    stepGuardedIndexedJson(...args: [ids: Uint32Array, target: number, alternative: number,
+        controlIds: Uint32Array, controlTarget: number, controlAlternative: number,
+        heads: Uint32Array, geometryRate: number, minGain: number, maxMarginDrop: number,
+        maxFisherRao: number,
+        ...bounds: [rowStart?: undefined, rowEnd?: undefined] | [rowStart: number, rowEnd: number]]): string;
+}
+"#;
+
 #[wasm_bindgen]
-pub struct CausalLmWaveGradient(Gradient);
+pub struct CausalLmWaveGradient(Gradient, Vec<u32>, Vec<f32>);
+
+impl From<Gradient> for CausalLmWaveGradient {
+    fn from(g: Gradient) -> Self {
+        Self(g, Vec::new(), Vec::new())
+    }
+}
 
 #[wasm_bindgen]
 pub struct CausalLmWaveAtlas(st_nn::causal_lm::CausalLmWaveAtlas);
@@ -102,7 +120,10 @@ impl CausalLmWaveAtlas {
     }
 
     #[wasm_bindgen(js_name=frameJson)]
-    pub fn frame_json(&self, timestamp: &JsValue) -> Result<String, JsValue> {
+    pub fn frame_json(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] timestamp: &JsValue,
+    ) -> Result<String, JsValue> {
         self.0.frame_json(number(timestamp)?).map_err(js_error)
     }
 }
@@ -134,7 +155,7 @@ impl NativeCausalLm {
     #[wasm_bindgen(js_name=waveAttention)]
     pub fn wave_attention(
         &self,
-        layer: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: &JsValue,
         config: &JsString,
         #[wasm_bindgen(unchecked_optional_param_type = "Float32Array | null")]
         coefficients: &JsValue,
@@ -279,9 +300,9 @@ impl NativeCausalLmWaveAttention {
     pub fn logits(
         &self,
         ids: &Uint32Array,
-        b: &JsValue,
-        t: &JsValue,
-        last_only: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] b: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] t: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "boolean")] last_only: &JsValue,
     ) -> Result<Vec<f32>, JsValue> {
         let shape = query_geometry::dimensions(b, t)?;
         let last = last_only
@@ -301,16 +322,16 @@ impl NativeCausalLmWaveAttention {
     pub fn gradients(
         &self,
         ids: &Uint32Array,
-        b: &JsValue,
-        t: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] b: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] t: &JsValue,
         #[wasm_bindgen(unchecked_param_type = "Int32Array | null")] labels: &JsValue,
-        label_smoothing: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] label_smoothing: &JsValue,
     ) -> Result<CausalLmWaveGradient, JsValue> {
         let eps = number(label_smoothing)?;
         let w = self.window(ids, b, t, labels)?;
         self.0
             .gradients(&w.ids, w.shape, w.labels.as_deref(), eps)
-            .map(CausalLmWaveGradient)
+            .map(CausalLmWaveGradient::from)
             .map_err(js_error)
     }
 
@@ -319,13 +340,13 @@ impl NativeCausalLmWaveAttention {
     pub fn step_windows_json(
         &mut self,
         ids: &Uint32Array,
-        b: &JsValue,
-        t: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] b: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] t: &JsValue,
         #[wasm_bindgen(unchecked_param_type = "Int32Array | null")] labels: &JsValue,
-        label_smoothing: &JsValue,
-        geometry_rate: &JsValue,
-        qkv_rate: &JsValue,
-        weight_decay: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] label_smoothing: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] geometry_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] qkv_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] weight_decay: &JsValue,
     ) -> Result<String, JsValue> {
         let eps = number(label_smoothing)?;
         let (rate, step) = Wave::checked_controls(
@@ -346,8 +367,8 @@ impl NativeCausalLmWaveAttention {
     pub fn probe_atlas(
         &self,
         ids: &Uint32Array,
-        target: &JsValue,
-        alternative: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] target: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] alternative: &JsValue,
     ) -> Result<CausalLmWaveAtlas, JsValue> {
         let (ids, target, alternative) = self.pair(ids, target, alternative, true)?;
         self.0
@@ -360,13 +381,64 @@ impl NativeCausalLmWaveAttention {
     pub fn indexed_gradients(
         &self,
         ids: &Uint32Array,
-        target: &JsValue,
-        alternative: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] target: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] alternative: &JsValue,
     ) -> Result<CausalLmWaveGradient, JsValue> {
         let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
         self.0
             .indexed_gradients(&ids, target, alternative)
-            .map(CausalLmWaveGradient)
+            .map(CausalLmWaveGradient::from)
+            .map_err(js_error)
+    }
+
+    /// One global derivative and all consecutive spans, at fixed weights.
+    #[wasm_bindgen(js_name=indexedPartitionGradients)]
+    pub fn indexed_partition_gradients(
+        &self,
+        ids: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] target: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] alternative: &JsValue,
+        row_ends: &Uint32Array,
+    ) -> Result<CausalLmWaveGradient, JsValue> {
+        let (ids, n) = query_geometry::pinned(ids)?;
+        let count = id_count(row_ends, n)?;
+        let ends = stable_ids(row_ends, count, &wasm_bindgen::memory())?;
+        let target = js_u32(target, "target")? as usize;
+        let alternative = js_u32(alternative, "alternative")? as usize;
+        self.0
+            .indexed_input_count(n, target, alternative)
+            .map_err(js_error)?;
+        let g = self
+            .0
+            .indexed_partition_gradients(
+                &snapshot_ids(ids),
+                target,
+                alternative,
+                &snapshot_ids(ends),
+            )
+            .map_err(js_error)?;
+        Ok(CausalLmWaveGradient(
+            g.full,
+            g.row_ends.into_iter().map(|end| end as u32).collect(),
+            g.span_geometry,
+        ))
+    }
+
+    /// Only the geometry gradient is restricted to the given query rows.
+    #[wasm_bindgen(js_name=indexedRowGradients)]
+    pub fn indexed_row_gradients(
+        &self,
+        ids: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] target: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] alternative: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] row_start: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] row_end: &JsValue,
+    ) -> Result<CausalLmWaveGradient, JsValue> {
+        let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
+        let rows = js_u32(row_start, "row start")? as usize..js_u32(row_end, "row end")? as usize;
+        self.0
+            .indexed_row_gradients(&ids, target, alternative, rows)
+            .map(CausalLmWaveGradient::from)
             .map_err(js_error)
     }
 
@@ -374,11 +446,11 @@ impl NativeCausalLmWaveAttention {
     pub fn step_indexed_json(
         &mut self,
         ids: &Uint32Array,
-        target: &JsValue,
-        alternative: &JsValue,
-        geometry_rate: &JsValue,
-        qkv_rate: &JsValue,
-        weight_decay: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] target: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] alternative: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] geometry_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] qkv_rate: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] weight_decay: &JsValue,
     ) -> Result<String, JsValue> {
         let (rate, step) = Wave::checked_controls(
             number(geometry_rate)?,
@@ -395,7 +467,7 @@ impl NativeCausalLmWaveAttention {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[wasm_bindgen(js_name=stepGuardedIndexedJson)]
+    #[wasm_bindgen(js_name=stepGuardedIndexedJson, skip_typescript)]
     pub fn step_guarded_indexed_json(
         &mut self,
         ids: &Uint32Array,
@@ -409,6 +481,8 @@ impl NativeCausalLmWaveAttention {
         min_gain: &JsValue,
         max_margin_drop: &JsValue,
         max_fisher_rao: &JsValue,
+        row_start: &JsValue,
+        row_end: &JsValue,
     ) -> Result<String, JsValue> {
         // Pin all three views before a Rust allocation can grow Wasm memory.
         let (ids, n) = query_geometry::pinned(ids)?;
@@ -444,11 +518,29 @@ impl NativeCausalLmWaveAttention {
             target: control_target,
             alternative: control_alternative,
         };
-        let report = self
-            .0
-            .step_guarded_indexed(edit, control, policy)
-            .map_err(js_error)?;
-        serde_json::to_string(&report).map_err(js_error)
+        let bound = |v: &JsValue| {
+            if v.is_undefined() {
+                Ok(None)
+            } else {
+                js_u32(v, "query row").map(|x| Some(x as usize))
+            }
+        };
+        let rows =
+            Wave::checked_credit_rows(n, bound(row_start)?, bound(row_end)?).map_err(js_error)?;
+        let value = if let Some(rows) = rows {
+            let report = self
+                .0
+                .step_guarded_indexed_rows(edit, control, policy, rows)
+                .map_err(js_error)?;
+            serde_json::to_string(&report)
+        } else {
+            let report = self
+                .0
+                .step_guarded_indexed(edit, control, policy)
+                .map_err(js_error)?;
+            serde_json::to_string(&report)
+        };
+        value.map_err(js_error)
     }
 
     pub fn checkpoint(&self) -> Result<QueryGeometryCheckpoint, JsValue> {
@@ -479,6 +571,14 @@ impl CausalLmWaveGradient {
     #[wasm_bindgen(getter,js_name=geometryGradient)]
     pub fn geometry_gradient(&self) -> Vec<f32> {
         self.0.geometry.data().to_vec()
+    }
+    #[wasm_bindgen(getter,js_name=rowEnds)]
+    pub fn row_ends(&self) -> Vec<u32> {
+        self.1.clone()
+    }
+    #[wasm_bindgen(getter,js_name=spanGeometryGradients)]
+    pub fn span_geometry_gradients(&self) -> Vec<f32> {
+        self.2.clone()
     }
     #[wasm_bindgen(getter,js_name=qkvGradient)]
     pub fn qkv_gradient(&self) -> Vec<f32> {

@@ -30,6 +30,28 @@ declare module "../pkg/spiraltorch_wasm" {
     interface NativeCausalLmSourceRadiusCases { readonly [caseKind]: "radius"; }
 }
 type Built<K extends Name> = Wasm[K] extends {prototype: infer P} ? P : never;
+
+type GeneratedGuardArgs = Parameters<Built<"NativeCausalLmWaveAttention">["stepGuardedIndexedJson"]>;
+type PublicGuardArgs = Parameters<import("spiraltorch-wasm").NativeCausalLmWaveAttention["stepGuardedIndexedJson"]>;
+export type AcceptAllPublicGuards = AssertTrue<PublicGuardArgs extends GeneratedGuardArgs ? true : false>;
+export type NoPartialRowBounds = AssertTrue<GeneratedGuardArgs extends PublicGuardArgs ? true : false>;
+type RowArgs = Parameters<Built<"NativeCausalLmWaveAttention">["indexedRowGradients"]>;
+type PartitionArgs = Parameters<Built<"NativeCausalLmWaveAttention">["indexedPartitionGradients"]>;
+type Wave = Built<"NativeCausalLmWaveAttention">;
+type NumericInputs =
+    | RowArgs[1 | 2 | 3 | 4] | PartitionArgs[1 | 2]
+    | Parameters<Built<"NativeCausalLmWaveContext">["probeSuffixAtlas"]>[1 | 2]
+    | Parameters<Wasm["CausalLmWaveAtlas"]["prototype"]["frameJson"]>[0]
+    | Parameters<Wave["probeAtlas" | "indexedGradients"]>[1 | 2]
+    | Parameters<Wave["stepIndexedJson"]>[1 | 2 | 3 | 4 | 5]
+    | Parameters<Wave["logits"]>[1 | 2]
+    | Parameters<Wave["gradients"]>[1 | 2 | 4]
+    | Parameters<Wave["stepWindowsJson"]>[1 | 2 | 4 | 5 | 6 | 7]
+    | Parameters<Built<"NativeCausalLm">["waveAttention"]>[0];
+export type NoNumericLastOnly = AssertTrue<number extends Parameters<Wave["logits"]>[3] ? false : true>;
+export type NoStringIndices = AssertTrue<string extends NumericInputs ? false : true>;
+export type NumericIndices = AssertTrue<number extends NumericInputs ? true : false>;
+
 export function generatedBanks(head: Built<"NativeCausalLmBoundRoleArtifact">,
     nll: Built<"NativeCausalLmBoundRoleNllCases">, radius: Built<"NativeCausalLmSourceRadiusCases">) {
     const ab = new Uint32Array([0, 1]);

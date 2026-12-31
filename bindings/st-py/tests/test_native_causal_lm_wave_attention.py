@@ -276,6 +276,49 @@ class WaveAttentionTests(unittest.TestCase):
         self.assertEqual(prefix.token_ids, IDS[:4])
         self.assertEqual(prefix.logits_f32le(), scores)
 
+    def test_query_credit_keeps_the_loss_and_guards_the_shared_update(self):
+        wave = st.NativeCausalLmWaveAttention(self.qkv, json.dumps(wave_config()),
+                                             coefficients=[.4, -.25, .2, -.1, .3, .5])
+        edit, keep = (IDS[:5], 10, 7), ([3], 7, 10)
+        opts = dict(heads=[0, 1], geometry_rate=64.)
+        saved = wave.checkpoint_with_id()
+        full = wave.indexed_gradients(*edit)
+        parts = [wave.indexed_row_gradients(*edit, i, j) for i, j in [(0, 4), (4, 5)]]
+        together = wave.indexed_partition_gradients(*edit, [4, 5])
+        self.assertEqual(together.pop("row_ends"), [4, 5])
+        self.assertEqual(struct.pack("<12f", *together.pop("span_geometry_gradients")),
+                         b"".join(struct.pack("<6f", *g["geometry_gradient"]) for g in parts))
+        self.assertEqual(together, full)
+        for bad in ([], [0, 5], [2, 1, 5], [4], [4, 4, 5], [2, 6], [True, 5],
+                    [-1, 5], [2.5, 5], [2**32, 5], [1, 2, 3, 4, 5, 6]):
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                wave.indexed_partition_gradients(*edit, bad)
+        self.assertEqual(wave.checkpoint_with_id(), saved)
+        self.assertEqual(full, wave.indexed_row_gradients(*edit, 0, 5))
+        for g in parts:
+            for name in ("contrast", "qkv_gradient_f32le", "objective_loss"):
+                self.assertEqual(g[name], full[name])
+            self.assertTrue(any(g["geometry_gradient"]))
+        for x, y, z in zip(full["geometry_gradient"], *(g["geometry_gradient"] for g in parts)):
+            self.assertAlmostEqual(x, y + z, places=7)
+        for i, j in [(0, None), (None, 5), (False, 1), (-1, 3), (0, 1.5),
+                     (0, 2**32), (3, 3), (4, 2), (0, 6)]:
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                wave.indexed_row_gradients(*edit, i, j)
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                wave.step_guarded_indexed(*edit, *keep, row_start=i, row_end=j, **opts)
+        no = wave.step_guarded_indexed(*edit, *keep, row_start=0, row_end=1, **opts)
+        self.assertFalse(no["accepted"])
+        self.assertEqual(no["geometry_gradient"], [0.] * 6)
+        self.assertEqual(wave.checkpoint_with_id(), saved)
+        direct = st.NativeCausalLmWaveAttention.from_bytes(self.model, *saved)
+        all_rows = wave.step_guarded_indexed(*edit, *keep, row_start=0, row_end=5, **opts)
+        self.assertEqual((all_rows.pop("row_start"), all_rows.pop("row_end")), (0, 5))
+        self.assertEqual(all_rows.pop("geometry_gradient"), full["geometry_gradient"])
+        self.assertEqual(all_rows, direct.step_guarded_indexed(*edit, *keep, **opts))
+        self.assertTrue(all_rows["accepted"])
+        self.assertEqual(wave.checkpoint_with_id(), direct.checkpoint_with_id())
+
     def test_wave_cache_is_snapshot_bound_and_atomic(self):
         with self.assertRaises(TypeError):
             st.NativeCausalLmWaveContext()

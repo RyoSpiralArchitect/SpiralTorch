@@ -69,16 +69,122 @@ pub(super) fn visit(
     })
 }
 
-/// Return dt/dx_i = p_i * sum(sqrt(p q)) - sqrt(p_i q_i) in lifted
-/// coordinate units, and likewise for y. Use unlift(root) at output.
-/// Do not subtract roots before projecting: near disjoint support that
-/// subtraction can discard the *entire* signal. Recompute ill-conditioned
-/// differences with fixed precision, not by recentering at every class.
+// A remote but visible column need not force every pair through the
+// fixed-point fallback. Use ONE extra exponent for both endpoints and
+// every incident pair, never a pair-dependent proxy. This keeps signs
+// and cancellation comparable all the way through the row reduction.
+const SMALL_ROOT: f64 = f64::from_bits((1023 - 944) << 52);
+const EXTRA_BITS: usize = 550;
+
+pub(super) fn projection_roots<'a>(
+    logits: &[f32],
+    roots: &'a [f64],
+    cols: usize,
+    seed: &[f32],
+) -> Result<(std::borrow::Cow<'a, [f64]>, Vec<bool>), super::FisherRaoError> {
+    let ordinary = (std::borrow::Cow::Borrowed(roots), Vec::new());
+    if !roots.iter().any(|&v| v < SMALL_ROOT) {
+        return Ok(ordinary);
+    }
+    // Only endpoints of seeded causal pairs participate. Otherwise
+    // adding an unused, ordinary row could disable a lift across a
+    // whole remote column and force *all* pairs through fixed point.
+    let time = roots.len() / cols;
+    let mut active = Vec::new();
+    active
+        .try_reserve_exact(time)
+        .map_err(|_| super::FisherRaoError::Overflow)?;
+    active.resize(time, false);
+    for (index, row) in seed.chunks_exact(time).enumerate() {
+        let q = index % time;
+        for (k, &s) in row[..q].iter().enumerate() {
+            if s != 0. {
+                active[q] = true;
+                active[k] = true;
+            }
+        }
+    }
+    if !active.iter().any(|&v| v) {
+        return Ok(ordinary);
+    }
+    let mut raised = Vec::new();
+    raised
+        .try_reserve_exact(cols)
+        .map_err(|_| super::FisherRaoError::Overflow)?;
+    raised.resize(cols, true);
+    for (row, &used) in roots.chunks_exact(cols).zip(&active) {
+        if !used {
+            continue;
+        }
+        for (flag, &v) in raised.iter_mut().zip(row) {
+            *flag &= v < SMALL_ROOT;
+        }
+    }
+    if !raised.iter().any(|&v| v) {
+        return Ok(ordinary);
+    }
+    let mut scaled = Vec::new();
+    for (t, (row, r)) in logits
+        .chunks_exact(cols)
+        .zip(roots.chunks_exact(cols))
+        .enumerate()
+    {
+        if !active[t] {
+            continue;
+        }
+        let peak = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+        // The peak root is 1/norm. Form the square from two halves:
+        // exp(-1024)/sqrt(u32::MAX) * 2^550 is above 2^-944, while
+        // even the largest raised root stays below 2^-394.
+        let inv_norm = r.iter().copied().fold(0., f64::max);
+        for (i, &flag) in raised.iter().enumerate() {
+            if !flag || super::distance::masked(peak, row[i]) {
+                continue;
+            }
+            if scaled.is_empty() {
+                // In particular, ordinary padding masks never copy the batch.
+                scaled
+                    .try_reserve_exact(roots.len())
+                    .map_err(|_| super::FisherRaoError::Overflow)?;
+                scaled.extend_from_slice(roots);
+            }
+            let half = ((f64::from(row[i]) - peak) * 0.25).exp()
+                * f64::from_bits((1023 + (EXTRA_BITS / 2) as u64) << 52);
+            scaled[t * cols + i] = half * half * inv_norm;
+        }
+    }
+    if scaled.is_empty() {
+        return Ok(ordinary);
+    }
+    // Even *without* undoing 2^(2*550), the two-root product is
+    // < 2^-788. Gains and seeds contribute < 2^256, and the number
+    // of terms is bounded by u32. Only a signed zero can reach f32.
+    // Keep the usual outer scale (including in retained replay).
+    Ok((std::borrow::Cow::Owned(scaled), raised))
+}
+
+#[cfg(test)]
 pub(super) fn visit_lifted(
     x: &[f32],
     y: &[f32],
     a: &[f64],
     b: &[f64],
+    emit: impl FnMut(usize, Projection, Projection),
+) -> bool {
+    visit_scaled(x, y, a, b, &[], emit)
+}
+
+/// Return dt/dx_i = p_i * sum(sqrt(p q)) - sqrt(p_i q_i) in lifted
+/// coordinate units, and likewise for y. Use unlift(root) at output.
+/// Do not subtract roots before projecting: near disjoint support that
+/// subtraction can discard the *entire* signal. Recompute ill-conditioned
+/// differences with fixed precision, not by recentering at every class.
+pub(super) fn visit_scaled(
+    x: &[f32],
+    y: &[f32],
+    a: &[f64],
+    b: &[f64],
+    raised: &[bool],
     mut emit: impl FnMut(usize, Projection, Projection),
 ) -> bool {
     let refine = |send: &mut dyn FnMut(usize, Projection, Projection)| {
@@ -95,14 +201,14 @@ pub(super) fn visit_lifted(
             }
             return false;
         }
-        precise_lifted(x, y, |i, p, q| {
+        precise_lifted(x, y, raised, |i, p, q| {
             send(i, p.scaled(outer(a[i])), q.scaled(outer(b[i])))
         });
         true
     };
     // Reserve headroom for the product of two small lifted roots.
     // Gaps beyond the fixed root cutoff are intentional masks.
-    const SMALL_ROOT: f64 = f64::from_bits((1023 - 944) << 52);
+    let skip = |i| raised.get(i) == Some(&true);
     let lost = |logits: &[f32], roots: &[f64]| {
         if roots.iter().all(|&u| u >= SMALL_ROOT) {
             return false;
@@ -119,11 +225,16 @@ pub(super) fn visit_lifted(
     // A common dominant class nearly cancels its own contribution.
     // Center directly instead of doing both projection passes.
     let dominant = (0..x.len()).find(|&i| a[i] > 0.9 && b[i] > 0.9);
-    if dominant.is_some_and(|p| centered(x, y, a, b, p, None, &mut emit)) {
+    if dominant.is_some_and(|p| centered((x, y), a, b, p, raised, None, &mut emit)) {
         return false;
     }
     let (mut aa, mut ab, mut bb) = (Sum::default(), Sum::default(), Sum::default());
-    for (&u, &v) in a.iter().zip(b) {
+    for (i, (&u, &v)) in a.iter().zip(b).enumerate() {
+        // Use the physical overlap, not the temporary projection scale.
+        // Two unscaled roots below SMALL_ROOT have zero f64 product.
+        if skip(i) {
+            continue;
+        }
         aa.product(u, u);
         ab.product(u, v);
         bb.product(v, v);
@@ -156,7 +267,7 @@ pub(super) fn visit_lifted(
             // probability at just one endpoint. Only center the strong
             // side there; the other must pass the direct screen below.
             .or_else(|| (common(i) > 0. && a[i].max(b[i]) >= f64::EPSILON).then_some(i));
-        if pivot.is_some_and(|p| centered(x, y, a, b, p, Some(&origin), &mut emit)) {
+        if pivot.is_some_and(|p| centered((x, y), a, b, p, raised, Some(&origin), &mut emit)) {
             return false;
         }
         return refine(&mut emit);
@@ -193,9 +304,17 @@ impl Direct {
         let (lu, lv) = (LIFT * u, LIFT * v);
         let dx = det(tmp, lu, &self.ab, lv, norm);
         let u = u * outer(u);
+        // With separated peaks even a lifted, well-conditioned product
+        // can vanish. An active endpoint still carries uncertainty:
+        // a rounded zero is not proof of zero mass.
+        let magnitude = u * (lu * (self.ab.total() / norm.total()) + lv) / self.z;
         Projection {
             value: u * dx / (norm.total() * self.z),
-            magnitude: u * (lu * (self.ab.total() / norm.total()) + lv) / self.z,
+            magnitude: if u > 0. {
+                magnitude.max(f64::MIN_POSITIVE)
+            } else {
+                0.
+            },
         }
     }
 }
@@ -214,21 +333,26 @@ fn det(tmp: &mut Sum, x: f64, u: &Sum, y: f64, v: &Sum) -> f64 {
 // category can make the original expression ill-conditioned even though
 // the centered one only sums contributions from the changing tail.
 fn centered(
-    x: &[f32],
-    y: &[f32],
+    (x, y): (&[f32], &[f32]),
     a: &[f64],
     b: &[f64],
     p: usize,
+    raised: &[bool],
     origin: Option<&Direct>,
     emit: &mut impl FnMut(usize, Projection, Projection),
 ) -> bool {
+    if raised.get(p) == Some(&true) {
+        return false;
+    }
     let (mut da, mut db, mut abs_a, mut abs_b) = (Sum::default(), Sum::default(), 0., 0.);
     let mut tmp = Sum::default();
     let mut deltas = Vec::with_capacity(x.len());
     let direct_a = a[p] < f64::EPSILON;
     let direct_b = b[p] < f64::EPSILON;
     for (i, (&u, &v)) in a.iter().zip(b).enumerate() {
-        let d = if x[p] == y[p] && x[i] == y[i] {
+        // Equal logits can straddle the support cutoff when the peaks
+        // differ. Only discard the determinant on the same support.
+        let d = if x[p] == y[p] && x[i] == y[i] && (u == 0.) == (v == 0.) {
             0.
         } else {
             let l = (LIFT * a[p]) * v;
@@ -248,6 +372,11 @@ fn centered(
             }
         };
         if d != 0. {
+            // A varying remote tail might be the only moving mass.
+            // Never mix its lifted products into a physical moment.
+            if raised.get(i) == Some(&true) {
+                return false;
+            }
             if (!direct_a && u > 0. && (u * d).abs() < f64::MIN_POSITIVE)
                 || (!direct_b && v > 0. && (v * d).abs() < f64::MIN_POSITIVE)
             {
@@ -289,8 +418,11 @@ fn centered(
         // through the normalizer. Preserve its uncertainty for replay.
         let mass = |u: f64, root: f64, total: f64| {
             let value = u * (root * total + d.abs());
-            if value == 0. && u > 0. && total > 0. {
-                f64::MIN_POSITIVE
+            // Even two *nonzero* subnormals can coincide before
+            // different seeds amplify them. Keep the uncertainty at
+            // least normal until the endpoint reduction, as in Direct.
+            if u > 0. && (total > 0. || d != 0.) {
+                value.max(f64::MIN_POSITIVE)
             } else {
                 value
             }
@@ -318,9 +450,11 @@ fn centered(
     true
 }
 
-// Resolve all f64-range roots and keep guard bits for their products.
-// The fallback is bounded, not exact for arbitrary transcendental ties.
-pub(super) const BITS: usize = 1536;
+// The last admitted root exp(-1024) needs 1478 fractional bits
+// before its first one. Keep room for changes of one f32 subnormal
+// in the peak and their products, including cancellation across pairs.
+// Still bounded: not an exact oracle for arbitrary transcendental ties.
+pub(super) const BITS: usize = 2048;
 pub(super) const ROOT_GAP: u32 = 2048;
 
 pub(super) fn fixed(x: f32) -> BigInt {
@@ -416,10 +550,17 @@ pub(super) fn moments(x: &[f32], y: &[f32]) -> [BigInt; 3] {
 
 #[cfg(test)]
 pub(super) fn precise(x: &[f32], y: &[f32], mut emit: impl FnMut(usize, Projection, Projection)) {
-    precise_lifted(x, y, |i, u, v| emit(i, u.scaled(UNLIFT), v.scaled(UNLIFT)))
+    precise_lifted(x, y, &[], |i, u, v| {
+        emit(i, u.scaled(UNLIFT), v.scaled(UNLIFT))
+    })
 }
 
-fn precise_lifted(x: &[f32], y: &[f32], mut emit: impl FnMut(usize, Projection, Projection)) {
+fn precise_lifted(
+    x: &[f32],
+    y: &[f32],
+    raised: &[bool],
+    mut emit: impl FnMut(usize, Projection, Projection),
+) {
     // A close pair can force this path for an unrelated distant class.
     // Keep both roots' bits through the determinant, then lift exactly
     // like the ordinary path, before applying the upstream cotangent.
@@ -427,11 +568,17 @@ fn precise_lifted(x: &[f32], y: &[f32], mut emit: impl FnMut(usize, Projection, 
     let (a, b) = (real(&aa, 2 * BITS), real(&bb, 2 * BITS));
     let norm = (a * b).sqrt();
     let (cx, cy) = (1. / (a * norm), 1. / (b * norm));
-    let cov = |p: &BigInt, c: &BigInt, s: &BigInt, factor: f64| {
+    let cov = |p: &BigInt, c: &BigInt, s: &BigInt, factor: f64, shift: usize| {
         let n = p * &ab - c * s;
-        Projection::resolved(real(&n, 4 * BITS - 512) * factor, !n.is_zero())
+        Projection::resolved(real(&n, 4 * BITS - 512 - shift) * factor, !n.is_zero())
     };
     for (i, [p, c, q]) in masses(x, y).enumerate() {
-        emit(i, cov(&p, &c, &aa, cx), cov(&q, &c, &bb, cy));
+        // A row can receive both ordinary and refined projections.
+        let shift = if raised.get(i) == Some(&true) {
+            2 * EXTRA_BITS
+        } else {
+            0
+        };
+        emit(i, cov(&p, &c, &aa, cx, shift), cov(&q, &c, &bb, cy, shift));
     }
 }

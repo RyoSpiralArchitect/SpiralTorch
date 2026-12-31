@@ -7,6 +7,49 @@ fn replay_causal_decay_can_choose_separate_endpoint_charts() {
 }
 
 #[test]
+fn replay_far_column_subnormal_logit_is_independent_of_unused_rows() {
+    // At the support edge the exponential of half the gap needs
+    // nearly 1500 leading fractional bits. A perturbation to another
+    // coordinate must survive both centering and retained reduction.
+    for e in [2f32.powi(-120), f32::from_bits(1)] {
+        for gap in [2000., 2048. - 2f32.powi(-13)] {
+            let x = [0., 0., -gap, e, 0., -gap, -e, 0., -gap, 0., 0., 0.];
+            let mut observed = Vec::new();
+            for (time, other) in [(3, false), (4, false), (4, true)] {
+                let spec = FisherRaoBiasSpec::new([1, time, 3], 1).unwrap();
+                let f = FisherRaoBiasForward::new(spec, &x[..3 * time], &[0.]).unwrap();
+                for s in [0., 2.] {
+                    let mut seed = vec![0.; time * time];
+                    seed[time] = 1.;
+                    seed[2 * time] = s;
+                    // Force retained replay via a different seeded edge,
+                    // without changing the derivative at the first row.
+                    if other {
+                        seed[3 * time + 1] = 1.;
+                    }
+                    observed.push(f.backward(&seed).unwrap().coordinates[2].to_bits());
+                }
+            }
+            // To first order, the two seeded pairs contribute opposite
+            // projections of equal magnitude. Their quadratic residues
+            // cannot reverse the sign for either of these two seeds.
+            assert_eq!(
+                observed,
+                [
+                    (-0f32).to_bits(),
+                    0,
+                    (-0f32).to_bits(),
+                    0,
+                    (-0f32).to_bits(),
+                    0
+                ],
+                "{e:e} {gap}"
+            );
+        }
+    }
+}
+
+#[test]
 fn replay_concentrated_endpoint_has_a_zero_projection() {
     const T: usize = 256;
     let s = FisherRaoBiasSpec::new([1, T, 2], 1).unwrap();
@@ -49,6 +92,47 @@ fn check_decay<const T: usize>(masks: &[f32]) {
             assert!(g.coordinates[T] > 0. && g.coordinates[T + 1] < 0.);
             assert!(visits <= T * T * 2, "{mask}: {visits} mass visits");
         });
+    }
+}
+
+#[test]
+fn replay_far_column_matches_the_unscaled_pullback_bitwise() {
+    // Two equal spectator rows on a seeded edge disable the lift
+    // without changing the objective. Compare every bit, including both zeros.
+    for tails in [
+        [-1500.; 3],
+        [-2048.; 3],
+        [-1600., -2049., -1601.],
+        [-1400., -1500., -2048.],
+    ] {
+        let run = |t: usize| {
+            let spec = FisherRaoBiasSpec::new([1, t, 4], 1).unwrap();
+            let x = [
+                0., -2., -1., tails[0], -2., 0., -1., tails[1], 0., -2.00001, -1., tails[2], 0.,
+                0., 0., 0., 0., 0., 0., 0.,
+            ];
+            let f = FisherRaoBiasForward::new(spec, &x[..4 * t], &[0.]).unwrap();
+            let mut seed = vec![0.; t * t];
+            seed[t] = 1.;
+            seed[2 * t] = 0.125;
+            seed[2 * t + 1] = -1.;
+            if t == 5 {
+                seed[4 * t + 3] = 1.;
+            }
+            let g = f.backward(&seed).unwrap();
+            g.coordinates[..12]
+                .iter()
+                .chain(&g.raw_gain)
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let actual = run(3);
+        assert_eq!(actual, run(4), "{tails:?}");
+        assert_eq!(actual, run(5), "{tails:?}");
+        if tails == [-1500.; 3] {
+            assert!(actual.contains(&(-0.0f32).to_bits()));
+            assert!(actual.contains(&0));
+        }
     }
 }
 
@@ -280,6 +364,162 @@ fn replay_shared_tail_keeps_the_sign_from_the_changed_class() {
 }
 
 #[test]
+fn replay_far_column_subnormal_before_scaling_retains_the_pair_order() {
+    // At 80 the two products round to the *same* smallest subnormal
+    // before applying the large seeds. At 84 even the unscaled
+    // two-mass fixed coefficient can round to zero.
+    let scale = 2f32.powi(60);
+    for gap in [80., 84., 120., 160.] {
+        let run = |t: usize| {
+            let spec = FisherRaoBiasSpec::new([1, t, 3], 1).unwrap();
+            let x = [
+                0.,
+                -gap,
+                -2048.,
+                0.,
+                -gap - 2.,
+                -2048.,
+                0.,
+                -gap - 4.,
+                -2048.,
+                0.,
+                0.,
+                0.,
+            ];
+            let f = FisherRaoBiasForward::new(spec, &x[..3 * t], &[0.]).unwrap();
+            let mut seed = vec![0.; t * t];
+            seed[t] = 1.25 * scale;
+            seed[t * 2] = -scale;
+            if t == 4 {
+                seed[3 * t + 1] = 1.;
+            }
+            f.backward(&seed).unwrap().coordinates[2].to_bits()
+        };
+        // 1.25(1-e^-1) < 1-e^-2. The spectator forces retained replay.
+        for t in [3, 4] {
+            assert_eq!(run(t), (-0f32).to_bits(), "{gap} {t}");
+        }
+    }
+}
+
+#[test]
+fn replay_far_column_low_overlap_retains_the_full_mass_product() {
+    for gap in [168., 200., 650., 1800.] {
+        let spec = FisherRaoBiasSpec::new([1, 2, 3], 1).unwrap();
+        let f =
+            FisherRaoBiasForward::new(spec, &[0., -gap, -2048., -gap, 0., -2049.], &[0.]).unwrap();
+        let g = f.backward(&[0., 0., 1., 0.]).unwrap();
+        assert_eq!(g.coordinates[2].to_bits(), (-0f32).to_bits(), "{gap}");
+    }
+}
+
+#[test]
+fn replay_far_column_direct_overlap_loses_neither_sign() {
+    let spec = FisherRaoBiasSpec::new([1, 2, 3], 1).unwrap();
+    let f =
+        FisherRaoBiasForward::new(spec, &[0., -166., -2048., -166., 0., -2049.], &[0.]).unwrap();
+    for sign in [1f32, -1.] {
+        let g = f.backward(&[0., 0., sign, 0.]).unwrap();
+        assert_eq!(g.coordinates[2].to_bits(), (-sign * 0.).to_bits());
+        assert_eq!(g.coordinates[5].to_bits(), 0);
+    }
+}
+
+#[test]
+fn replay_far_column_peak_can_mask_only_one_copy() {
+    let eps = 2f32.powi(-20);
+    let spec = FisherRaoBiasSpec::new([1, 2, 4], 1).unwrap();
+    for tail in [-2049., -2048.] {
+        let f = FisherRaoBiasForward::new(
+            spec,
+            &[0., -2. * eps, -1., -2048., 0., eps, -1. - 12. * eps, tail],
+            &[0.],
+        )
+        .unwrap();
+        let g = f.backward(&[0., 0., 1., 0.]).unwrap();
+        assert_eq!(g.coordinates[3].to_bits(), (-0.0f32).to_bits(), "{tail}");
+        assert_eq!(g.coordinates[7].to_bits(), 0);
+    }
+}
+
+#[test]
+fn replay_far_column_does_not_refine_ordinary_columns() {
+    for logit in [-1200., -1500., -2048.] {
+        let s = FisherRaoBiasSpec::new([1, 2, 4], 1).unwrap();
+        let f = FisherRaoBiasForward::new(s, &[0., -2., -1., logit, -2., 0., -1., logit], &[0.])
+            .unwrap();
+        close_chart::MASS_VISITS.with(|calls| {
+            calls.set(0);
+            let g = f.backward(&[0., 0., 1., 0.]).unwrap();
+            assert_eq!(g.coordinates[3].to_bits(), 0);
+            assert_eq!(g.coordinates[7].to_bits(), 0);
+            assert_eq!(calls.replace(0), 0, "tail: {logit}");
+        });
+    }
+}
+
+#[test]
+fn replay_unused_rows_do_not_disable_the_shared_background() {
+    // A non-causal seed is not an edge. Vary positions, batch and
+    // head to catch accidental use of the wrong stride.
+    let spec = FisherRaoBiasSpec::new([2, 4, 4], 2).unwrap();
+    let mut x = Vec::new();
+    let mut seed = vec![0.; 64];
+    for (batch, (a, b)) in [(1, 2), (0, 3)].into_iter().enumerate() {
+        for t in 0..4 {
+            x.extend(if t == a {
+                [0., -2., -1., -1500.]
+            } else if t == b {
+                [-2., 0., -1., -1500.]
+            } else {
+                [0.; 4]
+            });
+        }
+        let offset = (1 + batch) * 16;
+        seed[offset + b * 4 + a] = 1.;
+        for j in 0..4 {
+            seed[offset + j * 4 + j] = 1.;
+        }
+        seed[offset + 2] = 1.;
+    }
+    let f = FisherRaoBiasForward::new(spec, &x, &[0., 0.]).unwrap();
+    close_chart::MASS_VISITS.with(|calls| {
+        calls.set(0);
+        let g = f.backward(&seed).unwrap();
+        assert_eq!(calls.replace(0), 0);
+        assert!(g.raw_gain.iter().all(|v| *v < 0.));
+    });
+}
+
+#[test]
+fn replay_far_column_in_a_shared_background() {
+    check_far_column::<12, 16>();
+}
+
+fn check_far_column<const T: usize, const C: usize>() {
+    let spec = FisherRaoBiasSpec::new([1, T, C], 1).unwrap();
+    let mut x = vec![0.; T * C];
+    let (rows, rest) = x.as_chunks_mut::<C>();
+    assert!(rest.is_empty());
+    for (t, row) in rows.iter_mut().enumerate() {
+        row[1] = -((t + 1) as f32);
+        for (i, u) in row.iter_mut().enumerate().skip(2) {
+            *u = -1. - (i % 2) as f32;
+        }
+        row[C - 1] = -1500.;
+    }
+    let f = FisherRaoBiasForward::new(spec, &x, &[0.]).unwrap();
+    close_chart::MASS_VISITS.with(|calls| {
+        calls.set(0);
+        let g = f.backward(&vec![1.; T * T]).unwrap();
+        let visits = calls.replace(0);
+        assert!(g.raw_gain[0] < 0.);
+        assert!(g.coordinates.iter().all(|u| u.is_finite()));
+        assert!(visits <= 4 * T * C, "{T}x{C}: {visits} mass visits");
+    });
+}
+
+#[test]
 fn replay_one_small_column_does_not_send_the_whole_row_to_bigints() {
     let s = FisherRaoBiasSpec::new([1, 2, 4], 1).unwrap();
     let f =
@@ -364,12 +604,17 @@ fn replay_wide_cancellation_has_linear_full_width_scans() {
     seed[7] = -1.;
     close_chart::MASS_VISITS.with(|calls| {
         calls.set(0);
+        retained::TERM_DIVISIONS.with(|calls| calls.set(0));
         let g = f.backward(&seed).unwrap();
         let visits = calls.replace(0);
         assert!(g.coordinates[2 * C..].iter().all(|v| v.to_bits() == 0));
         // Two pairs, at most one coordinate and one gain replay per pair,
         // with one moment pass and at most one projection pass apiece.
         assert!(visits <= 8 * C, "{visits} retained column visits");
+        // Three pages with two distinct blocks on the middle page
+        // cost at most four exact divisions per incident pair.
+        let divisions = retained::TERM_DIVISIONS.with(|calls| calls.replace(0));
+        assert!((1..=8).contains(&divisions), "{divisions} exact divisions");
     });
 }
 
