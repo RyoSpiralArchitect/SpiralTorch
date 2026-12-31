@@ -18,7 +18,26 @@ impl Tensor {
         positions: &[UnlikelihoodPosition],
         epsilon: f64,
     ) -> PureResult<(f32, Tensor)> {
+        self.unlikelihood_with_logits_normalized(positions, epsilon, positions.len())
+    }
+
+    /// Sum per-row candidate means divided by an explicit active-row count.
+    /// Rows dropped by a penalty scope can still count toward the divisor.
+    /// Use the divisor directly in f64 so retained VJPs match the unfiltered
+    /// computation without a second f32 rounding. Empty input always gives
+    /// zero loss and gradient (including a zero divisor).
+    pub fn unlikelihood_with_logits_normalized(
+        &self,
+        positions: &[UnlikelihoodPosition],
+        epsilon: f64,
+        denominator: usize,
+    ) -> PureResult<(f32, Tensor)> {
         let (rows, classes) = self.shape();
+        if denominator < positions.len() || denominator > rows {
+            return Err(TensorError::InvalidValue {
+                label: "invalid unlikelihood position denominator",
+            });
+        }
         if classes == 0
             || !epsilon.is_finite()
             || !(0.0..1.0).contains(&epsilon)
@@ -56,7 +75,7 @@ impl Tensor {
             let offset = position.row * classes;
             let row = &input.data()[offset..offset + classes];
             let partition = RowPartition::new(row);
-            let normalizer = positions.len() as f64 * position.candidates.len() as f64;
+            let normalizer = denominator as f64 * position.candidates.len() as f64;
             let mut coefficients = Vec::with_capacity(position.candidates.len());
             let mut total = 0.;
             for &candidate in &position.candidates {
@@ -191,6 +210,48 @@ mod tests {
             assert!((numerical - gradient.data()[index]).abs() < 4e-5);
         }
         assert_eq!(&gradient.data()[6..], &[0., 0., 0.]);
+    }
+
+    #[test]
+    fn unlikelihood_scoped_rows_keep_their_exact_vjp_and_divisor() {
+        let input =
+            Tensor::from_vec(3, 3, vec![0.2, -0.1, 0.7, -0.4, 0.8, 0.1, 0., 0., 0.]).unwrap();
+        let all = [
+            UnlikelihoodPosition {
+                row: 0,
+                candidates: vec![0, 2],
+            },
+            UnlikelihoodPosition {
+                row: 1,
+                candidates: vec![1],
+            },
+            UnlikelihoodPosition {
+                row: 2,
+                candidates: vec![2],
+            },
+        ];
+        let (original, grad) = input.unlikelihood_with_logits(&all, 1e-6).unwrap();
+        let (partial, scoped) = input
+            .unlikelihood_with_logits_normalized(&all[..2], 1e-6, 3)
+            .unwrap();
+        let (removed, _) = input
+            .unlikelihood_with_logits_normalized(&all[2..], 1e-6, 3)
+            .unwrap();
+        assert_eq!(&grad.data()[..6], &scoped.data()[..6]);
+        assert_eq!(&scoped.data()[6..], &[0.; 3]);
+        assert!((original - partial - removed).abs() <= f32::EPSILON);
+        for n in [0, 3] {
+            let (loss, zero) = input
+                .unlikelihood_with_logits_normalized(&[], 1e-6, n)
+                .unwrap();
+            assert_eq!(loss, 0.0);
+            assert_eq!(zero.data(), &[0.; 9]);
+        }
+        for n in [0, 1, 4, usize::MAX] {
+            assert!(input
+                .unlikelihood_with_logits_normalized(&all[..2], 1e-6, n)
+                .is_err());
+        }
     }
 
     #[test]

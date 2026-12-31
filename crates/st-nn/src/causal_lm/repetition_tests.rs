@@ -26,6 +26,116 @@ fn sources() -> [Source; 3] {
 
 const WINDOWS: [usize; 12] = [1, 2, 1, 2, 1, 3, 4, 5, 6, 7, 8, 9];
 
+fn training_recipes() -> impl Iterator<Item = (Source, CausalLmRepetition)> {
+    sources().into_iter().flat_map(|source| {
+        let v1 = recipe(source, 0.7);
+        let v2 = |normalization| CausalLmRepetition::NativeV2 {
+            config: v1.config(),
+            exempt_target_token_id: 2,
+            normalization,
+        };
+        [
+            (source, v1),
+            (source, v2(RepetitionNormalization::OriginalActive)),
+            (source, v2(RepetitionNormalization::RetainedActive)),
+        ]
+    })
+}
+
+#[test]
+fn repetition_fully_exempt_batch_still_trains_ce_and_can_carry_denominator() {
+    let base = load();
+    let model = base.with_geometry(trainable(&base)).unwrap();
+    let rows = [1, 2, 1, 2, 1, 3, 4, 5, 4, 6, 4, 7];
+    let labels = [1, 2, 1, 2, 1, 3, -100, -100, -100, 6, 4, 7];
+    let config = recipe(sources()[0], 0.7).config();
+    let ce = model
+        .geometry_loss_gradients_with_objective(
+            &rows[..6],
+            [1, 6],
+            Some(&labels[..6]),
+            Default::default(),
+        )
+        .unwrap();
+    for (mode, denominator) in [
+        (RepetitionNormalization::OriginalActive, 3),
+        (RepetitionNormalization::RetainedActive, 2),
+    ] {
+        let objective = CausalLmObjective {
+            repetition: Some(CausalLmRepetition::NativeV2 {
+                config,
+                exempt_target_token_id: 3,
+                normalization: mode,
+            }),
+            ..Default::default()
+        };
+        let batch = |i| {
+            model
+                .geometry_loss_gradients_with_objective(
+                    &rows[i..i + 6],
+                    [1, 6],
+                    Some(&labels[i..i + 6]),
+                    objective,
+                )
+                .unwrap()
+        };
+        let (empty, active) = (batch(0), batch(6));
+        assert_eq!(empty.target_tokens(), 5);
+        assert_eq!(empty.loss(), ce.loss());
+        assert_eq!(empty.parameters(), ce.parameters());
+        assert_eq!(empty.repetition_loss(), 0.);
+        assert_eq!(empty.repetition_positions(), 0);
+        assert_eq!(empty.repetition_denominator(), denominator - 2);
+        assert_eq!(active.repetition_positions(), 2);
+        let full = model
+            .geometry_loss_gradients_with_objective(&rows, [2, 6], Some(&labels), objective)
+            .unwrap();
+        assert_eq!(full.target_tokens(), 8);
+        assert_eq!(full.repetition_positions(), 2);
+        assert_eq!(full.repetition_denominator(), denominator);
+        let expected = 2. * f64::from(active.repetition_loss()) / denominator as f64;
+        assert!((f64::from(full.repetition_loss()) - expected).abs() < 1e-7);
+        for batches in [[&empty, &active], [&active, &empty]] {
+            let mut accumulator = model
+                .geometry_accumulator_with_objective(objective)
+                .unwrap();
+            for batch in batches {
+                accumulator.add(batch).unwrap();
+            }
+            assert_eq!(accumulator.repetition_positions(), 2);
+            assert_eq!(accumulator.repetition_denominator(), denominator as u64);
+            assert!((accumulator.repetition_loss().unwrap() - expected).abs() < 1e-12);
+            assert!((accumulator.loss().unwrap() - f64::from(full.loss())).abs() < 3e-7);
+            let reduced = accumulator.parameter_gradients().unwrap();
+            for (path, group) in full.parameters() {
+                for (name, values) in group {
+                    for (i, &v) in values.iter().enumerate() {
+                        assert!((reduced[path][name][i] - v).abs() < 2e-7);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repetition_scope_validates_before_zero_strength_shortcut() {
+    let base = load();
+    for token_id in [11, u64::MAX] {
+        let objective = CausalLmObjective {
+            repetition: Some(CausalLmRepetition::NativeV2 {
+                config: recipe(sources()[0], 0.).config(),
+                exempt_target_token_id: token_id,
+                normalization: RepetitionNormalization::OriginalActive,
+            }),
+            ..Default::default()
+        };
+        assert!(base
+            .next_token_loss_with_objective(&WINDOWS, [2, 6], None, objective)
+            .is_err());
+    }
+}
+
 #[test]
 fn repetition_two_nonempty_batches_use_their_own_position_normalizer() {
     let base = load();
@@ -182,10 +292,10 @@ fn repetition_all_sources_match_parameter_differences_and_unequal_masked_reducti
         let mut labels: Vec<i64> = WINDOWS.iter().map(|&v| v as i64).collect();
         labels[7] = -100;
         labels[8] = -100;
-        for source in sources() {
+        for (source, repetition) in training_recipes() {
             let objective = CausalLmObjective {
                 label_smoothing: 0.1,
-                repetition: Some(recipe(source, 0.7)),
+                repetition: Some(repetition),
             };
             let full = model
                 .geometry_loss_gradients_with_objective(&WINDOWS, [2, 6], Some(&labels), objective)
@@ -260,7 +370,7 @@ fn repetition_all_sources_match_parameter_differences_and_unequal_masked_reducti
                         let numerical = (evaluate(1.) - evaluate(-1.)) / 0.01;
                         assert!(
                             (numerical - expected).abs() < 8e-5,
-                            "{source:?} {path}/{name}[{i}]: {numerical} vs {expected}"
+                            "{source:?} {repetition:?} {path}/{name}[{i}]: {numerical} vs {expected}"
                         );
                     }
                 }
@@ -331,8 +441,42 @@ fn repetition_zero_and_empty_candidates_are_exact_ce_and_invalid_recipes_fail() 
 }
 
 #[test]
+fn repetition_variants_require_exact_json_fields() {
+    let v1 = recipe(sources()[0], 0.7);
+    let v2 = CausalLmRepetition::NativeV2 {
+        config: v1.config(),
+        exempt_target_token_id: 3,
+        normalization: RepetitionNormalization::OriginalActive,
+    };
+    for r in [v1, v2] {
+        let value = serde_json::to_value(r).unwrap();
+        assert_eq!(
+            serde_json::from_value::<CausalLmRepetition>(value.clone()).unwrap(),
+            r
+        );
+        for field in value.as_object().unwrap().keys() {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<CausalLmRepetition>(missing).is_err());
+        }
+        for (field, value_to_set) in [
+            (
+                "kind",
+                serde_json::json!(if r == v1 { "native_v2" } else { "native_v1" }),
+            ),
+            ("unrecognized", serde_json::json!(true)),
+            ("normalization", serde_json::json!("dynamic")),
+        ] {
+            let mut altered = value.clone();
+            altered[field] = value_to_set;
+            assert!(serde_json::from_value::<CausalLmRepetition>(altered).is_err());
+        }
+    }
+}
+
+#[test]
 fn repetition_training_checkpoint_binds_recipe_and_exact_continuation() {
-    for source in sources() {
+    for (_, repetition) in training_recipes() {
         let base = load();
         let model = base.with_geometry(trainable(&base)).unwrap();
         let optimizer =
@@ -347,7 +491,7 @@ fn repetition_training_checkpoint_binds_recipe_and_exact_continuation() {
             learning_rate: 0.01,
             weight_decay: 0.,
             label_smoothing: 0.1,
-            repetition: Some(recipe(source, 0.7)),
+            repetition: Some(repetition),
         };
         let mut trainer = NativeCausalLmTrainer::new(
             model.clone(),
@@ -357,9 +501,58 @@ fn repetition_training_checkpoint_binds_recipe_and_exact_continuation() {
             config,
         )
         .unwrap();
+        let initial_id = trainer.checkpoint_id().unwrap();
+        if let CausalLmRepetition::NativeV2 {
+            config: planner,
+            exempt_target_token_id,
+            normalization,
+        } = repetition
+        {
+            let other = match normalization {
+                RepetitionNormalization::OriginalActive => RepetitionNormalization::RetainedActive,
+                RepetitionNormalization::RetainedActive => RepetitionNormalization::OriginalActive,
+            };
+            for (id, mode) in [
+                (exempt_target_token_id + 1, normalization),
+                (exempt_target_token_id, other),
+            ] {
+                let changed = NativeCausalLmTrainer::new(
+                    model.clone(),
+                    optimizer.clone(),
+                    docs.clone(),
+                    None,
+                    CausalLmTrainingConfig {
+                        repetition: Some(CausalLmRepetition::NativeV2 {
+                            config: planner,
+                            exempt_target_token_id: id,
+                            normalization: mode,
+                        }),
+                        ..config
+                    },
+                )
+                .unwrap();
+                assert_ne!(changed.checkpoint_id().unwrap(), initial_id);
+            }
+        }
         let first = trainer.step().unwrap().unwrap();
         assert!(first.repetition_positions.unwrap() > 0);
         assert!(first.repetition_loss.unwrap() > 0.);
+        let step = serde_json::to_value(&first).unwrap();
+        match repetition {
+            CausalLmRepetition::NativeV1 { .. } => {
+                assert!(step.get("repetition_denominator").is_none());
+                assert!(step.get("repetition_recipe").is_none());
+            }
+            CausalLmRepetition::NativeV2 { .. } => {
+                assert!(
+                    first.repetition_denominator.unwrap() >= first.repetition_positions.unwrap()
+                );
+                assert_eq!(
+                    step["repetition_recipe"],
+                    serde_json::to_value(repetition).unwrap()
+                );
+            }
+        }
         let payload = trainer.to_json().unwrap();
         let pin = trainer.checkpoint_id().unwrap();
         let mut restored =
@@ -385,7 +578,7 @@ fn repetition_training_checkpoint_binds_recipe_and_exact_continuation() {
             },
         )
         .unwrap();
-        assert_ne!(changed.checkpoint_id().unwrap(), pin);
+        assert_ne!(changed.checkpoint_id().unwrap(), initial_id);
         assert!(!changed.to_json().unwrap().contains("repetition"));
         let mut bad: Vec<Vec<i64>> = docs
             .iter()

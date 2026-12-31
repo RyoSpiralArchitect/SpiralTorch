@@ -1,6 +1,6 @@
 /// Compensated f64 addition, including cancellation between parameter groups.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Sum {
+pub(crate) struct Sum {
     high: f64,
     low: f64,
 }
@@ -14,7 +14,7 @@ pub(super) fn add_logs(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 }
 
 impl Sum {
-    pub(super) fn add(&mut self, v: f64) {
+    pub(crate) fn add(&mut self, v: f64) {
         let n = self.high + v;
         self.low += if self.high.abs() >= v.abs() {
             (self.high - n) + v
@@ -34,7 +34,7 @@ impl Sum {
         self.add(other.low * scale);
     }
 
-    pub(super) fn value(&self) -> f64 {
+    pub(crate) fn value(&self) -> f64 {
         self.high + self.low
     }
 

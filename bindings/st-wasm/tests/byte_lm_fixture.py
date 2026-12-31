@@ -11,7 +11,38 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 from test_byte_corpus_study import fixture as study_fixture, study
-from test_verify_byte_corpus_resume import fixture as resume_fixture, parameter_observation
+from test_verify_byte_corpus_resume import (
+    fixture as resume_fixture, model_fixture, parameter_observation,
+)
+
+
+def council_owner(batch):
+    """Standalone synthetic envelope only. No study lineage or training claim."""
+    checkpoint, _ = model_fixture(False)
+    checkpoint["attempted_revision"] = "0"
+    model = checkpoint["model"]
+    # Zero residual branches. The final norm sees four different token pairs,
+    # even with the tiny two-channel width of the public CPU fixture.
+    block = model["blocks"][0]
+    for layer in (block["pre"], block["qkv"], block["output"],
+                  block["feed_forward"], model["head"]):
+        layer["input_shape"][0] = batch
+        for parameter in layer["parameters"]:
+            parameter["values"] = [0.0] * len(parameter["values"])
+    model["token"]["values"] = [0.0] * 512
+    for i, x in enumerate((-1.0, 1.0, 1 / 512, -1 / 512)):
+        model["token"]["values"][2 * i:2 * i + 2] = [x, -x]
+    model["position"]["values"] = [0.0] * 4
+    gain, _, weight, _ = model["head"]["parameters"]
+    gain["values"] = [1.0, 1.0]
+    weight["values"][0] = 1.0
+    record = dict(schema="spiraltorch.byte_corpus.model_artifact.v1",
+                  policy="fixed_window_frozen.v1", case_name="synthetic",
+                  completed_updates=0, total_updates=1,
+                  request_sha256="0" * 64, study_checkpoint_sha256="0" * 64,
+                  model_json=study.encoded(checkpoint).decode())
+    raw = study.encoded(record)
+    return dict(artifact_json=raw.decode(), artifact_id="sha256:" + hashlib.sha256(raw).hexdigest())
 
 
 def fixture():
@@ -62,6 +93,7 @@ def fixture():
                 forward_loss=parameter_observation(checkpoint, completed=True),
                 swapped_qkv_axes=parameter_observation(checkpoint, swap_qkv_axes=True),
                 case_names=[case["name"] for case in request["cases"]],
+                council=dict(small=council_owner(2), over_limit=council_owner(33)),
                 serving=dict(gate_json=study.encoded(gate).decode()), selection=selection)
 
 

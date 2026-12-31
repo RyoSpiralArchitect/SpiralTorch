@@ -46,6 +46,7 @@ pub struct WgpuContext {
     device: Shared<wgpu::Device>,
     queue: Shared<wgpu::Queue>,
     pub(crate) tensor_profile: Shared<crate::resident_tensor::profile::ProfileSlot>,
+    pub(crate) layer_norm: crate::resident_tensor::normalization::LayerNormCache,
 }
 
 impl WgpuContext {
@@ -54,6 +55,7 @@ impl WgpuContext {
             device,
             queue,
             tensor_profile: Shared::new(Default::default()),
+            layer_norm: Default::default(),
         }
     }
 

@@ -145,6 +145,7 @@ __all__ = [
     "ZSPACE_REPETITION_UNLIKELIHOOD_WORK_UNIT_RULE",
     "validate_zspace_repetition_unlikelihood_plan",
     "validate_zspace_repetition_unlikelihood_plan_trusted_legacy_replay",
+    "zspace_repetition_scope",
     "zspace_repetition_unlikelihood_plan",
 ]
 
@@ -172,7 +173,7 @@ def _bounded_mapping_snapshot(
     return dict.copy(value)
 
 
-def _native_operation(name: str, payload: dict[str, object]) -> dict[str, Any]:
+def _native_result(name: str, payload: dict[str, object]) -> dict[str, Any]:
     package = sys.modules.get(__package__ or "spiraltorch")
     native = getattr(package, "_rs", None)
     operation = getattr(native, name, None)
@@ -190,7 +191,11 @@ def _native_operation(name: str, payload: dict[str, object]) -> dict[str, Any]:
     )
     if not isinstance(result, Mapping):
         raise RuntimeError(f"native {name} returned a non-mapping payload")
-    plan = dict(result)
+    return dict(result)
+
+
+def _native_operation(name: str, payload: dict[str, object]) -> dict[str, Any]:
+    plan = _native_result(name, payload)
     _validate_plan(plan)
     return plan
 
@@ -348,6 +353,28 @@ def zspace_repetition_unlikelihood_plan(
             "sequences": _bounded_sequences(sequences),
         },
     )
+
+
+def zspace_repetition_scope(
+    *,
+    request: dict[str, object],
+    filter: dict[str, object],
+    normalization: str,
+) -> dict[str, Any]:
+    """Recompute candidates from a v3 request and filter only the negative term.
+
+    Pass plan["request"], not a plan or its positions. A target_mask indexes
+    the gold tokens (first entry false). An exempt_target leaves that token
+    eligible as a negative elsewhere. Choose original_active to keep each
+    row's weight or retained_active to redistribute it. No model is run.
+    """
+    result = _native_result(
+        "_zspace_repetition_scope",
+        {"request": request, "filter": filter, "normalization": normalization},
+    )
+    if result.get("contract_version") != "spiraltorch.zspace_repetition_scope.v1":
+        raise RuntimeError("native Z-space repetition scope version mismatch")
+    return result
 
 
 def validate_zspace_repetition_unlikelihood_plan(

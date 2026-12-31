@@ -96,6 +96,7 @@ pub mod span_response_route;
 mod sum;
 pub use bound_role_budget::CausalLmBoundRoleContinuationBudget;
 pub use bound_role_objective::CausalLmBoundRoleObjective;
+pub(crate) use sum::Sum as CompensatedSum;
 mod token_menu;
 mod training;
 mod wave_margin;
@@ -265,8 +266,9 @@ pub use qkv_training::{
     CausalLmQkvAnswerComparison, CausalLmQkvComparison, CausalLmQkvDocumentStep,
     CausalLmQkvEvaluation, CausalLmQkvGradientClip, CausalLmQkvRivalWindowStep,
     CausalLmQkvSmoothedStep, CausalLmQkvStep, CausalLmQkvTrainingConfig, CausalLmQkvTrainingResume,
-    CausalLmQkvTrainingStep, CausalLmQkvWindowStep, NativeCausalLmQkvAdamW,
-    NativeCausalLmQkvTrainer,
+    CausalLmQkvTrainingStep, CausalLmQkvWindowStep, CausalLmWaveArm, CausalLmWaveAtlas,
+    CausalLmWaveConfig, CausalLmWaveGradient, CausalLmWaveStep, CausalLmWaveSymbol,
+    NativeCausalLmQkvAdamW, NativeCausalLmQkvTrainer, NativeCausalLmWaveAttention,
 };
 pub use quartet_projection::{
     CausalLmAnswerBinding, CausalLmAnswerCorrection, CausalLmAnswerGuard,
@@ -301,6 +303,7 @@ pub use session::{
     CausalLmSessionWindowPolicy, CausalLmTrainingSessionConfig, CausalLmTrainingSessionResume,
     CausalLmTrainingSessionStep, NativeCausalLmTrainingPrefixCache, NativeCausalLmTrainingSession,
 };
+pub use st_core::runtime::zspace_repetition_scope::RepetitionNormalization;
 pub use st_tensor::classification::{
     ContextTokenPreference, DeclaredRivalReport, DeclaredRivalRow, DeclaredSetNll,
     RivalCrossEntropy, RivalCrossEntropyReport, TargetClassScore, MAX_DECLARED_RIVAL_IDS,

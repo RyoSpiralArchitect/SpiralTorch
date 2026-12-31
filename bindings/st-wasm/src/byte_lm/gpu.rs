@@ -1,45 +1,15 @@
 //! Device work uses the package runtime and owned futures, never an async JS borrow.
+use super::ingress::bytes;
 use super::*;
-use crate::utils::{js_is_typed_array, js_u32};
+use crate::utils::js_u32;
 use crate::wgpu_resident::ensure_runtime;
-use js_sys::{Number, Promise, Uint8Array};
+use js_sys::{Float32Array, Number, Promise};
 use st_nn::resident::{
     ByteLmBatch, ResidentByteCandidate, ResidentByteInference, ResidentByteServing,
 };
 use std::cell::{Ref, RefCell};
 use std::ops::{Deref, DerefMut};
 use wasm_bindgen_futures::future_to_promise;
-
-#[wasm_bindgen(inline_js = r#"
-const typed = Object.getPrototypeOf(Uint8Array.prototype);
-const lengthOf = Object.getOwnPropertyDescriptor(typed, 'length').get;
-const bufferOf = Object.getOwnPropertyDescriptor(typed, 'buffer').get;
-const ordinaryBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
-const copyBytes = Uint8Array.prototype.set;
-export function byteLmSnapshotBytes(value, expected) {
-    if (lengthOf.call(value) !== expected) {
-        throw new RangeError('bytes differ from the exact model window shape');
-    }
-    // Reject shared storage: a concurrent writer would defeat a stable ingress snapshot.
-    ordinaryBufferLength.call(bufferOf.call(value));
-    const result = new Uint8Array(expected);
-    copyBytes.call(result, value);
-    return result;
-}
-"#)]
-extern "C" {
-    #[wasm_bindgen(catch, js_name = byteLmSnapshotBytes)]
-    fn snapshot_bytes(value: &JsValue, expected: usize) -> Result<Uint8Array, JsValue>;
-}
-
-fn bytes(value: &JsValue, expected: usize) -> Result<Vec<u8>, JsValue> {
-    if !js_is_typed_array(value, "Uint8Array")? {
-        return Err(js_error(
-            "bytes must be a Uint8Array, not an array or a coercible object",
-        ));
-    }
-    Ok(snapshot_bytes(value, expected)?.to_vec())
-}
 
 fn generation(value: &JsString) -> Result<u64, JsValue> {
     let value = text(value, 20, "generation")?;
@@ -248,6 +218,21 @@ pub struct WasmByteInference {
     shape: [usize; 2],
 }
 
+impl WasmByteInference {
+    fn generation_rows(
+        &self,
+        owner: &ResidentByteInference,
+        input: &JsValue,
+        count: usize,
+    ) -> Result<Vec<Vec<u8>>, JsValue> {
+        // Standalone artifacts may have a larger layout than the decoder allows.
+        owner
+            .validate_generation(std::iter::repeat_n(self.shape[1], self.shape[0]), count)
+            .map_err(js_error)?;
+        prompts(input, self.shape)
+    }
+}
+
 #[wasm_bindgen(js_class = ResidentByteInference)]
 impl WasmByteInference {
     #[wasm_bindgen(getter, js_name = artifactId)]
@@ -274,6 +259,42 @@ impl WasmByteInference {
         }))
     }
 
+    /// B row-major, uncorrected rows of 256 next-byte logits.
+    #[wasm_bindgen(js_name = nextByteLogits, unchecked_return_type = "Promise<Float32Array>")]
+    pub fn next_byte_logits(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] input: JsValue,
+    ) -> Result<Promise, JsValue> {
+        let mut owner = self.inner.lease()?;
+        let rows = self.generation_rows(&owner, &input, 1)?;
+        Ok(future_to_promise(async move {
+            let values = owner.next_byte_logits(&rows).await.map_err(js_error)?;
+            Ok(Float32Array::from(values.as_slice()).into())
+        }))
+    }
+
+    /// The frozen adapter belongs to this call only, never to the serving gate.
+    #[wasm_bindgen(js_name = generateWithCouncil, unchecked_return_type = "Promise<string>")]
+    pub fn generate_with_council(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] input: JsValue,
+        max_new_bytes: Number,
+        council: &WasmByteCouncil,
+    ) -> Result<Promise, JsValue> {
+        let mut owner = self.inner.lease()?;
+        let count = js_u32(max_new_bytes.as_ref(), "max_new_bytes")? as usize;
+        let rows = self.generation_rows(&owner, &input, count)?;
+        let model = council.inner.clone();
+        Ok(future_to_promise(async move {
+            owner
+                .generate_with_council(&rows, count, &model)
+                .await
+                .and_then(|v| v.to_json())
+                .map(JsValue::from)
+                .map_err(js_error)
+        }))
+    }
+
     #[wasm_bindgen(js_name = generateGreedy, unchecked_return_type = "Promise<string>")]
     pub fn generate_greedy(
         &self,
@@ -282,10 +303,7 @@ impl WasmByteInference {
     ) -> Result<Promise, JsValue> {
         let mut owner = self.inner.lease()?;
         let count = js_u32(max_new_bytes.as_ref(), "max_new_bytes")? as usize;
-        owner
-            .validate_generation(std::iter::repeat_n(self.shape[1], self.shape[0]), count)
-            .map_err(js_error)?;
-        let rows = prompts(&input, self.shape)?;
+        let rows = self.generation_rows(&owner, &input, count)?;
         Ok(future_to_promise(async move {
             owner
                 .generate_greedy(&rows, count)

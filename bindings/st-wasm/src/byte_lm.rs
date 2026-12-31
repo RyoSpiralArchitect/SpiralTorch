@@ -9,7 +9,10 @@ use st_nn::resident::{
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
+mod council;
+pub use council::WasmByteCouncil;
 mod feed_vjp;
+mod ingress;
 #[cfg(feature = "webgpu")]
 pub use feed_vjp::WasmByteFeedVjpObservation;
 pub use feed_vjp::WasmByteFeedVjpSelection;

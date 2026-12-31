@@ -20,6 +20,7 @@ pub struct NativeCausalLmAccumulator {
     repetition_means: Option<Means>,
     repetition_loss: f64,
     repetition_positions: u64,
+    repetition_denominator: u64,
 }
 
 impl NativeCausalLm {
@@ -63,6 +64,7 @@ impl NativeCausalLm {
             microbatches: 0,
             repetition_loss: 0.,
             repetition_positions: 0,
+            repetition_denominator: 0,
         })
     }
 }
@@ -103,6 +105,9 @@ impl NativeCausalLmAccumulator {
     }
     pub fn repetition_positions(&self) -> u64 {
         self.repetition_positions
+    }
+    pub fn repetition_denominator(&self) -> u64 {
+        self.repetition_denominator
     }
 
     /// Identity check can run before a binding copies tokens from foreign memory.
@@ -236,20 +241,34 @@ impl NativeCausalLmAccumulator {
         }
         let mut repetition_means = self.repetition_means.clone();
         let mut repetition_loss = self.repetition_loss;
-        let mut repetition_positions = self.repetition_positions;
+        let active = batch.repetition_positions();
+        let count = batch.repetition_denominator();
+        let preserves_original = matches!(
+            batch.objective.repetition,
+            Some(CausalLmRepetition::NativeV2 {
+                normalization: RepetitionNormalization::OriginalActive,
+                ..
+            })
+        );
+        if active > count || count > batch.target_tokens || (!preserves_original && count != active)
+        {
+            return Err("invalid repetition accumulation denominator".into());
+        }
+        let repetition_positions = self
+            .repetition_positions
+            .checked_add(active as u64)
+            .filter(|&n| n <= MAX_TARGET_TOKENS)
+            .ok_or("repetition accumulation exceeds count budget")?;
+        let repetition_denominator = self
+            .repetition_denominator
+            .checked_add(count as u64)
+            .filter(|&n| n <= MAX_TARGET_TOKENS)
+            .ok_or("repetition accumulation exceeds denominator budget")?;
         if let Some(auxiliary) = &batch.repetition {
-            if auxiliary.active_positions == 0
-                || auxiliary.active_positions > batch.target_tokens
-                || !auxiliary.loss.is_finite()
-            {
+            if active == 0 || !auxiliary.loss.is_finite() {
                 return Err("invalid repetition accumulation batch".into());
             }
-            let count = auxiliary.active_positions as u64;
-            repetition_positions = repetition_positions
-                .checked_add(count)
-                .filter(|&n| n <= MAX_TARGET_TOKENS)
-                .ok_or("repetition accumulation exceeds count budget")?;
-            let ratio = count as f64 / repetition_positions as f64;
+            let ratio = count as f64 / repetition_denominator as f64;
             repetition_loss += (f64::from(auxiliary.loss) - repetition_loss) * ratio;
             let means = repetition_means
                 .as_mut()
@@ -275,6 +294,21 @@ impl NativeCausalLmAccumulator {
                     }
                 }
             }
+        } else if count > 0 {
+            // A fully exempt batch still contributes zero-valued rows under
+            // original_active. No auxiliary parameter pullback is necessary.
+            let keep = self.repetition_denominator as f64 / repetition_denominator as f64;
+            repetition_loss *= keep;
+            let means = repetition_means
+                .as_mut()
+                .ok_or("unexpected repetition denominator")?;
+            for group in means.values_mut() {
+                for values in group.values_mut() {
+                    for mean in values {
+                        *mean *= keep;
+                    }
+                }
+            }
         }
         self.means = means;
         self.loss = loss;
@@ -283,6 +317,7 @@ impl NativeCausalLmAccumulator {
         self.repetition_means = repetition_means;
         self.repetition_loss = repetition_loss;
         self.repetition_positions = repetition_positions;
+        self.repetition_denominator = repetition_denominator;
         Ok(())
     }
 

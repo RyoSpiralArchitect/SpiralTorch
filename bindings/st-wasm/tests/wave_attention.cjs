@@ -1,0 +1,165 @@
+// python3 .../wave_attention.py | node .../wave_attention.cjs MODULE | python3 .../wave_attention.py --check
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const wasm = require(path.resolve(process.argv[2]));
+const r = JSON.parse(fs.readFileSync(0, "utf8"));
+const from64 = x => Buffer.from(x, "base64");
+const checks = {};
+function compare(name, a, b, tol = 2e-6) {
+  assert.equal(a.length, b.length);
+  const errors = Array.from(a, (x, i) => Math.abs(x - b[i]));
+  assert(errors.every(e => e < tol), name + " max difference: " + Math.max(...errors));
+  checks[name] = { n: errors.length, maxAbs: Math.max(...errors) };
+}
+function snapshot(w) {
+  const saved = w.checkpoint();
+  const data = {bytes: Buffer.from(saved.payload).toString("base64"), id: saved.id};
+  saved.free();
+  return data;
+}
+
+const encoding = wasm.encodeCausalPiecesJson(JSON.stringify(r.pieces), 3, -1, .55);
+compare("encoding", encoding, r.encoding);
+const tape = new wasm.Hypergrad(-1, .1, 4, 6);
+tape.accumulateVjp(encoding);
+assert.deepEqual(tape.gradient(), encoding);
+assert(tape.applyProjected(new Float32Array(24)).some(x => x !== 0));
+assert(tape.gradient().every(x => x === 0));
+tape.free();
+assert.throws(() => wasm.encodeCausalPiecesJson(JSON.stringify(Array(2049).fill("a")), 64, -1, .55));
+assert.throws(() => wasm.encodeCausalPiecesJson('["x"]null', 1, -1, .55));
+
+const ids = Uint32Array.from(r.ids), labels = Int32Array.from(r.labels);
+const model = wasm.NativeCausalLm.fromGpt2(r.model, from64(r.weights));
+const init = model.waveAttention(0, r.config);
+assert.equal(init.qkvSteps, 0);
+assert.deepEqual(init.coefficients, new Float32Array(6));
+const zero = model.waveAttention(0, r.config, null);
+assert.deepEqual(snapshot(zero), snapshot(init));
+zero.free();
+init.free();
+const q = model.waveAttentionFromQkv(from64(r.qkv.bytes), r.qkv.id, r.config, Float32Array.from(r.coeffs));
+assert.deepEqual(snapshot(q), r.initial);
+const g = q.gradients(ids, 2, 5, labels, .05);
+assert.deepEqual([...g.qkvShape], [12, 4]);
+assert.equal(g.targetTokens, 4);
+assert.equal(JSON.parse(g.contrastJson()), null);
+assert.equal(g.atlasVolume, r.report.atlas_volume);
+compare("loss", [g.objectiveLoss], [r.report.objective_loss]);
+compare("qkv", g.qkvGradient, r.qkv_gradient);
+compare("geometry", g.geometryGradient, r.geometry, 1e-7);
+g.free();
+const step = JSON.parse(q.stepWindowsJson(ids, 2, 5, labels, .05, .25, .001, .01));
+assert.equal(step.qkv_steps, 2);
+assert.equal(step.geometry_steps, 1);
+compare("independentUpdate", q.logits(ids, 2, 5, false), r.logits, 1e-5);
+q.free();
+
+const restore = x => model.restoreWaveAttention(from64(x.bytes), x.id);
+const prompt = ids.slice(0, 5);
+const learner = restore(r.trained);
+for (const edge of r.edges) {
+  const base = wasm.NativeCausalLm.fromGpt2(edge.config, from64(edge.weights));
+  const test = base.waveAttention(0, r.config);
+  try {
+    const saved = snapshot(test);
+    const attempt = () => test.stepIndexedJson(prompt, 0, 1, .5, .001, 0);
+    if (edge.gap === 103) {
+      // JSON carries a round-trippable f32, not necessarily its full f64 expansion.
+      assert.equal(Math.fround(JSON.parse(attempt()).objective_loss), 2 ** -149);
+      assert.deepEqual([test.geometrySteps, test.qkvSteps], [1, 1]);
+    } else {
+      assert.throws(attempt, /outside f32 range/);
+      assert.deepEqual(snapshot(test), saved);
+    }
+  } finally {
+    test.free(); base.free();
+  }
+}
+const view = learner.probeAtlas(prompt, 10, 7);
+const report = JSON.parse(view.reportJson());
+const frame = JSON.parse(view.frameJson(3));
+assert.equal(report.arms.length, 8);
+assert.deepEqual(report.active, r.atlas.active);
+assert.equal(report.geometry_steps, r.atlas.geometry_steps);
+assert.equal(report.qkv_steps, r.atlas.qkv_steps);
+const armScalars = x => x.arms.flatMap(a => [
+  a.contrast.target_logit, a.contrast.alternative_logit,
+  a.contrast.target_minus_alternative, a.target_nll, a.fisher_rao_from_zero, a.margin_from_zero,
+]);
+const choices = x => x.arms.map(a => [a.mask, a.target_rank, a.contrast.greedy_id]);
+assert.deepEqual(choices(report), choices(r.atlas));
+compare("atlas", armScalars(report), armScalars(r.atlas));
+compare("contributions", report.margin_contributions, r.atlas.margin_contributions);
+assert.deepEqual(frame.notes, r.frame.notes);
+assert.equal(frame.timestamp, 3);
+assert.equal(r.frame.timestamp, 3);
+assert(!frame.notes.some(s => s.includes("target=") || s.includes("alternative=")));
+const keys = f => f.metrics.map(m => [m.name, m.district]);
+assert.deepEqual(keys(frame), keys(r.frame));
+compare("frame", frame.metrics.map(m => m.value), r.frame.metrics.map(m => m.value));
+const pair = learner.indexedGradients(prompt, 10, 7);
+assert.deepEqual(JSON.parse(pair.contrastJson()), report.arms.at(-1).contrast);
+compare("indexedLoss", [pair.objectiveLoss], [r.binary.objective_loss]);
+compare("indexedGeometry", pair.geometryGradient, r.binary_geometry, 1e-7);
+compare("indexedQkv", pair.qkvGradient, r.binary_qkv);
+pair.free();
+for (const bad of [false, 0, NaN, 1e-50, 1e-9]) assert.throws(() => view.frameJson(bad));
+for (const [t, a] of [[7, 7], [10, 11], [true, 7], [-1, 7], [1.5, 2], [2 ** 32, 7], [1, 2 ** 32]]) {
+  assert.throws(() => learner.probeAtlas(prompt, t, a));
+  assert.throws(() => learner.indexedGradients(prompt, t, a));
+  assert.throws(() => learner.stepIndexedJson(prompt, t, a, .5, .001, 0));
+}
+assert.throws(() => learner.stepIndexedJson(prompt, 10, 7, .5, -1e-50, 0));
+assert.deepEqual(snapshot(learner), r.trained);
+const binary = JSON.parse(learner.stepIndexedJson(prompt, 10, 7, 2, .001, .01));
+assert.deepEqual(binary.contrast, report.arms.at(-1).contrast);
+assert.deepEqual([binary.geometry_steps, binary.qkv_steps], [2, 3]);
+assert.deepEqual(JSON.parse(view.reportJson()), report);
+compare("indexedUpdate", learner.logits(ids, 2, 5, false), r.binary_logits);
+const indexed = snapshot(learner);
+const indexed_logits = [...learner.logits(prompt, 1, 5, true)];
+view.free();
+learner.free();
+
+const trained = restore(r.trained);
+assert.deepEqual(snapshot(trained), r.trained);
+compare("trained", trained.logits(ids, 2, 5, false), r.logits);
+const original = trained.coefficients;
+const detached = trained.coefficients;
+detached.fill(100);
+assert.deepEqual(trained.coefficients, original);
+if (typeof SharedArrayBuffer !== "undefined") {
+  const shared = new SharedArrayBuffer(40);
+  assert.throws(() => trained.gradients(new Uint32Array(shared), 2, 5, labels, 0));
+  assert.throws(() => trained.gradients(ids, 2, 5, new Int32Array(shared), 0));
+}
+for (const value of [-1e-50, 1e-50, 1e100]) {
+  for (let i = 0; i < 3; i++) {
+    const controls = [1, .01, .001];
+    controls[i] = value;
+    assert.throws(() => trained.stepWindowsJson(ids, 2, 5, labels, 0, ...controls));
+    assert.deepEqual(snapshot(trained), r.trained);
+  }
+}
+assert.deepEqual(trained.logits(ids.slice(0, 3), 1, 3, true), trained.logits(ids, 2, 5, false).slice(22, 33));
+assert.throws(() => model.restoreWaveAttention(from64(r.initial.bytes), r.trained.id));
+for (const act of [
+  () => trained.logits(new Int32Array(10), 2, 5, true),
+  () => trained.logits(ids, 2, 5, 1),
+  () => trained.gradients(ids, 2, 5, new Int32Array(9), .05),
+  () => trained.gradients(ids, 2, 5, ids, .05),
+  () => trained.gradients(ids, 2, 5, undefined, .05),
+  () => trained.stepWindowsJson(ids, 2, 5, undefined, 0, .5, .001, 0),
+  () => trained.stepWindowsJson(ids, 2, 5, labels, 0, true, 0, 0),
+  () => trained.stepWindowsJson(ids, 2, 5, labels, 0, -1, 0, 0),
+]) assert.throws(act);
+assert.deepEqual(snapshot(trained), r.trained);
+const copy = restore(r.trained);
+for (const w of [trained, copy]) w.stepWindowsJson(ids, 2, 5, null, 0, .5, .001, 0);
+const state = snapshot(trained);
+assert.deepEqual(snapshot(copy), state);
+const logits = [...trained.logits(ids, 2, 5, false)];
+console.log(JSON.stringify({state, logits, checks, indexed, indexed_logits}));
+for (const x of [copy, trained, model]) x.free();

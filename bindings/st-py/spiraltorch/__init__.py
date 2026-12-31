@@ -849,6 +849,7 @@ from .repetition_unlikelihood import (
     ZSPACE_REPETITION_UNLIKELIHOOD_WORK_UNIT_RULE,
     validate_zspace_repetition_unlikelihood_plan,
     validate_zspace_repetition_unlikelihood_plan_trusted_legacy_replay,
+    zspace_repetition_scope,
     zspace_repetition_unlikelihood_plan,
 )
 from .imaginary_time_schrodinger import zspace_imaginary_time_schrodinger
@@ -2672,14 +2673,14 @@ def _require_rs_class(name: str) -> _Any:
     return resolved
 
 
-def _coerce_topos(topos: _Any | None) -> _Any | None:
+def _coerce_topos(topos: _Any | None, *, default_curvature: float) -> _Any | None:
     if topos is None:
         return None
     topos_cls = _require_rs_class("OpenCartesianTopos")
     if isinstance(topos, topos_cls):
         return topos
     if isinstance(topos, _Mapping):
-        curvature = float(topos.get("curvature", -1.0))
+        curvature = float(topos.get("curvature", default_curvature))
         tolerance = float(topos.get("tolerance", 1e-3))
         saturation = float(topos.get("saturation", 1.0))
         depth = int(topos.get("max_depth", topos.get("depth", 64)))
@@ -2706,21 +2707,25 @@ def _coerce_topos(topos: _Any | None) -> _Any | None:
 
 def hypergrad(
     *shape_args: _Any,
-    curvature: float = -1.0,
+    curvature: float | None = None,
     learning_rate: float = 0.05,
     shape: _Any | None = None,
     rows: _Any | None = None,
     cols: _Any | None = None,
     topos: _Any | None = None,
 ) -> _Any:
+    """Create a tape, inheriting missing curvature from its guard (default -1)."""
     rows_value, cols_value = _normalize_hypergrad_shape(
         *shape_args, shape=shape, rows=rows, cols=cols
     )
     tape_cls = _require_rs_class("Hypergrad")
-    guard = _coerce_topos(topos)
+    effective = -1.0 if curvature is None else float(curvature)
+    guard = _coerce_topos(topos, default_curvature=effective)
     if guard is not None:
-        return tape_cls(curvature, learning_rate, rows_value, cols_value, guard)
-    return tape_cls(curvature, learning_rate, rows_value, cols_value)
+        if curvature is None:
+            effective = guard.curvature()
+        return tape_cls(effective, learning_rate, rows_value, cols_value, guard)
+    return tape_cls(effective, learning_rate, rows_value, cols_value)
 
 
 def realgrad(
@@ -7731,7 +7736,7 @@ class HypergradSession(SpiralSession):
     def __init__(
         self,
         *shape_args: _Any,
-        curvature: float = -1.0,
+        curvature: float | None = None,
         learning_rate: float = 0.05,
         backend: str = "auto",
         seed: int | None = None,
@@ -7750,19 +7755,20 @@ class HypergradSession(SpiralSession):
                 "Install a wheel or build via `maturin develop -m bindings/st-py/Cargo.toml`."
             )
 
-        self.curvature = float(curvature)
         self.learning_rate = float(learning_rate)
         self.telemetry_bound = int(telemetry_bound)
 
+        effective = None if curvature is None else float(curvature)
         self.hyper = hypergrad(
             *shape_args,
-            curvature=self.curvature,
+            curvature=effective,
             learning_rate=self.learning_rate,
             shape=shape,
             rows=rows,
             cols=cols,
             topos=topos,
         )
+        self.curvature = self.hyper.curvature() if effective is None else effective
         rows_out, cols_out = self.hyper.shape()
 
         tensor_type = _session_tensor_type()
@@ -8558,7 +8564,10 @@ class AtlasRoute:
         return [
             {
                 "timestamp": frame.timestamp,
-                "metrics": [metric.__dict__.copy() for metric in frame.metrics()],
+                "metrics": [
+                    {"name": metric.name, "value": metric.value, "district": metric.district}
+                    for metric in frame.metrics()
+                ],
                 "notes": frame.notes(),
             }
             for frame in selected
@@ -8935,6 +8944,7 @@ _EXTRAS.extend(
         "ZSPACE_REPETITION_UNLIKELIHOOD_WORK_UNIT_RULE",
         "validate_zspace_repetition_unlikelihood_plan",
         "validate_zspace_repetition_unlikelihood_plan_trusted_legacy_replay",
+        "zspace_repetition_scope",
         "zspace_repetition_unlikelihood_plan",
         "zspace_imaginary_time_schrodinger",
         "zspace_temperature_control",
@@ -9793,7 +9803,7 @@ for _name in ("ToposResonatorKernel", "ToposResonatorLearningBatch", "GeometryAd
               "sample_token_id_f32le", "sample_token_decision_f32le",
               "NdTensor", "score_token_logits_f32le", "NativeCausalLm", "NativeCausalLmEvaluation", "NativeCausalLmQkvEvaluation", "NativeCausalLmQkvComparison", "NativeCausalLmQkvAnswerComparison", "NativeCausalLmEvaluationComparison", "NativeCausalLmAnswerComparison", "NativeCausalLmGradients",
               "CausalLmGpt2ImportProgress",
-              "NativeCausalLmLoraGradients", "NativeCausalLmAccumulator", "NativeCausalLmAdaptationGradients", "NativeCausalLmScalarOutput", "NativeCausalLmQkvAdamW", "NativeCausalLmQkvTrainer", "NativeCausalLmProjectionPrefix",
+              "NativeCausalLmLoraGradients", "NativeCausalLmAccumulator", "NativeCausalLmAdaptationGradients", "NativeCausalLmScalarOutput", "NativeCausalLmQkvAdamW", "CausalLmWaveAtlas", "NativeCausalLmWaveAttention", "NativeCausalLmQkvTrainer", "NativeCausalLmProjectionPrefix",
               "NativeCausalLmOutputContrastBank", "NativeCausalLmOutputMarginDirection", "NativePrefixResidualMetric",
               "NativeCausalLmRankOneProjection", "NativeCausalLmConditionalPrefixBank", "NativeCausalLmConditionalRetention",
               "NativeCausalLmConditionalAnswerSession",

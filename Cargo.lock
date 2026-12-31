@@ -3304,6 +3304,7 @@ name = "st-kernel-contracts"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "num-rational",
  "thiserror 2.0.17",
 ]
 
@@ -3344,7 +3345,10 @@ dependencies = [
  "libc",
  "libm",
  "nalgebra 0.32.6",
+ "num-bigint",
  "num-complex",
+ "num-rational",
+ "num-traits",
  "pollster",
  "rand",
  "rand_chacha",

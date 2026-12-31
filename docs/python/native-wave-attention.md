@@ -1,0 +1,172 @@
+# Language Waves in Causal Attention
+
+This is a **source-build** API. It is not in the signed 0.4.35 candidate.
+The CPU and WebAssembly clients share the Rust decoder and optimizer. Neither
+the model nor the text dictionary is downloaded. No Torch or NumPy is needed.
+
+## Start at Zero
+
+Use a supported [native GPT-2 decoder](native-causal-lm.md) as `model`.
+These tiny example IDs are arbitrary; replace them **and** the fixed dictionary
+with entries from your own vocabulary. They are not a tokenizer. Do not assign
+a token a different meaning based on a later answer. The first update changes
+only the geometric coefficients, the second enables QKV AdamW as well.
+
+```python
+import json
+import spiraltorch as st
+
+config = {
+    "curvature": -1.0, "temperature": 0.55, "window": 3,
+    "frame": [2, 2, 2],
+    "active": [True, True, True],
+    "symbols": [
+        {"id": 1, "text": "a", "index": [0, 0, 0]},
+        {"id": 2, "text": "b", "index": [0, 1, 0]},
+        {"id": 3, "text": "ab", "index": [1, 0, 1]},
+    ],
+}
+qkv = st.NativeCausalLmQkvAdamW(model, 0)
+wave = st.NativeCausalLmWaveAttention(qkv, json.dumps(config))
+prompt = [1, 2, 3]
+before = wave.logits_f32le(prompt, [1, len(prompt)])
+window = prompt + [4]
+labels = [-100, -100, -100, 4]
+g = wave.gradients(window, [1, 4], labels=labels)
+assert g["target_tokens"] == 1
+step = wave.step_windows(window, [1, 4], labels=labels,
+                         geometry_rate=0.25, qkv_rate=0.0)
+assert (step["geometry_steps"], step["qkv_steps"]) == (1, 0)
+wave.step_windows(window, [1, 4], labels=labels,
+                  geometry_rate=0.25, qkv_rate=0.001)
+payload, pin = wave.checkpoint_with_id()
+resume = st.NativeCausalLmWaveAttention.from_bytes(model, payload, pin)
+assert resume.logits_f32le(prompt, [1, 3]) == wave.logits_f32le(prompt, [1, 3])
+```
+
+The constructor forks the QKV optimizer, including its moments, and leaves
+the source unchanged. The dictionary needs the **context** IDs only. The final
+target, 4, is never fed to the encoder here. Windows are row-major; labels
+are unshifted. Masking a label changes the loss, not the available history.
+Use `last_only=False` for all positions. This API computes the full prefix:
+a standard KV cache does not include wave history.
+
+## What Changes
+
+Each prefix ends at one dictionary piece. Its last `window` Unicode scalar
+values feed `LanguageWaveEncoder.encode_causal_pieces`. Rows reset at batch
+boundaries. The left pad is zero signal, not the character U+0000.
+The Z index of a piece is its fixed `[band, sheet, echo]` inside `frame`.
+For a visible query-slot pair the three features are:
+
+1. `W = sech^2(sqrt(-curvature) * d / 2)`, where d is the chart distance
+   between the two encoded prefixes.
+2. `I`, the existing Z-RBA product kernel on the two indices with its default metric.
+3. `W * I`, an independent interaction column.
+
+The dot product with a head's three weights is added to its attention scores
+at the chosen layer before softmax. Lag changes the key source, not the slot.
+Set an `active` flag to false to remove **that column** from both passes.
+To remove all effects of text, disable both W and the interaction. Optional
+`coefficients` are ordered by head then column. Disabled entries must be zero;
+each head lies inside the open ball. All-zero coefficients start at the
+unmodified QKV scores, not necessarily zero coefficient gradients.
+
+One backward pass differentiates the score features and the QKV matrix.
+The encoder, index table, all other weights and any attached adapters are
+fixed. `AmegaHypergrad` accumulates the actual coefficient VJP, not another
+encoding of the loss. It applies the existing per-coordinate update with
+boundary projection and a fresh neutral tape per accepted step. This is
+not an exponential map. Zero rate freezes the corresponding optimizer and
+clock. Both candidates must pass validation before they can commit.
+`atlas_volume` counts guarded elements, not allocated memory or accuracy.
+
+Dictionary: up to 65,536 distinct in-vocabulary IDs, nonempty pieces,
+1 MiB total UTF-8, 8 MiB configuration JSON. The window is 1 to 64.
+The expanded text, DFT work, pair distances, atlas volume and model context
+have separate limits. Oversized requests fail instead of truncating.
+
+## Edit One Pair, Watch Another
+
+Use one prefix and two different vocabulary IDs. The indexed objective is
+`softplus(logit[rival] - logit[target])`, not full-vocabulary CE. The decoder
+still computes all final logits; only the two indicated output columns seed
+the vocabulary pullback. Neither candidate is appended. The QKV and geometry
+optimizer, clocks, checkpoint and all validation are shared with window
+training. The read-only probe and gradient call do not change either clock.
+Use built-in Python floats or ints for controls, coefficients and timestamps.
+The binary loss and rival mass are strictly positive for finite logits.
+If they round to zero, the indexed step fails without advancing either clock.
+
+```python
+# Continue with the restored learner above. ID 5 is a rival, not an input.
+route = st.telemetry.AtlasRoute()
+def snapshot(ids, target, rival):
+    return resume.probe_atlas(ids, target, rival)
+
+control = prompt[::-1]
+edited = snapshot(prompt, 4, 5)
+held = snapshot(control, 5, 4)
+route.push_bounded(edited.to_frame(1.0), 2)
+grad = resume.indexed_gradients(prompt, 4, 5)
+receipt = resume.step_indexed(prompt, 4, 5, geometry_rate=2.0, qkv_rate=0.0)
+assert receipt["contrast"] == grad["contrast"]  # measured BEFORE the update
+updated = snapshot(prompt, 4, 5)
+untouched = snapshot(control, 5, 4)
+route.push_bounded(updated.to_frame(2.0), 2)
+for label, a, b in [("edit", edited, updated), ("control", held, untouched)]:
+    first, last = [json.loads(p.report_json()) for p in (a, b)]
+    # Only geometry moved. Removing all bias must give the same answer.
+    assert first["arms"][0] == last["arms"][0]
+    for phase, report in [("before", first), ("after", last)]:
+        arm = report["arms"][-1]
+        print(label, phase, arm["contrast"]["target_minus_alternative"],
+              arm["target_nll"], report["margin_contributions"])
+```
+
+A positive margin favors the chosen ID over the rival. The control is not
+trained on, but its margin can still change. Check it independently. A small
+update can also leave every visible f32 logit unchanged. A better
+binary margin does not imply a lower full-vocabulary negative log-likelihood
+or a better greedy prediction.
+
+`arms` contains every subset of the enabled columns in order of increasing
+mask: W = 1, I = 2, interaction = 4. The interaction can act alone. Mask zero
+is **the current learner without score bias**, not necessarily the initial
+model. The last arm is the deployed configuration. `margin_from_zero`
+and `fisher_rao_from_zero` compare against that first arm, respectively in
+logit gap and on the full next-token distribution. `margin_contributions`
+averages each column's marginal gap change over the six orders of enabling
+the columns. Disabled columns get zero. This attributes one prediction at
+fixed weights, not the effect of training each ablation separately.
+
+The JSON report retains all arms, including candidate IDs. The native
+`st.telemetry.AtlasFrame` excludes IDs. Its note has the layer, step counters
+and mask. The metrics contain just the deployed arm's
+measurements and three contributions as f32. Choose distinct f32 times
+at least `2**-23`; timestamps below the floor would alias in the Atlas.
+The model's pair budget includes the shared prefix once and the remaining
+layers once per arm. The logit budget counts all arms. Probing also caps
+the vocabulary at 1,048,576 entries.
+
+## Other Clients
+
+Rust: `st_nn::causal_lm::NativeCausalLmWaveAttention`, with
+`CausalLmWaveConfig` and `NativeCausalLmQkvAdamW`.
+The tensor-level entry points are `encode_causal_pieces`, `accumulate_vjp`
+and `apply_projected`. In Python the tape is named `st.Hypergrad`.
+
+WASM with `nn`: `model.waveAttention(layer, configJson, coefficients?)`,
+or `model.waveAttentionFromQkv(payload, id, configJson, coefficients?)`.
+Use `Uint32Array` IDs and `Int32Array` labels, or explicit `null` labels.
+`gradients`, `stepWindowsJson`, `logits` and `checkpoint` use the same Rust
+state. Restore with `model.restoreWaveAttention(payload, id)`. Free returned
+WASM objects after use. Use `probeAtlas(ids, target, rival)` with
+`reportJson()` or `frameJson(time)`, `indexedGradients` with `contrastJson()`,
+and `stepIndexedJson(ids, target, rival, geometryRate, qkvRate, weightDecay)`
+for the same contrast workflow.
+
+Preserve the expected ID separately from the bytes
+and restore against the matching base. Snapshots carry the dictionary and
+can therefore contain private text. Cross-client round trips preserve stored
+bytes; independently computed floating-point updates need not be bit-identical.

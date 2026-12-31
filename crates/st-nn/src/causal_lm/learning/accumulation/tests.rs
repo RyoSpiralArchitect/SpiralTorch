@@ -12,6 +12,7 @@ fn accumulator() -> NativeCausalLmAccumulator {
         repetition_means: None,
         repetition_loss: 0.,
         repetition_positions: 0,
+        repetition_denominator: 0,
         means: BTreeMap::from([(
             "site".into(),
             BTreeMap::from([("gate".into(), vec![0.; 2])]),
@@ -31,6 +32,7 @@ fn batch(shape: [usize; 2], values: [f32; 2], loss: f32) -> NativeCausalLmGradie
         causal_loss: loss,
         causal_parameters: None,
         repetition: None,
+        repetition_denominator: 0,
         parameters: BTreeMap::from([(
             "site".into(),
             BTreeMap::from([("gate".into(), values.to_vec())]),
@@ -58,6 +60,7 @@ fn repetition_failure_preserves_both_means_counts_and_losses() {
         let mut value = batch([1, 4], [1., 2.], 3.);
         value.objective = state.objective;
         value.causal_parameters = Some(value.parameters.clone());
+        value.repetition_denominator = 1;
         value.repetition = Some(RepetitionGradients {
             loss: 0.5,
             active_positions: 1,
@@ -80,6 +83,11 @@ fn repetition_failure_preserves_both_means_counts_and_losses() {
     assert!(state.add(&bad).is_err());
     assert_eq!(format!("{state:?}"), before);
     state.repetition_positions = MAX_TARGET_TOKENS;
+    let before = format!("{state:?}");
+    assert!(state.add(&good).is_err());
+    assert_eq!(format!("{state:?}"), before);
+    state.repetition_positions = 1;
+    state.repetition_denominator = MAX_TARGET_TOKENS;
     let before = format!("{state:?}");
     assert!(state.add(&good).is_err());
     assert_eq!(format!("{state:?}"), before);

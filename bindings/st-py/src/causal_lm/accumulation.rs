@@ -50,6 +50,10 @@ impl PyNativeCausalLmAccumulator {
     fn repetition_positions(&self) -> u64 {
         self.inner.repetition_positions()
     }
+    #[getter]
+    fn repetition_denominator(&self) -> u64 {
+        self.inner.repetition_denominator()
+    }
     fn repetition_json(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner.objective().repetition).map_err(error)
     }

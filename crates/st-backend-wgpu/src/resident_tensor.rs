@@ -95,7 +95,7 @@ struct Kernels {
     attention_vjp: std::sync::OnceLock<attention::vjp::AttentionVjpKernels>,
     mse: std::sync::OnceLock<loss::MseKernels>,
     classification: std::sync::OnceLock<classification::ClassificationKernels>,
-    normalization: std::sync::OnceLock<normalization::LayerNormKernels>,
+    normalization: std::sync::OnceLock<Shared<normalization::LayerNormKernels>>,
     checked_import: std::sync::OnceLock<checked_import::CheckedImportKernels>,
     concatenate: std::sync::OnceLock<concatenate::ConcatenateKernels>,
     embedding: std::sync::OnceLock<embedding::EmbeddingKernels>,

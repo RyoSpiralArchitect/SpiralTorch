@@ -42,6 +42,53 @@ class NativeRepetitionTests(unittest.TestCase):
         self.base = st.NativeCausalLm.from_gpt2(config, weights)
         self.model = self.base.with_geometry(fixtures["artifact"](self.base, trainable=True))
 
+    def test_scope_retains_ce_and_zero_rows_across_accumulation(self):
+        rows = [1, 2, 1, 2, 1, 3, 4, 5, 4, 6, 4, 7]
+        labels = [1, 2, 1, 2, 1, 3, -100, -100, -100, 6, 4, 7]
+        ce = self.model.geometry_loss_gradients(rows[:6], [1, 6])
+        for mode, divisor in (("original_active", 3), ("retained_active", 2)):
+            config = dict(recipe(), kind="native_v2", exempt_target_token_id=3, normalization=mode)
+            full = self.model.geometry_loss_gradients(rows, [2, 6], labels=labels, repetition=config)
+            self.assertEqual(full.target_tokens, 8)
+            self.assertEqual((full.repetition_positions, full.repetition_denominator), (2, divisor))
+            self.assertEqual(json.loads(full.repetition_json()), config)
+            empty = self.model.geometry_loss_gradients(rows[:6], [1, 6], repetition=config)
+            self.assertEqual(empty.repetition_denominator, divisor - 2)
+            self.assertEqual(empty.parameter_gradients(), ce.parameter_gradients())
+            self.assertEqual(empty.loss, ce.loss)
+            acc = self.model.geometry_accumulator(repetition=config)
+            acc.accumulate_loss(self.model, rows[6:], [1, 6], labels=labels[6:])
+            acc.add(empty)
+            self.assertEqual(acc.repetition_positions, 2)
+            self.assertEqual(acc.repetition_denominator, divisor)
+            self.assertAlmostEqual(acc.loss, full.loss, delta=3e-7)
+            optimizer = st.NativeGeometryAdamW(self.model.geometry_artifact())
+            trainer = st.NativeCausalLmTrainer(
+                self.model, optimizer, [rows[:6], rows[6:]], 6, learning_rate=.01,
+                labels=[labels[:6], labels[6:]], accumulation_steps=2, repetition=config,
+            )
+            step = trainer.step()
+            self.assertEqual((step.repetition_positions, step.repetition_denominator), (2, divisor))
+            self.assertEqual(json.loads(step.to_json())["repetition_denominator"], divisor)
+            self.assertEqual(json.loads(step.to_json())["repetition_recipe"], config)
+
+    def test_scope_is_target_indexed_and_requires_the_complete_v3_request(self):
+        ids = [1, 2, 3, 1, 2, 4]
+        seq = {"token_ids": ids, "token_mask": [True]*6, "label_mask": [False]+[True]*5}
+        plan = st.zspace_repetition_unlikelihood_plan(sequences=[seq])
+        kwargs = dict(request=plan["request"], normalization="original_active")
+        scoped = st.zspace_repetition_scope(filter={"kind":"exempt_target", "token_id":4}, **kwargs)
+        self.assertEqual(scoped["original"], plan["aggregate"])
+        self.assertEqual((scoped["denominator"], scoped["positions"], scoped["mean_scale"]), (1, [], 0.))
+        keep = {"kind": "target_mask", "penalty_mask": [[False]*5 + [True]]}
+        self.assertEqual(st.zspace_repetition_scope(filter=keep, **kwargs)["positions"], plan["positions"])
+        for bad in [{"kind":"exempt_target", "token_id": True}, dict(keep, positions=[]),
+                    dict(keep, penalty_mask=[[True]*6]), dict(keep, penalty_mask=[[0]*6])]:
+            with self.assertRaises((ValueError, TypeError)):
+                st.zspace_repetition_scope(filter=bad, **kwargs)
+        with self.assertRaises((ValueError, TypeError)):
+            st.zspace_repetition_scope(request=plan, filter=keep, normalization="original_active")
+
     def test_prior_and_periodic_losses_equal_explicit_probability_at_selected_row(self):
         ids = WINDOWS[:6]
         labels = [-100] * 5 + [3]

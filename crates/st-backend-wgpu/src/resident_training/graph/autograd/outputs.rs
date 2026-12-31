@@ -236,14 +236,14 @@ impl GradientOutputs {
                         label: Some("graph.autograd.layer_norm.backward"),
                         timestamp_writes: None,
                     });
-                    compute.set_pipeline(&kernels.input);
+                    compute.set_pipeline(kernels.input());
                     compute.set_bind_group(0, &bindings.input, &[]);
                     compute.dispatch_workgroups(node.row_grid[0], node.row_grid[1], 1);
                     #[cfg(test)]
                     if self.omit_affine {
                         continue;
                     }
-                    compute.set_pipeline(&kernels.affine[node.affine_pipeline]);
+                    compute.set_pipeline(kernels.affine(node.affine_pipeline));
                     compute.set_bind_group(0, &bindings.affine, &[]);
                     compute.dispatch_workgroups(node.col_grid[0], node.col_grid[1], 1);
                 }

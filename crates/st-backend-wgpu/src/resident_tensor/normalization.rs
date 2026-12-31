@@ -50,129 +50,14 @@ pub(crate) struct Params {
 fn source(template: &str) -> String {
     template
         .replace("ROUNDED_ADD", include_str!("../shaders/rounded_add.wgsl"))
-        .replace(
-            "WIDE_ARITHMETIC",
-            include_str!("shaders/layer_norm_wide.wgsl"),
-        )
+        .replace("WIDE_ARITHMETIC", include!("shaders/wide/layer_norm.rs"))
 }
 
-#[derive(Debug)]
-pub(crate) struct LayerNormKernels {
-    pub(crate) forward_layout: wgpu::BindGroupLayout,
-    pub(crate) backward_layout: wgpu::BindGroupLayout,
-    forward: wgpu::ComputePipeline,
-    forward_narrow: wgpu::ComputePipeline,
-    statistics: wgpu::ComputePipeline,
-    statistics_narrow: wgpu::ComputePipeline,
-    check_rows: wgpu::ComputePipeline,
-    pub(crate) input: wgpu::ComputePipeline,
-    pub(crate) affine: [wgpu::ComputePipeline; 4],
-    guard: guard_capture::GuardCapture,
-}
+mod pipelines;
+use pipelines::Entry;
+pub(crate) use pipelines::{LayerNormCache, LayerNormKernels};
 
 impl LayerNormKernels {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let layout = |read_only_until| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("layer_norm.bindings"),
-                entries: &(0..8)
-                    .map(|binding| wgpu::BindGroupLayoutEntry {
-                        binding,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: if binding == 7 {
-                                wgpu::BufferBindingType::Uniform
-                            } else {
-                                wgpu::BufferBindingType::Storage {
-                                    read_only: binding < read_only_until,
-                                }
-                            },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    })
-                    .collect::<Vec<_>>(),
-            })
-        };
-        let forward_layout = layout(3);
-        let backward_layout = layout(4);
-        let pipeline_layout = |bind_layout| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("layer_norm.layout"),
-                bind_group_layouts: &[bind_layout],
-                push_constant_ranges: &[],
-            })
-        };
-        let forward_pipeline_layout = pipeline_layout(&forward_layout);
-        let backward_pipeline_layout = pipeline_layout(&backward_layout);
-        let module = |label, template| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source(template).into()),
-            })
-        };
-        let forward_module = module(
-            "layer_norm.forward",
-            include_str!("shaders/layer_norm.wgsl"),
-        );
-        let backward_module = module(
-            "layer_norm.backward",
-            include_str!("shaders/layer_norm_backward.wgsl"),
-        );
-        let pipeline = |layout, module, entry_point| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry_point),
-                layout: Some(layout),
-                module,
-                entry_point,
-                compilation_options: Default::default(),
-            })
-        };
-        Self {
-            forward: pipeline(&forward_pipeline_layout, &forward_module, "forward"),
-            forward_narrow: pipeline(&forward_pipeline_layout, &forward_module, "forward_narrow"),
-            statistics: pipeline(&forward_pipeline_layout, &forward_module, "statistics"),
-            statistics_narrow: pipeline(
-                &forward_pipeline_layout,
-                &forward_module,
-                "statistics_narrow",
-            ),
-            check_rows: pipeline(&forward_pipeline_layout, &forward_module, "check_rows"),
-            input: pipeline(
-                &backward_pipeline_layout,
-                &backward_module,
-                "backward_input",
-            ),
-            affine: [
-                "backward_affine_64",
-                "backward_affine_128",
-                "backward_affine",
-                "backward_affine_tiled",
-            ]
-            .map(|entry_point| pipeline(&backward_pipeline_layout, &backward_module, entry_point)),
-            forward_layout,
-            backward_layout,
-            guard: guard_capture::GuardCapture::new(device),
-        }
-    }
-
-    fn forward_for_cols(&self, cols: usize) -> &wgpu::ComputePipeline {
-        if cols <= 32 {
-            &self.forward_narrow
-        } else {
-            &self.forward
-        }
-    }
-
-    fn statistics_for_cols(&self, cols: usize) -> &wgpu::ComputePipeline {
-        if cols <= 32 {
-            &self.statistics_narrow
-        } else {
-            &self.statistics
-        }
-    }
-
     /// Check the full logical row count from the uniform, not the number
     /// of workgroups that happened to produce rows. The two dispatches use
     /// the same bindings. Reused row tapes must be cleared before the pass.
@@ -183,20 +68,26 @@ impl LayerNormKernels {
         grid: [u32; 2],
         cols: usize,
     ) {
-        self.encode_rows(pass, self.forward_for_cols(cols), binding, grid);
+        Self::encode_rows(
+            pass,
+            self.pipeline(Entry::forward(cols)),
+            self.pipeline(Entry::CheckRows),
+            binding,
+            grid,
+        );
     }
 
     fn encode_rows<'a>(
-        &'a self,
         pass: &mut wgpu::ComputePass<'a>,
         pipeline: &'a wgpu::ComputePipeline,
+        check: &'a wgpu::ComputePipeline,
         binding: &'a wgpu::BindGroup,
         [x, y]: [u32; 2],
     ) {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, binding, &[]);
         pass.dispatch_workgroups(x, y, 1);
-        pass.set_pipeline(&self.check_rows);
+        pass.set_pipeline(check);
         pass.dispatch_workgroups(x.div_ceil(256).max(1), 1, 1);
     }
 }
@@ -295,11 +186,12 @@ fn dispatch_rows(
     binding: &wgpu::BindGroup,
     grid: [u32; 2],
 ) {
+    let check = kernels.pipeline(Entry::CheckRows);
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("layer_norm"),
         timestamp_writes: None,
     });
-    kernels.encode_rows(&mut pass, pipeline, binding, grid);
+    LayerNormKernels::encode_rows(&mut pass, pipeline, check, binding, grid);
 }
 
 fn validation(
@@ -340,12 +232,13 @@ fn capture(
     flags: &wgpu::Buffer,
     output: &wgpu::Buffer,
 ) {
-    let binding = kernels.guard.bind(device, flags, output);
+    let guard = kernels.guard();
+    let binding = guard.bind(device, flags, output);
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("layer_norm.guard"),
         timestamp_writes: None,
     });
-    kernels.guard.encode_in_pass(&mut pass, &binding);
+    guard.encode_in_pass(&mut pass, &binding);
 }
 
 impl ResidentTensor {
@@ -374,7 +267,7 @@ impl ResidentTensor {
             .device
             .0
             .normalization
-            .get_or_init(|| LayerNormKernels::new(gpu));
+            .get_or_init(|| LayerNormKernels::for_context(context));
         let mut encoder = gpu.create_command_encoder(&Default::default());
         let input = self.contiguous_into(&mut encoder)?;
         let gamma = gamma.contiguous_into(&mut encoder)?;
@@ -430,7 +323,7 @@ impl ResidentTensor {
             dispatch_rows(
                 kernels,
                 &mut encoder,
-                kernels.forward_for_cols(shape.cols),
+                kernels.pipeline(Entry::forward(shape.cols)),
                 &binding,
                 grid,
             );
@@ -471,7 +364,7 @@ impl ResidentTensor {
             .device
             .0
             .normalization
-            .get_or_init(|| LayerNormKernels::new(gpu));
+            .get_or_init(|| LayerNormKernels::for_context(context));
         let mut encoder = gpu.create_command_encoder(&Default::default());
         let input = self.contiguous_into(&mut encoder)?;
         let gamma = gamma.contiguous_into(&mut encoder)?;
@@ -531,7 +424,7 @@ impl ResidentTensor {
             dispatch_rows(
                 kernels,
                 &mut encoder,
-                kernels.statistics_for_cols(shape.cols),
+                kernels.pipeline(Entry::statistics(shape.cols)),
                 &binding,
                 grid,
             );
@@ -638,21 +531,22 @@ impl LayerNormBackwardTape {
             flag_slot: 0,
         };
         let (affine_grid, affine_pipeline) = affine_schedule(self.shape, &gpu.limits())?;
-        for (enabled, grid, pipeline) in [
+        for (enabled, grid, entry) in [
             (
                 requested[0] && self.shape.rows > 0,
                 groups(self.shape.rows, &gpu.limits())?,
-                &kernels.input,
+                Entry::Input,
             ),
             (
                 requested[1] || requested[2],
                 affine_grid,
-                &kernels.affine[affine_pipeline],
+                Entry::affine(affine_pipeline),
             ),
         ] {
             if !enabled {
                 continue;
             }
+            let pipeline = kernels.pipeline(entry);
             params.groups_x = grid[0];
             let uniform = runtime::upload_slice(
                 gpu,

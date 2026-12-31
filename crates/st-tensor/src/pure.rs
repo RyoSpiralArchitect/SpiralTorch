@@ -14,6 +14,7 @@
 
 pub mod differential;
 pub mod fractal;
+mod language_window;
 pub mod measure;
 mod poincare;
 pub mod python;
@@ -8544,14 +8545,7 @@ impl LanguageWaveEncoder {
         let signal: Vec<_> = text
             .chars()
             .enumerate()
-            .map(|(i, c)| {
-                let code = u32::from(c);
-                let low = (code % 1024) as f32 / 1024.;
-                // 0x110000 scalar slots divided into 1088 groups of 1024.
-                let high = (code / 1024) as f32 / 1088.;
-                let envelope = ((i as f32 + 1.) / n as f32).sin().abs();
-                Complex32::new((low + envelope) * self.temperature, high * self.temperature)
-            })
+            .map(|(i, c)| self.lifted_symbol(c, i, n))
             .collect();
         ComplexTensor::from_vec(1, n, discrete_fourier_transform(&signal)?)
     }
@@ -8566,6 +8560,11 @@ impl LanguageWaveEncoder {
     }
 
     fn project_wave(&self, wave: &ComplexTensor) -> PureResult<Tensor> {
+        self.wave_coordinates(wave)?
+            .project_to_poincare(self.curvature)
+    }
+
+    fn wave_coordinates(&self, wave: &ComplexTensor) -> PureResult<Tensor> {
         if wave.data().is_empty() {
             return Err(TensorError::EmptyInput("wave"));
         }
@@ -8585,8 +8584,7 @@ impl LanguageWaveEncoder {
             coords.push(radius * angle.cos());
             coords.push(radius * angle.sin());
         }
-        let euclid = Tensor::from_vec(1, coords.len(), coords)?;
-        euclid.project_to_poincare(self.curvature)
+        Tensor::from_vec(1, coords.len(), coords)
     }
 }
 
@@ -8688,9 +8686,6 @@ pub struct AmegaHypergrad {
     gradient: Vec<f32>,
     summary: Cell<GradientSummary>,
     summary_dirty: Cell<bool>,
-    min_dirty: Cell<bool>,
-    max_dirty: Cell<bool>,
-    linf_dirty: Cell<bool>,
     topos: topos::OpenCartesianTopos,
     optimizer_state_control: ToposOptimizerStateControl,
     optimizer_momentum: Vec<f32>,
@@ -8760,9 +8755,12 @@ impl GradientSummary {
     #[inline]
     pub fn from_slice(values: &[f32]) -> Self {
         let mut l1 = 0.0f64;
-        let mut sum = 0.0f64;
+        // Signed moments can lose their entire residual when opposite
+        // gradients cancel. The square is exact in f64; retain the cubic
+        // product's low limb too, then narrow once after the reduction.
+        let mut sum = crate::choice_sum::Sum::default();
         let mut sum_squares = 0.0f64;
-        let mut sum_cubes = 0.0f64;
+        let mut sum_cubes = crate::choice_sum::Sum::default();
         let mut sum_quartic = 0.0f64;
         let mut linf = 0.0f64;
         let mut count = 0usize;
@@ -8778,10 +8776,10 @@ impl GradientSummary {
             let value = value as f64;
             let abs = value.abs();
             l1 += abs;
-            sum += value;
+            sum.add(value);
             let square = value * value;
             sum_squares += square;
-            sum_cubes += square * value;
+            sum_cubes.add_product(square, value);
             sum_quartic += square * square;
             linf = linf.max(abs);
             count += 1;
@@ -8803,11 +8801,11 @@ impl GradientSummary {
         }
         Self {
             l1: l1 as f32,
-            l2: (sum_squares as f32).sqrt(),
+            l2: sum_squares.sqrt() as f32,
             linf: linf as f32,
-            sum: sum as f32,
+            sum: sum.rounded_f32(),
             sum_squares: sum_squares as f32,
-            sum_cubes: sum_cubes as f32,
+            sum_cubes: sum_cubes.rounded_f32(),
             sum_quartic: sum_quartic as f32,
             count,
             min,
@@ -10141,11 +10139,15 @@ fn validate_amega_checkpoint_shape(
 }
 
 impl AmegaHypergrad {
+    fn checked_tape_len(rows: usize, cols: usize) -> PureResult<usize> {
+        rows.checked_mul(cols)
+            .filter(|&n| n > 0 && n <= isize::MAX as usize / core::mem::size_of::<f32>())
+            .ok_or(TensorError::InvalidDimensions { rows, cols })
+    }
+
     /// Create a new hypergradient tape with the provided curvature and step size.
     pub fn new(curvature: f32, learning_rate: f32, rows: usize, cols: usize) -> PureResult<Self> {
-        if rows == 0 || cols == 0 {
-            return Err(TensorError::InvalidDimensions { rows, cols });
-        }
+        let capacity = Self::checked_tape_len(rows, cols)?;
         if curvature >= 0.0 || !curvature.is_finite() {
             return Err(TensorError::NonHyperbolicCurvature { curvature });
         }
@@ -10158,10 +10160,10 @@ impl AmegaHypergrad {
             curvature,
             1e-6,
             1e6,
-            rows.saturating_mul(cols).saturating_mul(4).max(8),
-            rows.saturating_mul(cols),
+            capacity.saturating_mul(4).max(8),
+            capacity,
         )?;
-        let gradient = vec![0.0; rows * cols];
+        let gradient = vec![0.0; capacity];
         let summary = GradientSummary::from_slice(&gradient);
         Ok(Self {
             curvature,
@@ -10171,9 +10173,6 @@ impl AmegaHypergrad {
             gradient,
             summary: Cell::new(summary),
             summary_dirty: Cell::new(false),
-            min_dirty: Cell::new(false),
-            max_dirty: Cell::new(false),
-            linf_dirty: Cell::new(false),
             topos,
             optimizer_state_control: ToposOptimizerStateControl::neutral(),
             optimizer_momentum: Vec::new(),
@@ -10230,9 +10229,6 @@ impl AmegaHypergrad {
             gradient: checkpoint.gradient,
             summary: Cell::new(summary),
             summary_dirty: Cell::new(false),
-            min_dirty: Cell::new(false),
-            max_dirty: Cell::new(false),
-            linf_dirty: Cell::new(false),
             topos,
             optimizer_state_control,
             optimizer_momentum: checkpoint.optimizer_momentum,
@@ -10258,7 +10254,13 @@ impl AmegaHypergrad {
                 rate: learning_rate,
             });
         }
-        let capacity = rows.saturating_mul(cols);
+        if curvature.to_bits() != topos.curvature().to_bits() {
+            return Err(TensorError::CurvatureMismatch {
+                expected: curvature,
+                got: topos.curvature(),
+            });
+        }
+        let capacity = Self::checked_tape_len(rows, cols)?;
         if capacity > topos.max_volume() {
             return Err(TensorError::TensorVolumeExceeded {
                 label: "hypergradient_tape",
@@ -10276,9 +10278,6 @@ impl AmegaHypergrad {
             gradient,
             summary: Cell::new(summary),
             summary_dirty: Cell::new(false),
-            min_dirty: Cell::new(false),
-            max_dirty: Cell::new(false),
-            linf_dirty: Cell::new(false),
             topos,
             optimizer_state_control: ToposOptimizerStateControl::neutral(),
             optimizer_momentum: Vec::new(),
@@ -10336,9 +10335,6 @@ impl AmegaHypergrad {
     /// Provides mutable access to the accumulated gradient buffer.
     pub fn gradient_mut(&mut self) -> &mut [f32] {
         self.summary_dirty.set(true);
-        self.min_dirty.set(true);
-        self.max_dirty.set(true);
-        self.linf_dirty.set(true);
         &mut self.gradient
     }
 
@@ -10372,246 +10368,16 @@ impl AmegaHypergrad {
 
     /// Summarise the accumulated gradient using basic norm statistics.
     pub fn summary(&self) -> GradientSummary {
-        self.ensure_summary_extrema()
-    }
-
-    #[inline]
-    fn ensure_summary_extrema(&self) -> GradientSummary {
         if self.summary_dirty.get() {
             self.rebuild_summary();
-        }
-        if self.min_dirty.get() || self.max_dirty.get() || self.linf_dirty.get() {
-            let mut summary = self.summary.get();
-            let mut min = f32::INFINITY;
-            let mut max = f32::NEG_INFINITY;
-            let mut linf = 0.0f32;
-            let mut any_finite = false;
-            for &value in &self.gradient {
-                if !value.is_finite() {
-                    continue;
-                }
-                if !any_finite {
-                    any_finite = true;
-                    min = value;
-                    max = value;
-                    linf = value.abs();
-                } else {
-                    min = min.min(value);
-                    max = max.max(value);
-                    linf = linf.max(value.abs());
-                }
-            }
-            if !any_finite {
-                min = 0.0;
-                max = 0.0;
-                linf = 0.0;
-            }
-            summary.min = min;
-            summary.max = max;
-            summary.linf = linf;
-            self.summary.set(summary);
-            self.min_dirty.set(false);
-            self.max_dirty.set(false);
-            self.linf_dirty.set(false);
         }
         self.summary.get()
     }
 
     #[inline]
     fn rebuild_summary(&self) {
-        let summary = GradientSummary::from_slice(&self.gradient);
-        self.summary.set(summary);
-        self.summary_dirty.set(false);
-        self.min_dirty.set(false);
-        self.max_dirty.set(false);
-        self.linf_dirty.set(false);
-    }
-
-    fn record_transition(&self, old: f32, new: f32) {
-        if old.to_bits() == new.to_bits() {
-            return;
-        }
-        if self.summary_dirty.get() {
-            self.rebuild_summary();
-            return;
-        }
-        let old_finite = old.is_finite();
-        let new_finite = new.is_finite();
-        if !old_finite && !new_finite {
-            return;
-        }
-        if !old_finite && new_finite {
-            let mut summary = self.summary.get();
-            let new64 = new as f64;
-            let new_abs = new64.abs();
-            summary.l1 = (summary.l1 as f64 + new_abs).max(0.0) as f32;
-            summary.sum = (summary.sum as f64 + new64) as f32;
-            let new_sq = new64 * new64;
-            let mut sum_squares = summary.sum_squares as f64 + new_sq;
-            if sum_squares < 0.0 {
-                sum_squares = 0.0;
-            }
-            summary.sum_squares = sum_squares as f32;
-            summary.l2 = summary.sum_squares.sqrt();
-            summary.sum_cubes = (summary.sum_cubes as f64 + new_sq * new64) as f32;
-            let mut sum_quartic = summary.sum_quartic as f64 + new_sq * new_sq;
-            if sum_quartic < 0.0 {
-                sum_quartic = 0.0;
-            }
-            summary.sum_quartic = sum_quartic as f32;
-            let capacity = self.gradient.len();
-            summary.count = summary.count.saturating_add(1).min(capacity);
-            if new > 0.0 {
-                summary.positive_count =
-                    summary.positive_count.saturating_add(1).min(summary.count);
-            } else if new < 0.0 {
-                summary.negative_count =
-                    summary.negative_count.saturating_add(1).min(summary.count);
-            }
-            if new_abs as f32 <= GradientSummary::NEAR_ZERO_EPS {
-                summary.near_zero_count =
-                    summary.near_zero_count.saturating_add(1).min(summary.count);
-            }
-            if summary.count == 1 {
-                summary.min = new;
-                summary.max = new;
-                summary.linf = new.abs();
-                self.min_dirty.set(false);
-                self.max_dirty.set(false);
-                self.linf_dirty.set(false);
-            } else {
-                if !self.min_dirty.get() && new < summary.min {
-                    summary.min = new;
-                }
-                if !self.max_dirty.get() && new > summary.max {
-                    summary.max = new;
-                }
-                if !self.linf_dirty.get() {
-                    let new_abs_f32 = new.abs();
-                    if new_abs_f32 > summary.linf {
-                        summary.linf = new_abs_f32;
-                    }
-                }
-            }
-            self.summary.set(summary);
-            self.summary_dirty.set(false);
-            return;
-        }
-        if old_finite && !new_finite {
-            let mut summary = self.summary.get();
-            let old64 = old as f64;
-            let old_abs = old64.abs();
-            let mut l1 = summary.l1 as f64 - old_abs;
-            if l1 < 0.0 {
-                l1 = 0.0;
-            }
-            summary.l1 = l1 as f32;
-            summary.sum = (summary.sum as f64 - old64) as f32;
-            let old_sq = old64 * old64;
-            let mut sum_squares = summary.sum_squares as f64 - old_sq;
-            if sum_squares < 0.0 {
-                sum_squares = 0.0;
-            }
-            summary.sum_squares = sum_squares as f32;
-            summary.l2 = summary.sum_squares.sqrt();
-            summary.sum_cubes = (summary.sum_cubes as f64 - old_sq * old64) as f32;
-            let mut sum_quartic = summary.sum_quartic as f64 - old_sq * old_sq;
-            if sum_quartic < 0.0 {
-                sum_quartic = 0.0;
-            }
-            summary.sum_quartic = sum_quartic as f32;
-            if old > 0.0 {
-                summary.positive_count = summary.positive_count.saturating_sub(1);
-            } else if old < 0.0 {
-                summary.negative_count = summary.negative_count.saturating_sub(1);
-            }
-            if old.abs() <= GradientSummary::NEAR_ZERO_EPS {
-                summary.near_zero_count = summary.near_zero_count.saturating_sub(1);
-            }
-            summary.count = summary.count.saturating_sub(1);
-            if summary.count == 0 {
-                summary.min = 0.0;
-                summary.max = 0.0;
-                summary.linf = 0.0;
-                summary.positive_count = 0;
-                summary.negative_count = 0;
-                summary.near_zero_count = 0;
-                self.min_dirty.set(false);
-                self.max_dirty.set(false);
-                self.linf_dirty.set(false);
-            } else {
-                self.min_dirty.set(true);
-                self.max_dirty.set(true);
-                self.linf_dirty.set(true);
-            }
-            self.summary.set(summary);
-            self.summary_dirty.set(false);
-            return;
-        }
-        let mut summary = self.summary.get();
-        let old64 = old as f64;
-        let new64 = new as f64;
-        let mut l1 = summary.l1 as f64 + new64.abs() - old64.abs();
-        if l1 < 0.0 {
-            l1 = 0.0;
-        }
-        summary.l1 = l1 as f32;
-        summary.sum = (summary.sum as f64 + new64 - old64) as f32;
-        let old_sq = old64 * old64;
-        let new_sq = new64 * new64;
-        let mut sum_squares = summary.sum_squares as f64 + new_sq - old_sq;
-        if sum_squares < 0.0 {
-            sum_squares = 0.0;
-        }
-        summary.sum_squares = sum_squares as f32;
-        summary.l2 = summary.sum_squares.sqrt();
-        let old_cubic = old_sq * old64;
-        let new_cubic = new_sq * new64;
-        summary.sum_cubes = (summary.sum_cubes as f64 + new_cubic - old_cubic) as f32;
-        let old_quartic = old_sq * old_sq;
-        let new_quartic = new_sq * new_sq;
-        let mut sum_quartic = summary.sum_quartic as f64 + new_quartic - old_quartic;
-        if sum_quartic < 0.0 {
-            sum_quartic = 0.0;
-        }
-        summary.sum_quartic = sum_quartic as f32;
-
-        if old > 0.0 {
-            summary.positive_count = summary.positive_count.saturating_sub(1);
-        } else if old < 0.0 {
-            summary.negative_count = summary.negative_count.saturating_sub(1);
-        }
-        if new > 0.0 {
-            summary.positive_count = summary.positive_count.saturating_add(1).min(summary.count);
-        } else if new < 0.0 {
-            summary.negative_count = summary.negative_count.saturating_add(1).min(summary.count);
-        }
-        if old.abs() <= GradientSummary::NEAR_ZERO_EPS {
-            summary.near_zero_count = summary.near_zero_count.saturating_sub(1);
-        }
-        if new.abs() <= GradientSummary::NEAR_ZERO_EPS {
-            summary.near_zero_count = summary.near_zero_count.saturating_add(1).min(summary.count);
-        }
-        if new < summary.min {
-            summary.min = new;
-        } else if old <= summary.min && new > old {
-            self.min_dirty.set(true);
-        }
-        if new > summary.max {
-            summary.max = new;
-        } else if old >= summary.max && new < old {
-            self.max_dirty.set(true);
-        }
-        let new_abs = new.abs();
-        if new_abs > summary.linf {
-            summary.linf = new_abs;
-        } else {
-            let old_abs = old.abs();
-            if old_abs >= summary.linf && new_abs < old_abs {
-                self.linf_dirty.set(true);
-            }
-        }
-        self.summary.set(summary);
+        self.summary
+            .set(GradientSummary::from_slice(&self.gradient));
         self.summary_dirty.set(false);
     }
 
@@ -10699,17 +10465,10 @@ impl AmegaHypergrad {
         if (factor - 1.0).abs() <= f32::EPSILON {
             return;
         }
-        for idx in 0..self.gradient.len() {
-            let old = self.gradient[idx];
-            let candidate = old * factor;
-            let new = self.topos.saturate(candidate);
-            if old.to_bits() != new.to_bits() {
-                self.gradient[idx] = new;
-                self.record_transition(old, new);
-            } else {
-                self.gradient[idx] = new;
-            }
+        for value in &mut self.gradient {
+            *value = self.topos.saturate(*value * factor);
         }
+        self.rebuild_summary();
     }
 
     /// Scales the accumulated gradient through a tensor utility backend before
@@ -10815,13 +10574,11 @@ impl AmegaHypergrad {
     }
 
     fn commit_gradient(&mut self, next_gradient: Vec<f32>) {
-        for (idx, new) in next_gradient.into_iter().enumerate() {
-            let old = self.gradient[idx];
-            self.gradient[idx] = new;
-            if old.to_bits() != new.to_bits() {
-                self.record_transition(old, new);
-            }
-        }
+        // A rounded total cannot recover a small residual after cancellation.
+        // A whole-tape commit can use the same reduction as checkpoint restore.
+        debug_assert_eq!(next_gradient.len(), self.gradient.len());
+        self.gradient = next_gradient;
+        self.rebuild_summary();
     }
 
     fn updated_weights_tensor(&self, weights: &Tensor, gradient: &[f32]) -> PureResult<Tensor> {
@@ -10864,14 +10621,8 @@ impl AmegaHypergrad {
 
     /// Clears the accumulated gradient back to zero.
     pub fn reset(&mut self) {
-        for idx in 0..self.gradient.len() {
-            let old = self.gradient[idx];
-            let new = 0.0f32;
-            self.gradient[idx] = new;
-            if old.to_bits() != new.to_bits() {
-                self.record_transition(old, new);
-            }
-        }
+        self.gradient.fill(0.0);
+        self.rebuild_summary();
     }
 
     /// Accumulates a Euclidean tensor inside the hyperbolic tape using
@@ -11097,6 +10848,26 @@ impl AmegaHypergrad {
         self.topos.ensure_loop_free(text.chars().count())?;
         let tensor = encoder.encode_z_space(text)?;
         self.accumulate_wave(&tensor)
+    }
+
+    /// Add a cotangent that has already gone through its model's VJP.
+    /// Unlike `accumulate_wave` this does not transform the derivative again.
+    /// Shape, finiteness and saturation are checked before committing any lane.
+    pub fn accumulate_vjp(&mut self, gradient: &Tensor) -> PureResult<()> {
+        self.assert_tensor_shape(gradient)?;
+        self.topos.guard_tensor("hypergrad_vjp", gradient)?;
+        let ordered = gradient.to_layout(Layout::RowMajor)?;
+        let mut next = self.gradient.clone();
+        for (sum, &delta) in next.iter_mut().zip(ordered.data()) {
+            *sum = self.checked_saturated_gradient("hypergrad_vjp_sum", *sum + delta)?;
+        }
+        self.commit_gradient(next);
+        crate::emit_tensor_op(
+            "hypergrad_accumulate_vjp",
+            &[self.rows, self.cols],
+            &[self.rows, self.cols],
+        );
+        Ok(())
     }
 
     /// Integrates a prediction/target pair to build a hyperbolic residual.
@@ -17817,6 +17588,68 @@ mod tests {
         assert_eq!(real_summary.count(), 3);
         let expected_l1: f32 = tensor.data().iter().map(|value| value.abs()).sum();
         assert!((real_summary.l1() - expected_l1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hypergrad_vjp_residual_matches_checkpoint_after_cancellation() {
+        let tiny = 2.0_f32.powi(-13);
+        let mut tape = unwrap_ok(AmegaHypergrad::new(-1.0, 0.05, 1, 2));
+        for delta in [vec![1.0, tiny], vec![-1.0, 0.0]] {
+            unwrap_ok(tape.accumulate_vjp(&unwrap_ok(Tensor::from_vec(1, 2, delta))));
+        }
+        assert_eq!(tape.gradient(), &[0.0, tiny]);
+        let resumed = unwrap_ok(AmegaHypergrad::from_checkpoint(tape.checkpoint()));
+        assert_eq!(resumed.summary().l2(), tiny);
+        assert_eq!(tape.summary().l2(), resumed.summary().l2());
+        assert_summary_close(tape.summary(), resumed.summary());
+    }
+
+    #[test]
+    fn hypergrad_vjp_requires_consistent_topos_at_construction() {
+        let guard = unwrap_ok(OpenCartesianTopos::new(-2.0, 1.0e-5, 500.0, 32, 2));
+        assert!(matches!(
+            AmegaHypergrad::with_topos(-1.0, 0.05, 1, 2, guard),
+            Err(TensorError::CurvatureMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn hypergrad_commit_retains_signed_moments_across_scales() {
+        let mut tape = unwrap_ok(AmegaHypergrad::new(-1.0, 0.05, 1, 4));
+        for high in [2.0_f32.powi(18), 2.0_f32.powi(60), f32::MAX] {
+            for sign in [1.0_f32, -1.0] {
+                tape.commit_gradient(vec![high, 0., -high, 0.]);
+                tape.commit_gradient(vec![high, sign, -high, -0.5 * sign]);
+                assert_eq!(tape.summary().sum_cubes(), 0.875 * sign);
+                assert_eq!(tape.summary().sum(), 0.5 * sign);
+            }
+        }
+    }
+
+    #[test]
+    fn hypergrad_norm_survives_squaring_outside_f32_range() {
+        for value in [f32::from_bits(1), f32::MIN_POSITIVE, f32::MAX] {
+            assert_eq!(GradientSummary::from_slice(&[value]).l2(), value);
+        }
+    }
+
+    #[test]
+    fn hypergrad_summary_matches_current_values_after_whole_tape_changes() {
+        let low = 2.0_f32.powi(-12);
+        let prediction = unwrap_ok(Tensor::from_vec(1, 4, vec![1.0, low, low, low]));
+        let target = unwrap_ok(Tensor::from_vec(1, 4, vec![0.0; 4]));
+        for factor in [None, Some(0.0), Some(0.25), Some(f32::NAN)] {
+            let mut tape = unwrap_ok(AmegaHypergrad::new(-1.0, 0.05, 1, 4));
+            unwrap_ok(tape.accumulate_pair(&prediction, &target));
+            match factor {
+                None => tape.reset(),
+                Some(f) => tape.scale_gradient(f),
+            }
+            let fresh = GradientSummary::from_slice(tape.gradient());
+            assert_eq!(tape.summary().l2(), fresh.l2(), "{factor:?}");
+            assert_eq!(tape.summary().l1(), fresh.l1());
+            assert_eq!(tape.summary().near_zero_count(), fresh.near_zero_count());
+        }
     }
 
     #[test]

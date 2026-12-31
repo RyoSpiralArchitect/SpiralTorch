@@ -42,6 +42,7 @@ mod session;
 mod session_input;
 mod supervision;
 mod training;
+mod wave_attention;
 use accumulation::PyNativeCausalLmAccumulator;
 use session::PyNativeCausalLmAdaptationGradients;
 
@@ -238,6 +239,10 @@ impl PyNativeCausalLmGradients {
     #[getter]
     fn repetition_positions(&self) -> usize {
         self.inner.repetition_positions()
+    }
+    #[getter]
+    fn repetition_denominator(&self) -> usize {
+        self.inner.repetition_denominator()
     }
     fn repetition_json(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner.objective().repetition).map_err(error)
@@ -2689,6 +2694,7 @@ impl PyNativeCausalLm {
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     qkv::register(module)?;
+    wave_attention::register(module)?;
     qkv_session::register(module)?;
     module.add_function(wrap_pyfunction!(score_token_logits_f32le, module)?)?;
     decoding::register(module)?;

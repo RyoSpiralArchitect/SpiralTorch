@@ -26,10 +26,91 @@ const summary = receipt => ({schema: receipt.schema, checks: receipt.count,
   negative_control_rejected: receipt.failed_assessment?.accepted === false,
   scope: 'Actual packaged runtime qualification, not a language-quality claim'});
 
+// Opt-in only. This phase performs no decoder training or serving activation.
+async function councilOwner(fixture) {
+  const {councilArtifact, checkCouncilRows, ownerFlags, labelledCouncil} =
+    await import('./byte_lm_council.mjs');
+  const limit = phase === 'council-limit';
+  const artifact = councilArtifact(M, fixture.council, limit ? 'over_limit' : 'small');
+  const id = artifact.artifactId;
+  const pending = artifact.restoreWebGpu();
+  artifact.free();
+  const owner = await pending;
+  const council = limit ? new M.ByteCouncil() : labelledCouncil(M);
+  const [batch, steps] = owner.windowShape;
+  const bounds = /generation requires B exact/;
+  if (limit) {
+    // Null is invalid as a byte buffer. Seeing the layout error instead proves
+    // the oversized model was refused before inspecting the prompt.
+    try {
+      assert(batch === 33 && steps === 2, 'missing oversized layout');
+      await rejects(() => owner.nextByteLogits(null), 'oversized score', bounds);
+      await rejects(() => owner.generateWithCouncil(null, 1, council), 'oversized council', bounds);
+      await rejects(() => owner.generateGreedy(null, 1), 'oversized greedy', bounds);
+      assert(owner.artifactId === id, 'oversized layout stranded the lease');
+      return {schema: 'spiraltorch.byte_council.limit_test.v1', batch, steps, artifact_id: id};
+    } finally { council.free(); owner.free(); }
+  }
+  assert(batch === 2 && steps === 2, 'wrong council fixture shape');
+  const input = Uint8Array.of(0, 2, 1, 3);
+  const forward = JSON.parse(await owner.forward(Uint8Array.of(0, 2, 255, 1, 3, 255)));
+  assert(forward.artifact_id === id && forward.revision === '0', 'different forward source');
+  const malformed = input.subarray(1);
+  await rejects(() => owner.nextByteLogits(malformed), 'short score prompt');
+  await rejects(() => owner.generateWithCouncil(malformed, 1, council), 'short council prompt');
+  await rejects(() => owner.generateWithCouncil(null, 0, council), 'invalid count before ingress', bounds);
+  assert(owner.artifactId === id, 'validation error stranded the lease');
+
+  const source = input.slice();
+  const scoring = owner.nextByteLogits(source);
+  source[steps - 1] ^= 255;
+  await rejects(() => owner.generateWithCouncil(input, 1, council), 'busy score owner', /operation in progress/);
+  const scores = await scoring;
+  checkCouncilRows(forward.logits, scores);
+  assert(owner.artifactId === id, 'score owner not restored');
+  const decisions = [];
+  for (let i = 0; i < batch; i++) {
+    decisions.push(JSON.parse(council.predictJson(
+      input.subarray(i * steps, (i + 1) * steps), scores.subarray(i * 256, (i + 1) * 256))));
+  }
+  // Row 1 has a negative logit at 0 and ties everywhere else. Desire
+  // represses visible bytes 1 and 3. The smallest remaining maximum is 2.
+  assert(decisions[1].raw_byte === 1 && decisions[1].selected_byte === 2,
+    'council fixture no longer distinguishes the raw decision');
+  const saved = council.toBytes();
+  const prompt = input.slice();
+  const generation = owner.generateWithCouncil(prompt, 1, council);
+  const busy = rejects(() => owner.nextByteLogits(input), 'busy council owner', /operation in progress/);
+  prompt[steps - 1] ^= 255;
+  council.observeJson(Uint8Array.of(0, 1, 0), new Float32Array(256), 1);
+  assert(council.observations === 2, 'caller could not update independent adapter');
+  council.free(); owner.free();
+  await busy;
+  const result = JSON.parse(await generation);
+  const trace = result.council;
+  assert(result.artifact_id === id && trace.observations === '1'
+    && Object.entries(ownerFlags).every(([key, enabled]) => trace.config[key] === enabled)
+    && trace.adapter_sha256 === await digest(saved), 'late or borrowed adapter');
+  assert(result.next_logits_f32le_sha256[0] === await logitHash(scores), 'prompt or raw logits changed');
+  assert(trace.corrected_logits_f32le_sha256[0] === await logitHash(decisions.flatMap(d => d.logits)),
+    'corrected logits changed');
+  for (const [i, vote] of decisions.entries()) {
+    assert(result.prompt_sha256[i] === await digest(input.subarray(i * steps, (i + 1) * steps)),
+      'borrowed prompt');
+    assert(result.generated_bytes[i].length === 1 && result.generated_bytes[i][0] === vote.selected_byte
+      && trace.raw_argmax_by_step[0][i] === vote.raw_byte
+      && trace.gain_by_step[0][i] === vote.gain, 'owner differs from frozen host vote');
+  }
+  return {schema: 'spiraltorch.byte_council.owner_test.v1', batch, steps, artifact_id: id};
+}
+
 try {
   await M.default();
   const fixture = await read('/fixtures/input.json');
-  if (phase === 'resume') {
+  if (phase === 'council' || phase === 'council-limit') {
+    target.textContent = JSON.stringify(await councilOwner(fixture), null, 2);
+    target.dataset.status = 'passed';
+  } else if (phase === 'resume') {
     const saved = await read('/results/training.json');
     const study = M.ByteCorpusStudy.fromJson(fixture.learning_request_json);
     const partial = study.checkpointFromJson(saved.partial_checkpoint);

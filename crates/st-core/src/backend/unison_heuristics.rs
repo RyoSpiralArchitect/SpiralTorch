@@ -405,6 +405,7 @@ struct RankScenario<'a> {
     expected_two_stage: bool,
     latency_tile_caps: Option<(u32, u32)>,
     latency: Option<LatencyCache>,
+    use_runtime_hints: bool,
     realgrad_summary: Option<GradientSummary>,
     cols_log2: u32,
 }
@@ -449,6 +450,7 @@ impl<'a> RankScenario<'a> {
             expected_two_stage,
             latency_tile_caps,
             latency,
+            use_runtime_hints: true,
             realgrad_summary: None,
             cols_log2,
         }
@@ -587,6 +589,11 @@ impl<'a> RankScenario<'a> {
         let slack = self
             .latency_slack()
             .unwrap_or_else(|| latency_ctile_slack(self.rows, self.cols, self.k, self.lanes));
+        if !self.use_runtime_hints {
+            return base_latency_window(
+                self.rows, self.cols, self.k, self.lanes, min_ctile, max_ctile, slack,
+            );
+        }
         let mut window = latency_ctile_window_with_slack(
             self.rows, self.cols, self.k, self.lanes, min_ctile, max_ctile, slack,
         );
@@ -987,7 +994,7 @@ fn latency_ctile_window(
     latency_ctile_window_with_slack(rows, cols, k, lanes, min_ctile, max_ctile, slack)
 }
 
-fn latency_ctile_window_with_slack(
+fn base_latency_window(
     rows: u32,
     cols: u32,
     k: u32,
@@ -1010,7 +1017,7 @@ fn latency_ctile_window_with_slack(
         lower = min_lane;
         upper = min_lane;
     }
-    let mut window = LaneWindow {
+    LaneWindow {
         target,
         lower,
         upper,
@@ -1018,7 +1025,19 @@ fn latency_ctile_window_with_slack(
         max_lane,
         slack,
         stride: lanes.max(1),
-    };
+    }
+}
+
+fn latency_ctile_window_with_slack(
+    rows: u32,
+    cols: u32,
+    k: u32,
+    lanes: u32,
+    min_ctile: u32,
+    max_ctile: u32,
+    slack: u32,
+) -> LaneWindow {
+    let mut window = base_latency_window(rows, cols, k, lanes, min_ctile, max_ctile, slack);
     foreign::apply_latency_refinements(
         rows,
         cols,
@@ -1137,9 +1156,12 @@ fn snap_latency_ctile_snapshot_with_slack(
     (candidate, window.snapshot())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn fallback(rows: u32, cols: u32, k: u32, caps: &DeviceCaps, kind: RankKind) -> Choice {
-    fallback_with_scenario(RankScenario::new(rows, cols, k, caps, kind))
+pub(crate) fn fallback(rows: u32, cols: u32, k: u32, caps: &DeviceCaps, kind: RankKind) -> Choice {
+    // Persisted plans must not depend on Julia or a remote latency advisor.
+    fallback_with_scenario(RankScenario {
+        use_runtime_hints: false,
+        ..RankScenario::new(rows, cols, k, caps, kind)
+    })
 }
 
 fn fallback_with_scenario(scenario: RankScenario<'_>) -> Choice {

@@ -25,7 +25,7 @@ mod prefix_transport;
 #[path = "streaming_import_tests.rs"]
 mod streaming_import;
 #[path = "value_read_tests.rs"]
-mod value_read_gate;
+pub(super) mod value_read_gate;
 
 #[path = "key_lag_tests.rs"]
 mod key_lag_cases;

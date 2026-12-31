@@ -2,7 +2,7 @@
 //! CPU/WASM row operations on explicit f32 coordinates, never a GPU dispatch.
 use crate::utils::{js_error, js_u32};
 use js_sys::{Float32Array, Number};
-use st_tensor::{AmegaHypergrad, Tensor};
+use st_tensor::{AmegaHypergrad, LanguageWaveEncoder, Tensor};
 use wasm_bindgen::prelude::*;
 
 const MAX_CELLS: usize = 262_144;
@@ -60,6 +60,58 @@ fn matrix(values: &JsValue, width: usize) -> Result<Tensor, JsValue> {
         pin(values, width, MAX_CELLS, &wasm_bindgen::memory())?,
         width,
     )
+}
+
+/// JSON string array of nonempty text pieces. Return one contiguous
+/// [piece, 2 * window] matrix in row-major order.
+#[wasm_bindgen(js_name=encodeCausalPiecesJson)]
+pub fn encode_causal_pieces_json(
+    pieces: &js_sys::JsString,
+    window: Number,
+    curvature: Number,
+    temperature: Number,
+) -> Result<Vec<f32>, JsValue> {
+    let window = js_u32(&window, "wave window")? as usize;
+    let encoder = LanguageWaveEncoder::new(
+        scalar(&curvature, "curvature")?,
+        scalar(&temperature, "temperature")?,
+    )
+    .map_err(js_error)?;
+    let raw = crate::utils::bounded_json_string_from_js(
+        pieces,
+        LanguageWaveEncoder::MAX_CAUSAL_BYTES as u64,
+        "wave pieces",
+    )?;
+    if !(1..=LanguageWaveEncoder::MAX_CAUSAL_WINDOW).contains(&window) {
+        return Err(js_error("wave matrix exceeds WASM budget"));
+    }
+    use serde::de::{Deserializer, Error, SeqAccess, Visitor};
+    struct BoundedPieces(usize);
+    impl<'de> Visitor<'de> for BoundedPieces {
+        type Value = Vec<String>;
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("bounded wave piece array")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(text) = s.next_element::<String>()? {
+                if out.len() == self.0 || text.is_empty() {
+                    return Err(A::Error::custom("empty piece or excessive wave rows"));
+                }
+                out.push(text);
+            }
+            Ok(out)
+        }
+    }
+    let rows = (MAX_CELLS / (2 * window))
+        .min(LanguageWaveEncoder::MAX_CAUSAL_DFT_WORK / (window * window));
+    let mut de = serde_json::Deserializer::from_str(&raw);
+    let values = de.deserialize_seq(BoundedPieces(rows)).map_err(js_error)?;
+    de.end().map_err(js_error)?;
+    encoder
+        .encode_causal_pieces(&values, window)
+        .map(|x| x.data().to_vec())
+        .map_err(js_error)
 }
 
 #[wasm_bindgen(js_name=clipPoincareRows)]
@@ -134,6 +186,15 @@ impl Hypergrad {
 
     pub fn gradient(&self) -> Vec<f32> {
         self.tape.gradient().to_vec()
+    }
+
+    #[wasm_bindgen(js_name=accumulateVjp)]
+    pub fn accumulate_vjp(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Float32Array")] values: &JsValue,
+    ) -> Result<(), JsValue> {
+        let gradient = matrix(values, self.tape.shape().1)?;
+        self.tape.accumulate_vjp(&gradient).map_err(js_error)
     }
 
     pub fn reset(&mut self) {

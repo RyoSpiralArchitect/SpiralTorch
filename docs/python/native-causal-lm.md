@@ -21,6 +21,9 @@ fixture, not a downloaded checkpoint.
 To fit a gate between a copied source span and a learned response, see
 [learning which source should answer](native-instruction-choice.md).
 
+To add a causal language-wave and Z-index score field to the existing QKV
+optimizer, see [language waves in attention](native-wave-attention.md).
+
 ## Local Checkpoint to Logits
 
 ```python

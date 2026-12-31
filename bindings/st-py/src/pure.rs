@@ -1002,6 +1002,51 @@ impl PyLanguageWaveEncoder {
             .map_err(tensor_err_to_py)?;
         Ok(PyTensor::from_tensor(tensor))
     }
+
+    /// One causal chart row per nonempty piece. Passing a string uses its
+    /// Unicode scalars as pieces; a list preserves supplied piece boundaries.
+    pub fn encode_causal_pieces(
+        &self,
+        py: Python<'_>,
+        pieces: &Bound<'_, PyAny>,
+        window: &Bound<'_, PyAny>,
+    ) -> PyResult<PyTensor> {
+        use pyo3::types::{PyBool, PyMapping, PyString};
+        if window.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err("window must be an integer"));
+        }
+        let window = window.extract::<usize>()?;
+        if pieces.is_instance(&py.get_type::<PyMapping>())? {
+            return Err(PyTypeError::new_err(
+                "expected a string or sequence of wave pieces",
+            ));
+        }
+        let n = pieces.len()?;
+        if !(1..=LanguageWaveEncoder::MAX_CAUSAL_WINDOW).contains(&window)
+            || n == 0
+            || n > LanguageWaveEncoder::MAX_CAUSAL_BYTES
+            || n > LanguageWaveEncoder::MAX_CAUSAL_DFT_WORK / (window * window)
+        {
+            return Err(PyValueError::new_err("invalid causal wave shape or budget"));
+        }
+        let mut budget = LanguageWaveEncoder::MAX_CAUSAL_BYTES;
+        let mut owned = Vec::with_capacity(n);
+        for i in 0..n {
+            let item = pieces.get_item(i)?;
+            let item = item.cast::<PyString>()?;
+            let utf8 = crate::bounded_text::text_bytes(item, budget, "causal wave text")?;
+            let text = std::str::from_utf8(utf8.as_bytes())
+                .map_err(|_| PyValueError::new_err("invalid wave text"))?;
+            if text.is_empty() || text.len() > budget {
+                return Err(PyValueError::new_err("empty or oversized wave piece"));
+            }
+            budget -= text.len();
+            owned.push(text.to_owned());
+        }
+        py.detach(|| self.inner.encode_causal_pieces(&owned, window))
+            .map(PyTensor::from_tensor)
+            .map_err(tensor_err_to_py)
+    }
 }
 
 #[pyclass(module = "spiraltorch", name = "GradientSummary", from_py_object)]
@@ -1758,6 +1803,13 @@ impl PyHypergrad {
     pub fn apply(&mut self, mut weights: PyRefMut<'_, PyTensor>) -> PyResult<()> {
         self.inner
             .apply(&mut weights.inner)
+            .map_err(tensor_err_to_py)
+    }
+
+    /// Accumulate an already differentiated cotangent, without wave lifting.
+    pub fn accumulate_vjp(&mut self, gradient: &PyTensor) -> PyResult<()> {
+        self.inner
+            .accumulate_vjp(&gradient.inner)
             .map_err(tensor_err_to_py)
     }
 
