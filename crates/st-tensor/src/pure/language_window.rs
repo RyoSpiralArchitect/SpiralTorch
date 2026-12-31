@@ -32,7 +32,20 @@ impl LanguageWaveEncoder {
         pieces: &[S],
         window: usize,
     ) -> PureResult<Tensor> {
-        let rows = pieces.len();
+        self.encode_causal_suffix(pieces, 0, window)
+    }
+
+    /// Encode only rows `start..pieces.len()` of a causal language window.
+    /// The complete text is admitted against the same byte limit as prefill;
+    /// only new positions consume Fourier work. The returned tensor does not
+    /// include or recompute any prefix coordinates.
+    pub fn encode_causal_suffix<S: AsRef<str>>(
+        &self,
+        pieces: &[S],
+        start: usize,
+        window: usize,
+    ) -> PureResult<Tensor> {
+        let rows = pieces.len().saturating_sub(start);
         if rows == 0 || !(1..=Self::MAX_CAUSAL_WINDOW).contains(&window) {
             return Err(TensorError::InvalidDimensions { rows, cols: window });
         }
@@ -44,17 +57,17 @@ impl LanguageWaveEncoder {
                 max_volume: Self::MAX_CAUSAL_DFT_WORK,
             });
         }
-        if rows > Self::MAX_CAUSAL_BYTES {
+        if pieces.len() > Self::MAX_CAUSAL_BYTES {
             return Err(TensorError::TensorVolumeExceeded {
                 label: "language_window_pieces",
-                volume: rows,
+                volume: pieces.len(),
                 max_volume: Self::MAX_CAUSAL_BYTES,
             });
         }
         let mut size = 0usize;
         // An arbitrary AsRef implementation need not return the same str
         // twice. Encode exactly the slices whose UTF-8 bytes we admitted.
-        let mut admitted = Vec::with_capacity(rows);
+        let mut admitted = Vec::with_capacity(pieces.len());
         for piece in pieces {
             let text = piece.as_ref();
             if text.is_empty() {
@@ -71,9 +84,19 @@ impl LanguageWaveEncoder {
             }
         }
         let mut history = VecDeque::with_capacity(window);
+        // The first new piece contributes at least one scalar of its own.
+        // Seed the window from existing text without transforming old rows.
+        for ch in admitted[..start]
+            .iter()
+            .rev()
+            .flat_map(|text| text.chars().rev())
+            .take(window - 1)
+        {
+            history.push_front(ch);
+        }
         let mut signal = vec![Complex32::zero(); window];
         let mut values = Vec::with_capacity(rows * 2 * window);
-        for piece in admitted {
+        for piece in &admitted[start..] {
             for c in piece.chars() {
                 if history.len() == window {
                     history.pop_front();
@@ -98,6 +121,42 @@ impl LanguageWaveEncoder {
 mod tests {
     use super::*;
     use crate::{AmegaHypergrad, Layout, OpenCartesianTopos};
+
+    #[test]
+    fn suffix_matches_every_split_on_scalar_and_piece_boundaries() -> PureResult<()> {
+        let encoder = LanguageWaveEncoder::new(-1., 0.55)?;
+        let pieces = [
+            "ab",
+            "\u{308}",
+            "\u{200d}\u{1f41a}",
+            "\0",
+            "\u{98a8}",
+            "xyz",
+        ];
+        for w in [1, 2, 4, 17, 64] {
+            let full = encoder.encode_causal_pieces(&pieces, w)?;
+            for start in 0..pieces.len() {
+                let part = encoder.encode_causal_suffix(&pieces, start, w)?;
+                assert_eq!(part.shape(), (pieces.len() - start, w * 2));
+                assert_eq!(part.data(), &full.data()[start * w * 2..]);
+            }
+        }
+        let past = "a".repeat(LanguageWaveEncoder::MAX_CAUSAL_BYTES);
+        for start in [pieces.len(), usize::MAX] {
+            assert!(encoder.encode_causal_suffix(&pieces, start, 1).is_err());
+        }
+        assert!(encoder
+            .encode_causal_suffix(&[past.as_str(), "x"], 1, 1)
+            .is_err());
+        assert!(encoder.encode_causal_suffix(&["", "x"], 1, 1).is_err());
+        let many = vec!["x"; 2049];
+        assert!(encoder.encode_causal_pieces(&many, 64).is_err());
+        assert_eq!(
+            encoder.encode_causal_suffix(&many, 2048, 64)?.shape(),
+            (1, 128)
+        );
+        Ok(())
+    }
 
     #[test]
     fn admit_and_consume_the_same_piece() -> PureResult<()> {

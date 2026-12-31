@@ -40,6 +40,16 @@ class WaveAttentionTests(unittest.TestCase):
 
     def test_native_tensor_and_direct_vjp(self):
         encoder = st.LanguageWaveEncoder(-1.0, 0.55)
+        pieces = ["ab", "\u0301", "\U0001f41a", "cd"]
+        rows = encoder.encode_causal_pieces(pieces, 3).tolist()
+        for i in range(len(pieces)):
+            self.assertEqual(encoder.encode_causal_suffix(pieces, i, 3).tolist(), rows[i:])
+        for bad in [True, -1, 0.1, 4, 2 ** 64]:
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                encoder.encode_causal_suffix(pieces, bad, 3)
+        with self.assertRaises(ValueError):
+            encoder.encode_causal_suffix(["", "a"], 1, 3)
+        self.assertEqual(len(encoder.encode_causal_suffix(["x"] * 2049, 2048, 64).tolist()), 1)
         wave = encoder.encode_causal_pieces(["A", "\u3042", "st"], 3)
         self.assertEqual(wave.tolist()[:2], encoder.encode_causal_pieces("A\u3042", 3).tolist())
         tape = st.Hypergrad(-1.0, 0.1, 3, 6)
@@ -71,6 +81,45 @@ class WaveAttentionTests(unittest.TestCase):
         weights = [0., -(2. ** -149), 0., 0., 0., 0.]
         kept = st.NativeCausalLmWaveAttention(self.qkv, json.dumps(config), coefficients=weights)
         self.assertEqual(kept.coefficients, weights)
+
+    def test_selected_heads_commit_and_reject_as_a_unit(self):
+        w = st.NativeCausalLmWaveAttention(self.qkv, json.dumps(wave_config()),
+                                           coefficients=[.4, -.25, .2, -.1, .3, .5])
+        edit = (IDS[:5], 10, 7)
+        conflict = (IDS[:5], 7, 10)
+        keep = ([3], 7, 10)
+        saved = w.checkpoint_with_id()
+        for bad in ([], [0, 0], [1, 0], [2], [True], {0: 0}):
+            with self.assertRaises((ValueError, TypeError)):
+                w.step_guarded_indexed(*edit, *keep, heads=bad, geometry_rate=64.)
+        for bad in [dict(geometry_rate=1e-50), dict(geometry_rate=0.),
+                    dict(geometry_rate=64., min_gain=2**53 + 1),
+                    dict(geometry_rate=64., max_margin_drop=2**53 + 1),
+                    dict(geometry_rate=64., max_fisher_rao=2**53 + 1),
+                    dict(geometry_rate=64., min_gain=-1.),
+                    dict(geometry_rate=64., max_margin_drop=float("inf")),
+                    dict(geometry_rate=64., max_fisher_rao=-1e-100)]:
+            with self.assertRaises((ValueError, TypeError)):
+                w.step_guarded_indexed(*edit, *keep, heads=[0], **bad)
+        veto = w.step_guarded_indexed(*edit, *conflict, heads=[0], geometry_rate=64.)
+        self.assertTrue(veto["edit_improved"])
+        self.assertFalse(veto["accepted"])
+        self.assertEqual(veto["edit_gain"], -veto["control_change"])
+        self.assertEqual(saved, w.checkpoint_with_id())
+        denied = w.step_guarded_indexed(*edit, *keep, heads=[0],
+                                        geometry_rate=64., min_gain=2**53 + 2)
+        self.assertFalse(denied["accepted"])
+        self.assertEqual(w.checkpoint_with_id(), saved)
+        original = w.coefficients
+        direct = st.NativeCausalLmWaveAttention.from_bytes(self.model, *saved)
+        direct.step_indexed(*edit, geometry_rate=64., qkv_rate=0.)
+        step = w.step_guarded_indexed(*edit, *keep, heads=[0], geometry_rate=64.)
+        self.assertTrue(step["accepted"] and step["control_logits_identical"])
+        self.assertEqual((step["geometry_steps"], step["qkv_steps"]), (1, 0))
+        self.assertEqual(w.coefficients[:3], direct.coefficients[:3])
+        self.assertEqual(w.coefficients[3:], original[3:])
+        after = json.loads(w.probe_atlas(*edit).report_json())
+        self.assertEqual(step["edit_candidate"], after["arms"][-1]["contrast"])
 
     def test_no_loss_or_rate_can_silently_disappear(self):
         from decimal import Decimal
@@ -112,6 +161,9 @@ class WaveAttentionTests(unittest.TestCase):
         initial_coefficients = w.coefficients
         saved = w.checkpoint_with_id()
         atlas = w.probe_atlas(ids, 10, 7)
+        # Exact integer conversion applies to guard bounds, not to the existing clock API.
+        self.assertEqual(atlas.frame_json(2**53 + 1), atlas.frame_json(float(2**53)))
+        atlas.to_frame(2**53 + 1)
         self.assertIsInstance(atlas, st.CausalLmWaveAtlas)
         self.assertIn("CausalLmWaveAtlas", st.__all__)
         report = json.loads(atlas.report_json())
@@ -193,6 +245,116 @@ class WaveAttentionTests(unittest.TestCase):
             m.step_windows(IDS, [2, 5], geometry_rate=.25, qkv_rate=.001, label_smoothing=.05)
         self.assertEqual(self.wave.checkpoint_with_id(), copy.checkpoint_with_id())
         self.assertEqual(before, self.qkv.checkpoint_with_id())
+
+    def test_suffix_atlas_holds_history_and_survives_training(self):
+        wave = st.NativeCausalLmWaveAttention(self.qkv, json.dumps(wave_config()),
+                                             coefficients=[.4, -.25, .2, -.1, .3, .5])
+        prefix = wave.prefill(IDS[:4])
+        before = wave.checkpoint_with_id()
+        scores = prefix.logits_f32le()
+        view = prefix.probe_suffix_atlas(IDS[4:6], 10, 7)
+        report = json.loads(view.report_json())
+        whole = json.loads(wave.probe_atlas(IDS[:6], 10, 7).report_json())
+        self.assertNotIn("fixed_prefix", whole)
+        self.assertEqual(report["fixed_prefix"], {"tokens": 4, "serving_id": wave.serving_id})
+        self.assertEqual([a["mask"] for a in report["arms"]], list(range(8)))
+        self.assertEqual(report["arms"][-1]["contrast"], whole["arms"][-1]["contrast"])
+        self.assertNotEqual(report["arms"][0]["contrast"], whole["arms"][0]["contrast"])
+        self.assertAlmostEqual(sum(report["margin_contributions"]),
+                               report["arms"][-1]["margin_from_zero"])
+        frame = json.loads(view.frame_json(1.))
+        self.assertEqual(len(frame["metrics"]), 8)
+        self.assertTrue(all(x["district"] == "wave_attention_suffix" for x in frame["metrics"]))
+        self.assertEqual(view.to_frame(1.).notes(), frame["notes"])
+        for args in [([], 10, 7), ([11], 10, 7), ([1], True, 7), ([1], 10, 10), ([1], 10, 11)]:
+            with self.assertRaises((ValueError, TypeError)):
+                prefix.probe_suffix_atlas(*args)
+        self.assertEqual(wave.checkpoint_with_id(), before)
+        wave.step_windows(IDS, [2, 5], geometry_rate=.25, qkv_rate=.001)
+        self.assertNotEqual(prefix.serving_id, wave.serving_id)
+        self.assertEqual(prefix.probe_suffix_atlas(IDS[4:6], 10, 7).report_json(), view.report_json())
+        self.assertEqual(prefix.token_ids, IDS[:4])
+        self.assertEqual(prefix.logits_f32le(), scores)
+
+    def test_query_credit_keeps_the_loss_and_guards_the_shared_update(self):
+        wave = st.NativeCausalLmWaveAttention(self.qkv, json.dumps(wave_config()),
+                                             coefficients=[.4, -.25, .2, -.1, .3, .5])
+        edit, keep = (IDS[:5], 10, 7), ([3], 7, 10)
+        opts = dict(heads=[0, 1], geometry_rate=64.)
+        saved = wave.checkpoint_with_id()
+        full = wave.indexed_gradients(*edit)
+        parts = [wave.indexed_row_gradients(*edit, i, j) for i, j in [(0, 4), (4, 5)]]
+        together = wave.indexed_partition_gradients(*edit, [4, 5])
+        self.assertEqual(together.pop("row_ends"), [4, 5])
+        self.assertEqual(struct.pack("<12f", *together.pop("span_geometry_gradients")),
+                         b"".join(struct.pack("<6f", *g["geometry_gradient"]) for g in parts))
+        self.assertEqual(together, full)
+        for bad in ([], [0, 5], [2, 1, 5], [4], [4, 4, 5], [2, 6], [True, 5],
+                    [-1, 5], [2.5, 5], [2**32, 5], [1, 2, 3, 4, 5, 6]):
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                wave.indexed_partition_gradients(*edit, bad)
+        self.assertEqual(wave.checkpoint_with_id(), saved)
+        self.assertEqual(full, wave.indexed_row_gradients(*edit, 0, 5))
+        for g in parts:
+            for name in ("contrast", "qkv_gradient_f32le", "objective_loss"):
+                self.assertEqual(g[name], full[name])
+            self.assertTrue(any(g["geometry_gradient"]))
+        for x, y, z in zip(full["geometry_gradient"], *(g["geometry_gradient"] for g in parts)):
+            self.assertAlmostEqual(x, y + z, places=7)
+        for i, j in [(0, None), (None, 5), (False, 1), (-1, 3), (0, 1.5),
+                     (0, 2**32), (3, 3), (4, 2), (0, 6)]:
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                wave.indexed_row_gradients(*edit, i, j)
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                wave.step_guarded_indexed(*edit, *keep, row_start=i, row_end=j, **opts)
+        no = wave.step_guarded_indexed(*edit, *keep, row_start=0, row_end=1, **opts)
+        self.assertFalse(no["accepted"])
+        self.assertEqual(no["geometry_gradient"], [0.] * 6)
+        self.assertEqual(wave.checkpoint_with_id(), saved)
+        direct = st.NativeCausalLmWaveAttention.from_bytes(self.model, *saved)
+        all_rows = wave.step_guarded_indexed(*edit, *keep, row_start=0, row_end=5, **opts)
+        self.assertEqual((all_rows.pop("row_start"), all_rows.pop("row_end")), (0, 5))
+        self.assertEqual(all_rows.pop("geometry_gradient"), full["geometry_gradient"])
+        self.assertEqual(all_rows, direct.step_guarded_indexed(*edit, *keep, **opts))
+        self.assertTrue(all_rows["accepted"])
+        self.assertEqual(wave.checkpoint_with_id(), direct.checkpoint_with_id())
+
+    def test_wave_cache_is_snapshot_bound_and_atomic(self):
+        with self.assertRaises(TypeError):
+            st.NativeCausalLmWaveContext()
+        self.wave.step_windows(IDS, [2, 5], geometry_rate=.25, qkv_rate=.001)
+        frozen = st.NativeCausalLmWaveAttention.from_bytes(
+            self.model, *self.wave.checkpoint_with_id())
+        branch = self.wave.prefill(IDS[:2])
+        self.assertIsInstance(branch, st.NativeCausalLmWaveContext)
+        self.assertEqual(branch.serving_id, frozen.serving_id)
+        self.assertEqual((branch.geometry_steps, branch.qkv_steps), (1, 1))
+        self.assertEqual(branch.cache_values, self.qkv.prefill(IDS[:2]).cache_values + 12)
+        before = branch.logits_f32le()
+        sibling = branch.with_suffix(IDS[2:5])
+        self.assertEqual(sibling.token_ids, IDS[:5])
+        self.assertEqual(sibling.logits_f32le(), frozen.logits_f32le(IDS[:5], [1, 5]))
+        self.wave.step_windows(IDS, [2, 5], geometry_rate=.25, qkv_rate=.001)
+        self.assertNotEqual(branch.serving_id, self.wave.serving_id)
+        for token in [True, -1, 1.5, 11, 999999999999999999999999999]:
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                branch.append(token)
+        for suffix in [[], [3, 11], [True], IDS]:
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                branch.with_suffix(suffix)
+        self.assertEqual(branch.token_ids, IDS[:2])
+        self.assertEqual(branch.logits_f32le(), before)
+        for token in IDS[2:5]:
+            self.assertIsNone(branch.append(token))
+        self.assertEqual(branch.logits_f32le(), sibling.logits_f32le())
+        size = branch.cache_values
+        tight = frozen.prefill(IDS[:5], max_cache_values=size)
+        self.assertEqual(tight.max_cache_values, size)
+        with self.assertRaises(ValueError):
+            tight.append(1)
+        with self.assertRaises(ValueError):
+            frozen.prefill(IDS[:5], max_cache_values=size - 1)
+        self.assertEqual(tight.logits_f32le(), sibling.logits_f32le())
 
     def test_reject_invalid_without_mutation(self):
         checkpoint = self.wave.checkpoint_with_id()

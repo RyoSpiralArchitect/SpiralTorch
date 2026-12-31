@@ -267,8 +267,10 @@ pub use qkv_training::{
     CausalLmQkvEvaluation, CausalLmQkvGradientClip, CausalLmQkvRivalWindowStep,
     CausalLmQkvSmoothedStep, CausalLmQkvStep, CausalLmQkvTrainingConfig, CausalLmQkvTrainingResume,
     CausalLmQkvTrainingStep, CausalLmQkvWindowStep, CausalLmWaveArm, CausalLmWaveAtlas,
-    CausalLmWaveConfig, CausalLmWaveGradient, CausalLmWaveStep, CausalLmWaveSymbol,
-    NativeCausalLmQkvAdamW, NativeCausalLmQkvTrainer, NativeCausalLmWaveAttention,
+    CausalLmWaveConfig, CausalLmWaveDecision, CausalLmWaveGradient, CausalLmWaveGuard,
+    CausalLmWavePair, CausalLmWavePartitionGradient, CausalLmWaveRowDecision, CausalLmWaveStep,
+    CausalLmWaveSymbol, NativeCausalLmQkvAdamW, NativeCausalLmQkvTrainer,
+    NativeCausalLmWaveAttention, NativeCausalLmWaveContext,
 };
 pub use quartet_projection::{
     CausalLmAnswerBinding, CausalLmAnswerCorrection, CausalLmAnswerGuard,

@@ -18,8 +18,10 @@ pub use session::{
     NativeCausalLmQkvTrainer,
 };
 pub use wave_attention::{
-    CausalLmWaveArm, CausalLmWaveAtlas, CausalLmWaveConfig, CausalLmWaveGradient, CausalLmWaveStep,
-    CausalLmWaveSymbol, NativeCausalLmWaveAttention,
+    CausalLmWaveArm, CausalLmWaveAtlas, CausalLmWaveConfig, CausalLmWaveDecision,
+    CausalLmWaveGradient, CausalLmWaveGuard, CausalLmWavePair, CausalLmWavePartitionGradient,
+    CausalLmWaveRowDecision, CausalLmWaveStep, CausalLmWaveSymbol, NativeCausalLmWaveAttention,
+    NativeCausalLmWaveContext,
 };
 
 pub(super) const MAX_VALUES: usize = 1 << 22;

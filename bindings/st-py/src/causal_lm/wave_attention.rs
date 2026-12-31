@@ -3,11 +3,88 @@
 use super::*;
 use crate::tensor::f32le_bytes;
 use pyo3::types::{PyDict, PyFloat, PyInt};
-use st_nn::causal_lm::{CausalLmWaveConfig, NativeCausalLmWaveAttention as Wave};
+use st_nn::causal_lm::{
+    CausalLmWaveConfig, CausalLmWaveGuard, CausalLmWavePair, NativeCausalLmWaveAttention as Wave,
+    NativeCausalLmWaveContext as WaveContext,
+};
 
 #[pyclass(name = "NativeCausalLmWaveAttention", module = "spiraltorch")]
 struct PyWaveAttention {
     inner: Wave,
+}
+
+#[pyclass(name = "NativeCausalLmWaveContext", module = "spiraltorch")]
+struct PyWaveContext(WaveContext);
+
+#[pymethods]
+impl PyWaveContext {
+    #[getter]
+    fn serving_id(&self) -> &str {
+        self.0.serving_id()
+    }
+
+    #[getter]
+    fn geometry_steps(&self) -> u32 {
+        self.0.geometry_steps()
+    }
+
+    #[getter]
+    fn qkv_steps(&self) -> u32 {
+        self.0.qkv_steps()
+    }
+
+    #[getter]
+    fn token_ids(&self) -> Vec<usize> {
+        self.0.token_ids().to_vec()
+    }
+
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    #[getter]
+    fn max_cache_values(&self) -> usize {
+        self.0.max_cache_values()
+    }
+
+    fn logits_f32le<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        f32le_bytes(py, self.0.logit_values())
+    }
+
+    fn with_suffix(&self, py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let count = self.0.suffix_input_count(ids.len()?).map_err(error)?;
+        let ids = tokens(ids, count)?;
+        py.detach(|| self.0.with_suffix(&ids))
+            .map(Self)
+            .map_err(error)
+    }
+
+    /// Probe the suffix alone, holding this context's entire prefix fixed.
+    fn probe_suffix_atlas(
+        &self,
+        py: Python<'_>,
+        ids: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        alternative: &Bound<'_, PyAny>,
+    ) -> PyResult<PyWaveAtlas> {
+        let n = sequence_len(ids)?;
+        let target = dimension(target)?;
+        let alternative = dimension(alternative)?;
+        let count = self
+            .0
+            .suffix_atlas_input_count(n, target, alternative)
+            .map_err(error)?;
+        let ids = tokens(ids, count)?;
+        py.detach(|| self.0.probe_suffix_atlas(&ids, target, alternative))
+            .map(PyWaveAtlas)
+            .map_err(error)
+    }
+
+    fn append(&mut self, py: Python<'_>, token_id: &Bound<'_, PyAny>) -> PyResult<()> {
+        let id = dimension(token_id)?;
+        py.detach(|| self.0.append(id).map(|_| ())).map_err(error)
+    }
 }
 
 fn check_scalar(x: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -26,6 +103,18 @@ fn scalar(x: &Bound<'_, PyAny>) -> PyResult<f64> {
     x.extract()
 }
 
+fn guard_bound(x: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let value = scalar(x)?;
+    // Python compares a built-in int to a float without first rounding
+    // the integer. In particular 2**53 + 1 must not relax a lower bound.
+    if x.is_exact_instance_of::<PyInt>() && !x.eq(value)? {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "integer wave guard bounds must be exactly representable as f64",
+        ));
+    }
+    Ok(value)
+}
+
 fn controls(
     geometry_rate: &Bound<'_, PyAny>,
     qkv_rate: &Bound<'_, PyAny>,
@@ -40,6 +129,13 @@ fn controls(
 }
 
 fn gradient(py: Python<'_>, g: st_nn::causal_lm::CausalLmWaveGradient) -> PyResult<Py<PyAny>> {
+    Ok(gradient_dict(py, g)?.into_any().unbind())
+}
+
+fn gradient_dict(
+    py: Python<'_>,
+    g: st_nn::causal_lm::CausalLmWaveGradient,
+) -> PyResult<Bound<'_, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("objective_loss", g.objective_loss)?;
     out.set_item("target_tokens", g.target_tokens)?;
@@ -53,7 +149,7 @@ fn gradient(py: Python<'_>, g: st_nn::causal_lm::CausalLmWaveGradient) -> PyResu
             crate::json::json_to_py(py, &serde_json::to_value(contrast).map_err(error)?)?,
         )?;
     }
-    Ok(out.into_any().unbind())
+    Ok(out)
 }
 
 #[pyclass(name = "CausalLmWaveAtlas", module = "spiraltorch", frozen)]
@@ -185,6 +281,32 @@ impl PyWaveAttention {
         self.inner.qkv().steps()
     }
 
+    #[getter]
+    fn serving_id(&self, py: Python<'_>) -> String {
+        py.detach(|| self.inner.serving_id())
+    }
+
+    #[pyo3(signature=(prompt, *, max_cache_values=None))]
+    fn prefill(
+        &self,
+        py: Python<'_>,
+        prompt: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyWaveContext> {
+        let budget = limit(
+            max_cache_values,
+            st_nn::causal_lm::NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+        )?;
+        let count = self
+            .inner
+            .prefill_input_count(prompt.len()?, budget)
+            .map_err(error)?;
+        let ids = tokens(prompt, count)?;
+        py.detach(|| self.inner.prefill(ids, budget))
+            .map(PyWaveContext)
+            .map_err(error)
+    }
+
     fn config_json(&self) -> PyResult<String> {
         serde_json::to_string(self.inner.config()).map_err(error)
     }
@@ -284,6 +406,54 @@ impl PyWaveAttention {
         gradient(py, g)
     }
 
+    /// Full gradient and consecutive query spans in a single decoder backward pass.
+    fn indexed_partition_gradients(
+        &self,
+        py: Python<'_>,
+        ids: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        alternative: &Bound<'_, PyAny>,
+        row_ends: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
+        let n = sequence_len(row_ends)?;
+        if n == 0 || n > ids.len() {
+            return Err(error("expected a nonempty partition of the query rows"));
+        }
+        let ends = tokens(row_ends, n)?;
+        let g = py
+            .detach(|| {
+                self.inner
+                    .indexed_partition_gradients(&ids, target, alternative, &ends)
+            })
+            .map_err(error)?;
+        let out = gradient_dict(py, g.full)?;
+        out.set_item("row_ends", g.row_ends)?;
+        out.set_item("span_geometry_gradients", g.span_geometry)?;
+        Ok(out.into_any().unbind())
+    }
+
+    /// Restrict only geometry credit. QKV, contrast and loss remain whole-prompt.
+    fn indexed_row_gradients(
+        &self,
+        py: Python<'_>,
+        ids: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        alternative: &Bound<'_, PyAny>,
+        row_start: &Bound<'_, PyAny>,
+        row_end: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let rows = dimension(row_start)?..dimension(row_end)?;
+        let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
+        let g = py
+            .detach(|| {
+                self.inner
+                    .indexed_row_gradients(&ids, target, alternative, rows)
+            })
+            .map_err(error)?;
+        gradient(py, g)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(ids, target, alternative, *, geometry_rate, qkv_rate, weight_decay=None))]
     fn step_indexed(
@@ -305,6 +475,79 @@ impl PyWaveAttention {
             })
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(ids, target, alternative, control_ids, control_target, control_alternative, *,
+                     heads, geometry_rate, min_gain=None, max_margin_drop=None, max_fisher_rao=None,
+                     row_start=None, row_end=None))]
+    fn step_guarded_indexed(
+        &mut self,
+        py: Python<'_>,
+        ids: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        alternative: &Bound<'_, PyAny>,
+        control_ids: &Bound<'_, PyAny>,
+        control_target: &Bound<'_, PyAny>,
+        control_alternative: &Bound<'_, PyAny>,
+        heads: &Bound<'_, PyAny>,
+        geometry_rate: &Bound<'_, PyAny>,
+        min_gain: Option<&Bound<'_, PyAny>>,
+        max_margin_drop: Option<&Bound<'_, PyAny>>,
+        max_fisher_rao: Option<&Bound<'_, PyAny>>,
+        row_start: Option<&Bound<'_, PyAny>>,
+        row_end: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let n = sequence_len(heads)?;
+        if !(1..=self.inner.head_count()).contains(&n) {
+            return Err(error("expected a nonempty selection of attention heads"));
+        }
+        let heads = tokens(heads, n)?;
+        let policy = CausalLmWaveGuard::checked(
+            &heads,
+            scalar(geometry_rate)?,
+            min_gain.map(guard_bound).transpose()?.unwrap_or(0.),
+            max_margin_drop.map(guard_bound).transpose()?.unwrap_or(0.),
+            max_fisher_rao.map(guard_bound).transpose()?.unwrap_or(0.),
+        )
+        .map_err(error)?;
+        let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
+        let count = self
+            .inner
+            .input_count([1, sequence_len(control_ids)?], true)
+            .map_err(error)?;
+        let other = tokens(control_ids, count)?;
+        let edit = CausalLmWavePair {
+            ids: &ids,
+            target,
+            alternative,
+        };
+        let control = CausalLmWavePair {
+            ids: &other,
+            target: dimension(control_target)?,
+            alternative: dimension(control_alternative)?,
+        };
+        let rows = Wave::checked_credit_rows(
+            ids.len(),
+            row_start.map(dimension).transpose()?,
+            row_end.map(dimension).transpose()?,
+        )
+        .map_err(error)?;
+        let value = if let Some(rows) = rows {
+            let report = py
+                .detach(|| {
+                    self.inner
+                        .step_guarded_indexed_rows(edit, control, policy, rows)
+                })
+                .map_err(error)?;
+            serde_json::to_value(report)
+        } else {
+            let report = py
+                .detach(|| self.inner.step_guarded_indexed(edit, control, policy))
+                .map_err(error)?;
+            serde_json::to_value(report)
+        };
+        crate::json::json_to_py(py, &value.map_err(error)?)
     }
 
     fn checkpoint_with_id<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, String)> {
@@ -329,5 +572,6 @@ impl PyWaveAttention {
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyWaveAtlas>()?;
+    module.add_class::<PyWaveContext>()?;
     module.add_class::<PyWaveAttention>()
 }

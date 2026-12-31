@@ -1,6 +1,62 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Private finite reductions that retain small terms across cancellation.
 
+/// Bracket a finite nonnegative estimate, including subnormal and overflow ties.
+pub(crate) fn magnitude_midpoint(abs: f64) -> (f32, f32, f64) {
+    let nearest = abs as f32;
+    // An f32 midpoint is itself exactly representable in f64. Use
+    // magnitudes to keep both signed zeros and the overflow edge simple.
+    let bits = if abs < f64::from(nearest) {
+        nearest.to_bits() - 1
+    } else {
+        nearest.to_bits()
+    };
+    let a = f32::from_bits(bits);
+    let b = f32::from_bits(bits + 1);
+    let midpoint = if b.is_infinite() {
+        f64::from(f32::MAX) + 2f64.powi(103)
+    } else {
+        (f64::from(a) + f64::from(b)) * 0.5
+    };
+    (a, b, midpoint)
+}
+
+/// Bounded, allocation-free row total. Callers independently decide
+/// whether the magnitude relative to the total calls for a replay.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Acc {
+    pub(crate) sum: f64,
+    pub(crate) tail: f64,
+    pub(crate) magnitude: f64,
+}
+
+impl Acc {
+    pub(crate) fn add(&mut self, term: f64) {
+        self.add_with_magnitude(term, term.abs());
+    }
+
+    /// Keep a larger pre-cancellation scale when a term is itself a
+    /// reduction. A small final term need not imply small input errors.
+    pub(crate) fn add_with_magnitude(&mut self, term: f64, magnitude: f64) {
+        let sum = self.sum + term;
+        self.tail += if self.sum.abs() >= term.abs() {
+            (self.sum - sum) + term
+        } else {
+            (term - sum) + self.sum
+        };
+        self.sum = sum;
+        self.magnitude += magnitude.max(term.abs());
+    }
+
+    pub(crate) fn total(&self) -> f64 {
+        if self.tail == 0. {
+            self.sum
+        } else {
+            self.sum + self.tail
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Sum {
     partials: Vec<f64>,
@@ -70,6 +126,31 @@ impl Sum {
 
     pub(crate) fn total(&self) -> f64 {
         self.partials.iter().sum()
+    }
+
+    /// Round from the leading term down. At a midpoint the next smaller
+    /// nonzero partial can break a tie that a low-to-high fold would lose.
+    pub(crate) fn rounded_total(&self) -> f64 {
+        let Some((&leading, rest)) = self.partials.split_last() else {
+            return 0.;
+        };
+        let mut high = leading;
+        for (i, &term) in rest.iter().enumerate().rev() {
+            let rounded = high + term;
+            let residual = term - (rounded - high);
+            high = rounded;
+            if residual != 0. {
+                if i > 0 && rest[i - 1].is_sign_positive() == residual.is_sign_positive() {
+                    let twice = 2. * residual;
+                    let adjacent = high + twice;
+                    if adjacent - high == twice {
+                        high = adjacent;
+                    }
+                }
+                break;
+            }
+        }
+        high
     }
 
     /// Add a row numerator divided by a positive softmax normalizer (or

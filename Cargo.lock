@@ -3304,7 +3304,9 @@ name = "st-kernel-contracts"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "num-bigint",
  "num-rational",
+ "num-traits",
  "thiserror 2.0.17",
 ]
 

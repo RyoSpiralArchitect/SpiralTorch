@@ -755,19 +755,48 @@ declare module "spiraltorch-wasm" {
         readonly targetTokens: number;
         readonly atlasVolume: number;
         readonly geometryGradient: Float32Array;
+        /** Exclusive query ends and flat [spans, heads, 3] credit. Empty for other calls. */
+        readonly rowEnds: Uint32Array;
+        readonly spanGeometryGradients: Float32Array;
         readonly qkvGradient: Float32Array;
         readonly qkvShape: Uint32Array;
+        free(): void;
+    }
+    /** Inference-only branch with snapshot-bound KV history and wave coordinates. */
+    export class NativeCausalLmWaveContext {
+        private constructor();
+        readonly servingId: string;
+        readonly geometrySteps: number;
+        readonly qkvSteps: number;
+        readonly tokenIds: Uint32Array;
+        readonly cacheValues: number;
+        readonly maxCacheValues: number;
+        nextLogits(): Float32Array;
+        withSuffix(ids: Uint32Array): NativeCausalLmWaveContext;
+        probeSuffixAtlas(ids: Uint32Array, target: number, alternative: number): CausalLmWaveAtlas;
+        append(tokenId: number): void;
         free(): void;
     }
     /** Requires nn. One wave-aware model snapshot with two independent optimizer clocks. */
     export class NativeCausalLmWaveAttention {
         private constructor();
         readonly coefficients: Float32Array;
+        readonly servingId: string;
+        prefill(prompt: Uint32Array, maxCacheValues: number): NativeCausalLmWaveContext;
         readonly geometrySteps: number;
         readonly qkvSteps: number;
         configJson(): string;
         probeAtlas(ids: Uint32Array, target: number, alternative: number): CausalLmWaveAtlas;
         indexedGradients(ids: Uint32Array, target: number, alternative: number): CausalLmWaveGradient;
+        indexedRowGradients(ids: Uint32Array, target: number, alternative: number,
+            rowStart: number, rowEnd: number): CausalLmWaveGradient;
+        indexedPartitionGradients(ids: Uint32Array, target: number, alternative: number,
+            rowEnds: Uint32Array): CausalLmWaveGradient;
+        stepGuardedIndexedJson(...args: [ids: Uint32Array, target: number, alternative: number,
+            controlIds: Uint32Array, controlTarget: number, controlAlternative: number,
+            heads: Uint32Array, geometryRate: number, minGain: number, maxMarginDrop: number,
+            maxFisherRao: number,
+            ...bounds: [rowStart?: undefined, rowEnd?: undefined] | [rowStart: number, rowEnd: number]]): string;
         stepIndexedJson(ids: Uint32Array, target: number, alternative: number, geometryRate: number, qkvRate: number, weightDecay: number): string;
         logits(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): Float32Array;
         gradients(ids: Uint32Array, batch: number, steps: number, labels: Int32Array | null, smoothing: number): CausalLmWaveGradient;
@@ -2882,6 +2911,7 @@ declare module "spiraltorch-wasm" {
         reset(): void;
     }
     export function encodeCausalPiecesJson(piecesJson: string, window: number, curvature: number, temperature: number): Float32Array;
+    export function encodeCausalSuffixJson(piecesJson: string, start: number, window: number, curvature: number, temperature: number): Float32Array;
     export function clipPoincareRows(data: Float32Array, width: number, curvature: number): Float32Array;
     export function poincareDistances(data: Float32Array, other: Float32Array, width: number, curvature: number): Float64Array;
 
