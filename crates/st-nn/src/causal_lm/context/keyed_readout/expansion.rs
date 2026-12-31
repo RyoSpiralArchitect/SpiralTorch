@@ -59,7 +59,7 @@ impl Partials {
         }
     }
 
-    pub(super) fn add(&mut self, mut x: f64) {
+    pub(in crate::causal_lm) fn add(&mut self, mut x: f64) {
         let mut used = 0;
         for i in 0..self.0.len() {
             let mut y = self.0[i];
@@ -80,7 +80,7 @@ impl Partials {
         }
     }
 
-    pub(super) fn total(&self) -> f64 {
+    pub(in crate::causal_lm) fn total(&self) -> f64 {
         let Some((&largest, mut tail)) = self.0.split_last() else {
             return 0.;
         };

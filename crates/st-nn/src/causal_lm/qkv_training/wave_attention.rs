@@ -3,11 +3,14 @@
 //! The text dictionary, Z frame and encoder are frozen, never the attention
 //! probabilities. Only the three coefficients per head live in the chart.
 use super::*;
+use crate::causal_lm::context::AnswerCost as LogitSum;
 use st_tensor::{AmegaHypergrad, LanguageWaveEncoder, OpenCartesianTopos, ToposAtlas};
 
 mod atlas;
 mod checkpoint;
 mod field;
+mod guard;
+pub use guard::{CausalLmWaveDecision, CausalLmWaveGuard, CausalLmWavePair};
 mod indexed;
 pub use atlas::{CausalLmWaveArm, CausalLmWaveAtlas};
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -266,6 +269,41 @@ impl NativeCausalLmWaveAttention {
         Ok(())
     }
 
+    // Never clone AdamW moments or the dictionary to try a geometric step.
+    // The compact tape has exactly one row per selected head, in order.
+    fn geometry_proposal(
+        &self,
+        gradient: &Tensor,
+        rate: f32,
+        heads: Option<&[usize]>,
+    ) -> CausalLmResult<(u32, Tensor)> {
+        let clock = self
+            .geometry_steps
+            .checked_add(1)
+            .ok_or("wave geometry clock exhausted")?;
+        let mut next = self.weights.clone();
+        let mut tape = AmegaHypergrad::with_topos(
+            self.config.curvature,
+            rate,
+            heads.map_or(self.weights.shape().0, |ids| ids.len()),
+            3,
+            self.config.guard()?,
+        )?;
+        if let Some(heads) = heads {
+            let mut rows = self.weights.gather_rows(heads)?;
+            tape.accumulate_vjp(&gradient.gather_rows(heads)?)?;
+            tape.apply_projected(&mut rows)?;
+            for (&head, row) in heads.iter().zip(rows.data().chunks_exact(3)) {
+                next.data_mut()[head * 3..head * 3 + 3].copy_from_slice(row);
+            }
+        } else {
+            tape.accumulate_vjp(gradient)?;
+            tape.apply_projected(&mut next)?;
+        }
+        self.config.check_weights(&next)?;
+        Ok((clock, next))
+    }
+
     fn commit_gradient(
         &mut self,
         g: CausalLmWaveGradient,
@@ -275,22 +313,7 @@ impl NativeCausalLmWaveAttention {
         qkv_step: AdamWStep,
     ) -> CausalLmResult<CausalLmWaveStep> {
         let proposal = if geometry_rate > 0. {
-            let clock = self
-                .geometry_steps
-                .checked_add(1)
-                .ok_or("wave geometry clock exhausted")?;
-            let mut tape = AmegaHypergrad::with_topos(
-                self.config.curvature,
-                geometry_rate,
-                self.weights.shape().0,
-                3,
-                self.config.guard()?,
-            )?;
-            let mut next = self.weights.clone();
-            tape.accumulate_vjp(&g.geometry)?;
-            tape.apply_projected(&mut next)?;
-            self.config.check_weights(&next)?;
-            Some((clock, next))
+            Some(self.geometry_proposal(&g.geometry, geometry_rate, None)?)
         } else {
             None
         };

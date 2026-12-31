@@ -768,6 +768,10 @@ declare module "spiraltorch-wasm" {
         configJson(): string;
         probeAtlas(ids: Uint32Array, target: number, alternative: number): CausalLmWaveAtlas;
         indexedGradients(ids: Uint32Array, target: number, alternative: number): CausalLmWaveGradient;
+        stepGuardedIndexedJson(ids: Uint32Array, target: number, alternative: number,
+            controlIds: Uint32Array, controlTarget: number, controlAlternative: number,
+            heads: Uint32Array, geometryRate: number, minGain: number, maxMarginDrop: number,
+            maxFisherRao: number): string;
         stepIndexedJson(ids: Uint32Array, target: number, alternative: number, geometryRate: number, qkvRate: number, weightDecay: number): string;
         logits(ids: Uint32Array, batch: number, steps: number, lastOnly: boolean): Float32Array;
         gradients(ids: Uint32Array, batch: number, steps: number, labels: Int32Array | null, smoothing: number): CausalLmWaveGradient;

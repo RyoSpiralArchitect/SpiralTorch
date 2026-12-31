@@ -2,8 +2,8 @@
 //! Bounded JS transport only. The model, field and both optimizers live in st-nn.
 use super::*;
 use st_nn::causal_lm::{
-    CausalLmWaveConfig as Config, CausalLmWaveGradient as Gradient, NativeCausalLmQkvAdamW,
-    NativeCausalLmWaveAttention as Wave,
+    CausalLmWaveConfig as Config, CausalLmWaveGradient as Gradient, CausalLmWaveGuard,
+    CausalLmWavePair, NativeCausalLmQkvAdamW, NativeCausalLmWaveAttention as Wave,
 };
 use st_nn::geometry_runtime::AdamWConfig;
 
@@ -292,6 +292,63 @@ impl NativeCausalLmWaveAttention {
         let report = self
             .0
             .step_indexed(&ids, target, alternative, rate, step)
+            .map_err(js_error)?;
+        serde_json::to_string(&report).map_err(js_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name=stepGuardedIndexedJson)]
+    pub fn step_guarded_indexed_json(
+        &mut self,
+        ids: &Uint32Array,
+        target: &JsValue,
+        alternative: &JsValue,
+        control_ids: &Uint32Array,
+        control_target: &JsValue,
+        control_alternative: &JsValue,
+        heads: &Uint32Array,
+        geometry_rate: &JsValue,
+        min_gain: &JsValue,
+        max_margin_drop: &JsValue,
+        max_fisher_rao: &JsValue,
+    ) -> Result<String, JsValue> {
+        // Pin all three views before a Rust allocation can grow Wasm memory.
+        let (ids, n) = query_geometry::pinned(ids)?;
+        let (other, m) = query_geometry::pinned(control_ids)?;
+        let h = id_count(heads, self.0.head_count())?;
+        let heads = stable_ids(heads, h, &wasm_bindgen::memory())?;
+        let target = js_u32(target, "target")? as usize;
+        let alternative = js_u32(alternative, "alternative")? as usize;
+        let control_target = js_u32(control_target, "control target")? as usize;
+        let control_alternative = js_u32(control_alternative, "control alternative")? as usize;
+        self.0
+            .indexed_input_count(n, target, alternative)
+            .map_err(js_error)?;
+        self.0.input_count([1, m], true).map_err(js_error)?;
+        let heads = snapshot_ids(heads);
+        let policy = CausalLmWaveGuard::checked(
+            &heads,
+            number(geometry_rate)?,
+            number(min_gain)?,
+            number(max_margin_drop)?,
+            number(max_fisher_rao)?,
+        )
+        .map_err(js_error)?;
+        let ids = snapshot_ids(ids);
+        let other = snapshot_ids(other);
+        let edit = CausalLmWavePair {
+            ids: &ids,
+            target,
+            alternative,
+        };
+        let control = CausalLmWavePair {
+            ids: &other,
+            target: control_target,
+            alternative: control_alternative,
+        };
+        let report = self
+            .0
+            .step_guarded_indexed(edit, control, policy)
             .map_err(js_error)?;
         serde_json::to_string(&report).map_err(js_error)
     }

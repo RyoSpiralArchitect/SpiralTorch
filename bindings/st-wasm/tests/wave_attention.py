@@ -27,6 +27,24 @@ def floats(raw):
     return struct.unpack("<%df" % (len(raw) // 4), raw)
 
 
+def guard_cases():
+    demo = runpy.run_path("bindings/st-py/examples/native_wave_head_edit.py")
+    config, raw, table = demo["fixture"]()
+    edit, control = demo["EDIT"], demo["CONTROL"]
+    cases = []
+    for heads in ([0, 1], [0], [1]):
+        wave = demo["learner"]()
+        initial = snapshot(wave)
+        step = wave.step_guarded_indexed(*edit, *control, heads=heads, geometry_rate=demo["RATE"])
+        assert step["accepted"] == (heads == [0])
+        assert (snapshot(wave) == initial) == (not step["accepted"])
+        scores = demo["scores"](wave)
+        assert [x[0] for x in scores] == ([6, 7] if step["accepted"] else [7, 7])
+        cases.append(dict(step=step, scores=scores, weights=wave.coefficients))
+    return dict(model=config, weights=base64.b64encode(raw).decode("ascii"),
+                config=table, edit=edit, control=control, rate=demo["RATE"], cases=cases)
+
+
 def make():
     model = st.NativeCausalLm.from_gpt2(*fixture["fixture"]())
     qkv = st.NativeCausalLmQkvAdamW(model, 0)
@@ -49,7 +67,7 @@ def make():
     for gap in (103, 104, 800):
         meta, data = fixture["fixture"](constant_logits=[gap] + [0.] * 10, raw_weights=True)
         edges.append(dict(gap=gap, config=meta, weights=base64.b64encode(data).decode("ascii")))
-    return dict(model=model_json, weights=base64.b64encode(raw).decode("ascii"), edges=edges,
+    return dict(model=model_json, weights=base64.b64encode(raw).decode("ascii"), edges=edges, guarded=guard_cases(),
                 ids=IDS, labels=LABELS, config=config, coeffs=coeffs, pieces=pieces,
                 encoding=floats(encoding.to_f32le_bytes()), qkv=snapshot(qkv),
                 initial=initial, trained=snapshot(wave), report=report,
@@ -63,6 +81,14 @@ def make():
 
 
 def check(doc):
+    demo = runpy.run_path("bindings/st-py/examples/native_wave_head_edit.py")
+    config, raw, _ = demo["fixture"]()
+    tiny = st.NativeCausalLm.from_gpt2(config, st.SafeTensorArchive.from_bytes(raw))
+    change = doc["guarded"]
+    chosen = Wave.from_bytes(tiny, base64.b64decode(change["bytes"], validate=True), change["id"])
+    assert snapshot(chosen) == change
+    assert (chosen.geometry_steps, chosen.qkv_steps) == (1, 0)
+    assert [row[0] for row in demo["scores"](chosen)] == [6, 7]
     model = st.NativeCausalLm.from_gpt2(*fixture["fixture"]())
     state = doc["state"]
     wave = Wave.from_bytes(model, base64.b64decode(state["bytes"], validate=True), state["id"])

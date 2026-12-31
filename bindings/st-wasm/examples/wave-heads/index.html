@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f4eb">
+  <title>Wave Atlas · ひとつだけ、書き換える。 | SpiralTorch</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="field.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="-20 -20 40 40" width="38" height="38" aria-hidden="true">
+        <g fill="none" stroke="currentColor" stroke-width="1.5">
+          <ellipse rx="17" ry="7"/><ellipse rx="17" ry="7" transform="rotate(45)"/>
+          <ellipse rx="17" ry="7" transform="rotate(90)"/><ellipse rx="17" ry="7" transform="rotate(135)"/>
+        </g><circle r="3" fill="currentColor"/>
+      </svg>
+      SpiralTorch <span>Wave Atlas</span>
+    </div>
+    <span id="health">Rust / WASM を準備中</span>
+  </header>
+  <main>
+    <section class="intro">
+      <div>
+        <p class="eyebrow">01 &nbsp; / &nbsp; Selective learning</p>
+        <h1>ひとつだけ、<wbr>書き換える。</h1>
+      </div>
+      <p class="question"><b>ab?</b> の答えを <em>6</em> に変えたい。でも <b>cd?</b> の答えは <em>7</em> のまま残したい。どのヘッドに学習を任せますか？</p>
+    </section>
+    <noscript>この実験には JavaScript と WebAssembly が必要です。</noscript>
+    <div id="failure" role="alert" hidden></div>
+    <div class="workbench">
+      <form aria-label="実験条件" autocomplete="off">
+        <fieldset id="controls" disabled>
+          <legend class="eyebrow">Intervention</legend>
+          <fieldset>
+            <legend>更新するヘッド</legend>
+            <div class="segments">
+              <label><input type="radio" name="head" value="0" checked><span>0 だけ</span></label>
+              <label><input type="radio" name="head" value="1"><span>1 だけ</span></label>
+              <label><input type="radio" name="head" value="0,1"><span>両方</span></label>
+            </div>
+          </fieldset>
+          <fieldset class="channels">
+            <legend>注意スコアに重ねる項</legend>
+            <label><input type="checkbox" name="axis" value="1" checked><span><b>Wave</b> 直近の文字の波形</span></label>
+            <label><input type="checkbox" name="axis" value="2" checked><span><b>Index</b> 座標の近さ</span></label>
+            <label><input type="checkbox" name="axis" value="4" checked><span><b>W × I</b> ふたつの積</span></label>
+          </fieldset>
+          <fieldset>
+            <legend>何を揃える？</legend>
+            <div class="segments">
+              <label><input type="radio" name="scale" value="rate" checked><span>学習率</span></label>
+              <label><input type="radio" name="scale" value="matched"><span>歩幅</span></label>
+            </div>
+            <p id="method"></p>
+          </fieldset>
+          <button type="reset">初期条件に戻す <span aria-hidden="true">↺</span></button>
+        </fieldset>
+      </form>
+      <section id="chart" aria-labelledby="outcome" aria-busy="true">
+        <div class="ruling"><span class="eyebrow">02 &nbsp; / &nbsp; Decision</span><strong id="verdict">計算待ち</strong></div>
+        <div role="status" aria-atomic="true">
+          <h2 id="outcome">小さなモデルを準備しています。</h2>
+          <p id="reason">準備が進まない場合は、WASM のビルドと起動方法を examples/README.md で確認してください。</p>
+        </div>
+        <div class="plot">
+          <div class="stages"><span>更新前</span><span>提案</span><span>判定後</span></div>
+          <div id="edit" class="lane"></div>
+          <div id="control" class="lane"></div>
+        </div>
+        <div class="legend"><span>点の高さ ＝ スコア差（条件ごとに縮尺を調整）</span><span>点線より上なら目標が優勢</span></div>
+      </section>
+    </div>
+    <div id="evidence" hidden>
+      <section class="ledger">
+        <div>
+          <p class="eyebrow">03 &nbsp; / &nbsp; Attribution</p>
+          <h2>どの項が、どれだけ効いたか。</h2>
+          <p><b>ab?</b> のスコア差への寄与を、3項を加える6通りの順序で平均。無効な項の寄与はゼロです。棒は条件内の最大の絶対値を基準にしています。</p>
+          <dl id="contributions"></dl>
+        </div>
+        <div>
+          <p class="eyebrow">04 &nbsp; / &nbsp; Reverse the slots</p>
+          <h2>並びを逆にしてみる。</h2>
+          <p>更新にも採否にも使わない、<b>ba?</b> と <b>dc?</b>。目標IDを同じと仮定したとき、判定後の出力はどう変わるでしょう。</p>
+          <table>
+            <thead><tr><th>入力</th><th>目標</th><th>出力ID</th><th>スコア差</th></tr></thead>
+            <tbody id="reverse"></tbody>
+          </table>
+        </div>
+      </section>
+      <details>
+        <summary>計算の内訳と、この実験で分かること</summary>
+        <div class="readout"><p id="metrics"></p><p id="motion"></p></div>
+        <table>
+          <caption>判定後の ab? から項を切り替えたときの全条件</caption>
+          <thead><tr><th>有効な項</th><th>出力ID</th><th>スコア差</th><th>目標NLL</th><th>距離</th></tr></thead>
+          <tbody id="arms"></tbody>
+        </table>
+        <p>スコア差は目標IDのロジットから相手のロジットを引いた値。出力IDは8候補全体での最大値です。NLLは全候補中での目標の負の対数確率。距離は全項を切った分布からの Fisher-Rao 距離です。W × I は独立した係数を持ち、積だけを有効にもできます。</p>
+      </details>
+    </div>
+    <footer>
+      <p>干渉を観察するために作った1層・2ヘッド・語彙8のデコーダです。条件を選ぶたびに同じ初期値に戻り、Rust の AmegaHypergrad で幾何係数だけを1回更新する案を計算します。QKVは固定。自然言語での性能や、他の入力でも答えを保てることを示すものではありません。</p>
+      <span>SpiralTorch &nbsp; / &nbsp; LanguageWave</span>
+    </footer>
+  </main>
+  <script type="module" src="page.mjs"></script>
+</body>
+</html>

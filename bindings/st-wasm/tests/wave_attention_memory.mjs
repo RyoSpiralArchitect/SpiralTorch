@@ -78,6 +78,44 @@ try {
   } finally {
     x.free(); y.free();
   }
+  const g = r.guarded;
+  const tiny = st.NativeCausalLm.fromGpt2(g.model, bytes(g.weights));
+  const left = tiny.waveAttention(0, g.config), right = tiny.waveAttention(0, g.config);
+  try {
+    const run = (w, xs) => w.stepGuardedIndexedJson(xs[0], 6, 7, xs[1], 7, 6, xs[2], g.rate, 0, 0, 0);
+    const raw = [g.edit[0], g.control[0], [0]].map(x => Uint32Array.from(x));
+    const saved = snapshot(right);
+    for (let k = 0; k < raw.length; k++) {
+      const bad = raw.slice();
+      bad[k] = new Uint32Array(new SharedArrayBuffer(raw[k].byteLength));
+      bad[k].set(raw[k]);
+      assert.throws(() => run(right, bad));
+      assert.deepEqual(snapshot(right), saved);
+    }
+    // Both prompts alias, and the head index is also the first edit ID.
+    // The pair is reversed on the same input so this proposal must fail.
+    const same = raw[0];
+    const reference = run(left, [same, same.slice(), same.slice(0, 1)]);
+    const view = new Uint32Array(wasm.memory.buffer, ptr, same.length);
+    view.set(same);
+    assert.equal(run(right, [view, view.subarray(), view.subarray(0, 1)]), reference);
+    assert.equal(JSON.parse(reference).accepted, false);
+    assert.deepEqual(snapshot(right), saved);
+    const expected = run(left, raw);
+    let at = ptr;
+    const wrapped = raw.map(x => {
+      const view = new Uint32Array(wasm.memory.buffer, at, x.length);
+      view.set(x);
+      at += x.byteLength;
+      return view;
+    });
+    const report = run(right, wrapped);
+    assert.equal(report, expected);
+    assert.equal(JSON.parse(report).accepted, true);
+    assert.deepEqual(snapshot(left), snapshot(right));
+  } finally {
+    left.free(); right.free(); tiny.free();
+  }
 } finally {
   wasm.__wbindgen_free(ptr, size, 4);
   model.free();
