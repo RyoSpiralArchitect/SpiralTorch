@@ -307,7 +307,9 @@ pub struct NativeCausalLm {
 mod bound_role;
 #[path = "causal_lm/wave_attention.rs"]
 mod wave_attention;
-pub use wave_attention::{CausalLmWaveAtlas, CausalLmWaveGradient, NativeCausalLmWaveAttention};
+pub use wave_attention::{
+    CausalLmWaveAtlas, CausalLmWaveGradient, NativeCausalLmWaveAttention, NativeCausalLmWaveContext,
+};
 #[path = "causal_lm/lm_router.rs"]
 mod lm_router;
 pub use lm_router::{CausalLmRouterLoss, ProjectedQueryContext};

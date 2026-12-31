@@ -4,6 +4,8 @@ use crate::causal_lm::tests::{artifact, load};
 
 mod atlas;
 mod guard;
+mod prefix;
+mod suffix_atlas;
 
 const IDS: [usize; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const LABELS: [i64; 10] = [-100, -100, -100, -100, 5, -100, -100, 8, 9, 10];

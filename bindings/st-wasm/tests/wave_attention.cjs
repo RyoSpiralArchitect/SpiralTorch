@@ -21,6 +21,20 @@ function snapshot(w) {
 
 const encoding = wasm.encodeCausalPiecesJson(JSON.stringify(r.pieces), 3, -1, .55);
 compare("encoding", encoding, r.encoding);
+for (let i = 0; i < r.pieces.length; i++) {
+  const suffix = wasm.encodeCausalSuffixJson(JSON.stringify(r.pieces), i, 3, -1, .55);
+  assert.deepEqual(suffix, encoding.slice(i * 6));
+}
+for (const bad of [true, -1, 1.5, 2 ** 32, r.pieces.length]) {
+  assert.throws(() => wasm.encodeCausalSuffixJson(JSON.stringify(r.pieces), bad, 3, -1, .55));
+}
+assert.throws(() => wasm.encodeCausalSuffixJson('["","x"]', 1, 1, -1, .55));
+assert.equal(wasm.encodeCausalSuffixJson(JSON.stringify(Array(2049).fill("a")), 2048, 64, -1, .55).length, 128);
+// At width 32 the WASM output cap, not Fourier work, is the tighter one.
+const rowsAtCap = JSON.stringify(Array(4097).fill("a"));
+assert.equal(wasm.encodeCausalSuffixJson(rowsAtCap, 1, 32, -1, .55).length, 262144);
+assert.throws(() => wasm.encodeCausalSuffixJson(JSON.stringify(Array(4098).fill("a")), 1, 32, -1, .55));
+assert.throws(() => wasm.encodeCausalSuffixJson(JSON.stringify(["a".repeat(1 << 20)]), 0, 1, -1, .55));
 const tape = new wasm.Hypergrad(-1, .1, 4, 6);
 tape.accumulateVjp(encoding);
 assert.deepEqual(tape.gradient(), encoding);
@@ -59,6 +73,23 @@ q.free();
 const restore = x => model.restoreWaveAttention(from64(x.bytes), x.id);
 const prompt = ids.slice(0, 5);
 const learner = restore(r.trained);
+assert.throws(() => learner.prefill(Uint32Array.of(1, 2), (1 << 20) + 1));
+const prefix = learner.prefill(Uint32Array.of(1, 2), 1 << 20);
+assert.equal(learner.servingId, r.cache.serving);
+assert.equal(prefix.servingId, learner.servingId);
+assert.deepEqual([prefix.geometrySteps, prefix.qkvSteps], r.cache.steps);
+assert.equal(prefix.cacheValues, r.cache.size);
+assert.equal(prefix.maxCacheValues, 1 << 20);
+const branch = prefix.withSuffix(prompt.slice(2));
+assert.deepEqual(branch.tokenIds, prompt);
+assert.deepEqual(branch.nextLogits(), learner.logits(prompt, 1, prompt.length, true));
+compare("cached", branch.nextLogits(), r.cache.last);
+for (const token of [true, -1, 1.5, 11, 2 ** 32, NaN]) assert.throws(() => prefix.append(token));
+for (const ids of [[], [11], [2, 11]]) assert.throws(() => prefix.withSuffix(Uint32Array.from(ids)));
+assert.throws(() => learner.prefill(prompt, branch.cacheValues - 1));
+assert.deepEqual(prefix.tokenIds, prompt.slice(0, 2));
+const old = branch.nextLogits();
+branch.free();
 for (const edge of r.edges) {
   const base = wasm.NativeCausalLm.fromGpt2(edge.config, from64(edge.weights));
   const test = base.waveAttention(0, r.config);
@@ -99,6 +130,22 @@ assert(!frame.notes.some(s => s.includes("target=") || s.includes("alternative="
 const keys = f => f.metrics.map(m => [m.name, m.district]);
 assert.deepEqual(keys(frame), keys(r.frame));
 compare("frame", frame.metrics.map(m => m.value), r.frame.metrics.map(m => m.value));
+const suffixView = prefix.probeSuffixAtlas(prompt.slice(2), 10, 7);
+const localReport = JSON.parse(suffixView.reportJson());
+const localFrame = JSON.parse(suffixView.frameJson(3));
+assert.deepEqual(localReport.fixed_prefix, {tokens: 2, serving_id: prefix.servingId});
+assert.deepEqual(localReport.fixed_prefix, r.cache.suffix.fixed_prefix);
+assert.deepEqual(localReport.arms.at(-1).contrast, report.arms.at(-1).contrast);
+assert.deepEqual(choices(localReport), choices(r.cache.suffix));
+compare("suffixAtlas", armScalars(localReport), armScalars(r.cache.suffix));
+compare("suffixContributions", localReport.margin_contributions, r.cache.suffix.margin_contributions);
+assert.deepEqual(keys(localFrame), keys(r.cache.suffix_frame));
+assert.deepEqual(localFrame.notes, r.cache.suffix_frame.notes);
+assert(localFrame.metrics.every(m => m.district === "wave_attention_suffix"));
+compare("suffixFrame", localFrame.metrics.map(m => m.value), r.cache.suffix_frame.metrics.map(m => m.value));
+for (const ids of [[], [11], [3, 11]]) {
+  assert.throws(() => prefix.probeSuffixAtlas(Uint32Array.from(ids), 10, 7));
+}
 const pair = learner.indexedGradients(prompt, 10, 7);
 assert.deepEqual(JSON.parse(pair.contrastJson()), report.arms.at(-1).contrast);
 compare("indexedLoss", [pair.objectiveLoss], [r.binary.objective_loss]);
@@ -108,6 +155,7 @@ pair.free();
 for (const bad of [false, 0, NaN, 1e-50, 1e-9]) assert.throws(() => view.frameJson(bad));
 for (const [t, a] of [[7, 7], [10, 11], [true, 7], [-1, 7], [1.5, 2], [2 ** 32, 7], [1, 2 ** 32]]) {
   assert.throws(() => learner.probeAtlas(prompt, t, a));
+  assert.throws(() => prefix.probeSuffixAtlas(prompt.slice(2), t, a));
   assert.throws(() => learner.indexedGradients(prompt, t, a));
   assert.throws(() => learner.stepIndexedJson(prompt, t, a, .5, .001, 0));
 }
@@ -116,12 +164,22 @@ assert.deepEqual(snapshot(learner), r.trained);
 const binary = JSON.parse(learner.stepIndexedJson(prompt, 10, 7, 2, .001, .01));
 assert.deepEqual(binary.contrast, report.arms.at(-1).contrast);
 assert.deepEqual([binary.geometry_steps, binary.qkv_steps], [2, 3]);
+assert.notEqual(learner.servingId, prefix.servingId);
+const same = prefix.probeSuffixAtlas(prompt.slice(2), 10, 7);
+assert.deepEqual(JSON.parse(same.reportJson()), localReport);
+same.free();
+for (const id of prompt.slice(2)) prefix.append(id);
+assert.deepEqual(prefix.nextLogits(), old);
+prefix.free();
 assert.deepEqual(JSON.parse(view.reportJson()), report);
 compare("indexedUpdate", learner.logits(ids, 2, 5, false), r.binary_logits);
 const indexed = snapshot(learner);
 const indexed_logits = [...learner.logits(prompt, 1, 5, true)];
 view.free();
 learner.free();
+assert.deepEqual(JSON.parse(suffixView.reportJson()), localReport);
+assert.deepEqual(JSON.parse(suffixView.frameJson(3)), localFrame);
+suffixView.free();
 
 const trained = restore(r.trained);
 assert.deepEqual(snapshot(trained), r.trained);

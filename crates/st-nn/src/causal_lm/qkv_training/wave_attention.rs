@@ -12,7 +12,9 @@ mod field;
 mod guard;
 pub use guard::{CausalLmWaveDecision, CausalLmWaveGuard, CausalLmWavePair};
 mod indexed;
+mod prefix;
 pub use atlas::{CausalLmWaveArm, CausalLmWaveAtlas};
+pub use prefix::NativeCausalLmWaveContext;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
@@ -151,12 +153,12 @@ impl NativeCausalLmWaveAttention {
             return Err("wrong wave input length".into());
         }
         let m = &self.qkv.model;
-        let field = self.field(ids, shape)?;
+        let (bias, _) = self.config.field_rows(&self.weights, ids, shape, 0, None)?;
         let hidden = m.routed_hidden(
             shape,
             self.qkv.layer,
             ids,
-            decoder::PairBias::Fixed(Some(field.bias.data())),
+            decoder::PairBias::Fixed(Some(bias.data())),
             None,
         )?;
         m.logits_from_hidden(hidden, shape, last_only)

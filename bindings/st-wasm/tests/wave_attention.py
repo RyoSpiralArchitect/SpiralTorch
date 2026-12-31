@@ -67,7 +67,15 @@ def make():
     for gap in (103, 104, 800):
         meta, data = fixture["fixture"](constant_logits=[gap] + [0.] * 10, raw_weights=True)
         edges.append(dict(gap=gap, config=meta, weights=base64.b64encode(data).decode("ascii")))
-    return dict(model=model_json, weights=base64.b64encode(raw).decode("ascii"), edges=edges, guarded=guard_cases(),
+    prefix = wave.prefill(IDS[:2])
+    branch = prefix.with_suffix(IDS[2:5])
+    assert branch.logits_f32le() == wave.logits_f32le(IDS[:5], [1, 5])
+    probe_suffix = prefix.probe_suffix_atlas(IDS[2:5], 10, 7)
+    cache = dict(serving=wave.serving_id, size=prefix.cache_values,
+                 suffix=json.loads(probe_suffix.report_json()),
+                 suffix_frame=json.loads(probe_suffix.frame_json(3.)),
+                 steps=[prefix.geometry_steps, prefix.qkv_steps], last=floats(branch.logits_f32le()))
+    return dict(cache=cache, model=model_json, weights=base64.b64encode(raw).decode("ascii"), edges=edges, guarded=guard_cases(),
                 ids=IDS, labels=LABELS, config=config, coeffs=coeffs, pieces=pieces,
                 encoding=floats(encoding.to_f32le_bytes()), qkv=snapshot(qkv),
                 initial=initial, trained=snapshot(wave), report=report,

@@ -48,8 +48,46 @@ The constructor forks the QKV optimizer, including its moments, and leaves
 the source unchanged. The dictionary needs the **context** IDs only. The final
 target, 4, is never fed to the encoder here. Windows are row-major; labels
 are unshifted. Masking a label changes the loss, not the available history.
-Use `last_only=False` for all positions. This API computes the full prefix:
-a standard KV cache does not include wave history.
+Use `last_only=False` for all positions. `logits_f32le` on a learner computes
+the full prefix. For incremental inference use the **wave** context below,
+not the underlying QKV projection: a plain cache has no wave history.
+
+## Continue a Learned Prefix
+
+The context freezes the deployed QKV matrix, adapters, wave coefficients
+and dictionary. Continue one branch without changing the others:
+
+```python
+prefix = resume.prefill([1, 2], max_cache_values=1 << 24)
+assert isinstance(prefix, st.NativeCausalLmWaveContext)
+assert prefix.serving_id == resume.serving_id
+branch = prefix.with_suffix([3])
+assert branch.token_ids == [1, 2, 3] and prefix.token_ids == [1, 2]
+assert branch.logits_f32le() == resume.logits_f32le([1, 2, 3], [1, 3])
+prefix.append(3)  # advance in place only after a successful decode
+assert branch.logits_f32le() == prefix.logits_f32le()
+```
+
+Only the new queries need new pair scores. Each still compares with all
+visible keys. With the wave or product channel enabled, the encoder checks
+the **expanded** text of the entire prefix and suffix against the 1 MiB
+UTF-8 budget, but runs the Fourier transform only for the suffix. An
+index-only field still checks every ID and the dictionary size, not the
+expanded text size. Branching copies history and reuses old coordinates;
+this is not constant time per token.
+The history budget counts f32 values, not bytes: in addition to the native
+decoder cache, a wave or product channel costs `2 * window` values per
+position. An index-only field stores no wave coordinates. The budget excludes
+the frozen model, dictionary, token IDs, output logits and temporary buffers.
+It is a per-branch limit, not a cap on all branches combined.
+
+`serving_id` identifies the forward map, not the training checkpoint:
+optimizer moments and update clocks are not part of this ID. Read the
+snapshot's `geometry_steps` and `qkv_steps` separately. After training,
+existing branches stay on their original snapshot. Call `prefill` again
+for the new weights. To resume training use the learner checkpoint, not a
+context. All appended IDs need dictionary entries, even if they were
+previously used only as labels.
 
 ## What Changes
 
@@ -83,8 +121,11 @@ clock. Both candidates must pass validation before they can commit.
 
 Dictionary: up to 65,536 distinct in-vocabulary IDs, nonempty pieces,
 1 MiB total UTF-8, 8 MiB configuration JSON. The window is 1 to 64.
-The expanded text, DFT work, pair distances, atlas volume and model context
-have separate limits. Oversized requests fail instead of truncating.
+Expanded wave text, DFT work, pair distances, atlas volume and model context
+have separate limits. The distance budget uses a conservative rectangle
+(new queries by all keys), not the smaller causal triangle. A whole prefill
+can exceed that estimate when appending the same tokens in groups fits.
+Oversized requests fail instead of truncating.
 
 ## Edit One Pair, Watch Another
 
@@ -149,6 +190,56 @@ The model's pair budget includes the shared prefix once and the remaining
 layers once per arm. The logit budget counts all arms. Probing also caps
 the vocabulary at 1,048,576 entries.
 
+## What Changed on the Last Words?
+
+Compare a full-prompt intervention with one that holds earlier K/V fixed:
+
+```python
+history = resume.prefill([1, 2])
+whole = json.loads(resume.probe_atlas([1, 2, 3], 4, 5).report_json())
+probe = history.probe_suffix_atlas([3], 4, 5)
+local = json.loads(probe.report_json())
+assert local["fixed_prefix"] == {"tokens": 2, "serving_id": resume.serving_id}
+assert local["arms"][-1]["contrast"] == whole["arms"][-1]["contrast"]
+assert history.token_ids == [1, 2]
+print(whole["margin_contributions"], local["margin_contributions"])
+```
+
+In Rust use `context.probe_suffix_atlas(&[3], 4, 5)?`; in WASM use
+`context.probeSuffixAtlas(Uint32Array.of(3), 4, 5)`. The suffix must be
+nonempty. Neither candidate is appended. The probe leaves the cache and
+training state untouched. It reads the **snapshot**, even after the learner
+has moved; compare with the whole prompt only at the same serving ID.
+
+The last arm is the ordinary continuation. Mask zero removes scores only
+from the **new query rows**, including their attention to old keys. Later
+blocks may already carry effects of the original scores in their cached
+values. That is why the two zero arms, and thus their relative margins,
+can differ. Subtracting these attributions is not an isolated causal
+estimate of a past word's effect.
+
+The suffix atlas shares the new feature rows across arms and charges every
+arm for all decoder layers on the new queries. It never needs a square
+score matrix for the old prefix. It reports its own
+`wave_attention_suffix` metrics and a note with prefix length and serving
+ID, not token IDs. The full-prompt report has no `fixed_prefix` field.
+
+Try [the two-block memory example](../../bindings/st-py/examples/native_wave_history.py):
+
+```bash
+python bindings/st-py/examples/native_wave_history.py
+```
+
+Block 0 writes a signed value and block 1 reads it. One geometry step at
+fixed QKV changes the balanced question's answer from 7 to 6. The whole
+margin changes by about +0.657, but toggling only the last row has zero
+effect. With the very same query embedding and a different Z index, the
+whole effect stays positive (about +0.211) while the last-row effect is
+negative (about -0.446). The example checks the balanced case against
+a scalar derivation, independent of the attention and wave implementations.
+The two prefix waves deliberately coincide, so index and interaction are
+indistinguishable there. This is a mechanism check, not an accuracy claim.
+
 ## Try a Head-Scoped Edit
 
 From a source checkout with its native Python extension, run
@@ -205,8 +296,19 @@ Pass all three arrays as `Uint32Array` and specify all bounds explicitly.
 
 Rust: `st_nn::causal_lm::NativeCausalLmWaveAttention`, with
 `CausalLmWaveConfig` and `NativeCausalLmQkvAdamW`.
-The tensor-level entry points are `encode_causal_pieces`, `accumulate_vjp`
-and `apply_projected`. In Python the tape is named `st.Hypergrad`.
+Call `prefill` for a `NativeCausalLmWaveContext` and read `logit_values()`.
+The tensor-level entry points are `encode_causal_pieces`, `encode_causal_suffix`,
+`accumulate_vjp` and `apply_projected`. In Python the tape is named `st.Hypergrad`.
+
+To work without a decoder, call
+`st.LanguageWaveEncoder(-1.0, 0.55).encode_causal_suffix(["a", "b", "ab"], 2, 3)`
+or `encodeCausalSuffixJson('["a","b","ab"]', 2, 3, -1, .55)` in WASM.
+Pass the **complete** piece list and a zero-based starting piece index.
+The result contains only new rows (one row of six f32 values here), with
+the preceding scalar history still available. The UTF-8 input limit applies
+to all the text, but only returned rows consume the Fourier work budget.
+The WASM entry point also caps the **entire JSON string** at 1 MiB,
+including quotes and delimiters, and the output at 262,144 f32 values.
 
 WASM with `nn`: `model.waveAttention(layer, configJson, coefficients?)`,
 or `model.waveAttentionFromQkv(payload, id, configJson, coefficients?)`.
@@ -217,6 +319,14 @@ WASM objects after use. Use `probeAtlas(ids, target, rival)` with
 `reportJson()` or `frameJson(time)`, `indexedGradients` with `contrastJson()`,
 and `stepIndexedJson(ids, target, rival, geometryRate, qkvRate, weightDecay)`
 for the same contrast workflow.
+
+In WASM use `wave.prefill(Uint32Array.of(1, 2), 1 << 20)`, then
+`prefix.withSuffix(Uint32Array.of(3))` or `prefix.append(3)`.
+The explicit WASM limit is at most `1 << 20` f32 values, lower than
+the native Python default of `1 << 24`.
+`nextLogits()` returns a copy. Inspect `servingId`, `tokenIds`,
+`geometrySteps`, `qkvSteps`, `cacheValues` and `maxCacheValues` on the context.
+Free each branch separately, including the original prefix.
 
 Preserve the expected ID separately from the bytes
 and restore against the matching base. Snapshots carry the dictionary and
