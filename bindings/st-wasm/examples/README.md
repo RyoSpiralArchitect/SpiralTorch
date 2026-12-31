@@ -31,6 +31,32 @@ Only the control prompt is protected. This decoder was deliberately built
 to exhibit interference; this is a mechanism test, not a language benchmark.
 See the [shared Rust/Python/WASM contract](../../../docs/python/native-wave-attention.md).
 
+## Wave Memory: which queries teach the model?
+
+After the same web build, open [the two-block instrument](wave-memory/index.html)
+at [localhost](http://127.0.0.1:8080/examples/wave-memory/). Set the question,
+the query rows to learn from, a protected input and the learning rate. Each
+choice starts from the same zero coefficients. Switching the displayed
+column does not change the proposal. The chart spans −2 to +2; the center
+is zero, and only the horizontal position of a dot encodes its gradient.
+
+The guard measures both prompts with the shared weights. A rejected
+candidate is never used to measure the deployed state. The two Atlas
+panels test different interventions: recomputing the full prompt versus
+keeping the deployed prefix fixed. Neither is a quality benchmark. Rates
+are fixed across query selections, **not** the update length.
+
+```sh
+node bindings/st-wasm/tests/wave_memory.mjs bindings/st-wasm/pkg
+# Optional: with the matching native Python extension installed
+node bindings/st-wasm/tests/wave_memory.mjs bindings/st-wasm/pkg | python3 bindings/st-wasm/tests/wave_memory.py
+```
+
+The second check compares the exact starting tensor bytes, 48 conditions,
+both readouts and all eight column masks with the
+[Python fixture](../../st-py/examples/native_wave_history.py). Use the
+normal Python interpreter without `-O`, which would disable assertions.
+
 ## Quickstart (recommended)
 
 From the repo root:

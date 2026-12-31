@@ -129,6 +129,13 @@ fn controls(
 }
 
 fn gradient(py: Python<'_>, g: st_nn::causal_lm::CausalLmWaveGradient) -> PyResult<Py<PyAny>> {
+    Ok(gradient_dict(py, g)?.into_any().unbind())
+}
+
+fn gradient_dict(
+    py: Python<'_>,
+    g: st_nn::causal_lm::CausalLmWaveGradient,
+) -> PyResult<Bound<'_, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("objective_loss", g.objective_loss)?;
     out.set_item("target_tokens", g.target_tokens)?;
@@ -142,7 +149,7 @@ fn gradient(py: Python<'_>, g: st_nn::causal_lm::CausalLmWaveGradient) -> PyResu
             crate::json::json_to_py(py, &serde_json::to_value(contrast).map_err(error)?)?,
         )?;
     }
-    Ok(out.into_any().unbind())
+    Ok(out)
 }
 
 #[pyclass(name = "CausalLmWaveAtlas", module = "spiraltorch", frozen)]
@@ -399,6 +406,54 @@ impl PyWaveAttention {
         gradient(py, g)
     }
 
+    /// Full gradient and consecutive query spans in a single decoder backward pass.
+    fn indexed_partition_gradients(
+        &self,
+        py: Python<'_>,
+        ids: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        alternative: &Bound<'_, PyAny>,
+        row_ends: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
+        let n = sequence_len(row_ends)?;
+        if n == 0 || n > ids.len() {
+            return Err(error("expected a nonempty partition of the query rows"));
+        }
+        let ends = tokens(row_ends, n)?;
+        let g = py
+            .detach(|| {
+                self.inner
+                    .indexed_partition_gradients(&ids, target, alternative, &ends)
+            })
+            .map_err(error)?;
+        let out = gradient_dict(py, g.full)?;
+        out.set_item("row_ends", g.row_ends)?;
+        out.set_item("span_geometry_gradients", g.span_geometry)?;
+        Ok(out.into_any().unbind())
+    }
+
+    /// Restrict only geometry credit. QKV, contrast and loss remain whole-prompt.
+    fn indexed_row_gradients(
+        &self,
+        py: Python<'_>,
+        ids: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        alternative: &Bound<'_, PyAny>,
+        row_start: &Bound<'_, PyAny>,
+        row_end: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let rows = dimension(row_start)?..dimension(row_end)?;
+        let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
+        let g = py
+            .detach(|| {
+                self.inner
+                    .indexed_row_gradients(&ids, target, alternative, rows)
+            })
+            .map_err(error)?;
+        gradient(py, g)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(ids, target, alternative, *, geometry_rate, qkv_rate, weight_decay=None))]
     fn step_indexed(
@@ -424,7 +479,8 @@ impl PyWaveAttention {
 
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(ids, target, alternative, control_ids, control_target, control_alternative, *,
-                     heads, geometry_rate, min_gain=None, max_margin_drop=None, max_fisher_rao=None))]
+                     heads, geometry_rate, min_gain=None, max_margin_drop=None, max_fisher_rao=None,
+                     row_start=None, row_end=None))]
     fn step_guarded_indexed(
         &mut self,
         py: Python<'_>,
@@ -439,6 +495,8 @@ impl PyWaveAttention {
         min_gain: Option<&Bound<'_, PyAny>>,
         max_margin_drop: Option<&Bound<'_, PyAny>>,
         max_fisher_rao: Option<&Bound<'_, PyAny>>,
+        row_start: Option<&Bound<'_, PyAny>>,
+        row_end: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let n = sequence_len(heads)?;
         if !(1..=self.inner.head_count()).contains(&n) {
@@ -469,10 +527,27 @@ impl PyWaveAttention {
             target: dimension(control_target)?,
             alternative: dimension(control_alternative)?,
         };
-        let report = py
-            .detach(|| self.inner.step_guarded_indexed(edit, control, policy))
-            .map_err(error)?;
-        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+        let rows = Wave::checked_credit_rows(
+            ids.len(),
+            row_start.map(dimension).transpose()?,
+            row_end.map(dimension).transpose()?,
+        )
+        .map_err(error)?;
+        let value = if let Some(rows) = rows {
+            let report = py
+                .detach(|| {
+                    self.inner
+                        .step_guarded_indexed_rows(edit, control, policy, rows)
+                })
+                .map_err(error)?;
+            serde_json::to_value(report)
+        } else {
+            let report = py
+                .detach(|| self.inner.step_guarded_indexed(edit, control, policy))
+                .map_err(error)?;
+            serde_json::to_value(report)
+        };
+        crate::json::json_to_py(py, &value.map_err(error)?)
     }
 
     fn checkpoint_with_id<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, String)> {

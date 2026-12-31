@@ -277,6 +277,21 @@ impl NativeCausalLmWaveAttention {
 }
 
 impl Field {
+    /// Keep the score values everywhere; restrict only their derivative
+    /// with respect to the three shared coefficients. The kernel consumes
+    /// the feature tape separately from the forward and Q/K/V score bias.
+    pub(super) fn restrict_credit(&mut self, rows: std::ops::Range<usize>) -> CausalLmResult<()> {
+        let [b, t] = self.shape;
+        if b != 1 || self.first_query != 0 || rows.is_empty() || rows.end > t {
+            return Err("expected nonempty query rows inside one indexed prompt".into());
+        }
+        let stride = t * 3;
+        let x = self.features.data_mut();
+        x[..rows.start * stride].fill(0.);
+        x[rows.end * stride..].fill(0.);
+        Ok(())
+    }
+
     // The feature tape and score rectangle have the same query origin.
     // Keeping it on the tape avoids treating suffix row 0 as position 0.
     pub(super) fn reweight(

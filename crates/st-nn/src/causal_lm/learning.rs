@@ -167,6 +167,7 @@ pub(super) enum DecoderTarget<'a> {
         bias: &'a [f32],
         features: &'a [f32],
         geometry: &'a mut Option<Vec<f32>>,
+        partition: Option<(&'a [usize], &'a mut Vec<f32>)>,
         weight: &'a mut Option<Tensor>,
     },
     Router(
@@ -891,12 +892,24 @@ impl NativeCausalLm {
                 bias,
                 features,
                 geometry,
+                partition,
                 ..
             } if index == first_layer => {
-                let (direct, gradient) =
-                    st_kernel_contracts::attention::linear_pair_attention_vjp_reference::<3>(
-                        spec, query, key, value, bias, features, &d_heads, lag,
+                use st_kernel_contracts::attention::{
+                    linear_pair_attention_partition_vjp_reference,
+                    linear_pair_attention_vjp_reference,
+                };
+                let (direct, gradient) = if let Some((ends, spans)) = partition {
+                    let (direct, credit) = linear_pair_attention_partition_vjp_reference::<3>(
+                        spec, query, key, value, bias, features, &d_heads, lag, ends,
                     )?;
+                    **spans = credit.by_span;
+                    (direct, credit.total)
+                } else {
+                    linear_pair_attention_vjp_reference::<3>(
+                        spec, query, key, value, bias, features, &d_heads, lag,
+                    )?
+                };
                 **geometry = Some(gradient);
                 direct
             }

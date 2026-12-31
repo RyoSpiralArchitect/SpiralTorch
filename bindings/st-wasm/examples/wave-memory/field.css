@@ -1,0 +1,171 @@
+:root {
+  --paper: #f7f5ea;
+  --ink: #143937;
+  --teal: #00665d;
+  --line: #b7c8bb;
+  --panel: #092f30;
+  --mint: #bcf6c6;
+  --orange: #ad3b1b;
+  --serif: "Iowan Old Style", "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", Georgia, serif;
+  --mono: "SFMono-Regular", Menlo, "Cascadia Mono", monospace;
+  color: var(--ink);
+  background: var(--paper);
+  font: 16px/1.65 "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  background: radial-gradient(ellipse at 87% 1%, #c4dfc278, transparent 39%),
+              radial-gradient(circle, #183d3620 .55px, transparent .7px) 0 0/7px 7px;
+}
+header, main, footer { width: min(1160px, 91%); margin: auto }
+header, footer, .intro, .title-line, .brand, .stamp, .pegs, #outcome {
+  display: flex; align-items: center; gap: 1rem; justify-content: space-between;
+}
+header { padding: 1.15rem 0; border-bottom: 1px solid var(--ink) }
+.brand { font: bold 1.4rem var(--serif); letter-spacing: -.05em; gap: .55rem }
+.brand svg { color: var(--teal) }
+.code, .eyebrow, #health, .pegs, .lane output, .rate span, dd, td, footer {
+  font: .81rem/1.5 var(--mono);
+}
+.series { margin-right: auto; padding-left: 1rem; border-left: 1px solid var(--line); letter-spacing: .12em }
+#health { display: flex; align-items: center; gap: .5rem; color: var(--teal) }
+#health::before { content: ""; height: 7px; width: 7px; border-radius: 100%; background: currentColor }
+#failure { color: var(--orange); overflow-wrap: anywhere }
+h1, h2, p, dl, dd { margin: 0 }
+h1, .readout h2 { font-family: var(--serif); line-height: 1.25; font-weight: 600 }
+h1 { font-size: clamp(2.6rem, 5vw, 4.65rem); letter-spacing: .03em }
+h2 { font-size: 1.15rem }
+.eyebrow { color: var(--teal); margin-bottom: .6rem; letter-spacing: .14em; font-size: .72rem }
+.intro { padding: 2.45rem 0 2.2rem; align-items: flex-end }
+.intro > p { font-size: .95rem; line-height: 1.95; max-width: 39em; padding-right: 1.6rem }
+.bench { display: grid; grid-template-columns: minmax(316px, 32%) minmax(0, 1fr); gap: 1.7rem }
+form, fieldset { margin: 0; padding: 0; border: 0; min-width: 0 }
+#controls { display: grid; gap: 1rem; padding: .5rem 0 }
+#controls > p, .note { color: #42615b; font-size: .8rem }
+legend { padding: 0; font-size: .88rem; font-weight: 600; margin-bottom: .45rem }
+legend span { margin-left: .4rem; font: .78rem var(--mono); color: var(--teal) }
+button, summary { cursor: pointer; color: var(--teal); font: inherit }
+button { font-size: .8rem; background: transparent; padding: .5rem 0; border: 0; text-decoration: underline; text-underline-offset: .22em }
+.choices { display: flex; border: 1px solid var(--line); border-radius: 7px; padding: 3px; gap: 3px; background: #ffffff55 }
+label { cursor: pointer; flex: 1; position: relative; text-align: center; font-size: .86rem }
+label input { position: absolute; width: 1px; height: 1px; opacity: 0 }
+label span { display: block; border-radius: 4px; padding: .48rem .2rem; line-height: 1.5 }
+label:hover span { background: #18433e15 }
+input:checked + span { background: var(--teal); color: white; font-weight: 600 }
+input:focus-visible + span, summary:focus-visible, button:focus-visible { outline: 3px solid #de781a; outline-offset: 3px }
+.scope {
+  color: #f6f7e9; border-radius: 12px; padding: clamp(1.3rem, 2.6vw, 2rem);
+  background: radial-gradient(ellipse at 55% 60%, #1c524c66, transparent 64%), var(--panel);
+  display: flex; flex-direction: column; min-width: 0; gap: .8rem;
+}
+.scope .choices { border-color: #749c91; background: transparent }
+.scope label { min-width: 4.1rem; font: .84rem var(--mono) }
+.scope label:hover span { background: #ffffff20 }
+.scope input:checked + span { background: var(--mint); color: var(--panel) }
+.description { font-size: .8rem; color: #c9ded6 }
+.description b { color: var(--mint) }
+#plot { display: grid; flex: 1; min-height: 12.3rem; padding: .5rem 0 }
+.lane { display: grid; align-items: center; grid-template-columns: 3.4rem minmax(0, 1fr) 6.4rem; font-size: .87rem; gap: .75rem; color: #b2d8d1 }
+.lane output { font-size: .95rem; justify-self: end; letter-spacing: -.025em }
+.lane[data-active="true"] { color: var(--mint); font-weight: 700 }
+.lane[data-active="true"] .row::before { content: ""; display: inline-block; width: 5px; height: 5px; background: currentColor; border-radius: 50%; vertical-align: .2em; margin-right: .4rem }
+.lane svg { display: block; width: 100%; height: 100%; overflow: visible }
+.zero { height: 100%; position: relative; min-width: 0;
+  background: repeating-linear-gradient(90deg, #c8f3e414 0 1px, transparent 1px 5%),
+              linear-gradient(90deg,transparent 49.87%,#c4f5d38c 49.87% 50.13%,transparent 50.13%);
+}
+.zero::after { content: ""; border-top: 1px dashed #d1f6e936; width: 100%; left: 0; top: 50%; position: absolute }
+.marker { position: absolute; top: 50%; width: .56rem; height: .56rem; border-radius: 50%; background: currentColor; transform: translate(-50%, -50%) }
+.lane[data-active="true"] .marker { box-shadow: 0 0 0 5px #b3ffcc2e,0 0 15px #b3ffccaa }
+#interpretation { font-size: .88rem; line-height: 1.7; min-height: 3.4em }
+.pegs { border-top: 1px solid #558784; padding-top: .9rem; color: #d3ebe2 }
+.pegs strong { color: var(--mint); font-size: 1rem }
+#outcome { margin: 1.65rem 0 0; padding: 1.6rem 0; border-top: 1px solid var(--ink); border-bottom: 1px solid var(--ink); gap: 1.5rem }
+#verdict { border-radius: 50%; width: 4.25rem; height: 4.25rem; display: grid; place-items: center; flex: none; background: #d3efc9; border: 1px solid var(--teal); color: var(--teal); font-weight: bold }
+#outcome[data-live="false"] #verdict { color: var(--orange); background: #f7e1cf; border-color: var(--orange) }
+.stamp { justify-content: flex-start }
+#winner { font-size: 1.45rem; line-height: 1.45 }
+#reason { margin-top: .2rem; font-size: .85rem }
+dl { display: grid; grid-template-columns: repeat(3, 1fr); min-width: max(42%, 23rem) }
+dl div { padding-left: 1.1rem; border-left: 1px solid var(--line) }
+dt { font-size: .8rem; color: #355a57 }
+dd { font-size: clamp(.94rem, 1.6vw, 1.25rem); padding-top: .3rem }
+dd#actual { font-weight: bold; color: var(--teal) }
+.readout { padding-top: 3.2rem }
+.readout h2 { font-size: clamp(1.45rem, 3vw, 2.25rem); margin-bottom: 1.1rem; text-wrap: balance }
+.readout p:not([class]), details p { font-size: .91rem; line-height: 1.95 }
+#readings, #tables { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 2rem; margin: 1.7rem 0 1rem }
+.read { padding: 1rem 0; border-top: 2px solid var(--teal) }
+.read h3, caption { text-align: left; font-size: 1rem; margin: 0 0 .75rem; font-weight: 600 }
+.read h3 span { float: right; font: .9rem var(--mono); color: var(--teal) }
+.measure { display: grid; align-items: center; grid-template-columns: 6rem 1fr 5.3rem; gap: .6rem; padding: .3rem 0; font-size: .84rem }
+.measure output { text-align: right; font: .9rem var(--mono) }
+.scale { height: 1.45rem; position: relative; background: linear-gradient(90deg, transparent calc(50% - .5px), #70877c calc(50% - .5px) calc(50% + .5px), transparent calc(50% + .5px)), #163c3410 }
+.scale i { display: block; position: absolute; top: .35rem; bottom: .35rem; background: var(--teal) }
+.scale .neg { background: var(--orange) }
+details { margin: 2rem 0; border-top: 1px solid var(--line); padding-top: 1.15rem }
+summary { font-weight: 600 }
+details p { margin-top: 1rem; max-width: 62rem }
+table { width: 100%; border-collapse: collapse }
+td, th { text-align: right; font-size: .85rem; padding: .4rem; border-bottom: 1px solid var(--line) }
+tbody th, th:first-child { text-align: left; font-weight: 500 }
+th { white-space: nowrap }
+footer { border-top: 1px solid var(--line); padding: 1rem 0 2rem; font-size: .73rem }
+@media (max-width: 990px) {
+  .intro > p { font-size: .85rem; max-width: 48%; padding: 0 }
+  .wide { display: none }
+  .scope .title-line { align-items: flex-start; flex-direction: column; gap: .6rem }
+  .lane { gap: .45rem; grid-template-columns: 3rem minmax(0,1fr) 5rem }
+  .lane output { font-size: .81rem }
+  #outcome { display: grid; grid-template-columns: 1fr }
+  dl { min-width: 0 }
+  #tables, #readings { gap: 1.2rem }
+}
+@media (max-width: 800px) {
+  .bench { grid-template-columns: 1fr; gap: 1.2rem }
+  #controls { grid-template-columns: 1fr 1fr; column-gap: 1.2rem; row-gap: .85rem }
+  #controls .title-line, #controls p { grid-column: 1/-1 }
+  .scope .title-line { align-items: center; flex-direction: row }
+  .intro { padding: 2rem 0 1rem }
+  #tables, #readings { grid-template-columns: 1fr; gap: .8rem }
+  .series { display: none }
+}
+@media (max-width: 620px) {
+  .intro { flex-direction: column; align-items: flex-start; gap: .75rem }
+  .intro > p { max-width: none }
+  .brand { font-size: 1.2rem }
+  .brand svg { width: 30px }
+  #health { font-size: .71rem }
+  #controls { grid-template-columns: 1fr; gap: .7rem }
+  #controls > p { font-size: .75rem }
+  legend { margin-bottom: .28rem }
+  .scope { gap: .65rem; padding: 1.05rem }
+  .scope .title-line { align-items: flex-start; flex-direction: column }
+  .scope .choices { width: 100% }
+  .scope label { min-width: 0 }
+  .lane { font-size: .8rem }
+  .lane output { font-size: .78rem }
+  .pegs { font-size: .73rem; gap: .45rem }
+  .pegs strong { font-size: .86rem }
+  #plot { min-height: 10.6rem }
+  #outcome { margin-top: 1.1rem; gap: 1rem; padding: 1.2rem 0 }
+  #verdict { width: 3.2rem; height: 3.2rem; font-size: .9rem }
+  #winner { font-size: 1.22rem }
+  #reason { font-size: .78rem }
+  dl div { padding-left: .5rem }
+  dt { font-size: .73rem }
+  dd { font-size: clamp(.77rem, 3.4vw, .94rem) }
+  .readout { padding-top: 2.25rem }
+  .measure { grid-template-columns: 5.3rem 1fr 4.8rem; gap: .4rem; font-size: .77rem }
+  .measure output { font-size: .82rem }
+  td, th { font-size: .77rem; padding: .36rem .18rem }
+  footer { flex-direction: column; align-items: flex-start; gap: .3rem }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .scope, .stamp { animation: reveal .5s ease both }
+  .lane svg { animation: draw .35s ease both; transform-origin: center }
+  @keyframes reveal { from { opacity: 0; transform: translateY(6px) } }
+  @keyframes draw { from { transform: scaleX(0) } }
+}

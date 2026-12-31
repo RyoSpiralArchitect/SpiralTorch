@@ -8,6 +8,9 @@ use st_tensor::{AmegaHypergrad, LanguageWaveEncoder, OpenCartesianTopos, ToposAt
 
 mod atlas;
 mod checkpoint;
+mod credit;
+use credit::QueryCredit;
+pub use credit::{CausalLmWavePartitionGradient, CausalLmWaveRowDecision};
 mod field;
 mod guard;
 pub use guard::{CausalLmWaveDecision, CausalLmWaveGuard, CausalLmWavePair};
@@ -180,16 +183,25 @@ impl NativeCausalLmWaveAttention {
         objective.validate()?;
         let m = &self.qkv.model;
         let prepared = m.prepare_objective(windows, shape, labels, objective)?;
-        self.pullback(prepared, None)
+        self.pullback(prepared, None, QueryCredit::All)
     }
 
     fn pullback(
         &self,
         prepared: objective::PreparedCausalWindow,
         pair: Option<[usize; 2]>,
+        credit: QueryCredit<'_>,
     ) -> CausalLmResult<CausalLmWaveGradient> {
         let m = &self.qkv.model;
-        let field = self.field(&prepared.input, prepared.shape)?;
+        let mut field = self.field(&prepared.input, prepared.shape)?;
+        let partition = match credit {
+            QueryCredit::All => None,
+            QueryCredit::Span(rows) => {
+                field.restrict_credit(rows)?;
+                None
+            }
+            QueryCredit::Partition(ends, spans) => Some((ends, spans)),
+        };
         let bias = field.bias.data();
         let mut saved = Vec::new();
         let hidden = m.routed_hidden(
@@ -226,6 +238,7 @@ impl NativeCausalLmWaveAttention {
             learning::DecoderTarget::WaveQkv {
                 bias,
                 features: field.features.data(),
+                partition,
                 geometry: &mut geometry,
                 weight: &mut weight,
             },
