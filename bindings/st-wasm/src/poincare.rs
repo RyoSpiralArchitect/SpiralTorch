@@ -71,6 +71,29 @@ pub fn encode_causal_pieces_json(
     curvature: Number,
     temperature: Number,
 ) -> Result<Vec<f32>, JsValue> {
+    causal_rows(pieces, 0, window, curvature, temperature)
+}
+
+/// The same chart coordinates as a full encode, for rows starting at start.
+#[wasm_bindgen(js_name=encodeCausalSuffixJson)]
+pub fn encode_causal_suffix_json(
+    pieces: &js_sys::JsString,
+    start: Number,
+    window: Number,
+    curvature: Number,
+    temperature: Number,
+) -> Result<Vec<f32>, JsValue> {
+    let start = js_u32(&start, "first wave piece")? as usize;
+    causal_rows(pieces, start, window, curvature, temperature)
+}
+
+fn causal_rows(
+    pieces: &js_sys::JsString,
+    start: usize,
+    window: Number,
+    curvature: Number,
+    temperature: Number,
+) -> Result<Vec<f32>, JsValue> {
     let window = js_u32(&window, "wave window")? as usize;
     let encoder = LanguageWaveEncoder::new(
         scalar(&curvature, "curvature")?,
@@ -82,7 +105,9 @@ pub fn encode_causal_pieces_json(
         LanguageWaveEncoder::MAX_CAUSAL_BYTES as u64,
         "wave pieces",
     )?;
-    if !(1..=LanguageWaveEncoder::MAX_CAUSAL_WINDOW).contains(&window) {
+    if start >= LanguageWaveEncoder::MAX_CAUSAL_BYTES
+        || !(1..=LanguageWaveEncoder::MAX_CAUSAL_WINDOW).contains(&window)
+    {
         return Err(js_error("wave matrix exceeds WASM budget"));
     }
     use serde::de::{Deserializer, Error, SeqAccess, Visitor};
@@ -106,10 +131,11 @@ pub fn encode_causal_pieces_json(
     let rows = (MAX_CELLS / (2 * window))
         .min(LanguageWaveEncoder::MAX_CAUSAL_DFT_WORK / (window * window));
     let mut de = serde_json::Deserializer::from_str(&raw);
-    let values = de.deserialize_seq(BoundedPieces(rows)).map_err(js_error)?;
+    let limit = (start + rows).min(LanguageWaveEncoder::MAX_CAUSAL_BYTES);
+    let values = de.deserialize_seq(BoundedPieces(limit)).map_err(js_error)?;
     de.end().map_err(js_error)?;
     encoder
-        .encode_causal_pieces(&values, window)
+        .encode_causal_suffix(&values, start, window)
         .map(|x| x.data().to_vec())
         .map_err(js_error)
 }

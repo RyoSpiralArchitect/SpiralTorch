@@ -130,6 +130,21 @@ pub(super) fn load() -> NativeCausalLm {
     .unwrap()
 }
 
+pub(super) fn load_long_wave_fixture(positions: usize) -> NativeCausalLm {
+    let mut cfg = config();
+    cfg["n_positions"] = json!(positions);
+    let mut weights = parameters();
+    let (shape, values) = weights.get_mut("wpe.weight").unwrap();
+    shape[0] = positions;
+    values.resize(positions * shape[1], 0.);
+    NativeCausalLm::from_gpt2_json(
+        &serde_json::to_vec(&cfg).unwrap(),
+        &archive(&weights),
+        Default::default(),
+    )
+    .unwrap()
+}
+
 pub(super) fn load_constant_hidden_with_extreme_readout() -> NativeCausalLm {
     let mut config = config();
     config["vocab_size"] = json!(3);

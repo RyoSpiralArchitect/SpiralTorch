@@ -202,89 +202,161 @@ pub(super) struct Field {
     pub(super) bias: Tensor,
     pub(super) volume: usize,
     pub(super) features: Tensor,
+    shape: [usize; 2],
+    first_query: usize,
 }
 
-impl NativeCausalLmWaveAttention {
-    pub(super) fn admit_field(&self, [b, t]: [usize; 2]) -> CausalLmResult<()> {
-        let h = self.weights.shape().0;
-        let w = self.config.window;
-        let points = if self.config.uses_wave() {
+struct ScoredRows {
+    bias: Tensor,
+    volume: usize,
+    points: Option<Tensor>,
+}
+
+impl CausalLmWaveConfig {
+    /// Persistent coordinate count; the score tape is transient.
+    pub(super) fn admit_rows(
+        &self,
+        h: usize,
+        [b, t]: [usize; 2],
+        rows: usize,
+    ) -> CausalLmResult<usize> {
+        if rows == 0 || rows > t {
+            return Err("invalid wave query rows".into());
+        }
+        let w = self.window;
+        let points = if self.uses_wave() {
             product(
-                &[b, t, w, w],
+                &[b, rows, w, w],
                 LanguageWaveEncoder::MAX_CAUSAL_DFT_WORK,
                 "wave DFT",
             )?;
-            product(&[b, t, t, 2 * w], 1 << 26, "wave distance work")?;
+            product(&[b, rows, t, 2 * w], 1 << 26, "wave distance work")?;
             product(&[b, t, 2 * w], MAX_VOLUME, "wave coordinates")?
         } else {
             0
         };
-        let pairs = product(&[b, t, t, 3 + h], MAX_VOLUME, "wave scores")?;
+        let pairs = product(&[b, rows, t, 3 + h], MAX_VOLUME, "wave scores")?;
         if points + pairs + 3 * h > MAX_VOLUME {
             return Err("wave atlas exceeds volume budget".into());
         }
+        Ok(points)
+    }
+}
+
+impl NativeCausalLmWaveAttention {
+    pub(super) fn admit_field(&self, shape: [usize; 2]) -> CausalLmResult<()> {
+        self.config
+            .admit_rows(self.weights.shape().0, shape, shape[1])?;
         Ok(())
     }
 
     // Shared accumulation order for forward, learning, and interventions.
-    fn write_scores(
+    fn write_score_row(
         coefficients: &Tensor,
         values: &[f32],
         bias: &mut [f32],
-        [b, t]: [usize; 2],
+        head_stride: usize,
         keep: [bool; 3],
     ) {
-        let h = coefficients.shape().0;
-        for batch in 0..b {
-            for (head, weights) in coefficients.data().chunks_exact(3).enumerate() {
-                for q in 0..t {
-                    for k in 0..=q {
-                        let at = 3 * ((batch * t + q) * t + k);
-                        let mut dot = Sum::default();
-                        for j in 0..3 {
-                            if keep[j] {
-                                dot.add(f64::from(weights[j]) * f64::from(values[at + j]));
-                            }
-                        }
-                        bias[((batch * h + head) * t + q) * t + k] = dot.value() as f32;
+        for (head, weights) in coefficients.data().chunks_exact(3).enumerate() {
+            for (k, features) in values.chunks_exact(3).enumerate() {
+                let mut dot = Sum::default();
+                for j in 0..3 {
+                    if keep[j] {
+                        dot.add(f64::from(weights[j]) * f64::from(features[j]));
                     }
                 }
+                bias[head * head_stride + k] = dot.value() as f32;
             }
         }
     }
 
-    pub(super) fn reweight(
-        &self,
-        field: &mut Field,
-        shape: [usize; 2],
-        keep: [bool; 3],
-    ) -> CausalLmResult<()> {
-        self.reweight_with(field, shape, keep, &self.weights)
+    pub(super) fn field(&self, ids: &[usize], shape: [usize; 2]) -> CausalLmResult<Field> {
+        self.config.tape(&self.weights, ids, shape, 0, None)
     }
+}
 
-    pub(super) fn reweight_with(
-        &self,
-        field: &mut Field,
-        shape: [usize; 2],
-        keep: [bool; 3],
+impl Field {
+    // The feature tape and score rectangle have the same query origin.
+    // Keeping it on the tape avoids treating suffix row 0 as position 0.
+    pub(super) fn reweight(
+        &mut self,
+        config: &CausalLmWaveConfig,
         coefficients: &Tensor,
+        keep: [bool; 3],
     ) -> CausalLmResult<()> {
-        Self::write_scores(
-            coefficients,
-            field.features.data(),
-            field.bias.data_mut(),
-            shape,
-            keep,
-        );
-        self.config
-            .guard()?
-            .guard_tensor("wave_ablation", &field.bias)?;
+        let [b, t] = self.shape;
+        let rows = t - self.first_query;
+        let h = coefficients.shape().0;
+        let bias = self.bias.data_mut();
+        for batch in 0..b {
+            for i in 0..rows {
+                let q = self.first_query + i;
+                let start = 3 * (batch * rows + i) * t;
+                NativeCausalLmWaveAttention::write_score_row(
+                    coefficients,
+                    &self.features.data()[start..start + 3 * (q + 1)],
+                    &mut bias[(batch * h * rows + i) * t..],
+                    rows * t,
+                    keep,
+                );
+            }
+        }
+        config.guard()?.guard_tensor("wave_ablation", &self.bias)?;
         Ok(())
     }
+}
 
-    pub(super) fn field(&self, ids: &[usize], [b, t]: [usize; 2]) -> CausalLmResult<Field> {
-        let c = &self.config;
-        let h = self.weights.shape().0;
+impl CausalLmWaveConfig {
+    pub(super) fn tape(
+        &self,
+        weights: &Tensor,
+        ids: &[usize],
+        shape: [usize; 2],
+        first_query: usize,
+        past: Option<&Tensor>,
+    ) -> CausalLmResult<Field> {
+        let mut tape = Vec::new();
+        let scored = self.score_rows(weights, ids, shape, first_query, past, Some(&mut tape))?;
+        let [b, t] = shape;
+        Ok(Field {
+            bias: scored.bias,
+            features: Tensor::from_vec(b * (t - first_query) * t, 3, tape)?,
+            volume: scored.volume,
+            shape,
+            first_query,
+        })
+    }
+
+    pub(super) fn field_rows(
+        &self,
+        weights: &Tensor,
+        ids: &[usize],
+        [b, t]: [usize; 2],
+        start: usize,
+        past: Option<&Tensor>,
+    ) -> CausalLmResult<(Tensor, Option<Tensor>)> {
+        let scored = self.score_rows(weights, ids, [b, t], start, past, None)?;
+        Ok((scored.bias, scored.points))
+    }
+
+    fn score_rows(
+        &self,
+        weights: &Tensor,
+        ids: &[usize],
+        [b, t]: [usize; 2],
+        start: usize,
+        past: Option<&Tensor>,
+        mut tape: Option<&mut Vec<f32>>,
+    ) -> CausalLmResult<ScoredRows> {
+        let c = self;
+        let h = weights.shape().0;
+        let rows = t.saturating_sub(start);
+        c.admit_rows(h, [b, t], rows)?;
+        let expected = (c.uses_wave() && start != 0).then_some((start, 2 * c.window));
+        if ids.len() != b * t || (start > 0 && b != 1) || past.map(Tensor::shape) != expected {
+            return Err("incompatible wave prefix".into());
+        }
         let guard = c.guard()?;
         let mut atlas = ToposAtlas::new(&guard);
         let use_wave = c.uses_wave();
@@ -292,7 +364,7 @@ impl NativeCausalLmWaveAttention {
         if use_wave {
             atlas.observe_depth(c.window)?;
         }
-        atlas.guard_tensor("wave_coefficients", &self.weights)?;
+        atlas.guard_tensor("wave_coefficients", weights)?;
         let mut symbols = Vec::with_capacity(ids.len());
         c.visit_symbols(ids, |s| symbols.push(s))?;
         let encoder = LanguageWaveEncoder::new(c.curvature, c.temperature)?;
@@ -300,20 +372,36 @@ impl NativeCausalLmWaveAttention {
         let frame = SimpleZFrame::new(bands, sheets, echoes);
         let metric = ZMetricWeights::default();
         let ard = ArdParameters::default();
-        let mut values = vec![0.; b * t * t * 3];
-        let mut bias = vec![0.; b * h * t * t];
+        // Account for every row in the atlas, but only keep the full feature
+        // tape when a backward pass or a later intervention will read it.
+        if let Some(full) = &mut tape {
+            full.reserve_exact(b * rows * t * 3);
+        }
+        let mut scratch = Tensor::zeros(t, 3)?;
+        let mut bias = vec![0.; b * h * rows * t];
+        let mut retained = None;
         // Recreate history at every batch boundary. The Z index belongs to
         // the attended slot (like pair_bias), not the lagged key projection.
         for (batch, row) in symbols.chunks_exact(t).enumerate() {
             let points = if use_wave {
                 let pieces: Vec<_> = row.iter().map(|s| s.text.as_str()).collect();
-                let points = encoder.encode_causal_pieces(&pieces, c.window)?;
+                let new = encoder.encode_causal_suffix(&pieces, start, c.window)?;
+                let points = if let Some(prefix) = past {
+                    let mut joined = Vec::with_capacity(t * c.window * 2);
+                    joined.extend_from_slice(prefix.data());
+                    joined.extend_from_slice(new.data());
+                    Tensor::from_vec(t, 2 * c.window, joined)?
+                } else {
+                    new
+                };
                 atlas.guard_tensor("wave_prefixes", &points)?;
                 Some(points)
             } else {
                 None
             };
-            for q in 0..t {
+            scratch.data_mut().fill(0.);
+            for (i, q) in (start..t).enumerate() {
+                let values = scratch.data_mut();
                 for k in 0..=q {
                     let wave = if let Some(points) = &points {
                         let stride = c.window * 2;
@@ -337,24 +425,35 @@ impl NativeCausalLmWaveAttention {
                         0.
                     };
                     let features = [wave, index, wave * index];
-                    let at = 3 * ((batch * t + q) * t + k);
+                    let at = 3 * k;
                     for j in 0..3 {
                         if c.active[j] {
                             values[at + j] = features[j];
                         }
                     }
                 }
+                atlas.guard_tensor("wave_features", &scratch)?;
+                if let Some(full) = &mut tape {
+                    full.extend_from_slice(scratch.data());
+                }
+                NativeCausalLmWaveAttention::write_score_row(
+                    weights,
+                    &scratch.data()[..3 * (q + 1)],
+                    &mut bias[(batch * h * rows + i) * t..],
+                    rows * t,
+                    c.active,
+                );
+            }
+            if b == 1 {
+                retained = points;
             }
         }
-        Self::write_scores(&self.weights, &values, &mut bias, [b, t], c.active);
-        let features = Tensor::from_vec(b * t * t, 3, values)?;
-        let bias = Tensor::from_vec(b * h * t, t, bias)?;
-        atlas.guard_tensor("wave_features", &features)?;
+        let bias = Tensor::from_vec(b * h * rows, t, bias)?;
         atlas.guard_tensor("wave_scores", &bias)?;
-        Ok(Field {
+        Ok(ScoredRows {
             bias,
-            features,
             volume: atlas.visited_volume(),
+            points: retained,
         })
     }
 }

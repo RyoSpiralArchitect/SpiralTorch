@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Column interventions on the current learner, not on the original QKV.
-//! Prefix, chart coordinates, token IDs and all projection weights stay fixed.
+//! Full-prompt and fixed-history probes share one ablation and readout rule.
 use super::*;
 use st_core::telemetry::atlas::{AtlasFragment, AtlasFrame};
 use st_kernel_contracts::fisher_rao::chart_distance;
@@ -22,11 +22,36 @@ pub struct CausalLmWaveAtlas {
     pub(super) geometry_steps: u32,
     pub(super) qkv_steps: u32,
     pub(super) active: [bool; 3],
-    /// In increasing mask order. First = no score bias; last = deployed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixed_prefix: Option<FixedPrefix>,
+    /// Increasing mask order. First = no bias on probed rows; last = deployed.
     pub(super) arms: Vec<CausalLmWaveArm>,
     /// Mean marginal changes in target-minus-alternative logit over all
     /// six orders of enabling the three columns. Disabled columns contribute zero.
     pub(super) margin_contributions: [f64; 3],
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct FixedPrefix {
+    tokens: usize,
+    serving_id: String,
+}
+
+impl CausalLmWaveConfig {
+    pub(super) fn atlas_arms(
+        &self,
+        model: &NativeCausalLm,
+        target: usize,
+        alternative: usize,
+    ) -> CausalLmResult<usize> {
+        if model.config.vocabulary > 1 << 20 {
+            return Err("wave atlas exceeds the distribution comparison budget".into());
+        }
+        model.check_contrast_candidates(target, alternative)?;
+        let arms = 1usize << self.active.iter().filter(|&&b| b).count();
+        model.logit_count(arms)?;
+        Ok(arms)
+    }
 }
 
 // Subtract all four logits before narrowing. A very large common target
@@ -85,12 +110,8 @@ impl NativeCausalLmWaveAttention {
         alternative: usize,
     ) -> CausalLmResult<usize> {
         let m = &self.qkv.model;
-        if m.config.vocabulary > 1 << 20 {
-            return Err("wave atlas exceeds the distribution comparison budget".into());
-        }
-        m.check_contrast_candidates(target, alternative)?;
+        let arms = self.config.atlas_arms(m, target, alternative)?;
         let count = self.input_count([1, n], true)?;
-        let arms = 1usize << self.config.active.iter().filter(|&&b| b).count();
         let layer = self.qkv.layer;
         let blocks = (m.config.layers - layer)
             .checked_mul(arms)
@@ -102,7 +123,6 @@ impl NativeCausalLmWaveAttention {
             m.limits.max_attention_pairs,
             "wave atlas total attention pairs",
         )?;
-        m.logit_count(arms)?;
         Ok(count)
     }
 
@@ -120,9 +140,47 @@ impl NativeCausalLmWaveAttention {
         let m = &self.qkv.model;
         let mut field = self.field(ids, shape)?;
         let prefix = m.forward_blocks(m.embed(ids, shape)?, shape, 0..layer)?;
-        let active = self
-            .config
-            .active
+        CausalLmWaveAtlas::observe(
+            layer,
+            self.geometry_steps,
+            self.qkv.steps(),
+            self.config.active,
+            None,
+            CausalLmWavePair {
+                ids,
+                target,
+                alternative,
+            },
+            |keep| {
+                field.reweight(&self.config, &self.weights, keep)?;
+                let hidden = m.routed_suffix(
+                    shape,
+                    layer,
+                    prefix.clone(),
+                    decoder::PairBias::Fixed(Some(field.bias.data())),
+                    None,
+                )?;
+                m.logits_from_hidden(hidden, shape, true)
+            },
+        )
+    }
+}
+
+impl CausalLmWaveAtlas {
+    pub(super) fn observe(
+        layer: usize,
+        geometry_steps: u32,
+        qkv_steps: u32,
+        columns: [bool; 3],
+        prefix: Option<(usize, &str)>,
+        CausalLmWavePair {
+            ids,
+            target,
+            alternative,
+        }: CausalLmWavePair<'_>,
+        mut evaluate: impl FnMut([bool; 3]) -> CausalLmResult<Tensor>,
+    ) -> CausalLmResult<Self> {
+        let active = columns
             .iter()
             .enumerate()
             .fold(0usize, |bits, (i, &on)| bits | (usize::from(on) << i));
@@ -134,17 +192,9 @@ impl NativeCausalLmWaveAttention {
                 continue;
             }
             let keep = std::array::from_fn(|i| mask & (1 << i) != 0);
-            self.reweight(&mut field, shape, keep)?;
-            let hidden = m.routed_suffix(
-                shape,
-                layer,
-                prefix.clone(),
-                decoder::PairBias::Fixed(Some(field.bias.data())),
-                None,
-            )?;
-            let logits = m.logits_from_hidden(hidden, shape, true)?;
+            let logits = evaluate(keep)?;
             let row = logits.data();
-            let contrast = NativeCausalLm::contrast_row(row, n, target, alternative);
+            let contrast = NativeCausalLm::contrast_row(row, ids.len(), target, alternative);
             let score = TargetClassScore::from_logits(row, target)?;
             let distance = match &zero {
                 Some(first) => chart_distance(first.data(), row)?,
@@ -163,18 +213,28 @@ impl NativeCausalLmWaveAttention {
                 zero = Some(logits);
             }
         }
-        Ok(CausalLmWaveAtlas {
+        Ok(Self {
             layer,
-            geometry_steps: self.geometry_steps,
-            qkv_steps: self.qkv.steps(),
-            active: self.config.active,
+            geometry_steps,
+            qkv_steps,
+            active: columns,
+            fixed_prefix: prefix.map(|(tokens, id)| FixedPrefix {
+                tokens,
+                serving_id: id.into(),
+            }),
             margin_contributions: contributions(&arms, active),
             arms,
         })
     }
-}
 
-impl CausalLmWaveAtlas {
+    /// Some only when the history is held fixed across all interventions.
+    /// The ID identifies the frozen forward map, not the text of the prompt.
+    pub fn fixed_prefix(&self) -> Option<(usize, &str)> {
+        self.fixed_prefix
+            .as_ref()
+            .map(|p| (p.tokens, p.serving_id.as_str()))
+    }
+
     pub fn layer(&self) -> usize {
         self.layer
     }
@@ -205,16 +265,17 @@ impl CausalLmWaveAtlas {
         }
         let mut fragment = AtlasFragment::new();
         fragment.timestamp = Some(ts);
+        let district = if self.fixed_prefix.is_some() {
+            "wave_attention_suffix"
+        } else {
+            "wave_attention"
+        };
         let mut add = |name: &str, x: f64| -> CausalLmResult<()> {
             let v = x as f32;
             if !v.is_finite() || (v == 0. && x != 0.) {
                 return Err("wave atlas metric outside f32 range".into());
             }
-            fragment.push_metric_with_district(
-                format!("wave_attention.{name}"),
-                v,
-                "wave_attention",
-            );
+            fragment.push_metric_with_district(format!("{district}.{name}"), v, district);
             Ok(())
         };
         let deployed = self.arms.last().ok_or("missing wave atlas observations")?;
@@ -233,6 +294,9 @@ impl CausalLmWaveAtlas {
             "wave attention layer={} geometry_steps={} qkv_steps={} mask={}",
             self.layer, self.geometry_steps, self.qkv_steps, deployed.mask,
         ));
+        if let Some((n, id)) = self.fixed_prefix() {
+            fragment.push_note(format!("fixed_prefix_tokens={n} serving_id={id}"));
+        }
         AtlasFrame::from_fragment(fragment).ok_or_else(|| "invalid wave atlas frame".into())
     }
 

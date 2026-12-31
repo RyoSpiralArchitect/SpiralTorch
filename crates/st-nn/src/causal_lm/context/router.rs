@@ -15,6 +15,33 @@ pub use blend::QueryGeometryBlendContext;
 pub use query::QueryGeometryContext;
 
 impl NativeCausalLmContext {
+    // Both routes borrow a fixed score tape for exactly this operation.
+    // The calling context owns whatever is needed to score the next suffix.
+    pub(in crate::causal_lm) fn prefill_with_pair_scores(
+        model: &NativeCausalLm,
+        prompt: Vec<usize>,
+        max_cache_values: usize,
+        layer: usize,
+        scores: &[f32],
+    ) -> CausalLmResult<Self> {
+        let (branch, hidden) = Self::prefill_hidden(
+            model,
+            &prompt,
+            max_cache_values,
+            LastBlockWork::Routed { layer, scores },
+        )?;
+        Self::finish_prefill(model.clone(), prompt, max_cache_values, branch, hidden)
+    }
+
+    pub(in crate::causal_lm) fn suffix_with_pair_scores(
+        &self,
+        ids: &[usize],
+        layer: usize,
+        scores: &[f32],
+    ) -> CausalLmResult<Self> {
+        self.routed_suffix(ids, LastBlockWork::Routed { layer, scores })
+    }
+
     fn routed_suffix(&self, ids: &[usize], work: LastBlockWork<'_>) -> CausalLmResult<Self> {
         let (branch, hidden) = Self::suffix_hidden_for(
             &self.model,
@@ -133,21 +160,12 @@ impl NativeCausalLmRouterContext {
             return Err("prompt length differs from router time axis".into());
         }
         let mix = router.mixture();
-        let (branch, hidden) = NativeCausalLmContext::prefill_hidden(
+        let inner = NativeCausalLmContext::prefill_with_pair_scores(
             model,
-            &prompt,
-            max_cache_values,
-            LastBlockWork::Routed {
-                layer,
-                scores: mix.output(),
-            },
-        )?;
-        let inner = NativeCausalLmContext::finish_prefill(
-            model.clone(),
             prompt,
             max_cache_values,
-            branch,
-            hidden,
+            layer,
+            mix.output(),
         )?;
         Ok(Self::from_routed(inner, layer, router))
     }
@@ -291,13 +309,7 @@ impl CausalLmRouterSuffix<'_> {
             projection,
             parent.table.as_ref().map(|v| v.as_slice()),
         )?;
-        let inner = cache.routed_suffix(
-            ids,
-            LastBlockWork::Routed {
-                layer: parent.layer,
-                scores: mix.output(),
-            },
-        )?;
+        let inner = cache.suffix_with_pair_scores(ids, parent.layer, mix.output())?;
         Ok(NativeCausalLmRouterContext {
             inner,
             layer: parent.layer,

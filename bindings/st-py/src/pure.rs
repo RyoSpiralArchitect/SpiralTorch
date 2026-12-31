@@ -1011,6 +1011,32 @@ impl PyLanguageWaveEncoder {
         pieces: &Bound<'_, PyAny>,
         window: &Bound<'_, PyAny>,
     ) -> PyResult<PyTensor> {
+        self.causal_rows(py, pieces, 0, window)
+    }
+
+    /// Encode just pieces[start:] while preserving the previous scalar window.
+    pub fn encode_causal_suffix(
+        &self,
+        py: Python<'_>,
+        pieces: &Bound<'_, PyAny>,
+        start: &Bound<'_, PyAny>,
+        window: &Bound<'_, PyAny>,
+    ) -> PyResult<PyTensor> {
+        if start.is_instance_of::<pyo3::types::PyBool>() {
+            return Err(PyTypeError::new_err("start must be an integer"));
+        }
+        self.causal_rows(py, pieces, start.extract()?, window)
+    }
+}
+
+impl PyLanguageWaveEncoder {
+    fn causal_rows(
+        &self,
+        py: Python<'_>,
+        pieces: &Bound<'_, PyAny>,
+        start: usize,
+        window: &Bound<'_, PyAny>,
+    ) -> PyResult<PyTensor> {
         use pyo3::types::{PyBool, PyMapping, PyString};
         if window.is_instance_of::<PyBool>() {
             return Err(PyTypeError::new_err("window must be an integer"));
@@ -1023,9 +1049,9 @@ impl PyLanguageWaveEncoder {
         }
         let n = pieces.len()?;
         if !(1..=LanguageWaveEncoder::MAX_CAUSAL_WINDOW).contains(&window)
-            || n == 0
+            || start >= n
             || n > LanguageWaveEncoder::MAX_CAUSAL_BYTES
-            || n > LanguageWaveEncoder::MAX_CAUSAL_DFT_WORK / (window * window)
+            || n - start > LanguageWaveEncoder::MAX_CAUSAL_DFT_WORK / (window * window)
         {
             return Err(PyValueError::new_err("invalid causal wave shape or budget"));
         }
@@ -1043,7 +1069,7 @@ impl PyLanguageWaveEncoder {
             budget -= text.len();
             owned.push(text.to_owned());
         }
-        py.detach(|| self.inner.encode_causal_pieces(&owned, window))
+        py.detach(|| self.inner.encode_causal_suffix(&owned, start, window))
             .map(PyTensor::from_tensor)
             .map_err(tensor_err_to_py)
     }

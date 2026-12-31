@@ -5,11 +5,86 @@ use crate::tensor::f32le_bytes;
 use pyo3::types::{PyDict, PyFloat, PyInt};
 use st_nn::causal_lm::{
     CausalLmWaveConfig, CausalLmWaveGuard, CausalLmWavePair, NativeCausalLmWaveAttention as Wave,
+    NativeCausalLmWaveContext as WaveContext,
 };
 
 #[pyclass(name = "NativeCausalLmWaveAttention", module = "spiraltorch")]
 struct PyWaveAttention {
     inner: Wave,
+}
+
+#[pyclass(name = "NativeCausalLmWaveContext", module = "spiraltorch")]
+struct PyWaveContext(WaveContext);
+
+#[pymethods]
+impl PyWaveContext {
+    #[getter]
+    fn serving_id(&self) -> &str {
+        self.0.serving_id()
+    }
+
+    #[getter]
+    fn geometry_steps(&self) -> u32 {
+        self.0.geometry_steps()
+    }
+
+    #[getter]
+    fn qkv_steps(&self) -> u32 {
+        self.0.qkv_steps()
+    }
+
+    #[getter]
+    fn token_ids(&self) -> Vec<usize> {
+        self.0.token_ids().to_vec()
+    }
+
+    #[getter]
+    fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    #[getter]
+    fn max_cache_values(&self) -> usize {
+        self.0.max_cache_values()
+    }
+
+    fn logits_f32le<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        f32le_bytes(py, self.0.logit_values())
+    }
+
+    fn with_suffix(&self, py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let count = self.0.suffix_input_count(ids.len()?).map_err(error)?;
+        let ids = tokens(ids, count)?;
+        py.detach(|| self.0.with_suffix(&ids))
+            .map(Self)
+            .map_err(error)
+    }
+
+    /// Probe the suffix alone, holding this context's entire prefix fixed.
+    fn probe_suffix_atlas(
+        &self,
+        py: Python<'_>,
+        ids: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        alternative: &Bound<'_, PyAny>,
+    ) -> PyResult<PyWaveAtlas> {
+        let n = sequence_len(ids)?;
+        let target = dimension(target)?;
+        let alternative = dimension(alternative)?;
+        let count = self
+            .0
+            .suffix_atlas_input_count(n, target, alternative)
+            .map_err(error)?;
+        let ids = tokens(ids, count)?;
+        py.detach(|| self.0.probe_suffix_atlas(&ids, target, alternative))
+            .map(PyWaveAtlas)
+            .map_err(error)
+    }
+
+    fn append(&mut self, py: Python<'_>, token_id: &Bound<'_, PyAny>) -> PyResult<()> {
+        let id = dimension(token_id)?;
+        py.detach(|| self.0.append(id).map(|_| ())).map_err(error)
+    }
 }
 
 fn check_scalar(x: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -197,6 +272,32 @@ impl PyWaveAttention {
     #[getter]
     fn qkv_steps(&self) -> u32 {
         self.inner.qkv().steps()
+    }
+
+    #[getter]
+    fn serving_id(&self, py: Python<'_>) -> String {
+        py.detach(|| self.inner.serving_id())
+    }
+
+    #[pyo3(signature=(prompt, *, max_cache_values=None))]
+    fn prefill(
+        &self,
+        py: Python<'_>,
+        prompt: &Bound<'_, PyAny>,
+        max_cache_values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyWaveContext> {
+        let budget = limit(
+            max_cache_values,
+            st_nn::causal_lm::NativeCausalLmContext::DEFAULT_MAX_CACHE_VALUES,
+        )?;
+        let count = self
+            .inner
+            .prefill_input_count(prompt.len()?, budget)
+            .map_err(error)?;
+        let ids = tokens(prompt, count)?;
+        py.detach(|| self.inner.prefill(ids, budget))
+            .map(PyWaveContext)
+            .map_err(error)
     }
 
     fn config_json(&self) -> PyResult<String> {
@@ -396,5 +497,6 @@ impl PyWaveAttention {
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyWaveAtlas>()?;
+    module.add_class::<PyWaveContext>()?;
     module.add_class::<PyWaveAttention>()
 }

@@ -10,6 +10,85 @@ use st_nn::geometry_runtime::AdamWConfig;
 #[wasm_bindgen]
 pub struct NativeCausalLmWaveAttention(Wave);
 #[wasm_bindgen]
+pub struct NativeCausalLmWaveContext(st_nn::causal_lm::NativeCausalLmWaveContext);
+
+#[wasm_bindgen]
+impl NativeCausalLmWaveContext {
+    #[wasm_bindgen(getter, js_name=servingId)]
+    pub fn serving_id(&self) -> String {
+        self.0.serving_id().to_owned()
+    }
+
+    #[wasm_bindgen(getter, js_name=geometrySteps)]
+    pub fn geometry_steps(&self) -> u32 {
+        self.0.geometry_steps()
+    }
+
+    #[wasm_bindgen(getter, js_name=qkvSteps)]
+    pub fn qkv_steps(&self) -> u32 {
+        self.0.qkv_steps()
+    }
+
+    #[wasm_bindgen(getter, js_name=tokenIds)]
+    pub fn token_ids(&self) -> Vec<u32> {
+        self.0.token_ids().iter().map(|&id| id as u32).collect()
+    }
+
+    #[wasm_bindgen(getter, js_name=cacheValues)]
+    pub fn cache_values(&self) -> usize {
+        self.0.cache_values()
+    }
+
+    #[wasm_bindgen(getter, js_name=maxCacheValues)]
+    pub fn max_cache_values(&self) -> usize {
+        self.0.max_cache_values()
+    }
+
+    #[wasm_bindgen(js_name=nextLogits)]
+    pub fn next_logits(&self) -> Vec<f32> {
+        self.0.logit_values().to_vec()
+    }
+
+    #[wasm_bindgen(js_name=withSuffix)]
+    pub fn with_suffix(&self, ids: &Uint32Array) -> Result<Self, JsValue> {
+        let (ids, n) = query_geometry::pinned(ids)?;
+        self.0.suffix_input_count(n).map_err(js_error)?;
+        self.0
+            .with_suffix(&snapshot_ids(ids))
+            .map(Self)
+            .map_err(js_error)
+    }
+
+    /// The prefix and its deployed geometry are fixed across all arms.
+    #[wasm_bindgen(js_name=probeSuffixAtlas)]
+    pub fn probe_suffix_atlas(
+        &self,
+        ids: &Uint32Array,
+        target: &JsValue,
+        alternative: &JsValue,
+    ) -> Result<CausalLmWaveAtlas, JsValue> {
+        let target = js_u32(target, "target")? as usize;
+        let alternative = js_u32(alternative, "alternative")? as usize;
+        let (pinned, n) = query_geometry::pinned(ids)?;
+        self.0
+            .suffix_atlas_input_count(n, target, alternative)
+            .map_err(js_error)?;
+        self.0
+            .probe_suffix_atlas(&snapshot_ids(pinned), target, alternative)
+            .map(CausalLmWaveAtlas)
+            .map_err(js_error)
+    }
+
+    pub fn append(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "number")] token_id: &JsValue,
+    ) -> Result<(), JsValue> {
+        let id = js_u32(token_id, "token ID")?;
+        self.0.append(id as usize).map(|_| ()).map_err(js_error)
+    }
+}
+
+#[wasm_bindgen]
 pub struct CausalLmWaveGradient(Gradient);
 
 #[wasm_bindgen]
@@ -163,6 +242,25 @@ impl NativeCausalLmWaveAttention {
     #[wasm_bindgen(getter)]
     pub fn coefficients(&self) -> Vec<f32> {
         self.0.coefficients().to_vec()
+    }
+
+    #[wasm_bindgen(getter, js_name=servingId)]
+    pub fn serving_id(&self) -> String {
+        self.0.serving_id()
+    }
+
+    pub fn prefill(
+        &self,
+        prompt: &Uint32Array,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_cache_values: &JsValue,
+    ) -> Result<NativeCausalLmWaveContext, JsValue> {
+        let budget = cache_value_limit(max_cache_values)?;
+        let (ids, n) = query_geometry::pinned(prompt)?;
+        self.0.prefill_input_count(n, budget).map_err(js_error)?;
+        self.0
+            .prefill(snapshot_ids(ids), budget)
+            .map(NativeCausalLmWaveContext)
+            .map_err(js_error)
     }
     #[wasm_bindgen(getter,js_name=geometrySteps)]
     pub fn geometry_steps(&self) -> u32 {

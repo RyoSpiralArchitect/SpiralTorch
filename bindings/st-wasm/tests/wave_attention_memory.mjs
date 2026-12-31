@@ -59,9 +59,31 @@ try {
     assert.throws(() => y.stepIndexedJson(shared, 10, 7, .5, .001, 0));
     assert.deepEqual(snapshot(y), r.trained);
     const inMemory = () => views(false)[0].subarray(0, 5);
+    assert.throws(() => y.prefill(shared, 1 << 20));
     const resizable = new Uint32Array(new ArrayBuffer(prompt.byteLength, {maxByteLength: 64}));
     resizable.set(prompt);
     for (const get of [inMemory, () => resizable]) {
+      const prefix = y.prefill(get().subarray(0, 2), 1 << 20);
+      let branch;
+      try {
+        assert.throws(() => prefix.withSuffix(shared));
+        assert.throws(() => prefix.probeSuffixAtlas(shared, 10, 7));
+        const plain = prefix.probeSuffixAtlas(prompt.subarray(2), 10, 7);
+        let aliased;
+        try {
+          aliased = prefix.probeSuffixAtlas(get().subarray(2), 10, 7);
+          assert.equal(plain.reportJson(), aliased.reportJson());
+        } finally {
+          plain.free();
+          aliased?.free();
+        }
+        branch = prefix.withSuffix(get().subarray(2));
+        assert.deepEqual(prefix.tokenIds, prompt.subarray(0, 2));
+        assert.deepEqual(branch.nextLogits(), y.logits(prompt, 1, 5, true));
+      } finally {
+        branch?.free();
+        prefix.free();
+      }
       const expected = x.probeAtlas(prompt, 10, 7), actual = y.probeAtlas(get(), 10, 7);
       const a = x.indexedGradients(prompt, 10, 7), b = y.indexedGradients(get(), 10, 7);
       try {

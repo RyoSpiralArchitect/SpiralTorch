@@ -20,7 +20,7 @@ pub use session::{
 pub use wave_attention::{
     CausalLmWaveArm, CausalLmWaveAtlas, CausalLmWaveConfig, CausalLmWaveDecision,
     CausalLmWaveGradient, CausalLmWaveGuard, CausalLmWavePair, CausalLmWaveStep,
-    CausalLmWaveSymbol, NativeCausalLmWaveAttention,
+    CausalLmWaveSymbol, NativeCausalLmWaveAttention, NativeCausalLmWaveContext,
 };
 
 pub(super) const MAX_VALUES: usize = 1 << 22;

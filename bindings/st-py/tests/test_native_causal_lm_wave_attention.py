@@ -40,6 +40,16 @@ class WaveAttentionTests(unittest.TestCase):
 
     def test_native_tensor_and_direct_vjp(self):
         encoder = st.LanguageWaveEncoder(-1.0, 0.55)
+        pieces = ["ab", "\u0301", "\U0001f41a", "cd"]
+        rows = encoder.encode_causal_pieces(pieces, 3).tolist()
+        for i in range(len(pieces)):
+            self.assertEqual(encoder.encode_causal_suffix(pieces, i, 3).tolist(), rows[i:])
+        for bad in [True, -1, 0.1, 4, 2 ** 64]:
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                encoder.encode_causal_suffix(pieces, bad, 3)
+        with self.assertRaises(ValueError):
+            encoder.encode_causal_suffix(["", "a"], 1, 3)
+        self.assertEqual(len(encoder.encode_causal_suffix(["x"] * 2049, 2048, 64).tolist()), 1)
         wave = encoder.encode_causal_pieces(["A", "\u3042", "st"], 3)
         self.assertEqual(wave.tolist()[:2], encoder.encode_causal_pieces("A\u3042", 3).tolist())
         tape = st.Hypergrad(-1.0, 0.1, 3, 6)
@@ -235,6 +245,73 @@ class WaveAttentionTests(unittest.TestCase):
             m.step_windows(IDS, [2, 5], geometry_rate=.25, qkv_rate=.001, label_smoothing=.05)
         self.assertEqual(self.wave.checkpoint_with_id(), copy.checkpoint_with_id())
         self.assertEqual(before, self.qkv.checkpoint_with_id())
+
+    def test_suffix_atlas_holds_history_and_survives_training(self):
+        wave = st.NativeCausalLmWaveAttention(self.qkv, json.dumps(wave_config()),
+                                             coefficients=[.4, -.25, .2, -.1, .3, .5])
+        prefix = wave.prefill(IDS[:4])
+        before = wave.checkpoint_with_id()
+        scores = prefix.logits_f32le()
+        view = prefix.probe_suffix_atlas(IDS[4:6], 10, 7)
+        report = json.loads(view.report_json())
+        whole = json.loads(wave.probe_atlas(IDS[:6], 10, 7).report_json())
+        self.assertNotIn("fixed_prefix", whole)
+        self.assertEqual(report["fixed_prefix"], {"tokens": 4, "serving_id": wave.serving_id})
+        self.assertEqual([a["mask"] for a in report["arms"]], list(range(8)))
+        self.assertEqual(report["arms"][-1]["contrast"], whole["arms"][-1]["contrast"])
+        self.assertNotEqual(report["arms"][0]["contrast"], whole["arms"][0]["contrast"])
+        self.assertAlmostEqual(sum(report["margin_contributions"]),
+                               report["arms"][-1]["margin_from_zero"])
+        frame = json.loads(view.frame_json(1.))
+        self.assertEqual(len(frame["metrics"]), 8)
+        self.assertTrue(all(x["district"] == "wave_attention_suffix" for x in frame["metrics"]))
+        self.assertEqual(view.to_frame(1.).notes(), frame["notes"])
+        for args in [([], 10, 7), ([11], 10, 7), ([1], True, 7), ([1], 10, 10), ([1], 10, 11)]:
+            with self.assertRaises((ValueError, TypeError)):
+                prefix.probe_suffix_atlas(*args)
+        self.assertEqual(wave.checkpoint_with_id(), before)
+        wave.step_windows(IDS, [2, 5], geometry_rate=.25, qkv_rate=.001)
+        self.assertNotEqual(prefix.serving_id, wave.serving_id)
+        self.assertEqual(prefix.probe_suffix_atlas(IDS[4:6], 10, 7).report_json(), view.report_json())
+        self.assertEqual(prefix.token_ids, IDS[:4])
+        self.assertEqual(prefix.logits_f32le(), scores)
+
+    def test_wave_cache_is_snapshot_bound_and_atomic(self):
+        with self.assertRaises(TypeError):
+            st.NativeCausalLmWaveContext()
+        self.wave.step_windows(IDS, [2, 5], geometry_rate=.25, qkv_rate=.001)
+        frozen = st.NativeCausalLmWaveAttention.from_bytes(
+            self.model, *self.wave.checkpoint_with_id())
+        branch = self.wave.prefill(IDS[:2])
+        self.assertIsInstance(branch, st.NativeCausalLmWaveContext)
+        self.assertEqual(branch.serving_id, frozen.serving_id)
+        self.assertEqual((branch.geometry_steps, branch.qkv_steps), (1, 1))
+        self.assertEqual(branch.cache_values, self.qkv.prefill(IDS[:2]).cache_values + 12)
+        before = branch.logits_f32le()
+        sibling = branch.with_suffix(IDS[2:5])
+        self.assertEqual(sibling.token_ids, IDS[:5])
+        self.assertEqual(sibling.logits_f32le(), frozen.logits_f32le(IDS[:5], [1, 5]))
+        self.wave.step_windows(IDS, [2, 5], geometry_rate=.25, qkv_rate=.001)
+        self.assertNotEqual(branch.serving_id, self.wave.serving_id)
+        for token in [True, -1, 1.5, 11, 999999999999999999999999999]:
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                branch.append(token)
+        for suffix in [[], [3, 11], [True], IDS]:
+            with self.assertRaises((ValueError, TypeError, OverflowError)):
+                branch.with_suffix(suffix)
+        self.assertEqual(branch.token_ids, IDS[:2])
+        self.assertEqual(branch.logits_f32le(), before)
+        for token in IDS[2:5]:
+            self.assertIsNone(branch.append(token))
+        self.assertEqual(branch.logits_f32le(), sibling.logits_f32le())
+        size = branch.cache_values
+        tight = frozen.prefill(IDS[:5], max_cache_values=size)
+        self.assertEqual(tight.max_cache_values, size)
+        with self.assertRaises(ValueError):
+            tight.append(1)
+        with self.assertRaises(ValueError):
+            frozen.prefill(IDS[:5], max_cache_values=size - 1)
+        self.assertEqual(tight.logits_f32le(), sibling.logits_f32le())
 
     def test_reject_invalid_without_mutation(self):
         checkpoint = self.wave.checkpoint_with_id()

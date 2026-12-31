@@ -184,7 +184,7 @@ impl NativeCausalLmWaveAttention {
             m.logits_from_hidden(hidden, shape, true)
         };
         let before = score(prefix.clone(), &field.bias)?;
-        self.reweight_with(&mut field, shape, self.config.active, next)?;
+        field.reweight(&self.config, next, self.config.active)?;
         let after = score(prefix, &field.bias)?;
         Ok((before, after))
     }
