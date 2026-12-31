@@ -18,21 +18,7 @@ struct Midpoint {
 impl Midpoint {
     fn near(estimate: f64, tolerance: f64) -> Option<Self> {
         let abs = estimate.abs();
-        let nearest = abs as f32;
-        // An f32 midpoint is itself exactly representable in f64. Use
-        // magnitudes to keep both signed zeros and the overflow edge simple.
-        let bits = if abs < f64::from(nearest) {
-            nearest.to_bits() - 1
-        } else {
-            nearest.to_bits()
-        };
-        let a = f32::from_bits(bits);
-        let b = f32::from_bits(bits + 1);
-        let midpoint = if b.is_infinite() {
-            f64::from(f32::MAX) + 2f64.powi(103)
-        } else {
-            (f64::from(a) + f64::from(b)) * 0.5
-        };
+        let (a, b, midpoint) = crate::compensated::magnitude_midpoint(abs);
         if (abs - midpoint).abs() > tolerance {
             return None;
         }

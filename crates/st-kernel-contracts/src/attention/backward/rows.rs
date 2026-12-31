@@ -3,12 +3,7 @@
 //! cancellation-sensitive output lanes with expanded products and quotients.
 use super::{finite, rounding, AttentionError, Ratios, ScoreDerivative, ScorePullback, Sum};
 
-#[derive(Default)]
-pub(super) struct Acc {
-    sum: f64,
-    tail: f64,
-    magnitude: f64,
-}
+pub(super) use crate::compensated::Acc;
 
 impl Acc {
     pub(super) fn add_score(&mut self, term: f64, retained: bool) {
@@ -32,19 +27,6 @@ impl Acc {
             // Screen both operations, including when either rounded to zero.
             self.magnitude = self.magnitude.max(1e-48);
         }
-    }
-}
-
-impl Acc {
-    pub(super) fn add(&mut self, term: f64) {
-        let sum = self.sum + term;
-        self.tail += if self.sum.abs() >= term.abs() {
-            (self.sum - sum) + term
-        } else {
-            (term - sum) + self.sum
-        };
-        self.sum = sum;
-        self.magnitude += term.abs();
     }
 
     fn needs_refinement(&self) -> bool {
@@ -92,7 +74,7 @@ pub(super) fn check_workspace(
 pub(super) fn narrow(values: Vec<Acc>) -> Result<Vec<f32>, AttentionError> {
     values
         .into_iter()
-        .map(|v| finite(if v.tail == 0. { v.sum } else { v.sum + v.tail } as f32))
+        .map(|v| finite(v.total() as f32))
         .collect()
 }
 
