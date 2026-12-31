@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>記憶の干渉計｜SpiralTorch</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="field.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="-20 -20 40 40" width="36" height="36" aria-hidden="true">
+        <g fill="none" stroke="currentColor" stroke-width="1.8">
+          <ellipse rx="18" ry="7" transform="rotate(-24)"/>
+          <ellipse rx="18" ry="7" transform="rotate(36)"/>
+          <ellipse rx="18" ry="7" transform="rotate(96)"/>
+        </g><circle r="3" fill="currentColor"/>
+      </svg>
+      SpiralTorch
+    </div>
+    <span class="code series">WAVE ATLAS &nbsp; / &nbsp; 02</span>
+    <span id="health" role="status">WASM 読込中</span>
+  </header>
+  <main>
+    <section class="intro">
+      <div>
+        <p class="eyebrow">QUERY CREDIT &nbsp;/&nbsp; 02</p>
+        <h1>記憶の干渉計</h1>
+      </div>
+      <p>どの言葉から、モデルは学ぶのか。<br>
+      2層の人工モデルで、過去の書き込みと最後の問いが<br class="wide">
+      同じ係数をどう動かすか、1更新ずつ比べます。</p>
+    </section>
+    <noscript>この実験には JavaScript と WebAssembly が必要です。</noscript>
+    <p id="failure" role="alert" hidden></p>
+    <div class="bench">
+      <form autocomplete="off">
+        <fieldset id="controls" disabled>
+          <div class="title-line">
+            <h2>実験条件</h2><button id="restart" type="reset">初期値に戻す</button>
+          </div>
+          <fieldset>
+            <legend>問いの位置 <span>Index</span></legend>
+            <div class="choices">
+              <label><input type="radio" name="query" value="3"><span>中央</span></label>
+              <label><input type="radio" name="query" value="4" checked><span>左寄り</span></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>学習に使う行</legend>
+            <div class="choices">
+              <label><input type="radio" name="span" value="history" checked><span>履歴</span></label>
+              <label><input type="radio" name="span" value="question"><span>問い</span></label>
+              <label><input type="radio" name="span" value="all"><span>全文</span></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>変化を許さない入力</legend>
+            <div class="choices">
+              <label><input type="radio" name="protect" value="repeat" checked><span>同じ語の反復</span></label>
+              <label><input type="radio" name="protect" value="other"><span>もう一方の問い</span></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>学習率 <span>η</span></legend>
+            <div class="choices rate">
+              <label><input type="radio" name="rate" value="0.01"><span>0.01</span></label>
+              <label><input type="radio" name="rate" value="0.05" checked><span>0.05</span></label>
+              <label><input type="radio" name="rate" value="0.1"><span>0.10</span></label>
+              <label><input type="radio" name="rate" value="0.2"><span>0.20</span></label>
+            </div>
+          </fieldset>
+          <p>条件を変えるたびに、係数ゼロの状態からやり直します。QKVは固定です。</p>
+        </fieldset>
+      </form>
+      <section class="scope" aria-labelledby="scope-heading">
+        <div class="title-line">
+          <h2 id="scope-heading">勾配の干渉</h2>
+          <div class="choices" role="group" aria-label="観察する係数">
+            <label><input type="radio" name="column" value="0" disabled><span>Wave</span></label>
+            <label><input type="radio" name="column" value="1" disabled checked><span>Index</span></label>
+            <label><input type="radio" name="column" value="2" disabled><span>W × I</span></label>
+          </div>
+        </div>
+        <p class="description">勾配は左端 −2、中央 0、右端 +2。<b>選択行</b>の勾配と逆向きに係数を動かします。</p>
+        <div id="plot" role="list" aria-label="初期勾配の符号と大きさ"></div>
+        <p id="interpretation"></p>
+        <div class="pegs">
+          <span>初期値からの係数変化</span>
+          <strong id="delta"></strong>
+        </div>
+      </section>
+    </div>
+    <section id="outcome" aria-label="更新の判定" aria-live="polite" aria-atomic="true">
+      <div class="stamp">
+        <span id="verdict">計算中</span>
+        <div><h2 id="winner"></h2><p id="reason"></p></div>
+      </div>
+      <dl>
+        <div><dt>更新前の差</dt><dd id="start"></dd></div>
+        <div><dt>候補の差</dt><dd id="proposal"></dd></div>
+        <div><dt>確定後の差</dt><dd id="actual"></dd></div>
+      </dl>
+    </section>
+    <section class="readout">
+      <p class="eyebrow">INTERVENTION &nbsp;/&nbsp; ATLAS</p>
+      <h2>変わったのは、記憶か、問いか。</h2>
+      <p>確定したモデルで、答え6と7のロジット差を比較します。正なら6が優勢です。<br>
+        幾何の効果は、すべて有効にしたときと、指定した範囲だけ無効にしたときの差です。</p>
+      <div id="readings"></div>
+      <p class="note">全文では履歴から再計算し、問いだけでは確定したモデルの履歴を固定します。基準が異なるので、2つの効果は足し合わせません。</p>
+    </section>
+    <details>
+      <summary>8通りの組み合わせと測定条件</summary>
+      <p>Wは言葉の末尾2文字を用いた波の類似度、Iは位置の近さ、W × Iは両者の積です。
+        表は、各範囲で3列すべてを切ったときからのロジット差の変化です。</p>
+      <div id="tables"></div>
+      <p id="control"></p>
+      <p>入力は「left: 」「right: 」と、中央「ask? 」または左寄り「also? 」です。問いの埋め込みと末尾2文字は同じです。
+        この実験の符号の違いはIndexを変えて作りました。汎用言語モデルの性能比較ではありません。</p>
+      <button id="export" type="button" disabled>測定値を JSON で保存</button>
+    </details>
+  </main>
+  <footer><span>SpiralTorch &nbsp; / &nbsp; Wave Memory</span><span>2 blocks &nbsp; · &nbsp; 1 head &nbsp; · &nbsp; 8 tokens</span></footer>
+  <script type="module" src="page.mjs"></script>
+</body>
+</html>
