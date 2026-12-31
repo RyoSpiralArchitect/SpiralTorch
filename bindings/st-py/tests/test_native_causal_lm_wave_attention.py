@@ -72,6 +72,45 @@ class WaveAttentionTests(unittest.TestCase):
         kept = st.NativeCausalLmWaveAttention(self.qkv, json.dumps(config), coefficients=weights)
         self.assertEqual(kept.coefficients, weights)
 
+    def test_selected_heads_commit_and_reject_as_a_unit(self):
+        w = st.NativeCausalLmWaveAttention(self.qkv, json.dumps(wave_config()),
+                                           coefficients=[.4, -.25, .2, -.1, .3, .5])
+        edit = (IDS[:5], 10, 7)
+        conflict = (IDS[:5], 7, 10)
+        keep = ([3], 7, 10)
+        saved = w.checkpoint_with_id()
+        for bad in ([], [0, 0], [1, 0], [2], [True], {0: 0}):
+            with self.assertRaises((ValueError, TypeError)):
+                w.step_guarded_indexed(*edit, *keep, heads=bad, geometry_rate=64.)
+        for bad in [dict(geometry_rate=1e-50), dict(geometry_rate=0.),
+                    dict(geometry_rate=64., min_gain=2**53 + 1),
+                    dict(geometry_rate=64., max_margin_drop=2**53 + 1),
+                    dict(geometry_rate=64., max_fisher_rao=2**53 + 1),
+                    dict(geometry_rate=64., min_gain=-1.),
+                    dict(geometry_rate=64., max_margin_drop=float("inf")),
+                    dict(geometry_rate=64., max_fisher_rao=-1e-100)]:
+            with self.assertRaises((ValueError, TypeError)):
+                w.step_guarded_indexed(*edit, *keep, heads=[0], **bad)
+        veto = w.step_guarded_indexed(*edit, *conflict, heads=[0], geometry_rate=64.)
+        self.assertTrue(veto["edit_improved"])
+        self.assertFalse(veto["accepted"])
+        self.assertEqual(veto["edit_gain"], -veto["control_change"])
+        self.assertEqual(saved, w.checkpoint_with_id())
+        denied = w.step_guarded_indexed(*edit, *keep, heads=[0],
+                                        geometry_rate=64., min_gain=2**53 + 2)
+        self.assertFalse(denied["accepted"])
+        self.assertEqual(w.checkpoint_with_id(), saved)
+        original = w.coefficients
+        direct = st.NativeCausalLmWaveAttention.from_bytes(self.model, *saved)
+        direct.step_indexed(*edit, geometry_rate=64., qkv_rate=0.)
+        step = w.step_guarded_indexed(*edit, *keep, heads=[0], geometry_rate=64.)
+        self.assertTrue(step["accepted"] and step["control_logits_identical"])
+        self.assertEqual((step["geometry_steps"], step["qkv_steps"]), (1, 0))
+        self.assertEqual(w.coefficients[:3], direct.coefficients[:3])
+        self.assertEqual(w.coefficients[3:], original[3:])
+        after = json.loads(w.probe_atlas(*edit).report_json())
+        self.assertEqual(step["edit_candidate"], after["arms"][-1]["contrast"])
+
     def test_no_loss_or_rate_can_silently_disappear(self):
         from decimal import Decimal
         ids = IDS[:5]
@@ -112,6 +151,9 @@ class WaveAttentionTests(unittest.TestCase):
         initial_coefficients = w.coefficients
         saved = w.checkpoint_with_id()
         atlas = w.probe_atlas(ids, 10, 7)
+        # Exact integer conversion applies to guard bounds, not to the existing clock API.
+        self.assertEqual(atlas.frame_json(2**53 + 1), atlas.frame_json(float(2**53)))
+        atlas.to_frame(2**53 + 1)
         self.assertIsInstance(atlas, st.CausalLmWaveAtlas)
         self.assertIn("CausalLmWaveAtlas", st.__all__)
         report = json.loads(atlas.report_json())

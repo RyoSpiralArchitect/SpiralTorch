@@ -161,5 +161,68 @@ for (const w of [trained, copy]) w.stepWindowsJson(ids, 2, 5, null, 0, .5, .001,
 const state = snapshot(trained);
 assert.deepEqual(snapshot(copy), state);
 const logits = [...trained.logits(ids, 2, 5, false)];
-console.log(JSON.stringify({state, logits, checks, indexed, indexed_logits}));
+const fixture = r.guarded;
+const tiny = wasm.NativeCausalLm.fromGpt2(fixture.model, from64(fixture.weights));
+let guarded;
+const triple = ([xs, a, b]) => [Uint32Array.from(xs), a, b];
+const train = triple(fixture.edit), keep = triple(fixture.control);
+for (const item of fixture.cases) {
+  const instance = tiny.waveAttention(0, fixture.config);
+  try {
+    const initial = snapshot(instance);
+    const attempt = (selection, rate, control = keep) => instance.stepGuardedIndexedJson(
+      ...train, ...control, selection, rate, 0, 0, 0);
+    for (const bad of [[], [0, 0], [1, 0], [2], [0, 1, 2]]) {
+      assert.throws(() => attempt(Uint32Array.from(bad), fixture.rate));
+    }
+    const heads = Uint32Array.from(item.step.heads);
+    assert.throws(() => attempt(heads, 1e-50));
+    assert.throws(() => attempt(heads, fixture.rate, [keep[0], 2 ** 32, keep[2]]));
+    assert.deepEqual(snapshot(instance), initial);
+    if (heads.length === 2) {
+      // Independent, nonzero limits expose swapped or ignored JS arguments.
+      for (const [bounds, expected] of [
+        [[8, 4, .001], [false, true, false]],
+        [[.1, .2, 4], [true, false, true]],
+        [[.1, 4, 4], [true, true, true]],
+      ]) {
+        const x = JSON.parse(instance.stepGuardedIndexedJson(...train, ...keep,
+          heads, fixture.rate, ...bounds));
+        assert.deepEqual([x.edit_improved, x.control_margin_kept,
+          x.control_distribution_kept], expected);
+        assert.equal(x.accepted, false);
+        assert.deepEqual(snapshot(instance), initial);
+      }
+    }
+    const report = JSON.parse(attempt(heads, fixture.rate));
+    for (const key of ["heads", "accepted", "geometry_steps", "qkv_steps", "control_logits_identical",
+                       "edit_improved", "control_order_kept", "control_greedy_kept",
+                       "control_distribution_kept", "control_margin_kept"]) {
+      assert.deepEqual(report[key], item.step[key], key);
+    }
+    const metrics = x => [x.edit_gain, x.control_change, x.control_fisher_rao];
+    compare("guard-" + heads.join("-"), metrics(report), metrics(item.step), 1e-5);
+    compare("weights-" + heads.join("-"), instance.coefficients, item.weights);
+    const scores = [train, keep].map((xs) => {
+      const probe = instance.probeAtlas(...xs);
+      try {
+        return JSON.parse(probe.reportJson()).arms.at(-1).contrast.greedy_id;
+      } finally {
+        probe.free();
+      }
+    });
+    assert.deepEqual(scores, item.scores.map(x => x[0]));
+    if (report.accepted) {
+      assert.deepEqual(scores, [6, 7]);
+      guarded = snapshot(instance);
+    } else {
+      assert.deepEqual(snapshot(instance), initial);
+    }
+  } finally {
+    instance.free();
+  }
+}
+tiny.free();
+assert(guarded);
+console.log(JSON.stringify({state, logits, checks, indexed, indexed_logits, guarded}));
 for (const x of [copy, trained, model]) x.free();

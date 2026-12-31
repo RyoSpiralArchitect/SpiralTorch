@@ -149,6 +149,58 @@ The model's pair budget includes the shared prefix once and the remaining
 layers once per arm. The logit budget counts all arms. Probing also caps
 the vocabulary at 1,048,576 entries.
 
+## Try a Head-Scoped Edit
+
+From a source checkout with its native Python extension, run
+[`python bindings/st-py/examples/native_wave_head_edit.py`](../../bindings/st-py/examples/native_wave_head_edit.py).
+It builds an eight-token, two-head decoder entirely in memory. Both heads
+carry values for the edit. Only head 1 carries values for the control. This
+is a deliberately constructed interference case, not an accuracy benchmark.
+
+```python
+# In the example, these prompts start with greedy choices [7, 7].
+wave = learner()
+decision = wave.step_guarded_indexed(
+    [1, 2, 5], 6, 7,       # increase 6 relative to 7
+    [3, 4, 5], 7, 6,       # retain 7 relative to 6
+    heads=[0], geometry_rate=0.25,
+)
+print(decision["accepted"], scores(wave))
+```
+
+With the same starting weights, one unrestricted geometry step changes both
+answers to 6. The guard rejects that proposal. Selecting head 0 alone
+changes just the first answer to 6 and leaves **every** control logit
+unchanged. Selecting head 1 alone also fails the guard. These are separate
+calls from identical initial states, not automatic search or a retry loop.
+
+- The edit provides the binary gradient. The control provides **no gradient**.
+  Head IDs must be strictly increasing and nonempty. Only those coefficient
+  rows enter the AmegaHypergrad tape. QKV weights, moments and clock stay put.
+- A candidate must strictly improve the edit margin and meet `min_gain`.
+  It must preserve the control's greedy ID and pair ordering (including ties),
+  and cannot reduce its margin by more than `max_margin_drop`.
+- At `max_fisher_rao=0` the entire f32 control logit row must be bit-identical.
+  A positive limit instead checks the computed Fisher-Rao distance between
+  the two full control distributions. All three bounds default to zero in Python.
+  Python integer guard bounds must convert exactly to binary64: `2**53 + 1`
+  is rejected, but `2**53 + 2` is allowed. Bounds are compared with the
+  unrounded change, not with a subtraction of two reported margins.
+- The result distinguishes `edit_candidate` and `control_candidate` from the
+  actual state: rejection is a normal result with `accepted=False`, not an
+  exception. It does not consume a step. A valid proposal may warm the
+  model's read-only training caches even if rejected, without changing any
+  checkpoint bytes. An improvement need not flip a token.
+  Protection covers this control and this update, not all inputs.
+- Budget for one indexed training forward and two reads per prompt, with
+  their pre-intervention blocks shared between the two reads. This is five
+  final vocabulary rows in total. The usual backward limits still apply.
+
+Rust: `step_guarded_indexed(edit, control, policy)`, using two borrowed
+`CausalLmWavePair` values and `CausalLmWaveGuard`. WASM:
+`stepGuardedIndexedJson(ids, target, rival, controlIds, controlTarget, controlRival, heads, rate, minGain, maxMarginDrop, maxFisherRao)`.
+Pass all three arrays as `Uint32Array` and specify all bounds explicitly.
+
 ## Other Clients
 
 Rust: `st_nn::causal_lm::NativeCausalLmWaveAttention`, with

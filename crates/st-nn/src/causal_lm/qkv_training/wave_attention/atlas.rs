@@ -3,7 +3,7 @@
 //! Prefix, chart coordinates, token IDs and all projection weights stay fixed.
 use super::*;
 use st_core::telemetry::atlas::{AtlasFragment, AtlasFrame};
-use st_kernel_contracts::fisher_rao::chart_squared_distance;
+use st_kernel_contracts::fisher_rao::chart_distance;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CausalLmWaveArm {
@@ -29,42 +29,10 @@ pub struct CausalLmWaveAtlas {
     pub(super) margin_contributions: [f64; 3],
 }
 
-// Four coalitions per column, four finite f32 logits each. An ordinary
-// two-term accumulator can lose a third scale before the first two cancel.
-#[derive(Default)]
-struct MarginSum {
-    parts: [f64; 16],
-    len: usize,
-}
-
-impl MarginSum {
-    fn add(&mut self, mut value: f64) {
-        let mut kept = 0;
-        for i in 0..self.len {
-            let mut other = self.parts[i];
-            if value.abs() < other.abs() {
-                std::mem::swap(&mut value, &mut other);
-            }
-            // FastTwoSum: save the exact residual, in increasing magnitude.
-            let hi = value + other;
-            let lo = other - (hi - value);
-            if lo != 0.0 {
-                self.parts[kept] = lo;
-                kept += 1;
-            }
-            value = hi;
-        }
-        self.parts[kept] = value;
-        self.len = kept + 1;
-    }
-
-    fn value(&self) -> f64 {
-        self.parts[..self.len].iter().sum()
-    }
-}
-
+// Subtract all four logits before narrowing. A very large common target
+// logit can hide a small but real change in the alternative's score.
 fn add_change(
-    sum: &mut MarginSum,
+    sum: &mut LogitSum,
     after: CausalLmTokenContrast,
     before: CausalLmTokenContrast,
     times: f64,
@@ -75,7 +43,7 @@ fn add_change(
         -before.target_logit,
         before.alternative_logit,
     ] {
-        sum.add(times * x);
+        sum.add_token(1, [times * x]);
     }
 }
 
@@ -91,7 +59,7 @@ fn contributions(arms: &[CausalLmWaveArm], active: usize) -> [f64; 3] {
         if active & bit == 0 {
             return 0.;
         }
-        let mut sum = MarginSum::default();
+        let mut sum = LogitSum::default();
         for m in 0usize..8 {
             if m & bit == 0 {
                 let times = if m.count_ones() == 1 { 1. } else { 2. };
@@ -103,7 +71,7 @@ fn contributions(arms: &[CausalLmWaveArm], active: usize) -> [f64; 3] {
                 );
             }
         }
-        sum.value() / 6.
+        sum.answer_mean(6)
     })
 }
 
@@ -179,18 +147,17 @@ impl NativeCausalLmWaveAttention {
             let contrast = NativeCausalLm::contrast_row(row, n, target, alternative);
             let score = TargetClassScore::from_logits(row, target)?;
             let distance = match &zero {
-                Some(first) => chart_squared_distance(first.data(), row)?.sqrt(),
+                Some(first) => chart_distance(first.data(), row)?,
                 None => 0.,
             };
-            let mut margin = MarginSum::default();
-            add_change(&mut margin, contrast, *baseline.get_or_insert(contrast), 1.);
+            let baseline_contrast = *baseline.get_or_insert(contrast);
             arms.push(CausalLmWaveArm {
                 mask: mask as u8,
                 contrast,
                 target_rank: score.target_rank,
                 target_nll: score.nll,
                 fisher_rao_from_zero: distance,
-                margin_from_zero: margin.value(),
+                margin_from_zero: guard::relative_gain(baseline_contrast, contrast, 0.),
             });
             if mask == 0 {
                 zero = Some(logits);

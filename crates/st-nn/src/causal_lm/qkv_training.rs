@@ -18,7 +18,8 @@ pub use session::{
     NativeCausalLmQkvTrainer,
 };
 pub use wave_attention::{
-    CausalLmWaveArm, CausalLmWaveAtlas, CausalLmWaveConfig, CausalLmWaveGradient, CausalLmWaveStep,
+    CausalLmWaveArm, CausalLmWaveAtlas, CausalLmWaveConfig, CausalLmWaveDecision,
+    CausalLmWaveGradient, CausalLmWaveGuard, CausalLmWavePair, CausalLmWaveStep,
     CausalLmWaveSymbol, NativeCausalLmWaveAttention,
 };
 

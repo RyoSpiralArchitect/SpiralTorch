@@ -1,0 +1,169 @@
+:root {
+  --paper: #f6f4eb;
+  --ink: #123737;
+  --sea: #00685e;
+  --leaf: #c6f2b2;
+  --ember: #b64725;
+  --rule: #bac6bb;
+  --serif: "Iowan Old Style", "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", Georgia, serif;
+  --mono: "SFMono-Regular", "Cascadia Mono", Menlo, monospace;
+  color: var(--ink);
+  background: var(--paper);
+  font: 16px/1.65 "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  background: radial-gradient(ellipse at 82% 4%, #d2e8cc77, transparent 40%),
+              radial-gradient(circle, #183d3620 .55px, transparent .7px) 0 0/7px 7px;
+}
+header, main { width: min(1170px, 91%); margin: auto }
+header, footer, .brand, .ruling, .legend, button, .intro {
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+}
+header { padding: 22px 0; border-bottom: 1px solid var(--ink) }
+p, h1, h2, dl, ol { margin: 0 }
+.brand { font: bold 1.24rem var(--serif); letter-spacing: -.025em; gap: .55rem }
+.brand span { font-weight: normal; font-style: italic; border-left: 1px solid; padding-left: .55rem }
+#health, .eyebrow, footer span { font: 600 .72rem/1.6 var(--mono); letter-spacing: .06em }
+#health { text-align: right }
+#health:before { content: ""; display: inline-block; vertical-align: middle; background: var(--sea); border-radius: 50%; width: .56rem; height: .56rem; margin-right: .4rem }
+.eyebrow { text-transform: uppercase; letter-spacing: .14em; color: var(--sea) }
+.intro { padding: clamp(32px, 4vw, 55px) 0; align-items: end }
+h1, h2 { font-family: var(--serif); line-height: 1.4; text-wrap: balance }
+h1 { font-size: clamp(2.2rem,4.4vw,3.8rem); letter-spacing: -.049em; margin: .15em 0 -.16em }
+.question { max-width: 24em; font-size: .99rem; font-weight: 500; line-height: 1.9 }
+.question b, .ledger b { font: 600 1.1em var(--mono) }
+em { font: bold 1.26rem var(--serif); color: var(--ember) }
+.workbench { display: grid; grid-template-columns: minmax(270px,.88fr) minmax(445px,2fr); gap: 25px; align-items: stretch }
+form { padding: 20px 10px 0 0; border-top: 2px solid }
+fieldset { min-width: 0; padding: 0; margin: 0; border: 0 }
+fieldset fieldset { margin-top: 1.25rem }
+legend { padding: 0; font-size: .92rem; font-weight: 700 }
+label, button, summary { cursor: pointer; touch-action: manipulation }
+input { accent-color: var(--sea); flex-shrink: 0; width: 18px; height: 18px }
+.segments { display: flex; margin-top: 8px; border: 1px solid var(--ink); background: #fff7; border-radius: 4px; overflow: hidden }
+.segments label { position: relative; flex: 1; text-align: center }
+.segments label + label { border-left: 1px solid var(--ink) }
+.segments span { display: block; padding: 10px 2px; font-size: .88rem; font-weight: 600 }
+.segments input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer }
+.segments input:checked + span { background: var(--ink); color: var(--paper) }
+.segments input:focus-visible + span { outline: 3px solid #e78353; outline-offset: -4px }
+@media (forced-colors: active) {
+  .segments input:checked + span { text-decoration: underline double; font-weight: bold }
+  .segments input:focus-visible + span { outline-color: Highlight }
+}
+.channels label { display: flex; align-items: center; min-height: 41px; gap: 10px; font-size: .83rem; border-bottom: 1px solid var(--rule) }
+.channels b { display: inline-block; min-width: 5em; font: bold .94rem var(--mono) }
+#method { color: #48635a; font-size: .8rem; margin: .5rem 0 }
+button { border: 0; padding: 4px 0; background: transparent; color: var(--sea); font: inherit; font-size: .8rem }
+button span { font-size: 1.3rem }
+button:hover, summary:hover { text-decoration: underline }
+#chart {
+  --side: 77px;
+  --copper: #ffb78d;
+  padding: 25px clamp(18px, 3vw, 39px) 20px;
+  background: radial-gradient(ellipse at 92% 9%, #39766165, transparent 65%),
+    repeating-linear-gradient(90deg, transparent 0 29px, #dff3de07 29px 30px), #103a38;
+  color: #fffdf3;
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 1px #123737, 0 7px 17px #091c1514;
+  min-height: 450px;
+}
+#chart .eyebrow { color: #b6d2c7 }
+#verdict { color: var(--ink); background: var(--leaf); font: 700 .8rem/2 var(--mono); padding: 0 .84rem; border-radius: 20px }
+#chart[data-state=hold] #verdict { background: var(--copper) }
+#outcome { font-size: clamp(1.38rem, 2.45vw, 2rem); margin: 10px 0 4px; letter-spacing: -.025em }
+#reason { font-size: .86rem; line-height: 1.65; color: #d3e2d9 }
+.plot { padding: .8rem 0 }
+.stages, .lane ol { display: grid; grid-template-columns: repeat(3, 1fr); text-align: center }
+.stages { margin-left: var(--side); font-size: .75rem; color: #c9ded4 }
+.lane { display: grid; grid-template-columns: var(--side) 1fr; color: var(--leaf); border-bottom: 1px solid #aacfc441; padding: 5px 0 12px }
+#control { color: var(--copper) }
+.lane div:first-child { align-self: center; grid-row: span 2; font: bold 1.25rem var(--mono) }
+.lane small { display: block; font-size: .8rem; font-weight: normal; line-height: 1.65 }
+.lane div:nth-child(2) { position: relative; height: 55px }
+.lane svg { width: 100%; height: 100%; display: block; overflow: visible }
+.zero { stroke: #efecdf66; stroke-dasharray: 2 4; vector-effect: non-scaling-stroke }
+.lane path { fill: none; stroke: currentColor; stroke-width: 2px; vector-effect: non-scaling-stroke }
+.rollback { stroke-dasharray: 4 5 }
+.lane i { position: absolute; transform: translate(-50%, -50%); border: 2px solid currentColor; border-radius: 50%; width: 10px; height: 10px; background: currentColor }
+.lane i.open { background: var(--ink) }
+.lane ol { list-style: none; padding: 0; font: 1rem/1.1 var(--mono) }
+.lane li > span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+.legend { color: #cbddd6; font-size: .74rem; flex-wrap: wrap; gap: .3rem }
+.ledger { margin: 2.5rem 0 1.5rem; display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 5% }
+.ledger > div { border-top: 1px solid; padding-top: 1.2rem }
+.ledger h2 { font-size: clamp(1.26rem,2.1vw,1.65rem); margin: .55rem 0 }
+.ledger p:not(.eyebrow), details p { font-size: .87rem; line-height: 1.95 }
+dl { display: grid; grid-template-columns: 4.7rem 1fr; align-items: center; font: .9rem/2.5 var(--mono); padding-top: 1.4rem }
+dd { margin: 0; display: flex; align-items: center; gap: 16px }
+dd span { display: block; height: .6rem; background: #dce5d8; flex: 1 }
+dd i { display: block; height: 100%; background: var(--sea) }
+dd i.minus { background: var(--ember) }
+table { border-collapse: collapse; width: 100%; font: .9rem/1.65 var(--mono); text-align: right; margin: 1rem 0 }
+th, td { padding: .43rem .2rem; border-bottom: 1px solid var(--rule) }
+th:first-child, caption { text-align: left }
+thead th, caption { font: 600 .8rem/1.7 sans-serif }
+caption { padding-bottom: .6rem }
+details { border-block: 1px solid var(--rule); padding: 1.2rem 0 }
+summary { font-size: .9rem; font-weight: 700 }
+.readout { padding-top: 1rem }
+footer { margin-top: 2.4rem; padding: 0 0 2.5rem; color: #465e53 }
+footer p { font-size: .8rem; max-width: 56em }
+footer span { white-space: nowrap }
+#failure { padding: 16px; color: #871600; overflow-wrap: anywhere }
+@media (max-width: 930px) {
+  .intro, footer { flex-direction: column; align-items: flex-start }
+  .question { max-width: 100% }
+  .workbench { grid-template-columns: minmax(230px, .75fr) minmax(0, 1.4fr); gap: 16px }
+  form { padding-right: 0 }
+  #chart { --side: 57px }
+  .legend { font-size: .71rem }
+}
+@media (max-width: 740px) {
+  header { gap: .4rem; padding: 14px 0 }
+  .brand { gap: .37rem; font-size: 1.06rem }
+  .brand span { padding-left: .37rem }
+  .brand svg { width: 29px }
+  #health { font-size: .64rem; letter-spacing: -.025em; max-width: 8em }
+  .workbench, .ledger { grid-template-columns: 1fr; gap: 1.3rem }
+  .intro { padding: 23px 0 17px; gap: .65rem }
+  h1 { font-size: clamp(1.72rem, 7.7vw, 2.4rem) }
+  .question { font-size: .86rem; line-height: 1.8 }
+  #controls { display: grid; grid-template-columns: 1fr auto; column-gap: .6rem }
+  form { padding-top: .65rem }
+  fieldset fieldset { margin-top: .56rem; grid-column: span 2 }
+  fieldset fieldset:last-of-type { grid-column: span 1 }
+  fieldset fieldset:last-of-type legend, form .eyebrow { position: absolute; clip-path: inset(50%); width:1px; height:1px; overflow:hidden }
+  .segments { margin-top: .16rem }
+  .channels { display: flex; gap: .4rem }
+  .channels label { flex: 1; min-height: 39px; gap: 5px }
+  .channels span { font-size: 0 }
+  .channels b { min-width: 0; font-size: .87rem }
+  #method { margin: .22rem 0 0; font-size: .72rem }
+  button { align-self: start; margin-top: .78rem; gap: .3rem }
+  #chart { --side: 47px; padding: 18px 13px 15px; min-height: 0 }
+  .lane div:first-child, .lane ol { font-size: .91rem }
+  .lane div:nth-child(2) { height: 45px }
+  .lane small { font-size: .73rem }
+  .ledger { margin: 1.9rem 0 }
+  table { font-size: clamp(.69rem, 3.2vw, .84rem) }
+  thead th { font-size: .72rem }
+  details th:first-child { max-width: 6rem }
+  .legend { display: block }
+  .legend span { display: block }
+  footer { margin-top: 1.5rem }
+}
+@media (max-width: 350px) {
+  .brand span { display: none }
+  h1 { font-size: 1.48rem }
+  #controls { column-gap: .3rem }
+  button { font-size: .68rem }
+  .segments span { font-size: .76rem }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .lane .path { animation: trace .48s ease-out both }
+  @keyframes trace { from { stroke-dasharray: 0 350 } to { stroke-dasharray: 350 0 } }
+}

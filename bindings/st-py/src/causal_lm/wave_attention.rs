@@ -3,7 +3,9 @@
 use super::*;
 use crate::tensor::f32le_bytes;
 use pyo3::types::{PyDict, PyFloat, PyInt};
-use st_nn::causal_lm::{CausalLmWaveConfig, NativeCausalLmWaveAttention as Wave};
+use st_nn::causal_lm::{
+    CausalLmWaveConfig, CausalLmWaveGuard, CausalLmWavePair, NativeCausalLmWaveAttention as Wave,
+};
 
 #[pyclass(name = "NativeCausalLmWaveAttention", module = "spiraltorch")]
 struct PyWaveAttention {
@@ -24,6 +26,18 @@ fn check_scalar(x: &Bound<'_, PyAny>) -> PyResult<()> {
 fn scalar(x: &Bound<'_, PyAny>) -> PyResult<f64> {
     check_scalar(x)?;
     x.extract()
+}
+
+fn guard_bound(x: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let value = scalar(x)?;
+    // Python compares a built-in int to a float without first rounding
+    // the integer. In particular 2**53 + 1 must not relax a lower bound.
+    if x.is_exact_instance_of::<PyInt>() && !x.eq(value)? {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "integer wave guard bounds must be exactly representable as f64",
+        ));
+    }
+    Ok(value)
 }
 
 fn controls(
@@ -303,6 +317,59 @@ impl PyWaveAttention {
                 self.inner
                     .step_indexed(&ids, target, alternative, rate, step)
             })
+            .map_err(error)?;
+        crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(ids, target, alternative, control_ids, control_target, control_alternative, *,
+                     heads, geometry_rate, min_gain=None, max_margin_drop=None, max_fisher_rao=None))]
+    fn step_guarded_indexed(
+        &mut self,
+        py: Python<'_>,
+        ids: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        alternative: &Bound<'_, PyAny>,
+        control_ids: &Bound<'_, PyAny>,
+        control_target: &Bound<'_, PyAny>,
+        control_alternative: &Bound<'_, PyAny>,
+        heads: &Bound<'_, PyAny>,
+        geometry_rate: &Bound<'_, PyAny>,
+        min_gain: Option<&Bound<'_, PyAny>>,
+        max_margin_drop: Option<&Bound<'_, PyAny>>,
+        max_fisher_rao: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let n = sequence_len(heads)?;
+        if !(1..=self.inner.head_count()).contains(&n) {
+            return Err(error("expected a nonempty selection of attention heads"));
+        }
+        let heads = tokens(heads, n)?;
+        let policy = CausalLmWaveGuard::checked(
+            &heads,
+            scalar(geometry_rate)?,
+            min_gain.map(guard_bound).transpose()?.unwrap_or(0.),
+            max_margin_drop.map(guard_bound).transpose()?.unwrap_or(0.),
+            max_fisher_rao.map(guard_bound).transpose()?.unwrap_or(0.),
+        )
+        .map_err(error)?;
+        let (ids, target, alternative) = self.pair(ids, target, alternative, false)?;
+        let count = self
+            .inner
+            .input_count([1, sequence_len(control_ids)?], true)
+            .map_err(error)?;
+        let other = tokens(control_ids, count)?;
+        let edit = CausalLmWavePair {
+            ids: &ids,
+            target,
+            alternative,
+        };
+        let control = CausalLmWavePair {
+            ids: &other,
+            target: dimension(control_target)?,
+            alternative: dimension(control_alternative)?,
+        };
+        let report = py
+            .detach(|| self.inner.step_guarded_indexed(edit, control, policy))
             .map_err(error)?;
         crate::json::json_to_py(py, &serde_json::to_value(report).map_err(error)?)
     }

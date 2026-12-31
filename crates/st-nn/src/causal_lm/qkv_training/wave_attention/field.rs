@@ -124,6 +124,28 @@ impl CausalLmWaveConfig {
         self.active[0] || self.active[2]
     }
 
+    pub(super) fn visit_symbols<'a>(
+        &'a self,
+        ids: &[usize],
+        mut emit: impl FnMut(&'a CausalLmWaveSymbol),
+    ) -> CausalLmResult<()> {
+        let use_wave = self.uses_wave();
+        let mut bytes = 0usize;
+        for id in ids {
+            let i = self
+                .symbols
+                .binary_search_by_key(id, |s| s.id)
+                .map_err(|_| "missing wave symbol for input ID")?;
+            let s = &self.symbols[i];
+            bytes = bytes.saturating_add(s.text.len());
+            if use_wave && bytes > LanguageWaveEncoder::MAX_CAUSAL_BYTES {
+                return Err("expanded wave text exceeds budget".into());
+            }
+            emit(s);
+        }
+        Ok(())
+    }
+
     pub(super) fn guard(&self) -> CausalLmResult<OpenCartesianTopos> {
         Ok(OpenCartesianTopos::new(
             self.curvature,
@@ -205,10 +227,16 @@ impl NativeCausalLmWaveAttention {
     }
 
     // Shared accumulation order for forward, learning, and interventions.
-    fn write_scores(&self, values: &[f32], bias: &mut [f32], [b, t]: [usize; 2], keep: [bool; 3]) {
-        let h = self.weights.shape().0;
+    fn write_scores(
+        coefficients: &Tensor,
+        values: &[f32],
+        bias: &mut [f32],
+        [b, t]: [usize; 2],
+        keep: [bool; 3],
+    ) {
+        let h = coefficients.shape().0;
         for batch in 0..b {
-            for (head, weights) in self.weights.data().chunks_exact(3).enumerate() {
+            for (head, weights) in coefficients.data().chunks_exact(3).enumerate() {
                 for q in 0..t {
                     for k in 0..=q {
                         let at = 3 * ((batch * t + q) * t + k);
@@ -231,7 +259,23 @@ impl NativeCausalLmWaveAttention {
         shape: [usize; 2],
         keep: [bool; 3],
     ) -> CausalLmResult<()> {
-        self.write_scores(field.features.data(), field.bias.data_mut(), shape, keep);
+        self.reweight_with(field, shape, keep, &self.weights)
+    }
+
+    pub(super) fn reweight_with(
+        &self,
+        field: &mut Field,
+        shape: [usize; 2],
+        keep: [bool; 3],
+        coefficients: &Tensor,
+    ) -> CausalLmResult<()> {
+        Self::write_scores(
+            coefficients,
+            field.features.data(),
+            field.bias.data_mut(),
+            shape,
+            keep,
+        );
         self.config
             .guard()?
             .guard_tensor("wave_ablation", &field.bias)?;
@@ -250,19 +294,7 @@ impl NativeCausalLmWaveAttention {
         }
         atlas.guard_tensor("wave_coefficients", &self.weights)?;
         let mut symbols = Vec::with_capacity(ids.len());
-        let mut bytes = 0usize;
-        for id in ids {
-            let i = c
-                .symbols
-                .binary_search_by_key(id, |s| s.id)
-                .map_err(|_| "missing wave symbol for input ID")?;
-            let s = &c.symbols[i];
-            bytes = bytes.saturating_add(s.text.len());
-            if use_wave && bytes > LanguageWaveEncoder::MAX_CAUSAL_BYTES {
-                return Err("expanded wave text exceeds budget".into());
-            }
-            symbols.push(s);
-        }
+        c.visit_symbols(ids, |s| symbols.push(s))?;
         let encoder = LanguageWaveEncoder::new(c.curvature, c.temperature)?;
         let [bands, sheets, echoes] = c.frame;
         let frame = SimpleZFrame::new(bands, sheets, echoes);
@@ -314,7 +346,7 @@ impl NativeCausalLmWaveAttention {
                 }
             }
         }
-        self.write_scores(&values, &mut bias, [b, t], c.active);
+        Self::write_scores(&self.weights, &values, &mut bias, [b, t], c.active);
         let features = Tensor::from_vec(b * t * t, 3, values)?;
         let bias = Tensor::from_vec(b * h * t, t, bias)?;
         atlas.guard_tensor("wave_features", &features)?;

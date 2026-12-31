@@ -3,6 +3,34 @@
 These demos run SpiralTorch geometry/training primitives directly in the browser via
 `spiraltorch-wasm`.
 
+## Wave Atlas: change one answer, retain another
+
+[Wave heads](wave-heads/index.html) is a Japanese-language, CPU-only example.
+It constructs the same synthetic two-head decoder as the
+[Python example](../../st-py/examples/native_wave_head_edit.py). The weights
+and symbol table are generated in memory. There is no tokenizer, server-side
+model, or network model download.
+
+From the repository root, with wasm-pack and the wasm32 target installed:
+
+```sh
+wasm-pack build bindings/st-wasm --target web --dev -- --locked --no-default-features --features nn
+node bindings/st-wasm/tests/wave_heads.mjs bindings/st-wasm/pkg
+python3 -m http.server 8080 --bind 127.0.0.1 --directory bindings/st-wasm
+```
+
+Open [the bench](http://127.0.0.1:8080/examples/wave-heads/). The optional
+Node 24 check exercises the web build, not a second implementation of the
+optimizer. Each change starts from scratch. Switch between updating head 0,
+head 1 and both, enable any subset of the three score columns, and compare
+fixed learning rate with a matched proposal length. Dashed lines indicate
+rollback. The reversed prompts never participate in the update or the
+decision. A higher margin need not flip the winning ID.
+
+Only the control prompt is protected. This decoder was deliberately built
+to exhibit interference; this is a mechanism test, not a language benchmark.
+See the [shared Rust/Python/WASM contract](../../../docs/python/native-wave-attention.md).
+
 ## Quickstart (recommended)
 
 From the repo root:
