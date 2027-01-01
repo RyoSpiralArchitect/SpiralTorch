@@ -1,4 +1,4 @@
-use std::{f64::consts::PI, time::Duration};
+use std::time::Duration;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -259,20 +259,22 @@ impl PyCircleLockMapConfig {
         burn_in: usize,
         samples: usize,
         qmax: usize,
-    ) -> Self {
-        Self {
-            inner: CircleLockMapConfig {
-                lam_min,
-                lam_max,
-                lam_bins,
-                wd_min,
-                wd_max,
-                wd_bins,
-                burn_in,
-                samples,
-                qmax,
-            },
-        }
+    ) -> PyResult<Self> {
+        let inner = CircleLockMapConfig {
+            lam_min,
+            lam_max,
+            lam_bins,
+            wd_min,
+            wd_max,
+            wd_bins,
+            burn_in,
+            samples,
+            qmax,
+        };
+        inner.checked_cell_count().ok_or_else(|| {
+            PyValueError::new_err("circle map dimensions exceed addressable storage")
+        })?;
+        Ok(Self { inner })
     }
 
     #[staticmethod]
@@ -325,6 +327,35 @@ impl PyCircleLockMapConfig {
     #[getter]
     pub fn qmax(&self) -> usize {
         self.inner.qmax
+    }
+
+    /// Measure one cell without fitting an oscillator or starting a ticker.
+    /// Use omega = omega0 / wd - 1 and kappa = kappa_hat * lambda. The signed
+    /// mean_turns includes whole turns; rotation is its residue in [0, 1).
+    /// Strength measures rational fit, not confidence in phase locking.
+    #[pyo3(signature = (omega, kappa))]
+    pub fn measure<'py>(
+        &self,
+        py: Python<'py>,
+        omega: f64,
+        kappa: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let config = self.inner.clone();
+        let cell = py
+            .detach(move || config.measure(omega, kappa))
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                "circle measurement requires finite dynamics, samples > 0 and qmax <= 2147483647",
+            )
+            })?;
+        let out = PyDict::new(py);
+        out.set_item("mean_turns", cell.mean_turns)?;
+        out.set_item("rotation", cell.rotation)?;
+        out.set_item("ratio_p", cell.ratio_p)?;
+        out.set_item("ratio_q", cell.ratio_q)?;
+        out.set_item("error", cell.error)?;
+        out.set_item("strength", cell.strength)?;
+        Ok(out)
     }
 }
 
@@ -502,14 +533,30 @@ impl PyPsiSynchroConfig {
         circle_map: Option<&Bound<PyCircleLockMapConfig>>,
         telemetry: Option<&Bound<PyPsiTelemetryConfig>>,
     ) -> PyResult<Self> {
+        if !step.is_finite() || step <= 0.0 {
+            return Err(PyValueError::new_err("step must be finite and positive"));
+        }
+        let ticker_interval = ticker_interval
+            .map(Duration::try_from_secs_f64)
+            .transpose()
+            .map_err(|_| {
+                PyValueError::new_err(
+                    "ticker_interval must be a representable nonnegative duration",
+                )
+            })?;
         let mut inner = PsiSynchroConfig {
             step,
             samples,
-            ticker_interval: ticker_interval.map(|secs| Duration::from_secs_f64(secs.max(0.0))),
+            ticker_interval,
             min_ident_points,
             max_ident_points,
             ..Default::default()
         };
+        if inner.checked_observation_count().is_none() {
+            return Err(PyValueError::new_err(
+                "retained observations exceed the addressable array size",
+            ));
+        }
         if let Some(cfg) = metamemb {
             inner.metamemb = cfg.borrow().inner.clone();
         }
@@ -537,6 +584,15 @@ impl PyPsiSynchroConfig {
     #[getter]
     pub fn samples(&self) -> usize {
         self.inner.samples
+    }
+
+    /// Half-open sample range for every successful terminal fit, or None
+    /// if the configured sample budget is insufficient.
+    #[getter]
+    pub fn identification_range(&self) -> Option<(usize, usize)> {
+        self.inner
+            .identification_range()
+            .map(|range| (range.start, range.end))
     }
 
     #[getter]
@@ -638,11 +694,7 @@ impl PyPsiBranchState {
     }
 
     pub fn poincare_period(&self) -> f64 {
-        if self.inner.wd.abs() <= f64::EPSILON {
-            f64::INFINITY
-        } else {
-            2.0 * PI / self.inner.wd
-        }
+        self.inner.poincare_period()
     }
 }
 
@@ -1264,10 +1316,7 @@ pub fn run_multibranch_demo_py(
     branches: &Bound<PyAny>,
     config: Option<&Bound<PyPsiSynchroConfig>>,
 ) -> PyResult<Py<PyPsiSynchroResult>> {
-    let branch_states = parse_branch_states(py, branches)?;
-    let config = resolve_synchro_config(config);
-    let result = run_zspace_learning_rs(config, branch_states);
-    Py::new(py, PyPsiSynchroResult::from_result(result))
+    run_zspace_learning_py(py, branches, config)
 }
 
 #[pyfunction(name = "run_zspace_learning")]
@@ -1279,7 +1328,7 @@ pub fn run_zspace_learning_py(
 ) -> PyResult<Py<PyPsiSynchroResult>> {
     let branch_states = parse_branch_states(py, branches)?;
     let config = resolve_synchro_config(config);
-    let result = run_zspace_learning_rs(config, branch_states);
+    let result = py.detach(move || run_zspace_learning_rs(config, branch_states));
     Py::new(py, PyPsiSynchroResult::from_result(result))
 }
 

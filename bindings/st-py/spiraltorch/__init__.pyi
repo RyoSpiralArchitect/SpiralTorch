@@ -14545,6 +14545,15 @@ class MetaMembConfig:
     def theta(self) -> Tuple[float, float, float]: ...
 
 
+class _CircleRotation(TypedDict):
+    mean_turns: float
+    rotation: float
+    ratio_p: int
+    ratio_q: int
+    error: float
+    strength: float
+
+
 class CircleLockMapConfig:
     def __init__(
         self,
@@ -14562,6 +14571,8 @@ class CircleLockMapConfig:
 
     @staticmethod
     def default() -> CircleLockMapConfig: ...
+
+    def measure(self, omega: float, kappa: float) -> _CircleRotation: ...
 
     @property
     def lam_min(self) -> float: ...
@@ -14648,6 +14659,9 @@ class PsiSynchroConfig:
 
     @property
     def samples(self) -> int: ...
+
+    @property
+    def identification_range(self) -> tuple[int, int] | None: ...
 
     @property
     def ticker_interval(self) -> float | None: ...
@@ -14956,6 +14970,13 @@ class PsiSynchroResult:
     def by_branch(self) -> List[Tuple[str, ZPulseSnapshot]]: ...
 
 
+# The module's constructor attributes shadow these classes in
+# annotations inside its namespace.
+_PsiBranch = PsiBranchState
+_PsiConfig = PsiSynchroConfig
+_PsiResult = PsiSynchroResult
+
+
 class _PsiModule(ModuleType):
     MetaMembConfig: type[MetaMembConfig]
     CircleLockMapConfig: type[CircleLockMapConfig]
@@ -14969,15 +14990,17 @@ class _PsiModule(ModuleType):
     PsiSynchroPulse: type[PsiSynchroPulse]
     PsiSynchroResult: type[PsiSynchroResult]
 
+    @staticmethod
     def run_multibranch_demo(
-        branches: Sequence[PsiBranchState],
-        config: PsiSynchroConfig | None = ...,
-    ) -> PsiSynchroResult: ...
+        branches: Sequence[_PsiBranch],
+        config: _PsiConfig | None = ...,
+    ) -> _PsiResult: ...
 
+    @staticmethod
     def run_zspace_learning(
-        branches: Sequence[PsiBranchState],
-        config: PsiSynchroConfig | None = ...,
-    ) -> PsiSynchroResult: ...
+        branches: Sequence[_PsiBranch],
+        config: _PsiConfig | None = ...,
+    ) -> _PsiResult: ...
 
 
 psi: _PsiModule
