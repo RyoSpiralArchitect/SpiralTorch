@@ -1562,6 +1562,122 @@ class SpiralTorchSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"Mellin value\[0\] became non-finite"):
             overflow_grid.evaluate_stable(1.0 + 0.0j)
 
+    def test_mellin_public_classes_and_training_direction(self) -> None:
+        for name in ("MellinLogGrid", "MellinEvalPlan", "LogZSeries", "FractalFieldGenerator"):
+            self.assertIs(getattr(st, name), getattr(st.frac, name))
+            self.assertIn(name, st.__all__)
+        self.assertEqual(
+            st.frac.mellin_exp_decay_samples(0.0, 0.125, 8),
+            st.frac.mellin_exp_decay_samples_scaled(0.0, 0.125, len=8, rate=1.0),
+        )
+        import math
+
+        # The radius overflows float32, but the scaled exponential does not.
+        for rate in (2.0**-126, 2.0**-128):
+            decay = st.MellinLogGrid.exp_decay_scaled(89.0, 1.0, 2, rate)
+            reference = sum(math.exp(t - rate * math.exp(t)) for t in (89, 90)) / 2
+            actual = decay.evaluate(1 + 0j)
+            self.assertLess(abs(actual / reference - 1), 2e-7)
+            self.assertEqual(decay.evaluate_stable(1 + 0j), actual)
+        grid = st.MellinLogGrid(0.0, 1.0, [1 + 0j, 1 + 0j])
+        coeff = grid.weighted_series()
+        self.assertEqual(grid.evaluate_with_series_with_derivative(0j, coeff), (1 + 0j, 0.5 + 0j))
+        self.assertEqual(
+            grid.evaluate_many_with_series_with_derivative([0j], coeff), ([1 + 0j], [0.5 + 0j])
+        )
+        self.assertEqual(grid.evaluate_mesh_magnitude_flat([0.0], [0.0]), [1.0])
+        self.assertAlmostEqual(grid.evaluate_mesh_log_magnitude_flat([0.0], [0.0])[0], math.log(2))
+
+        a, b = [0j] * 129, [0j] * 129
+        big, small = 2.0**114, 2.0**54
+        a[1], a[2], a[64], a[126], a[127] = 1j * small, big, -small, -big, -0.5
+        b[2], b[64], b[126] = -small, -1.0, 1.0
+        grid = st.MellinLogGrid(0.0, 1.0, a)
+        target = st.frac.MellinLogGrid(0.0, 1.0, b)
+        plan = grid.plan_vertical_line(0.0, [0.0])
+        self.assertIsInstance(plan, st.MellinEvalPlan)
+        loss, grad = grid.l2_loss_grad_plan_match_grid(plan, target)
+        self.assertEqual(loss, small**2)
+        self.assertEqual(grad[3], complex(-1.0, 2 * small))
+        self.assertEqual(grid.samples, a)
+        self.assertEqual(grid.train_step_l2_plan_match_grid(plan, target, lr=0.25), loss)
+        self.assertEqual(grid.samples[3], complex(0.25, -0.5 * small))
+        self.assertEqual(grid.weighted_series()[3], grid.samples[3])
+        self.assertEqual(target.samples, b)
+
+    def test_mellin_self_match_and_failed_training_are_atomic(self) -> None:
+        grid = st.frac.MellinLogGrid(0.0, 1.0, [0j, 1j, 0j])
+        target = st.frac.MellinLogGrid(0.0, 1.0, [0j] * 3)
+        plan = st.MellinEvalPlan.vertical_line(0.0, 1.0, 0.0, [0.0])
+        before = (grid.samples, grid.weighted_series())
+        self.assertEqual(grid.l2_loss_grad_plan_match_grid(plan, grid), (0.0, [0j] * 3))
+        self.assertEqual(grid.train_step_l2_plan_match_grid(plan, grid, 1.0), 0.0)
+        wrong = st.frac.MellinEvalPlan.vertical_line(1.0, 1.0, 0.0, [0.0])
+        for p, other, lr in [(plan, grid, 0.0), (wrong, grid, 1.0), (plan, target, 3e38)]:
+            with self.assertRaises(ValueError):
+                grid.train_step_l2_plan_match_grid(p, other, lr)
+        self.assertEqual((grid.samples, grid.weighted_series()), before)
+
+    def test_mellin_endpoint_is_scaled_before_rounding(self) -> None:
+        import math
+        import struct
+
+        grid = st.frac.MellinLogGrid(-64.0, 1.0, [complex(2.0**-149), 0j])
+        self.assertEqual(grid.weighted_series(), [0j, 0j])
+        point = -2.0 + 0j
+        value = struct.unpack("<f", struct.pack("<f", math.exp(128.0) * 2.0**-150))[0]
+        self.assertEqual(grid.evaluate(point), value)
+        self.assertEqual(grid.evaluate_with_derivative_stable(point), (value, -64.0 * value))
+        plan = grid.plan_vertical_line(-2.0, [0.0])
+        self.assertEqual(plan.evaluate_with_derivative_stable(grid), ([value], [-64.0 * value]))
+        with self.assertRaisesRegex(ValueError, r"Mellin value\[1\]"):
+            grid.evaluate_many_stable([point, -4.0 + 0j])
+
+    def test_mellin_stable_zero_padding_and_tail(self) -> None:
+        for size in (3, 100):
+            with self.subTest(size=size):
+                samples = [0j, 1 + 0j] + [0j] * (size - 2)
+                grid = st.frac.MellinLogGrid(0.0, 1.0, samples)
+                plan = grid.plan_vertical_line(1.0, [0.0])
+                point = 1 + 0j
+                expected = grid.evaluate(point)
+                self.assertAlmostEqual(expected, 2.718281828, delta=1e-6)
+                self.assertEqual(grid.evaluate_stable(point), expected)
+                self.assertEqual(
+                    grid.evaluate_with_derivative_stable(point), (expected, expected)
+                )
+                self.assertEqual(grid.evaluate_many_stable([point]), [expected])
+                self.assertEqual(plan.evaluate_stable(grid), [expected])
+                for values, slopes in (
+                    grid.evaluate_many_with_derivative_stable([point]),
+                    plan.evaluate_with_derivative_stable(grid),
+                ):
+                    self.assertEqual((values, slopes), ([expected], [expected]))
+
+        # The Python entry takes samples: trapezoidal endpoints count for half.
+        samples = [2.0 ** -k for k in range(137)]
+        values, slopes = st.zspace.zspace_eval_with_derivative_stable(
+            samples, [0.0] * len(samples), [2.0], [0.0]
+        )
+        self.assertEqual(values, [(136.0, 0.0)])
+        self.assertEqual(slopes, [(4624.0, 0.0)])
+
+    def test_mellin_finite_limit_before_and_after_differentiation(self) -> None:
+        unit = 2.0**98
+        maximum = float.fromhex("0x1.fffffep+127")
+        # Trapezoidal endpoints are halved before applying the lattice factors.
+        grid = st.frac.MellinLogGrid(0.0, 25.0, [2 * unit, unit, 85_899_336 * unit])
+        self.assertEqual(grid.evaluate_stable(0j), maximum)
+        for a, b, finite in ((97_612_880, 5, True), (97_612_864, 20, False)):
+            samples = [2 * a * unit, 0.0, 0.0, 0.0, 0.0, 2 * b * unit]
+            grid = st.frac.MellinLogGrid(11.0, 1.0, samples)
+            plan = grid.plan_vertical_line(0.0, [0.0])
+            if finite:
+                self.assertEqual(plan.evaluate_with_derivative_stable(grid)[1], [maximum])
+            else:
+                with self.assertRaisesRegex(ValueError, r"Mellin derivative\[0\]"):
+                    plan.evaluate_with_derivative_stable(grid)
+
     def test_drl_safety_metrics_smoke(self) -> None:
         word = {
             "name": "AI",
