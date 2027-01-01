@@ -11,101 +11,155 @@
 use crate::mellin_types::{ComplexScalar, MellinError, MellinResult, Scalar, ZSpaceError};
 use std::f32::consts::PI;
 
+pub(crate) mod boundary;
+mod stable;
+use boundary::Terms;
+
 pub type ZSpaceResult<T> = Result<T, ZSpaceError>;
 
-#[derive(Clone, Copy)]
-struct ValidatedSeries<'a> {
+/// Work with the polynomial degree, not the sampled lattice length. Trim only
+/// after quadrature/windowing, and keep a constant for the zero polynomial.
+pub(crate) fn effective_series(weighted: &[ComplexScalar]) -> &[ComplexScalar] {
+    let len = weighted
+        .iter()
+        .rposition(|&c| c != ComplexScalar::new(0.0, 0.0))
+        .map_or(weighted.len().min(1), |i| i + 1);
+    &weighted[..len]
+}
+
+/// Both 1/z and the relative scaling of the first and last terms must fit
+/// in normal f32 range. Test the exponent without first computing z^degree.
+pub(crate) fn inverse_scale_is_safe(z: ComplexScalar, degree: usize) -> bool {
+    let square = z.norm_sqr();
+    square.is_normal()
+        && (degree as f64) * f64::from(square).log2().abs() < 2.0 * f64::from(1 - Scalar::MIN_EXP)
+}
+
+pub(crate) struct ValidatedSeries<'a> {
     coefficients: &'a [ComplexScalar],
-    prefix: &'a [ComplexScalar],
-    head: ComplexScalar,
-    tail: ComplexScalar,
+    weights: Option<&'a [Scalar]>,
+    last_only: bool,
+    // Lazily prepared from exactly these samples and weights, shared by every probe.
+    differences: boundary::SampleDifferences,
 }
 
 impl<'a> ValidatedSeries<'a> {
     fn new(weighted: &'a [ComplexScalar]) -> MellinResult<Self> {
-        let Some((tail, prefix)) = weighted.split_last() else {
+        if weighted.is_empty() {
             return Err(ZSpaceError::EmptySeries.into());
-        };
+        }
         for (index, coefficient) in weighted.iter().enumerate() {
             if !complex_is_finite(*coefficient) {
                 return Err(MellinError::NonFiniteSample { index });
             }
         }
-        let head = prefix.first().copied().unwrap_or(*tail);
         Ok(Self {
             coefficients: weighted,
-            prefix,
-            head,
-            tail: *tail,
+            weights: None,
+            differences: Default::default(),
+            last_only: weighted[..weighted.len() - 1]
+                .iter()
+                .all(|&x| x == ComplexScalar::default()),
         })
     }
 
-    fn direct(self, z: ComplexScalar) -> ComplexScalar {
-        let mut value = self.tail;
-        for coefficient in self.prefix.iter().rev() {
-            value = *coefficient + z * value;
-        }
-        value
+    pub(crate) fn for_inverse(weighted: &'a [ComplexScalar]) -> MellinResult<Self> {
+        Self::new(effective_series(weighted))
     }
 
-    fn direct_with_derivative(self, z: ComplexScalar) -> (ComplexScalar, ComplexScalar) {
-        let mut value = self.tail;
-        let mut derivative = ComplexScalar::new(0.0, 0.0);
-        for coefficient in self.prefix.iter().rev() {
-            derivative = derivative * z + value;
-            value = *coefficient + z * value;
+    // Only for a validated grid or validated raw samples. Keep the
+    // weights separate until after widening, including in the cold path.
+    pub(crate) fn quadrature(samples: &'a [ComplexScalar], weights: &'a [Scalar]) -> Self {
+        debug_assert_eq!(samples.len(), weights.len());
+        let n = samples
+            .iter()
+            .zip(weights)
+            .rposition(|(&x, &w)| w != 0. && x != ComplexScalar::default())
+            .map_or(1, |i| i + 1);
+        Self {
+            coefficients: &samples[..n],
+            weights: Some(&weights[..n]),
+            differences: Default::default(),
+            last_only: samples[..n - 1]
+                .iter()
+                .zip(weights)
+                .all(|(&x, &w)| w == 0. || x == ComplexScalar::default()),
         }
-        (value, derivative)
     }
 
-    fn inverse(self, z: ComplexScalar) -> ComplexScalar {
-        if self.coefficients.len() == 1 || z == ComplexScalar::new(0.0, 0.0) {
-            return self.head;
-        }
-
-        let inverse_z = ComplexScalar::new(1.0, 0.0) / z;
-        let mut value = self.head;
-        for coefficient in self.coefficients.iter().skip(1) {
-            value = *coefficient + inverse_z * value;
-        }
-
-        let mut z_power = ComplexScalar::new(1.0, 0.0);
-        for _ in 0..self.coefficients.len() - 1 {
-            z_power *= z;
-        }
-        z_power * value
+    fn direct(&self, z: ComplexScalar) -> ComplexScalar {
+        self.unscaled_pair::<false, false>(z).0
     }
 
-    fn inverse_with_derivative(self, z: ComplexScalar) -> (ComplexScalar, ComplexScalar) {
-        if self.coefficients.len() == 1 {
-            return (self.head, ComplexScalar::new(0.0, 0.0));
-        }
-        if z == ComplexScalar::new(0.0, 0.0) {
-            let derivative = self
-                .coefficients
-                .get(1)
-                .copied()
-                .unwrap_or_else(|| ComplexScalar::new(0.0, 0.0));
-            return (self.head, derivative);
-        }
-
-        let inverse_z = ComplexScalar::new(1.0, 0.0) / z;
-        let mut value = self.head;
-        let mut derivative_inverse = ComplexScalar::new(0.0, 0.0);
-        for coefficient in self.coefficients.iter().skip(1) {
-            derivative_inverse = derivative_inverse * inverse_z + value;
-            value = *coefficient + inverse_z * value;
-        }
-
-        let mut z_power = ComplexScalar::new(1.0, 0.0);
-        for _ in 0..self.coefficients.len() - 1 {
-            z_power *= z;
-        }
-        let transformed = z_power * value;
-        let degree = ComplexScalar::new((self.coefficients.len() - 1) as Scalar, 0.0);
-        let derivative = z_power * inverse_z * (degree * value - inverse_z * derivative_inverse);
-        (transformed, derivative)
+    fn direct_with_derivative(&self, z: ComplexScalar) -> (ComplexScalar, ComplexScalar) {
+        self.unscaled_pair::<true, false>(z)
     }
+
+    /// The Mellin observable includes the origin and quadrature step. In
+    /// particular, P and dP/dz need not fit in f32 on their own.
+    pub(crate) fn direct_mellin<const SLOPE: bool>(
+        &self,
+        s: ComplexScalar,
+        z: ComplexScalar,
+        factor: ComplexScalar,
+        start: Scalar,
+        step: Scalar,
+        index: usize,
+    ) -> MellinResult<(ComplexScalar, ComplexScalar)> {
+        self.mapped_mellin::<SLOPE, false>(s, z, factor, start, step, index)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COLD:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+    pub(crate) static DIFFERENCE_PREPARATIONS: std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+}
+
+// Compose dM/ds before narrowing. A finite result can have a start * P
+// term outside the f32 range, even when the final prefactor is small.
+#[cfg(any(feature = "wgpu", test))]
+pub(crate) fn mellin_slope(
+    start: Scalar,
+    step: Scalar,
+    prefactor: ComplexScalar,
+    z: ComplexScalar,
+    p: ComplexScalar,
+    dpdz: ComplexScalar,
+    weighted: &[ComplexScalar],
+) -> ComplexScalar {
+    let wide = |c: ComplexScalar| num_complex::Complex64::new(f64::from(c.re), f64::from(c.im));
+    let (a, b) = (
+        wide(p) * f64::from(start),
+        wide(z) * f64::from(step) * wide(dpdz),
+    );
+    let cancels = |x: f64, y: f64| {
+        let size = x.abs() + y.abs();
+        size > 0.0 && (x + y).abs() <= 32.0 * f64::from(Scalar::EPSILON) * size
+    };
+    // P and P' have each been rounded to f32. Near cancellation, use the
+    // actual lattice coordinate per sample instead of amplifying their error.
+    // This final host-side correction also covers GPU-produced series.
+    let (t, d) = (wide(z), wide(dpdz));
+    if cancels(a.re, b.re)
+        || cancels(a.im, b.im)
+        || cancels(t.re * d.re, -t.im * d.im)
+        || cancels(t.re * d.im, t.im * d.re)
+    {
+        if let Some(resolved) =
+            boundary::recompute(weighted, z, prefactor, Terms::Ds { start, step })
+        {
+            return resolved;
+        }
+    }
+    let slope = wide(prefactor) * (a + b);
+    boundary::resolve(
+        ComplexScalar::new(slope.re as Scalar, slope.im as Scalar),
+        weighted,
+        z,
+        prefactor,
+        Terms::Ds { start, step },
+    )
 }
 
 #[inline]
@@ -243,20 +297,7 @@ impl LogLatticeWindow {
 /// Compute trapezoidal-rule weights for a log-uniform lattice.
 #[inline]
 pub fn trapezoidal_weights(len: usize) -> ZSpaceResult<Vec<Scalar>> {
-    if len == 0 {
-        return Err(ZSpaceError::EmptySamples);
-    }
-    if len == 1 {
-        return Ok(vec![1.0]);
-    }
-    let mut weights = vec![1.0; len];
-    if let Some(first) = weights.first_mut() {
-        *first = 0.5;
-    }
-    if let Some(last) = weights.last_mut() {
-        *last = 0.5;
-    }
-    Ok(weights)
+    trapezoidal_weights_in(len, LogLatticeWindow::Rectangular, false, Vec::new())
 }
 
 /// Compute trapezoidal-rule weights and optionally apply a window + sum-preserving renormalisation.
@@ -269,19 +310,37 @@ pub fn trapezoidal_weights_windowed(
     window: LogLatticeWindow,
     preserve_sum: bool,
 ) -> ZSpaceResult<Vec<Scalar>> {
-    let mut weights = trapezoidal_weights(len)?;
-    if window == LogLatticeWindow::Rectangular && !preserve_sum {
+    trapezoidal_weights_in(len, window, preserve_sum, Vec::new())
+}
+
+pub(crate) fn trapezoidal_weights_in(
+    len: usize,
+    window: LogLatticeWindow,
+    preserve_sum: bool,
+    mut weights: Vec<Scalar>,
+) -> ZSpaceResult<Vec<Scalar>> {
+    if len == 0 {
+        return Err(ZSpaceError::EmptySamples);
+    }
+    debug_assert!(weights.is_empty());
+    weights.resize(len, 1.);
+    if len > 1 {
+        weights[0] = 0.5;
+        weights[len - 1] = 0.5;
+    }
+    if window == LogLatticeWindow::Rectangular {
         return Ok(weights);
     }
 
-    let base_sum: Scalar = weights.iter().sum();
     window.apply(&mut weights);
     if preserve_sum {
-        let sum: Scalar = weights.iter().sum();
-        if sum > Scalar::EPSILON && base_sum.is_finite() {
+        // Summing unit weights in binary32 stalls at 2^24.
+        let base_sum = (len - 1).max(1) as f64;
+        let sum: f64 = weights.iter().map(|&w| f64::from(w)).sum();
+        if sum > f64::from(Scalar::EPSILON) {
             let scale = base_sum / sum;
-            for w in weights.iter_mut() {
-                *w *= scale;
+            for w in &mut weights {
+                *w = (f64::from(*w) * scale) as Scalar;
             }
         }
     }
@@ -305,11 +364,81 @@ pub fn mellin_log_lattice_prefactor(
         return Err(MellinError::NonFiniteAbscissa { re: s.re, im: s.im });
     }
 
-    let step = ComplexScalar::new(log_step, 0.0);
-    let start = ComplexScalar::new(log_start, 0.0);
-    let prefactor = finite_output((s * start).exp() * step, "Mellin prefactor", 0)?;
-    let z = finite_output((s * step).exp(), "Z-plane mapping", 0)?;
+    // Form the two products in binary64 before reducing the phase. Two
+    // finite binary32 factors can overflow or lose whole radians in f32.
+    let map = |t: Scalar, scale: Scalar| {
+        let t = f64::from(t);
+        let phase = f64::from(s.im) * t;
+        let amplitude = (f64::from(s.re) * t).exp() * f64::from(scale);
+        let (sin, cos) = phase.sin_cos();
+        ComplexScalar::new((amplitude * cos) as Scalar, (amplitude * sin) as Scalar)
+    };
+    let prefactor = finite_output(map(log_start, log_step), "Mellin prefactor", 0)?;
+    let z = finite_output(map(log_step, 1.), "Z-plane mapping", 0)?;
     Ok((prefactor, z))
+}
+
+// Only callers evaluating the full observable can recover an overflowing
+// lattice factor. Mark it like an underflow so needs_physical uses the
+// input coordinates. The public mapping API still rejects either overflow.
+pub(crate) fn observable_lattice(
+    start: Scalar,
+    step: Scalar,
+    s: ComplexScalar,
+) -> MellinResult<(ComplexScalar, ComplexScalar)> {
+    match mellin_log_lattice_prefactor(start, step, s) {
+        Err(MellinError::NonFiniteOutput {
+            quantity: "Mellin prefactor" | "Z-plane mapping",
+            ..
+        }) => Ok((ComplexScalar::default(), ComplexScalar::default())),
+        pair => pair,
+    }
+}
+
+pub(crate) fn needs_physical(
+    prefactor: ComplexScalar,
+    z: ComplexScalar,
+    s: ComplexScalar,
+    _start: Scalar,
+    step: Scalar,
+) -> bool {
+    // A large angle alone does not lose bits: both coordinates are
+    // products of two binary32 inputs formed in binary64.
+    // The true radial tick can survive cancellation even when exp(x)
+    // rounded to one. Compute its increment directly on tight grids.
+    let radial = f64::from(s.re).abs() * f64::from(step);
+    let tiny_tick = (radial > 0. && radial < f64::from(Scalar::EPSILON))
+        || (s.im != 0. && f64::from(s.im).abs() * f64::from(step) < f64::from(Scalar::EPSILON));
+    tiny_tick
+        || [prefactor, z]
+            .iter()
+            .any(|v| v.re.abs().max(v.im.abs()) < Scalar::MIN_POSITIVE)
+}
+
+// Re-evaluate the *observable* when a later factor can magnify a lost
+// binary32 lane. A zero component alone is not evidence that it vanished:
+// real-valued evaluation commonly has an identically zero imaginary lane.
+#[cfg(any(feature = "wgpu", test))]
+pub(crate) fn needs_wide_intermediate(
+    p: ComplexScalar,
+    dp: ComplexScalar,
+    z: ComplexScalar,
+    factor: ComplexScalar,
+    start: Scalar,
+    step: Scalar,
+    slope: bool,
+) -> bool {
+    let gain = f64::from(factor.re).abs() + f64::from(factor.im).abs();
+    let z_abs = f64::from(z.re).abs() + f64::from(z.im).abs();
+    let small = |x: ComplexScalar| {
+        x.re.is_subnormal() || x.im.is_subnormal() || x == ComplexScalar::default()
+    };
+    let rotates = factor.im != 0. || z.im != 0.;
+    let vulnerable = |x: ComplexScalar| small(x) || (rotates && (x.re == 0. || x.im == 0.));
+    (gain > 1. && vulnerable(p))
+        || (slope
+            && ((gain * f64::from(start.abs()) > 1. && vulnerable(p))
+                || (gain * f64::from(step) * z_abs > 1. && vulnerable(dp))))
 }
 
 /// Evaluate a weighted Z-transform at the point `z`.
@@ -362,6 +491,32 @@ pub fn prepare_weighted_series(
     samples: &[ComplexScalar],
     weights: &[Scalar],
 ) -> ZSpaceResult<Vec<ComplexScalar>> {
+    prepare_weighted_in(samples, weights, Vec::new())
+}
+
+pub(crate) fn prepare_weighted_in(
+    samples: &[ComplexScalar],
+    weights: &[Scalar],
+    mut weighted: Vec<ComplexScalar>,
+) -> ZSpaceResult<Vec<ComplexScalar>> {
+    validate_inputs(samples, weights)?;
+    debug_assert!(weighted.is_empty());
+    weighted.reserve_exact(samples.len());
+    for (index, (sample, &weight)) in samples.iter().zip(weights.iter()).enumerate() {
+        let coefficient = *sample * ComplexScalar::new(weight, 0.0);
+        if !complex_is_finite(coefficient) {
+            return Err(ZSpaceError::NonFiniteWeightedCoeff {
+                index,
+                re: coefficient.re,
+                im: coefficient.im,
+            });
+        }
+        weighted.push(coefficient);
+    }
+    Ok(weighted)
+}
+
+fn validate_inputs(samples: &[ComplexScalar], weights: &[Scalar]) -> ZSpaceResult<()> {
     if samples.is_empty() {
         return Err(ZSpaceError::EmptySamples);
     }
@@ -383,20 +538,7 @@ pub fn prepare_weighted_series(
             return Err(ZSpaceError::NonFiniteSampleCoeff { index });
         }
     }
-
-    let mut weighted = Vec::with_capacity(samples.len());
-    for (index, (sample, &weight)) in samples.iter().zip(weights.iter()).enumerate() {
-        let coefficient = *sample * ComplexScalar::new(weight, 0.0);
-        if !complex_is_finite(coefficient) {
-            return Err(ZSpaceError::NonFiniteWeightedCoeff {
-                index,
-                re: coefficient.re,
-                im: coefficient.im,
-            });
-        }
-        weighted.push(coefficient);
-    }
-    Ok(weighted)
+    Ok(())
 }
 
 /// Evaluate a weighted power series using the precomputed coefficients.
@@ -472,15 +614,16 @@ pub fn evaluate_weighted_series_many_with_derivative(
 
 /// Evaluate a weighted power series using the inverse-polynomial representation.
 ///
-/// This is numerically preferable for `|z| > 1` because it evaluates
-/// `Q(1/z)` with `|1/z| < 1` and then rescales by `z^{n-1}`.
+/// Evaluates the reversed polynomial at `1/z` and rescales it by the
+/// effective degree. Uses widened direct Horner inside the unit disk, for
+/// linear series, and where inverse rescaling risks a range error.
 pub fn evaluate_weighted_series_inverse(
     weighted: &[ComplexScalar],
     z: ComplexScalar,
 ) -> MellinResult<ComplexScalar> {
-    let series = ValidatedSeries::new(weighted)?;
+    let series = ValidatedSeries::for_inverse(weighted)?;
     validate_z(z)?;
-    finite_output(series.inverse(z), "series value", 0)
+    finite_output(series.stable_pair::<false>(z).0, "series value", 0)
 }
 
 /// Evaluate a weighted power series and its `d/dz` derivative using the inverse-polynomial representation.
@@ -490,26 +633,19 @@ pub fn evaluate_weighted_series_with_derivative_inverse(
     weighted: &[ComplexScalar],
     z: ComplexScalar,
 ) -> MellinResult<(ComplexScalar, ComplexScalar)> {
-    let series = ValidatedSeries::new(weighted)?;
+    let series = ValidatedSeries::for_inverse(weighted)?;
     validate_z(z)?;
-    let (value, derivative) = series.inverse_with_derivative(z);
+    let (value, derivative) = series.stable_pair::<true>(z);
     finite_outputs(value, derivative, 0)
 }
 
 /// Evaluate a weighted power series using a stable strategy:
-/// direct Horner for `|z| <= 1`, inverse representation for `|z| > 1`.
+/// direct Horner for `|z| <= 1`, guarded inverse evaluation for `|z| > 1`.
 pub fn evaluate_weighted_series_stable(
     weighted: &[ComplexScalar],
     z: ComplexScalar,
 ) -> MellinResult<ComplexScalar> {
-    let series = ValidatedSeries::new(weighted)?;
-    validate_z(z)?;
-    let value = if z.norm_sqr() <= 1.0 {
-        series.direct(z)
-    } else {
-        series.inverse(z)
-    };
-    finite_output(value, "series value", 0)
+    evaluate_weighted_series_inverse(weighted, z)
 }
 
 /// Evaluate a weighted power series and its derivative using the stable strategy.
@@ -519,14 +655,7 @@ pub fn evaluate_weighted_series_with_derivative_stable(
     weighted: &[ComplexScalar],
     z: ComplexScalar,
 ) -> MellinResult<(ComplexScalar, ComplexScalar)> {
-    let series = ValidatedSeries::new(weighted)?;
-    validate_z(z)?;
-    let (value, derivative) = if z.norm_sqr() <= 1.0 {
-        series.direct_with_derivative(z)
-    } else {
-        series.inverse_with_derivative(z)
-    };
-    finite_outputs(value, derivative, 0)
+    evaluate_weighted_series_with_derivative_inverse(weighted, z)
 }
 
 /// Evaluate the weighted power series at multiple `z` values using the stable strategy.
@@ -540,16 +669,12 @@ pub fn evaluate_weighted_series_many_stable(
     if z_values.is_empty() {
         return Err(ZSpaceError::EmptyZValues.into());
     }
-    let series = ValidatedSeries::new(weighted)?;
+    let series = ValidatedSeries::for_inverse(weighted)?;
 
     let mut out = Vec::with_capacity(z_values.len());
     for (index, &z) in z_values.iter().enumerate() {
         validate_z(z)?;
-        let value = if z.norm_sqr() <= 1.0 {
-            series.direct(z)
-        } else {
-            series.inverse(z)
-        };
+        let value = series.stable_pair::<false>(z).0;
         out.push(finite_output(value, "series value", index)?);
     }
     Ok(out)
@@ -568,17 +693,13 @@ pub fn evaluate_weighted_series_many_with_derivative_stable(
     if z_values.is_empty() {
         return Err(ZSpaceError::EmptyZValues.into());
     }
-    let series = ValidatedSeries::new(weighted)?;
+    let series = ValidatedSeries::for_inverse(weighted)?;
 
     let mut values = Vec::with_capacity(z_values.len());
     let mut derivatives = Vec::with_capacity(z_values.len());
     for (index, &z) in z_values.iter().enumerate() {
         validate_z(z)?;
-        let (value, derivative) = if z.norm_sqr() <= 1.0 {
-            series.direct_with_derivative(z)
-        } else {
-            series.inverse_with_derivative(z)
-        };
+        let (value, derivative) = series.stable_pair::<true>(z);
         let (value, derivative) = finite_outputs(value, derivative, index)?;
         values.push(value);
         derivatives.push(derivative);
@@ -595,9 +716,11 @@ pub fn mellin_transform_via_z(
     s: ComplexScalar,
 ) -> MellinResult<ComplexScalar> {
     let weights = trapezoidal_weights(samples.len())?;
-    let (prefactor, z) = mellin_log_lattice_prefactor(log_start, log_step, s)?;
-    let series = weighted_z_transform(samples, &weights, z)?;
-    finite_output(prefactor * series, "Mellin value", 0)
+    let (prefactor, z) = observable_lattice(log_start, log_step, s)?;
+    validate_inputs(samples, &weights)?;
+    ValidatedSeries::quadrature(samples, &weights)
+        .direct_mellin::<false>(s, z, prefactor, log_start, log_step, 0)
+        .map(|pair| pair.0)
 }
 
 /// Evaluate the Mellin transform via Z-plane series and return `d/ds`.
@@ -610,27 +733,163 @@ pub fn mellin_transform_via_z_with_derivative(
     s: ComplexScalar,
 ) -> MellinResult<(ComplexScalar, ComplexScalar)> {
     let weights = trapezoidal_weights(samples.len())?;
-    let (prefactor, z) = mellin_log_lattice_prefactor(log_start, log_step, s)?;
+    let (prefactor, z) = observable_lattice(log_start, log_step, s)?;
 
-    let weighted = prepare_weighted_series(samples, &weights)?;
-    let (series, d_series_dz) = evaluate_weighted_series_with_derivative(&weighted, z)?;
-
-    let start = ComplexScalar::new(log_start, 0.0);
-    let step = ComplexScalar::new(log_step, 0.0);
-
-    let value = finite_output(prefactor * series, "Mellin value", 0)?;
-    let d_value_ds = finite_output(
-        prefactor * (start * series + step * z * d_series_dz),
-        "Mellin derivative",
-        0,
-    )?;
-    Ok((value, d_value_ds))
+    validate_inputs(samples, &weights)?;
+    ValidatedSeries::quadrature(samples, &weights)
+        .direct_mellin::<true>(s, z, prefactor, log_start, log_step, 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fmt::Debug;
+
+    #[test]
+    fn replay_review_dense_dc_separates_lanes_only_on_the_physical_axis() {
+        use crate::mellin::MellinLogGrid;
+        let c = ComplexScalar::new;
+        let h = 1. / 256.;
+        for (len, pad, reverse, shift) in [
+            (131, 0, false, false),
+            (132, 2, true, false),
+            (133, 3, true, true),
+            (134, 0, false, true),
+        ] {
+            let axis = (2 * pad + len - 1) as f32;
+            let center = -axis * h * 0.5;
+            let start = if shift { center.next_up() } else { center };
+            let mut a = vec![c(0., 0.); len + 2 * pad];
+            // Hermitian background. Swap the two value and slope lanes
+            // by rotating the whole series by i on the reverse runs.
+            for j in 0..len {
+                a[pad + j] = c(1., (2. * j as f32 - (len - 1) as f32) / 256.);
+            }
+            for (v, d) in a[pad + 1..=pad + 7]
+                .iter_mut()
+                .zip([1., -6., 15., -20., 15., -6., 1.])
+            {
+                v.re += d / 32.;
+            }
+            if reverse {
+                a.reverse();
+                for z in &mut a {
+                    *z = c(-z.im, z.re);
+                }
+            }
+            let b = vec![c(0., 0.); a.len()];
+            let g = MellinLogGrid::new(start, h, a.clone()).unwrap();
+            let t = MellinLogGrid::new(start, h, b.clone()).unwrap();
+            let points = [c(0., 1. / 65536.), c(0., -0.0625), c(0.03125, 0.125)];
+            let p = g.plan_many(&points).unwrap();
+            let (values, slopes) = g.evaluate_plan_with_derivative_stable(&p).unwrap();
+            for (i, &s) in points.iter().enumerate() {
+                let exact = boundary::physical::<true>(&a, Some(g.weights()), s, start, h).unwrap();
+                assert_eq!((values[i], slopes[i]), exact, "len={len} s={s:?}");
+            }
+            let (loss, grad, _) =
+                boundary::training(&a, &b, g.weights(), t.weights(), &points[..2], start, h)
+                    .unwrap();
+            let p = g.plan_many(&points[..2]).unwrap();
+            assert_eq!(
+                g.l2_loss_grad_plan_match_grid(&p, &t).unwrap(),
+                (loss, grad),
+                "len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_review_conjugate_high_tick_does_not_alias_dc() {
+        use crate::mellin::MellinLogGrid;
+        let c = ComplexScalar::new;
+        let h = 1. / 256.;
+        let start = -0.375;
+        let points = [
+            c(0., 804.25),
+            c(0., 0.125),
+            c(0., -804.25),
+            c(0.03125, 1608.5),
+            c(-0.03125, -804.),
+            c(0.03125, 0.125),
+        ];
+        for n in [20, 21, 132, 133] {
+            // Two shifted copies of (1-z^2)^8, plus a nonzero remainder.
+            // Alternate between the two poles on the same prepared series.
+            let mut a = vec![c(0., 0.); n];
+            for (j, b) in [1., -8., 28., -56., 70., -56., 28., -8., 1.]
+                .into_iter()
+                .enumerate()
+            {
+                a[1 + 2 * j].re = b;
+                a[n - 2 - 2 * j].im = b * 0.25;
+            }
+            a[0] = c(2f32.powi(-92), -2f32.powi(-95));
+            let g = MellinLogGrid::new(start, h, a.clone()).unwrap();
+            let y = vec![c(0., 0.); n];
+            let p = g.plan_many(&points).unwrap();
+            let w = g.weights();
+            let (values, slopes) = g.evaluate_plan_with_derivative_stable(&p).unwrap();
+            for ((v, d), s) in values.iter().zip(&slopes).zip(points) {
+                let exact = boundary::physical::<true>(&a, Some(w), s, start, h).unwrap();
+                assert_eq!((*v, *d), exact, "n={n} s={s:?}");
+            }
+            let (loss, grad, _) = boundary::training(&a, &y, w, w, &points, start, h).unwrap();
+            let t = MellinLogGrid::new(start, h, y).unwrap();
+            assert_eq!(
+                g.l2_loss_grad_plan_match_grid(&p, &t).unwrap(),
+                (loss, grad),
+                "n={n}"
+            );
+        }
+    }
+
+    // A nonzero remainder must survive, even when it is below the
+    // resolution of a binary64 sum over the unfactored row.
+    #[test]
+    fn replay_review_distributed_value_and_slope_keep_remainders() {
+        let c = ComplexScalar::new;
+        let h = 1. / 256.;
+        let small = 2f32.powi(-73);
+        for mixed in [false, true] {
+            let mut a = vec![c(small, -small * 0.25)];
+            for _ in 0..20 {
+                a.extend(
+                    [1., -6., 15., -20., 15., -6., 1.]
+                        .map(|x| c(x, if mixed { -0.75 * x } else { 0. })),
+                );
+            }
+            a.push(c(-small * 0.125, small));
+            let w = trapezoidal_weights(a.len()).unwrap();
+            let series = ValidatedSeries::quadrature(&a, &w);
+            for s in [c(0., 0.), c(0.03125, 0.0625), c(-0.25, -0.5), c(0., 0.125)] {
+                let exact = boundary::physical::<true>(&a, Some(&w), s, -0.375, h).unwrap();
+                let got = crate::mellin::centered::refine::<true>(
+                    &a,
+                    Some(&w),
+                    s,
+                    -0.375,
+                    h,
+                    Default::default(),
+                    &series.differences,
+                )
+                .unwrap();
+                assert_eq!(got, exact, "mixed={mixed} s={s:?}");
+                let value = crate::mellin::centered::refine::<false>(
+                    &a,
+                    Some(&w),
+                    s,
+                    -0.375,
+                    h,
+                    Default::default(),
+                    &series.differences,
+                )
+                .unwrap();
+                assert_eq!(value.0, exact.0);
+            }
+            assert!(series.differences.direct[0].get().unwrap().is_some());
+        }
+    }
 
     fn assert_non_finite_output<T: Debug>(
         result: MellinResult<T>,
@@ -720,6 +979,17 @@ mod tests {
         .unwrap();
         assert_eq!(value, weighted[0]);
         assert_eq!(derivative, weighted[1]);
+    }
+
+    #[test]
+    fn replay_review_normalization_tukey_mass() {
+        let intervals = 1 << 25;
+        let w = trapezoidal_weights_windowed(intervals + 1, LogLatticeWindow::Tukey, true).unwrap();
+        let constant = w.iter().map(|&x| f64::from(x)).sum::<f64>() / intervals as f64;
+        assert!(
+            (constant - 1.).abs() <= f64::from(Scalar::EPSILON),
+            "{constant}"
+        );
     }
 
     #[test]
@@ -852,6 +1122,313 @@ mod tests {
             (direct_deriv - via_z_deriv).norm() < 1e-6,
             "deriv diff={}",
             (direct_deriv - via_z_deriv).norm()
+        );
+    }
+
+    #[test]
+    fn inverse_and_stable_keep_a_representable_decaying_tail() {
+        let z = ComplexScalar::new(2.0, 0.0);
+        // Every term contributes one at z = 2, including the subnormal tail.
+        let coefficients: Vec<_> = (0..=136)
+            .map(|k| ComplexScalar::new(2f64.powi(-k) as Scalar, 0.0))
+            .collect();
+        let expected = ComplexScalar::new(137.0, 0.0);
+        let slope = ComplexScalar::new(136.0 * 137.0 / 4.0, 0.0);
+        assert_eq!(
+            evaluate_weighted_series_inverse(&coefficients, z).unwrap(),
+            expected
+        );
+        assert_eq!(
+            evaluate_weighted_series_with_derivative_inverse(&coefficients, z).unwrap(),
+            (expected, slope)
+        );
+        assert_eq!(
+            evaluate_weighted_series_with_derivative_stable(&coefficients, z).unwrap(),
+            (expected, slope)
+        );
+        assert_eq!(
+            evaluate_weighted_series_many_with_derivative_stable(&coefficients, &[z]).unwrap(),
+            (vec![expected], vec![slope])
+        );
+    }
+
+    #[test]
+    fn inverse_rescaling_preserves_small_terms_next_to_a_subnormal_tail() {
+        let mut coefficients = [ComplexScalar::default(); 51];
+        coefficients[0].re = 2f32.powi(-100);
+        coefficients[50].re = Scalar::from_bits(1);
+        let z = ComplexScalar::new(2.0, 0.0);
+        let (value, slope) =
+            evaluate_weighted_series_with_derivative_stable(&coefficients, z).unwrap();
+        assert_eq!(value.re, 3.0 * 2f32.powi(-100));
+        assert_eq!(slope.re, 50.0 * 2f32.powi(-100));
+    }
+
+    #[test]
+    fn inverse_recovers_a_finite_linear_result_after_cancellation() {
+        let a = 2f32.powi(126);
+        let coefficients = [-a, 2.0 * a, 0.0].map(|x| ComplexScalar::new(x, 0.0));
+        let z = ComplexScalar::new(2.0, 0.0);
+        let expected = (ComplexScalar::new(3.0 * a, 0.0), coefficients[1]);
+        assert_eq!(
+            evaluate_weighted_series_stable(&coefficients, z).unwrap(),
+            expected.0
+        );
+        assert_eq!(
+            evaluate_weighted_series_with_derivative_inverse(&coefficients, z).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn inverse_does_not_round_a_derivative_overflow_back_to_max() {
+        let a = 2f32.powi(124);
+        let coefficients = [-3.0, -8.0, 4.0].map(|x| ComplexScalar::new(x * a, 0.0));
+        let zs = [1.0, 3.0].map(|x| ComplexScalar::new(x, 0.0));
+        // P(3) = 9a, P'(3) = 16a = 2^128.
+        assert!(evaluate_weighted_series_many_stable(&coefficients, &zs).is_ok());
+        assert_non_finite_output(
+            evaluate_weighted_series_many_with_derivative_stable(&coefficients, &zs),
+            "series derivative",
+            1,
+        );
+    }
+
+    #[test]
+    fn stable_bound_rotation_cannot_invent_a_large_imaginary_slope() {
+        let a = 2f32.powi(100);
+        for b in [-1.0, 1.0] {
+            let z = ComplexScalar::new(3.0, b);
+            let c = [
+                ComplexScalar::default(),
+                ComplexScalar::new(a, 0.0),
+                z.conj(),
+            ];
+            let (value, slope) = evaluate_weighted_series_with_derivative_stable(&c, z).unwrap();
+            assert_eq!(slope, ComplexScalar::new(a, 0.0));
+            assert_eq!(value, z * a);
+        }
+    }
+
+    #[test]
+    fn stable_bound_cancellation_preserves_a_small_tail() {
+        let c = [2f32.powi(60), -2f32.powi(59), 1.0].map(|x| ComplexScalar::new(x, 0.0));
+        let z = ComplexScalar::new(2.0, 0.0);
+        assert_eq!(evaluate_weighted_series_stable(&c, z).unwrap().re, 4.0);
+    }
+
+    #[test]
+    fn stable_bound_accumulated_roundoff_straddles_midpoint() {
+        let v = 2f32.powi(72);
+        let top = 2f32.powi(103) - 2f32.powi(79);
+        let one = ComplexScalar::new(1.0, 0.0);
+        for (lower, representable) in [(5.0, true), (6.0, false), (7.0, false)] {
+            let c = [lower * v, 5.0 * v, 117.0 * v, top, Scalar::MAX].map(|x| one * x);
+            let d = [
+                0.0,
+                lower * v,
+                2.5 * v,
+                39.0 * v,
+                top / 4.0,
+                Scalar::MAX / 5.0,
+            ]
+            .map(|x| one * x);
+            let val = evaluate_weighted_series_stable(&c, one);
+            let slope = evaluate_weighted_series_with_derivative_stable(&d, one);
+            if representable {
+                assert_eq!(val.unwrap().re, Scalar::MAX);
+                assert_eq!(slope.unwrap().1.re, Scalar::MAX);
+            } else {
+                assert_non_finite_output(val, "series value", 0);
+                assert_non_finite_output(slope, "series derivative", 0);
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_midpoint_survives_phase_rotation_and_tiny_signed_tails() {
+        let one = ComplexScalar::new(1.0, 0.0);
+        let i = ComplexScalar::new(0.0, 1.0);
+        for axis in [one, -one, i, -i] {
+            for power in [-1, 0, 1] {
+                let z = i * 2f32.powi(power);
+                for sign in [-1.0, 0.0, 1.0] {
+                    // Exactly axis * (MAX + 2^103 + sign * 2^-140).
+                    let c = [
+                        axis * Scalar::MAX,
+                        -i * axis * 2f32.powi(103 - power),
+                        -axis * (sign * Scalar::from_bits(1 << (9 - 2 * power))),
+                    ];
+                    for value in [
+                        evaluate_weighted_series(&c, z),
+                        evaluate_weighted_series_stable(&c, z),
+                    ] {
+                        if sign < 0.0 {
+                            assert_eq!(value.unwrap(), axis * Scalar::MAX);
+                        } else {
+                            assert_non_finite_output(value, "series value", 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slope_midpoint_keeps_a_subnormal_coefficient() {
+        for delta in [-Scalar::from_bits(1), 0.0, Scalar::from_bits(1)] {
+            // P'(1/2) = MAX + 2^103 + 3 delta/4; P(1/2) stays finite.
+            let c = [0.0, Scalar::MAX, 2f32.powi(103), delta].map(|x| ComplexScalar::new(x, 0.0));
+            let z = ComplexScalar::new(0.5, 0.0);
+            let result = evaluate_weighted_series_with_derivative_stable(&c, z);
+            if delta < 0.0 {
+                assert_eq!(result.unwrap().1.re, Scalar::MAX);
+            } else {
+                assert_non_finite_output(result, "series derivative", 0);
+            }
+        }
+    }
+
+    #[test]
+    fn stable_bound_does_not_double_round_below_overflow() {
+        let coefficients = [
+            0.0,
+            2f32.powi(79) - 2f32.powi(55),
+            Scalar::MAX / 2.0,
+            5_592_405.0 * 2f32.powi(79),
+            0.0,
+        ]
+        .map(|x| ComplexScalar::new(x, 0.0));
+        let one = ComplexScalar::new(1.0, 0.0);
+        // P'(1) is 2^55 below the halfway point from MAX to infinity.
+        let (_, d) = evaluate_weighted_series_with_derivative_stable(&coefficients, one).unwrap();
+        assert_eq!(d.re, Scalar::MAX);
+        let neg = coefficients.map(|x| -x);
+        let (_, d) = evaluate_weighted_series_with_derivative_stable(&neg, one).unwrap();
+        assert_eq!(d.re, -Scalar::MAX);
+    }
+
+    #[test]
+    fn stable_bound_detects_cancellation_in_either_component() {
+        let a = 2f32.powi(53);
+        let coefficients = [
+            ComplexScalar::default(),
+            ComplexScalar::new(-49.0 * a, 0.0),
+            ComplexScalar::new(a, a),
+        ];
+        let z = ComplexScalar::new(49.0, 0.0);
+        let v = evaluate_weighted_series_stable(&coefficients, z).unwrap();
+        assert_eq!(v, ComplexScalar::new(0.0, 2401.0 * a));
+        let swapped = coefficients.map(|c| ComplexScalar::new(c.im, c.re));
+        let (v, _) = evaluate_weighted_series_with_derivative_inverse(&swapped, z).unwrap();
+        assert_eq!(v, ComplexScalar::new(2401.0 * a, 0.0));
+    }
+
+    #[test]
+    fn stable_bound_double_root_does_not_inherit_reciprocal_noise() {
+        // P(z) = 2^52 (z - 49)^2. Both the value and slope vanish.
+        let coefficients = [2401.0, -98.0, 1.0].map(|x| ComplexScalar::new(x * 2f32.powi(52), 0.0));
+        let z = ComplexScalar::new(49.0, 0.0);
+        let zero = ComplexScalar::default();
+        assert_eq!(
+            evaluate_weighted_series_with_derivative_stable(&coefficients, z).unwrap(),
+            (zero, zero)
+        );
+        assert_eq!(
+            evaluate_weighted_series_inverse(&coefficients, z).unwrap(),
+            zero
+        );
+    }
+
+    #[test]
+    fn stable_bound_rejects_inverse_reciprocal_rounding_below_overflow() {
+        let coefficients = [
+            -5.0 * 2f32.powi(125),
+            2f32.powi(127),
+            5_592_405.0 * 2f32.powi(103),
+        ]
+        .map(|x| ComplexScalar::new(x, 0.0));
+        let zs = [0.0, 1.5].map(|x| ComplexScalar::new(x, 0.0));
+        // P'(1.5) = 2^128 - 2^103, exactly halfway to overflow.
+        assert!(evaluate_weighted_series_many_stable(&coefficients, &zs).is_ok());
+        assert_non_finite_output(
+            evaluate_weighted_series_many_with_derivative_stable(&coefficients, &zs),
+            "series derivative",
+            1,
+        );
+        assert_non_finite_output(
+            evaluate_weighted_series_with_derivative_inverse(&coefficients, zs[1]),
+            "series derivative",
+            0,
+        );
+    }
+
+    #[test]
+    fn inverse_slope_does_not_subtract_the_constant_term() {
+        // The quadratic term rounds away in P(2), but P'(2) is not zero.
+        let coefficients = [
+            ComplexScalar::new(1.0, 0.0),
+            ComplexScalar::new(0.0, 0.0),
+            ComplexScalar::new(2f32.powi(-30), 0.0),
+        ];
+        let z = ComplexScalar::new(2.0, 0.0);
+        let expected = (coefficients[0], ComplexScalar::new(2f32.powi(-28), 0.0));
+        assert_eq!(
+            evaluate_weighted_series_with_derivative_stable(&coefficients, z).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn inverse_and_stable_are_invariant_to_exact_zero_padding() {
+        let zero = ComplexScalar::new(0.0, 0.0);
+        let one = ComplexScalar::new(1.0, 0.0);
+        let zs = [
+            zero,
+            ComplexScalar::new(1.5, -2.0),
+            ComplexScalar::new(1.0e20, 0.0),
+        ];
+        for scalar in [zero, one] {
+            let mut padded = [zero; 128];
+            padded[1] = scalar;
+            let values = zs.map(|z| z * scalar);
+            for (&z, value) in zs.iter().zip(values) {
+                assert_eq!(evaluate_weighted_series_inverse(&padded, z).unwrap(), value);
+                assert_eq!(
+                    evaluate_weighted_series_with_derivative_inverse(&padded, z).unwrap(),
+                    (value, scalar)
+                );
+            }
+            assert_eq!(
+                evaluate_weighted_series_many_stable(&padded, &zs).unwrap(),
+                values
+            );
+            assert_eq!(
+                evaluate_weighted_series_many_with_derivative_stable(&padded, &zs).unwrap(),
+                (values.to_vec(), vec![scalar; zs.len()])
+            );
+        }
+    }
+
+    #[test]
+    fn stable_rescaling_still_reports_overflow_by_quantity_and_index() {
+        let mut weighted = [ComplexScalar::new(0.0, 0.0); 129];
+        let zs = [ComplexScalar::new(1.0, 0.0), ComplexScalar::new(2.0, 0.0)];
+        weighted[128].re = 0.5;
+        assert_eq!(
+            evaluate_weighted_series_many_stable(&weighted, &zs).unwrap()[1].re,
+            2f32.powi(127)
+        );
+        assert_non_finite_output(
+            evaluate_weighted_series_many_with_derivative_stable(&weighted, &zs),
+            "series derivative",
+            1,
+        );
+        weighted[128].re = 1.0;
+        assert_non_finite_output(
+            evaluate_weighted_series_many_stable(&weighted, &zs),
+            "series value",
+            1,
         );
     }
 

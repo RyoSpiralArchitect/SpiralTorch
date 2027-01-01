@@ -91,9 +91,9 @@ impl FractalFieldGenerator {
         if len == 0 {
             return Err(FractalFieldError::EmptyLattice);
         }
-        let mut field = Vec::with_capacity(len);
+        let mut field = crate::mellin::reserved(len)?;
         for i in 0..len {
-            let coord = log_start + log_step * i as Scalar;
+            let coord = crate::mellin::log_coordinate(log_start, log_step, i) as Scalar;
             field.push(self.sample(coord));
         }
         Ok(field)
@@ -106,6 +106,7 @@ impl FractalFieldGenerator {
         log_step: Scalar,
         len: usize,
     ) -> FractalFieldResult<MellinLogGrid> {
+        MellinLogGrid::check_grid_len(len, usize::MAX)?;
         let samples = self.branching_field(log_start, log_step, len)?;
         Ok(MellinLogGrid::new(log_start, log_step, samples)?)
     }
@@ -189,6 +190,24 @@ mod tests {
         assert_eq!(field.len(), 12);
         assert!(field.iter().any(|c| c.re.abs() > 0.0));
         assert!(field.iter().any(|c| c.im.abs() > 0.0));
+        let wide = generator
+            .branching_field(-50_331_640., 16_777_214., 4)
+            .unwrap();
+        assert_eq!(wide[3], generator.sample(2.));
+    }
+
+    #[test]
+    fn replay_review_mix_fractal_grid_rejects_impossible_lengths() {
+        let g = FractalFieldGenerator::new(1, 2., 0.5, 1).unwrap();
+        let huge = isize::MAX as usize / std::mem::size_of::<ComplexScalar>() + 1;
+        assert!(matches!(
+            g.spawn_grid(0., 1., huge),
+            Err(FractalFieldError::Mellin(MellinError::InvalidRange))
+        ));
+        assert!(matches!(
+            g.branching_field(0., 1., huge),
+            Err(FractalFieldError::Mellin(MellinError::InvalidRange))
+        ));
     }
 
     #[test]

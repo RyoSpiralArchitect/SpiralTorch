@@ -36,7 +36,7 @@ pub enum ZSpaceError {
 
 #[derive(Debug, Error)]
 pub enum MellinError {
-    #[error("integration bounds must be positive, finite, and ordered")]
+    #[error("integration bounds must be positive, finite, and ordered; evaluation grids must fit in memory")]
     InvalidRange,
     #[error("log_step must be positive and finite")]
     InvalidLogStep,
