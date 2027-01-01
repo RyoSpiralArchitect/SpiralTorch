@@ -328,6 +328,22 @@ impl PyZRelativityModel {
         Ok(dict.into())
     }
 
+    /// Oriented contravariant basis of the base metric, one vector per column.
+    /// The first column is the observer for curvature_diagnostics().
+    pub fn curvature_frame(&self) -> Vec<Vec<f64>> {
+        matrix4_to_py(self.inner.base_model.metric.orthonormal_frame())
+    }
+
+    /// Weyl matrices are frame-dependent; compare I and J across oriented
+    /// coordinates. Reversing orientation complex-conjugates both invariants.
+    /// The returned matrices are rounded. Prefer the reported invariants to
+    /// recomputing them from matrix entries when large terms nearly cancel.
+    ///
+    /// Supply finite metric derivatives with exactly matching symmetric
+    /// entries. The last two indices are the metric pair; the first two
+    /// indices of second_derivatives are also interchangeable. A mismatch
+    /// even by one representable step makes the Weyl diagnostics NaN, not
+    /// evidence of zero curvature. Other contractions can still be finite.
     pub fn curvature_diagnostics(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
         let diagnostics = &self.inner.base_model.diagnostics;

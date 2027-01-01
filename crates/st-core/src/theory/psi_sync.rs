@@ -12,6 +12,10 @@
 //! Arnold tongue heat-map) while exposing an idiomatic, deterministic API that
 //! can be slotted into higher-level PSI experiments.
 
+use super::circle_map::{
+    checked_grid_size, drive_detuning, fit_observations, grid_axis, measure_rotation,
+    phase_increment, phase_modulation, PhaseObservation, SectionDeadline,
+};
 use std::f64::consts::PI;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -72,28 +76,15 @@ impl Default for MetaMembModel {
 }
 
 impl MetaMembModel {
-    fn bloom_scalar(&self, tau: f64) -> f64 {
-        let mut acc = 0.0;
-        for ((&delta, &omega), &theta) in self
-            .delta
-            .iter()
-            .zip(self.omega.iter())
-            .zip(self.theta.iter())
-        {
-            acc += delta * (omega * tau + theta).sin();
-        }
-        acc
+    /// Compute the phase at time `t`, excluding inactive modulation channels.
+    pub fn phi_sample(&self, t: f64, branch: &PsiBranchConfig) -> f64 {
+        self.observation(t, branch).turns()
     }
 
-    /// Computes the Poincaré phase sample φ for a given configuration at time `t`.
-    pub fn phi_sample(&self, t: f64, branch: &PsiBranchConfig) -> f64 {
-        let bloom = self.bloom_scalar(t);
-        let psi = branch.omega0 * t
-            + branch.lam * branch.drift_coupled.powf(branch.gamma) * (5.0 * bloom).tanh();
-        let theta = branch.wd * t + branch.phase0;
-        let mut phi = (psi - theta) / (2.0 * PI);
-        phi = ((phi % 1.0) + 1.0) % 1.0;
-        phi
+    fn observation(&self, t: f64, branch: &PsiBranchConfig) -> PhaseObservation {
+        let gain = branch.lam * libm::pow(branch.drift_coupled, branch.gamma);
+        let modulation = phase_modulation(t, gain, &self.delta, &self.omega, &self.theta);
+        PhaseObservation::sampled(t, branch.omega0, branch.wd, branch.phase0, modulation)
     }
 }
 
@@ -176,14 +167,55 @@ impl fmt::Display for RationalLock {
     }
 }
 
-/// Error conditions surfaced by the synchronisation monolith.
+/// Compatibility errors for [`PsiSynchroMonolith::synchronise_branches`].
+/// See [`PsiBranchError`] for the exact failure stage.
 #[derive(Debug, Error)]
 pub enum PsiSyncError {
-    #[error("branch '{branch_id}' requires at least two samples (requested {samples})")]
+    #[error("branch '{branch_id}' has insufficient usable phase samples (requested {samples})")]
     InsufficientSamples { branch_id: String, samples: usize },
 
     #[error("unable to render heatmap for branch '{branch_id}': {reason}")]
     Plot { branch_id: String, reason: String },
+}
+
+/// Detailed errors from [`PsiSynchroMonolith::synchronise_branches_detailed`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum PsiBranchError {
+    #[error("branch '{branch_id}' requires at least three samples (requested {samples})")]
+    InsufficientSamples { branch_id: String, samples: usize },
+
+    #[error("cannot reserve {samples} phase observations for branch '{branch_id}'")]
+    ObservationCapacity { branch_id: String, samples: usize },
+
+    #[error("phase increments do not identify a coupling for branch '{branch_id}'")]
+    Unidentifiable { branch_id: String },
+
+    #[error("no valid circle-map measurements for branch '{branch_id}'")]
+    NoValidCells { branch_id: String },
+
+    #[error("unable to render heatmap for branch '{branch_id}': {reason}")]
+    Plot { branch_id: String, reason: String },
+}
+
+impl PsiBranchError {
+    fn compatibility(self, requested: usize) -> PsiSyncError {
+        match self {
+            Self::InsufficientSamples { branch_id, samples }
+            | Self::ObservationCapacity { branch_id, samples } => {
+                PsiSyncError::InsufficientSamples { branch_id, samples }
+            }
+            Self::Unidentifiable { branch_id } => PsiSyncError::InsufficientSamples {
+                branch_id,
+                samples: requested,
+            },
+            Self::NoValidCells { branch_id } => PsiSyncError::Plot {
+                branch_id,
+                reason: "no valid circle-map measurements".into(),
+            },
+            Self::Plot { branch_id, reason } => PsiSyncError::Plot { branch_id, reason },
+        }
+    }
 }
 
 /// Configuration shared across the PSI monolith.
@@ -240,37 +272,77 @@ impl PsiSynchroMonolith {
     }
 
     /// Runs the synchronisation pipeline for all requested branches.
+    ///
+    /// Insufficient or unidentifiable observations map to
+    /// [`PsiSyncError::InsufficientSamples`]; an unavailable heatmap
+    /// (including an empty grid) maps to [`PsiSyncError::Plot`].
     pub fn synchronise_branches(
         &self,
         branches: &[PsiBranchConfig],
     ) -> Result<Vec<PsiBranchReport>, PsiSyncError> {
         branches
             .iter()
+            .map(|b| {
+                self.run_branch(b.clone())
+                    .map_err(|e| e.compatibility(b.samples))
+            })
+            .collect()
+    }
+
+    /// As [`Self::synchronise_branches`], distinguishing storage, fit,
+    /// grid and rendering failures. The same branch order and first
+    /// failure apply; this does not run a second, diagnostic pass.
+    pub fn synchronise_branches_detailed(
+        &self,
+        branches: &[PsiBranchConfig],
+    ) -> Result<Vec<PsiBranchReport>, PsiBranchError> {
+        branches
+            .iter()
             .map(|b| self.run_branch(b.clone()))
             .collect()
     }
 
-    fn run_branch(&self, mut branch: PsiBranchConfig) -> Result<PsiBranchReport, PsiSyncError> {
-        if branch.samples < 2 {
-            return Err(PsiSyncError::InsufficientSamples {
+    fn run_branch(&self, branch: PsiBranchConfig) -> Result<PsiBranchReport, PsiBranchError> {
+        if branch.samples < 3 {
+            return Err(PsiBranchError::InsufficientSamples {
                 branch_id: branch.branch_id.clone(),
                 samples: branch.samples,
             });
         }
 
-        branch.gamma = branch.gamma.max(1.0e-9);
-        branch.lam = branch.lam.max(1.0e-9);
-        branch.wd = branch.wd.max(1.0e-9);
-        branch.step = branch.step.max(1.0e-6);
+        // Keep the observed drive and clock intact. Clamping a short
+        // positive step can invent coincident observations and coupling.
+        if !branch.wd.is_finite()
+            || branch.wd <= 0.
+            || !branch.step.is_finite()
+            || branch.step <= 0.
+        {
+            return Err(PsiBranchError::Unidentifiable {
+                branch_id: branch.branch_id,
+            });
+        }
 
-        let phi_samples = self.sample_branch(&branch);
-        let estimate = identify_kappa(&phi_samples, branch.lam);
-        let heatmap = self.heatmap_for_branch(&branch, estimate.kappa_hat);
+        let observations = self.sample_branch(&branch)?;
+        if observations.len() != branch.samples {
+            return Err(PsiBranchError::Unidentifiable {
+                branch_id: branch.branch_id,
+            });
+        }
+        let estimate = fit_observations(&observations, branch.lam).ok_or_else(|| {
+            PsiBranchError::Unidentifiable {
+                branch_id: branch.branch_id.clone(),
+            }
+        })?;
+        let heatmap = self
+            .heatmap_for_branch(&branch, estimate.kappa_hat)
+            .ok_or_else(|| PsiBranchError::NoValidCells {
+                branch_id: branch.branch_id.clone(),
+            })?;
 
         let heatmap_path = if let Some(dir) = &self.config.out_dir {
             Some(
                 self.render_heatmap(dir, &branch, &heatmap, estimate.kappa_hat)
-                    .map_err(|err| PsiSyncError::Plot {
+                    .map_err(|err| PsiBranchError::Plot {
                         branch_id: branch.branch_id.clone(),
                         reason: err,
                     })?,
@@ -281,7 +353,10 @@ impl PsiSynchroMonolith {
 
         let report = PsiBranchReport {
             branch,
-            phi_samples,
+            phi_samples: observations
+                .into_iter()
+                .map(PhaseObservation::turns)
+                .collect(),
             omega_hat: estimate.omega_hat,
             kappa_hat: estimate.kappa_hat,
             rmse: estimate.rmse,
@@ -295,57 +370,87 @@ impl PsiSynchroMonolith {
         Ok(report)
     }
 
-    fn sample_branch(&self, branch: &PsiBranchConfig) -> Vec<f64> {
-        let mut phi = Vec::with_capacity(branch.samples);
+    fn sample_branch(
+        &self,
+        branch: &PsiBranchConfig,
+    ) -> Result<Vec<PhaseObservation>, PsiBranchError> {
+        let mut phi = Vec::new();
+        phi.try_reserve_exact(branch.samples)
+            .map_err(|_| PsiBranchError::ObservationCapacity {
+                branch_id: branch.branch_id.clone(),
+                samples: branch.samples,
+            })?;
         let td = 2.0 * PI / branch.wd;
-        let mut next_sample = self.base_state.tau;
-        let mut t = self.base_state.tau;
+        let origin = self.base_state.tau;
+        let mut next_sample = SectionDeadline::default();
+        let mut t = origin;
         while phi.len() < branch.samples {
-            if t + 1.0e-12 >= next_sample {
-                let value = self.model.phi_sample(t, branch);
-                phi.push(value);
-                next_sample += td;
-            }
-            t += branch.step;
+            // If multiple sections crossed in the same tick, the next
+            // deadline is already reached and this returns t unchanged.
+            let Some(tick) = next_sample.first_tick(origin, t, branch.step) else {
+                break;
+            };
+            t = tick;
+            phi.push(self.model.observation(t, branch));
+            next_sample.advance(td);
         }
-        phi
+        Ok(phi)
     }
 
-    fn heatmap_for_branch(&self, branch: &PsiBranchConfig, kappa_hat: f64) -> HeatmapResult {
+    fn heatmap_for_branch(
+        &self,
+        branch: &PsiBranchConfig,
+        kappa_hat: f64,
+    ) -> Option<HeatmapResult> {
         let (lam_min, lam_max, lam_bins) = self.config.lam_range;
         let (wd_min, wd_max, wd_bins) = self.config.wd_range;
+        if lam_bins == 0 || wd_bins == 0 || self.config.sample == 0 {
+            return None;
+        }
 
-        let lam_grid = linspace(lam_min, lam_max, lam_bins);
-        let wd_grid = linspace(wd_min, wd_max, wd_bins);
-        let mut matrix = Array2::<f64>::zeros((lam_bins, wd_bins));
-        let mut best_lock = RationalLock::default();
+        let cells = checked_grid_size(lam_bins, wd_bins)?;
+        let lam_grid = grid_axis(lam_min, lam_max, lam_bins)?;
+        let wd_grid = grid_axis(wd_min, wd_max, wd_bins)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(cells).ok()?;
+        data.resize(cells, 0.);
+        let mut matrix = Array2::from_shape_vec((lam_bins, wd_bins), data).ok()?;
+        let mut best_lock: Option<RationalLock> = None;
 
         for (i, &lam) in lam_grid.iter().enumerate() {
             let kappa = kappa_hat * lam;
             for (j, &wd) in wd_grid.iter().enumerate() {
-                let omega = branch.omega0 / wd - 1.0;
-                let rho = rotation_number(omega, kappa, self.config.burn, self.config.sample);
-                let (p, q, err) = nearest_rational(rho, self.config.qmax);
-                let strength = 1.0 / (err + 1.0e-6);
-                matrix[[i, j]] = strength;
-                if err < best_lock.error {
-                    best_lock = RationalLock {
-                        p,
-                        q,
-                        error: err,
+                let Some(omega) = drive_detuning(branch.omega0, wd) else {
+                    continue;
+                };
+                let Some(cell) = measure_rotation(
+                    omega,
+                    kappa,
+                    self.config.burn,
+                    self.config.sample,
+                    self.config.qmax,
+                ) else {
+                    continue;
+                };
+                matrix[[i, j]] = cell.strength;
+                if best_lock.is_none_or(|current| cell.error < current.error) {
+                    best_lock = Some(RationalLock {
+                        p: cell.ratio_p,
+                        q: cell.ratio_q,
+                        error: cell.error,
                         lambda: lam,
                         wd,
-                    };
+                    });
                 }
             }
         }
 
-        HeatmapResult {
+        Some(HeatmapResult {
             lam_grid,
             wd_grid,
             matrix,
-            best_lock,
-        }
+            best_lock: best_lock?,
+        })
     }
 
     fn render_heatmap(
@@ -441,104 +546,6 @@ struct HeatmapResult {
     best_lock: RationalLock,
 }
 
-struct KappaEstimate {
-    omega_hat: f64,
-    kappa_hat: f64,
-    rmse: f64,
-}
-
-fn identify_kappa(phi: &[f64], lam: f64) -> KappaEstimate {
-    let mut s11 = 0.0;
-    let mut s12 = 0.0;
-    let mut s22 = 0.0;
-    let mut y1 = 0.0;
-    let mut y2 = 0.0;
-    let mut mse = 0.0;
-    let n = phi.len().saturating_sub(1);
-
-    for i in 0..n {
-        let x = phi[i];
-        let d = wrap_unit(phi[i + 1] - phi[i]);
-        let s = (2.0 * PI * x).sin();
-        s11 += 1.0;
-        s12 += s;
-        s22 += s * s;
-        y1 += d;
-        y2 += s * d;
-    }
-
-    let det = s11 * s22 - s12 * s12;
-    let (omega_hat, a_hat) = if det.abs() < 1.0e-12 {
-        (0.0, 0.0)
-    } else {
-        let omega_hat = (s22 * y1 - s12 * y2) / det;
-        let a_hat = (s11 * y2 - s12 * y1) / det;
-        (omega_hat, a_hat)
-    };
-
-    for i in 0..n {
-        let x = phi[i];
-        let d = wrap_unit(phi[i + 1] - phi[i]);
-        let s = (2.0 * PI * x).sin();
-        let pred = omega_hat + a_hat * s;
-        let err = d - pred;
-        mse += err * err;
-    }
-
-    let rmse = if n > 0 { (mse / n as f64).sqrt() } else { 0.0 };
-    let k_hat = -2.0 * PI * a_hat;
-    let kappa_hat = k_hat / lam.max(1.0e-9);
-
-    KappaEstimate {
-        omega_hat,
-        kappa_hat,
-        rmse,
-    }
-}
-
-fn rotation_number(omega: f64, kappa: f64, burn: usize, sample: usize) -> f64 {
-    let mut phi = 0.0;
-    let scale = kappa / (2.0 * PI);
-    for _ in 0..burn {
-        phi = (phi + omega - scale * (2.0 * PI * phi).sin()).rem_euclid(1.0);
-    }
-    let mut sum = 0.0;
-    for _ in 0..sample {
-        let prev = phi;
-        phi = (phi + omega - scale * (2.0 * PI * phi).sin()).rem_euclid(1.0);
-        sum += (phi - prev).rem_euclid(1.0);
-    }
-    if sample == 0 {
-        0.0
-    } else {
-        sum / sample as f64
-    }
-}
-
-fn nearest_rational(x: f64, qmax: usize) -> (i32, i32, f64) {
-    let mut best = (0, 1, f64::MAX);
-    for q in 1..=qmax.max(1) {
-        let p = (x * q as f64).round() as i32;
-        let err = (x - p as f64 / q as f64).abs();
-        if err < best.2 {
-            best = (p, q as i32, err);
-        }
-    }
-    best
-}
-
-fn linspace(min: f64, max: f64, bins: usize) -> Vec<f64> {
-    if bins <= 1 {
-        return vec![min];
-    }
-    let step = (max - min) / (bins as f64 - 1.0);
-    (0..bins).map(|i| min + step * i as f64).collect()
-}
-
-fn wrap_unit(x: f64) -> f64 {
-    ((x + 0.5).rem_euclid(1.0)) - 0.5
-}
-
 fn gradient_color(norm: f64) -> RGBColor {
     let clamped = norm.clamp(0.0, 1.0);
     let r = (255.0 * clamped) as u8;
@@ -601,7 +608,7 @@ fn phi_stats(phi: &[f64]) -> (f64, f64, f64) {
     };
     let drift = phi
         .windows(2)
-        .map(|window| wrap_unit(window[1] - window[0]).abs())
+        .map(|window| phase_increment(window[0], window[1]).abs())
         .sum::<f64>()
         / phi.len().saturating_sub(1).max(1) as f64;
     (mean, span, drift)
@@ -689,6 +696,374 @@ fn emit_psi_sync_branch_meta(config: &PsiSynchroConfig, report: &PsiBranchReport
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn replay_psi_compatibility_errors_still_match_exhaustively() {
+        let state = SyncState::default();
+        let branch = PsiBranchConfig::with_state("too many", &state, usize::MAX);
+        let run = PsiSynchroMonolith::new(state, PsiSynchroConfig::default());
+        let err: PsiSyncError = run.synchronise_branches(&[branch]).unwrap_err();
+        match err {
+            PsiSyncError::InsufficientSamples { branch_id, samples } => {
+                assert_eq!(branch_id, "too many");
+                assert_eq!(samples, usize::MAX);
+            }
+            PsiSyncError::Plot { reason, .. } => panic!("unexpected plot failure: {reason}"),
+        }
+    }
+
+    #[test]
+    fn replay_psi_grace_endpoint_matches_the_zero_origin_reference() {
+        let state = SyncState::default();
+        let mut branch = PsiBranchConfig::with_state("grace endpoint", &state, 3);
+        branch.step = 1.;
+        branch.wd = (2. * PI) / (1. + 1e-12);
+        branch.lam = 1.;
+        branch.omega0 = branch.wd + PI / 4.;
+        branch.drift_coupled = 0.;
+        let config = PsiSynchroConfig {
+            lam_range: (1., 1., 1),
+            wd_range: (1., 1., 1),
+            burn: 1,
+            sample: 1,
+            ..PsiSynchroConfig::default()
+        };
+        let run = PsiSynchroMonolith::new(state, config);
+        let expected = [0., 1., 3.].map(|t| run.model.observation(t, &branch).turns());
+        let reports = run.synchronise_branches_detailed(&[branch]).unwrap();
+        assert_eq!(
+            reports[0].phi_samples, expected,
+            "kappa={}",
+            reports[0].kappa_hat
+        );
+        assert!(reports[0].kappa_hat < 0.);
+    }
+
+    #[test]
+    fn replay_psi_rounded_span_preserves_the_fitted_sign() {
+        let a = 2f64.powi(30);
+        let state = SyncState {
+            tau: -a,
+            ..SyncState::default()
+        };
+        let mut branch = PsiBranchConfig::with_state("negative origin", &state, 3);
+        branch.step = (a * 0.5).next_down();
+        branch.wd = (2. * PI) / a;
+        branch.lam = 1.;
+        branch.omega0 = 1.25 * branch.wd;
+        branch.drift_coupled = 0.;
+        let config = PsiSynchroConfig {
+            lam_range: (1., 1., 1),
+            wd_range: (1., 1., 1),
+            burn: 1,
+            sample: 1,
+            ..PsiSynchroConfig::default()
+        };
+        let run = PsiSynchroMonolith::new(state, config);
+        let mut t = -a;
+        let expected = [-a, 0., a].map(|section| {
+            while t < section {
+                t += branch.step;
+            }
+            run.model.observation(t, &branch).turns()
+        });
+        let reports = run.synchronise_branches_detailed(&[branch]).unwrap();
+        assert_eq!(
+            reports[0].phi_samples, expected,
+            "kappa={}",
+            reports[0].kappa_hat
+        );
+        assert!(reports[0].kappa_hat > 0.);
+    }
+
+    #[test]
+    fn replay_psi_late_clock_finite_times_after_deadline_overflows() {
+        let a = 2f64.powi(1023);
+        let state = SyncState {
+            tau: -a,
+            ..SyncState::default()
+        };
+        let mut branch = PsiBranchConfig::with_state("large period", &state, 3);
+        branch.step = a;
+        branch.wd = (2. * PI) / a;
+        branch.omega0 = 1.25 * branch.wd;
+        branch.drift_coupled = 0.;
+        let config = PsiSynchroConfig {
+            lam_range: (1., 1., 1),
+            wd_range: (1., 1., 1),
+            burn: 1,
+            sample: 1,
+            ..PsiSynchroConfig::default()
+        };
+        let run = PsiSynchroMonolith::new(state, config);
+        let expected = [-a, 0., a].map(|t| run.model.observation(t, &branch).turns());
+        for (x, y) in expected.iter().zip([0.75, 0., 0.25]) {
+            assert!((x - y).abs() < 1e-14);
+        }
+        let reports = run.synchronise_branches_detailed(&[branch]).unwrap();
+        assert_eq!(reports[0].phi_samples, expected);
+        assert!(reports[0].kappa_hat.is_finite());
+    }
+
+    #[test]
+    fn replay_psi_shared_clock_keeps_identifiable_samples_across_zero() {
+        let a = 2f64.powi(1023);
+        let state = SyncState {
+            tau: -1.5 * a,
+            ..SyncState::default()
+        };
+        let mut branch = PsiBranchConfig::with_state("crossing", &state, 3);
+        branch.step = a;
+        branch.wd = 10. / a;
+        branch.omega0 = 6. / a;
+        branch.drift_coupled = 0.;
+        let config = PsiSynchroConfig {
+            lam_range: (1., 1., 1),
+            wd_range: (1., 1., 1),
+            burn: 1,
+            sample: 1,
+            ..PsiSynchroConfig::default()
+        };
+        let run = PsiSynchroMonolith::new(state, config);
+        let expected =
+            [-1.5 * a, -0.5 * a, 0.5 * a].map(|t| run.model.observation(t, &branch).turns());
+        let reports = run.synchronise_branches_detailed(&[branch]).unwrap();
+        assert_eq!(reports[0].phi_samples, expected);
+        assert!(reports[0].kappa_hat.is_finite());
+    }
+
+    #[test]
+    fn replay_psi_fast_sections_are_not_consumed_at_a_nonzero_origin() {
+        let state = SyncState {
+            tau: 1.,
+            ..SyncState::default()
+        };
+        let mut branch = PsiBranchConfig::with_state("fast", &state, 3);
+        branch.step = 1.;
+        branch.wd = 2. * PI * 2f64.powi(41);
+        branch.omega0 = PI / 2.;
+        branch.drift_coupled = 0.;
+        let config = PsiSynchroConfig {
+            lam_range: (1., 1., 1),
+            wd_range: (1., 1., 1),
+            burn: 1,
+            sample: 1,
+            ..PsiSynchroConfig::default()
+        };
+        let run = PsiSynchroMonolith::new(state, config);
+        let reports = run.synchronise_branches_detailed(&[branch]).unwrap();
+        assert_eq!(reports[0].phi_samples, [0.25, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn replay_psi_coarse_ticks_preserve_all_crossed_sections() {
+        let state = SyncState::default();
+        let mut branch = PsiBranchConfig::with_state("coarse", &state, 3);
+        branch.step = 2.;
+        branch.wd = 2. * PI;
+        branch.omega0 = 9. * PI / 4.;
+        branch.drift_coupled = 0.;
+        let run = PsiSynchroMonolith::new(state, PsiSynchroConfig::default());
+        let phi = run.sample_branch(&branch).unwrap();
+        let expected = [0., 2., 2.].map(|t| run.model.observation(t, &branch).turns());
+        assert_ne!(expected[0], expected[1]);
+        assert_eq!(phi.iter().map(|v| v.turns()).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn replay_psi_oversized_observation_set_is_an_error() {
+        let state = SyncState::default();
+        let branch = PsiBranchConfig::with_state("too many", &state, usize::MAX);
+        let run = PsiSynchroMonolith::new(state, PsiSynchroConfig::default());
+        assert!(matches!(
+            run.synchronise_branches_detailed(&[branch]),
+            Err(PsiBranchError::ObservationCapacity {
+                samples: usize::MAX,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn replay_orbit_half_turn_has_no_coupling_in_monolith() {
+        let state = SyncState::default();
+        let mut branch = PsiBranchConfig::with_state("antipodes", &state, 3);
+        branch.step = 1.0;
+        branch.wd = 2.0 * PI;
+        branch.omega0 = PI;
+        branch.phase0 = -(PI / 2.0 + 2.0_f64.powi(-52));
+        branch.drift_coupled = 0.0;
+        let config = PsiSynchroConfig {
+            lam_range: (1.0, 1.0, 1),
+            wd_range: (1.0, 1.0, 1),
+            burn: 1,
+            sample: 1,
+            ..PsiSynchroConfig::default()
+        };
+        let result = PsiSynchroMonolith::new(state, config)
+            .run_branch(branch)
+            .unwrap();
+        assert_eq!(result.kappa_hat, 0.0, "{:?}", result.phi_samples);
+        assert_eq!(result.omega_hat, -0.5);
+    }
+
+    #[test]
+    fn replay_psi_no_seam_coupling_in_monolith() {
+        let state = SyncState::default();
+        let mut branch = PsiBranchConfig::with_state("seam", &state, 3);
+        branch.step = 1.;
+        branch.wd = 2. * PI;
+        branch.omega0 = 2. * PI * 2f64.powi(-28);
+        branch.phase0 = 2. * PI * 2f64.powi(-55);
+        branch.lam = 1e-9;
+        branch.drift_coupled = 0.;
+        let config = PsiSynchroConfig {
+            lam_range: (1.0, 1.0, 1),
+            wd_range: (1.0, 1.0, 1),
+            burn: 1,
+            sample: 1,
+            ..PsiSynchroConfig::default()
+        };
+        let result = PsiSynchroMonolith::new(state, config)
+            .run_branch(branch)
+            .unwrap();
+        assert_eq!(result.phi_samples[0], 0.);
+        assert_eq!(result.kappa_hat, 0.);
+        assert_eq!(result.omega_hat, 2f64.powi(-28));
+    }
+
+    #[test]
+    fn replay_psi_disabled_envelope_cannot_erase_the_carrier() {
+        let t = PI * 2.0_f64.powi(1022);
+        let mut branch = PsiBranchConfig::with_state("signal", &SyncState::default(), 3);
+        branch.phase0 = -t;
+        branch.wd = 1.0;
+        branch.omega0 = f64::MIN_POSITIVE / 2.0;
+        branch.drift_coupled = 0.0;
+        assert_eq!(MetaMembModel::default().phi_sample(t, &branch), 0.25);
+        branch.drift_coupled = 1.0;
+        let model = MetaMembModel {
+            delta: [0.0; 3],
+            ..MetaMembModel::default()
+        };
+        assert_eq!(model.phi_sample(t, &branch), 0.25);
+    }
+
+    #[test]
+    fn replay_psi_zero_axis_cell_never_wins_the_lock() {
+        let h = f64::MIN_POSITIVE / 2.;
+        let state = SyncState::default();
+        let mut branch = PsiBranchConfig::with_state("zero", &state, 8);
+        branch.omega0 = 1.25 * h;
+        let config = PsiSynchroConfig {
+            lam_range: (0., 0., 1),
+            wd_range: (-8. * h, 2. * h, 11),
+            burn: 0,
+            sample: 1,
+            qmax: 1,
+            ..PsiSynchroConfig::default()
+        };
+        let pass = PsiSynchroMonolith::new(state, config);
+        let map = pass.heatmap_for_branch(&branch, 0.).unwrap();
+        assert_eq!(map.best_lock.wd, h);
+        assert_eq!(map.matrix[[0, 8]], 0.);
+        assert_eq!(map.wd_grid[8], 0.);
+    }
+
+    #[test]
+    fn replay_psi_grid_includes_the_declared_carrier() {
+        let state = SyncState::default();
+        let mut branch = PsiBranchConfig::with_state("end", &state, 8);
+        branch.omega0 = 0.87;
+        let config = PsiSynchroConfig {
+            lam_range: (0., 0., 1),
+            wd_range: (0.3, 0.87, 2),
+            burn: 0,
+            sample: 1,
+            qmax: 1,
+            ..PsiSynchroConfig::default()
+        };
+        let pass = PsiSynchroMonolith::new(state, config);
+        let map = pass.heatmap_for_branch(&branch, 0.).unwrap();
+        assert_eq!((map.best_lock.p, map.best_lock.q), (0, 1));
+        assert_eq!(map.wd_grid, [0.3, 0.87]);
+    }
+
+    #[test]
+    fn replay_psi_an_infinite_drive_has_no_map_cell() {
+        let state = SyncState::default();
+        let branch = PsiBranchConfig::with_state("a", &state, 8);
+        let config = PsiSynchroConfig {
+            lam_range: (0.0, 0.0, 1),
+            wd_range: (f64::INFINITY, f64::INFINITY, 1),
+            ..PsiSynchroConfig::default()
+        };
+        let pass = PsiSynchroMonolith::new(state, config);
+        assert!(pass.heatmap_for_branch(&branch, 1.0).is_none());
+    }
+
+    #[test]
+    fn monolith_rejects_underidentified_inputs_instead_of_reporting_zero() {
+        let state = SyncState::default();
+        let mut branch = PsiBranchConfig::with_state("constant", &state, 2);
+        branch.omega0 = branch.wd;
+        let model = MetaMembModel {
+            delta: [0.0; 3],
+            ..MetaMembModel::default()
+        };
+        let pass = PsiSynchroMonolith::with_model(state, PsiSynchroConfig::default(), model);
+        assert!(matches!(
+            pass.run_branch(branch.clone()),
+            Err(PsiBranchError::InsufficientSamples { .. })
+        ));
+        branch.samples = 8;
+        assert!(matches!(
+            pass.run_branch(branch),
+            Err(PsiBranchError::Unidentifiable { .. })
+        ));
+    }
+
+    #[test]
+    fn no_default_rational_when_the_map_has_no_valid_cells() {
+        let state = SyncState::default();
+        let branch = PsiBranchConfig::with_state("a", &state, 8);
+        for (samples, bins, frequency) in
+            [(0, 1, 0.7), (1, 1, 0.0), (1, 0, 0.7), (1, usize::MAX, 0.7)]
+        {
+            let config = PsiSynchroConfig {
+                lam_range: (1.0, 1.0, bins),
+                wd_range: (frequency, frequency, 1),
+                burn: 1,
+                sample: samples,
+                ..PsiSynchroConfig::default()
+            };
+            let model = PsiSynchroMonolith::new(state.clone(), config);
+            assert!(matches!(
+                model.run_branch(branch.clone()),
+                Err(PsiBranchError::NoValidCells { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_fixed_point_does_not_prefer_a_half_turn() {
+        let state = SyncState {
+            omega0: 0.72,
+            ..SyncState::default()
+        };
+        let branch = PsiBranchConfig::with_state("a", &state, 300);
+        let config = PsiSynchroConfig {
+            lam_range: (1.0, 1.0, 1),
+            wd_range: (0.7, 0.7, 1),
+            ..PsiSynchroConfig::default()
+        };
+        let model = PsiSynchroMonolith::new(state, config);
+        let result = model
+            .heatmap_for_branch(&branch, 1.1180715553605467)
+            .unwrap();
+        assert_eq!((result.best_lock.p, result.best_lock.q), (0, 1));
+        assert!(result.matrix[[0, 0]] > 1e5);
+    }
 
     #[test]
     fn kappa_identification_is_stable() {

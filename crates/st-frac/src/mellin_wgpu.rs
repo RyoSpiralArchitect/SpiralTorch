@@ -230,7 +230,7 @@ where
     }
 }
 
-fn validate_finite_input(
+pub(crate) fn validate_finite_input(
     values: &[ComplexScalar],
     kind: &'static str,
 ) -> Result<(), MellinGpuError> {

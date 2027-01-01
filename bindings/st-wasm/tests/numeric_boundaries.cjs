@@ -33,6 +33,162 @@ function withHandles(body) {
   if (errors.length > 1) throw new AggregateError(errors, "WASM test/cleanup failed");
 }
 
+test("Mellin keeps a half-subnormal endpoint through scaling and training", () => withHandles(keep => {
+  const grid = keep(new st.WasmMellinLogGrid(-64, 1, Float32Array.of(2 ** -149, 0, 0, 0)));
+  for (const n of invalidU32) {
+    assert.throws(() => st.WasmMellinLogGrid.expDecay(0, 1, n, "rectangular", true), /Mellin length/);
+    assert.throws(() => st.WasmMellinLogGrid.expDecayScaled(0, 1, n, 2, "rectangular", true), /Mellin length/);
+    assert.throws(() => st.mellin_exp_decay_samples(0, 1, n), /Mellin length/);
+    assert.throws(() => st.mellin_exp_decay_samples_scaled(0, 1, n, 1), /Mellin length/);
+  }
+  assert.equal(st.mellin_exp_decay_samples(0, 1, 2).length, 4);
+  assert.equal(st.mellin_exp_decay_samples_scaled(0, 1, 2, 1).length, 4);
+  for (const n of [220_000_000, 2 ** 28]) {
+    assert.throws(() => st.WasmMellinLogGrid.expDecay(0, 1, n, "rectangular", true), /fit in memory/);
+    assert.throws(() => st.WasmMellinLogGrid.expDecayScaled(0, 1, n, 2, "rectangular", true), /fit in memory/);
+  }
+  for (const side of [10000, 11000, 16384]) {
+    const axis = new Float32Array(side);
+    assert.throws(() => grid.planMesh(axis, axis), /fit in memory/);
+    assert.throws(() => grid.evaluateMesh(axis, axis), /fit in memory/);
+  }
+  const rows = new Float32Array(5461), cols = new Float32Array(16385);
+  assert.throws(() => st.WasmMellinEvalPlan.mesh(0, 1, rows, cols), /fit in memory/);
+  assert.throws(() => grid.planMesh(rows, cols), /fit in memory/);
+  // A plan alone fits the wasm32 accounting budget. The live grid
+  // pushes it over; reject before touching the first (invalid) point.
+  const dense = keep(new st.WasmMellinLogGrid(0, 1, new Float32Array(2 * 16384)));
+  const wide = new Float32Array(8192), tall = new Float32Array(10922);
+  wide[0] = NaN;
+  assert.throws(() => dense.evaluateMeshMagnitude(wide, tall), /fit in memory/);
+  assert.throws(() => dense.evaluateMeshLogMagnitude(wide, tall, 1), /fit in memory/);
+  // Cross two full transfer blocks and a partial one with distinct components.
+  const data = Float32Array.from({ length: 2050 }, (_, i) => (i % 2 ? -i : i) / 2048);
+  const large = keep(new st.WasmMellinLogGrid(0, 1 / 256, data));
+  assert.deepEqual(large.samples(), data);
+  let constructions = 0;
+  class Signal extends Float32Array {
+    constructor(...args) {
+      super(...args);
+      this[0] *= 0.5;
+      constructions++;
+    }
+  }
+  const backing = new Float32Array(data.length + 2).fill(2);
+  const x = new Signal(backing.buffer, 4, data.length);
+  const before = backing.slice();
+  const copy = keep(new st.WasmMellinLogGrid(0, 1 / 256, x));
+  assert.equal(constructions, 1);
+  assert.deepEqual(backing, before);
+  assert.deepEqual(copy.samples(), before.slice(1, -1));
+  assert.throws(() => grid.evaluate(new Uint32Array(2)), /Float32Array/);
+  const plan = keep(grid.planVerticalLine(-2, Float32Array.of(0)));
+  const many = keep(grid.planMany(Float32Array.of(-2, 0)));
+  assert.deepEqual(grid.evaluatePlanWithDerivativeStable(many),
+                   grid.evaluatePlanWithDerivativeStable(plan));
+  assert.throws(() => grid.planMany(Float32Array.of(-2)), /interleaved/);
+  const standalone = keep(st.WasmMellinEvalPlan.many(-64, 1, Float32Array.of(-2, 0)));
+  assert.deepEqual(grid.evaluatePlanWithDerivativeStable(standalone),
+                   grid.evaluatePlanWithDerivativeStable(many));
+  assert.throws(() => st.WasmMellinEvalPlan.many(0, 1, Float32Array.of(1)), /interleaved/);
+  const m = Math.fround(Math.exp(128) * 2 ** -150);
+  assert.deepEqual(grid.weightedSeries(), new Float32Array(4));
+  assert.equal(grid.evaluate(Float32Array.of(-2, 0))[0], m);
+  const [values, slopes] = grid.evaluatePlanWithDerivativeStable(plan);
+  assert.equal(values[0], m);
+  assert.equal(slopes[0], -64 * m);
+  assert.throws(() => grid.evaluateStable(Float32Array.of(-4, 0)), /Mellin value\[0\]/);
+  const zero = keep(new st.WasmMellinLogGrid(-64, 1, new Float32Array(4)));
+  const initial = grid.samples();
+  const valid = keep(grid.planVerticalLine(0, new Float32Array()));
+  assert.equal(grid.trainStepMatchGridPlan(valid, zero, 0.125), 0);
+  const old = Float32Array.of(0);
+  const moved = structuredClone(old, { transfer: [old.buffer] });
+  old.values = () => { throw new Error("called a shadowed method"); };
+  assert.throws(() => keep(grid.planVerticalLine(0, old)), /detached|bounds/);
+  if (typeof ArrayBuffer.prototype.resize === "function") {
+    const shrink = new ArrayBuffer(16, { maxByteLength: 32 });
+    const stale = new Float32Array(shrink, 8, 2);
+    shrink.resize(4);
+    assert.throws(() => keep(grid.planMany(stale)), /detached|bounds/);
+    const tracking = keep(grid.planVerticalLine(0, new Float32Array(shrink, 4)));
+    assert.equal(grid.trainStepMatchGridPlan(tracking, zero, 0.125), 0);
+  }
+  assert.deepEqual(grid.samples(), initial);
+  const fit = keep(grid.planVerticalLine(-1, moved));
+  const expected = Math.fround((Math.exp(64) * 2 ** -150) ** 2);
+  assert.equal(grid.trainStepMatchGridPlan(fit, zero, 2 ** -100), expected);
+}));
+
+test("Mellin update preserves the sign after cancellation across the grid", () => withHandles(keep => {
+  const x = new Float32Array(2 * 129);
+  const y = new Float32Array(x.length);
+  const big = 2 ** 114;
+  const small = 2 ** 54;
+  x[3] = small;
+  x[4] = big;
+  x[128] = -small;
+  x[252] = -big;
+  x[254] = -0.5;
+  y[4] = -small;
+  y[128] = -1;
+  y[252] = 1;
+  const grid = keep(new st.WasmMellinLogGrid(0, 1, x));
+  const target = keep(new st.WasmMellinLogGrid(0, 1, y));
+  const plan = keep(grid.planVerticalLine(0, Float32Array.of(0)));
+  // Aliasing used to leave the generated WASM handle permanently borrowed.
+  const shifted = keep(new st.WasmMellinLogGrid(1, 1, x));
+  const otherPlan = keep(shifted.planVerticalLine(0, Float32Array.of(0)));
+  assert.equal(grid.trainStepMatchGridPlan(plan, grid, 1), 0);
+  assert.throws(() => grid.trainStepMatchGridPlan(plan, grid, NaN), /learning rate/);
+  assert.throws(() => grid.trainStepMatchGridPlan(otherPlan, grid, 1), /lattices/);
+  assert.deepEqual(grid.samples(), x);
+  assert.equal(grid.trainStepMatchGridPlan(plan, target, 0.25), small ** 2);
+  assert.deepEqual(grid.samples().slice(6, 8), Float32Array.of(0.25, -0.5 * small));
+  assert.deepEqual(target.samples(), y);
+}));
+
+test("stable Mellin value and slope ignore trailing zero samples", () => withHandles(keep => {
+  for (const size of [3, 100]) {
+    const samples = new Float32Array(2 * size);
+    samples[2] = 1;
+    const grid = keep(new st.WasmMellinLogGrid(0, 1, samples));
+    const plan = keep(grid.planVerticalLine(1, Float32Array.of(0)));
+    const expected = Float32Array.of(Math.E, 0);
+    assert.deepEqual(grid.weightedSeries(), samples);
+    assert.deepEqual(grid.evaluatePlanStable(plan), expected);
+    assert.deepEqual(grid.evaluatePlanWithDerivativeStable(plan), [expected, expected]);
+  }
+}));
+
+test("Mellin scaling distinguishes the last finite f32 from overflow", () => withHandles(keep => {
+  for (const rate of [2 ** -126, 2 ** -128]) {
+    const decay = keep(st.WasmMellinLogGrid.expDecayScaled(89, 1, 2, rate, "rectangular", true));
+    const expected = [89, 90].reduce((sum, t) => sum + Math.exp(t - rate * Math.exp(t)), 0) / 2;
+    const value = decay.evaluate(Float32Array.of(1, 0));
+    assert.ok(Math.abs(value[0] / expected - 1) < 2e-7);
+    assert.deepEqual(decay.evaluateStable(Float32Array.of(1, 0)), value);
+  }
+  const u = 2 ** 98;
+  const largest = (2 ** 24 - 1) * 2 ** 104;
+  const grid = keep(new st.WasmMellinLogGrid(0, 25,
+    Float32Array.of(2 * u, 0, u, 0, 85_899_336 * u, 0)));
+  const plan = keep(grid.planVerticalLine(0, Float32Array.of(0)));
+  assert.equal(grid.evaluatePlanStable(plan)[0], largest);
+  for (const [a, b, finite] of [[97_612_880, 5, true], [97_612_864, 20, false]]) {
+    const samples = new Float32Array(12);
+    samples[0] = 2 * a * u;
+    samples[10] = 2 * b * u;
+    const g = keep(new st.WasmMellinLogGrid(11, 1, samples));
+    const p = keep(g.planVerticalLine(0, Float32Array.of(0)));
+    if (finite) {
+      assert.equal(g.evaluatePlanWithDerivativeStable(p)[1][0], largest);
+    } else {
+      assert.throws(() => g.evaluatePlanWithDerivativeStable(p), /Mellin derivative\[0\]/);
+    }
+  }
+}));
+
 test("autograd dimensions reject coercion before tensor construction", () => withHandles(keep => {
   for (const dimension of [0, 1]) {
     for (const invalid of invalidU32) {
@@ -198,6 +354,9 @@ test("generated TypeScript retains numeric and optional parameter types", () => 
   assert.match(declarations, /constructor\(rows: number, cols: number, values: Float32Array, requires_grad: boolean\)/);
   assert.match(declarations, /ignore_index\?: number \| null, label_smoothing\?: number \| null/);
   assert.match(declarations, /parameter\(index: number\)/);
+  for (const method of ["expDecay", "expDecayScaled", "mellin_exp_decay_samples", "mellin_exp_decay_samples_scaled"]) {
+    assert.match(declarations, new RegExp(`${method}\\(log_start: number, log_step: number, len: number[,)]`));
+  }
   for (const method of ["recordAt", "removeIndex", "replaceIndex"]) {
     assert.match(declarations, new RegExp(`${method}\\(index: number[,)]`));
   }

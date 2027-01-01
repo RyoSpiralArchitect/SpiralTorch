@@ -51,7 +51,9 @@ assuming that an example is available in your installed wheel.
 
 ## What Can I Explore?
 
-Pick a thread. Follow it as far into the machinery as you like.
+Try [three offline Python experiments](docs/python/recipes.md#three-offline-experiments):
+measure the echo of a poem, bend one wire into two shadows, or teach a frozen
+toy model to recall a key.
 
 | Path | What it offers | Boundary to know |
 | --- | --- | --- |

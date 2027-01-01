@@ -10,6 +10,8 @@
 //! microlocal interface gauges used to stabilise boundary detection without
 //! fixing an external label.
 
+pub mod circle_map;
+
 #[path = "observability.rs"]
 #[doc(hidden)]
 pub mod observability_impl;

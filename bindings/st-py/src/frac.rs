@@ -544,13 +544,7 @@ impl PyMellinLogGrid {
         window: &str,
         preserve_sum: bool,
     ) -> PyResult<Self> {
-        let samples =
-            sample_log_uniform_exp_decay(log_start, log_step, len).map_err(mellin_err_to_py)?;
-        let window = parse_log_lattice_window(window)?;
-        let inner =
-            MellinLogGrid::new_with_window(log_start, log_step, samples, window, preserve_sum)
-                .map_err(mellin_err_to_py)?;
-        Ok(Self { inner })
+        Self::exp_decay_scaled(log_start, log_step, len, 1., window, preserve_sum)
     }
 
     #[staticmethod]
@@ -563,11 +557,9 @@ impl PyMellinLogGrid {
         window: &str,
         preserve_sum: bool,
     ) -> PyResult<Self> {
-        let samples = sample_log_uniform_exp_decay_scaled(log_start, log_step, len, rate)
-            .map_err(mellin_err_to_py)?;
         let window = parse_log_lattice_window(window)?;
         let inner =
-            MellinLogGrid::new_with_window(log_start, log_step, samples, window, preserve_sum)
+            MellinLogGrid::exp_decay_scaled(log_start, log_step, len, rate, window, preserve_sum)
                 .map_err(mellin_err_to_py)?;
         Ok(Self { inner })
     }
@@ -627,6 +619,44 @@ impl PyMellinLogGrid {
 
     fn weighted_series(&self) -> PyResult<Vec<ComplexScalar>> {
         self.inner.weighted_series().map_err(mellin_err_to_py)
+    }
+
+    /// Mean squared complex Mellin error and its gradient, without changing either grid.
+    fn l2_loss_grad_plan_match_grid(
+        &self,
+        py: Python<'_>,
+        plan: &PyMellinEvalPlan,
+        target: &PyMellinLogGrid,
+    ) -> PyResult<(Scalar, Vec<ComplexScalar>)> {
+        py.detach(|| {
+            self.inner
+                .l2_loss_grad_plan_match_grid(&plan.inner, &target.inner)
+        })
+        .map_err(mellin_err_to_py)
+    }
+
+    /// Apply one gradient descent step in place and return the pre-update loss.
+    /// On error neither the raw nor the weighted samples are changed.
+    fn train_step_l2_plan_match_grid(
+        mut slf: PyRefMut<'_, Self>,
+        py: Python<'_>,
+        plan: &PyMellinEvalPlan,
+        target: &Bound<'_, Self>,
+        lr: Scalar,
+    ) -> PyResult<Scalar> {
+        // Matching a grid against itself is a valid zero-loss step. Do not
+        // take a second Python borrow or bypass Rust's plan and rate checks.
+        if slf.as_ptr() == target.as_ptr() {
+            return slf
+                .inner
+                .train_step_l2_plan_match_self(&plan.inner, lr)
+                .map_err(mellin_err_to_py);
+        }
+        let borrowed = target.try_borrow()?;
+        let reference = &borrowed.inner;
+        let grid = &mut slf.inner;
+        py.detach(|| grid.train_step_l2_plan_match_grid(&plan.inner, reference, lr))
+            .map_err(mellin_err_to_py)
     }
 
     fn evaluate(&self, s: ComplexScalar) -> PyResult<ComplexScalar> {

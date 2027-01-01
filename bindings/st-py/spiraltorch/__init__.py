@@ -7046,6 +7046,10 @@ _mirror_into_module(
 _mirror_into_module(
     "frac",
     {
+        "MellinLogGrid": ("frac.MellinLogGrid",),
+        "MellinEvalPlan": ("frac.MellinEvalPlan",),
+        "FractalFieldGenerator": ("frac.FractalFieldGenerator",),
+        "LogZSeries": ("frac.LogZSeries",),
         "gl_coeffs_adaptive": ("frac.gl_coeffs_adaptive",),
         "fracdiff_gl_1d": ("frac.fracdiff_gl_1d",),
         "fft_radix2": ("frac.fft_radix2",),
@@ -9774,6 +9778,10 @@ for _name in [
     "julia",
     "scale_stack",
     "robotics",
+    "MellinLogGrid",
+    "MellinEvalPlan",
+    "FractalFieldGenerator",
+    "LogZSeries",
 ]:
     if _name in globals() or _resolve_rs_attr(_name) is not None:
         _EXPORTED.add(_name)

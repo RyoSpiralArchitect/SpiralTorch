@@ -9,6 +9,7 @@ Run repository commands from the repository root.
 
 ## Contents
 
+- [Three offline experiments](#three-offline-experiments)
 - [Minimal usage](#minimal-usage)
 - [Model Zoo discovery + launch](#model-zoo-discovery--launch)
 - [Rank-K execution](#rank-k-execution)
@@ -32,6 +33,84 @@ Run repository commands from the repository root.
 - [Open-topos learning and inference hints](#open-topos-learning-and-inference-hints)
 - [SpiralTorchRec quickstart](#spiraltorchrec-quickstart)
 - [SpiralSession backend planning](#spiralsession-backend-planning)
+
+## Three offline experiments
+
+These are standalone scripts. Run from the repository root with an interpreter
+that has SpiralTorch installed. The scripts need no downloads, pretrained
+weights, GPU, PyTorch or NumPy. Numbers are observations on CPU (0.4.33 on
+macOS arm64 unless noted), not acceptance thresholds. The key recall
+example uses `SafeTensorArchive` from the `nn` feature, included in the standard
+wheel. Enable `nn` if you build a custom Python extension.
+
+### A line returns
+
+```sh
+python bindings/st-py/examples/language_wave_echo.py
+python bindings/st-py/examples/language_wave_echo.py --alpha 1
+```
+
+In [Echo chamber](../../bindings/st-py/examples/language_wave_echo.py), edit
+`POEM` and repeat a line. Each line is padded with spaces to 48 characters.
+The two copies have identical rows in the map. But lines 3 and 7 moved the running
+average by **0.1215** and **0.0966**: they arrived after different lines.
+The shift measures Euclidean motion of the smoothed coordinates. With
+`--alpha 1` there is no smoothing. Neither number measures meaning or rhyme.
+
+Check the first line of output. The example prefers the lifted Unicode
+encoder and row-wise `Tensor.poincare_distances`. Older builds such as 0.4.33
+use character codes modulo 1024 (so `B` and `あ` collide) and a width-dependent
+estimate, not the Poincare metric. Do not compare scores across these modes.
+
+### One wire, two shadows
+
+```sh
+python bindings/st-py/examples/autograd_two_shadows.py --angle 45
+```
+
+[Migration](../../bindings/st-py/examples/autograd_two_shadows.py) fits a
+closed wire to a fish seen from the front and a swallow seen from the side.
+Try `--ascii` if Braille dots do not render. The first baseline joins the
+outlines at uniform arc length. Letting one outline wait for the other
+already drops the joint RMS from **1.407 to 0.517**. Starting from a circle,
+SGD fits the two views with a bend penalty and periodically rematched targets.
+The joint error reaches **0.409**; the fish alone gets worse than the
+aligned baseline. The discrete matches are fixed during backpropagation.
+
+### Which key was it?
+
+```sh
+python bindings/st-py/examples/native_elliptic_key_recall.py --epochs 1
+python bindings/st-py/examples/native_elliptic_key_recall.py
+```
+
+[Key recall](../../bindings/st-py/examples/native_elliptic_key_recall.py)
+constructs a tiny GPT-2-shaped model in memory. Base attention weights are
+zero and frozen. Only the two elliptic adapters (one per layer) train, with
+the same initialization and parameter count in both runs. The local adapter
+sees only the current position. Its causal counterpart can use earlier rows.
+
+Each of 60 training sequences has the form `key fillers ? key`; only the last
+key is scored. Evaluation stops at `?`. For each held-out filler sequence,
+change just the first key through all four values. A deterministic predictor
+that ignores the key cannot get more than one of those four right.
+
+| Fillers at 65 epochs | Local hits | Causal hits | Local all four | Causal all four |
+| --- | ---: | ---: | ---: | ---: |
+| New arrangements of familiar tokens | 8/32 | 32/32 | 0/8 | 8/8 |
+| Same arrangements with new token IDs | 8/32 | 16/32 | 0/8 | 0/8 |
+
+After one epoch both adapters scored 8/32 on both splits. Scores can move
+substantially across builds: a Linux x86_64 development run with the same
+initial weights and data got **24/32** and **11/32** on the causal path,
+with no perfect quartet on either split. No reliable transfer to new
+fillers follows from this example.
+
+`Max K0-K1 swing` separates sensitivity from accuracy. Within each group
+take the range of the K0 minus K1 logit margin; report the largest range.
+Zero is expected for the local path. A nonzero value shows that the key
+affected the margin, even when the predicted token did not change.
+This tests access to history, not an advantage over trainable attention.
 
 ## Minimal usage
 
