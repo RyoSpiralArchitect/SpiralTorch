@@ -25,15 +25,18 @@
 use core::fmt;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::f64::consts::PI;
 
-use nalgebra::{DMatrix, Matrix3, Matrix4, SymmetricEigen};
+use nalgebra::{DMatrix, Matrix4, SymmetricEigen};
 use num_complex::Complex64;
 use st_tensor::{dlpack::DLManagedTensor, emit_tensor_op, emit_tensor_op_meta, PureResult, Tensor};
 use thiserror::Error;
 
 const DIM: usize = 4;
-const BIVECTOR_BASIS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+#[path = "curvature_exact.rs"]
+mod curvature_exact;
+#[path = "weyl_frame.rs"]
+mod weyl_frame;
 
 fn matrix4_to_tensor(matrix: &Matrix4<f64>) -> PureResult<Tensor> {
     let mut data = Vec::with_capacity(DIM * DIM);
@@ -57,6 +60,7 @@ fn scalar_to_tensor(value: f64) -> PureResult<Tensor> {
     Tensor::from_vec(1, 1, vec![value as f32])
 }
 
+#[cfg(test)]
 fn levi_civita_symbol(indices: [usize; 4]) -> f64 {
     let mut seen = [false; DIM];
     for &index in &indices {
@@ -75,204 +79,6 @@ fn levi_civita_symbol(indices: [usize; 4]) -> f64 {
         }
     }
     sign
-}
-
-fn raise_all_indices(
-    tensor: &[[[[f64; DIM]; DIM]; DIM]; DIM],
-    g_inv: &Matrix4<f64>,
-) -> [[[[f64; DIM]; DIM]; DIM]; DIM] {
-    let mut raised_mu = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-    for mu in 0..DIM {
-        for nu in 0..DIM {
-            for rho in 0..DIM {
-                for sigma in 0..DIM {
-                    let mut sum = 0.0;
-                    for alpha in 0..DIM {
-                        sum += g_inv[(mu, alpha)] * tensor[alpha][nu][rho][sigma];
-                    }
-                    raised_mu[mu][nu][rho][sigma] = sum;
-                }
-            }
-        }
-    }
-
-    let mut raised_nu = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-    for mu in 0..DIM {
-        for nu in 0..DIM {
-            for rho in 0..DIM {
-                for sigma in 0..DIM {
-                    let mut sum = 0.0;
-                    for beta in 0..DIM {
-                        sum += g_inv[(nu, beta)] * raised_mu[mu][beta][rho][sigma];
-                    }
-                    raised_nu[mu][nu][rho][sigma] = sum;
-                }
-            }
-        }
-    }
-
-    let mut raised_rho = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-    for mu in 0..DIM {
-        for nu in 0..DIM {
-            for rho in 0..DIM {
-                for sigma in 0..DIM {
-                    let mut sum = 0.0;
-                    for gamma in 0..DIM {
-                        sum += g_inv[(rho, gamma)] * raised_nu[mu][nu][gamma][sigma];
-                    }
-                    raised_rho[mu][nu][rho][sigma] = sum;
-                }
-            }
-        }
-    }
-
-    let mut raised_sigma = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-    for mu in 0..DIM {
-        for nu in 0..DIM {
-            for rho in 0..DIM {
-                for sigma in 0..DIM {
-                    let mut sum = 0.0;
-                    for delta in 0..DIM {
-                        sum += g_inv[(sigma, delta)] * raised_rho[mu][nu][rho][delta];
-                    }
-                    raised_sigma[mu][nu][rho][sigma] = sum;
-                }
-            }
-        }
-    }
-
-    raised_sigma
-}
-
-fn raise_last_pair(
-    tensor: &[[[[f64; DIM]; DIM]; DIM]; DIM],
-    g_inv: &Matrix4<f64>,
-) -> [[[[f64; DIM]; DIM]; DIM]; DIM] {
-    let mut raised_gamma = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-    for first in 0..DIM {
-        for second in 0..DIM {
-            for alpha in 0..DIM {
-                for delta in 0..DIM {
-                    let mut sum = 0.0;
-                    for gamma in 0..DIM {
-                        sum += g_inv[(gamma, alpha)] * tensor[first][second][gamma][delta];
-                    }
-                    raised_gamma[first][second][alpha][delta] = sum;
-                }
-            }
-        }
-    }
-
-    let mut raised_delta = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-    for first in 0..DIM {
-        for second in 0..DIM {
-            for alpha in 0..DIM {
-                for beta in 0..DIM {
-                    let mut sum = 0.0;
-                    for delta in 0..DIM {
-                        sum += g_inv[(delta, beta)] * raised_gamma[first][second][alpha][delta];
-                    }
-                    raised_delta[first][second][alpha][beta] = sum;
-                }
-            }
-        }
-    }
-
-    raised_delta
-}
-
-fn complex_cbrt(z: Complex64) -> Complex64 {
-    if z == Complex64::new(0.0, 0.0) {
-        Complex64::new(0.0, 0.0)
-    } else {
-        let magnitude = z.norm();
-        let angle = z.arg();
-        let root_mag = magnitude.powf(1.0 / 3.0);
-        let root_angle = angle / 3.0;
-        Complex64::from_polar(root_mag, root_angle)
-    }
-}
-
-fn solve_self_dual_eigenvalues(i: Complex64, j: Complex64) -> [Complex64; 3] {
-    const REAL_TOL: f64 = 1e-12;
-
-    if i.im.abs() <= REAL_TOL && j.im.abs() <= REAL_TOL {
-        let p = -i.re;
-        let q = 2.0 * j.re;
-        let discriminant = q * q / 4.0 + p * p * p / 27.0;
-
-        if discriminant.abs() <= REAL_TOL {
-            let u = (-q / 2.0).cbrt();
-            let root1 = 2.0 * u;
-            let root2 = -u;
-            return [
-                Complex64::new(root1, 0.0),
-                Complex64::new(root2, 0.0),
-                Complex64::new(root2, 0.0),
-            ];
-        } else if discriminant > 0.0 {
-            let sqrt_disc = discriminant.sqrt();
-            let u = (-q / 2.0 + sqrt_disc).cbrt();
-            let v = if u.abs() > REAL_TOL {
-                -p / (3.0 * u)
-            } else {
-                (-q / 2.0 - sqrt_disc).cbrt()
-            };
-            let real_root = u + v;
-            let shared_real = -0.5 * (u + v);
-            let imag = (3.0f64).sqrt() * 0.5 * (u - v);
-            return [
-                Complex64::new(real_root, 0.0),
-                Complex64::new(shared_real, imag),
-                Complex64::new(shared_real, -imag),
-            ];
-        } else {
-            let base = (-p / 3.0).max(0.0);
-            if base <= REAL_TOL {
-                let root = (-q / 2.0).cbrt();
-                return [
-                    Complex64::new(root, 0.0),
-                    Complex64::new(root, 0.0),
-                    Complex64::new(root, 0.0),
-                ];
-            }
-            let r = base.sqrt();
-            let denominator = 2.0 * r.powi(3);
-            let cos_argument = (-q / denominator).clamp(-1.0, 1.0);
-            let phi = cos_argument.acos();
-            let root1 = 2.0 * r * (phi / 3.0).cos();
-            let root2 = 2.0 * r * ((phi + 2.0 * PI) / 3.0).cos();
-            let root3 = 2.0 * r * ((phi + 4.0 * PI) / 3.0).cos();
-            return [
-                Complex64::new(root1, 0.0),
-                Complex64::new(root2, 0.0),
-                Complex64::new(root3, 0.0),
-            ];
-        }
-    }
-
-    let p = -i;
-    let q = Complex64::new(2.0, 0.0) * j;
-    let half_q = q * Complex64::new(0.5, 0.0);
-    let p_over_three = p * Complex64::new(1.0 / 3.0, 0.0);
-    let discriminant = half_q * half_q + p_over_three * p_over_three * p_over_three;
-    let sqrt_disc = discriminant.sqrt();
-    let u_cubed = -half_q + sqrt_disc;
-    let v_cubed = -half_q - sqrt_disc;
-    let u = complex_cbrt(u_cubed);
-    let v = if u.norm() <= 1e-24 {
-        complex_cbrt(v_cubed)
-    } else {
-        -p_over_three / u
-    };
-    let omega = Complex64::new(-0.5, (3.0f64).sqrt() / 2.0);
-    let omega_conj = omega.conj();
-
-    let root1 = u + v;
-    let root2 = omega * u + omega_conj * v;
-    let root3 = omega_conj * u + omega * v;
-
-    [root1, root2, root3]
 }
 
 /// Error raised when the supplied metric fails the Lorentzian checks.
@@ -408,69 +214,134 @@ impl InternalSpace {
 }
 
 /// Lorentzian metric tensor with signature (-,+,+,+).
+///
+/// Equality includes the scale history used for curvature contractions.
+/// Compare [`Self::components`] to check just the displayed coefficients.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LorentzianMetric {
     components: Matrix4<f64>,
     inverse: Matrix4<f64>,
     signature: [i8; DIM],
+    frame: Matrix4<f64>,
+    uniform: Option<std::sync::Arc<curvature_exact::UniformMetric>>,
+}
+
+#[derive(Clone, Copy)]
+enum SymmetryPolicy {
+    RequireAll,
+    KeepUnverifiedPairs,
 }
 
 impl LorentzianMetric {
-    /// Constructs a metric tensor, verifying symmetry, non-degeneracy, and Lorentzian signature.
-    pub fn try_new(components: Matrix4<f64>) -> Result<Self, MetricError> {
+    fn symmetric_part(
+        mut components: Matrix4<f64>,
+        policy: SymmetryPolicy,
+    ) -> Result<Matrix4<f64>, MetricError> {
         const TOLERANCE: f64 = 1e-12;
+        if !components.iter().all(|v| v.is_finite()) {
+            return Err(MetricError::Degenerate);
+        }
+        // Null coordinates can have g_ii=0. Measure symmetry relative
+        // to both full axes and keep the original absolute ceiling;
+        // g_ii*g_jj and the vanishing entry alone carry no scale here.
+        let axis = std::array::from_fn::<_, DIM, _>(|i| {
+            (0..DIM)
+                .fold(0.0_f64, |s, k| {
+                    s.max(components[(i, k)].abs())
+                        .max(components[(k, i)].abs())
+                })
+                .sqrt()
+        });
         for i in 0..DIM {
-            for j in 0..DIM {
-                let diff = components[(i, j)] - components[(j, i)];
-                if diff.abs() > TOLERANCE {
-                    return Err(MetricError::NonSymmetric(TOLERANCE));
+            for j in 0..i {
+                let (a, b) = (components[(i, j)], components[(j, i)]);
+                if a == b {
+                    continue;
                 }
+                let limit = TOLERANCE * (axis[i] * axis[j]).min(1.0);
+                if (a - b).abs() > limit {
+                    if matches!(policy, SymmetryPolicy::RequireAll) {
+                        return Err(MetricError::NonSymmetric(limit));
+                    }
+                    continue;
+                }
+                let mean = (a + b) * 0.5;
+                components[(i, j)] = mean;
+                components[(j, i)] = mean;
             }
         }
+        Ok(components)
+    }
 
-        let Some(inverse) = components.try_inverse() else {
-            return Err(MetricError::Degenerate);
+    /// Constructs a metric tensor, verifying symmetry, non-degeneracy, and Lorentzian signature.
+    /// The absolute symmetry tolerance is 1e-12 times the geometric mean
+    /// of the two axes' largest entries, capped at 1e-12.
+    pub fn try_new(components: Matrix4<f64>) -> Result<Self, MetricError> {
+        const TOLERANCE: f64 = 1e-12;
+        let components = Self::symmetric_part(components, SymmetryPolicy::RequireAll)?;
+
+        // Diagonal metrics need only one division per axis. For mixed
+        // coordinates defer rounding until after the cofactor quotient.
+        let diagonal = components.diagonal();
+        let inverse = if components == Matrix4::from_diagonal(&diagonal) {
+            Matrix4::from_diagonal(&diagonal.map(f64::recip))
+        } else {
+            curvature_exact::inverse(&components).ok_or(MetricError::Degenerate)?
         };
-
-        let eigen = SymmetricEigen::new(components);
-        let mut signature = [0_i8; DIM];
-        let mut negative = 0;
-        let mut positive = 0;
-        let mut zero = 0;
-        for (idx, value) in eigen.eigenvalues.iter().enumerate() {
-            let entry = if *value > TOLERANCE {
-                positive += 1;
-                1
-            } else if *value < -TOLERANCE {
-                negative += 1;
-                -1
-            } else {
-                zero += 1;
-                0
-            };
-            signature[idx] = entry;
+        if !inverse.iter().all(|v| v.is_finite()) {
+            return Err(MetricError::Degenerate);
         }
 
-        if negative != 1 || positive != 3 || zero != 0 {
-            return Err(MetricError::NonLorentzian);
-        }
-
+        let (frame, signature) =
+            weyl_frame::checked_frame(&components, TOLERANCE).ok_or(MetricError::NonLorentzian)?;
         Ok(Self {
             components,
             inverse,
             signature,
+            frame,
+            uniform: None,
         })
     }
 
     /// Builds a Lorentzian metric by uniformly scaling the supplied components before validation.
-    pub fn try_scaled(mut components: Matrix4<f64>, scale: f64) -> Result<Self, MetricError> {
-        components *= scale;
-        Self::try_new(components)
+    /// An off-diagonal pair retains the unrounded product only if it
+    /// already passes the symmetry check before scaling and its mean
+    /// scales to the validated entry. Otherwise contractions use the
+    /// displayed value for this pair only. Thus equal displayed matrices
+    /// need not be interchangeable when lowering an existing curvature
+    /// tensor: the fallback may break its exact antisymmetry and make
+    /// Weyl diagnostics unavailable.
+    pub fn try_scaled(components: Matrix4<f64>, scale: f64) -> Result<Self, MetricError> {
+        let mut metric = Self::try_new(components * scale)?;
+        // Validation above is authoritative. Check each original pair
+        // separately: a rejected pair must retain its asymmetry as a
+        // fallback signal to UniformMetric, not discard another pair's
+        // exact product.
+        let base = Self::symmetric_part(components, SymmetryPolicy::KeepUnverifiedPairs)?;
+        metric.uniform =
+            curvature_exact::UniformMetric::scaled(&base, None, scale, &metric.components);
+        Ok(metric)
     }
 
-    /// Returns a rescaled copy of the current metric.
+    /// Returns a rescaled copy, preserving the uniform product before
+    /// rounding when contracting mixed curvature tensors. A new metric
+    /// jet starts at the displayed components; earlier scale factors
+    /// are not applied retroactively to its derivatives. Only a continuation
+    /// of that scaling path can scale the jet's displayed starting grid;
+    /// applying the same factors in a different order is not sufficient,
+    /// even if the first products were exact in every component.
+    /// A trailing change of units by an exactly reversible positive
+    /// power of two does not constrain the next scale factor. A lossy
+    /// subnormal conversion does.
     pub fn scaled(&self, scale: f64) -> Result<Self, MetricError> {
-        Self::try_scaled(self.components, scale)
+        let mut metric = Self::try_new(self.components * scale)?;
+        metric.uniform = curvature_exact::UniformMetric::scaled(
+            &self.components,
+            self.uniform.as_deref(),
+            scale,
+            &metric.components,
+        );
+        Ok(metric)
     }
 
     /// Returns a reference to the metric matrix.
@@ -483,19 +354,36 @@ impl LorentzianMetric {
         &self.inverse
     }
 
+    fn diagonal_components(&self) -> Option<nalgebra::Vector4<f64>> {
+        let d = self.components.diagonal();
+        (self.components == Matrix4::from_diagonal(&d)).then_some(d)
+    }
+
+    // Apply a single inverse metric entry without pre-rounding its
+    // reciprocal for diagonal charts. This matters before tracing Ricci.
+    fn inverse_factor(&self) -> impl Fn(usize, usize, f64) -> f64 + '_ {
+        let diagonal = self.diagonal_components();
+        move |i, j, value| match &diagonal {
+            Some(d) if i == j => value / d[i],
+            _ => self.inverse[(i, j)] * value,
+        }
+    }
+
+    /// Columns form an oriented frame with F^T g F = diag(-1,1,1,1).
+    /// Column 0 is the observer used by the Weyl diagnostics. The frame
+    /// is not unique, particularly for a degenerate spatial eigenspace.
+    pub fn orthonormal_frame(&self) -> &Matrix4<f64> {
+        &self.frame
+    }
+
     /// Determinant of the metric tensor.
     pub fn determinant(&self) -> f64 {
-        self.components.determinant()
+        curvature_exact::determinant(&self.components)
     }
 
     /// Computes the invariant volume element \(\sqrt{-g}\).
     pub fn volume_element(&self) -> Option<f64> {
-        let det = self.determinant();
-        if det >= 0.0 {
-            None
-        } else {
-            Some((-det).sqrt())
-        }
+        curvature_exact::volume(&self.components)
     }
 
     /// Returns the signature encoded as (-1, +1, +1, +1).
@@ -837,11 +725,10 @@ impl ProductMetric {
 
     /// Returns the spacetime block after applying any warp factor.
     pub fn effective_base_metric(&self) -> Result<LorentzianMetric, MetricError> {
-        let mut components = *self.base.components();
-        if let Some(warp) = self.warp {
-            components *= warp.scale();
+        match self.warp {
+            Some(warp) => self.base.scaled(warp.scale()),
+            None => Ok(self.base.clone()),
         }
-        LorentzianMetric::try_new(components)
     }
 
     /// Effective 4D Newton constant obtained after compactifying the internal space.
@@ -1428,6 +1315,9 @@ impl MetricDerivatives {
     }
 
     /// Builds the structure from a closure `f(ρ, μ, ν)`.
+    ///
+    /// For Weyl diagnostics the entries must be finite and exactly
+    /// symmetric in the last two indices. Values are stored as given.
     pub fn from_fn<F>(mut f: F) -> Self
     where
         F: FnMut(usize, usize, usize) -> f64,
@@ -1464,6 +1354,10 @@ impl MetricSecondDerivatives {
     }
 
     /// Builds from a closure `f(λ, ρ, μ, ν)`.
+    ///
+    /// For Weyl diagnostics return finite values, exactly symmetric
+    /// within both the derivative pair (first two indices) and the metric
+    /// pair (last two indices). No symmetrization is performed.
     pub fn from_fn<F>(mut f: F) -> Self
     where
         F: FnMut(usize, usize, usize, usize) -> f64,
@@ -1495,12 +1389,12 @@ fn sample_metric<F>(
     point: [f64; DIM],
     offset: Offset,
     step: f64,
-) -> Matrix4<f64>
+) -> Result<Matrix4<f64>, MetricError>
 where
     F: FnMut(&[f64; DIM]) -> Matrix4<f64>,
 {
     if let Some(value) = cache.get(&offset) {
-        return *value;
+        return Ok(*value);
     }
 
     let mut coords = point;
@@ -1509,11 +1403,15 @@ where
     }
 
     let matrix = metric_fn(&coords);
+    // Keep both entries until the symmetric differences have been formed.
+    LorentzianMetric::symmetric_part(matrix, SymmetryPolicy::RequireAll)?;
     cache.insert(offset, matrix);
-    matrix
+    Ok(matrix)
 }
 
 /// Approximates metric derivatives via second-order central finite differences.
+/// All samples must be finite and symmetric to the same tolerance as the
+/// centre; differentiate the symmetric part consistently across the stencil.
 pub fn finite_difference_metric_data<F>(
     mut metric_fn: F,
     point: [f64; DIM],
@@ -1523,6 +1421,9 @@ where
     F: FnMut(&[f64; DIM]) -> Matrix4<f64>,
 {
     assert!(step > 0.0, "finite difference step must be positive");
+    if !step.is_finite() {
+        return Err(MetricError::Degenerate);
+    }
 
     let base = metric_fn(&point);
     let metric = LorentzianMetric::try_new(base)?;
@@ -1534,67 +1435,56 @@ where
     for rho in 0..DIM {
         let mut plus = [0_i8; DIM];
         plus[rho] = 1;
-        let g_plus = sample_metric(&mut cache, &mut metric_fn, point, plus, step);
+        let g_plus = sample_metric(&mut cache, &mut metric_fn, point, plus, step)?;
 
         let mut minus = [0_i8; DIM];
         minus[rho] = -1;
-        let g_minus = sample_metric(&mut cache, &mut metric_fn, point, minus, step);
+        let g_minus = sample_metric(&mut cache, &mut metric_fn, point, minus, step)?;
 
-        for mu in 0..DIM {
-            for nu in 0..DIM {
-                first[rho][mu][nu] = (g_plus[(mu, nu)] - g_minus[(mu, nu)]) / (2.0 * step);
-            }
-        }
+        first[rho] = curvature_exact::stencil([&g_plus, &g_minus], step, 2);
     }
 
-    let base_matrix = *metric.components();
     let mut second = [[[[0.0; DIM]; DIM]; DIM]; DIM];
     for lambda in 0..DIM {
         for rho in 0..DIM {
-            if lambda == rho {
+            if lambda > rho {
+                // Both orders evaluate the same stencil. Reuse it so
+                // permuting the two subtractions cannot change a last bit.
+                second[lambda][rho] = second[rho][lambda];
+            } else if lambda == rho {
                 let mut plus = [0_i8; DIM];
                 plus[lambda] = 1;
-                let g_plus = sample_metric(&mut cache, &mut metric_fn, point, plus, step);
+                let g_plus = sample_metric(&mut cache, &mut metric_fn, point, plus, step)?;
 
                 let mut minus = [0_i8; DIM];
                 minus[lambda] = -1;
-                let g_minus = sample_metric(&mut cache, &mut metric_fn, point, minus, step);
+                let g_minus = sample_metric(&mut cache, &mut metric_fn, point, minus, step)?;
 
-                for mu in 0..DIM {
-                    for nu in 0..DIM {
-                        second[lambda][rho][mu][nu] =
-                            (g_plus[(mu, nu)] - 2.0 * base_matrix[(mu, nu)] + g_minus[(mu, nu)])
-                                / (step * step);
-                    }
-                }
+                second[lambda][rho] =
+                    curvature_exact::stencil([&g_plus, &base, &g_minus, &base], step, 1);
             } else {
                 let mut pp = [0_i8; DIM];
                 pp[lambda] = 1;
                 pp[rho] = 1;
-                let g_pp = sample_metric(&mut cache, &mut metric_fn, point, pp, step);
+                let g_pp = sample_metric(&mut cache, &mut metric_fn, point, pp, step)?;
 
                 let mut pm = [0_i8; DIM];
                 pm[lambda] = 1;
                 pm[rho] = -1;
-                let g_pm = sample_metric(&mut cache, &mut metric_fn, point, pm, step);
+                let g_pm = sample_metric(&mut cache, &mut metric_fn, point, pm, step)?;
 
                 let mut mp = [0_i8; DIM];
                 mp[lambda] = -1;
                 mp[rho] = 1;
-                let g_mp = sample_metric(&mut cache, &mut metric_fn, point, mp, step);
+                let g_mp = sample_metric(&mut cache, &mut metric_fn, point, mp, step)?;
 
                 let mut mm = [0_i8; DIM];
                 mm[lambda] = -1;
                 mm[rho] = -1;
-                let g_mm = sample_metric(&mut cache, &mut metric_fn, point, mm, step);
+                let g_mm = sample_metric(&mut cache, &mut metric_fn, point, mm, step)?;
 
-                for mu in 0..DIM {
-                    for nu in 0..DIM {
-                        second[lambda][rho][mu][nu] =
-                            (g_pp[(mu, nu)] - g_pm[(mu, nu)] - g_mp[(mu, nu)] + g_mm[(mu, nu)])
-                                / (4.0 * step * step);
-                    }
-                }
+                second[lambda][rho] =
+                    curvature_exact::stencil([&g_pp, &g_pm, &g_mm, &g_mp], step, 4);
             }
         }
     }
@@ -1607,16 +1497,33 @@ where
 }
 
 /// Christoffel symbols Γ^ρ_{μν} of the Levi-Civita connection.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality compares the displayed coefficients and the invalid-input flag,
+/// not the underlying metric or the higher-precision connection.
+#[derive(Clone, Debug)]
 pub struct LeviCivitaConnection {
     coefficients: [[[f64; DIM]; DIM]; DIM],
+    metric: LorentzianMetric,
+    precision: Option<std::sync::Arc<curvature_exact::Connection>>,
+    invalid_jet: bool,
+}
+
+impl PartialEq for LeviCivitaConnection {
+    fn eq(&self, other: &Self) -> bool {
+        self.coefficients == other.coefficients && self.invalid_jet == other.invalid_jet
+    }
 }
 
 impl LeviCivitaConnection {
     /// Builds the unique torsion-free, metric-compatible connection.
     pub fn from_metric(metric: &LorentzianMetric, derivatives: &MetricDerivatives) -> Self {
+        let jet =
+            curvature_exact::Jet::capture(metric, derivatives, &MetricSecondDerivatives::zero());
+        if let Some(exact) = jet.as_ref().and_then(|jet| jet.connection()) {
+            return exact;
+        }
         let mut coefficients = [[[0.0; DIM]; DIM]; DIM];
-        let g_inv = metric.inverse();
+        let inverse_factor = metric.inverse_factor();
 
         for (rho, coefficients_rho) in coefficients.iter_mut().enumerate() {
             for (mu, coefficients_mu) in coefficients_rho.iter_mut().enumerate() {
@@ -1626,14 +1533,19 @@ impl LeviCivitaConnection {
                         let term = derivatives.partial(mu, nu, sigma)
                             + derivatives.partial(nu, mu, sigma)
                             - derivatives.partial(sigma, mu, nu);
-                        sum += g_inv[(rho, sigma)] * term;
+                        sum += inverse_factor(rho, sigma, term);
                     }
                     *value = 0.5 * sum;
                 }
             }
         }
 
-        Self { coefficients }
+        Self {
+            coefficients,
+            metric: metric.clone(),
+            precision: None,
+            invalid_jet: jet.is_none() && derivatives != &MetricDerivatives::zero(),
+        }
     }
 
     /// Returns Γ^ρ_{μν}.
@@ -1648,9 +1560,27 @@ impl LeviCivitaConnection {
 }
 
 /// Directional derivatives ∂_λ Γ^ρ_{μν}.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality compares the displayed partials, not the metric derivatives
+/// retained for computing curvature.
+#[derive(Clone, Debug)]
 pub struct ConnectionDerivatives {
     partials: [[[[f64; DIM]; DIM]; DIM]; DIM],
+    source: DerivativeSource,
+}
+
+// A jet supplies the curl, not the metric for later contractions.
+#[derive(Clone, Debug)]
+enum DerivativeSource {
+    CurlFree { invalid_jet: bool },
+    Jet(std::sync::Arc<curvature_exact::Jet>),
+    Invalid,
+}
+
+impl PartialEq for ConnectionDerivatives {
+    fn eq(&self, other: &Self) -> bool {
+        self.partials == other.partials
+    }
 }
 
 impl ConnectionDerivatives {
@@ -1660,8 +1590,22 @@ impl ConnectionDerivatives {
         first: &MetricDerivatives,
         second: &MetricSecondDerivatives,
     ) -> Self {
+        if first == &MetricDerivatives::zero() && second == &MetricSecondDerivatives::zero() {
+            return Self {
+                partials: [[[[0.; DIM]; DIM]; DIM]; DIM],
+                source: DerivativeSource::CurlFree { invalid_jet: false },
+            };
+        }
+        let jet = curvature_exact::Jet::capture(metric, first, second);
+        if let Some(result) = jet
+            .as_ref()
+            .and_then(curvature_exact::Jet::connection_partials)
+        {
+            return result;
+        }
         let mut partials = [[[[0.0; DIM]; DIM]; DIM]; DIM];
         let g_inv = metric.inverse();
+        let inverse_factor = metric.inverse_factor();
 
         for (lambda, partials_lambda) in partials.iter_mut().enumerate() {
             // ∂_λ g^{ρσ} = - g^{ρα} g^{σβ} ∂_λ g_{αβ}
@@ -1684,15 +1628,15 @@ impl ConnectionDerivatives {
                 for (mu, partials_mu) in partials_rho.iter_mut().enumerate() {
                     for (nu, value) in partials_mu.iter_mut().enumerate() {
                         let mut sum = 0.0;
-                        for sigma in 0..DIM {
+                        for (sigma, &inverse_derivative) in d_inverse[rho].iter().enumerate() {
                             let first_sym = first.partial(mu, nu, sigma)
                                 + first.partial(nu, mu, sigma)
                                 - first.partial(sigma, mu, nu);
                             let second_sym = second.partial(lambda, mu, nu, sigma)
                                 + second.partial(lambda, nu, mu, sigma)
                                 - second.partial(lambda, sigma, mu, nu);
-                            sum += d_inverse[rho][sigma] * first_sym
-                                + g_inv[(rho, sigma)] * second_sym;
+                            sum += inverse_derivative * first_sym
+                                + inverse_factor(rho, sigma, second_sym);
                         }
                         *value = 0.5 * sum;
                     }
@@ -1700,7 +1644,26 @@ impl ConnectionDerivatives {
             }
         }
 
-        Self { partials }
+        // Only this fallback has literal f64 slots as its source of
+        // truth. Non-finite pairs cannot establish a vanishing curl.
+        let curl_free = (0..DIM).all(|l| {
+            (0..DIM).all(|r| {
+                (0..DIM).all(|u| {
+                    (0..DIM).all(|v| {
+                        let p = partials[l][r][u][v];
+                        p.is_finite() && p == partials[v][r][u][l]
+                    })
+                })
+            })
+        });
+        let source = if curl_free {
+            DerivativeSource::CurlFree {
+                invalid_jet: jet.is_none(),
+            }
+        } else {
+            jet.map_or(DerivativeSource::Invalid, DerivativeSource::Jet)
+        };
+        Self { partials, source }
     }
 
     /// Returns ∂_λ Γ^ρ_{μν}.
@@ -1710,17 +1673,55 @@ impl ConnectionDerivatives {
 }
 
 /// Riemann curvature tensor R^σ_{ μ ν ρ }.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality compares only the displayed components. It does not imply
+/// the same input provenance or identical higher-precision contractions.
+#[derive(Clone, Debug)]
 pub struct RiemannTensor {
     components: [[[[f64; DIM]; DIM]; DIM]; DIM],
+    precision: Option<std::sync::Arc<curvature_exact::Contractions>>,
+    invalid_jet: bool,
+}
+
+impl PartialEq for RiemannTensor {
+    fn eq(&self, other: &Self) -> bool {
+        self.components == other.components
+    }
 }
 
 impl RiemannTensor {
     /// Builds the tensor from the Levi-Civita connection.
+    /// The connection fixes the contraction metric and the reference
+    /// for later uniform changes of units. Borrowed partials supply
+    /// only their curl, even when computed from another metric.
     pub fn from_connection(
         connection: &LeviCivitaConnection,
         derivatives: &ConnectionDerivatives,
     ) -> Self {
+        // Rounded coefficients alone cannot establish metric symmetry.
+        // In particular a malformed connection may round to all zeroes.
+        let invalid_jet = match &derivatives.source {
+            DerivativeSource::Invalid => true,
+            DerivativeSource::CurlFree { invalid_jet } => {
+                let invalid = connection.invalid_jet || *invalid_jet;
+                if let Some(symbols) = &connection.precision {
+                    return Self {
+                        invalid_jet: invalid,
+                        ..symbols.curvature_from_products(&connection.metric)
+                    };
+                }
+                invalid
+            }
+            DerivativeSource::Jet(jet) => {
+                if !connection.invalid_jet {
+                    if let Some(tensor) = jet.contract(connection) {
+                        return tensor;
+                    }
+                }
+                connection.invalid_jet
+            }
+        };
+        let curl_free = matches!(derivatives.source, DerivativeSource::CurlFree { .. });
         let mut components = [[[[0.0; DIM]; DIM]; DIM]; DIM];
         let gamma = connection.coefficients();
 
@@ -1728,8 +1729,12 @@ impl RiemannTensor {
             for mu in 0..DIM {
                 for nu in 0..DIM {
                     for rho in 0..DIM {
-                        let mut value = derivatives.partial(nu, sigma, mu, rho)
-                            - derivatives.partial(rho, sigma, mu, nu);
+                        let mut value = if curl_free {
+                            0.
+                        } else {
+                            derivatives.partial(nu, sigma, mu, rho)
+                                - derivatives.partial(rho, sigma, mu, nu)
+                        };
                         let gamma_sigma = &gamma[sigma];
                         for (lambda, gamma_sigma_lambda) in gamma_sigma.iter().enumerate() {
                             let gamma_lambda = &gamma[lambda];
@@ -1742,12 +1747,23 @@ impl RiemannTensor {
             }
         }
 
-        Self { components }
+        // Invalid derivatives cannot certify a Weyl spectrum. Still
+        // contract the supplied slots before rounding the Ricci entries.
+        let precision = curvature_exact::Jet::contract_literal(&connection.metric, &components);
+        Self {
+            components,
+            precision,
+            invalid_jet,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn from_components(components: [[[[f64; DIM]; DIM]; DIM]; DIM]) -> Self {
-        Self { components }
+        Self {
+            components,
+            precision: None,
+            invalid_jet: false,
+        }
     }
 
     /// Returns R^σ_{ μ ν ρ }.
@@ -1762,35 +1778,54 @@ impl RiemannTensor {
 
     /// Checks whether every component is within a tolerance of zero.
     pub fn is_near_zero(&self, tolerance: f64) -> bool {
-        !self
-            .components
+        self.components
             .iter()
             .flatten()
             .flatten()
             .flatten()
-            .any(|value| value.abs() > tolerance)
+            .all(|value| value.abs() <= tolerance)
     }
 }
 /// Ricci tensor R_{μν} obtained by contracting the Riemann tensor.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality compares only the displayed `f64` components. Two Ricci
+/// tensors can round to the same entries yet give different results for
+/// [`Self::contracted_square`] because the contraction can use the
+/// higher-precision curvature retained by [`Self::from_riemann`].
+#[derive(Clone, Debug)]
 pub struct RicciTensor {
     components: [[f64; DIM]; DIM],
+    precision: Option<std::sync::Arc<curvature_exact::Contractions>>,
+    invalid_jet: bool,
+}
+
+impl PartialEq for RicciTensor {
+    fn eq(&self, other: &Self) -> bool {
+        self.components == other.components
+    }
 }
 
 impl RicciTensor {
     /// Contracts R^σ_{ μ σ ν }.
     pub fn from_riemann(riemann: &RiemannTensor) -> Self {
+        if let Some(p) = &riemann.precision {
+            return Self {
+                components: p.ricci,
+                precision: Some(p.clone()),
+                invalid_jet: riemann.invalid_jet,
+            };
+        }
         let mut components = [[0.0; DIM]; DIM];
         for (mu, components_mu) in components.iter_mut().enumerate() {
             for (nu, value) in components_mu.iter_mut().enumerate() {
-                let mut sum = 0.0;
-                for sigma in 0..DIM {
-                    sum += riemann.component(sigma, mu, sigma, nu);
-                }
-                *value = sum;
+                *value = curvature_exact::ricci_entry(riemann, mu, nu);
             }
         }
-        Self { components }
+        Self {
+            components,
+            precision: None,
+            invalid_jet: riemann.invalid_jet,
+        }
     }
 
     /// Returns R_{μν}.
@@ -1805,46 +1840,32 @@ impl RicciTensor {
 
     /// Returns whether every component is close to zero within the provided tolerance.
     pub fn is_near_zero(&self, tolerance: f64) -> bool {
-        !self
-            .components
+        self.components
             .iter()
             .flatten()
-            .any(|value| value.abs() > tolerance)
+            .all(|value| value.abs() <= tolerance)
     }
 
     /// Computes the scalar curvature R = g^{μν} R_{μν}.
     pub fn scalar_curvature(&self, metric: &LorentzianMetric) -> f64 {
-        let mut scalar = 0.0;
-        let g_inv = metric.inverse();
-        for mu in 0..DIM {
-            for nu in 0..DIM {
-                scalar += g_inv[(mu, nu)] * self.components[mu][nu];
-            }
-        }
-        scalar
+        self.precision
+            .as_ref()
+            .and_then(|p| p.at(metric))
+            .map_or_else(
+                || weyl_frame::ricci_trace(self, metric),
+                |p| p.scalar_curvature,
+            )
     }
 
     /// Computes R_{μν} R^{μν} for diagnostics.
     pub fn contracted_square(&self, metric: &LorentzianMetric) -> f64 {
-        let mut raised = [[0.0; DIM]; DIM];
-        let g_inv = metric.inverse();
-        for (mu, raised_mu) in raised.iter_mut().enumerate() {
-            for (nu, value) in raised_mu.iter_mut().enumerate() {
-                let mut sum = 0.0;
-                for alpha in 0..DIM {
-                    sum += g_inv[(mu, alpha)] * self.components[alpha][nu];
-                }
-                *value = sum;
-            }
-        }
-
-        let mut contraction = 0.0;
-        for (row, raised_row) in self.components.iter().zip(raised.iter()) {
-            for (component, raised_component) in row.iter().zip(raised_row.iter()) {
-                contraction += component * raised_component;
-            }
-        }
-        contraction
+        self.precision
+            .as_ref()
+            .and_then(|p| p.at(metric))
+            .map_or_else(
+                || weyl_frame::ricci_square(self, metric),
+                |p| p.ricci_square,
+            )
     }
 }
 
@@ -1861,6 +1882,13 @@ impl EinsteinTensor {
         scalar_curvature: f64,
         metric: &LorentzianMetric,
     ) -> Self {
+        if let Some(p) = ricci.precision.as_ref().and_then(|p| p.at(metric)) {
+            if p.scalar_curvature == scalar_curvature {
+                return Self {
+                    components: p.einstein,
+                };
+            }
+        }
         let mut components = [[0.0; DIM]; DIM];
         let g = metric.components();
         for mu in 0..DIM {
@@ -2122,11 +2150,17 @@ pub struct CurvatureDiagnostics {
     pub weyl_square: f64,
     /// Pseudoscalar Weyl invariant C_{μνρσ} (⋆C)^{μνρσ}.
     pub weyl_dual_contraction: f64,
-    /// Weyl self-dual channel squared norm ½(C·C + C·⋆C).
+    /// Legacy real channel ½(C·C + C·⋆C), not a Hermitian squared norm.
     pub weyl_self_dual_squared: f64,
-    /// Weyl anti-self-dual channel squared norm ½(C·C − C·⋆C).
+    /// Legacy real channel ½(C·C − C·⋆C), not a Hermitian squared norm.
     pub weyl_anti_self_dual_squared: f64,
-    /// Weyl tensor represented on the self-dual bivector basis.
+    /// Self-dual Q = E - iB in the metric's orthonormal frame. Matrix
+    /// elements depend on that frame; compare I and J across oriented charts.
+    /// For a finite symmetric metric jet the contractions use the coordinate
+    /// bivectors before rounding; this displayed matrix uses the numerical
+    /// orthonormal frame. Do not recompute the invariants from its rounded
+    /// entries near cancellation. Inconsistent fields use the supplied
+    /// components, without the metric jet's precision guarantees.
     pub weyl_self_dual_matrix: [[Complex64; 3]; 3],
     /// Weyl tensor represented on the anti-self-dual bivector basis.
     pub weyl_anti_self_dual_matrix: [[Complex64; 3]; 3],
@@ -2140,18 +2174,95 @@ pub struct CurvatureDiagnostics {
     pub weyl_self_dual_eigenvalues: [Complex64; 3],
 }
 
+fn sort_roots(roots: &mut [Complex64; 3]) {
+    roots.sort_by(|lhs, rhs| {
+        lhs.re
+            .partial_cmp(&rhs.re)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| lhs.im.partial_cmp(&rhs.im).unwrap_or(Ordering::Equal))
+    });
+}
+
 impl CurvatureDiagnostics {
+    fn without_weyl(scalar_curvature: f64, ricci_square: f64, kretschmann: f64) -> Self {
+        let invalid = Complex64::new(f64::NAN, f64::NAN);
+        Self {
+            scalar_curvature,
+            ricci_square,
+            kretschmann,
+            weyl_square: f64::NAN,
+            weyl_dual_contraction: f64::NAN,
+            weyl_self_dual_squared: f64::NAN,
+            weyl_anti_self_dual_squared: f64::NAN,
+            weyl_self_dual_matrix: [[invalid; 3]; 3],
+            weyl_anti_self_dual_matrix: [[invalid; 3]; 3],
+            weyl_self_dual_invariant_i: invalid,
+            weyl_self_dual_invariant_j: invalid,
+            weyl_self_dual_discriminant: invalid,
+            weyl_self_dual_eigenvalues: [invalid; 3],
+        }
+    }
+
     /// Computes invariants from the supplied curvature tensors.
+    /// K uses all slots of the supplied tensor irrespective of symmetry.
+    /// Weyl channels and their eigenvalues are NaN if Ricci, its
+    /// contracted square or the scalar disagrees with the contracted tensor,
+    /// or if the Riemann
+    /// symmetries fail. Inconsistent metric derivatives cannot be
+    /// certified by later rounding. For independently rounded tensors
+    /// only sums of products allow mixed-chart roundoff.
     pub fn from_fields(
         riemann: &RiemannTensor,
         metric: &LorentzianMetric,
         ricci: &RicciTensor,
         scalar_curvature: f64,
     ) -> Self {
-        const FLAT_TOLERANCE: f64 = 1e-12;
-        if riemann.is_near_zero(FLAT_TOLERANCE)
-            && ricci.is_near_zero(FLAT_TOLERANCE)
-            && scalar_curvature.abs() <= FLAT_TOLERANCE
+        // A defect may disappear in the antisymmetric difference or
+        // in a rounded trace. Neither field may vouch for the other.
+        if riemann.invalid_jet || ricci.invalid_jet {
+            return Self::without_weyl(
+                scalar_curvature,
+                ricci.contracted_square(metric),
+                curvature_exact::riemann_square(riemann, metric).0,
+            );
+        }
+        // Two jets can have equal exact Ricci entries but start on
+        // different sides of a metric rounding. Only the original pair
+        // shares its contraction grid by construction.
+        if let Some(a) = riemann.precision.as_ref().and_then(|p| p.at(metric)) {
+            let shared = riemann
+                .precision
+                .as_ref()
+                .zip(ricci.precision.as_ref())
+                .is_some_and(|(r, b)| std::sync::Arc::ptr_eq(r, b));
+            let compatible = || {
+                let same_tensor = ricci.precision.as_ref().map_or_else(
+                    || a.matches_components(&ricci.components),
+                    |b| a.same_ricci(b),
+                );
+                same_tensor
+                    && a.scalar_curvature == ricci.scalar_curvature(metric)
+                    && a.ricci_square == ricci.contracted_square(metric)
+            };
+            if a.scalar_curvature == scalar_curvature && (shared || compatible()) {
+                return a.diagnostics().clone();
+            }
+            return Self::without_weyl(
+                scalar_curvature,
+                ricci.contracted_square(metric),
+                a.kretschmann(),
+            );
+        }
+        let expected = RicciTensor::from_riemann(riemann);
+        let matches = ricci.precision.as_ref().map_or_else(
+            || &expected == ricci,
+            |actual| actual.matches_components(&expected.components),
+        );
+        // A fixed component cutoff is not invariant under changes of units.
+        if matches
+            && riemann.is_near_zero(0.0)
+            && ricci.is_near_zero(0.0)
+            && scalar_curvature == 0.0
         {
             return Self {
                 scalar_curvature,
@@ -2170,213 +2281,41 @@ impl CurvatureDiagnostics {
             };
         }
 
-        let g = metric.components();
-        let g_inv = metric.inverse();
-
-        // Lower the first index of Riemann: R_{μνρσ} = g_{μα} R^α_{νρσ}.
-        let mut riemann_lower = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-        for (mu, riemann_mu) in riemann_lower.iter_mut().enumerate() {
-            for (nu, riemann_nu) in riemann_mu.iter_mut().enumerate() {
-                for (rho, riemann_rho) in riemann_nu.iter_mut().enumerate() {
-                    for (sigma, value) in riemann_rho.iter_mut().enumerate() {
-                        let mut sum = 0.0;
-                        for alpha in 0..DIM {
-                            sum += g[(mu, alpha)] * riemann.component(alpha, nu, rho, sigma);
-                        }
-                        *value = sum;
-                    }
-                }
-            }
+        let (kretschmann, symmetric) = curvature_exact::riemann_square(riemann, metric);
+        // A traceless cubic cannot describe a projection made from
+        // unrelated fields, even if the two Ricci traces happen to agree.
+        if !symmetric
+            || !matches
+            || scalar_curvature != expected.scalar_curvature(metric)
+            || (ricci.precision.is_some()
+                && (scalar_curvature != ricci.scalar_curvature(metric)
+                    || expected.contracted_square(metric) != ricci.contracted_square(metric)))
+        {
+            return Self::without_weyl(
+                scalar_curvature,
+                ricci.contracted_square(metric),
+                kretschmann,
+            );
         }
 
-        // Raise all indices to compute R^{μνρσ}.
-        let riemann_all_up = raise_all_indices(&riemann_lower, g_inv);
-
-        // Construct the Weyl tensor with all indices lowered.
-        let mut weyl_lower = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-        for mu in 0..DIM {
-            for nu in 0..DIM {
-                for rho in 0..DIM {
-                    for sigma in 0..DIM {
-                        let term = riemann_lower[mu][nu][rho][sigma];
-                        let trace_adjustment = 0.5
-                            * (g[(mu, rho)] * ricci.component(nu, sigma)
-                                - g[(mu, sigma)] * ricci.component(nu, rho)
-                                - g[(nu, rho)] * ricci.component(mu, sigma)
-                                + g[(nu, sigma)] * ricci.component(mu, rho));
-                        let scalar_adjustment = (scalar_curvature / 6.0)
-                            * (g[(mu, rho)] * g[(nu, sigma)] - g[(mu, sigma)] * g[(nu, rho)]);
-                        weyl_lower[mu][nu][rho][sigma] =
-                            term - trace_adjustment + scalar_adjustment;
-                    }
-                }
-            }
-        }
-
-        // Raise indices to obtain C^{μνρσ}.
-        let weyl_all_up = raise_all_indices(&weyl_lower, g_inv);
-
-        let mut kretschmann = 0.0;
-        for mu in 0..DIM {
-            for nu in 0..DIM {
-                for rho in 0..DIM {
-                    for sigma in 0..DIM {
-                        kretschmann +=
-                            riemann_lower[mu][nu][rho][sigma] * riemann_all_up[mu][nu][rho][sigma];
-                    }
-                }
-            }
-        }
-
-        let det = metric.determinant();
-        let volume = metric.volume_element().unwrap_or_else(|| det.abs().sqrt());
-
-        let mut epsilon_lower = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-        for (mu, epsilon_mu) in epsilon_lower.iter_mut().enumerate() {
-            for (nu, epsilon_nu) in epsilon_mu.iter_mut().enumerate() {
-                for (rho, epsilon_rho) in epsilon_nu.iter_mut().enumerate() {
-                    for (sigma, value) in epsilon_rho.iter_mut().enumerate() {
-                        *value = volume * levi_civita_symbol([mu, nu, rho, sigma]);
-                    }
-                }
-            }
-        }
-
-        let epsilon_last_pair_raised = raise_last_pair(&epsilon_lower, g_inv);
-
-        let mut weyl_dual_lower = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-        for mu in 0..DIM {
-            for nu in 0..DIM {
-                for (rho, weyl_dual_rho) in weyl_dual_lower[mu][nu].iter_mut().enumerate() {
-                    for (sigma, value) in weyl_dual_rho.iter_mut().enumerate() {
-                        let mut sum = 0.0;
-                        for alpha in 0..DIM {
-                            for beta in 0..DIM {
-                                sum += epsilon_last_pair_raised[rho][sigma][alpha][beta]
-                                    * weyl_lower[mu][nu][alpha][beta];
-                            }
-                        }
-                        *value = 0.5 * sum;
-                    }
-                }
-            }
-        }
-
-        let mut weyl_squared = 0.0;
-        let mut dual_contract = 0.0;
-        for mu in 0..DIM {
-            for nu in 0..DIM {
-                for rho in 0..DIM {
-                    for sigma in 0..DIM {
-                        weyl_squared +=
-                            weyl_lower[mu][nu][rho][sigma] * weyl_all_up[mu][nu][rho][sigma];
-                        dual_contract +=
-                            weyl_dual_lower[mu][nu][rho][sigma] * weyl_all_up[mu][nu][rho][sigma];
-                    }
-                }
-            }
-        }
+        let projected = weyl_frame::project(riemann, metric, ricci, scalar_curvature);
+        let weyl_squared = projected.square;
+        let dual_contract = projected.dual_contract;
 
         let weyl_self_dual_squared = 0.5 * (weyl_squared + dual_contract);
         let weyl_anti_self_dual_squared = 0.5 * (weyl_squared - dual_contract);
 
-        let mut weyl_bivector = [[0.0; 6]; 6];
-        for (a, &(mu, nu)) in BIVECTOR_BASIS.iter().enumerate() {
-            for (b, &(rho, sigma)) in BIVECTOR_BASIS.iter().enumerate() {
-                weyl_bivector[a][b] = 0.5 * weyl_lower[mu][nu][rho][sigma];
-            }
-        }
+        let weyl_self_dual_matrix = projected.matrix;
+        let weyl_anti_self_dual_matrix = weyl_self_dual_matrix.map(|row| row.map(|v| v.conj()));
+        let (
+            weyl_self_dual_invariant_i,
+            weyl_self_dual_invariant_j,
+            weyl_self_dual_discriminant,
+            mut weyl_self_dual_eigenvalues,
+        ) = weyl_frame::spectrum_with_residual(weyl_self_dual_matrix, projected.residual);
+        sort_roots(&mut weyl_self_dual_eigenvalues);
 
-        let mut weyl_bivector_complex = [[Complex64::new(0.0, 0.0); 6]; 6];
-        for row in 0..6 {
-            for col in 0..6 {
-                weyl_bivector_complex[row][col] = Complex64::new(weyl_bivector[row][col], 0.0);
-            }
-        }
-
-        let inv_sqrt_two = FRAC_1_SQRT_2;
-        let i = Complex64::new(0.0, 1.0);
-
-        let mut projector_plus = [[Complex64::new(0.0, 0.0); 3]; 6];
-        projector_plus[0][0] = Complex64::new(inv_sqrt_two, 0.0);
-        projector_plus[5][0] = i * inv_sqrt_two;
-        projector_plus[1][1] = Complex64::new(inv_sqrt_two, 0.0);
-        projector_plus[4][1] = -i * inv_sqrt_two;
-        projector_plus[2][2] = Complex64::new(inv_sqrt_two, 0.0);
-        projector_plus[3][2] = i * inv_sqrt_two;
-
-        let mut projector_minus = [[Complex64::new(0.0, 0.0); 3]; 6];
-        projector_minus[0][0] = Complex64::new(inv_sqrt_two, 0.0);
-        projector_minus[5][0] = -i * inv_sqrt_two;
-        projector_minus[1][1] = Complex64::new(inv_sqrt_two, 0.0);
-        projector_minus[4][1] = i * inv_sqrt_two;
-        projector_minus[2][2] = Complex64::new(inv_sqrt_two, 0.0);
-        projector_minus[3][2] = -i * inv_sqrt_two;
-
-        let mut temp_plus = [[Complex64::new(0.0, 0.0); 3]; 6];
-        let mut temp_minus = [[Complex64::new(0.0, 0.0); 3]; 6];
-        for row in 0..6 {
-            for col in 0..3 {
-                let mut sum_plus = Complex64::new(0.0, 0.0);
-                let mut sum_minus = Complex64::new(0.0, 0.0);
-                for k in 0..6 {
-                    sum_plus += weyl_bivector_complex[row][k] * projector_plus[k][col];
-                    sum_minus += weyl_bivector_complex[row][k] * projector_minus[k][col];
-                }
-                temp_plus[row][col] = sum_plus;
-                temp_minus[row][col] = sum_minus;
-            }
-        }
-
-        let mut weyl_self_dual_matrix = [[Complex64::new(0.0, 0.0); 3]; 3];
-        let mut weyl_anti_self_dual_matrix = [[Complex64::new(0.0, 0.0); 3]; 3];
-        for row in 0..3 {
-            for col in 0..3 {
-                let mut sum_plus = Complex64::new(0.0, 0.0);
-                let mut sum_minus = Complex64::new(0.0, 0.0);
-                for k in 0..6 {
-                    sum_plus += projector_plus[k][row].conj() * temp_plus[k][col];
-                    sum_minus += projector_minus[k][row].conj() * temp_minus[k][col];
-                }
-                weyl_self_dual_matrix[row][col] = sum_plus;
-                weyl_anti_self_dual_matrix[row][col] = sum_minus;
-            }
-        }
-
-        for row in 0..3 {
-            for col in row + 1..3 {
-                let sym_plus =
-                    0.5 * (weyl_self_dual_matrix[row][col] + weyl_self_dual_matrix[col][row]);
-                let sym_minus = 0.5
-                    * (weyl_anti_self_dual_matrix[row][col] + weyl_anti_self_dual_matrix[col][row]);
-                weyl_self_dual_matrix[row][col] = sym_plus;
-                weyl_self_dual_matrix[col][row] = sym_plus;
-                weyl_anti_self_dual_matrix[row][col] = sym_minus;
-                weyl_anti_self_dual_matrix[col][row] = sym_minus;
-            }
-        }
-
-        let weyl_self_dual_matrix_mat =
-            Matrix3::from_fn(|row, col| weyl_self_dual_matrix[row][col]);
-        let weyl_self_dual_square = weyl_self_dual_matrix_mat * weyl_self_dual_matrix_mat;
-        let weyl_self_dual_invariant_i = Complex64::new(0.5, 0.0) * weyl_self_dual_square.trace();
-        let weyl_self_dual_cube = weyl_self_dual_square * weyl_self_dual_matrix_mat;
-        let weyl_self_dual_invariant_j =
-            Complex64::new(-1.0 / 6.0, 0.0) * weyl_self_dual_cube.trace();
-        let weyl_self_dual_discriminant = weyl_self_dual_invariant_i
-            * weyl_self_dual_invariant_i
-            * weyl_self_dual_invariant_i
-            - Complex64::new(27.0, 0.0) * weyl_self_dual_invariant_j * weyl_self_dual_invariant_j;
-        let mut weyl_self_dual_eigenvalues =
-            solve_self_dual_eigenvalues(weyl_self_dual_invariant_i, weyl_self_dual_invariant_j);
-        weyl_self_dual_eigenvalues.sort_by(|lhs, rhs| {
-            lhs.re
-                .partial_cmp(&rhs.re)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| lhs.im.partial_cmp(&rhs.im).unwrap_or(Ordering::Equal))
-        });
-
-        let ricci_square = ricci.contracted_square(metric);
+        let ricci_square = projected.ricci_square;
 
         Self {
             scalar_curvature,
@@ -2423,6 +2362,12 @@ pub struct GeneralRelativityModel {
 
 impl GeneralRelativityModel {
     /// Creates a new model from metric derivatives and matter-independent data.
+    ///
+    /// Weyl diagnostics require finite, exactly symmetric metric
+    /// derivatives as described by [`MetricDerivatives::from_fn`] and
+    /// [`MetricSecondDerivatives::from_fn`]. A mismatch of even one
+    /// representable step makes those diagnostics NaN, not a sign of
+    /// zero curvature. Other contractions can still be finite.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         manifold: ZManifold,
@@ -2482,6 +2427,699 @@ mod tests {
         tensor[sigma][rho][nu][mu] = value;
     }
 
+    fn equivalent_mixed_connections(
+        g: &LorentzianMetric,
+        diagonal: [f64; 3],
+    ) -> [RiemannTensor; 2] {
+        let first = MetricDerivatives::zero();
+        let other =
+            MetricDerivatives::from_fn(|i, j, k| if (i, j, k) == (3, 3, 3) { 2. } else { 0. });
+        let h = MetricSecondDerivatives::from_fn(|i, j, x, y| {
+            if i == j && i != 0 && x == 0 && y == 0 {
+                diagonal[i - 1]
+            } else {
+                0.
+            }
+        });
+        let d = ConnectionDerivatives::from_metric(g, &first, &h);
+        // Only Gamma^3_33 differs, so its two quadratic terms cancel.
+        let pair = [first, other].map(|dg| {
+            RiemannTensor::from_connection(&LeviCivitaConnection::from_metric(g, &dg), &d)
+        });
+        assert_eq!(pair[0].components(), pair[1].components());
+        pair
+    }
+
+    #[test]
+    fn replay_inconsistent_scaling_cannot_restore_an_unverified_pair() {
+        let mut raw = Matrix4::from_diagonal(&Vector4::new(-4., 4., 4., 4.));
+        raw[(0, 1)] = 3.;
+        raw[(1, 0)] = 3.;
+        let g = LorentzianMetric::try_new(raw).unwrap();
+        let dg = MetricDerivatives::zero();
+        let h = MetricSecondDerivatives::from_fn(|i, j, k, l| {
+            if (i, j, k, l) == (1, 1, 0, 0) {
+                -2.
+            } else {
+                0.
+            }
+        });
+        let r = RiemannTensor::from_connection(
+            &LeviCivitaConnection::from_metric(&g, &dg),
+            &ConnectionDerivatives::from_metric(&g, &dg, &h),
+        );
+        let ric = RicciTensor::from_riemann(&r);
+        let measure = |m: &LorentzianMetric| {
+            CurvatureDiagnostics::from_fields(&r, m, &ric, ric.scalar_curvature(m))
+        };
+        let scale = 0.1;
+        let reference = g.scaled(scale).unwrap();
+        let same = LorentzianMetric::try_scaled(raw, scale).unwrap();
+        assert!(measure(&reference).weyl_square.is_finite());
+        assert_eq!(measure(&reference).weyl_square, measure(&same).weyl_square);
+        // Only the scaled pair meets the symmetry tolerance. Its
+        // displayed mean cannot restore an exact product for this plane.
+        raw[(0, 1)] += 2_f64.powi(-40);
+        raw[(1, 0)] -= 2_f64.powi(-40);
+        assert!(LorentzianMetric::try_new(raw).is_err());
+        let rescaled = LorentzianMetric::try_scaled(raw, scale).unwrap();
+        assert_eq!(rescaled.components(), reference.components());
+        assert!(measure(&rescaled).weyl_square.is_nan());
+    }
+
+    #[test]
+    fn replay_inconsistent_flat_block_tolerance_is_pair_local() {
+        let mut raw = Matrix4::from_diagonal(&Vector4::new(-4., 4., 4., 4.));
+        raw[(0, 1)] = 1.;
+        raw[(1, 0)] = 1. + 2. * f64::EPSILON;
+        let g = LorentzianMetric::try_new(raw).unwrap();
+        let dg = MetricDerivatives::zero();
+        let h = MetricSecondDerivatives::from_fn(|i, j, k, l| {
+            if (i, j, k, l) == (1, 1, 0, 0) {
+                -2.
+            } else {
+                0.
+            }
+        });
+        let r = RiemannTensor::from_connection(
+            &LeviCivitaConnection::from_metric(&g, &dg),
+            &ConnectionDerivatives::from_metric(&g, &dg, &h),
+        );
+        let ric = RicciTensor::from_riemann(&r);
+        let measure = |m: &LorentzianMetric| {
+            CurvatureDiagnostics::from_fields(&r, m, &ric, ric.scalar_curvature(m))
+        };
+        let scale = 3. / 8.;
+        let expected = LorentzianMetric::try_scaled(raw, scale).unwrap();
+        let reference = measure(&expected);
+        assert!(reference.weyl_square.is_finite());
+        raw[(2, 3)] = 2_f64.powi(-40);
+        raw[(3, 2)] = -raw[(2, 3)];
+        assert!(LorentzianMetric::try_new(raw).is_err());
+        let actual = LorentzianMetric::try_scaled(raw, scale).unwrap();
+        assert_eq!(actual.components(), expected.components());
+        assert_eq!(measure(&actual).weyl_square, reference.weyl_square);
+        assert_eq!(
+            measure(&actual.scaled(0.1).unwrap()).weyl_square,
+            measure(&expected.scaled(0.1).unwrap()).weyl_square
+        );
+    }
+
+    #[test]
+    fn replay_inconsistent_flat_block_does_not_drop_the_curved_planes_scale() {
+        let u = f64::EPSILON;
+        let mut raw = Matrix4::from_diagonal(&Vector4::new(-1., 1. + u, 1., 1.));
+        raw[(2, 3)] = 0.5;
+        raw[(3, 2)] = 0.5 + u / 2.;
+        let g = LorentzianMetric::try_new(raw).unwrap();
+        let dg = MetricDerivatives::zero();
+        let h = MetricSecondDerivatives::from_fn(|i, j, k, l| {
+            if (i, j, k, l) == (1, 1, 0, 0) {
+                -2. * (1. + u)
+            } else {
+                0.
+            }
+        });
+        let r = RiemannTensor::from_connection(
+            &LeviCivitaConnection::from_metric(&g, &dg),
+            &ConnectionDerivatives::from_metric(&g, &dg, &h),
+        );
+        let ric = RicciTensor::from_riemann(&r);
+        let measure = |m: &LorentzianMetric| {
+            CurvatureDiagnostics::from_fields(&r, m, &ric, ric.scalar_curvature(m))
+        };
+        let scaled = g.scaled(3.).unwrap();
+        let normalized = LorentzianMetric::try_scaled(raw, 3.).unwrap();
+        // Keep the scaled-first validation contract, including the
+        // actual normalized flat block. It is not a uniform substitute.
+        assert_eq!(scaled.components()[(2, 3)], 1.5);
+        assert_eq!(normalized.components()[(2, 3)], 1.5 + u);
+        assert_eq!(
+            normalized.components(),
+            LorentzianMetric::try_new(raw * 3.).unwrap().components()
+        );
+        let reference = measure(&scaled);
+        assert_relative_eq!(reference.weyl_square, 4. / 27., max_relative = 1e-14);
+        let observed = measure(&normalized);
+        assert_eq!(observed.weyl_square, reference.weyl_square);
+        assert_eq!(observed.kretschmann, reference.kretschmann);
+        let next = measure(&normalized.scaled(0.1).unwrap());
+        assert_relative_eq!(next.weyl_square, 400. / 27., max_relative = 1e-14);
+
+        // A genuine mismatch in the 01 block is not a scaling.
+        raw[(1, 1)] = 1. + 2. * u;
+        let other = LorentzianMetric::try_scaled(raw, 3.).unwrap();
+        assert!(measure(&other).weyl_square.is_nan());
+    }
+
+    #[test]
+    fn replay_inconsistent_equivalent_products_in_an_oblique_chart() {
+        let g = LorentzianMetric::try_new(Matrix4::new(
+            -1., 0., 0., 0., 0., 2., 3., 0., 0., 3., 9., 0., 0., 0., 0., 1.,
+        ))
+        .unwrap();
+        let [a, b] = equivalent_mixed_connections(&g, [-2., 0., 0.]);
+        // Lowering the displayed components alone would form
+        // 2 - 3*round(1/3) instead of the exact 1.
+        for r in [&a, &b] {
+            for source in [&a, &b] {
+                let ric = RicciTensor::from_riemann(source);
+                let d = CurvatureDiagnostics::from_fields(r, &g, &ric, ric.scalar_curvature(&g));
+                assert_relative_eq!(d.weyl_square, 4. / 3., max_relative = 1e-14);
+                assert_eq!(d.kretschmann, 4.);
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_literal_preserves_uniform_units() {
+        let g = LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., 3., 1., 1.)))
+            .unwrap();
+        let m = g.scaled(0.1).unwrap();
+        let [a, b] = equivalent_mixed_connections(&g, [-6., 0., 0.]);
+        let compute = |r: &RiemannTensor| {
+            let ric = RicciTensor::from_riemann(r);
+            CurvatureDiagnostics::from_fields(r, &m, &ric, ric.scalar_curvature(&m))
+        };
+        let expected = compute(&a);
+        assert_relative_eq!(expected.weyl_square, 400. / 3., max_relative = 1e-14);
+        let actual = compute(&b);
+        assert_eq!(actual.weyl_square, expected.weyl_square);
+        assert_eq!(actual.kretschmann, expected.kretschmann);
+        assert_eq!(actual.ricci_square, expected.ricci_square);
+        assert_eq!(actual.scalar_curvature, expected.scalar_curvature);
+    }
+
+    #[test]
+    fn replay_inconsistent_literal_trace_survives_cancellation() {
+        let g = LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., 1., 1., 1.)))
+            .unwrap();
+        let m = 2f64.powi(53);
+        let [a, b] = equivalent_mixed_connections(&g, [-2. * m, -2., 2. * m]);
+        let derived = RicciTensor::from_riemann(&a);
+        assert_eq!(derived.component(0, 0), 1.);
+        assert_eq!(derived.scalar_curvature(&g), -2.);
+        let literal = RicciTensor::from_riemann(&b);
+        assert_eq!(literal.component(0, 0), 1.);
+        assert_eq!(literal.scalar_curvature(&g), -2.);
+        let expected = CurvatureDiagnostics::from_fields(&a, &g, &derived, -2.);
+        for r in [&a, &b] {
+            for ric in [&literal, &derived] {
+                let actual = CurvatureDiagnostics::from_fields(r, &g, ric, -2.);
+                assert_eq!(actual.weyl_square, expected.weyl_square);
+                assert!(actual.weyl_square.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_recertifies_the_tensor_on_the_diagnostic_chart() {
+        let metric = |y| {
+            LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., 1., y, 1.)))
+                .unwrap()
+        };
+        let g = metric(1.);
+        let other = metric(2.);
+        let dg = MetricDerivatives::from_fn(|i, j, k| match (i, j, k) {
+            (1, 1, 2) | (1, 2, 1) | (2, 1, 1) => 2.,
+            _ => 0.,
+        });
+        let h = MetricSecondDerivatives::from_fn(|i, j, k, l| {
+            if (i, j, k, l) == (1, 1, 0, 0) {
+                -0.2
+            } else {
+                0.
+            }
+        });
+        let c = LeviCivitaConnection::from_metric(&g, &dg);
+        let [d, e] = [&g, &other]
+            .map(|m| ConnectionDerivatives::from_metric(m, &MetricDerivatives::zero(), &h));
+        assert_eq!(d, e);
+        let [a, b] = [&d, &e].map(|p| RiemannTensor::from_connection(&c, p));
+        assert_eq!(a, b);
+        let [x, y] = [&a, &b].map(RicciTensor::from_riemann);
+        assert_eq!(x, y);
+        // -(1 + binary64(0.1)) is not exactly the stored binary64(-1.1).
+        assert_eq!(x.component(1, 1), -1.1);
+        let s = x.scalar_curvature(&g);
+        let expected = CurvatureDiagnostics::from_fields(&a, &g, &x, s);
+        assert!(expected.weyl_square.is_finite());
+        for r in [&a, &b] {
+            for ric in [&x, &y] {
+                let diagnostics = CurvatureDiagnostics::from_fields(r, &g, ric, s);
+                assert_eq!(diagnostics.weyl_square, expected.weyl_square);
+                assert_eq!(diagnostics.ricci_square, expected.ricci_square);
+                assert_eq!(diagnostics.kretschmann, expected.kretschmann);
+                let bad =
+                    CurvatureDiagnostics::from_fields(r, &other, ric, ric.scalar_curvature(&other));
+                assert!(bad.kretschmann.is_finite());
+                assert!(bad.weyl_square.is_nan());
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_partials_ratio() {
+        check_mixed_planes(3., 0., -8. / 3., 64. / 27.);
+    }
+
+    #[test]
+    fn replay_inconsistent_partials_integer() {
+        check_mixed_planes(1., 2f64.powi(28), -4., 16. / 3.);
+    }
+
+    fn check_mixed_planes(axis: f64, m: f64, scalar: f64, weyl: f64) {
+        let g = LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., axis, 1., 1.)))
+            .unwrap();
+        let first = MetricDerivatives::from_fn(|i, j, k| {
+            let mut ids = [i, j, k];
+            ids.sort_unstable();
+            match ids {
+                [2, 2, 3] => 2.,
+                [0, 0, 1] | [0, 1, 1] => 2. * m,
+                _ => 0.,
+            }
+        });
+        let conn = LeviCivitaConnection::from_metric(&g, &first);
+        let h = MetricSecondDerivatives::from_fn(|i, j, k, l| {
+            if [i, j, k, l] == [1, 1, 0, 0] {
+                -2.
+            } else {
+                0.
+            }
+        });
+        // Add A_j^t D_i + D_i A_j so dGamma stays the same when
+        // the first derivatives are restored. The supplied symbols
+        // contribute a second plane in both constructions.
+        let combined = MetricSecondDerivatives::from_fn(|i, j, k, l| {
+            let extra: f64 = (0..DIM)
+                .map(|p| {
+                    conn.coefficient(p, j, k) * first.partial(i, p, l)
+                        + first.partial(i, k, p) * conn.coefficient(p, j, l)
+                })
+                .sum();
+            h.partial(i, j, k, l) + extra
+        });
+        let mixed = ConnectionDerivatives::from_metric(&g, &MetricDerivatives::zero(), &h);
+        let same = ConnectionDerivatives::from_metric(&g, &first, &combined);
+        assert_eq!(mixed, same);
+        for partials in [same, mixed] {
+            let r = RiemannTensor::from_connection(&conn, &partials);
+            let rc = RicciTensor::from_riemann(&r);
+            let trace = rc.scalar_curvature(&g);
+            let d = CurvatureDiagnostics::from_fields(&r, &g, &rc, trace);
+            assert_eq!(trace, scalar);
+            assert_eq!(d.weyl_square, weyl);
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_constant_partials_keep_noncommuting_products() {
+        // On the spatial plane A1=[0,1/5;1,0], A2=[1/5,0;0,0].
+        // Lowering their commutator gives an exact antisymmetric pair.
+        // 5 * fl(fl(1/5)^2) does not equal fl(1/5).
+        let metric =
+            LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., 5., 1., 1.)))
+                .unwrap();
+        let dg = MetricDerivatives::from_fn(|i, j, k| match (i, j, k) {
+            (1, 1, 2) | (1, 2, 1) | (2, 1, 1) => 2.,
+            _ => 0.,
+        });
+        let conn = LeviCivitaConnection::from_metric(&metric, &dg);
+        let zero = ConnectionDerivatives::from_metric(
+            &metric,
+            &MetricDerivatives::zero(),
+            &MetricSecondDerivatives::zero(),
+        );
+        // An unrelated nonzero one-dimensional metric jet whose
+        // connection partials also vanish exactly.
+        let other = ConnectionDerivatives::from_metric(
+            &metric,
+            &MetricDerivatives::from_fn(|i, j, k| if [i, j, k] == [3; 3] { 2. } else { 0. }),
+            &MetricSecondDerivatives::from_fn(
+                |i, j, k, l| if [i, j, k, l] == [3; 4] { 4. } else { 0. },
+            ),
+        );
+        assert_eq!(zero, other);
+        for partials in [zero, other] {
+            let r = RiemannTensor::from_connection(&conn, &partials);
+            let ricci = RicciTensor::from_riemann(&r);
+            let scalar = ricci.scalar_curvature(&metric);
+            let diag = CurvatureDiagnostics::from_fields(&r, &metric, &ricci, scalar);
+            assert_eq!(diag.weyl_square, 4. / 1875.);
+            assert_eq!(diag.kretschmann, 4. / 625.);
+            assert_eq!(scalar, -2. / 25.);
+            assert_eq!(r.component(1, 2, 1, 2), -1. / 25.);
+            assert_eq!(r.component(2, 1, 1, 2), 1. / 5.);
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_literal_zero_curl_keeps_trace_but_not_a_certificate() {
+        let g = LorentzianMetric::try_scaled(
+            Matrix4::from_diagonal(&Vector4::new(-1., 1. / 3., 1., 1.)),
+            3.,
+        )
+        .unwrap();
+        let k = 2f64.powi(27);
+        let dg = MetricDerivatives::from_fn(|a, b, c| match (a, b, c) {
+            (1, 3, 3) | (3, 1, 3) | (3, 3, 1) => 6. * k,
+            (0, 0, 2) | (0, 2, 0) | (2, 0, 0) => -6. * k,
+            (2, 2, 2) => 24. * k,
+            _ => 0.,
+        });
+        let conn = LeviCivitaConnection::from_metric(&g, &dg);
+        let flat =
+            LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., 1., 1., 1.)))
+                .unwrap();
+        // An asymmetric Hessian is not a valid metric jet, but here
+        // both literal partial tensors have exactly the same zero curl.
+        for (m, entry) in [(&g, 6.), (&flat, 2.)] {
+            let partials = ConnectionDerivatives::from_metric(
+                m,
+                &MetricDerivatives::zero(),
+                &MetricSecondDerivatives::from_fn(|a, b, c, d| {
+                    if [a, b, c, d] == [1, 2, 1, 2] {
+                        entry
+                    } else {
+                        0.
+                    }
+                }),
+            );
+            assert_eq!(partials.partial(1, 2, 2, 1), 1.);
+            let r = RiemannTensor::from_connection(&conn, &partials);
+            let ric = RicciTensor::from_riemann(&r);
+            for (i, q) in [-3., -1., 3., -3.].into_iter().enumerate() {
+                assert_eq!(ric.component(i, i), k * k * q);
+            }
+            for metric in [&g, &g.scaled(0.125).unwrap()] {
+                let s = ric.scalar_curvature(metric);
+                assert!(CurvatureDiagnostics::from_fields(&r, metric, &ric, s)
+                    .weyl_square
+                    .is_nan());
+                assert_eq!(s, 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_borrowed_plane_cannot_rebase_the_other_plane() {
+        let x =
+            LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., 1. / 3., 1., 1.)))
+                .unwrap();
+        let g = x.scaled(3.).unwrap();
+        let dg = MetricDerivatives::from_fn(|a, b, c| match (a, b, c) {
+            (1, 1, 2) | (1, 2, 1) | (2, 1, 1) => 6.,
+            _ => 0.,
+        });
+        let conn = LeviCivitaConnection::from_metric(&g, &dg);
+        let partials = [(&g, 54.), (&x, 18.)].map(|(metric, h)| {
+            ConnectionDerivatives::from_metric(
+                metric,
+                &MetricDerivatives::zero(),
+                &MetricSecondDerivatives::from_fn(|a, b, c, d| {
+                    if [a, b, c, d] == [3, 3, 0, 0] {
+                        h
+                    } else {
+                        0.
+                    }
+                }),
+            )
+        });
+        assert_eq!(partials[0], partials[1]);
+        // The commutator and the borrowed curl occupy disjoint planes
+        // with opposite curvature. Both traces refer to the displayed g.
+        for p in &partials {
+            let r = RiemannTensor::from_connection(&conn, p);
+            let ric = RicciTensor::from_riemann(&r);
+            for (scale, metric) in [(1., g.clone()), (2., g.scaled(2.).unwrap())] {
+                let s = ric.scalar_curvature(&metric);
+                let d = CurvatureDiagnostics::from_fields(&r, &metric, &ric, s);
+                assert_eq!(d.weyl_square, 0.);
+                assert_eq!(s, 0.);
+                assert_eq!(d.kretschmann, 72. / (scale * scale));
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_foreign_zero_curl_keeps_the_connection_chart() {
+        let g = LorentzianMetric::try_scaled(
+            Matrix4::from_diagonal(&Vector4::new(-1., 1. / 3., 1., 1.)),
+            3.,
+        )
+        .unwrap();
+        assert_eq!(g.components()[(1, 1)], 1.);
+        let first = MetricDerivatives::from_fn(|i, j, k| match (i, j, k) {
+            (1, 1, 2) | (1, 2, 1) | (2, 1, 1) => 6.,
+            _ => 0.,
+        });
+        let connection = LeviCivitaConnection::from_metric(&g, &first);
+        let flat =
+            LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., 1., 1., 1.)))
+                .unwrap();
+        // Both literal zero partials and a nonzero, curl-free derivative
+        // contribute nothing to R. Neither may rebase the commutator.
+        for dd in [0., 2.] {
+            let partials = ConnectionDerivatives::from_metric(
+                &flat,
+                &MetricDerivatives::zero(),
+                &MetricSecondDerivatives::from_fn(
+                    |i, j, k, l| if [i, j, k, l] == [3; 4] { dd } else { 0. },
+                ),
+            );
+            assert_eq!(partials.partial(3, 3, 3, 3), dd / 2.);
+            let r = RiemannTensor::from_connection(&connection, &partials);
+            assert_eq!(r.component(1, 2, 1, 2), -9.);
+            assert_eq!(r.component(2, 1, 1, 2), 3.);
+            let ric = RicciTensor::from_riemann(&r);
+            for (scale, metric) in [(1., g.clone()), (2., g.scaled(2.).unwrap())] {
+                let s = ric.scalar_curvature(&metric);
+                let d = CurvatureDiagnostics::from_fields(&r, &metric, &ric, s);
+                assert_eq!(d.weyl_square, 12. / (scale * scale));
+                assert_eq!(s, -6. / scale);
+                assert_eq!(d.kretschmann, 36. / (scale * scale));
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_constant_chart_matches_a_cancelling_jet() {
+        let g = LorentzianMetric::try_scaled(
+            Matrix4::from_diagonal(&Vector4::new(-1., 1. / 3., 1., 1.)),
+            3.,
+        )
+        .unwrap();
+        assert_eq!(g.components()[(1, 1)], 1.);
+        let first = MetricDerivatives::from_fn(|i, j, k| match (i, j, k) {
+            (1, 1, 2) | (1, 2, 1) | (2, 1, 1) => 6.,
+            _ => 0.,
+        });
+        let connection = LeviCivitaConnection::from_metric(&g, &first);
+        let zero = ConnectionDerivatives::from_metric(
+            &g,
+            &MetricDerivatives::zero(),
+            &MetricSecondDerivatives::zero(),
+        );
+        let other = ConnectionDerivatives::from_metric(
+            &g,
+            &MetricDerivatives::from_fn(|i, j, k| if [i, j, k] == [3; 3] { 6. } else { 0. }),
+            &MetricSecondDerivatives::from_fn(
+                |i, j, k, l| if [i, j, k, l] == [3; 4] { 12. } else { 0. },
+            ),
+        );
+        assert_eq!(zero, other);
+        for d in [&other, &zero] {
+            let r = RiemannTensor::from_connection(&connection, d);
+            assert_eq!(r.component(1, 2, 1, 2), -9.);
+            assert_eq!(r.component(2, 1, 1, 2), 3.);
+            let ric = RicciTensor::from_riemann(&r);
+            for (scale, metric) in [(1., g.clone()), (2., g.scaled(2.).unwrap())] {
+                let s = ric.scalar_curvature(&metric);
+                let diag = CurvatureDiagnostics::from_fields(&r, &metric, &ric, s);
+                assert_eq!(s, -6. / scale);
+                assert_eq!(diag.kretschmann, 36. / (scale * scale));
+                assert_eq!(diag.weyl_square, 12. / (scale * scale));
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_literal_uses_the_supplied_connection() {
+        let g = LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., 3., 1., 1.)))
+            .unwrap();
+        let zero = MetricDerivatives::zero();
+        let h = MetricSecondDerivatives::from_fn(|i, j, x, y| {
+            if (i, j, x, y) == (1, 1, 0, 0) {
+                -6.
+            } else {
+                0.
+            }
+        });
+        let d = ConnectionDerivatives::from_metric(&g, &zero, &h);
+        let dg = MetricDerivatives::from_fn(|i, j, k| match (i, j, k) {
+            (2, 2, 3) | (2, 3, 2) | (3, 2, 2) => 2.,
+            _ => 0.,
+        });
+        // The extra connection commutator adds a second curved plane.
+        let tensor =
+            |f| RiemannTensor::from_connection(&LeviCivitaConnection::from_metric(&g, f), &d);
+        let original = tensor(&zero);
+        let changed = tensor(&dg);
+        assert_eq!(original.component(2, 3, 2, 3), 0.);
+        assert_eq!(changed.component(2, 3, 2, 3), -1.);
+        let ric = RicciTensor::from_riemann(&changed);
+        let other = RicciTensor::from_riemann(&original);
+        assert_eq!(ric.scalar_curvature(&g), -4.);
+        assert_eq!(other.scalar_curvature(&g), -2.);
+        let scaled = g.scaled(0.1).unwrap();
+        let r = ric.scalar_curvature(&scaled);
+        let exact = CurvatureDiagnostics::from_fields(&changed, &scaled, &ric, r);
+        assert_relative_eq!(exact.kretschmann, 800., max_relative = 1e-14);
+        assert!(exact.weyl_square.is_finite());
+        assert!(
+            CurvatureDiagnostics::from_fields(&changed, &scaled, &other, r)
+                .weyl_square
+                .is_nan()
+        );
+    }
+
+    #[test]
+    fn replay_inconsistent_literal_sum_does_not_overflow_before_cancellation() {
+        let mut raw = [[[[0.; DIM]; DIM]; DIM]; DIM];
+        raw[1][0][1][0] = f64::MAX;
+        raw[2][0][2][0] = f64::MAX;
+        raw[3][0][3][0] = -f64::MAX;
+        let r = RiemannTensor::from_components(raw);
+        let ric = RicciTensor::from_riemann(&r);
+        assert_eq!(ric.component(0, 0), f64::MAX);
+        // An accurate trace never certifies a tensor missing its partners.
+        let g = LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1., 1., 1., 1.)))
+            .unwrap();
+        assert!(CurvatureDiagnostics::from_fields(&r, &g, &ric, -f64::MAX)
+            .weyl_square
+            .is_nan());
+    }
+
+    #[test]
+    fn replay_inconsistent_volume_outlives_the_determinant() {
+        for power in [0, 255, 256, 300, 511, 512] {
+            let s = 2f64.powi(power);
+            let d = Matrix4::from_diagonal(&Vector4::new(-s, s, s, s));
+            let mut light = d;
+            light[(0, 0)] = 0.;
+            light[(1, 1)] = 0.;
+            light[(0, 1)] = -s;
+            light[(1, 0)] = -s;
+            for g in [d, light] {
+                let metric = LorentzianMetric::try_new(g).unwrap();
+                assert_eq!(metric.volume_element(), Some(s * s));
+                assert_eq!(metric.determinant(), -(s * s) * (s * s));
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_inverse_survives_overflowing_cofactors() {
+        // The inverse exists even when its cofactors, or the determinant
+        // itself, are not representable in the units of the displayed grid.
+        for power in [0, 342, 510, 1000] {
+            let s = 2f64.powi(power);
+            let mut g = Matrix4::zeros();
+            g[(0, 1)] = -s;
+            g[(1, 0)] = -s;
+            g[(2, 2)] = s;
+            g[(3, 3)] = 1. / 16.;
+            let metric = LorentzianMetric::try_new(g).unwrap();
+            assert_eq!(metric.inverse() * g, Matrix4::identity());
+            assert_eq!(metric.inverse()[(3, 3)], 16.);
+            let mut singular = g;
+            singular[(3, 3)] = 0.;
+            assert!(matches!(
+                LorentzianMetric::try_new(singular),
+                Err(MetricError::Degenerate)
+            ));
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_frame_does_not_use_a_row_bound_as_an_eigenvalue() {
+        // The inverse of the small block has a row sum above 1e12.
+        // Its eigenvalues nevertheless have magnitude sqrt(125)*2^-43,
+        // above the floor. The last coordinate only changes units.
+        for units in [1., 2f64.powi(60), 2f64.powi(510)] {
+            for power in [43, 44] {
+                let v = 5. * 2f64.powi(-power);
+                let mut g = Matrix4::zeros();
+                g[(0, 0)] = -2. * v;
+                g[(0, 1)] = v;
+                g[(1, 0)] = v;
+                g[(1, 1)] = 2. * v;
+                g[(2, 2)] = 1.;
+                g[(2, 3)] = 0.5 * units;
+                g[(3, 2)] = 0.5 * units;
+                g[(3, 3)] = units * units;
+                if power == 44 {
+                    assert!(LorentzianMetric::try_new(g).is_err());
+                    continue;
+                }
+                let metric = LorentzianMetric::try_new(g).unwrap();
+                let f = metric.orthonormal_frame();
+                let eta = Matrix4::from_diagonal(&Vector4::new(-1., 1., 1., 1.));
+                assert!((f.transpose() * g * f - eta).norm() < 1e-11);
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_frame_does_not_confuse_verification_with_signature() {
+        for k in [16, 20, 24, 26, 28, 30, 34, 36, 38, 39, 40, 41] {
+            for sign in [-1., 1.] {
+                let d = 2f64.powi(-k) * sign;
+                let mut g = Matrix4::identity();
+                g[(0, 0)] = -1.;
+                g[(2, 2)] = (1. + d) / 2.;
+                g[(3, 3)] = (1. + d) / 2.;
+                g[(2, 3)] = (1. - d) / 2.;
+                g[(3, 2)] = (1. - d) / 2.;
+                if d <= 1e-12 {
+                    assert!(LorentzianMetric::try_new(g).is_err());
+                    continue;
+                }
+                let metric = LorentzianMetric::try_new(g).unwrap();
+                let f = metric.orthonormal_frame();
+                // Verify in the known eigenbasis, without subtracting
+                // two quantities of order 1/d to recover a unit length.
+                let axes = Matrix4::from_fn(|i, j| match i {
+                    2 => (f[(2, j)] + f[(3, j)]) * std::f64::consts::FRAC_1_SQRT_2,
+                    3 => (f[(2, j)] - f[(3, j)]) * (d / 2.).sqrt(),
+                    _ => f[(i, j)],
+                });
+                let eta = Matrix4::from_diagonal(&Vector4::new(-1., 1., 1., 1.));
+                let gram = axes.transpose() * eta * axes;
+                assert!((gram - eta).norm() < 1e-11, "k={k}, gram={gram}");
+                assert!(f.determinant() > 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn replay_inconsistent_frame_after_rescaling_an_oblique_axis() {
+        let eta = Matrix4::from_diagonal(&Vector4::new(-1., 1., 1., 1.));
+        for power in [60, 40, 24] {
+            let mut j = Matrix4::<f64>::identity();
+            j[(0, 0)] = 2.;
+            j[(1, 0)] = 1.;
+            j[(1, 1)] = 2.0_f64.powi(power);
+            let g = j.transpose() * eta * j;
+            let metric = LorentzianMetric::try_new(g).unwrap();
+            let f = metric.orthonormal_frame();
+            let gram = f.transpose() * g * f;
+            assert!((gram - eta).norm() < 1e-11, "power={power}, gram={gram}");
+            assert!(f.determinant() > 0.0);
+        }
+    }
+
     #[test]
     fn lorentzian_metric_supports_scaling() {
         let base = Matrix4::from_diagonal(&Vector4::new(-1.0, 1.0, 1.0, 1.0));
@@ -2501,6 +3139,25 @@ mod tests {
         let internal = InternalMetric::try_new(matrix).unwrap();
         let expected = (1.0_f64 * 4.0 * 9.0).sqrt();
         assert_relative_eq!(internal.volume_density(), expected, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn ricci_contraction_raises_both_indices_and_keeps_lorentzian_signs() {
+        let metric =
+            LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-4.0, 9.0, 1.0, 1.0)))
+                .unwrap();
+        let mut ricci = RicciTensor {
+            precision: None,
+            invalid_jet: false,
+            components: [[0.0; DIM]; DIM],
+        };
+        ricci.components[0][0] = 4.0;
+        ricci.components[1][1] = -9.0;
+        assert_relative_eq!(ricci.contracted_square(&metric), 2.0, epsilon = 1e-14);
+        ricci.components = [[0.0; DIM]; DIM];
+        ricci.components[0][1] = 6.0;
+        ricci.components[1][0] = 6.0;
+        assert_relative_eq!(ricci.contracted_square(&metric), -2.0, epsilon = 1e-14);
     }
 
     #[test]
@@ -2596,25 +3253,12 @@ mod tests {
             LorentzianMetric::try_new(Matrix4::from_diagonal(&Vector4::new(-1.0, 1.0, 1.0, 1.0)))
                 .unwrap();
 
-        let expected = [2.0, -1.0, -1.0];
-        let mut bivector_operator = [[0.0; 6]; 6];
-        for index in 0..6 {
-            bivector_operator[index][index] = expected[index % 3];
-        }
-
+        // C_0i0i = E_i; the complementary spatial pair carries -E_i.
         let mut weyl_lower = [[[[0.0; DIM]; DIM]; DIM]; DIM];
-        for (a, &(mu, nu)) in BIVECTOR_BASIS.iter().enumerate() {
-            for (b, &(rho, sigma)) in BIVECTOR_BASIS.iter().enumerate() {
-                let value = 2.0 * bivector_operator[a][b];
-                weyl_lower[mu][nu][rho][sigma] = value;
-                weyl_lower[nu][mu][rho][sigma] = -value;
-                weyl_lower[mu][nu][sigma][rho] = -value;
-                weyl_lower[nu][mu][sigma][rho] = value;
-                weyl_lower[rho][sigma][mu][nu] = value;
-                weyl_lower[sigma][rho][mu][nu] = -value;
-                weyl_lower[rho][sigma][nu][mu] = -value;
-                weyl_lower[sigma][rho][nu][mu] = value;
-            }
+        for (i, e) in [-1.0, 0.5, 0.5].into_iter().enumerate() {
+            let (j, k) = ((i + 1) % 3 + 1, (i + 2) % 3 + 1);
+            assign_riemann_component(&mut weyl_lower, 0, i + 1, 0, i + 1, e);
+            assign_riemann_component(&mut weyl_lower, j, k, j, k, -e);
         }
 
         let inverse = metric.inverse();
@@ -2633,11 +3277,10 @@ mod tests {
             }
         }
 
-        let riemann = RiemannTensor { components };
-        let ricci = RicciTensor {
-            components: [[0.0; DIM]; DIM],
-        };
-        let scalar = 0.0;
+        let riemann = RiemannTensor::from_components(components);
+        let ricci = RicciTensor::from_riemann(&riemann);
+        assert!(ricci.is_near_zero(0.0));
+        let scalar = ricci.scalar_curvature(&metric);
 
         let diagnostics = CurvatureDiagnostics::from_fields(&riemann, &metric, &ricci, scalar);
 
@@ -2665,12 +3308,12 @@ mod tests {
 
         assert_relative_eq!(
             diagnostics.weyl_self_dual_squared,
-            64.0 * self_dual_norm,
+            4.0 * self_dual_norm,
             epsilon = 1e-12
         );
         assert_relative_eq!(
             diagnostics.weyl_anti_self_dual_squared,
-            64.0 * anti_self_dual_norm,
+            4.0 * anti_self_dual_norm,
             epsilon = 1e-12
         );
 
@@ -2733,8 +3376,10 @@ mod tests {
 
         let mut riemann_lower = [[[[0.0; DIM]; DIM]; DIM]; DIM];
         let pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+        // The symmetric 6x6 pair layout has one extra degree of freedom.
+        // Set R0312 = R0213 - R0123 so the first Bianchi identity holds.
         let values = [
-            0.125, -0.375, 0.25, -0.5, 0.625, -0.875, 1.0, -1.125, 1.25, -1.375, 1.5, -1.625, 1.75,
+            0.125, -0.375, 0.25, -0.5, 0.625, -0.875, 1.0, -1.125, 1.25, -1.375, 1.5, -1.625, -0.5,
             -1.875, 2.0, -2.125, 2.25, -2.375, 2.5, -2.625, 2.75,
         ];
         let mut idx = 0;
@@ -2744,6 +3389,11 @@ mod tests {
                 idx += 1;
             }
         }
+
+        assert_eq!(
+            riemann_lower[0][1][2][3] + riemann_lower[0][2][3][1] + riemann_lower[0][3][1][2],
+            0.0
+        );
 
         let g_inv = metric.inverse();
         let mut riemann_components = [[[[0.0; DIM]; DIM]; DIM]; DIM];
